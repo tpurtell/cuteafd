@@ -983,6 +983,12 @@ fn measure_with_policy(
     policy: &WindowPolicy,
     psi_sampler: &mut dyn FnMut() -> CpuPsiReading,
 ) -> Result<(Point, Prompts)> {
+    if c1.is_some() && policy.level_repeats > 1 {
+        bail!(
+            "level_repeats > 1 is not supported with sweep_c1 (got level_repeats={}; use level_repeats=1 or distinct C1 corpus seeds)",
+            policy.level_repeats,
+        );
+    }
     let base_scope = scope(pass, phase);
     let prompts_r0 = c1.map(|(context, seed)| context_prompts(&base_scope, context, seed))
         .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fixed(&base_scope, c));
@@ -1021,7 +1027,8 @@ fn measure_with_policy(
         .into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
     timed(on_timed)?;
 
-    let repeat_count = if c1.is_some() { 1 } else { policy.level_repeats };
+    debug_assert!(c1.is_none() || policy.level_repeats == 1);
+    let repeat_count = policy.level_repeats;
     let mut windows = Vec::with_capacity(repeat_count as usize);
     for repeat_idx in 0..repeat_count {
         let timed_prompts: Vec<String> = if repeat_idx == 0 {
@@ -1409,6 +1416,15 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     check_scope(pass, levels)?;
     if post_load_repeat && !(post_load_c1 && levels.contains(&1)) {
         bail!("post_load_repeat needs post_load_c1 and a levels list that includes 1 (it replays the levels C1)");
+    }
+    if c1.is_some() && policy.level_repeats > 1 {
+        bail!(
+            "level_repeats > 1 is not supported with sweep_c1 (got level_repeats={}; use level_repeats=1 or distinct C1 corpus seeds)",
+            policy.level_repeats,
+        );
+    }
+    if levels.is_empty() && policy.level_repeats > 1 {
+        bail!("level_repeats > 1 requires non-empty levels (got level_repeats={})", policy.level_repeats);
     }
     if api_key.is_none() {
         if let Some(reason) = policy.cold_auth_reason(post_load_repeat) {
@@ -2987,6 +3003,66 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         acceptor.join().unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 0, "fail-closed auth check must fire before any HTTP request");
+    }
+
+    #[test]
+    fn c1_sweep_with_level_repeats_gt_1_fails_closed_before_any_http_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Counting TCP listener: any attempted HTTP connection increments `hits`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (stop, counter) = (done.clone(), hits.clone());
+        let acceptor = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((_socket, _)) => { counter.fetch_add(1, Ordering::SeqCst); }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+
+        let c1_opts = C1Options { contexts: vec![64], seeds: vec![4242] };
+        for (api_key, policy) in [
+            (Some("test-key"), WindowPolicy { dirty_retries: 0, level_repeats: 3, ..WindowPolicy::default() }),
+            (None, WindowPolicy { dirty_retries: 0, level_repeats: 3, ..WindowPolicy::default() }),
+            (Some("test-key"), WindowPolicy { dirty_retries: 2, level_repeats: 2, ..WindowPolicy::default() }),
+        ] {
+            let err = run_c1_windowed_with_policy(&url, api_key, 1, &c1_opts, false, 8, None, &policy)
+                .unwrap_err().to_string();
+            assert!(
+                err.contains("level_repeats > 1") && err.contains("sweep_c1")
+                    && err.contains(&format!("level_repeats={}", policy.level_repeats)),
+                "{err}",
+            );
+        }
+
+        // Prefill-only sweep with level_repeats > 1 also fails closed before any HTTP request.
+        let prefill_repeat_policy = WindowPolicy { dirty_retries: 0, level_repeats: 2, ..WindowPolicy::default() };
+        let err = run_concurrency_windowed_with_policy(
+            &url, Some("test-key"), 1, &[], false, false, &[512], &PrefillOptions::default(), false, 8,
+            None, &Default::default(), &prefill_repeat_policy,
+        ).unwrap_err().to_string();
+        assert!(err.contains("level_repeats > 1") && err.contains("non-empty levels"), "{err}");
+
+        // Direct measure_with_policy also refuses c1 + level_repeats > 1 instead of silently clamping.
+        let client = Client::new(&url, None, Default::default());
+        let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+        let mut hook: OnTimed = None;
+        let err = measure_with_policy(
+            &client, 1, 1, "c1_context", None, 8, &mut hook, Some((64, 4242)), &prefill_repeat_policy, &mut psi,
+        ).unwrap_err().to_string();
+        assert!(err.contains("level_repeats > 1") && err.contains("sweep_c1"), "{err}");
+
+        done.store(true, Ordering::Relaxed);
+        acceptor.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "fail-closed sweep_c1 level_repeats check must fire before any HTTP request");
     }
 
     #[test]

@@ -5790,6 +5790,47 @@ def test_sweep_window_cli_defaults_overrides_validation_and_opt_out(entry, tmp_p
             cards.main()
 
 
+def test_sweep_c1_rejects_level_repeats_gt_1_and_allows_k1(entry, tmp_path, monkeypatch, capsys):
+    c1_entry = {**entry, 'levels': [1], 'sweep_c1': {'contexts': [64], 'seeds': [4242]}}
+    c1_root = tmp_path / 'c1-kit'
+    c1_root.mkdir()
+    kit = _kit(c1_root, c1_entry)
+
+    # CLI --level-repeats > 1 with a sweep_c1 card fails up front.
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(tmp_path / 'bad-cli'), '--panels', 'none',
+        '--levels', '1', '--level-repeats', '3', '--dry-run'])
+    with pytest.raises(SystemExit):
+        cards.main()
+    err = capsys.readouterr().err
+    assert '--level-repeats > 1 is not supported with sweep_c1' in err
+
+    # Default K=1 with dirty retries stays allowed on sweep_c1 cards.
+    state_ok = tmp_path / 'ok-k1'
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(state_ok), '--panels', 'none',
+        '--levels', '1', '--dirty-window-retries', '2', '--dry-run'])
+    assert cards.main() == 0
+    capsys.readouterr()
+    m_ok = json.loads((Path(json.loads((state_ok / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
+    assert m_ok['sweep_c1'] == {'contexts': [64], 'seeds': [4242]}
+    assert m_ok['sweep_window'] == {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 1}
+
+    # A kit matrix entry combining sweep_c1 with sweep_window.level_repeats > 1 also fails up front.
+    bad_root = tmp_path / 'bad-kit'
+    bad_root.mkdir()
+    bad_kit = _kit(bad_root, {
+        **c1_entry,
+        'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 3},
+    })
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(bad_kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(tmp_path / 'bad-matrix'), '--dry-run'])
+    with pytest.raises(SystemExit):
+        cards.main()
+    err = capsys.readouterr().err
+    assert '--level-repeats > 1 is not supported with sweep_c1' in err
+
+
 def test_matched_pair_preserves_equality_under_asymmetric_dirty_retry_and_rejects_drift(entry, tmp_path):
     """Arm A retries a dirty C4 window (logging 4 extra duplicate prompt hashes) while Arm B
     is clean on attempt 0: matched-pair validation passes because every retry re-sent identical

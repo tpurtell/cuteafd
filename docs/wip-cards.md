@@ -206,7 +206,8 @@ and arms for cleanup. Source worktrees are retained for inspection.
   attempts remain dirty, the
   least-contaminated attempt is retained and marked `contaminated: true` with
   every raw attempt preserved in `sweep.json` and `summary.json`. Optional
-  `--level-repeats K` (default `1`, `1..=11`, requires `--levels`) measures `K`
+  `--level-repeats K` (default `1`, `1..=11`, requires `--levels`; applies to
+  concurrency-level sweeps only and is rejected with `sweep_c1`) measures `K`
   deterministic timed windows per concurrency level per pass and aggregates by
   statistical median across clean windows (or all windows flagged `contaminated`
   if all `K` remained dirty), reporting clean/dirty counts, retries, and any

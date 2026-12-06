@@ -4502,7 +4502,7 @@ def main():
                         f'default {DEFAULT_DIRTY_WINDOW_RETRIES} for --levels/--prefill-lengths; 0 disables retries)')
     parser.add_argument('--level-repeats', type=int, metavar='K',
                         help=f'timed windows per concurrency level per pass aggregated by median (1..{MAX_LEVEL_REPEATS}, '
-                        'default 1; needs --levels)')
+                        'default 1; needs --levels, not supported with sweep_c1)')
     parser.add_argument('--post-load-repeat', action='store_true', help='make that post-load C1 re-send the levels C1 prompts '
                         '(needs PREFIX_CACHE_ENTRIES=0; the sweep fails if a repeat hits the cache)')
     parser.add_argument('--context-lengths', metavar='N,N', help='shared base contexts for context_load (256..1048576; default 32768,131072)')
@@ -4786,6 +4786,9 @@ def main():
                     dirty_retries=dirty_window_retries,
                     level_repeats=level_repeats,
                 )
+        if card.get('sweep_c1') and int((card.get('sweep_window') or {}).get('level_repeats') or 1) > 1:
+            parser.error(f"{card['name']}: --level-repeats > 1 is not supported with sweep_c1 "
+                         '(applies to concurrency-level sweeps only)')
     if args.sweep_passes > 1:
         for card in cards:
             if not (sweeping(card) or runs_context_load(card.get('profile', 'smoke'))):

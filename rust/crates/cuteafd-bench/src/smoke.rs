@@ -1270,7 +1270,14 @@ fn check_sweep_window(entry: &Entry) -> Result<()> {
     if entry.levels.is_none() && entry.prefill_lengths.is_none() && entry.sweep_c1.is_none() {
         bail!("{}: sweep_window needs levels, prefill_lengths or sweep_c1", entry.name);
     }
-    if policy.level_repeats > 1 && entry.levels.is_none() {
+    if policy.level_repeats > 1 && entry.sweep_c1.is_some() {
+        bail!(
+            "{}: sweep_window.level_repeats > 1 is not supported with sweep_c1 (got level_repeats={}; use level_repeats=1 or distinct C1 corpus seeds)",
+            entry.name,
+            policy.level_repeats,
+        );
+    }
+    if policy.level_repeats > 1 && entry.levels.as_deref().is_none_or(<[usize]>::is_empty) {
         bail!("{}: sweep_window.level_repeats > 1 needs levels", entry.name);
     }
     if entry.set.get("API_KEY_FILE").is_some_and(|v| v.trim().is_empty()) {
@@ -2248,6 +2255,28 @@ mod tests {
         let prefill_ok = crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 1, ..Default::default() };
         check_sweep_window(&Entry { name: "p".into(), prefill_lengths: Some(vec![8192]),
             sweep_window: Some(prefill_ok), ..Entry::default() }).unwrap();
+        // sweep_c1 sets levels=[1] per check_post_load, so check_sweep_window must still
+        // reject level_repeats > 1 on sweep_c1 while allowing level_repeats == 1.
+        let c1_opts = crate::sweep::C1Options { contexts: vec![64], seeds: vec![4242] };
+        let c1_bad = Entry {
+            name: "c1-bad-repeats".into(),
+            levels: Some(vec![1]),
+            sweep_c1: Some(c1_opts.clone()),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 3, ..Default::default() }),
+            ..Entry::default()
+        };
+        check_post_load(&c1_bad).unwrap();
+        let err = check_sweep_window(&c1_bad).unwrap_err().to_string();
+        assert!(err.contains("level_repeats > 1") && err.contains("sweep_c1") && err.contains("level_repeats=3"), "{err}");
+        let c1_ok = Entry {
+            name: "c1-ok".into(),
+            levels: Some(vec![1]),
+            sweep_c1: Some(c1_opts),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 1, ..Default::default() }),
+            ..Entry::default()
+        };
+        check_post_load(&c1_ok).unwrap();
+        check_sweep_window(&c1_ok).unwrap();
         // Clearing API_KEY_FILE fails fast when sweep_window can send COLD_HEADER,
         // while keeping keyless configs without COLD_HEADER valid.
         let keyless_set: BTreeMap<String, String> = [("API_KEY_FILE".into(), " ".into())].into();
