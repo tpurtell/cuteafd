@@ -41,11 +41,13 @@ impl<'a> GlmEngine<'a> {
     /// `index > 0`, Rank 0 has already queued `ffn[index - 1]` push.
     #[allow(clippy::too_many_arguments)]
     fn local_stage_rank1_attention(&self, index: usize, previous: Previous, w1: &Workspace<'_>,
-        ranked: &[StepTables; 2], t: usize, rows: Scalar) -> Result<()> {
+        ranked: &[StepTables; 2], actual_rows: usize, graph_rows: usize,
+        header1: Option<*const u32>) -> Result<()> {
         let tables1 = &ranked[1];
         let layer1 = self.local_rank_layer(1, index)?;
         let exchange = self.exchange()?;
         let is_context = self.context_kv();
+        let rows = Scalar::I32(graph_rows as i32);
 
         if index == 0 {
             exchange.wait(1, DIRECT)?;
@@ -53,8 +55,9 @@ impl<'a> GlmEngine<'a> {
             exchange.wait(1, slot(index - 1, true, 0))?;
         }
 
-        let key1 = Self::local_key(index, 0, t, tables1, layer1.full_indexer, previous, false);
+        let key1 = Self::local_key(index, 0, graph_rows, tables1, layer1.full_indexer, previous, false);
         self.replay_on(1, key1, || {
+            let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
             if index == 0 {
                 self.norm_full(1, w1, layer1.ptr("input_norm")?, 0, rows,
                     w1.delta.buffer.ptr, w1.delta.buffer.ptr)?;
@@ -76,7 +79,7 @@ impl<'a> GlmEngine<'a> {
                 }
             }
             if is_context {
-                self.context_local_produce_score(1, w1, index, layer1, rows, t, tables1)
+                self.context_local_produce_score(1, w1, index, layer1, rows, graph_rows, tables1)
             } else {
                 self.attention_unit(1, w1, index, layer1, rows, "m64", ranked, 0)
             }
@@ -84,49 +87,172 @@ impl<'a> GlmEngine<'a> {
 
         if is_context {
             let cslot = self.context_local_slot(index);
-            self.context_local_push_query(1, w1, index, cslot, t)?;
+            self.context_local_push_query(1, w1, index, cslot, actual_rows)?;
             if layer1.full_indexer {
-                self.context_local_push_candidates(1, cslot, t)?;
+                self.context_local_push_candidates(1, cslot, actual_rows)?;
             }
         } else {
-            self.publish_projection(1, index, 0, w1, layer1, "o", t)?;
+            self.publish_projection(1, index, 0, w1, layer1, "o", actual_rows)?;
         }
         Ok(())
     }
 
-    /// Rank-local decode/verify layers (`glm5.decode_local`, `Scope::Local`).
+    /// Rank-local decode/verify layers (`glm5.decode_local`, `Scope::Local`), supporting both
+    /// exact-row graphs (`bucketed == false`) and zero-waste `*d_live_rows` bucketed decode graphs
+    /// (`bucketed == true`, `[1, 4, 8, 16, 32, 48, 64]`).
     ///
-    /// On 1x RTX, onboarded `Whole` MoE layers run `moe_front + whole_ffn_local` inside the
-    /// layer's captured graph segment (zero eager launches). On 2x RTX (`heads` / `context`),
-    /// every `PeerExchange` and `ContextExchange` push/wait runs outside capture while TP2 MoE,
-    /// dense FFN, Spark MoE front, context attention, and terminal head all run inside
-    /// strictly rank-local CUDA graphs with 1-layer-ahead Rank-1 pipelining.
+    /// Under `bucketed == true`:
+    /// - Captured rank-local segments run with `graph_rows = bucket_rows` and an active
+    ///   `DecodeStepHeader.live_rows` pointer (`enter_live_rows`), so padded rows execute zero
+    ///   wasted compute or KV/index/route writes.
+    /// - All `PeerExchange` / `ContextExchange` pushes and waits, drafter taps, LM head
+    ///   (including ML4 `cuda_logits_softcap_f32_async`), greedy selection (`ExactRowOutsideGraph`),
+    ///   onboarded `Whole`/`TP2` routed experts, and Spark/skip reductions run outside capture at
+    ///   exact `actual_rows`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_layers_local(&self, w: &Workspace<'_>, w1: Option<&Workspace<'_>>,
-        ranked: &[StepTables; 2], t: usize,
+        ranked: &[StepTables; 2], actual_rows: usize, bucket_rows: usize, bucketed: bool,
         experts: &mut Option<(&mut SparkLink<'_>, &tokio::runtime::Runtime)>,
         gather: bool, head: bool) -> Result<()> {
         let tables = &ranked[0];
-        let rows = Scalar::I32(t as i32);
+        let t = actual_rows;
+        let graph_rows = if bucketed { bucket_rows } else { t };
+        let exact_rows = Scalar::I32(t as i32);
+        let graph_scalar = Scalar::I32(graph_rows as i32);
         let layers = &self.weights.layers;
         let bytes = t * self.cfg.hidden * 2;
+        let header0 = if bucketed { Some(w.step_header_ptr()?) } else { None };
+        let header1 = match (bucketed, w1) {
+            (true, Some(w1)) => Some(w1.step_header_ptr()?),
+            _ => None,
+        };
 
-        // Single-GPU path: 100% rank-0 local; onboarded Whole MoE runs inside capture.
+        // Single-GPU path: 100% rank-0 local.
         let Some(w1) = w1 else {
-            let reduction = match (experts.as_mut(), &self.skip) {
-                (_, Some(_)) => None,
-                (Some((transport, _)), None) => {
+            let gather_in_graph = gather && (!bucketed || self.embedding.supports_live_gather());
+            if gather && !gather_in_graph && !layers.is_empty() {
+                // SAFETY: `ids` holds `t` token ids; `h` holds `t` rows on GPU 0's stream.
+                unsafe {
+                    self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, 1,
+                        std::ptr::null(), w.h.buffer.ptr, None,
+                        RankDevice { device: self.device, stream: self.stream })?;
+                }
+            }
+            let reduction = match (bucketed, experts.as_mut(), &self.skip) {
+                (true, _, _) | (_, _, Some(_)) => None,
+                (false, Some((transport, _)), None) => {
                     let waves = transport.exchange()?;
                     ensure!(waves.waves() == 1, "GLM decode graphs bake one return slot's planes");
                     Some(waves.reduction(0)?)
                 }
-                (None, None) => None,
+                (false, None, None) => None,
             };
             let mut previous = Previous::First;
             for index in 0..=layers.len() {
                 let layer = layers.get(index);
+                if bucketed {
+                    let Some(layer) = layer else {
+                        // ExactRowOutsideGraph: final norm, last tap, LM head (+ ML4 softcap),
+                        // and greedy selection run outside bucketed capture at exact `t` rows.
+                        let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
+                        self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
+                            ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
+                            ("weight", self.weights.norm.buffer.ptr), ("out", w.x.buffer.ptr)],
+                            &[exact_rows, Scalar::I32(deltas)])?;
+                        if let (Some(drafter), Some(prev)) = (&self.drafter, index.checked_sub(1)) {
+                            drafter.tap(prev, w.h.buffer.ptr, 0, t)?;
+                        }
+                        if head {
+                            self.launch_head(w, t, t)?;
+                            self.select_greedy(w, t)?;
+                        }
+                        break;
+                    };
+                    // `w.h` is overwritten in place by `post_norm`; on the ~5 drafter-tapped
+                    // layers, run the 1-node `input_norm` + exact-row tap eagerly, then capture
+                    // `attention + post_norm + ffn/moe_front` as `sub = 1` at `graph_rows`.
+                    let tapped_prev = index.checked_sub(1).is_some_and(|prev| {
+                        self.drafter.as_ref().is_some_and(|d| d.cfg.taps.contains(&prev))
+                    });
+                    if tapped_prev {
+                        let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
+                        self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
+                            ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
+                            ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
+                            &[exact_rows, Scalar::I32(deltas)])?;
+                        if let Some(drafter) = &self.drafter {
+                            drafter.tap(index - 1, w.h.buffer.ptr, 0, t)?;
+                        }
+                    }
+                    let sub = u8::from(tapped_prev);
+                    let key = Self::local_key(index, sub, graph_rows, tables,
+                        layer.full_indexer, previous, false);
+                    {
+                        let _range = crate::shared::probe::verify_timing::range(Some(self.library), || {
+                            if layer.dense { format!("L{index} attention+dense") }
+                            else if self.local_layer(index) { format!("L{index} attention+local_moe") }
+                            else { format!("L{index} attention+router") }
+                        });
+                        self.replay_on(0, key, || {
+                            let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
+                            if !tapped_prev {
+                                if index == 0 && gather_in_graph {
+                                    // SAFETY: `ids` holds `t` ids, `h` holds `graph_rows` rows, and
+                                    // `header0` points to GPU 0's `DecodeStepHeader.live_rows`.
+                                    unsafe {
+                                        self.embedding.gather_live(w.ids.buffer.ptr, std::ptr::null(),
+                                            graph_rows, 1, std::ptr::null(), w.h.buffer.ptr,
+                                            header0.context("bucketed gather live_rows_ptr")?,
+                                            RankDevice { device: self.device, stream: self.stream })?;
+                                    }
+                                }
+                                let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
+                                self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
+                                    ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
+                                    ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
+                                    &[graph_scalar, Scalar::I32(deltas)])?;
+                            }
+                            self.attention_unit(0, w, index, layer, graph_scalar, "m64", ranked, 0)?;
+                            self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
+                                ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
+                                ("weight", layer.ptr("post_norm")?), ("out", w.x.buffer.ptr)],
+                                &[graph_scalar, Scalar::I32(1)])?;
+                            if layer.dense {
+                                self.ffn(w, layer, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, graph_scalar)
+                            } else {
+                                self.moe_front(index, w, layer, graph_rows)
+                            }
+                        })?;
+                    }
+                    previous = if layer.dense {
+                        Previous::Delta
+                    } else if self.local_layer(index) {
+                        // Whole routed experts run outside bucketed capture at exact `t` rows.
+                        self.whole_ffn_local(index, w, t, "m64")?;
+                        Previous::Delta
+                    } else if self.skip.is_some() {
+                        let ranks = self.moe_skip(w, index, layer, t, "m64")?;
+                        self.reduce(self.skip.as_ref().context("skip intake")?.pointers(), w, ranks, t)?;
+                        Previous::Delta
+                    } else {
+                        let _range = crate::shared::probe::verify_timing::range(Some(self.library),
+                            || format!("L{index} experts exchange {t}/{t}"));
+                        let (transport, _) = experts.as_mut()
+                            .with_context(|| format!("layer {index} is an MoE layer; pass Spark peers for its routed experts"))?;
+                        let waves = transport.exchange()?;
+                        let wave_slot = self.moe_exchange(w, index, layer, t, "m64", true, waves)?;
+                        // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
+                        unsafe {
+                            waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
+                                w.delta.buffer.ptr.cast(), t, self.stream)?;
+                        }
+                        Previous::Delta
+                    };
+                    crate::shared::console::layer_mark(index);
+                    continue;
+                }
                 let segment = || -> Result<()> {
-                    if index == 0 && gather {
+                    if index == 0 && gather_in_graph {
                         // SAFETY: the step's ids are in `ids` before replay; `h` holds its rows.
                         unsafe {
                             self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, 1,
@@ -153,7 +279,7 @@ impl<'a> GlmEngine<'a> {
                     self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
                         ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
                         ("weight", weight), ("out", w.x.buffer.ptr)],
-                        &[rows, Scalar::I32(deltas)])?;
+                        &[exact_rows, Scalar::I32(deltas)])?;
                     if let (Some(drafter), Some(prev)) = (&self.drafter, index.checked_sub(1)) {
                         drafter.tap(prev, w.h.buffer.ptr, 0, t)?;
                     }
@@ -164,13 +290,13 @@ impl<'a> GlmEngine<'a> {
                         }
                         return Ok(());
                     };
-                    self.attention_unit(0, w, index, layer, rows, "m64", ranked, 0)?;
+                    self.attention_unit(0, w, index, layer, exact_rows, "m64", ranked, 0)?;
                     self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
                         ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
                         ("weight", layer.ptr("post_norm")?), ("out", w.x.buffer.ptr)],
-                        &[rows, Scalar::I32(1)])?;
+                        &[exact_rows, Scalar::I32(1)])?;
                     if layer.dense {
-                        self.ffn(w, layer, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, rows)
+                        self.ffn(w, layer, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, exact_rows)
                     } else if self.local_layer(index) {
                         self.moe_front(index, w, layer, t)?;
                         self.whole_ffn_local(index, w, t, "m64")
@@ -229,7 +355,7 @@ impl<'a> GlmEngine<'a> {
                 }
             }
             exchange.push_to(0, DIRECT, w.h.buffer.ptr, w1.h.buffer.ptr, bytes)?;
-            self.local_stage_rank1_attention(0, Previous::First, w1, ranked, t, rows)?;
+            self.local_stage_rank1_attention(0, Previous::First, w1, ranked, t, graph_rows, header1)?;
         }
 
         let mut prev_r0 = Previous::First;
@@ -244,30 +370,41 @@ impl<'a> GlmEngine<'a> {
             if let Some(before) = index.checked_sub(1) {
                 exchange.wait(0, slot(before, true, 0))?;
             }
-            let key0 = Self::local_key(index, 0, t, tables, layer0.full_indexer, prev_r0, false);
+            let key0 = Self::local_key(index, 0, graph_rows, tables, layer0.full_indexer, prev_r0, false);
             self.replay_on(0, key0, || {
+                let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                 if index == 0 {
-                    self.norm_full(0, w, layer0.ptr("input_norm")?, 0, rows,
+                    self.norm_full(0, w, layer0.ptr("input_norm")?, 0, graph_scalar,
                         w.delta.buffer.ptr, w.delta.buffer.ptr)?;
                 } else {
                     let before = index - 1;
                     if self.tp2_layer(before) {
-                        self.tp2_norm(0, w, layer0.ptr("input_norm")?, before, 0, rows)?;
+                        self.tp2_norm(0, w, layer0.ptr("input_norm")?, before, 0, graph_scalar)?;
                     } else {
                         let prev_ffn = slot(before, true, 0);
                         self.ffn_norm(0, before, 0, w, &layers[before], layer0.ptr("input_norm")?,
-                            rows, w.delta.buffer.ptr, self.recv(0, prev_ffn)?)?;
+                            graph_scalar, w.delta.buffer.ptr, self.recv(0, prev_ffn)?)?;
                     }
-                    if let Some(drafter) = &self.drafter {
-                        drafter.tap(before, w.h.buffer.ptr, 0, t)?;
+                    if !bucketed {
+                        if let Some(drafter) = &self.drafter {
+                            drafter.tap(before, w.h.buffer.ptr, 0, t)?;
+                        }
                     }
                 }
                 if is_context {
-                    self.context_local_produce_score(0, w, index, layer0, rows, t, tables)
+                    self.context_local_produce_score(0, w, index, layer0, graph_scalar, graph_rows, tables)
                 } else {
-                    self.attention_unit(0, w, index, layer0, rows, "m64", ranked, 0)
+                    self.attention_unit(0, w, index, layer0, graph_scalar, "m64", ranked, 0)
                 }
             })?;
+            // Under bucketed capture (`ExactRowOutsideGraph`), `sub = 0` never modifies `w.h`
+            // after `input_norm`, so tapping `w.h` right after `sub = 0` at exact `t` rows is
+            // bit-identical and avoids splitting the segment.
+            if bucketed {
+                if let (Some(drafter), Some(before)) = (&self.drafter, index.checked_sub(1)) {
+                    drafter.tap(before, w.h.buffer.ptr, 0, t)?;
+                }
+            }
 
             // 2. Finish attention exchange (Rank 1 already pushed query/candidates or `o`).
             if is_context {
@@ -278,31 +415,33 @@ impl<'a> GlmEngine<'a> {
 
                     let (ps1, pi1) = self.context_local_wait_candidates(1, cslot)?;
                     let aq1 = self.context_local_wait_query(1, cslot)?;
-                    let key1 = Self::local_key(index, 1, t, &ranked[1], true, Previous::First, false);
+                    let key1 = Self::local_key(index, 1, graph_rows, &ranked[1], true, Previous::First, false);
                     self.replay_on(1, key1, || {
-                        self.context_local_merge_and_partials(1, w1, index, rows, t, &ranked[1], ps1, pi1, aq1)
+                        let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
+                        self.context_local_merge_and_partials(1, w1, index, graph_scalar, graph_rows, &ranked[1], ps1, pi1, aq1)
                     })?;
                     self.context_local_push_partial(1, cslot, t)?;
 
                     let (ps0, pi0) = self.context_local_wait_candidates(0, cslot)?;
                     let aq0 = self.context_local_wait_query(0, cslot)?;
-                    let key0 = Self::local_key(index, 1, t, tables, true, Previous::First, false);
+                    let key0 = Self::local_key(index, 1, graph_rows, tables, true, Previous::First, false);
                     self.replay_on(0, key0, || {
-                        self.context_local_merge_and_partials(0, w, index, rows, t, tables, ps0, pi0, aq0)
+                        let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
+                        self.context_local_merge_and_partials(0, w, index, graph_scalar, graph_rows, tables, ps0, pi0, aq0)
                     })?;
                     self.context_local_push_partial(0, cslot, t)?;
                 } else {
                     // Shared-indexer layer: overlap peer partial P2P with own partial compute
-                    // (two kernels total, avoids <=2-node GRAPH_TOO_SMALL).
+                    // (two kernels total, avoids <=2-node GRAPH_TOO_SMALL; runs eagerly at exact `t`).
                     let aq1 = self.context_local_wait_query(1, cslot)?;
-                    self.context_local_partial(1, w1, index, rows, t, aq1, 0)?;
+                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 0)?;
                     self.context_local_push_partial(1, cslot, t)?;
-                    self.context_local_partial(1, w1, index, rows, t, aq1, 1)?;
+                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 1)?;
 
                     let aq0 = self.context_local_wait_query(0, cslot)?;
-                    self.context_local_partial(0, w, index, rows, t, aq0, 1)?;
+                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 1)?;
                     self.context_local_push_partial(0, cslot, t)?;
-                    self.context_local_partial(0, w, index, rows, t, aq0, 0)?;
+                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 0)?;
                 }
 
                 // Multi-kernel o_proj (K6/K8/native) exceeds 2 nodes and captures cleanly.
@@ -311,23 +450,25 @@ impl<'a> GlmEngine<'a> {
                     || !layer0.native_projections.is_empty();
                 let recv1 = self.context_local_wait_partial(1, cslot)?;
                 if graph_combine {
-                    let key1 = Self::local_key(index, 2, t, &ranked[1], false, Previous::First, false);
+                    let key1 = Self::local_key(index, 2, graph_rows, &ranked[1], false, Previous::First, false);
                     self.replay_on(1, key1, || {
-                        self.context_local_combine_out(1, w1, layer1, rows, t, recv1)
+                        let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
+                        self.context_local_combine_out(1, w1, layer1, graph_scalar, graph_rows, recv1)
                     })?;
                 } else {
-                    self.context_local_combine_out(1, w1, layer1, rows, t, recv1)?;
+                    self.context_local_combine_out(1, w1, layer1, exact_rows, t, recv1)?;
                 }
                 self.publish_projection(1, index, 0, w1, layer1, "o", t)?;
 
                 let recv0 = self.context_local_wait_partial(0, cslot)?;
                 if graph_combine {
-                    let key0 = Self::local_key(index, 2, t, tables, false, Previous::First, false);
+                    let key0 = Self::local_key(index, 2, graph_rows, tables, false, Previous::First, false);
                     self.replay_on(0, key0, || {
-                        self.context_local_combine_out(0, w, layer0, rows, t, recv0)
+                        let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
+                        self.context_local_combine_out(0, w, layer0, graph_scalar, graph_rows, recv0)
                     })?;
                 } else {
-                    self.context_local_combine_out(0, w, layer0, rows, t, recv0)?;
+                    self.context_local_combine_out(0, w, layer0, exact_rows, t, recv0)?;
                 }
                 self.publish_projection(0, index, 0, w, layer0, "o", t)?;
             } else {
@@ -337,20 +478,22 @@ impl<'a> GlmEngine<'a> {
             // 3. Post-attention + FFN + FFN pushes (Rank 1 first so GPU 1 stays ahead of GPU 0).
             if layer0.dense {
                 exchange.wait(1, att_slot)?;
-                let key1 = Self::local_key(index, 3, t, &ranked[1], false, Previous::First, false);
+                let key1 = Self::local_key(index, 3, graph_rows, &ranked[1], false, Previous::First, false);
                 self.replay_on(1, key1, || {
+                    let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
-                        rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.ffn_on(1, w1, layer1, self.cfg.dense_intermediate, "m64", w1.delta.buffer.ptr, rows)
+                        graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
+                    self.ffn_on(1, w1, layer1, self.cfg.dense_intermediate, "m64", w1.delta.buffer.ptr, graph_scalar)
                 })?;
                 self.publish_projection(1, index, 0, w1, layer1, "down", t)?;
 
                 exchange.wait(0, att_slot)?;
-                let key0 = Self::local_key(index, 3, t, tables, false, Previous::First, false);
+                let key0 = Self::local_key(index, 3, graph_rows, tables, false, Previous::First, false);
                 self.replay_on(0, key0, || {
+                    let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
-                        rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.ffn(w, layer0, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, rows)
+                        graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
+                    self.ffn(w, layer0, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, graph_scalar)
                 })?;
                 if !last {
                     self.publish_projection(0, index, 0, w, layer0, "down", t)?;
@@ -358,48 +501,63 @@ impl<'a> GlmEngine<'a> {
             } else if self.tp2_layer(index) && self.tp2_routes_replicated() {
                 let pair = self.tp2.as_ref().context("TP2 experts")?;
                 exchange.wait(1, att_slot)?;
-                let key1 = Self::local_key(index, 3, t, &ranked[1], false, Previous::First, false);
+                let key1 = Self::local_key(index, 3, graph_rows, &ranked[1], false, Previous::First, false);
                 self.replay_on(1, key1, || {
+                    let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
-                        rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.shared_on_local(1, index, w1, layer1, rows, "m64")?;
-                    self.moe_front_on(1, index, w1, layer1, t)?;
-                    self.tp2_rank_local(pair, 1, index, 0, w1, t)
+                        graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
+                    self.shared_on_local(1, index, w1, layer1, graph_scalar, "m64")?;
+                    self.moe_front_on(1, index, w1, layer1, graph_rows)?;
+                    if !bucketed {
+                        self.tp2_rank_local(pair, 1, index, 0, w1, t)?;
+                    }
+                    Ok(())
                 })?;
+                if bucketed {
+                    self.tp2_rank_local(pair, 1, index, 0, w1, t)?;
+                }
                 self.tp2_publish(pair, 1, index, 0, w1, t)?;
 
                 exchange.wait(0, att_slot)?;
-                let key0 = Self::local_key(index, 3, t, tables, false, Previous::First, false);
+                let key0 = Self::local_key(index, 3, graph_rows, tables, false, Previous::First, false);
                 self.replay_on(0, key0, || {
+                    let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
-                        rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.moe_front_on(0, index, w, layer0, t)?;
-                    self.shared_on_local(0, index, w, layer0, rows, "m64")?;
-                    self.tp2_rank_local(pair, 0, index, 0, w, t)
+                        graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
+                    self.moe_front_on(0, index, w, layer0, graph_rows)?;
+                    self.shared_on_local(0, index, w, layer0, graph_scalar, "m64")?;
+                    if !bucketed {
+                        self.tp2_rank_local(pair, 0, index, 0, w, t)?;
+                    }
+                    Ok(())
                 })?;
+                if bucketed {
+                    self.tp2_rank_local(pair, 0, index, 0, w, t)?;
+                }
                 if !last {
                     self.tp2_publish(pair, 0, index, 0, w, t)?;
                 }
             } else if self.tp2_layer(index) {
-                // Broadcast-route or route-checking TP2 fallback (eager).
+                // Broadcast-route or route-checking TP2 fallback (eager at exact `t` rows).
                 exchange.wait(0, att_slot)?;
                 exchange.wait(1, att_slot)?;
                 self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
-                    rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
+                    exact_rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
                 self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
-                    rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
+                    exact_rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
                 self.moe_front(index, w, layer0, t)?;
-                self.shared_on(1, index, w1, layer1, rows, "m64")?;
+                self.shared_on(1, index, w1, layer1, exact_rows, "m64")?;
                 self.tp2_pair(index, 0, w, w1, t, "m64")?;
             } else {
                 // Spark or skip MoE: Rank 1 finishes shared FFN & pushes immediately,
                 // while Rank 0 runs router + Spark exchange + reduction.
                 exchange.wait(1, att_slot)?;
-                let key1 = Self::local_key(index, 3, t, &ranked[1], false, Previous::First, false);
+                let key1 = Self::local_key(index, 3, graph_rows, &ranked[1], false, Previous::First, false);
                 self.replay_on(1, key1, || {
+                    let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
-                        rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.shared_on_local(1, index, w1, layer1, rows, "m64")
+                        graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
+                    self.shared_on_local(1, index, w1, layer1, graph_scalar, "m64")
                 })?;
                 exchange.push(1, ffn_slot, w1.shared.buffer.ptr, bytes)?;
                 if !last {
@@ -409,11 +567,12 @@ impl<'a> GlmEngine<'a> {
                 }
 
                 exchange.wait(0, att_slot)?;
-                let key0 = Self::local_key(index, 3, t, tables, false, Previous::First, false);
+                let key0 = Self::local_key(index, 3, graph_rows, tables, false, Previous::First, false);
                 self.replay_on(0, key0, || {
+                    let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
-                        rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.moe_front(index, w, layer0, t)
+                        graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
+                    self.moe_front(index, w, layer0, graph_rows)
                 })?;
                 if self.skip.is_some() {
                     let ranks = self.moe_skip(w, index, layer0, t, "m64")?;
@@ -443,7 +602,7 @@ impl<'a> GlmEngine<'a> {
                 Previous::Planes(0)
             };
             if !last {
-                self.local_stage_rank1_attention(index + 1, next_prev, w1, ranked, t, rows)?;
+                self.local_stage_rank1_attention(index + 1, next_prev, w1, ranked, t, graph_rows, header1)?;
             }
             prev_r0 = next_prev;
             crate::shared::console::layer_mark(index);
@@ -457,17 +616,17 @@ impl<'a> GlmEngine<'a> {
         let tail_segment = || -> Result<()> {
             if let Some(last) = layers.len().checked_sub(1) {
                 if self.tp2_layer(last) {
-                    self.tp2_norm(0, w, self.weights.norm.buffer.ptr, last, 0, rows)?;
+                    self.tp2_norm(0, w, self.weights.norm.buffer.ptr, last, 0, exact_rows)?;
                 } else {
                     let last_ffn = slot(last, true, 0);
                     self.ffn_norm(0, last, 0, w, &layers[last], self.weights.norm.buffer.ptr,
-                        rows, w.delta.buffer.ptr, self.recv(0, last_ffn)?)?;
+                        exact_rows, w.delta.buffer.ptr, self.recv(0, last_ffn)?)?;
                 }
                 if let Some(drafter) = &self.drafter {
                     drafter.tap(last, w.h.buffer.ptr, 0, t)?;
                 }
             } else {
-                self.norm_full(0, w, self.weights.norm.buffer.ptr, 0, rows,
+                self.norm_full(0, w, self.weights.norm.buffer.ptr, 0, exact_rows,
                     w.delta.buffer.ptr, w.delta.buffer.ptr)?;
             }
             if head {
@@ -476,7 +635,9 @@ impl<'a> GlmEngine<'a> {
             }
             Ok(())
         };
-        if !head {
+        // Under bucketed capture (`ExactRowOutsideGraph`), final norm + tap + LM head (+ ML4
+        // softcap) + greedy selection always run outside capture at exact `t` rows.
+        if bucketed || !head {
             tail_segment()?;
         } else {
             self.replay_on(0, tail_key, tail_segment)?;

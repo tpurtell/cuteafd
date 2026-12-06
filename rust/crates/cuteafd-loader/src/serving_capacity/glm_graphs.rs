@@ -1,11 +1,35 @@
-//! GLM 5.3 / Mistral Large 4 exact-row rank-local decode graph geometry and W1 admission.
+//! GLM 5.3 / Mistral Large 4 rank-local decode graph geometry and W1 admission
+//! (exact-row and zero-waste `*d_live_rows` bucketed decode graphs, #300 / #315).
 //!
-//! Every decode/verify graph segment is rank-local (`Scope::Local`, `spans_devices = false`)
-//! and keyed by exact live rows `1..=64` (no row bucketing, no rank-local startup prewarm).
+//! Every decode/verify graph segment is rank-local (`Scope::Local`, `spans_devices = false`),
+//! keyed either by exact live rows `1..=64` (`--decode-graph-buckets off` or fallback) or by
+//! the shared zero-waste bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (`--decode-graph-buckets auto|on`)
+//! with no rank-local startup prewarm.
 //! Reserves are sized through the shared `graph_reserve::resolve_working_set` rule from
-//! measured C1 `(w1, step_growth, capture_growth)` inputs.
+//! measured C1 `(w1, step_growth, capture_growth)` inputs (retained as a conservative ceiling
+//! for bucketed graphs until post-qualification bucketed census).
 use crate::families::glm5::GlmVariant;
 use crate::placement::graph_reserve::WorkingSet;
+
+/// Rows of the GLM 5.3 / Mistral Large 4 decode-route programs (`_m64`).
+pub const DECODE_ROWS: usize = 64;
+
+/// Shared zero-waste `*d_live_rows` bucket ladder (`[1, 4, 8, 16, 32, 48, 64]`),
+/// re-exported from `decode_graph_buckets` so loader admission and daemon capture
+/// share one source of truth.
+pub use super::decode_graph_buckets::{
+    ZERO_WASTE_ROW_BUCKETS, zero_waste_row_bucket, zero_waste_row_buckets,
+};
+
+/// Canonical zero-waste bucket row count for a GLM 5.3 / Mistral Large 4 decode/verify step.
+pub fn glm_decode_row_bucket(rows: usize, max_rows: usize) -> usize {
+    zero_waste_row_bucket(rows, max_rows)
+}
+
+/// Canonical zero-waste bucket ladder for a GLM 5.3 / Mistral Large 4 decode workspace.
+pub fn glm_bucket_row_ladder(max_rows: usize) -> &'static [usize] {
+    zero_waste_row_buckets(max_rows)
+}
 
 /// Which checkpoint family's working-set reserve a glm5-engine layout uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,5 +201,34 @@ mod tests {
         let long = GlmGraphKey { table_width: 1024, table_stride: 1024, ..base };
         assert_eq!(base.normalized(false), long.normalized(false));
         assert_ne!(base.normalized(true), long.normalized(true));
+    }
+
+    #[test]
+    fn zero_waste_bucket_ladder_covers_all_decode_rows_without_narrowing() {
+        assert_eq!(glm_bucket_row_ladder(DECODE_ROWS), &ZERO_WASTE_ROW_BUCKETS);
+        assert_eq!(ZERO_WASTE_ROW_BUCKETS, [1, 4, 8, 16, 32, 48, 64]);
+        let mut unique = std::collections::BTreeSet::new();
+        for live in 1..=DECODE_ROWS {
+            let bucket = glm_decode_row_bucket(live, DECODE_ROWS);
+            assert!(bucket >= live && bucket <= DECODE_ROWS, "live={live} -> bucket={bucket}");
+            assert!(ZERO_WASTE_ROW_BUCKETS.contains(&bucket), "bucket={bucket} not in ladder");
+            assert_eq!(glm_decode_row_bucket(bucket, DECODE_ROWS), bucket);
+            unique.insert(bucket);
+        }
+        assert_eq!(unique.len(), ZERO_WASTE_ROW_BUCKETS.len());
+        // Distinct live row counts within one bucket share one graph key.
+        let key = |live: usize| GlmGraphKey {
+            layer: 7,
+            sub: 0,
+            rows: glm_decode_row_bucket(live, DECODE_ROWS),
+            table_width: 64,
+            table_stride: 64,
+            previous: GlmGraphPrevious::Delta,
+            head: false,
+        };
+        assert_eq!(key(2), key(3));
+        assert_eq!(key(3), key(4));
+        assert_ne!(key(4), key(5));
+        assert_eq!(key(49), key(64));
     }
 }

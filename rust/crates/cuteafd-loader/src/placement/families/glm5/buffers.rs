@@ -324,6 +324,16 @@ impl Builder {
                 Category::Workspace,
             )?;
         }
+        if decode {
+            // Shared 16-byte `DecodeStepHeader` (`live_rows`, `bucket_rows`, `flags`, `reserved`),
+            // floored at 256 B on both decode ranks.
+            self.fixed(
+                &format!("{name}.step_header"),
+                FLOOR,
+                lifetime,
+                Category::Workspace,
+            )?;
+        }
         let tables = floored(
             mul(table_stride, if decode { shape.rows } else { 1 })?,
             self.maximum,
@@ -377,6 +387,14 @@ impl Builder {
                 Category::Staging,
                 None,
             )?;
+            if decode {
+                self.fixed(
+                    &format!("{name}.upload.{slot}.step_header"),
+                    FLOOR,
+                    lifetime,
+                    Category::Staging,
+                )?;
+            }
             self.location = location;
         }
         Ok(())

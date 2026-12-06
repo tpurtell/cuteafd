@@ -404,15 +404,18 @@ impl<'a> GlmEngine<'a> {
         } else {
             (received, local)
         };
+        let live_ptr = self.active_live_rows(rank);
         self.on(rank, || {
             // SAFETY: FFN wait precedes the rank-ordered sum into disjoint delta storage.
+            // When `live_ptr` is non-null it points to this rank's persistent `DecodeStepHeader.live_rows`.
             unsafe {
-                pair.combine.sum(
+                pair.combine.sum_live(
                     rank0,
                     rank1,
                     w.delta.buffer.ptr.cast(),
                     rows_count as usize,
                     self.cfg.hidden,
+                    live_ptr,
                     self.stream_of(rank),
                 )
             }

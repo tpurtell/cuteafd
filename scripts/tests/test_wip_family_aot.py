@@ -675,13 +675,23 @@ def test_ml4_engine_program_names_are_exported_stems():
     share; RoPE stems carry no tag, NoPE ones ``_nope``)."""
     import re
     exporter = (ROOT / 'python/tools/aot/export_b12x_dsv4_aot.py').read_text()
+    live_exporter = (ROOT / 'python/tools/aot/live_programs/ml4.py').read_text()
     exported = set()
-    for function, family in (('ml4_programs', 'ml4'), ('ml4_head_split_programs', 'ml42')):
-        body = exporter.split(f'def {function}(')[1].split('\ndef ')[0]
-        for stem in re.findall(r'\(f?"([a-z0-9_{}]+)", "', body):
+    for source, function, family in (
+        (exporter, 'ml4_programs', 'ml4'),
+        (exporter, 'ml4_head_split_programs', 'ml42'),
+        (exporter, 'ml4_context_split_programs', 'ml4'),
+        (live_exporter, 'ml4_live_decode_programs', 'ml4'),
+        (live_exporter, 'ml4_head_split_live_programs', 'ml42'),
+        (live_exporter, 'ml4_context_split_live_programs', 'ml4'),
+    ):
+        body = source.split(f'def {function}(')[1].split('\ndef ')[0]
+        for stem in re.findall(r'\(\s*f?"([a-z0-9_{}]+)",\s*"', body):
             names = {stem}
             for field, values in (('{tag}', ('', '_nope')), ('{mode}', ('decode', 'prefill')),
-                                  ('{rows}', ('64', '4096')), ('{inter}', ('6144', '12288', '3072'))):
+                                  ('{rows}', ('64', '4096')), ('{decode_rows}', ('64',)), ('{r}', ('64',)),
+                                  ('{inter}', ('24576', '6144', '12288', '3072')),
+                                  ('{begin}', ('0', '32')), ('{splits}', ('1', '4', '8', '11', '32'))):
                 names = {n.replace(field, v) for n in names for v in values} if field in stem else names
             exported |= {f'{family}_{n}' for n in names}
     engine = ''.join((ROOT / p).read_text() for p in (

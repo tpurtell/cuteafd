@@ -221,7 +221,7 @@ fn variant_inventory<'n>(family: &str, names: impl IntoIterator<Item = &'n str>)
 pub(super) fn sequence_tables(placement: &GlmPlacement, start: usize, rows: usize, topk: usize) -> Result<StepTables> {
     let used = (start + rows).div_ceil(PAGE_ROWS);
     ensure!(used <= placement.pages.len(), "prefill past sequence pages");
-    Ok(StepTables { segments: Vec::new(), decode: false,
+    Ok(StepTables { segments: Vec::new(), decode: false, spec: false,
         positions: (start..start + rows).map(|p| p as i64).collect(),
         slots: (start..start + rows).map(|p| placement.slot(p)).collect::<Result<_>>()?,
         page_table: placement.table(used).collect(), table_width: used, table_stride: 0,
