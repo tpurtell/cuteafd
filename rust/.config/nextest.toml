@@ -1,3 +1,15 @@
+# Memory-heavy CPU tests run one at a time, so a regression costs one test's
+# footprint, never a multiple of it (four 28 GiB Ergo dry-run ranks once OOM-killed
+# raptor). Serve dry runs spawn a coordinator and expertd ranks over the CPU fixture
+# (3-6 GiB per test); the MiMo audio push test mounts real host weights (~7-8 GiB).
+# Default-profile overrides apply to every profile, the cpu-gate ones included.
+[test-groups]
+memory-heavy = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/::dry_run_tests::/) | test(=shared::vision::push::tests::mimo_fp32_audio_plan_pushes_codebooks_and_widens_bounded_matrices)'
+test-group = 'memory-heavy'
+
 [profile.cpu-gate]
 retries = 0
 fail-fast = false
