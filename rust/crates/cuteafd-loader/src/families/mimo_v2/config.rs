@@ -43,6 +43,7 @@ impl MimoKvFormats {
     /// export, when selected, must match the exact record and attention role
     /// rather than loading every P3-C variant.
     pub fn program_enabled(self, name: &str) -> bool {
+        let name = name.strip_suffix("_live").unwrap_or(name);
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
         let Some((_, stem)) = name.split_once('_') else { return false };
         match cuteafd_core::coordinator_programs::mimo_staged_kv_record(stem) {
