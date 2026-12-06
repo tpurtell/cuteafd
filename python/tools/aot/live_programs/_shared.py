@@ -115,7 +115,7 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> Wor
                 partial(compile_native_fp8_projection_live, n, k, rows, output))
     if op == "bf16_projection" and family == "draft_bf16":
         match = DRAFT_BF16_SUFFIX.fullmatch(suffix)
-        if match is None:  # _static schedules have no live route
+        if match is None:  # _static schedules: a family namespace twins its own (live_programs.ergo)
             return None
         k, n = int(match.group(1)), int(match.group(2))
         output = "f32" if match.group(3) else "bf16"
