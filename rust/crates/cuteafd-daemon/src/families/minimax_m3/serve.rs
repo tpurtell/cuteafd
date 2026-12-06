@@ -11,6 +11,11 @@ pub(crate) struct ServeArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode graph buckets (`DECODE_GRAPH_BUCKETS`): `on` keys
+    /// the decode sections on the shared ladder with `*_live` kernels, failing closed when any
+    /// is missing; `auto` keeps the padded ladder until MiniMax qualifies (#321).
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Target MSA cache record in the native K and V planes.
     #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = super::parse_target_kv)]
     pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
@@ -161,7 +166,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 sequences: concurrency as u64, context_tokens: worker_args.max_context.unwrap_or(0) as u64,
                 pool_tokens: worker_args.pool_tokens.filter(|&tokens| tokens > 0),
                 onboard: worker_args.rtx_expert_layers.resolve(cfg.moe.iter().filter(|&&moe| moe).count()),
-                prefix: &worker_args.prefix, decode_graphs: worker_args.decode_graphs, expert_usage: worker_args.expert_usage,
+                prefix: &worker_args.prefix, decode_graphs: worker_args.decode_graphs,
+                decode_graph_buckets: worker_args.decode_graph_buckets, expert_usage: worker_args.expert_usage,
                 usage_reader: worker_args.expert_usage_reader.clone(),
                 resident_weights: crate::shared::memory::budget::resident_weight_limit(),
                 draft: worker_args.dspark, draft_kv_cache: worker_args.draft_kv_cache })?;

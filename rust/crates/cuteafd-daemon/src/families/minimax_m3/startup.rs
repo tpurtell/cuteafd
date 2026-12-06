@@ -38,6 +38,7 @@ pub(crate) struct Options<'a> {
     pub onboard: Onboard,
     pub prefix: &'a PrefixArgs,
     pub decode_graphs: bool,
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     pub expert_usage: bool,
     pub usage_reader: Reader,
     pub resident_weights: ResidentWeights,
@@ -313,6 +314,8 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
         dispatchers.push(Dispatcher::spark(link, wire)?);
     }
     let execution = ServingPrefill::new(cfg, dispatchers, bindings, 1)?;
+    // Resolve the bucket switch before any bank captures (`live_rows::resolve`).
+    owners.configure_buckets(options.decode_graph_buckets, options.decode_graphs)?;
     let prewarm = crate::shared::memory::load_timing::Split::start();
     if inputs.graph_reserve.iter().any(|&bytes| bytes > 0) { owners.prewarm(cfg)?; }
     prewarm.log("MiniMax graph prewarm");
