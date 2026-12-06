@@ -27,7 +27,8 @@ use crate::shared::decode_graph::device::{
     observe_completed_cycle_diagnostic, observe_seed_diagnostic,
 };
 use crate::shared::decode_graph::observer::{
-    resolve_cuda_device_uuid, DiagnosticObserver, ObserverConfig, ObserverStats,
+    resolve_cuda_device_uuid, CompletedCycleObservation, DiagnosticObserver, ObserverConfig,
+    ObserverStats,
 };
 
 pub(crate) const SHORT_PREFILL_TOKENS: usize = 32;
@@ -539,6 +540,123 @@ fn new_session_id() -> String {
     format!("qwen4-moe-census-pid{}-{millis}", std::process::id())
 }
 
+/// Guard owning an attached `DiagnosticObserver` for one census session.
+/// Guarantees that the observer is detached once on every exit path (normal
+/// completion, body error, summary serialization/write failure, or stack unwind
+/// after a panic) and that a single terminal JSONL record (`"summary"` or
+/// `"failure"`) is emitted whenever the underlying writer is still writable.
+struct CensusObserverSession {
+    device_id: i32,
+    trial_cap_bytes: u64,
+    detached: Option<DiagnosticObserver>,
+    terminal_written: bool,
+}
+
+impl CensusObserverSession {
+    fn attach(device_id: i32, trial_cap_bytes: u64, observer: DiagnosticObserver) -> Result<Self> {
+        attach_diagnostic_observer(device_id, observer)?;
+        Ok(Self {
+            device_id,
+            trial_cap_bytes,
+            detached: None,
+            terminal_written: false,
+        })
+    }
+
+    fn write_failure(detached: &mut DiagnosticObserver, trial_cap_bytes: u64, error_msg: String) {
+        let _ = detached.write_terminal_json(
+            "failure",
+            serde_json::json!({
+                "status": "failed",
+                "error": error_msg,
+                "trial_cap_bytes": trial_cap_bytes,
+                "largest_isolated_single_capture_growth_bytes": serde_json::Value::Null,
+                "observer": detached.stats(),
+            }),
+        );
+    }
+
+    fn emit_failure(&mut self, error_msg: String) {
+        if self.terminal_written {
+            return;
+        }
+        self.terminal_written = true;
+        if let Some(obs) = self.detached.as_mut() {
+            Self::write_failure(obs, self.trial_cap_bytes, error_msg);
+        }
+    }
+
+    /// Detach the diagnostic observer once and write either the terminal
+    /// `"summary"` record (on success) or the terminal `"failure"` record (on
+    /// body error or summary construction/serialization error).
+    fn finish<T, F>(mut self, body_result: Result<T>, build_summary: F) -> Result<GraphCensusSummary>
+    where
+        F: FnOnce(T, ObserverStats) -> Result<GraphCensusSummary>,
+    {
+        self.detached = detach_diagnostic_observer(self.device_id);
+        match body_result {
+            Ok(body) => {
+                let Some(stats) = self.detached.as_ref().map(DiagnosticObserver::stats) else {
+                    self.terminal_written = true;
+                    anyhow::bail!("Qwen4 MoE diagnostic observer disappeared before summary");
+                };
+                match build_summary(body, stats).and_then(|summary| {
+                    let value = serde_json::to_value(&summary)?;
+                    let line = serde_json::to_string(&summary)?;
+                    Ok((summary, value, line))
+                }) {
+                    Ok((summary, value, line)) => {
+                        self.terminal_written = true;
+                        let obs = self
+                            .detached
+                            .as_mut()
+                            .expect("detached observer verified present above");
+                        obs.write_terminal_json("summary", value)?;
+                        println!("qwen4_moe graph census summary: {line}");
+                        Ok(summary)
+                    }
+                    Err(error) => {
+                        self.emit_failure(format!("{error:#}"));
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => {
+                self.emit_failure(format!("{error:#}"));
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for CensusObserverSession {
+    fn drop(&mut self) {
+        if !self.terminal_written {
+            let obs = self
+                .detached
+                .take()
+                .or_else(|| detach_diagnostic_observer(self.device_id));
+            if let Some(mut obs) = obs {
+                let error_msg = if std::thread::panicking() {
+                    "Qwen4 MoE graph census panicked before completion".to_owned()
+                } else {
+                    "Qwen4 MoE graph census exited unexpectedly before completion".to_owned()
+                };
+                Self::write_failure(&mut obs, self.trial_cap_bytes, error_msg);
+            }
+            self.terminal_written = true;
+        }
+    }
+}
+
+struct CensusRunMetrics {
+    w1_base_hw: u64,
+    w1_full_hw: u64,
+    w1_max_step: u64,
+    cases_completed: usize,
+    last_obs: CompletedCycleObservation,
+}
+
 /// Execute the deterministic ordered graph-census golden diagnostic on a live
 /// 1-RTX `Qwen4Engine` admitted through `QwenMoe::with_golden_graph_census_trial_cap`.
 pub(crate) fn run(
@@ -597,9 +715,9 @@ pub(crate) fn run(
         },
         &request.jsonl_path,
     )?;
-    attach_diagnostic_observer(device_id, observer)?;
+    let session = CensusObserverSession::attach(device_id, request.trial_cap_bytes, observer)?;
 
-    let body_result: Result<GraphCensusSummary> = (|| {
+    let body_result: Result<CensusRunMetrics> = (|| {
         engine.warm_decode_graphs(engine.slots, false)?;
         let seed_obs = observe_seed_diagnostic(engine.library, device_id)?;
         seed_obs.validate_census_step(0, 0, true)?;
@@ -710,11 +828,17 @@ pub(crate) fn run(
             last_obs.counters_total.captures,
             plan.total_expected_captures
         );
-        let Some(mut detached) = detach_diagnostic_observer(device_id) else {
-            anyhow::bail!("Qwen4 MoE diagnostic observer disappeared before summary");
-        };
-        let stats = detached.stats();
-        let summary = GraphCensusSummary {
+        Ok(CensusRunMetrics {
+            w1_base_hw,
+            w1_full_hw,
+            w1_max_step,
+            cases_completed,
+            last_obs,
+        })
+    })();
+
+    session.finish(body_result, |metrics, stats| {
+        Ok(GraphCensusSummary {
             status: "ok",
             trial_cap_bytes: request.trial_cap_bytes,
             admitted_reserve_bytes: reserves[0],
@@ -726,43 +850,24 @@ pub(crate) fn run(
             fixture_token_count: tokens.len(),
             fixture_sha256: fixture_sha256.to_owned(),
             isolate_captures: request.isolate_captures,
-            w1_base_high_water_charged_bytes: w1_base_hw,
-            w1_full_high_water_charged_bytes: w1_full_hw,
-            w1_max_observed_complete_step_growth_bytes: w1_max_step,
+            w1_base_high_water_charged_bytes: metrics.w1_base_hw,
+            w1_full_high_water_charged_bytes: metrics.w1_full_hw,
+            w1_max_observed_complete_step_growth_bytes: metrics.w1_max_step,
             overall_high_water_charged_bytes: stats.high_water_charged_bytes,
-            final_raw_level_bytes: last_obs.raw_level_after_bytes,
+            final_raw_level_bytes: metrics.last_obs.raw_level_after_bytes,
             observer: stats,
             cases_planned: plan.cases.len(),
-            cases_completed,
+            cases_completed: metrics.cases_completed,
             total_expected_captures: plan.total_expected_captures,
-            total_captures: last_obs.counters_total.captures,
-            total_hits: last_obs.counters_total.hits,
-            total_eager_runs: last_obs.counters_total.eager_runs,
-            total_evictions: last_obs.counters_total.evictions,
-            total_donor_rekeys: last_obs.counters_total.donor_rekeys,
+            total_captures: metrics.last_obs.counters_total.captures,
+            total_hits: metrics.last_obs.counters_total.hits,
+            total_eager_runs: metrics.last_obs.counters_total.eager_runs,
+            total_evictions: metrics.last_obs.counters_total.evictions,
+            total_donor_rekeys: metrics.last_obs.counters_total.donor_rekeys,
             parity_all_bit_identical: true,
             note: "diagnostic trial census evidence only; not a production calibration receipt",
-        };
-        detached.write_terminal_json("summary", serde_json::to_value(&summary)?)?;
-        println!("qwen4_moe graph census summary: {}", serde_json::to_string(&summary)?);
-        Ok(summary)
-    })();
-
-    if let Err(error) = &body_result {
-        if let Some(mut detached) = detach_diagnostic_observer(device_id) {
-            let _ = detached.write_terminal_json(
-                "failure",
-                serde_json::json!({
-                    "status": "failed",
-                    "error": format!("{error:#}"),
-                    "trial_cap_bytes": request.trial_cap_bytes,
-                    "largest_isolated_single_capture_growth_bytes": serde_json::Value::Null,
-                    "observer": detached.stats(),
-                }),
-            );
-        }
-    }
-    body_result
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1028,5 +1133,223 @@ mod tests {
             moe_wrapper.contains("self.with_moe_engine_media_with_trial_cap(args, media, None, body)"),
             "with_moe_engine_media (serving route) must unconditionally pass None for trial cap"
         );
+    }
+
+    #[test]
+    fn observer_session_detaches_once_and_emits_terminal_record_on_success_error_summary_fail_and_panic() -> Result<()> {
+        use crate::shared::decode_graph::device::{
+            diagnostic_isolate_captures, Basis, Cycle, Preference, Site,
+        };
+        use crate::shared::decode_graph::GraphBank;
+        use std::io::Write;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("simulated disk full"))
+            }
+        }
+
+        fn parse_lines(buf: &SharedBuf) -> Vec<serde_json::Value> {
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn test_site() -> Site {
+            Site {
+                name: "qwen4_moe.segment",
+                cycle: Cycle::Decode,
+                preference: Preference::Adaptive,
+                bootstrap: 152_684,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            }
+        }
+
+        fn test_obs_config(device: i32) -> ObserverConfig {
+            ObserverConfig {
+                session_id: format!("census-session-test-{device}"),
+                family: "qwen4_moe".into(),
+                site: "qwen4_moe.segment".into(),
+                rank: 0,
+                device,
+                device_uuid: "GPU-11111111-2222-3333-4444-555555555555".into(),
+                sm: "sm_120".into(),
+                isolate_captures: true,
+            }
+        }
+
+        fn sample_summary(stats: ObserverStats) -> GraphCensusSummary {
+            GraphCensusSummary {
+                status: "ok",
+                trial_cap_bytes: 4 << 30,
+                admitted_reserve_bytes: 4 << 30,
+                pool_tokens: 32768,
+                max_context: 8192,
+                slots: 8,
+                prefill_rows: 128,
+                decode_rows: 64,
+                fixture_token_count: 2881,
+                fixture_sha256: "deadbeef".into(),
+                isolate_captures: true,
+                w1_base_high_water_charged_bytes: 0,
+                w1_full_high_water_charged_bytes: 0,
+                w1_max_observed_complete_step_growth_bytes: 0,
+                overall_high_water_charged_bytes: stats.high_water_charged_bytes,
+                final_raw_level_bytes: Some(0),
+                observer: stats,
+                cases_planned: 16,
+                cases_completed: 16,
+                total_expected_captures: 284,
+                total_captures: 284,
+                total_hits: 0,
+                total_eager_runs: 0,
+                total_evictions: 0,
+                total_donor_rekeys: 0,
+                parity_all_bit_identical: true,
+                note: "test",
+            }
+        }
+
+        // 1. Success path writes exactly one terminal `summary` record and detaches.
+        {
+            let dev = -324_020;
+            let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            bank.attach_device_for_test(dev, 4 << 30, test_site())?;
+            let buf = SharedBuf::default();
+            let session = CensusObserverSession::attach(
+                dev,
+                4 << 30,
+                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+            )?;
+            assert!(diagnostic_isolate_captures(dev));
+            let summary = session.finish(Ok(()), |(), stats| Ok(sample_summary(stats)))?;
+            assert_eq!(summary.status, "ok");
+            assert!(!diagnostic_isolate_captures(dev));
+            assert!(detach_diagnostic_observer(dev).is_none());
+            let rows = parse_lines(&buf);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["record_kind"], "summary");
+            assert_eq!(rows[0]["status"], "ok");
+        }
+
+        // 2. Body `Err` path detaches once and emits terminal `failure` record.
+        {
+            let dev = -324_021;
+            let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            bank.attach_device_for_test(dev, 4 << 30, test_site())?;
+            let buf = SharedBuf::default();
+            let session = CensusObserverSession::attach(
+                dev,
+                4 << 30,
+                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+            )?;
+            let err = session
+                .finish(Err::<(), _>(anyhow::anyhow!("body parity mismatch")), |(), stats| {
+                    Ok(sample_summary(stats))
+                })
+                .expect_err("body error must propagate");
+            assert!(format!("{err:#}").contains("body parity mismatch"));
+            assert!(!diagnostic_isolate_captures(dev));
+            assert!(detach_diagnostic_observer(dev).is_none());
+            let rows = parse_lines(&buf);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["record_kind"], "failure");
+            assert_eq!(rows[0]["status"], "failed");
+            assert!(rows[0]["error"].as_str().unwrap().contains("body parity mismatch"));
+        }
+
+        // 3. Summary build/serialization error still emits terminal `failure` while file is writable and detaches.
+        {
+            let dev = -324_022;
+            let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            bank.attach_device_for_test(dev, 4 << 30, test_site())?;
+            let buf = SharedBuf::default();
+            let session = CensusObserverSession::attach(
+                dev,
+                4 << 30,
+                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+            )?;
+            let err = session
+                .finish(Ok(()), |(), _stats| {
+                    anyhow::bail!("summary serialization failure")
+                })
+                .expect_err("summary error must propagate");
+            assert!(format!("{err:#}").contains("summary serialization failure"));
+            assert!(!diagnostic_isolate_captures(dev));
+            assert!(detach_diagnostic_observer(dev).is_none());
+            let rows = parse_lines(&buf);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["record_kind"], "failure");
+            assert!(rows[0]["error"].as_str().unwrap().contains("summary serialization failure"));
+        }
+
+        // 4. Panic inside body triggers Drop guard: observer is detached and terminal `failure` record is written.
+        {
+            let dev = -324_023;
+            let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            bank.attach_device_for_test(dev, 4 << 30, test_site())?;
+            let buf = SharedBuf::default();
+            let session = CensusObserverSession::attach(
+                dev,
+                4 << 30,
+                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+            )?;
+            assert!(diagnostic_isolate_captures(dev));
+            let panicked = catch_unwind(AssertUnwindSafe(move || {
+                let _guard = session;
+                panic!("simulated census panic");
+            }));
+            assert!(panicked.is_err());
+            assert!(!diagnostic_isolate_captures(dev));
+            assert!(detach_diagnostic_observer(dev).is_none());
+            let rows = parse_lines(&buf);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["record_kind"], "failure");
+            assert_eq!(rows[0]["status"], "failed");
+            assert!(rows[0]["error"].as_str().unwrap().contains("panicked"));
+        }
+
+        // 5. Unwritable JSONL writer on terminal summary write returns `Err` and still detaches cleanly.
+        {
+            let dev = -324_024;
+            let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            bank.attach_device_for_test(dev, 4 << 30, test_site())?;
+            let session = CensusObserverSession::attach(
+                dev,
+                4 << 30,
+                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(FailingWriter)),
+            )?;
+            assert!(diagnostic_isolate_captures(dev));
+            let err = session
+                .finish(Ok(()), |(), stats| Ok(sample_summary(stats)))
+                .expect_err("disk full on summary write must fail closed");
+            assert!(format!("{err:#}").contains("simulated disk full"));
+            assert!(!diagnostic_isolate_captures(dev));
+            assert!(detach_diagnostic_observer(dev).is_none());
+        }
+
+        Ok(())
     }
 }

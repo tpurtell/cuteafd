@@ -629,8 +629,16 @@ impl DiagnosticObserver {
             self.max_complete_step_growth_bytes = self.max_complete_step_growth_bytes.max(step_growth);
         }
         self.high_water_charged_bytes = self.high_water_charged_bytes.max(charged_after);
+        // Use the single capture's settled physical share (`distributed_share_bytes`)
+        // rather than `step_growth` (`charged` delta after `failed_measurement_credit`),
+        // so `completed_cycle.isolated_single_capture_delta_bytes` never disagrees
+        // with the matching `isolated_capture` / `cycle_settlement` record.
+        let single_capture_physical_delta = match settled.as_slice() {
+            [only] => only.distributed_share_bytes,
+            _ => 0,
+        };
         let (isolated_delta, attribution, owner_id, key_shape) =
-            attribute_capture_delta(&settled, step_growth);
+            attribute_capture_delta(&settled, single_capture_physical_delta);
         let native_topology_ids = collect_topology_ids(&settled);
         let raw_untracked_delta_bytes = before.map_or(0, |b| after.untracked as i64 - b.untracked as i64);
         self.seq += 1;
@@ -787,7 +795,9 @@ mod tests {
     use crate::shared::decode_graph::device::{
         attach_diagnostic_observer, detach_diagnostic_observer, diagnostic_isolate_captures,
         diagnostic_step_begin_for_test, observe_completed_cycle_sampled_for_test, observe_device_sampled_for_test,
-        observe_isolated_capture_sampled_for_test, observe_seed_sampled_for_test, Basis, Cycle, Preference, Site,
+        observe_isolated_capture_sampled_for_test, observe_seed_sampled_for_test, pending_capture_ids_for_test,
+        prime_seed_accounting_state_for_test, seed_accounting_state_for_test,
+        set_failed_measurement_credit_for_test, Basis, Cycle, Preference, Site,
     };
     use crate::shared::decode_graph::GraphBank;
     use std::sync::{Arc, Mutex};
@@ -1089,6 +1099,197 @@ mod tests {
         assert!(lines.len() >= 2);
         assert_eq!(lines.last().unwrap()["record_kind"], "failure");
         assert!(lines.last().unwrap()["largest_isolated_single_capture_growth_bytes"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn observe_seed_without_observer_returns_err_and_leaves_accounting_untouched() -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        const TOTAL: u64 = 96 << 30;
+        const TRACKED: u64 = 40 << 30;
+
+        let dev = -324_010;
+        let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+        bank.attach_device_for_test(dev, 4 << 30, moe_site())?;
+
+        let initial_free = TOTAL - TRACKED - (500 * MIB);
+        let before = prime_seed_accounting_state_for_test(
+            dev,
+            initial_free,
+            TOTAL,
+            TRACKED,
+            Some(12 * MIB),
+            true,
+        );
+        assert!(before.observer_baseline.is_some());
+        assert_eq!(before.level, Some(12 * MIB));
+        assert!(before.captured_since_observation);
+
+        let err = observe_seed_sampled_for_test(dev, || Ok((initial_free - 64 * MIB, TOTAL, TRACKED, 0, 0)))
+            .expect_err("seeding without an attached diagnostic observer must fail");
+        assert!(
+            format!("{err:#}").contains("no diagnostic observer attached"),
+            "unexpected error: {err:#}"
+        );
+
+        let after = seed_accounting_state_for_test(dev);
+        assert_eq!(
+            after, before,
+            "failed observe_seed_sampled must not mutate observer baseline, level, physical_sample, or captured_since_observation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_cycle_isolated_delta_uses_settled_physical_share_under_failed_measurement_credit() -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        const TOTAL: u64 = 96 << 30;
+        const TRACKED: u64 = 40 << 30;
+
+        let dev = -324_011;
+        let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+        bank.attach_device_for_test(dev, 4 << 30, moe_site())?;
+        let buf = SharedBuf::default();
+        attach_diagnostic_observer(
+            dev,
+            DiagnosticObserver::with_writer(test_config(dev, true), Box::new(buf.clone())),
+        )?;
+
+        let mut free = TOTAL - TRACKED - (500 * MIB);
+        observe_seed_sampled_for_test(dev, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+
+        // Case 1: partial credit (`credit = 3 MiB` < `physical_growth = 5 MiB`), so `step_growth = 2 MiB`.
+        set_failed_measurement_credit_for_test(dev, 3 * MIB);
+        let step1 = diagnostic_step_begin_for_test(dev, "w1_base:credit_partial:capture")?;
+        let t1 = bank.cache_ticket(&"seg=0 rows=1".into(), false, None).unwrap();
+        let id1 = t1.id();
+        bank.cache_commit("seg=0 rows=1".into(), 1, t1, 16, 1, false);
+        free -= 5 * MIB;
+        observe_isolated_capture_sampled_for_test(dev, id1, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+        bank.cache_tick();
+        let obs1 = observe_completed_cycle_sampled_for_test(
+            dev,
+            "completed_cycle",
+            &step1,
+            || Ok((free, TOTAL, TRACKED, 0, 0)),
+        )?;
+        obs1.validate_census_step(1, 0, false)?;
+        assert_eq!(obs1.step_arena_growth_bytes, 2 * MIB);
+        assert_eq!(obs1.capture_delta_attribution, CaptureDeltaAttribution::IsolatedSingleCapture);
+        assert_eq!(
+            obs1.isolated_single_capture_delta_bytes,
+            Some(5 * MIB),
+            "completed_cycle isolated delta must match settled physical share, not credit-reduced charged delta"
+        );
+
+        // Case 2: full credit (`credit = 4 MiB` > `physical_growth = 2 MiB`), so `step_growth = 0`.
+        set_failed_measurement_credit_for_test(dev, 4 * MIB);
+        let step2 = diagnostic_step_begin_for_test(dev, "w1_base:credit_full:capture")?;
+        let t2 = bank.cache_ticket(&"seg=1 rows=1".into(), false, None).unwrap();
+        let id2 = t2.id();
+        bank.cache_commit("seg=1 rows=1".into(), 2, t2, 12, 1, false);
+        free -= 2 * MIB;
+        observe_isolated_capture_sampled_for_test(dev, id2, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+        bank.cache_tick();
+        let obs2 = observe_completed_cycle_sampled_for_test(
+            dev,
+            "completed_cycle",
+            &step2,
+            || Ok((free, TOTAL, TRACKED, 0, 0)),
+        )?;
+        obs2.validate_census_step(1, 0, false)?;
+        assert_eq!(obs2.step_arena_growth_bytes, 0);
+        assert_eq!(obs2.capture_delta_attribution, CaptureDeltaAttribution::IsolatedSingleCapture);
+        assert_eq!(obs2.isolated_single_capture_delta_bytes, Some(2 * MIB));
+
+        let detached = detach_diagnostic_observer(dev).unwrap();
+        assert_eq!(detached.stats().largest_isolated_single_capture_growth_bytes, Some(5 * MIB));
+
+        let rows = lines_of(&buf);
+        let iso_rows: Vec<_> = rows.iter().filter(|r| r["record_kind"] == "isolated_capture").collect();
+        let cycle_rows: Vec<_> = rows.iter().filter(|r| r["record_kind"] == "completed_cycle").collect();
+        assert_eq!(iso_rows.len(), 2);
+        assert_eq!(cycle_rows.len(), 2);
+        assert_eq!(iso_rows[0]["isolated_single_capture_delta_bytes"], 5 * MIB);
+        assert_eq!(cycle_rows[0]["isolated_single_capture_delta_bytes"], 5 * MIB);
+        assert_eq!(iso_rows[1]["isolated_single_capture_delta_bytes"], 2 * MIB);
+        assert_eq!(cycle_rows[1]["isolated_single_capture_delta_bytes"], 2 * MIB);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_capture_ignores_absent_id_while_other_capture_pending_and_keeps_aggregate_fallback() -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        const TOTAL: u64 = 96 << 30;
+        const TRACKED: u64 = 40 << 30;
+
+        let dev = -324_012;
+        let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+        bank.attach_device_for_test(dev, 4 << 30, moe_site())?;
+        let buf = SharedBuf::default();
+        attach_diagnostic_observer(
+            dev,
+            DiagnosticObserver::with_writer(test_config(dev, true), Box::new(buf.clone())),
+        )?;
+
+        let mut free = TOTAL - TRACKED - (500 * MIB);
+        observe_seed_sampled_for_test(dev, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+
+        // 1. Commit `id_other` so it is pending, then ask to isolate an absent id.
+        let t_other = bank.cache_ticket(&"seg=0 rows=1".into(), false, None).unwrap();
+        let id_other = t_other.id();
+        bank.cache_commit("seg=0 rows=1".into(), 1, t_other, 16, 1, false);
+        let absent_id = id_other.wrapping_add(999);
+        let state_before = seed_accounting_state_for_test(dev);
+
+        observe_isolated_capture_sampled_for_test(dev, absent_id, || {
+            panic!("sample must not be called when requested capture id is not pending");
+        })?;
+
+        // `id_other` must remain pending; no observer state or isolated attribution may be polluted.
+        assert_eq!(pending_capture_ids_for_test(dev), vec![id_other]);
+        assert_eq!(seed_accounting_state_for_test(dev), state_before);
+        let rows_after_absent = lines_of(&buf);
+        assert!(
+            rows_after_absent.iter().all(|r| r["record_kind"] != "isolated_capture"),
+            "absent id must not emit an isolated_capture record for an unrelated pending capture"
+        );
+
+        // Now legitimately isolate `id_other` and verify it settles cleanly.
+        free -= 3 * MIB;
+        observe_isolated_capture_sampled_for_test(dev, id_other, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+        assert!(pending_capture_ids_for_test(dev).is_empty());
+
+        // 2. When `id_a` IS pending alongside `id_b`, isolating `id_a` still uses the
+        // multi-capture aggregate fallback and refuses single-capture attribution.
+        let t_a = bank.cache_ticket(&"seg=1 rows=1".into(), false, None).unwrap();
+        let id_a = t_a.id();
+        bank.cache_commit("seg=1 rows=1".into(), 2, t_a, 12, 1, false);
+        let t_b = bank.cache_ticket(&"seg=2 rows=1".into(), false, None).unwrap();
+        let id_b = t_b.id();
+        bank.cache_commit("seg=2 rows=1".into(), 3, t_b, 12, 1, false);
+        assert_eq!(pending_capture_ids_for_test(dev), vec![id_a, id_b]);
+
+        free -= 6 * MIB;
+        observe_isolated_capture_sampled_for_test(dev, id_a, || Ok((free, TOTAL, TRACKED, 0, 0)))?;
+        assert!(pending_capture_ids_for_test(dev).is_empty());
+
+        let detached = detach_diagnostic_observer(dev).unwrap();
+        let stats = detached.stats();
+        assert_eq!(stats.isolated_capture_count, 1);
+        assert_eq!(stats.multi_capture_refused_settlements, 1);
+        assert!(stats.any_unisolated_capture);
+        assert_eq!(stats.largest_isolated_single_capture_growth_bytes, None);
+
+        let rows = lines_of(&buf);
+        let iso_rows: Vec<_> = rows.iter().filter(|r| r["record_kind"] == "isolated_capture").collect();
+        assert_eq!(iso_rows.len(), 2);
+        assert_eq!(iso_rows[0]["graph_owner_id"], id_other);
+        assert_eq!(iso_rows[0]["capture_delta_attribution"], "isolated_single_capture");
+        assert_eq!(iso_rows[0]["isolated_single_capture_delta_bytes"], 3 * MIB);
+        assert_eq!(iso_rows[1]["settled_count"], 2);
+        assert_eq!(iso_rows[1]["capture_delta_attribution"], "multi_capture_aggregate_refused");
+        assert!(iso_rows[1]["isolated_single_capture_delta_bytes"].is_null());
         Ok(())
     }
 }

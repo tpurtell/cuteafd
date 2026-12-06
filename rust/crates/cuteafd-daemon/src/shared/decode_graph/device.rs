@@ -876,6 +876,81 @@ pub(crate) fn observe_seed_diagnostic(
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SeedAccountingStateForTest {
+    pub observer_baseline: Option<u64>,
+    pub observer_high_water: Option<u64>,
+    pub observer_level: Option<u64>,
+    pub observer_last_sample: Option<super::observer::PhysicalSample>,
+    pub level: Option<u64>,
+    pub physical_sample_free_tracked: Option<(u64, u64)>,
+    pub captured_since_observation: bool,
+}
+
+#[cfg(test)]
+pub(super) fn prime_seed_accounting_state_for_test(
+    device: i32,
+    free: u64,
+    total: u64,
+    tracked: u64,
+    level: Option<u64>,
+    captured_since_observation: bool,
+) -> SeedAccountingStateForTest {
+    let cache = existing_cache(device).expect("test graph cache attached");
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let sample = cache.observer.reseed(free, total, tracked, 0, 0);
+    cache.observer.high_water = Some(sample.untracked.saturating_add(4 << 20));
+    cache.observer.level = level;
+    cache.level = level;
+    cache.sample_physical(free, tracked);
+    cache.captured_since_observation = captured_since_observation;
+    SeedAccountingStateForTest {
+        observer_baseline: cache.observer.baseline,
+        observer_high_water: cache.observer.high_water,
+        observer_level: cache.observer.level,
+        observer_last_sample: cache.observer.last_sample,
+        level: cache.level,
+        physical_sample_free_tracked: cache.physical_sample.map(|(_, f, t)| (f, t)),
+        captured_since_observation: cache.captured_since_observation,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn seed_accounting_state_for_test(device: i32) -> SeedAccountingStateForTest {
+    let cache = existing_cache(device).expect("test graph cache attached");
+    let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    SeedAccountingStateForTest {
+        observer_baseline: cache.observer.baseline,
+        observer_high_water: cache.observer.high_water,
+        observer_level: cache.observer.level,
+        observer_last_sample: cache.observer.last_sample,
+        level: cache.level,
+        physical_sample_free_tracked: cache.physical_sample.map(|(_, f, t)| (f, t)),
+        captured_since_observation: cache.captured_since_observation,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_failed_measurement_credit_for_test(device: i32, credit: u64) {
+    let cache = existing_cache(device).expect("test graph cache attached");
+    cache.lock().unwrap_or_else(|p| p.into_inner()).failed_measurement_credit = credit;
+}
+
+#[cfg(test)]
+pub(super) fn pending_capture_ids_for_test(device: i32) -> Vec<u64> {
+    let cache = existing_cache(device).expect("test graph cache attached");
+    let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let mut ids: Vec<u64> = cache
+        .records
+        .iter()
+        .filter(|(_, r)| r.pending_capture)
+        .map(|(&id, _)| id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[cfg(test)]
 pub(super) fn observe_seed_sampled_for_test(
     device: i32,
     sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
@@ -891,6 +966,10 @@ fn observe_seed_sampled(
         .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device} for diagnostic seed"))?;
     let (free, total, tracked, rounding, unclaimed) = sample()?;
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    anyhow::ensure!(
+        cache.diagnostic_observer.is_some(),
+        "no diagnostic observer attached on device {device}"
+    );
     anyhow::ensure!(
         cache.charged == 0 && !cache.unmeasured && cache.records.is_empty(),
         "diagnostic seed requires an empty uncaptured graph cache on device {device}"
@@ -909,7 +988,7 @@ fn observe_seed_sampled(
     let obs = cache
         .diagnostic_observer
         .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("no diagnostic observer attached on device {device}"))?;
+        .expect("diagnostic observer verified attached above");
     obs.set_phase("seed".to_owned());
     let completed = obs.record_completed_cycle(
         "seed",
@@ -1015,6 +1094,12 @@ fn observe_isolated_capture_sampled(
 ) -> anyhow::Result<()> {
     let cache = existing_cache(device)
         .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
+    {
+        let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if !cache.records.get(&id).is_some_and(|r| r.pending_capture) {
+            return Ok(());
+        }
+    }
     let (free, total, tracked, rounding, unclaimed) = match sample() {
         Ok(sample) => sample,
         Err(error) => {
@@ -1029,7 +1114,10 @@ fn observe_isolated_capture_sampled(
         .filter(|(_, r)| r.pending_capture)
         .map(|(&record_id, _)| record_id)
         .collect();
-    if pending_ids.is_empty() {
+    // Never settle unrelated pending captures when `id` itself is not pending;
+    // keep the multi-capture aggregate fallback strictly for when `id` is
+    // pending alongside other pending captures.
+    if !pending_ids.contains(&id) {
         return Ok(());
     }
     let before_sample = cache.observer.last_sample();
@@ -1040,8 +1128,9 @@ fn observe_isolated_capture_sampled(
     let after_sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
     cache.level = Some(level);
     cache.sample_physical(free, tracked);
-    // Settle solely `id` only when it is provably the single pending capture;
-    // otherwise settle the batch and let `record_settlement` refuse single-capture attribution.
+    // Settle solely `id` when it is provably the single pending capture;
+    // otherwise `id` is pending alongside other captures, so settle the batch
+    // and let `record_settlement` refuse single-capture attribution.
     let target = (pending_ids.len() == 1 && pending_ids[0] == id).then_some(id);
     let settled = cache.settle_captures(growth, target);
     cache.emit_diagnostic_settlement(
