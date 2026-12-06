@@ -52,5 +52,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
 cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
+cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
 tempfile.workspace = true
 tower.workspace = true

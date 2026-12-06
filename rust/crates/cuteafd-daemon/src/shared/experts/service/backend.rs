@@ -514,8 +514,9 @@ impl<'w, 'a> Execution<'w, 'a> {
         rank: usize) -> Result<Option<cuteafd_transport::worker_selection::InstalledExpertGrouping>> {
         match self {
             Self::Full(execution) => execution.installed_grouping(loaded, rank).map(Some),
-            // The per-expert rank arithmetic has one fixed native M16
-            // route at every row count, not a legacy capacity-tier selector.
+            // The per-expert rank arithmetic has one fixed native M16 route at
+            // every row count, not a capacity-tier selector: Ergo publishes no
+            // grouping (ExpertGeometry::publishes_installed_grouping).
             Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(None),
             Self::Exl3(execution) => execution.installed_grouping(loaded, rank).map(Some),
             Self::Fp8(execution) => execution.installed_grouping(loaded, rank).map(Some),

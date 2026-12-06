@@ -520,6 +520,15 @@ impl ExpertGeometry {
         Self::FAMILIES.into_iter().find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
     }
 
+    /// Whether this family's Spark workers publish an installed expert grouping in
+    /// their session-ready handshake: the worker reports one exactly when this holds,
+    /// and the coordinator's bootstrap requires one from every rank exactly when it
+    /// holds. Ergo's per-expert rank arithmetic runs one fixed native M16 route at
+    /// every row count, so it has no capacity-tier grouping to publish.
+    pub fn publishes_installed_grouping(&self) -> bool {
+        self.family() != Some("ergo")
+    }
+
     /// Every family kernel shape and its native kernel family name.
     pub const FAMILIES: [(Self, &'static str); 20] = [
         (Self::DEEPSEEK_V41, "v41"),
@@ -666,6 +675,13 @@ fn expert_geometry_or_v41(selection: &OnceLock<ExpertGeometry>) -> ExpertGeometr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_ergo_workers_publish_no_installed_grouping() {
+        for (geometry, family) in super::ExpertGeometry::FAMILIES {
+            assert_eq!(geometry.publishes_installed_grouping(), family != "ergo", "{family}");
+        }
+    }
+
     #[test]
     fn legacy_geometry_read_does_not_claim_the_process_slot() {
         use super::{expert_geometry_or_v41, ExpertGeometry};

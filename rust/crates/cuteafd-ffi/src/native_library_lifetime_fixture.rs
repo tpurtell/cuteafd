@@ -486,7 +486,7 @@ mod device_free_tests {
     use super::*;
 
     /// Recording changes only what `loaded_programs` returns: the fixture's SM count (its one
-    /// `cuteafd_sm_count`, in `native_library_kernels.cc`) and the load results stay the same.
+    /// `cuteafd_sm_count`, in `native_library_lifetime.c`) and the load results stay the same.
     #[test]
     fn recording_is_off_until_a_test_turns_it_on() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
@@ -505,7 +505,7 @@ mod device_free_tests {
             "cuteafd_compact_bf16_routes_async", "cuteafd_compact_tokens_bf16_async",
             "cuteafd_finish_local_bf16_routes_async", "cuteafd_fp8moe_arithmetic_route",
             "cuteafd_fp8moe_set_options", "cuteafd_fp8moe_weight_read_group",
-            "cuteafd_reduce_compact_bf16_eight_planes_async", "cuteafd_reduce_tp2_bf16_routes_async",
+            "cuteafd_reduce_tp2_bf16_routes_async",
             "cuteafd_reduce_tp2_compact_bf16_async", "cuteafd_sum_rtx_tp2_routes_async",
             "cuteafd_sum_tp2_routes_async", "cuteafd_v41_sparse_attention_batch",
             "cuteafd_v41_sparse_attention_batch_aot", "cuteafd_v41_sparse_attention_batch_validate",
