@@ -24,8 +24,9 @@
 //!
 //! Decode and verify steps launch eagerly, or (`--decode-graphs true`) replay one
 //! captured graph per layer segment between the Spark exchanges
-//! ([`MimoEngine::decode_layers`]), every 1..=64-row shape captured at startup.
+//! ([`MimoEngine::decode_layers`]), with exact-row or live-masked bucket keys.
 mod tp2;
+mod live;
 use super::weights::{MimoLayer, MimoWeights};
 use super::head::BorrowedHead;
 use cuteafd_loader::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;
@@ -195,9 +196,13 @@ enum Previous {
     Delta,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GraphStage { Exact, Attention, FeedForward }
+
 /// Everything a captured decode segment bakes in besides the engine's persistent buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
+    stage: GraphStage,
     layer: usize,
     rows: usize,
     /// Full attention bakes this scalar; sliding attention and the tail do not.
@@ -210,7 +215,7 @@ struct GraphKey {
 impl GraphKey {
     fn new(layer: usize, rows: usize, table_stride: usize, previous: Previous,
         attention: Option<MimoAttention>, head: bool) -> Self {
-        Self { layer, rows, table_stride: if attention == Some(MimoAttention::Full) { table_stride } else { 0 },
+        Self { stage: GraphStage::Exact, layer, rows, table_stride: if attention == Some(MimoAttention::Full) { table_stride } else { 0 },
             previous, head }
     }
 }
@@ -650,7 +655,7 @@ impl UnitHooks<'_, '_> {
         if let Some(peer) = self.peer_work {
             e.peer_unit_post(layer, unit.slot, &peer[unit.index], rows)?;
         }
-        if e.tp2_layer(layer) { e.tp2_post(0, layer, unit.slot, w, unit.rows.len())?; }
+        if e.tp2_layer(layer) { e.tp2_post(0, layer, unit.slot, w, unit.rows.len(), false)?; }
         let dense_split = self.peer_work.is_some() && e.weights.layers[layer].dense;
         let ffn = unit_slot(layer, true, unit.slot);
         if dense_split { e.wait(0, ffn)?; }
@@ -882,6 +887,8 @@ pub(crate) struct MimoEngine<'a> {
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
+    bucketed: bool,
+    live_ptr: Cell<*const u32>,
     /// Provisional per-layout prewarm rows, pins, reserve and bootstrap.
     pub(super) graph_layout: Option<cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout>,
     /// Startup capture in progress: a miss captures without launching.
@@ -1038,7 +1045,7 @@ impl<'a> MimoEngine<'a> {
             drafter: None, mtp: None, l2: None, embedding,
             mtp_staging: RefCell::new((HostAllocation::new(library, 1 << 20, Tag::staging("mimo/mtp-staging"))?, 0)), prefill_w8a8: true,
             output_fp8_decode: true, kv_cache, bms,
-            decode_graphs: false, graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
+            decode_graphs: false, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_layout: None, graphs_warming: Cell::new(false), graphs_warmed: Cell::new(false),
             graphs_first_touch: Cell::new(false), graph_cycles: RefCell::new(None) })
     }
@@ -1404,9 +1411,20 @@ impl<'a> MimoEngine<'a> {
         ensure!(selected.contains(name), "MiMo program {name} is outside its preloaded family set");
         ensure!(self.kv_cache.program_enabled(name),
             "MiMo program {name} is dormant for the configured KV records {:?}", self.kv_cache);
-        let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let mut names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        let live_ptr = self.live_ptr.get();
+        let live_name;
+        let name = if live_ptr.is_null() { name.as_str() } else {
+            let (resolved, uses_header) = crate::shared::decode_graph::resolve_live_program(self.programs, name, live_ptr)?;
+            if uses_header {
+                names.push("live_rows_ptr");
+                raw.push(live_ptr.cast_mut().cast());
+            }
+            live_name = resolved;
+            &live_name
+        };
         let program = self.programs.program(name, &names)?;
-        let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
         // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for
         // the rows in `scalars`; that rank's stream orders all its launches.
         self.on(rank, || unsafe { program.launch(&raw, scalars, self.stream_of(rank)) })
@@ -1964,25 +1982,31 @@ impl<'a> MimoEngine<'a> {
             Some((peer, ws)) => Some((*peer, ws.as_ref().context("peer workspace")?)),
             None => None,
         };
+        let graphed = tables.decode && self.decode_graphs && on_layer.is_none() && forced.is_none()
+            && media.is_none() && self.graphable();
+        let padded = (graphed && self.bucketed && t != self.graph_rows(t))
+            .then(|| tables.pad_to(self.graph_rows(t))).transpose()?;
+        let upload = padded.as_ref().unwrap_or(tables);
         // The tables and ids go up in order on each rank's stream, behind the
         // previous step's readers, so no host wait precedes the step.
         for (rank, w) in std::iter::once(w).chain(split.map(|(_, w1)| w1)).enumerate() {
             self.on(rank, || {
-                self.put_step_inputs(rank, w, &tables.positions)?;
-                self.put(&w.slots, &tables.slots)?;
-                self.put(&w.ring_slots, &tables.ring_slots)?;
-                self.put(&w.seq_first, &tables.seq_first)?;
-                if let Some((plane, _)) = bms_slots(w, tables) { self.put(plane, &tables.bms_slots)?; }
-                self.put(&w.page_table, &tables.page_table)
+                self.put_step_inputs(rank, w, &upload.positions)?;
+                self.put(&w.slots, &upload.slots)?;
+                self.put(&w.ring_slots, &upload.ring_slots)?;
+                self.put(&w.seq_first, &upload.seq_first)?;
+                if let Some((plane, _)) = bms_slots(w, upload) { self.put(plane, &upload.bms_slots)?; }
+                self.put(&w.page_table, &upload.page_table)?;
+                if graphed && self.bucketed { self.put_step_ids(w, tokens, tables)?; }
+                Ok(())
             })?;
         }
-        if tables.decode && self.decode_graphs && on_layer.is_none() && forced.is_none() && media.is_none() && self.graphable() {
-            // The first captured segment gathers the rows from the uploaded ids; the
-            // last runs the head and the greedy selection.
+        if graphed {
+            // The exact and bucketed paths both return live logits and selection status.
             let gather = self.embedding.device_gather();
             if gather {
                 self.embedding.check(tokens)?;
-                self.put(&w.ids, tokens)?;
+                if !self.bucketed { self.put(&w.ids, tokens)?; }
             } else {
                 self.embedding.embed(tokens, w.ids.buffer, 1, w.h.buffer, self.stream)?;
             }
@@ -2046,7 +2070,7 @@ impl<'a> MimoEngine<'a> {
                 // The routed experts' sum also goes to the second GPU (not after the last layer).
                 let forward = (split.is_some() && !last).then_some(ffn);
                 self.moe(w, index, layer, t, tables.decode, forward)?;
-                if self.tp2_layer(index) { self.tp2_post(0, index, 0, w, t)?; }
+                if self.tp2_layer(index) { self.tp2_post(0, index, 0, w, t, false)?; }
             }
             // h += ffn; x = next input_layernorm(h) (or the final norm).
             let weight = match layers.get(index + 1) {
@@ -2209,8 +2233,6 @@ impl<'a> MimoEngine<'a> {
         let mut pending: Option<crate::shared::spark_waves::WaveTicket> = None;
         for (index, previous) in previous_segments.into_iter().enumerate() {
             let last = index == layers.len();
-            let key = GraphKey::new(index, t, tables.table_stride, previous,
-                layers.get(index).map(|layer| layer.attention), head && last);
             let landed = match (pending.take(), link.as_mut()) {
                 (Some(wave), Some(link)) => {
                     let slot = wave.slot();
@@ -2220,13 +2242,19 @@ impl<'a> MimoEngine<'a> {
                 (Some(_), None) => anyhow::bail!("MiMo decode wave without its Spark link"),
                 (None, _) => None,
             };
-            let segment = || self.decode_segment(index, previous, w, w1, tables, t, gather, key.head,
-                reduction.clone(), bf16_input);
-            if last && !head {
-                // Keep the preceding FFN reduction, norm and draft tap ordered on this stream.
-                segment()?;
+            if self.bucketed {
+                self.live_layer(index, previous, w, w1, tables, t, gather, head, reduction.as_ref(), bf16_input)?;
             } else {
-                self.graph(0, key, segment)?;
+                let key = GraphKey::new(index, t, tables.table_stride, previous,
+                    layers.get(index).map(|layer| layer.attention), head && last);
+                let segment = || self.decode_segment(index, previous, w, w1, tables, t, gather, key.head,
+                    reduction.clone(), bf16_input);
+                if last && !head {
+                    // Keep the preceding FFN reduction, norm and draft tap ordered on this stream.
+                    segment()?;
+                } else {
+                    self.graph(0, key, segment)?;
+                }
             }
             if let (Some(slot), Some(link)) = (landed, link.as_mut()) {
                 // The planes are free for the next wave once the stream passes this segment's reduce.
@@ -2235,7 +2263,7 @@ impl<'a> MimoEngine<'a> {
             if let Some(w1) = w1 {
                 // Queue the matching peer attention before any host-driven
                 // Spark wait or routed package launch in this layer.
-                if index < layers.len() { self.peer_segment(index, w1, tables, t)?; }
+                if !self.bucketed && index < layers.len() { self.peer_segment(index, w1, tables, t)?; }
             }
             if last { continue; }
             if !layers[index].dense && !self.graphs_warming.get() {
@@ -2249,7 +2277,7 @@ impl<'a> MimoEngine<'a> {
                 self.tp2_experts(0, index, 0, w, t)?;
                 let peer = w1.context("MiMo TP2 decode workspace")?;
                 self.tp2_experts(1, index, 0, peer, t)?;
-                if index + 1 == layers.len() { self.tp2_post(1, index, 0, peer, t)?; }
+                if index + 1 == layers.len() { self.tp2_post(1, index, 0, peer, t, self.bucketed)?; }
                 continue;
             }
             if self.rtx_local_layer(index) {
@@ -2313,7 +2341,7 @@ impl<'a> MimoEngine<'a> {
                 self.norm_on(0, w, weight, 2, rows, self.recv(0, ffn))?;
             }
             (Previous::Tp2, Some(before), true) => {
-                self.tp2_post(0, before, 0, w, t)?;
+                self.tp2_post(0, before, 0, w, t, false)?;
                 self.norm(w, weight, 1, rows)?;
             }
             (Previous::Planes(_) | Previous::Delta, Some(before), true) => {
@@ -2384,7 +2412,7 @@ impl<'a> MimoEngine<'a> {
                 }
                 Some(before) => {
                     let ffn = slot(before, true, tables.decode);
-                    if previous == Previous::Tp2 { self.tp2_post(1, before, 0, w1, t)?; }
+                    if previous == Previous::Tp2 { self.tp2_post(1, before, 0, w1, t, false)?; }
                     else { self.wait(1, ffn)?; }
                     let (deltas, first) = if previous == Previous::Dense { (2, w1.delta.buffer.ptr) }
                         else if previous == Previous::Tp2 { (1, w1.delta.buffer.ptr) }
@@ -2441,7 +2469,7 @@ impl<'a> MimoEngine<'a> {
             graphs.borrow_mut().attach_device(self.library, device, reserves[rank], Site {
                 name: "mimo_v2.segment", cycle: Cycle::Decode, preference: Preference::Adaptive,
                 bootstrap: bootstraps[rank], basis: Basis::Bytes,
-                spans_devices: super::graph_sites::spans("mimo_v2.segment", self.ranks() > 1),
+                spans_devices: super::graph_sites::spans("mimo_v2.segment", self.ranks() > 1 && !self.bucketed),
             })?;
             crate::shared::decode_graph::device::set_reserve_policy(device, policies[rank])?;
         }
@@ -2550,7 +2578,7 @@ impl<'a> MimoEngine<'a> {
 
     /// Whether the resolved layout's trace-derived prewarm list pins `rows`.
     fn graph_pinned(&self, rows: usize) -> bool {
-        self.graph_layout.as_ref().is_some_and(|layout| layout.pinned.contains(&rows))
+        !self.bucketed && self.graph_layout.as_ref().is_some_and(|layout| layout.pinned.contains(&rows))
     }
 
     /// Launches `segment` on rank `rank`'s stream through the graph cached for
@@ -2647,7 +2675,7 @@ impl<'a> MimoEngine<'a> {
         // `GRAPH_PREWARM=off` skips an all-local layout; segments capture on first
         // use. A spanning layout always prewarms (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(
-            super::graph_sites::spans("mimo_v2.segment", self.ranks() > 1)) else {
+            super::graph_sites::spans("mimo_v2.segment", self.ranks() > 1 && !self.bucketed)) else {
             self.graphs_warmed.set(true);
             return Ok(0);
         };
@@ -2662,7 +2690,12 @@ impl<'a> MimoEngine<'a> {
         self.graphs.borrow_mut().cache_cycle(Cycle::Other);
         if let Some(peer) = &self.peer { peer.graphs.borrow_mut().cache_cycle(Cycle::Other); }
         let max_rows = max_rows.clamp(1, DECODE_ROWS);
-        let rows = layout.rows.iter().copied().filter(|&rows| rows <= max_rows).collect::<Vec<_>>();
+        let mut rows = layout.rows.iter().copied().filter(|&rows| rows <= max_rows)
+            .map(|rows| self.graph_rows(rows)).collect::<Vec<_>>();
+        if self.bucketed {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|row| seen.insert(*row));
+        }
         if rows.is_empty() {
             self.graphs_warmed.set(true);
             tracing::warn!(max_rows, "MiMo prewarm selected no rows; runtime misses capture or run eagerly");
@@ -2697,7 +2730,8 @@ impl<'a> MimoEngine<'a> {
                         self.put(&workspace.ring_slots, &tables.ring_slots)?;
                         self.put(&workspace.seq_first, &tables.seq_first)?;
                         self.put(&workspace.page_table, &tables.page_table)?;
-                        self.put(&workspace.ids, &vec![0u32; t])
+                        if self.bucketed { self.put_step_ids(workspace, &vec![0; t], &tables) }
+                        else { self.put(&workspace.ids, &vec![0u32; t]) }
                     })?;
                 }
                 if !self.embedding.device_gather() {
@@ -2752,7 +2786,7 @@ impl<'a> MimoEngine<'a> {
         for rank in 0..self.ranks() {
             let graphs = match (rank, &self.peer) { (1, Some(peer)) => &peer.graphs, _ => &self.graphs };
             let actual = graphs.borrow().len();
-            if actual != layout.executables_per_rank[rank] {
+            if !self.bucketed && actual != layout.executables_per_rank[rank] {
                 tracing::warn!(rank, actual, expected = layout.executables_per_rank[rank],
                     "MiMo prewarm captured a different executable count; those shapes run eagerly");
             }
@@ -2794,7 +2828,7 @@ impl<'a> MimoEngine<'a> {
         } else if self.tp2_layer(index) {
             self.moe_front_on(1, index, w1, share, tables.positions.len(), tables.decode, true)?;
             self.tp2_experts(1, index, 0, w1, tables.positions.len())?;
-            self.tp2_post(1, index, 0, w1, tables.positions.len())?;
+            self.tp2_post(1, index, 0, w1, tables.positions.len(), false)?;
         } else if next.is_some() {
             self.wait(1, ffn)?;
         }
@@ -2840,7 +2874,7 @@ impl<'a> MimoEngine<'a> {
         let tp2 = self.tp2_layer(index);
         if tp2 {
             let Scalar::I32(t) = rows else { anyhow::bail!("MiMo row scalar must be i32") };
-            self.tp2_post(1, index, lane, w, t as usize)?;
+            self.tp2_post(1, index, lane, w, t as usize, false)?;
         } else if dense || next.is_some() {
             self.wait(1, ffn)?;
         }
@@ -3354,9 +3388,15 @@ impl<'a> MimoEngine<'a> {
             ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)], &[rows])?;
         // SAFETY: logits, bias and route outputs are live buffers of `t` rows.
         self.on(rank, || unsafe {
-            self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
+            if self.live_ptr.get().is_null() {
+                self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
                 std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t, self.cfg.experts, topk,
                 self.cfg.routed_scale as f32, true, self.stream_of(rank))
+            } else {
+                self.library.router_select_live(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
+                std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t, self.cfg.experts, topk,
+                self.cfg.routed_scale as f32, true, self.live_ptr.get(), self.stream_of(rank))
+            }
         })?;
         // SAFETY: selection produced exactly t real rows on this stream; peer routers are replicas.
         if account {
@@ -3632,7 +3672,7 @@ mod tests {
         assert_eq!(engine.capture_decode_graphs(DECODE_ROWS)?, 0);
         assert!(engine.graphs_warmed.get());
         assert_eq!(engine.graphs.borrow().len(), 0);
-        let key = GraphKey { layer: 0, rows: 1, table_stride: 1, previous: Previous::First, head: true };
+        let key = GraphKey { stage: super::GraphStage::Exact, layer: 0, rows: 1, table_stride: 1, previous: Previous::First, head: true };
         let calls = Cell::new(0);
         // Serving shape: begin a cycle, launch, record its completion event, and
         // let the next cycle's poll prove completion and settle the capture.

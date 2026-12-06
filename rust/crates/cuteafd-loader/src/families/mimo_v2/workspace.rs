@@ -171,6 +171,7 @@ impl MimoWorkspaceLayout {
         cfg: &MimoV2Config,
         options: MimoWorkspaceOptions,
     ) -> Result<Self, CacheGeometryError> {
+        let family = cfg.program_family();
         if options.rows == 0
             || options.waves == 0
             || options.decode && options.waves != 1
@@ -180,7 +181,7 @@ impl MimoWorkspaceLayout {
             || options.spark && !options.lead
             || cfg.head_dim != 192
             || cfg.v_head_dim != 128
-            || cfg.program_family().is_err()
+            || family.is_err()
         {
             return Err(CacheGeometryError::Unsupported {
                 family: "mimo_v2",
@@ -265,7 +266,12 @@ impl MimoWorkspaceLayout {
             } else {
                 256
             },
-            ids: bytes("MiMo token ids", &[live, 4])?,
+            // The ordered id upload also publishes the aligned decode step header.
+            ids: if options.decode && matches!(family.as_deref(), Ok("mimop" | "mimop2")) {
+                bytes("MiMo token ids", &[live, 4])?.checked_next_multiple_of(16)
+                    .and_then(|offset| offset.checked_add(16))
+                    .ok_or(CacheGeometryError::Overflow("MiMo token ids and decode header"))?
+            } else { bytes("MiMo token ids", &[live, 4])? },
             select: bytes("MiMo greedy ids/statuses", &[t, 8])?,
             head_workspace: if options.with_head {
                 bytes("MiMo slot heads", &[options.head_workspace_bytes.max(256), options.waves])?

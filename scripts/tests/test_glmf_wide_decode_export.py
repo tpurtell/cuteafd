@@ -1639,3 +1639,39 @@ include("{module}")
     )
     assert bad.returncode != 0
     assert "unknown/unregistered namespace 'missing_test_namespace'" in " ".join(bad.stderr.split())
+
+
+@pytest.mark.parametrize("k3", [False, True])
+def test_mimo_live_export_mirrors_only_pro_decode_work(exporter, monkeypatch, k3):
+    from live_programs.mimo import append_live_work
+
+    @dataclasses.dataclass
+    class Geometry:
+        name: str
+        heads: int
+        full_kv_heads: int
+        swa_kv_heads: int
+        dense_inter: int
+
+    g = Geometry("mimo_v2_pro", 128, 8, 8, 16384)
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "MIMO_V26_PRO", g, raising=False)
+    split = dataclasses.replace(g, heads=64, full_kv_heads=4, swa_kv_heads=4, dense_inter=8192)
+    work = [(family, *item) for family, geometry, build in [("mimop", g, exporter.mimo_programs),
+            ("mimop2", split, exporter.mimo_head_split_programs), ("mimo", g, exporter.mimo_programs)]
+            for item in build(geometry, 64, 4096, 131072, p3c_k3_kv=k3)]
+    exact = list(work)
+    append_live_work(work, types.SimpleNamespace(geometries=("mimop", "mimop2", "mimo"), decode_rows=64))
+    live = work[len(exact):]
+    expected = {(family, stem + "_live") for family, stem, _, _, _ in exact
+                if family != "mimo" and "m4096" not in stem and stem != "head_fp8"}
+    assert expected == {(family, stem) for family, stem, *_ in live}
+    assert len(live) == len(expected)
+    for family, stem, op, params, build in live:
+        _, _, (geometry,), kwargs = build()
+        assert kwargs["live_rows"] and params["live_rows"]
+        assert geometry.heads == (128 if family == "mimop" else 64)
+        if op == "qkv_post":
+            assert kwargs["max_rows"] == 64
+        if op == "ffn":
+            assert kwargs["inter"] == geometry.dense_inter
