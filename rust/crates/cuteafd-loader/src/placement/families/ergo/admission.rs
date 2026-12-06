@@ -2278,13 +2278,13 @@ mod tests {
             prefix_entries: 0,
             device_sampling: true,
         };
-        let make_budgets = |ranks: usize, gpu_cap: u64, spark_cap: u64| {
+        let make_budgets = |ranks: usize, gpu_caps: [u64; 2], spark_cap: u64| {
             let mut b = (0..2)
                 .map(|gpu| {
                     planned_budget(
                         gpu,
-                        gpu_cap,
-                        gpu_cap,
+                        gpu_caps[usize::from(gpu)],
+                        gpu_caps[usize::from(gpu)],
                         crate::placement::reserve::gpu("ergo"),
                         crate::placement::ArchContext::for_device(
                             "sm_120",
@@ -2298,7 +2298,7 @@ mod tests {
             b
         };
         let run_with = |unit_rows: u64, ranks: usize, onboard: Onboard,
-                        gpu_cap: u64, spark_cap: u64, local: LocalPackage| {
+                        gpu_caps: [u64; 2], spark_cap: u64, local: LocalPackage| {
             let prefill = PrefillPlan {
                 unit_rows,
                 waves: 1,
@@ -2319,7 +2319,7 @@ mod tests {
                 core: &core,
                 projections,
                 catalog,
-                budgets: make_budgets(ranks, gpu_cap, spark_cap),
+                budgets: make_budgets(ranks, gpu_caps, spark_cap),
                 host,
                 prefill,
                 embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
@@ -2351,7 +2351,7 @@ mod tests {
         };
 
         let run_case = |unit_rows, ranks, onboard| run_with(unit_rows, ranks, onboard,
-            512 * GIB, 115 * GIB, LocalPackage::Installed(134_283_968));
+            [512 * GIB; 2], 115 * GIB, LocalPackage::Installed(134_283_968));
 
         // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
         // and charges zero Spark transport or partial-reply planes (including 4096-row >64 MiB frames).
@@ -2390,7 +2390,7 @@ mod tests {
             let refused = run_case(1024, ranks, Onboard::Layers(62)).err().expect("remote suffix must refuse");
             let reason = crate::families::ergo::NativeSparkFormat::Mxfp4.refusal(ranks);
             assert_eq!(refused, invalid(&reason), "a direct refusal must not be wrapped as fallback failure");
-            let shortfall = run_with(1024, ranks, Onboard::Auto, 96 * GIB, 115 * GIB,
+            let shortfall = run_with(1024, ranks, Onboard::Auto, [96 * GIB; 2], 115 * GIB,
                 LocalPackage::Installed(134_283_968)).err().expect("all-local cannot fit");
             assert!(matches!(shortfall, Refusal::InvalidFact(detail)
                 if detail.starts_with(&format!("Ergo component contract: {reason}; all-local fallback refused: "))));
@@ -2398,10 +2398,10 @@ mod tests {
 
         let missing = LocalPackage::Missing("test-native-package".into());
         let reason = missing.refusal_message().unwrap();
-        let direct = run_with(1024, 4, Onboard::Layers(1), 96 * GIB, 115 * GIB, missing.clone())
+        let direct = run_with(1024, 4, Onboard::Layers(1), [96 * GIB; 2], 115 * GIB, missing.clone())
             .err().expect("explicit local needs package");
         assert_eq!(direct, invalid(&format!("{reason}; an explicit 1 RTX expert layers was requested")));
-        let shortfall = run_with(1024, 4, Onboard::Auto, 96 * GIB, 64 * GIB, missing)
+        let shortfall = run_with(1024, 4, Onboard::Auto, [96 * GIB; 2], 64 * GIB, missing)
             .err().expect("all-Spark cannot fit");
         assert!(matches!(shortfall, Refusal::InvalidFact(detail)
             if detail.starts_with(&format!("Ergo component contract: {reason}; all-Spark fallback refused: "))));
@@ -2431,6 +2431,32 @@ mod tests {
         let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 8 * 8192 * 2).unwrap();
         assert_eq!(partial.intake_home, 0);
         assert_eq!((device_bytes(0, "Spark intake"), device_bytes(1, "Spark intake")), (4 * plane, 0));
+        let norms = |admitted: &AdmittedErgo| admitted.layouts[admitted.placement.layers.iter()
+            .position(|layer| layer.experts != ExpertHome::Dense).unwrap()..].iter()
+            .map(|ranks| ranks.iter().map(|rank| rank.operands.contains_key("moe.expert_output_norm"))
+                .collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(norms(&partial), [vec![true, false]].into());
+        // #391: less room on GPU 0 than GPU 1 resolves the Spark home to GPU 1.
+        // Every intake plane and the Spark combine tables follow it; GPU 0
+        // keeps its local combine tables, and both ranks hold the expert
+        // output norms (GPU 0 for onboarded TP partials, GPU 1 for Spark replies).
+        let remote = run_with(1024, 4, Onboard::Layers(12), [480 * GIB, 512 * GIB], 115 * GIB,
+            LocalPackage::Installed(134_283_968)).unwrap();
+        assert_eq!((remote.placement.onboard_layers, remote.spark.spark_ranks, remote.intake_home), (12, 4, 1));
+        let remote_bytes = |gpu: u8, group: &str| remote.solved.items(Location::coordinator(gpu)).unwrap()
+            .iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
+        assert_eq!((remote_bytes(0, "Spark intake"), remote_bytes(1, "Spark intake")), (0, 4 * plane));
+        let intake_planes = remote.solved.facts.allocations.iter()
+            .filter(|a| a.id.starts_with("ergo.spark-link") && a.group == "Spark intake").collect::<Vec<_>>();
+        assert!(!intake_planes.is_empty() && intake_planes.iter().all(|a| a.location == Location::coordinator(1)));
+        let combine = combine_tables_bytes(1024) as u64;
+        let owner = |id: &str| remote.solved.facts.allocations.iter().find(|a| a.id == id)
+            .map(|a| (a.location, a.bytes));
+        assert_eq!(owner("ergo.combine"), Some((Location::coordinator(1), combine)));
+        assert_eq!(owner("ergo.combine.local"), Some((Location::coordinator(0), combine)));
+        assert_eq!((remote_bytes(0, "Ergo Spark combine tables"), remote_bytes(1, "Ergo Spark combine tables")),
+            (combine, combine));
+        assert_eq!(norms(&remote), [vec![true, true]].into());
         // F32 cos and sin planes [262144, 64] on every rank.
         for gpu in 0..2 {
             assert_eq!(device_bytes(gpu, "Ergo RoPE tables"), 2 * 262_144 * 64 * 4);
