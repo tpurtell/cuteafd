@@ -95,6 +95,10 @@ fn family_of_name(family: GraphFamily) -> &'static str {
 
 #[test]
 fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
+    use crate::serving_capacity::qwen_graphs::{
+        qwen4_moe_resolve_reserve, qwen4_moe_working_set, qwen_resolve_reserve, qwen_working_set,
+        GraphCensusError, QwenGraphShapeKey,
+    };
     assert!(matches!(
         model_family("Qwen/Qwen4-35B-A3B-FP8"),
         ExampleGraphFamily::ReceiptGated("qwen4_moe")
@@ -103,17 +107,34 @@ fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
         model_family("Qwen/Qwen3.8-Flash-Next"),
         ExampleGraphFamily::Calibrated(GraphFamily::Qwen4)
     ));
-    for key in [
-        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::Single0Spark,
-        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::SingleSparks,
-        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::Dual0Spark,
-        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::DualSparks,
-    ] {
-        for rank in 0..key.owners() {
-            assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_working_set(key, rank).is_none());
-            assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve(key, rank).is_err());
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+        // Single0Spark rank 0 is calibrated from qwen324-census-run1 and stays strictly
+        // distinct from FlashNext's 48-layer EXL3 working set.
+        let moe_ws = qwen4_moe_working_set(QwenGraphShapeKey::Single0Spark, 0).expect("Single0Spark rank 0");
+        assert_ne!(moe_ws, qwen_working_set(QwenGraphShapeKey::Single0Spark, 0).unwrap());
+        let moe = qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0).unwrap();
+        let flash = qwen_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0).unwrap();
+        assert_eq!((moe.base_bytes, moe.growth_headroom, moe.bytes, moe.source),
+            (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"));
+        assert_ne!(moe.bytes, flash.bytes);
+
+        // Uncalibrated shapes (SingleSparks, Dual0Spark, DualSparks) and out-of-range
+        // ranks continue failing closed without borrowing FlashNext or Single0Spark.
+        for (key, rank) in [
+            (QwenGraphShapeKey::Single0Spark, 1),
+            (QwenGraphShapeKey::SingleSparks, 0),
+            (QwenGraphShapeKey::Dual0Spark, 0),
+            (QwenGraphShapeKey::Dual0Spark, 1),
+            (QwenGraphShapeKey::DualSparks, 0),
+            (QwenGraphShapeKey::DualSparks, 1),
+        ] {
+            assert!(qwen4_moe_working_set(key, rank).is_none(), "{key:?} rank {rank}");
+            assert_eq!(
+                qwen4_moe_resolve_reserve(key, rank),
+                Err(GraphCensusError::Uncalibrated { key, rank }),
+            );
         }
-    }
+    });
 }
 
 #[test]

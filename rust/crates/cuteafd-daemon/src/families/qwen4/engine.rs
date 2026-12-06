@@ -558,6 +558,141 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_single_0spark_graph_policy_is_rank_local_unpinned_and_fits_w1_below_soft_cap() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::decode_graph::device::{self, Basis, Cycle, Preference, Site};
+        use cuteafd_loader::serving_capacity::qwen_graphs::{
+            qwen4_moe_resolve_reserve, QwenGraphShapeKey, QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
+        };
+        let resolved = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0)
+        })?;
+        assert_eq!(
+            (resolved.base_bytes, resolved.growth_headroom, resolved.bytes, resolved.source),
+            (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"),
+        );
+
+        let dev = -324_201;
+        let site = Site {
+            name: "qwen4_moe.segment",
+            cycle: Cycle::Decode,
+            preference: Preference::Adaptive,
+            bootstrap: QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
+            basis: Basis::Bytes,
+            spans_devices: super::super::graph_spanning::spans("qwen4_moe.segment"),
+        };
+        assert!(!site.spans_devices, "qwen4_moe.segment must stay rank-local (Scope::Local)");
+        let mut bank: GraphBank<GraphKey, u64> = GraphBank::with_family("qwen4_moe");
+        bank.attach_device_for_test(dev, resolved.bytes, site)?;
+        device::set_reserve_policy(dev, resolved)?;
+        bank.cache_cycle(Cycle::Decode);
+
+        // Capture and settle the full measured W1Full hot-geometry set (rows 1..=4,
+        // short + long, page_stride=64 & 128 across 41 segments -> 284 unique keys)
+        // lazily with pinned=false, replaying the exact qwen324-census-run1 physical
+        // growth profile (19 x 2 MiB chunks + 265 x 0 B = 39,845,888 B / 38 MiB).
+        let mut keys = Vec::new();
+        for rows in 1..=4usize {
+            for (long, page_stride, pool_stride) in [
+                (false, 64usize, 0usize),
+                (true, 64, 16),
+                (false, 128, 0),
+                (true, 128, 32),
+            ] {
+                let tables = StepTables {
+                    decode: true,
+                    spec: false,
+                    long,
+                    page_width: page_stride,
+                    page_stride,
+                    pool_stride,
+                    ..Default::default()
+                };
+                for seg in 0..=40usize {
+                    let attn = if seg == 40 {
+                        None
+                    } else if seg % 4 == 3 {
+                        Some(Qwen4Attention::Full)
+                    } else {
+                        Some(Qwen4Attention::Gdn)
+                    };
+                    let key = GraphKey::new(seg, rows, attn, &tables);
+                    if bank.get(&key).is_some() {
+                        continue;
+                    }
+                    let ticket = bank.cache_ticket(&key, false, None)
+                        .unwrap_or_else(|| panic!("W1Full key {key:?} must capture below 134 MiB soft cap"));
+                    let nodes = if seg == 40 { 8 } else if attn == Some(Qwen4Attention::Full) { if long { 21 } else { 18 } } else { 16 };
+                    bank.cache_commit(key, keys.len() as u64, ticket, nodes, 1, false);
+                    let growth = if keys.len() < 19 { 2u64 << 20 } else { 0 };
+                    bank.cache_measured(growth);
+                    keys.push(key);
+                }
+            }
+        }
+        assert_eq!(keys.len(), 284, "W1Full must contain exactly 284 unique qwen4_moe.segment keys");
+        assert_eq!(bank.len(), 284);
+        // Every captured W1Full key replays from the bank with zero misses or evictions.
+        for key in &keys {
+            assert!(bank.cached_launch(key).is_some(), "W1Full key {key:?} must hit on replay");
+        }
+        bank.cache_tick();
+
+        let snap = device::snapshots().into_iter().find(|s| s.device == dev).expect("test device snapshot");
+        assert_eq!(snap.reserve, 138 << 20);
+        assert_eq!(snap.soft.limit, 134 << 20);
+        assert_eq!(snap.soft.margin, 4 << 20);
+        assert_eq!(snap.charged, 39_845_888);
+        assert_eq!(snap.pending_capture, 0);
+        assert_eq!(snap.pinned, 0, "no untraced pins on lazy exact-row qwen4_moe.segment");
+        assert_eq!(snap.spanning_bytes, 0);
+        assert_eq!(snap.reserve_policy, Some(resolved));
+        assert_eq!(snap.native_pools.live_execs, 284);
+        assert!(snap.charged < snap.soft.limit);
+        assert!(!snap.hard_stopped);
+        let decode_counters = snap.cycles.get(&Cycle::Decode).expect("decode cycle counters");
+        assert_eq!(decode_counters.captures, 284);
+        assert_eq!(decode_counters.misses, 284);
+        assert_eq!(decode_counters.hits, 284);
+        assert_eq!(decode_counters.evictions, 0);
+        assert_eq!(decode_counters.donor_rekeys, 0);
+        assert_eq!(decode_counters.eager_runs, 0);
+
+        // Source contract: `warm_decode_graphs` seeds observers with 0 startup prewarm shapes
+        // and `replay()` captures lazily without untraced pins.
+        let src = include_str!("engine.rs");
+        let warm = src.rsplit_once("    pub fn warm_decode_graphs(").unwrap().1
+            .split_once("    pub fn check_decode_graphs(").unwrap().0;
+        assert!(warm.contains("0 startup prewarm shapes; lazy capture"));
+        assert!(warm.contains("observe_device("));
+        let replay = src.rsplit_once("    fn replay(&self, key: GraphKey,").unwrap().1
+            .split_once("    fn ple_consumed(").unwrap().0;
+        assert!(replay.contains("cache_ticket(&key, false, None)"));
+
+        // `validate_moe_startup_args` threads `--decode-graphs true` on Single0Spark cleanly
+        // into `moe_plan::Shape { graphs: true, rtx: 1, sparks: 0, .. }`.
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli { #[command(flatten)] engine: super::super::EngineArgs }
+        let cli = Cli::try_parse_from([
+            "t", "--snapshot", "/m", "--native-lib", "/l.so",
+            "--local-experts", "--decode-graphs", "true", "--prefill-rows", "128",
+        ])?;
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let plan = super::super::validate_moe_startup_args(
+            &cli.engine,
+            &cfg,
+            false,
+            cuteafd_loader::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+        )?;
+        assert!(plan.shape.graphs);
+        assert_eq!((plan.shape.rtx, plan.shape.sparks, plan.shape.decode_rows), (1, 0, 64));
+        Ok(())
+    }
+
+    #[test]
     fn media_gathers_pack_sequences_and_shift_mtp_by_one_native_row() {
         use cuteafd_engine::media::{EmbeddingCache, ImageKey, MediaSpan, RequestMedia};
         let key = ImageKey([7;32]);
@@ -1305,7 +1440,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             (None, None)
         };
-        let graphs = (0..gdn_banks.len()).map(|_| GraphBank::new()).collect::<Vec<_>>();
+        let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
         Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape: None, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
             mtp_kv, mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
@@ -1677,9 +1812,11 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Seed each physical device's graph memory observer before lazy first-use
-    /// exact-row capture opens. Startup prewarm and pins are empty: `qwen4.segment`
-    /// is rank-local (`Scope::Local`) on both 1 and 2 GPUs, so every exact row
-    /// shape captures lazily on first serving use under the shared default donor rule.
+    /// exact-row capture opens. Startup prewarm and pins are empty: both
+    /// `qwen4.segment` and `qwen4_moe.segment` are rank-local (`Scope::Local`)
+    /// on 1 and 2 GPUs, so every exact row shape captures lazily on first
+    /// serving use under the shared working-set soft-cap and default donor rule
+    /// (no untraced pins).
     pub fn warm_decode_graphs(&self, sequences: usize, _speculation: bool) -> Result<usize> {
         ensure!(!self.graph_warmed.get(), "Qwen decode graphs already initialized");
         if !self.use_graphs { return Ok(0); }
@@ -1690,7 +1827,8 @@ impl<'a> Qwen4Engine<'a> {
             crate::shared::decode_graph::device::observe_device(self.library, bank.device.id)?;
         }
         self.graph_warmed.set(true);
-        tracing::info!(shape = ?self.graph_shape(), "Qwen exact-row decode graphs ready (0 startup prewarm shapes; lazy capture)");
+        tracing::info!(family = self.cfg.family_id(), shape = ?self.graph_shape(),
+            "Qwen exact-row decode graphs ready (0 startup prewarm shapes; lazy capture)");
         Ok(0)
     }
 

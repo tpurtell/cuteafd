@@ -1181,7 +1181,7 @@ mod tests {
                 name: "qwen4_moe.segment",
                 cycle: Cycle::Decode,
                 preference: Preference::Adaptive,
-                bootstrap: 152_684,
+                bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
                 basis: Basis::Bytes,
                 spans_devices: false,
             }
