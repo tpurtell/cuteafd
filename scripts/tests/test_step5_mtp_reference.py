@@ -46,11 +46,13 @@ def test_mtp_shared_arena_target_history_and_logits_retire_before_prefill_draft(
     dispatch = scheduler.split("let finished = round_packed(&mut prefills,", 1)[1]
     ordered(dispatch, "if group.len() > 1 {", "return prefill_group(",
             "group.iter_mut().map(|p|")
-    chunk = dispatch.split("group.iter_mut().map(|p|", 1)[1].split("p.done += chunk.len();", 1)[0]
+    chunk, committed = dispatch.split("group.iter_mut().map(|p|", 1)[1].split("p.commit_chunk(end, outcome)?;", 1)
     ordered(chunk, "engine.prefill_device(", "if end == p.tokens.len() {",
             "p.prompt_row = Some(logits.row_host(", "probe::device_rows(",
-            "selector.select(&logits, &batch)?", "p.first = Some(take(",
+            "selector.select(&logits, &batch)?", "p.first = match take(",
+            "Ok(token) => Some(token)", "Err(error) => return Ok(Err(error))",
             "if effective_neural(neural, &p.job.probe) {", "engine.prefill_draft(")
+    assert "p.ticket.prefill(" in committed
 
 
 def test_singleton_packing_diagnostic_copy_is_test_only():

@@ -595,7 +595,7 @@ mod tests {
     fn cold_decode_probe_commits_once_before_prefill_draft_binding() -> Result<()> {
         let scheduler = include_str!("../../shared/qwen/scheduler.rs");
         let cold = scheduler.split("let decode = p.job.probe.as_ref()").nth(1).unwrap()
-            .split("p.done += chunk.len();").next().unwrap();
+            .split_once("p.commit_chunk(end, outcome)?;").unwrap().0;
         assert!(cold.contains("step.decode"));
         assert!(cold.contains("engine.score_device("));
         assert!(cold.contains("engine.prefill_draft(&p.placement, start, chunk"));
