@@ -469,10 +469,12 @@ pub fn spark_endpoint(
 /// Exact shared SparkLink owner envelope for a phase-static partial endpoint.
 /// No separate private ring or staging accounting; the allocator consumes
 /// this very geometry and checks the probed candidate before readiness.
+/// Every intake rank plane lands on `gpu`, the Spark home whose combine reads
+/// all of them in one launch (`execution.rs` land).
 pub fn prepared_spark_link(
     cfg: &ErgoConfig, prefill: PrefillPlan,
     policy: crate::families::ergo::replies::ErgoPartialPolicy,
-    decode_rows: usize, spark_ranks: usize,
+    decode_rows: usize, spark_ranks: usize, gpu: u8,
 ) -> Result<crate::placement::PreparedSparkLink> {
     use crate::placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates,
         SparkIntakeMode, SparkIntakeOwners, SparkLinkOwners, SparkWaveOwners, SparkWaveStaging};
@@ -488,7 +490,7 @@ pub fn prepared_spark_link(
         endpoint.ingress.request_row_bytes(cfg.hidden))
         .context("Ergo registered egress geometry")?.0 as u64;
     Ok(PreparedSparkLink::new("ergo.spark-link", SparkLinkOwners {
-        intake: SparkIntakeOwners {gpu:0,ranks:spark_ranks,rows,row_bytes:row_bytes as u64,
+        intake: SparkIntakeOwners {gpu,ranks:spark_ranks,rows,row_bytes:row_bytes as u64,
             waves,mode:SparkIntakeMode::Gpu},
         waves: SparkWaveOwners {ranks:spark_ranks,waves,pinned:0,
             staging:SparkWaveStaging::Registered {slot_bytes:staging}},
@@ -623,7 +625,7 @@ mod runtime_geometry_tests {
                 let policy=ErgoPartialPolicy::from_formats(SparkReplyFormats{
                     prefill:Some(prefill_format),decode:Some(decode_format)});
                 let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
-                let prepared=prepared_spark_link(&cfg,prefill,policy,64,4)?;
+                let prepared=prepared_spark_link(&cfg,prefill,policy,64,4,0)?;
                 let geometry=prepared.geometry();
                 let ep=geometry.endpoints.endpoint;
                 let (request,response)=ep.wire_bytes(geometry.endpoints.geometry).context("partial wire")?;

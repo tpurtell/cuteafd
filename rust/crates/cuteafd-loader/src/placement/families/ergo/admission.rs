@@ -28,6 +28,19 @@ use cuteafd_core::spark_reply::SparkReplyFormats;
 pub enum When {
     Onboard(usize),
     Embedding(EmbeddingHome),
+    /// The Spark home: the rank whose intake planes the Spark replies land in
+    /// and whose one combine launch reads every rank plane (`execution.rs` land).
+    IntakeHome(u8),
+}
+
+impl When {
+    fn variable(self) -> usize {
+        match self {
+            Self::Embedding(_) => 0,
+            Self::Onboard(_) => 1,
+            Self::IntakeHome(_) => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -291,7 +304,8 @@ pub struct PreparedErgo<'a> {
     pub recipe: ErgoRecipe<'a>,
     budgets: Vec<Budget>,
     local: LocalPackage,
-    layouts: Vec<Vec<LayerLayout>>,
+    /// Layer layouts per intake home, in `recipe.intake_homes` order.
+    layouts: Vec<Vec<Vec<LayerLayout>>>,
     global: GlobalLayout,
     projections: Vec<crate::families::ergo::weight_layout::RankProjections>,
     spark_budget: SparkBudgetInventory,
@@ -305,6 +319,8 @@ pub struct AdmittedErgo {
     pub solved: ResolvedPlan,
     pub local: LocalPackage,
     pub embedding: EmbeddingHome,
+    /// The rank the Spark link lands on and whose combine reads its planes.
+    pub intake_home: u8,
     pub layouts: Vec<Vec<LayerLayout>>,
     pub global: GlobalLayout,
     pub projections: Vec<crate::families::ergo::weight_layout::RankProjections>,
@@ -335,6 +351,8 @@ pub struct ErgoRecipe<'a> {
     /// Attached but unexecutable remote world; permit all-local only.
     pub unavailable_spark_world: Option<String>,
     pub embedding_homes: Vec<EmbeddingHome>,
+    /// Spark homes the contract offers: both RTX of a TP2 pair with Sparks, else GPU 0.
+    pub intake_homes: Vec<u8>,
     pub partial_reply_policy: ErgoPartialPolicy,
     pub cases: Vec<Case<Vec<Component>>>,
     pub peaks: Vec<[u64; 2]>,
@@ -408,22 +426,31 @@ fn single_request_tails(components: &[Component], maximum: u64) -> Result<Vec<Co
     Ok(tails)
 }
 
-/// Each Ergo selection (one embedding home and one onboard count) is the
-/// unconditional case plus that home's and that count's cases. Its sub-MiB
-/// requests share driver blocks, so the shared rounding is priced over the
-/// whole selection, never per case (`pooled_small_request_tails`).
+/// Each Ergo selection (one embedding home, one onboard count and, with a
+/// choice of Spark home, one intake home) is every case whose conditions it
+/// meets. Its sub-MiB requests share driver blocks, so the shared rounding is
+/// priced over the whole selection, never per case (`pooled_small_request_tails`).
 fn pooled_small_request_cases(cases: &[Case<Vec<Component>>], maximum: u64)
     -> Result<Vec<Case<Vec<Component>>>, Refusal> {
-    let of = |pick: fn(&When) -> bool| cases.iter()
-        .filter(move |case| matches!(case.when.as_slice(), [when] if pick(when)));
-    let base = cases.iter().filter(|case| case.when.is_empty()).flat_map(|case| &case.value);
+    let mut domains: [Vec<When>; 3] = Default::default();
+    for &when in cases.iter().flat_map(|case| &case.when) {
+        let domain = &mut domains[when.variable()];
+        if !domain.contains(&when) {
+            domain.push(when);
+        }
+    }
+    let axis = |domain: &[When]| if domain.is_empty() { vec![None] } else { domain.iter().copied().map(Some).collect() };
     let mut pooled = Vec::new();
-    for home in of(|when| matches!(when, When::Embedding(_))) {
-        for count in of(|when| matches!(when, When::Onboard(_))) {
-            let selection = base.clone().chain(&home.value).chain(&count.value).collect::<Vec<_>>();
-            let value = pooled_small_request_tails(&selection, PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
-            if !value.is_empty() {
-                pooled.push(Case { when: [home.when.as_slice(), count.when.as_slice()].concat(), value });
+    for embedding in axis(&domains[0]) {
+        for count in axis(&domains[1]) {
+            for intake in axis(&domains[2]) {
+                let when = [embedding, count, intake].into_iter().flatten().collect::<Vec<_>>();
+                let selection = cases.iter().filter(|case| case.when.iter().all(|w| when.contains(w)))
+                    .flat_map(|case| &case.value).collect::<Vec<_>>();
+                let value = pooled_small_request_tails(&selection, PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+                if !value.is_empty() {
+                    pooled.push(Case { when, value });
+                }
             }
         }
     }
@@ -702,10 +729,20 @@ impl<'a> ProductionInput<'a> {
         let pair = gpus == 2;
         let (_, modes) = executor(gpus).map_err(anyhow_refusal)?;
         let attention = vec![modes[0]; cfg.layers];
-        let layouts = (0..cfg.layers)
-            .map(|layer| LayerLayout::ranks(cfg, layer, gpus, core))
+        // The Spark combine reads every intake plane in one launch, so all
+        // planes land on one Spark home; a TP2 pair offers either RTX and the
+        // solver picks the one that balances Ready slack (`Variable::IntakeHome`).
+        let intake_homes: Vec<u8> = if pair && spark_ranks > 0 { vec![0, 1] } else { vec![0] };
+        let intake_when = |home: u8| if intake_homes.len() > 1 { vec![When::IntakeHome(home)] } else { vec![] };
+        let layouts_by_home = intake_homes
+            .iter()
+            .map(|&home| (0..cfg.layers)
+                .map(|layer| LayerLayout::ranks_with_spark_home(cfg, layer, gpus, core, usize::from(home)))
+                .collect::<anyhow::Result<Vec<_>>>())
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(anyhow_refusal)?;
+        // Matrices and native owners do not depend on the Spark home.
+        let layouts = &layouts_by_home[0];
         let global = GlobalLayout::new(cfg, core).map_err(anyhow_refusal)?;
         let maximum_pages = maximum_pool_tokens.div_ceil(PAGE_ROWS);
         let unit_rows =
@@ -764,10 +801,11 @@ impl<'a> ProductionInput<'a> {
         .map_err(anyhow_refusal)?;
 
         let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats);
-        let transport = if spark_ranks > 0 {
-            Some(super::prepared_spark_link(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
-                .map_err(anyhow_refusal)?)
-        } else { None };
+        let transports = if spark_ranks > 0 {
+            intake_homes.iter().map(|&home| super::prepared_spark_link(cfg, prefill, partial_policy,
+                decode_rows_usize, spark_ranks, home).map(|link| (home, link)))
+                .collect::<anyhow::Result<Vec<_>>>().map_err(anyhow_refusal)?
+        } else { Vec::new() };
         let head_gpu = u8::try_from(gpus - 1).map_err(|_| Refusal::Overflow("Ergo GPUs"))?;
 
         let mut components = crate::placement::planner::serving::ServingOwners {
@@ -1052,24 +1090,6 @@ impl<'a> ProductionInput<'a> {
             }
         }
         components.extend(device_buffer(
-            "ergo.combine".into(),
-            Location::coordinator(0),
-            combine,
-            Lifetime::RESIDENT,
-            Category::Workspace,
-            "Ergo Spark combine tables",
-            maximum_pages,
-        )?);
-        components.extend(buffer(
-            "ergo.host.combine_upload".into(),
-            Location::PINNED,
-            combine_upload_bytes,
-            Lifetime::RESIDENT,
-            Category::Staging,
-            "Ergo ordered combine table staging",
-            maximum_pages,
-        ));
-        components.extend(device_buffer(
             "ergo.head_logits".into(),
             Location::coordinator(head_gpu),
             (stored + trimmed) as u64,
@@ -1097,9 +1117,40 @@ impl<'a> ProductionInput<'a> {
             when: vec![],
             value: components,
         }];
+        // Combine tables live with the Spark home's exchange; GPU 0 keeps its
+        // own for onboarded TP partials when the Spark home is GPU 1.
+        for &home in &intake_homes {
+            let mut value = Vec::new();
+            for (gpu, id, upload) in std::iter::once((home, "ergo.combine", "ergo.host.combine_upload"))
+                .chain((home != 0).then_some((0, "ergo.combine.local", "ergo.host.combine_upload.local")))
+            {
+                value.extend(device_buffer(
+                    id.into(),
+                    Location::coordinator(gpu),
+                    combine,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    "Ergo Spark combine tables",
+                    maximum_pages,
+                )?);
+                value.extend(buffer(
+                    upload.into(),
+                    Location::PINNED,
+                    combine_upload_bytes,
+                    Lifetime::RESIDENT,
+                    Category::Staging,
+                    "Ergo ordered combine table staging",
+                    maximum_pages,
+                ));
+            }
+            cases.push(Case { when: intake_when(home), value });
+        }
 
-        // Embedding home variants: GPU 0 resident vs F32 HostPinned (+ GPU 0 H2D lookup staging).
-        for &home in &embedding_homes {
+        // Embedding home variants: GPU 0 resident vs F32 HostPinned (+ GPU 0 H2D lookup staging),
+        // each with the expert output norms of its Spark home's layouts.
+        for (&home, (&intake, layouts)) in embedding_homes.iter()
+            .flat_map(|home| intake_homes.iter().zip(&layouts_by_home).map(move |intake| (home, intake)))
+        {
             let mut value = Vec::new();
             for gpu in 0..gpus {
                 let rank_layers = layouts.iter().map(|ranks| &ranks[gpu]).collect::<Vec<_>>();
@@ -1140,7 +1191,7 @@ impl<'a> ProductionInput<'a> {
                 ));
             }
             cases.push(Case {
-                when: vec![When::Embedding(home)],
+                when: [vec![When::Embedding(home)], intake_when(intake)].concat(),
                 value,
             });
         }
@@ -1387,12 +1438,14 @@ impl<'a> ProductionInput<'a> {
                 expert_components.extend(buffer(format!("ergo.local_mount.upload.{count}"),Location::PINNED,
                     cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64,load,Category::Staging,"Ergo bounded shared sync upload",maximum_pages));
             }
-            if let Some(transport) = transport.as_ref().filter(|_| count < routed_count) {
+            for (home, transport) in transports.iter().filter(|_| count < routed_count) {
                 // Each Spark intake rank plane is one coordinator request.
                 let link = transport.components(maximum_pages)?;
                 let tails = single_request_tails(&link, maximum_pages)?;
-                expert_components.extend(link);
-                expert_components.extend(tails);
+                cases.push(Case {
+                    when: [vec![When::Onboard(count)], intake_when(*home)].concat(),
+                    value: link.into_iter().chain(tails).collect(),
+                });
             }
             for rank in 0..spark_ranks {
                 let location = Location {
@@ -1480,6 +1533,7 @@ impl<'a> ProductionInput<'a> {
             spark_ranks,
             unavailable_spark_world,
             embedding_homes,
+            intake_homes,
             partial_reply_policy: partial_policy,
             cases,
             peaks,
@@ -1491,7 +1545,7 @@ impl<'a> ProductionInput<'a> {
             recipe,
             budgets,
             local,
-            layouts,
+            layouts: layouts_by_home,
             global,
             projections,
             spark_budget,
@@ -1503,6 +1557,8 @@ impl<'a> ProductionInput<'a> {
 struct Domains<'a> {
     onboard_counts: &'a [usize],
     embedding_homes: &'a [EmbeddingHome],
+    /// The intake home variable and its domain, when the contract offers a choice.
+    intake: Option<(usize, &'a [u8])>,
 }
 
 impl Domains<'_> {
@@ -1531,6 +1587,16 @@ impl Domains<'_> {
                         .position(|h| h == home)
                         .ok_or_else(|| invalid("embedding condition outside domain"))?;
                     (embedding, vec![option])
+                }
+                When::IntakeHome(home) => {
+                    let (variable, homes) = self
+                        .intake
+                        .ok_or_else(|| invalid("intake home condition without a home domain"))?;
+                    let option = homes
+                        .iter()
+                        .position(|h| h == home)
+                        .ok_or_else(|| invalid("intake home condition outside domain"))?;
+                    (variable, vec![option])
                 }
             };
             match domains.get_mut(&variable) {
@@ -1731,6 +1797,7 @@ impl ErgoRecipe<'_> {
             || self.attention.len() != self.cfg.layers
             || self.spark_ranks > 8
             || self.embedding_homes.is_empty()
+            || self.intake_homes.is_empty()
             || self.peaks.len() != self.routed_count + 1
         {
             return Err(invalid("invalid extent or empty domain"));
@@ -1799,9 +1866,14 @@ impl ErgoRecipe<'_> {
         // program (`core_ops.rs` logits): no cuBLAS handle, BLAS workspace or
         // vocabulary-head workspace exists to charge.
 
+        let intake = (self.intake_homes.len() > 1).then(|| {
+            contract.variables.push(Variable::IntakeHome(self.intake_homes.clone()));
+            (contract.variables.len() - 1, self.intake_homes.as_slice())
+        });
         let domains = Domains {
             onboard_counts: &onboard_counts,
             embedding_homes: &self.embedding_homes,
+            intake,
         };
         for case in &self.cases {
             let activation = domains.activation(&case.when, onboard, embedding)?;
@@ -1883,6 +1955,10 @@ impl PreparedErgo<'_> {
         let solve_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
         let (placement, spark) = recipe.execution(&solved)?;
         let embedding = solved.decisions.embedding.unwrap_or(EmbeddingHome::Device(0));
+        let intake_home = solved.decisions.intake_home.unwrap_or(0);
+        let layouts = recipe.intake_homes.iter().position(|&home| home == intake_home)
+            .and_then(|index| layouts.into_iter().nth(index))
+            .ok_or_else(|| invalid("resolved intake home outside the contract"))?;
         Ok(AdmittedErgo {
             cache,
             placement,
@@ -1890,6 +1966,7 @@ impl PreparedErgo<'_> {
             solved,
             local,
             embedding,
+            intake_home,
             layouts,
             global,
             projections,
@@ -2065,10 +2142,16 @@ mod tests {
                 && template.id.ends_with(".storage") && template.view.is_none() => Some(template.clone()),
             _ => None,
         }).collect::<Vec<_>>();
-        let intake = intake.into_iter().map(|t| (t.id.clone(), t)).collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(intake.len(), 4, "one intake plane per Spark rank: {:?}", intake.keys());
-        for plane in intake.values() {
-            assert!(plane.location == Location::coordinator(0));
+        // A TP2 pair offers both RTX as the Spark home: each rank plane is
+        // planned on either GPU, never split across them within one home.
+        let mut homes = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for plane in &intake {
+            let Device::Coordinator(gpu) = plane.location.device else { panic!("{} off the RTX", plane.id) };
+            homes.entry(plane.id.clone()).or_default().insert(gpu);
+        }
+        assert_eq!(homes.len(), 4, "one intake plane per Spark rank: {:?}", homes.keys());
+        assert!(homes.values().all(|gpus| gpus.iter().eq([0, 1].iter())), "{homes:?}");
+        for plane in &intake {
             // Present in every remote onboard case, once per case (checked below).
             let listed = tails(&plane.id);
             assert!(!listed.is_empty() && listed.iter().all(|requests| *requests == vec![plane.bytes]),
@@ -2093,15 +2176,15 @@ mod tests {
             Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).err().expect("checkpoint-limit domain");
         assert_eq!(refused, invalid("invalid extent or empty domain"));
         // Witness r8: every sub-MiB request of one selection (embedding home x
-        // onboard count) shares SM120 driver blocks, so each selection carries
-        // one pooled rounding per device and phase. From Warmup the head GPU's
-        // pool also holds the selector and sampler planes at or below one MiB.
-        let single_when = |pick: fn(&When) -> bool| prepared.recipe.cases.iter()
-            .filter(|c| matches!(c.when.as_slice(), [when] if pick(when))).count();
-        let pooled = prepared.recipe.cases.iter()
-            .filter(|c| matches!(c.when.as_slice(), [When::Embedding(_), When::Onboard(_)])).collect::<Vec<_>>();
-        assert_eq!(pooled.len(), single_when(|w| matches!(w, When::Embedding(_)))
-            * single_when(|w| matches!(w, When::Onboard(_))));
+        // onboard count x Spark home) shares SM120 driver blocks, so each
+        // selection carries one pooled rounding per device and phase. From
+        // Warmup the head GPU's pool also holds the selector and sampler planes
+        // at or below one MiB.
+        let recipe = &prepared.recipe;
+        let pooled = recipe.cases.iter().filter(|c| matches!(c.when.as_slice(),
+            [When::Embedding(_), When::Onboard(_), When::IntakeHome(_)])).collect::<Vec<_>>();
+        assert_eq!(recipe.intake_homes, vec![0, 1]);
+        assert_eq!(pooled.len(), recipe.embedding_homes.len() * (recipe.routed_count + 1) * 2);
         let head_small = all.iter().filter_map(|c| match &c.kind {
             ComponentKind::Allocation { template, .. } if template.id.starts_with("selector.")
                 && template.location == Location::coordinator(1) && template.bytes <= 1 << 20 => Some(template.bytes),
@@ -2341,10 +2424,12 @@ mod tests {
             "partial Spark placement must charge Spark partial reply planes"
         );
         // Default BF16 prefill replies land 8 expert partials of 8192 BF16
-        // values per row: one rank plane each on GPU 0, sized by that format.
+        // values per row: one rank plane each on the Spark home, sized by that
+        // format. Equal budgets keep the first home, GPU 0.
         let device_bytes = |gpu: u8, group: &str| partial.solved.items(Location::coordinator(gpu)).unwrap()
             .iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
         let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 8 * 8192 * 2).unwrap();
+        assert_eq!(partial.intake_home, 0);
         assert_eq!((device_bytes(0, "Spark intake"), device_bytes(1, "Spark intake")), (4 * plane, 0));
         // F32 cos and sin planes [262144, 64] on every rank.
         for gpu in 0..2 {
