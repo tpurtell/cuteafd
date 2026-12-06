@@ -110,6 +110,11 @@ pub fn qwen_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
         .map_err(|error| error.to_string())
 }
 
+/// Solved contiguous whole-layer cut (`rtx0` owns layers `0..12` = 13 segments,
+/// `rtx1` owns layers `12..40` = 28 segments) physically measured in
+/// `qwen324-dual-census-run1` (job `#6820`).
+pub const QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT: usize = 12;
+
 /// Measured SM120 exact-row C1 working-set census inputs for `qwen4_moe`
 /// (`qwen4_moe.segment`, `Scope::Local`, 40 layers / 41 segments, BF16 core +
 /// W8A8 FP8 experts, empty startup prewarm and empty pins, lazy capture under
@@ -143,11 +148,6 @@ pub fn qwen_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
 ///     Run 3 ext (`406` execs) = 56.00 MiB (58,720,256 B; 66 MiB below soft cap).
 ///     Resolved: `soft = 122 MiB` (127,926,272 B), `growth_headroom = 8 MiB`
 ///     (8,388,608 B), `hard = 130 MiB` (136,314,880 B).
-/// Solved contiguous whole-layer cut (`rtx0` owns layers `0..12` = 13 segments,
-/// `rtx1` owns layers `12..40` = 28 segments) physically measured in
-/// `qwen324-dual-census-run1` (job `#6820`).
-pub const QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT: usize = 12;
-
 const MOE_SINGLE_WORKING_SET: crate::placement::graph_reserve::WorkingSet =
     crate::placement::graph_reserve::WorkingSet {
         w1: 39_845_888,
