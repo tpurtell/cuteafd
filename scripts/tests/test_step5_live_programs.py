@@ -109,6 +109,7 @@ def test_shared_twins_are_selected_by_step5_target_shapes(step5, exporter, monke
     assert glmf_only and not any(step5.is_section_projection(entry) for entry in glmf_only)
 
     ctx = types.SimpleNamespace(geometries=("step5", "dense_trellis_k6"), prefill_rows=4096, max_context=1 << 20,
+                                dense_families=("glmf", "step5"),
                                 geometry_context=lambda name, context: context, args=types.SimpleNamespace())
     before = {(family, suffix) for family, suffix, *_ in work}
     step5.append_live_work(work, ctx)
@@ -118,6 +119,47 @@ def test_shared_twins_are_selected_by_step5_target_shapes(step5, exporter, monke
     assert any(name.startswith("native_attention_n4096_k12288") for name in shared)
     assert any(name.startswith("trellis_") or "trellis" in name for name in shared)
     assert all(name.endswith("_live") for name in shared)
+
+
+@pytest.mark.parametrize("families", [("step5",), ("glmf", "step5"), ("step5", "glmf", "kimik3")])
+def test_fused_k8_live_twins_match_the_target_fused_row_policies(step5, monkeypatch, families):
+    """MC K8 compact cores decode through ``{fused_program}_live`` in the bucketed arm (#319)."""
+    for name in ("trellis_linear", "trellis_transform"):
+        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
+    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+    expected = {}
+    for policy in dense_aot.row_policies(families):
+        geometry = (policy["input_features"], policy["output_features"], policy["sharded_side"])
+        if policy.get("bits") == 8 and policy.get("fused_program") and geometry in step5.TRELLIS_GEOMETRIES:
+            expected[f"{policy['fused_program']}_live"] = (*geometry, policy["codebook"])
+    live = step5.step5_fused_k8_live_programs(families)
+    actual = {stem: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"])
+              for stem, _, p, _ in live}
+    assert len(actual) == len(live) and actual == expected
+    exact = {stem: params for stem, op, params, _ in dense_aot.programs(families=families, input_dtype="bf16")
+             if op == "trellis_linear_fused"}
+    for stem, op, params, build in live:
+        assert op == "trellis_linear_fused" and build.keywords == params
+        assert params == {**exact[stem.removesuffix("_live")], "live_rows": True}, stem
+    if families[0] == "step5":
+        # The runtime names the on arm refused without (min card, mcg codebook).
+        for name in ("q", "kv", "o", "shared_gate_up", "shared_down", "dense_gate_up", "dense_down"):
+            assert f"trellis_step5_{name}_mcg_k8_fused_live" in actual
+        assert "trellis_step5_o_tp2_mcg_k8_fused_live" in actual
+    assert not any("lm_head" in stem or "mtp" in stem for stem in actual)
+
+    # append_live_work emits each twin once, also beside GLM Flash's fused twins.
+    ctx = types.SimpleNamespace(geometries=("step5", "dense_trellis_k6"), prefill_rows=4096, max_context=1 << 20,
+                                dense_families=families,
+                                geometry_context=lambda name, context: context, args=types.SimpleNamespace())
+    work = [("dense_trellis_k6", *item) for item in dense_aot.programs(families=families, input_dtype="bf16")]
+    if "glmf" in families:
+        work += [("dense_trellis_k6", *item) for item in dense_aot.glmf_fused_k8_live_programs(families=families)]
+    step5.append_live_work(work, ctx)
+    names = [(family, suffix) for family, suffix, *_ in work]
+    assert len(names) == len(set(names))
+    assert {("dense_trellis_k6", stem) for stem in expected} <= set(names)
 
 
 def test_step5_is_an_opt_in_namespace_and_default_exports_are_unchanged(step5):

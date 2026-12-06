@@ -298,4 +298,6 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 page_rows=ctx.page_rows)]
     if wants_dense:
         from export_b12x_dense_trellis_k6_aot import glmf_fused_k8_live_programs
-        work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=ctx.dense_families)]
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=ctx.dense_families)
+                 if ("dense_trellis_k6", item[0]) not in existing]
