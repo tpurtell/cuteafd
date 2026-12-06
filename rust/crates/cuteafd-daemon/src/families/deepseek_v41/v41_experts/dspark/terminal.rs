@@ -230,19 +230,21 @@ impl DsparkTerminal<'_, '_> {
         validate_sampling_state(self.capacity, self.sampling_requests, requests)
     }
     unsafe fn enqueue(&self, requests: usize) -> Result<()> {
-        unsafe { self.enqueue_on(requests, self.stream.raw) }
+        unsafe { self.enqueue_on(requests, self.stream.raw, TerminalRecord::Execute) }
     }
-    pub(super) unsafe fn enqueue_on(&self, requests: usize, stream: *mut c_void) -> Result<()> {
-        self.validate_sampling(requests)?;
+    pub(super) unsafe fn enqueue_on(&self, requests: usize, stream: *mut c_void, record: TerminalRecord) -> Result<()> {
+        record.check(self.capacity, self.sampling_requests, requests)?;
         let head = self.local_head.as_ref().context("terminal requires external vocabulary projection")?;
+        // SAFETY: execution was validated against live sampling state above;
+        // capture records the same commands and replay validates before launch.
         unsafe {
-            self.enqueue_normalize_on(requests, stream)?;
+            self.enqueue_normalize_geometry(requests, stream)?;
             let span = self.timing.begin_retained("head", "head", None, requests * self.width, stream)?;
             crate::families::deepseek_v41::v41_tensors::project_vocabulary(self.stream.library, head.kernel.as_ref(),
                 head.weights.weight(), head.weights.copy().zip(head.fp8_scratch.as_ref()), self.normalized.buffer,
                 self.shared_logits.buffer, requests * self.width, stream)?;
             self.timing.end_retained(span, stream)?;
-            self.enqueue_sampling_on(requests, stream)
+            self.enqueue_sampling_geometry(requests, stream)
         }
     }
     unsafe fn enqueue_normalize_on(&self, requests: usize, stream: *mut c_void) -> Result<()> {
@@ -407,6 +409,24 @@ fn validate_sampling_state(capacity: usize, staged: Option<usize>, requests: usi
     validate_geometry(capacity, requests)?;
     ensure!(staged == Some(requests), "sampling state does not match live requests");
     Ok(())
+}
+
+/// What recording the complete terminal must prove about sampling state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalRecord {
+    /// Eager execution consumes the staged RNG ranges and temperatures.
+    Execute,
+    /// Graph capture only records commands against the real RNG storage, so
+    /// startup prewarm needs no admitted request; replay validates before launch.
+    Capture,
+}
+impl TerminalRecord {
+    pub(super) fn check(self, capacity: usize, staged: Option<usize>, requests: usize) -> Result<()> {
+        match self {
+            Self::Execute => validate_sampling_state(capacity, staged, requests),
+            Self::Capture => validate_geometry(capacity, requests),
+        }
+    }
 }
 
 #[cfg(test)]

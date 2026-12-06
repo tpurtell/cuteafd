@@ -1,6 +1,7 @@
 //! Draft transformer chain with optional shared embedding and terminal heads.
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use super::{DsparkStage, DsparkTerminal, DsparkWeights};
+use super::terminal::TerminalRecord;
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
@@ -370,9 +371,12 @@ impl DsparkChain<'_, '_> {
         Ok(())
     }
     unsafe fn enqueue(&mut self, reads: &[WindowRead; 3], requests: usize) -> Result<()> {
-        unsafe { self.enqueue_geometry(&reads.each_ref().map(WindowRead::geometry), requests) }
+        unsafe { self.enqueue_geometry(&reads.each_ref().map(WindowRead::geometry), requests, TerminalRecord::Execute) }
     }
-    unsafe fn enqueue_geometry(&mut self, reads: &[WindowGeometry; 3], requests: usize) -> Result<()> {
+    /// Execution needs staged sampling for a local terminal; capture (startup
+    /// prewarm included) records commands only and needs no admitted request.
+    unsafe fn enqueue_geometry(&mut self, reads: &[WindowGeometry; 3], requests: usize,
+        record: TerminalRecord) -> Result<()> {
         let forward = self.timing.begin_retained("forward", "forward", None, requests * self.width, self.stream.raw)?;
         if let Some(embedding) = self.embedding {
             let output = self.inputs();
@@ -431,7 +435,7 @@ impl DsparkChain<'_, '_> {
                     requests * 4,
                     self.stream.raw,
                 )?;
-                terminal.enqueue_on(requests, self.stream.raw)?;
+                terminal.enqueue_on(requests, self.stream.raw, record)?;
             }
         }
         Ok(())
@@ -486,7 +490,7 @@ impl DsparkChain<'_, '_> {
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
         }
-        let launched = unsafe { self.enqueue_geometry(reads, count) };
+        let launched = unsafe { self.enqueue_geometry(reads, count, TerminalRecord::Capture) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream.library, self.stream.raw, &mut ticket); ticket.capture_result(captured) };
         self.invalidate();
         match (launched, captured) {
@@ -662,6 +666,29 @@ mod failure_tests {
         crate::shared::decode_graph::census::keyed_site_fixture("dspark_chain", -164_404,
             (2usize, 5usize),
             "families::deepseek_v41::v41_experts::dspark::chain::failure_tests::dspark_chain_has_keyed_capture_hit_and_census_identity")
+    }
+
+    #[test]
+    fn single_device_startup_draft_capture_needs_no_staged_sampling() -> Result<()> {
+        // Min layout (one RTX rank) keeps the terminal inside the chain, and
+        // startup prewarm runs before any request stages sampling state.
+        let capacity = 16;
+        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(1, 0, capacity, 7);
+        assert!(!entries.is_empty(), "min layout prewarms draft graphs at startup");
+        for entry in entries {
+            // The startup capture used to record with execution's check.
+            let error = TerminalRecord::Execute.check(capacity, None, entry.requests).unwrap_err();
+            assert_eq!(error.to_string(), "sampling state does not match live requests");
+            TerminalRecord::Capture.check(capacity, None, entry.requests)?;
+            TerminalRecord::Execute.check(capacity, Some(entry.requests), entry.requests)?;
+        }
+        assert!(TerminalRecord::Capture.check(capacity, None, capacity + 1).is_err());
+        assert!(TerminalRecord::Execute.check(capacity, Some(2), 3).is_err());
+        let production = include_str!("chain.rs").split("#[cfg(test)]\nmod failure_tests").next().unwrap();
+        assert!(production.contains("self.enqueue_geometry(reads, count, TerminalRecord::Capture)"));
+        assert!(production.contains("requests, TerminalRecord::Execute) }"));
+        assert!(production.contains("terminal.enqueue_on(requests, self.stream.raw, record)"));
+        Ok(())
     }
 
     #[test]
