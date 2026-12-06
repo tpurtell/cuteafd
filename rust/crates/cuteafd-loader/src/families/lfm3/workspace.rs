@@ -14,8 +14,14 @@ pub const ORDERED_UPLOADS: [&str; 9] = [
     "probabilities",
 ];
 
+/// The one owner ID of a rank's workspace arena, admitted and retained alike.
+pub fn workspace_id(rank: usize) -> String {
+    format!("lfm3.r{rank}.workspace")
+}
+
+/// The workspace arena of logical rank `rank`, named by [`workspace_id`].
 pub fn workspace_layout(
-    name: &str,
+    rank: usize,
     ranks: usize,
     rows: usize,
     context: usize,
@@ -44,7 +50,7 @@ pub fn workspace_layout(
     let i32s = bytes(rows, 1, 4)?;
     let i64s = bytes(rows, 1, 8)?;
     WeightArenaLayout::new(
-        name,
+        workspace_id(rank),
         [
             ("hidden", h),
             ("norm", h),

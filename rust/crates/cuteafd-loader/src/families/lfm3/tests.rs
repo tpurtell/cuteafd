@@ -478,6 +478,77 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
     Ok(())
 }
 
+/// Startup reconciles retained owners against these admitted ones by name and
+/// exact bytes: each rank's workspace arena is admitted under the name the
+/// engine gives its layout, and its paged KV at the backing the engine
+/// allocates, 2 MiB tail included.
+#[test]
+fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
+    use crate::placement::{graph_reserve, planner as p};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let checkpoint = synthetic_checkpoint();
+    let cfg = Config::parse(&checkpoint)?;
+    let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+        id: id.into(),
+        locations,
+        physical_bytes: 32 << 30,
+        logical_bytes: 32 << 30,
+        headroom: 1 << 30,
+        baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+    };
+    let (rows, context, head_rows, scratch) = (4096, 8192, 64, 64 << 20);
+    for world in [1usize, 2] {
+        for pool in [None, Some(32768 + 64 * 7)] {
+            let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+            let mut budgets = (0..world)
+                .map(|rank| budget(&format!("rtx{rank}"), vec![p::Location::coordinator(rank as u8)]))
+                .collect::<Vec<_>>();
+            budgets.push(budget("host", vec![p::Location::HOST, p::Location::PINNED]));
+            let plan = MemoryPolicy::default().scoped(|| {
+                admission::solve(
+                    &checkpoint,
+                    admission::Settings {
+                        formats: cache::KvFormats::default(),
+                        context: p::Context::pinned(context as u64),
+                        pool,
+                        target: None,
+                        slots: 4,
+                        rows,
+                        head_rows,
+                        mark_slots: 4,
+                        device_sampling: true,
+                        peer_diagnostics: false,
+                        weight_limit: crate::placement::ResidentWeights(u64::MAX),
+                        host_prefix: None,
+                        graphs: &graphs,
+                    },
+                    budgets,
+                    scratch,
+                )
+            })?;
+            let pages = usize::try_from(plan.pool_tokens / 64)?;
+            let page_bytes = usize::try_from(
+                cfg.cache_geometry(cache::KvFormats::default(), world, rows as u64)?.ranks[0].persistent_unit_bytes,
+            )?;
+            for rank in 0..world {
+                let owned = |id: &str| {
+                    plan.facts.allocations.iter().filter(|owner| owner.id == id && owner.view.is_none())
+                        .map(|owner| (owner.location, owner.bytes)).collect::<Vec<_>>()
+                };
+                let location = p::Location::coordinator(rank as u8);
+                let work = workspace::workspace_layout(rank, world, rows, context, head_rows,
+                    cache::KvFormats::default(), scratch)?;
+                assert_eq!(work.id(), workspace::workspace_id(rank));
+                assert_eq!(owned(work.id()), [(location, work.bytes() as u64)], "world={world}");
+                let full = admission::full_kv_backing(page_bytes, pages)? as u64;
+                assert_eq!(owned(&format!("lfm3.r{rank}.full")), [(location, full)], "world={world} pool={pool:?}");
+                assert!(full >= (page_bytes * pages) as u64 && full - ((page_bytes * pages) as u64) < 2 << 20);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the published LiquidAI checkpoint at LFM3_TEST_SNAPSHOT"]
 fn published_checkpoint_headers_roles_and_pages() -> Result<()> {

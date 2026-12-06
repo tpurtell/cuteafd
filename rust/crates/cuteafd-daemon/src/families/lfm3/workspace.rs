@@ -1,4 +1,4 @@
-//! One admitted row workspace per lane. Conv and GQA reuse a projection plane.
+//! One admitted row workspace per rank. Conv and GQA reuse a projection plane.
 use super::batch::Tables;
 use crate::shared::{
     memory::{device::Stream, receipts::Inventory, weight_arena::DeviceArena},
@@ -9,7 +9,7 @@ use cuteafd_core::memory_layout::{arena_class::ReadWrite, ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer as B;
 use cuteafd_loader::families::lfm3::{
     cache::KvFormats,
-    workspace::{workspace_layout, ORDERED_UPLOADS},
+    workspace::{workspace_id, workspace_layout, ORDERED_UPLOADS},
 };
 
 pub struct Workspace<'a> {
@@ -48,11 +48,11 @@ impl<'a> Workspace<'a> {
     pub fn inventory(&self, inv: &mut Inventory<'_>, rank: usize) -> Result<()> {
         self._arena
             .allocation()
-            .inventory(inv, &format!("lfm3.r{rank}.workspace"))
+            .inventory(inv, &workspace_id(rank))
     }
     pub fn new(
         stream: &Stream<'a>,
-        lane: usize,
+        rank: usize,
         ranks: usize,
         rows: usize,
         context: usize,
@@ -61,7 +61,7 @@ impl<'a> Workspace<'a> {
         scratch: usize,
     ) -> Result<Self> {
         let layout = workspace_layout(
-            &format!("lfm3.workspace.gpu{}.lane{lane}", stream.device.id),
+            rank,
             ranks,
             rows,
             context,
@@ -212,7 +212,7 @@ mod tests {
             let heads = 16 / ranks;
             let kv_heads = 4 / ranks;
             let layout = workspace_layout(
-                "lfm3.workspace.test",
+                0,
                 ranks,
                 4096,
                 32768,

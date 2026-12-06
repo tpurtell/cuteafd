@@ -36,7 +36,6 @@ pub struct CacheLayout {
     pub layers: Vec<Plane>,
     pub ring: AppendRing,
     pub page_bytes: usize,
-    pub page_pool: usize,
     pub active: usize,
     pub mark_bytes: usize,
     pub identity: PrefixIdentity,
@@ -144,7 +143,6 @@ impl CacheLayout {
             layers,
             ring,
             page_bytes: page_pool / pages,
-            page_pool,
             active,
             mark_bytes,
             identity,
@@ -206,7 +204,14 @@ impl<'a> Cache<'a> {
     }
     pub fn new(device: Device<'a>, layout: CacheLayout, mark_slots: usize) -> Result<Self> {
         let alloc = |bytes, tag| Allocation::new(device, bytes, tag).map(Rc::new);
-        let paged = alloc(layout.page_pool, Tag::kv("lfm3/full"))?;
+        // The admitted backing: the pages plus the 2 MiB tail the driver commits anyway.
+        let paged = alloc(
+            cuteafd_loader::families::lfm3::admission::full_kv_backing(
+                layout.page_bytes,
+                layout.pages,
+            )?,
+            Tag::kv("lfm3/full"),
+        )?;
         let live = alloc(layout.active, Tag::kv("lfm3/conv-and-swa"))?;
         let marks = (mark_slots > 0)
             .then(|| {

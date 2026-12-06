@@ -120,7 +120,7 @@ impl<'a> Engine<'a> {
             let weights = Weights::load(device, checkpoint, index, world, &stream)?.target(&cfg)?;
             let work = Workspace::new(
                 &stream,
-                0,
+                index,
                 world,
                 cap.rows,
                 cap.context,

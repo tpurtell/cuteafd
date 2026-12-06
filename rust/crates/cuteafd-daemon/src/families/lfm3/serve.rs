@@ -708,19 +708,29 @@ mod tests {
         Ok(())
     }
 
-    /// Receipts are named exactly as `Engine::inventory` names them on TP2;
-    /// physical GPUs 3 and 5 are logical ranks 0 and 1.
+    /// Receipts come from the engine's own owner mechanisms on TP2: arena
+    /// backings (weights and the workspace) as `weight_view`, plain device
+    /// owners under the retained inventory prefix. Physical GPUs 3 and 5 are
+    /// logical ranks 0 and 1. Names and extents come from the shared functions
+    /// admission uses, so a renamed or resized owner cannot pass here alone.
     #[test]
     fn runtime_inventory_reconciles_every_engine_owner_against_admission() -> Result<()> {
-        use crate::shared::memory::receipts::Inventory;
+        use crate::shared::memory::{device::WeightArenaBacking, receipts::Inventory, MemoryKind};
         use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader::families::lfm3::{
+            admission::full_kv_backing, reduce_receive_sizes, workspace::workspace_id,
+        };
         let gpu = p::Location::coordinator;
         let owner = |id: &str, location, bytes| {
             p::Allocation::buffer(id, location, bytes, p::Lifetime::RESIDENT, Category::Workspace, "test")
         };
-        let sizes = cuteafd_loader::families::lfm3::reduce_receive_sizes(4096);
-        let slot = sizes[0] as u64;
-        let slots = sizes.len() as u64;
+        let sizes = reduce_receive_sizes(4096);
+        let (slot, slots) = (sizes[0] as u64, sizes.len() as u64);
+        // A pool whose request is not 2 MiB-aligned: the admitted owner carries its tail.
+        let (page_bytes, pages) = (6_141_056usize, 16_000usize);
+        let full = full_kv_backing(page_bytes, pages)? as u64;
+        assert!(full > (page_bytes * pages) as u64 && full % (2 << 20) == 0);
+        let workspace = 379_745_280u64;
         let mut planned = Vec::new();
         for rank in 0..2u8 {
             planned.push(p::Allocation::buffer(
@@ -731,8 +741,9 @@ mod tests {
                 Category::Weights,
                 "weight arena",
             ));
-            for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
-                ("marks", 1 << 20), ("peer.recv", slots * slot), ("peer.control", 256), ("peer.abort", 256)] {
+            planned.push(owner(&workspace_id(rank.into()), gpu(rank), workspace));
+            for (name, bytes) in [("full", full), ("active", 7 << 20), ("marks", 1 << 20),
+                ("peer.recv", slots * slot), ("peer.control", 256), ("peer.abort", 256)] {
                 planned.push(owner(&format!("lfm3.r{rank}.{name}"), gpu(rank), bytes));
             }
             planned.push(owner(&format!("lfm3.r{rank}.upload.tokens"), p::Location::PINNED, 4096));
@@ -751,12 +762,19 @@ mod tests {
                 address += 1u64 << 40;
                 cuteafd_ffi::CuteafdDeviceBuffer { ptr: address as *mut _, bytes: bytes as usize, device_id, flags: 0 }
             };
-            let mut arenas = Vec::new();
             for (rank, &device) in physical.iter().enumerate() {
-                let arena = buffer(device, 1 << 30);
-                arenas.push(p::Receipt { allocation: planned[rank * 9].clone(), address: arena.ptr as u64 });
-                for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
-                    ("marks", 1 << 20), ("peer.control", 256), ("peer.abort", 256)] {
+                for (id, bytes, kind, view) in [
+                    (format!("lfm3/target/rtx{rank}"), 1u64 << 30, MemoryKind::Weights, format!("r{rank}.embed")),
+                    (workspace_id(rank), workspace, MemoryKind::Workspace, workspace_id(rank)),
+                ] {
+                    if id != skip {
+                        let arena = buffer(device, bytes);
+                        let backing = WeightArenaBacking { id: &id, buffer: arena, kind };
+                        retained.weight_view(&view, cuteafd_ffi::CuteafdDeviceBuffer { bytes: 4096, ..arena }, backing)?;
+                    }
+                }
+                for (name, bytes) in [("full", full), ("active", 7 << 20), ("marks", 1 << 20),
+                    ("peer.control", 256), ("peer.abort", 256)] {
                     let name = format!("lfm3.r{rank}.{name}");
                     if name != skip {
                         retained.device(&name, buffer(device, bytes))?;
@@ -771,7 +789,7 @@ mod tests {
             if let Some(name) = extra {
                 retained.device(name, buffer(5, 4096))?;
             }
-            Ok(arenas.into_iter().chain(retained.receipts).collect())
+            Ok(retained.receipts)
         };
         reconcile_runtime_inventory(&planned, &receipts("", None)?)?;
 
@@ -783,8 +801,14 @@ mod tests {
         single.iter_mut().find(|o| o.id == "lfm3.r1.peer.recv").unwrap().bytes = slot;
         assert!(error(&single, receipts("", None)?)
             .contains(&format!("lfm3.r1.peer.recv retains {} B", slots * slot)));
+        // The bare page request, without the admitted 2 MiB tail, is drift.
+        let mut bare = planned.clone();
+        bare.iter_mut().find(|o| o.id == "lfm3.r0.full").unwrap().bytes = (page_bytes * pages) as u64;
+        assert!(error(&bare, receipts("", None)?).contains(&format!("lfm3.r0.full retains {full} B")));
         assert!(error(&planned, receipts("lfm3.r0.marks", None)?)
             .contains("lfm3.r0.marks admitted 1048576 B but not retained"));
+        assert!(error(&planned, receipts("lfm3.r1.workspace", None)?)
+            .contains(&format!("lfm3.r1.workspace admitted {workspace} B but not retained")));
         assert!(error(&planned, receipts("", Some("lfm3.r1.scratch"))?)
             .contains("lfm3.r1.scratch retains 4096 B"));
         let mut moved = planned.clone();

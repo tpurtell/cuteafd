@@ -42,6 +42,42 @@ impl p::Recipe for Prepared {
     }
 }
 
+/// One rank's paged full-attention KV charge over `1..=maximum` pages: the
+/// request, rounded to its own 2 MiB SM120 block once it no longer shares one.
+fn full_kv_curve(page_bytes: u64, maximum: u64) -> Result<p::ByteCurve> {
+    let first_large = p::first_independent_pages(page_bytes, 0)?;
+    let mut pieces = vec![];
+    if first_large > 1 {
+        pieces.push(p::BytePiece {
+            first: 1,
+            last: (first_large - 1).min(maximum),
+            bytes_at_first: page_bytes,
+            bytes_per_page: page_bytes,
+            granularity: 1,
+            backings: 1,
+        });
+    }
+    if first_large <= maximum {
+        pieces.push(p::BytePiece {
+            first: first_large,
+            last: maximum,
+            bytes_at_first: first_large * page_bytes,
+            bytes_per_page: page_bytes,
+            granularity: p::SM120_ALLOCATION_GRANULARITY_BYTES,
+            backings: 1,
+        });
+    }
+    Ok(p::ByteCurve(pieces))
+}
+
+/// The paged KV backing a rank allocates for `pages` admitted pages: exactly
+/// the bytes admission charges `lfm3.r{rank}.full`, its 2 MiB tail included.
+pub fn full_kv_backing(page_bytes: usize, pages: usize) -> Result<usize> {
+    let pages = u64::try_from(pages)?;
+    let bytes = full_kv_curve(u64::try_from(page_bytes)?, pages)?.at(pages)?;
+    Ok(usize::try_from(bytes)?)
+}
+
 pub fn solve(
     checkpoint: &Checkpoint,
     s: Settings<'_>,
@@ -150,7 +186,7 @@ pub fn solve(
             }
         };
         let work = super::workspace::workspace_layout(
-            "lfm3.workspace",
+            rank,
             world,
             s.rows,
             context,
@@ -158,14 +194,14 @@ pub fn solve(
             s.formats,
             scratch,
         )?;
-        add(
-            &mut allocs,
-            "workspace",
+        allocs.push(p::Allocation::buffer(
+            work.id(),
             gpu,
-            work.bytes(),
+            work.bytes() as u64,
+            life,
             Category::Workspace,
             "target workspace",
-        );
+        ));
         for name in super::workspace::ORDERED_UPLOADS {
             add(
                 &mut allocs,
@@ -306,31 +342,9 @@ pub fn solve(
         p::Variable::Prefill(vec![prefill]),
         p::Variable::Lanes(vec![1]),
     ];
-    let unit = page_bytes as u64;
-    let first_large = p::first_independent_pages(unit, 0)?;
-    let mut pieces = vec![];
-    if first_large > 1 {
-        pieces.push(p::BytePiece {
-            first: 1,
-            last: (first_large - 1).min(maximum),
-            bytes_at_first: unit,
-            bytes_per_page: unit,
-            granularity: 1,
-            backings: 1,
-        });
-    }
-    if first_large <= maximum {
-        pieces.push(p::BytePiece {
-            first: first_large,
-            last: maximum,
-            bytes_at_first: first_large * unit,
-            bytes_per_page: unit,
-            granularity: p::SM120_ALLOCATION_GRANULARITY_BYTES,
-            backings: 1,
-        });
-    }
+    let curve = full_kv_curve(page_bytes as u64, maximum)?;
     for rank in 0..world {
-        contract.set_byte_extent(&format!("lfm3.r{rank}.full"), p::ByteCurve(pieces.clone()))?;
+        contract.set_byte_extent(&format!("lfm3.r{rank}.full"), curve.clone())?;
     }
     p::fixed_request_tails(
         &mut contract.components,
