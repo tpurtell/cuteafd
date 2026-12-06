@@ -311,17 +311,16 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
 
     /// Header for the pending fully admitted live-capture path. Legacy graphs
     /// do not upload an unused header or claim zero-waste.
-    fn upload_live_step_header(&self, step: &PreparedStep) -> Result<*const u32> {
+    fn upload_live_step_header(&self, step: &PreparedStep) -> Result<Buffer> {
         self.section.upload_decode_step(cuteafd_ffi::DecodeStepHeader::new(
             step.actual_rows, step.bucket_rows, step.spec)?)
     }
 
     /// SAFETY: caller has admitted every captured consumer (including shared
     /// projections) and the header remains owned until graph retirement.
-    unsafe fn with_native_live_step<T>(&self, header: *const u32,
+    unsafe fn with_native_live_step<T>(&self, header: Buffer,
         work: impl FnOnce() -> Result<T>) -> Result<T> {
-        unsafe { self.forward.native.with_live(header, ||
-            self.forward.mla_native().with_live(header, work)) }
+        unsafe { self.forward.with_native_live(header, work) }
     }
 
     fn upload_step_metadata(&self, step: &PreparedStep) -> Result<()> {

@@ -396,7 +396,7 @@ impl<'a> AttentionUnit<'a> {
     pub(super) fn upload_decode_step(
         &self,
         header: cuteafd_ffi::DecodeStepHeader,
-    ) -> Result<*const u32> {
+    ) -> Result<Buffer> {
         let buffer = self.buffer("decode_step_header")?;
         ensure!(buffer.bytes == 16 && (buffer.ptr as usize).is_multiple_of(16),
             "ERNIE decode step header extent/alignment");
@@ -404,7 +404,7 @@ impl<'a> AttentionUnit<'a> {
             // SAFETY: stable section-owned allocation and reserved ordered staging.
             self.stream.device.library.copy_h2d_reserved(buffer, header.as_bytes(), self.stream.raw)
         })?;
-        Ok(buffer.ptr.cast::<u32>().cast_const())
+        Ok(buffer)
     }
 
     /// Stage the ordinary HCA metadata before the section.
