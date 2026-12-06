@@ -157,6 +157,15 @@ pub fn install_loopback_fixture_port(device: &str) {
     }]);
 }
 
+/// Whether the test-support loopback fixture port stands in for this host's RDMA
+/// devices, so a CPU stub session needs no `/dev/infiniband` on the test host.
+pub(crate) fn loopback_fixture_installed() -> bool {
+    #[cfg(feature = "test-support")]
+    { FIXTURE_PORTS.get().is_some() }
+    #[cfg(not(feature = "test-support"))]
+    { false }
+}
+
 /// Discovers this host's RDMA ports. A host without RDMA returns an empty report.
 pub fn discover() -> Result<FabricReport> {
     #[cfg(feature = "test-support")]
