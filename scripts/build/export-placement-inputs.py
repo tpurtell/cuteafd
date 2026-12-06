@@ -154,7 +154,7 @@ def export_jobs(ernie55f_target=False):
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
         "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f",
-        "--live-rows", "ernie55f",
+        "--live-rows", "glmf,ernie55f",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
