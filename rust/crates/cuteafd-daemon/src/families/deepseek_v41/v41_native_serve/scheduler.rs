@@ -1402,7 +1402,8 @@ pub(super) mod sampling_stats {
     pub(super) static DEVICE_ROUNDS: AtomicU64 = AtomicU64::new(0);
     /// Rounds whose every row was a fallback (today: every request stochastic
     /// with `top_k >= 257`). Those stay on the CPU path; the device is not
-    /// launched for a round it would only serve as no-ops.
+    /// launched for a round it would only serve as no-ops. A `compact` greedy
+    /// round (device argmax, no logits download) is not one of them.
     pub(super) static CPU_ROUNDS: AtomicU64 = AtomicU64::new(0);
     /// Rows the device selected.
     pub(super) static DEVICE_ROWS: AtomicU64 = AtomicU64::new(0);
@@ -2194,6 +2195,19 @@ fn shape_inputs<'a, C: DraftChain<'a>>(draft: &mut DraftRuntime<'_, 'a, C>, acti
     draft.shape(&lane, inputs);
 }
 
+/// Count the round that falls through to [`execute_logits`]. A `compact` round
+/// runs `execute_greedy` (K1 argmax on the device, two small D2H copies) and
+/// never downloads logits, so it is not a CPU fallback; only the non-compact
+/// branch downloads the logits and samples on the host. No device terminal ran
+/// on that branch, so it records zero device rows: counting the rows that merely
+/// *would have been* servable would make the export claim device work that
+/// never happened.
+fn record_logits_round(compact: bool) {
+    if !compact {
+        sampling_stats::record_round(false, 0, 0);
+    }
+}
+
 fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     lane: usize, pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
     transport: &mut NativeTp4Wave<'a>, active: &mut [Option<Active<'a>>],
@@ -2308,11 +2322,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             total_us=started.elapsed().as_micros() as u64, "native scheduler round");
         return Ok(());
     }
-    // No device terminal ran on this branch, so **no** rows were device-selected:
-    // the round is a CPU round with zero device rows, exactly what the counter
-    // must say. Counting the rows that merely *would have been* servable would
-    // make the export claim device work that never happened.
-    sampling_stats::record_round(false, 0, 0);
+    record_logits_round(compact);
     let next = runtime.block_on(execute_logits(lib, pass, requests, &mut batch, transport, capture, compact));
     let executed_us = started.elapsed().as_micros() as u64;
     let result = (|| -> Result<()> {
@@ -3464,6 +3474,22 @@ mod sampling_tests {
         assert_eq!(batch.sample(0, None, plan.params[0], 0).unwrap(),
             params.select_token(&logits, None, 0).unwrap() as u32,
             "a batch-relative draw is a different value");
+    }
+
+    /// A `compact` round selects its tokens with `execute_greedy` on the device
+    /// and never downloads logits, so `cpu_fallback_rounds` must not move: an
+    /// all-greedy workload with zero host sampling otherwise reports every one
+    /// of its single-lane rounds as a CPU fallback. (The non-compact half is
+    /// not driven here: it increments the shared counter, which would race
+    /// `fallback_instrumentation_is_exported`'s "unchanged" assertion.)
+    #[test]
+    fn compact_logits_rounds_are_not_cpu_fallbacks() {
+        let field = |value: &serde_json::Value, name: &str| value[name].as_u64().unwrap();
+        let before = sampling_stats::snapshot();
+        record_logits_round(true);
+        let after = sampling_stats::snapshot();
+        assert_eq!(field(&after, "cpu_fallback_rounds"), field(&before, "cpu_fallback_rounds"),
+            "a compact round runs execute_greedy on the device; it is not a CPU fallback");
     }
 
     /// The fallback counters are exported, monotonic and cumulative, so an
