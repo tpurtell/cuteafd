@@ -4640,7 +4640,7 @@ impl<'a> Hy4Engine<'a> {
         }
 
         // Eager indexer group-pool + score/topk helper shared by graphed & eager DSA paths.
-        let run_dsa_indexer_eager = |r: &RankRuntime<'a>,
+        let run_dsa_indexer_eager = |batch: &ActiveBatch, r: &RankRuntime<'a>,
                                      dsa_idx: usize,
                                      max_groups: usize,
                                      pt_stride: usize,
@@ -4897,7 +4897,7 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                    run_dsa_indexer_eager(batch, r, dsa_idx, max_groups, pt_stride, false)?;
                     r.graphs.run(
                         GraphKey::new(layer, rows, GraphSection::DsaLocalPost),
                         &r.stream,
@@ -4983,7 +4983,7 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, true)?;
+                    run_dsa_indexer_eager(batch, r, dsa_idx, max_groups, pt_stride, true)?;
                     r.graphs.run(
                         GraphKey::new(layer, rows, GraphSection::DsaSparkPost),
                         &r.stream,
@@ -5048,7 +5048,7 @@ impl<'a> Hy4Engine<'a> {
                     self.run_dsa_context_split_body(layer, dsa_idx, &p, batch)?;
                 } else {
                     for r in &self.ranks {
-                        run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                        run_dsa_indexer_eager(batch, r, dsa_idx, max_groups, pt_stride, false)?;
                     }
                     for r in &self.ranks {
                         let kv_cache_buf = r.cache.dsa_kv_layer(dsa_idx)?;
@@ -5134,7 +5134,7 @@ impl<'a> Hy4Engine<'a> {
                 if is_sparse && self.context_split { continue; }
                 if is_sparse {
                     let dsa_idx = self.dsa_index_of[&layer];
-                    run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                    run_dsa_indexer_eager(batch, r, dsa_idx, max_groups, pt_stride, false)?;
                 }
                 let key = GraphKey::swa(layer, width, if is_sparse { 0 } else { members_len }, GraphSection::LiveAttention, false);
                 r.target_section(batch, key, |width| {
