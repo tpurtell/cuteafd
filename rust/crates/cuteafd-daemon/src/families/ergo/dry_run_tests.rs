@@ -1,8 +1,8 @@
 //! CPU dry-run of serve-ergo's Spark startup up to the workers' validated reports.
 //!
 //! Four child processes run the real `expertd` (parsed from the witness kit's argv) on
-//! the CPU stub native library in extent-only mode, over the complete Ergo MXFP4
-//! header snapshot. The parent runs serve-ergo's own coordinator half (`admit_spark`):
+//! the CPU stub native library in extent-only mode, over a complete Ergo MXFP4 or
+//! EXL3-K4-MC header snapshot. The parent runs serve-ergo's own coordinator half (`admit_spark`):
 //! the real `SparkAdmission::select` sends each worker its selection; each worker then
 //! resolves the image-layout PROGRAMS.json, validates topology/recipe and its native
 //! exports, mounts its weights, builds its execution owners and reports; the
@@ -27,6 +27,116 @@ const BUDGET: usize = 123_341_463_552;
 const RTX_BYTES: usize = 96 << 30;
 /// Fixture RoCE device every loopback control connection selects.
 const RDMA_DEVICE: &str = "fixture_rdma0";
+
+/// The routed-expert package a dry-run's workers and coordinator load.
+#[derive(Clone, Copy, Debug)]
+enum Package {
+    /// Official `Amazon-FMR/Ergo` stacked MXFP4.
+    Mxfp4,
+    /// `wrldsuksgo2mars/Ergo-EXL3-K4-MC`, original core view: per-expert K4 MUL1 trellis.
+    Exl3K4Mc,
+}
+
+impl Package {
+    fn write_snapshot(self, dir: &Path) -> Result<()> {
+        match self {
+            Self::Mxfp4 => cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir),
+            Self::Exl3K4Mc => {
+                cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir);
+                write_mul1_markers(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn programs_manifest(self) -> Result<serde_json::Value> {
+        match self {
+            Self::Mxfp4 => programs_manifest(),
+            Self::Exl3K4Mc => exl3_programs_manifest(),
+        }
+    }
+}
+
+/// The header template's payloads are holes. Workers verify each projection's `.mul1`
+/// scalar before mounting it (`paired_load.rs`), so store the codebook multiplier in
+/// every marker of this private copy, as the published checkpoint does.
+fn write_mul1_markers(dir: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let marker = cuteafd_ffi::ergo::EXL3_MUL1_MULTIPLIER.to_le_bytes();
+    let mut written = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "safetensors") { continue; }
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let mut length = [0; 8];
+        file.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        let mut header = vec![0; usize::try_from(length)?];
+        file.read_exact(&mut header)?;
+        let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)?;
+        for (name, tensor) in &header {
+            if !name.ends_with(".mul1") { continue; }
+            let start = tensor["data_offsets"][0].as_u64().context("mul1 offset")?;
+            ensure!(tensor["data_offsets"][1].as_u64() == Some(start + 4), "{name} is not one I32");
+            file.seek(SeekFrom::Start(8 + length + start))?;
+            file.write_all(&marker)?;
+            written += 1;
+        }
+    }
+    ensure!(written > 0, "EXL3 snapshot has no MUL1 markers");
+    Ok(())
+}
+
+/// The image's Ergo EXL3 Spark exports (SM121 expert manifest): K4 MUL1 rank programs
+/// at every exported H128 width, the gather/scatter routes and every partial format.
+fn exl3_programs_manifest() -> Result<serde_json::Value> {
+    use cuteafd_ffi::ergo::{EXL3_BITS, EXL3_MUL1_MULTIPLIER, EXL3_UNIT, EXL3_WIDTHS, EXPERTS, HIDDEN,
+        INTERMEDIATE, MAX_ROWS, TOPK, exl3_rank_scratch_extents};
+    let names = |names: &[&str]| names.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>();
+    let ints = |names: &[&str]| names.iter().map(|name| serde_json::json!({"name": name, "type": "int32"})).collect::<Vec<_>>();
+    let mut programs = Vec::new();
+    for width in EXL3_WIDTHS {
+        let keys = ["up_rotated", "down_rotated", "rotation_table", "up_scales", "down_scales", "partial",
+            "up_accum", "activation", "down_accum"];
+        let scratch: serde_json::Map<_, _> = keys.into_iter().map(str::to_owned)
+            .zip(exl3_rank_scratch_extents(width, MAX_ROWS)?.map(|bytes| serde_json::json!(bytes))).collect();
+        programs.push(serde_json::json!({
+            "name": format!("ergo_exl3_rank_{width}"), "family": "ergo_exl3", "op": "ergo_exl3_rank",
+            "params": {"max_rows": MAX_ROWS, "width": width},
+            "geometry": {"hidden": HIDDEN, "intermediate": INTERMEDIATE, "width": width, "units": width / EXL3_UNIT,
+                "experts": EXPERTS, "topk": TOPK, "max_rows": MAX_ROWS, "codebook": "mul1",
+                "multiplier": EXL3_MUL1_MULTIPLIER, "bits": EXL3_BITS, "activation": "relu2",
+                "projections": ["up", "down"], "packed_unit_bytes": HIDDEN * EXL3_UNIT * EXL3_BITS / 8,
+                "payload_bytes": HIDDEN * width * EXL3_BITS / 8, "arithmetic_route": "native_legacy_m16",
+                "output_dtype": "f32"},
+            "pointers": names(&["x", "up_trellis", "up_suh", "up_svh", "down_trellis", "down_suh", "down_svh",
+                "up_rotated", "down_rotated", "rotation_table", "up_scales", "down_scales", "partial", "up_accum",
+                "activation", "down_accum", "output"]),
+            "scalars": ints(&["rows", "cta_limit"]), "scratch_bytes_at_capacity": scratch, "capacity_rows": MAX_ROWS,
+        }));
+    }
+    for (op, ingress) in [("gather", true), ("scatter", false)] {
+        programs.push(serde_json::json!({
+            "name": format!("ergo_exl3_{op}"), "family": "ergo_exl3", "op": format!("ergo_exl3_{op}"),
+            "params": {"max_rows": MAX_ROWS},
+            "geometry": {"hidden": HIDDEN, "topk": TOPK, "max_rows": MAX_ROWS, "ingress": ingress},
+            "pointers": names(&["source", "slots", "output"]), "scalars": ints(&["rows", "region_rows", "cta_limit"]),
+            "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS,
+        }));
+    }
+    for format in PartialFormat::ALL {
+        programs.push(serde_json::json!({
+            "name": format!("ergo_exl3_partial_{}", format.label()), "family": "ergo_exl3", "op": "ergo_exl3_partial",
+            "params": {"max_rows": MAX_ROWS, "format": format.label()},
+            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.label(), "rotated": false,
+                "row_bytes": format.row_bytes()},
+            "pointers": names(&["fc2", "svh", "ids", "expert_map", "row_map", "out"]),
+            "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
+            "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS,
+        }));
+    }
+    Ok(serde_json::json!({"schema": 1, "programs": programs}))
+}
 
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
 /// FP8 input, every partial format, at the exact K32 widths of TP4 and TP6.
@@ -105,7 +215,7 @@ fn listening(port: u16) -> bool {
 /// serve-ergo's coordinator half for `onboard` RTX layers: the witness kit's argv
 /// (run.sh) for prefill and decode, the default reply policy, and the solver's
 /// working-set shape (routed layers after the onboarded prefix go to the Sparks).
-fn dry_run(onboard: usize) -> Result<()> {
+fn dry_run(package: Package, onboard: usize) -> Result<()> {
     let test = std::thread::current().name().context("test name")?.to_owned();
     let child = |role: String| {
         let mut command = Command::new(std::env::current_exe()?);
@@ -126,7 +236,7 @@ fn dry_run(onboard: usize) -> Result<()> {
             for line in String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Ergo Spark dry-run")) {
                 println!("{line}");
             }
-            println!("Ergo Spark dry-run, {onboard} onboarded: admitted and bootstrapped in {:.1} s",
+            println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: admitted and bootstrapped in {:.1} s",
                 started.elapsed().as_secs_f64());
             return Ok(());
         }
@@ -147,9 +257,9 @@ fn dry_run(onboard: usize) -> Result<()> {
     let shm = Path::new("/dev/shm");
     let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir_in(base.directory())? };
     let snapshot = snapshots.path().join("snapshot");
-    cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(&snapshot);
+    package.write_snapshot(&snapshot)?;
     std::fs::create_dir_all(sandbox.path().join("lib/share"))?;
-    std::fs::write(sandbox.path().join("lib/share/PROGRAMS.json"), serde_json::to_vec(&programs_manifest()?)?)?;
+    std::fs::write(sandbox.path().join("lib/share/PROGRAMS.json"), serde_json::to_vec(&package.programs_manifest()?)?)?;
     let peers = (0..WORLD).map(|_| Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?))
         .collect::<Result<Vec<SocketAddr>>>()?;
     let mut children = peers.iter().enumerate().map(|(rank, peer)|
@@ -228,20 +338,33 @@ fn dry_run(onboard: usize) -> Result<()> {
     }
     admitted.and_then(|()| {
         ensure!(accepted == WORLD, "{accepted}/{WORLD} workers logged a ready worker and an accepted session");
-        println!("Ergo Spark dry-run, {onboard} onboarded: {accepted}/{WORLD} worker sessions bootstrapped");
+        println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: {accepted}/{WORLD} worker sessions bootstrapped");
         Ok(())
-    }).with_context(|| format!("Ergo Spark dry-run with {onboard} onboarded layers; worker logs:\n{logs}"))
+    }).with_context(|| format!("Ergo Spark dry-run ({package:?}) with {onboard} onboarded layers; worker logs:\n{logs}"))
 }
 
 /// Merge gate: TP4 with 61 onboarded layers (two Spark layers), the same code path.
 #[test]
 fn ergo_mxfp4_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
-    dry_run(61)
+    dry_run(Package::Mxfp4, 61)
+}
+
+/// Merge gate: the same TP4 path for the EXL3-K4-MC package (two Spark layers).
+#[test]
+fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
+    dry_run(Package::Exl3K4Mc, 61)
+}
+
+/// Full tier (scripts/dev/cpu-gate FULL_TESTS): the EXL3-K4-MC witness split, TP4 with
+/// 14 onboarded layers (49 Spark layers), as its 2 RTX + 4 Spark header plan admits.
+#[test]
+fn ergo_exl3_k4_mc_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
+    dry_run(Package::Exl3K4Mc, 14)
 }
 
 /// Full tier (scripts/dev/cpu-gate FULL_TESTS): the r4-r6 witness split, TP4 with 13
 /// onboarded layers (50 Spark layers, ~107 GiB of sparse checkpoint reads per rank).
 #[test]
 fn ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
-    dry_run(13)
+    dry_run(Package::Mxfp4, 13)
 }
