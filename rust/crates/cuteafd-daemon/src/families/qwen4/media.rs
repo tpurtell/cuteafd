@@ -100,6 +100,38 @@ fn warn_cache_capacity(cache_bytes: usize, max_tokens: usize, width: usize) -> R
     Ok(())
 }
 
+fn validated_tower_spec(
+    snapshot: &std::path::Path,
+    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+    mode: MediaMode,
+) -> Result<Option<(crate::shared::vision::TowerSpec, usize)>> {
+    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    let Some(config) = vision_config(mode, snapshot)? else {
+        return Ok(None);
+    };
+    let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
+    // Header-only on the coordinator: remote tower payload stays on its Spark.
+    let spec = crate::shared::vision::TowerSpec::qwen(snapshot, max_tokens)?;
+    let width = config["text_config"]["hidden_size"]
+        .as_u64()
+        .context("Qwen hidden_size")? as usize;
+    let expected_width = match arch {
+        Qwen4Architecture::Moe => {
+            cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH
+        }
+        Qwen4Architecture::FlashNext => {
+            cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH
+        }
+    };
+    anyhow::ensure!(
+        width == expected_width && spec.native.output_width as usize == width,
+        "Qwen vision tower output width {} differs from {:?} hidden width {width} (expected {expected_width})",
+        spec.native.output_width,
+        arch,
+    );
+    Ok(Some((spec, width)))
+}
+
 pub(super) struct ReadyVision {
     pub push: crate::shared::vision::push::Contribution,
     pub encoder: Encoder,
@@ -115,22 +147,10 @@ impl ReadyVision {
         mode: MediaMode,
         remote: Option<&RemoteVision>,
     ) -> Result<Option<cuteafd_loader::plan::encoder::EncoderPlacement>> {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
         use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
-        let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok(None); };
-        let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
-        let spec = crate::shared::vision::TowerSpec::qwen(&args.snapshot, max_tokens)?;
-        let width = config["text_config"]["hidden_size"].as_u64().context("Qwen hidden_size")? as usize;
-        let expected_width = match arch {
-            Qwen4Architecture::Moe => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
-            Qwen4Architecture::FlashNext => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+        let Some((spec, _width)) = validated_tower_spec(&args.snapshot, arch, mode)? else {
+            return Ok(None);
         };
-        anyhow::ensure!(
-            width == expected_width && spec.native.output_width as usize == width,
-            "Qwen vision tower output width {} differs from {:?} hidden width {width} (expected {expected_width})",
-            spec.native.output_width,
-            arch,
-        );
         let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
         let (kind, replicas) = if let Some(remote) = remote {
             remote.placement(mode)?
@@ -168,26 +188,14 @@ impl ReadyVision {
         cache_bytes: usize,
         remote: Option<RemoteVision>,
     ) -> Result<Option<Self>> {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
         use cuteafd_loader::plan::encoder::EncoderKind;
-        let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok(None); };
+        let Some((spec, width)) = validated_tower_spec(&args.snapshot, arch, mode)? else {
+            return Ok(None);
+        };
         let admitted = args.serving_encoder.as_ref()
             .context("Qwen vision lacks admitted physical owners from ReadyVision::plan")?;
         let processor = ProcessorConfig::from_snapshot(&args.snapshot, ImageFamily::Qwen)?;
         let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
-        // Header-only on the coordinator: remote tower payload stays on its Spark.
-        let spec = crate::shared::vision::TowerSpec::qwen(&args.snapshot, max_tokens)?;
-        let width = config["text_config"]["hidden_size"].as_u64().context("Qwen hidden_size")? as usize;
-        let expected_width = match arch {
-            Qwen4Architecture::Moe => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
-            Qwen4Architecture::FlashNext => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
-        };
-        anyhow::ensure!(
-            width == expected_width && spec.native.output_width as usize == width,
-            "Qwen vision tower output width {} differs from {:?} hidden width {width}",
-            spec.native.output_width,
-            arch,
-        );
         if let Some(remote) = remote {
             anyhow::ensure!(matches!(mode, MediaMode::Auto | MediaMode::Spark(_)),
                 "--vision-peers requires Spark/auto vision placement");
@@ -813,8 +821,90 @@ mod tests {
     }
     #[test]
     fn off_vision_never_opens_config_or_tower_payloads() {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
         assert!(vision_config(MediaMode::Off, std::path::Path::new("/does/not/exist")).unwrap().is_none());
         assert!(vision_config(MediaMode::Rtx(None), std::path::Path::new("/does/not/exist")).is_err());
+        assert!(
+            validated_tower_spec(std::path::Path::new("/does/not/exist"), Qwen4Architecture::Moe, MediaMode::Off)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn validated_tower_spec_checks_arch_width_and_reports_expected_width() {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let width = 2048usize;
+        let cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"hidden_size": width, "hc_count": 4},
+            "vision_config": {
+                "depth": 27, "hidden_size": 1152, "intermediate_size": 4304, "num_heads": 16,
+                "num_position_embeddings": 2304, "out_hidden_size": width, "patch_size": 16,
+                "temporal_patch_size": 2, "spatial_merge_size": 2,
+                "hidden_act": "gelu_pytorch_tanh", "deepstack_visual_indexes": []
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut end = 0u64;
+        let mut header = serde_json::Map::new();
+        let mut add = |name: String, shape: Vec<usize>| {
+            let start = end;
+            end += shape.iter().product::<usize>() as u64 * 2;
+            header.insert(
+                format!("model.visual.{name}"),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
+            );
+        };
+        add("patch_embed.proj.weight".into(), vec![1152, 3, 2, 16, 16]);
+        add("patch_embed.proj.bias".into(), vec![1152]);
+        add("pos_embed.weight".into(), vec![2304, 1152]);
+        for i in 0..27 {
+            for (name, shape) in [
+                ("attn.qkv.weight", vec![3456, 1152]), ("attn.qkv.bias", vec![3456]),
+                ("attn.proj.weight", vec![1152, 1152]), ("attn.proj.bias", vec![1152]),
+                ("mlp.linear_fc1.weight", vec![4304, 1152]), ("mlp.linear_fc1.bias", vec![4304]),
+                ("mlp.linear_fc2.weight", vec![1152, 4304]), ("mlp.linear_fc2.bias", vec![1152]),
+                ("norm1.weight", vec![1152]), ("norm1.bias", vec![1152]),
+                ("norm2.weight", vec![1152]), ("norm2.bias", vec![1152]),
+            ] {
+                add(format!("blocks.{i}.{name}"), shape);
+            }
+        }
+        for (name, shape) in [
+            ("merger.norm.weight", vec![1152]), ("merger.norm.bias", vec![1152]),
+            ("merger.linear_fc1.weight", vec![4608, 4608]), ("merger.linear_fc1.bias", vec![4608]),
+            ("merger.linear_fc2.weight", vec![width, 4608]), ("merger.linear_fc2.bias", vec![width]),
+        ] {
+            add(name.into(), shape);
+        }
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let mut f = std::fs::File::create(dir.path().join("vision.safetensors")).unwrap();
+        f.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&bytes).unwrap();
+        f.set_len(8 + bytes.len() as u64 + end).unwrap();
+        let mut map = serde_json::Map::new();
+        for name in header.keys() {
+            map.insert(name.clone(), serde_json::json!("vision.safetensors"));
+        }
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": map})).unwrap(),
+        ).unwrap();
+
+        let (spec, got_width) = validated_tower_spec(dir.path(), Qwen4Architecture::Moe, MediaMode::Auto)
+            .unwrap()
+            .expect("bundled Moe vision tower");
+        assert_eq!((spec.native.output_width as usize, got_width), (2048, 2048));
+
+        let err = validated_tower_spec(dir.path(), Qwen4Architecture::FlashNext, MediaMode::Auto)
+            .err()
+            .expect("arch width mismatch must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("expected 2560"), "unexpected error: {msg}");
     }
     #[test]
     fn official_qwen_prompt_rebuilds_rotary_metadata_from_native_ids_not_keys() {
