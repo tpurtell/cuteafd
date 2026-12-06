@@ -1478,6 +1478,40 @@ def test_qwen4_live_exports_match_exact_layer_abis(exporter, monkeypatch):
     assert untouched == []
 
 
+def test_qwen4moe_live_exports_use_native_core_templates(exporter, monkeypatch):
+    import json
+    from live_programs import append_live_programs
+
+    core = json.loads((ROOT / "rust/crates/cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json").read_text())
+    native = types.ModuleType("b12x.integration.cuteafd.qwen4moe_core")
+    native.program_inventory = lambda: {p["name"]: (p["capacity_rows"], None) for p in core}
+    native.compile_qwen4moe_core = lambda name, *, live_rows: (name, live_rows)
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    ctx = types.SimpleNamespace(geometries=("qwen4moe",), args=types.SimpleNamespace(context_split_only=False),
+                                props=types.SimpleNamespace(major=12, minor=0))
+    work = []
+    append_live_programs(work, ("qwen4moe",), ctx)
+    names = {stem for _, stem, _, _, _ in work}
+    expected = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
+    formats = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
+    expected.update(f"attn_post{tag}" for tag in formats)
+    for cap in (64, 128):
+        expected.update(f"{op}_m{cap}" for op in ("gdn", "attn_o", "attn_projection", "index_topk"))
+        expected.update(f"sparse_gqa{tag}_m{cap}" for tag in formats)
+    assert names == {f"{base}_live" for base in expected}
+    for ns, stem, op, params, thunk in work:
+        assert ns == "qwen4moe" and stem == op and params["live_rows"]
+        original = stem.removesuffix("_live")
+        assert thunk() == (f"qwen4moe_{original}", True)
+    ctx.props.minor = 1
+    with pytest.raises(ValueError, match="SM120"):
+        append_live_programs([], ("qwen4moe",), ctx)
+    ctx.geometries = ("qwen4moe_fp8",)
+    spark = []
+    append_live_programs(spark, ("qwen4moe",), ctx)
+    assert spark == []
+
+
 def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
     import live_programs
     import live_programs.glmf as glmf_live
