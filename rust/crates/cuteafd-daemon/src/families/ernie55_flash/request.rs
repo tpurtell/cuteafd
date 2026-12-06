@@ -75,6 +75,7 @@ pub(crate) struct HeadRows {
 }
 
 pub(crate) struct UnitInput {
+    pub spec: bool,
     pub tokens: Vec<u32>,
     pub batch: HcaBatch,
     pub heads: Vec<HeadRows>,
@@ -286,6 +287,7 @@ impl<'p> PrefillSubmission<'p> {
             self.pool,
         )?;
         Ok(UnitInput {
+            spec: false,
             tokens,
             batch,
             heads,
@@ -387,6 +389,7 @@ impl DecodeAppend {
             })
             .collect();
         let input = UnitInput {
+            spec: false,
             tokens: sources.iter().flat_map(|s| s.iter().copied()).collect(),
             batch,
             heads,
@@ -496,7 +499,9 @@ impl SpecVerify {
         ensure!(total <= Self::MAX_ROWS,
             "ERNIE draft verify exceeds admitted wave rows: total {total} above {} (per-sequence rows {rows:?}, head rows {})",
             Self::MAX_ROWS, limits.head_rows);
-        Ok(Self { append: DecodeAppend::new(sequences, limits, pool, true)? })
+        let mut append = DecodeAppend::new(sequences, limits, pool, true)?;
+        append.input.spec = true;
+        Ok(Self { append })
     }
 
     pub fn rows(&self) -> usize { self.append.input.tokens.len() }
@@ -510,7 +515,7 @@ impl SpecVerify {
             let rows = first..last.rows.end;
             let members = group[0].sequence..last.sequence+1;
             let heads = group.iter().enumerate().map(|(sequence, h)| HeadRows { sequence, rows: h.rows.start-first..h.rows.end-first }).collect();
-            out.push(VerifyWave { first, input: UnitInput { tokens: input.tokens[rows.clone()].to_vec(),
+            out.push(VerifyWave { first, input: UnitInput { spec: input.spec, tokens: input.tokens[rows.clone()].to_vec(),
                 batch: input.batch.verify_wave(members, rows)?, heads } });
         }
         Ok(out)

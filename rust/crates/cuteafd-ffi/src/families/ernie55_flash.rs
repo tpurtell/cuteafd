@@ -230,3 +230,80 @@ mod tests {
             b(10 * n + 2, 16), comb, out).is_err());
     }
 }
+
+type SituLive = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void,
+    i32, i32, *const u32, *mut c_void) -> i32;
+type LatentLive = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void,
+    i32, *const u32, *mut c_void) -> i32;
+type MoePostLive = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void,
+    *const c_void, *const c_void, *mut c_void, i32, *const u32, *mut c_void) -> i32;
+
+/// Separate family-native live symbols. Do not require these on the exact
+/// row path and do not silently fall back when a live launch is requested.
+pub struct ErnieTargetOpsLive<'a> {
+    _library: &'a NativeLibrary,
+    situ: SituLive,
+    latent: LatentLive,
+    moe_post: MoePostLive,
+}
+
+impl NativeLibrary {
+    pub fn ernie_target_ops_live(&self) -> Result<ErnieTargetOpsLive<'_>> {
+        // SAFETY: exact signatures in target_ops.cu.
+        unsafe {
+            Ok(ErnieTargetOpsLive {
+                _library: self,
+                situ: *self.lib.get(b"cuteafd_ernie55_target_situ_live")?,
+                latent: *self.lib.get(b"cuteafd_ernie55_target_latent_norm_live")?,
+                moe_post: *self.lib.get(b"cuteafd_ernie55_target_moe_post_live")?,
+            })
+        }
+    }
+}
+
+fn live_header(header: Buffer, out: Buffer) -> Result<*const u32> {
+    ensure!(header.device_id == out.device_id && header.bytes == 16
+        && !header.ptr.is_null() && (header.ptr as usize).is_multiple_of(16),
+        "ERNIE live-row header extent/device");
+    Ok(header.ptr.cast::<u32>().cast_const())
+}
+
+impl ErnieTargetOpsLive<'_> {
+    /// # Safety
+    /// All row buffers and the aligned device header remain owned through
+    /// stream completion/replay, and the header's live count bounds the bucket.
+    pub unsafe fn situ(&self, gate: Buffer, up: Buffer, out: Buffer,
+        rows: usize, width: usize, header: Buffer, stream: *mut c_void) -> Result<()> {
+        ensure!(matches!(width, 1024 | 2048 | 7168 | 14336) && rows <= 4096,
+            "ERNIE live SiTU geometry");
+        let bytes = rows * width * 2;
+        check(rows, out, bytes, &[(gate, bytes), (up, bytes)])?;
+        let live = live_header(header, out)?;
+        // SAFETY: checked extents, caller retains operands and orders header upload.
+        ensure!(unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, live, stream) } == 0,
+            "ERNIE live SiTU launch");
+        Ok(())
+    }
+    /// # Safety
+    /// Same header/stream lifetime contract as situ, with complete F32 sum.
+    pub unsafe fn latent_norm(&self, sum: Buffer, weight: Buffer, out: Buffer,
+        rows: usize, header: Buffer, stream: *mut c_void) -> Result<()> {
+        ensure!(rows <= 4096, "ERNIE live latent rows");
+        check(rows, out, rows * 2048 * 2, &[(sum, rows * 2048 * 4), (weight, 2048 * 2)])?;
+        let live = live_header(header, out)?;
+        ensure!(unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, live, stream) } == 0,
+            "ERNIE live latent norm launch");
+        Ok(())
+    }
+    /// # Safety
+    /// Complete sum/retained operands and ordered header as above.
+    pub unsafe fn moe_post(&self, routed: Buffer, shared: Buffer, residual: Buffer,
+        post: Buffer, comb: Buffer, out: Buffer, rows: usize, header: Buffer,
+        stream: *mut c_void) -> Result<()> {
+        check_moe_post(rows, routed, shared, residual, post, comb, out)?;
+        let live = live_header(header, out)?;
+        ensure!(unsafe { (self.moe_post)(routed.ptr, shared.ptr, residual.ptr, post.ptr,
+            comb.ptr, out.ptr, rows as i32, live, stream) } == 0, "ERNIE live MoE post launch");
+        Ok(())
+    }
+}
