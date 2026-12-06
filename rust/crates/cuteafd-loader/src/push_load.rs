@@ -6,7 +6,7 @@
 //! `load_group` then invokes the existing mount loader once for the whole group.
 //! Arena/ring integration is deliberately separate from this client boundary.
 
-use std::{io, path::Path, sync::atomic::{AtomicUsize, Ordering}, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use nest_push::{
     client::{Coordinator, Rank},
@@ -225,7 +225,7 @@ impl PushClient {
             tracing::info!(groups = opened.len(), files = plan.files.len(),
                 "push setup split by rank to fit the SparkNest push message limit");
         }
-        Ok(PushGroup { parts: opened, waiting: AtomicUsize::new(0) })
+        Ok(PushGroup { parts: opened, waiting: 0 })
     }
 
     /// One hub group. EMSGSIZE names the request size it refused.
@@ -258,8 +258,8 @@ pub struct Credentials {
 /// it closes, and so cancels, every part.
 pub struct PushGroup {
     parts: Vec<Part>,
-    /// The first part not yet Done.
-    waiting: AtomicUsize,
+    /// The first part not yet Done (one consumer: `next` takes `&mut self`).
+    waiting: usize,
 }
 
 struct Part {
@@ -306,15 +306,15 @@ impl PushGroup {
 
     /// Progress from any part, then Done once every part is Done. Parts are
     /// read in order; a later part's events wait in its socket meanwhile.
-    pub fn next(&self) -> io::Result<Event> {
+    pub fn next(&mut self) -> io::Result<Event> {
         loop {
-            let waiting = self.waiting.load(Ordering::Relaxed);
+            let waiting = self.waiting;
             let last = self.parts.len().saturating_sub(1);
             let part = self.parts.get(waiting.min(last))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "push group has no hub group"))?;
             match checked_event(part.coordinator.next()?)? {
                 event @ Event::Progress { .. } => return Ok(event),
-                Event::Done if waiting < last => self.waiting.store(waiting + 1, Ordering::Relaxed),
+                Event::Done if waiting < last => self.waiting = waiting + 1,
                 Event::Done => return Ok(Event::Done),
                 other => return Err(unexpected(other)),
             }

@@ -51,6 +51,9 @@ pub(super) fn create_bytes(specs: &[RankSpec], files: &[String]) -> usize {
 /// greedily in order, so co-located ranks that share sources stay together.
 pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Result<Vec<Part>> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if ranks.is_empty() {
+        return Err(invalid("push group has no ranks".into()));
+    }
     for (index, spec) in ranks.iter().enumerate() {
         if spec.rank as usize != index {
             return Err(invalid(format!("push rank {} is listed at position {index}", spec.rank)));

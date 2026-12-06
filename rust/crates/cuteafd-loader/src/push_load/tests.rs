@@ -67,6 +67,10 @@ fn created(conn: &Conn) {
     );
 }
 
+fn one_rank() -> Vec<RankSpec> {
+    vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 1 }]
+}
+
 fn no_plan() -> Plan {
     Plan { files: vec![], patterns: vec![], entries: vec![] }
 }
@@ -236,7 +240,7 @@ fn absent_socket_restarts_whole_group() {
         timeout: Duration::from_millis(50),
         setting: "push socket",
     };
-    assert_fallback(&client, |c| c.create(vec![], &no_plan()).map(|_| ()));
+    assert_fallback(&client, |c| c.create(one_rank(), &no_plan()).map(|_| ()));
 }
 
 #[test]
@@ -255,14 +259,14 @@ fn create_refusal_failure_disconnect_and_bad_wire_restart_whole_group() {
                 event(&conn, response);
             }
         });
-        assert_fallback(&server.client, |c| c.create(vec![], &no_plan()).map(|_| ()));
+        assert_fallback(&server.client, |c| c.create(one_rank(), &no_plan()).map(|_| ()));
         server.finish();
     }
     let server = Server::new(|conn| {
         request(&conn);
         conn.send(&[255], None).unwrap();
     });
-    assert_fallback(&server.client, |c| c.create(vec![], &no_plan()).map(|_| ()));
+    assert_fallback(&server.client, |c| c.create(one_rank(), &no_plan()).map(|_| ()));
     server.finish();
 }
 
@@ -298,7 +302,7 @@ fn start_refusal_and_stream_failure_restart_whole_group() {
             let plan = Plan { files: vec!["weights".into()], patterns: vec![nest_push::plan::Pattern {
                 run: 32, dims: vec![] }], entries: vec![nest_push::plan::Entry { file: 0, pattern: 0,
                 src_base: 0, dst_base: 0, rank: 0 }] };
-            let group = c.create(vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 32 }], &plan)?;
+            let mut group = c.create(vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 32 }], &plan)?;
             group.start()?;
             loop {
                 if group.next()? == Event::Done {
@@ -355,7 +359,7 @@ fn idle_create_is_bounded_and_cancels_before_mount() {
         );
     });
     assert_fallback(&server.client, |c| {
-        let error = match c.create(vec![], &no_plan()) {
+        let error = match c.create(one_rank(), &no_plan()) {
             Ok(_) => panic!("hung server succeeded"),
             Err(error) => error,
         };
@@ -402,7 +406,7 @@ fn done_progress_rank_release_and_group_cancel_use_shared_protocol() {
         assert!(conn.event().unwrap().is_none());
     });
     {
-        let group = server.client.create(vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 1 }], &no_plan())
+        let mut group = server.client.create(vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 1 }], &no_plan())
             .unwrap();
         assert_eq!(group.credentials(0), Some(Credentials { group: 7, token: 11, rank: 0 }));
         assert_eq!((group.id(), group.groups(), group.credentials(1)), (7, 1, None));
@@ -518,7 +522,7 @@ fn join_start_and_stream_idle_deadlines_fall_back() {
                         slot_bytes: 4096,
                     })?;
                 } else {
-                    let group = client.create(vec![], &no_plan())?;
+                    let mut group = client.create(one_rank(), &no_plan())?;
                     group.start()?;
                     group.next()?;
                 }
@@ -546,7 +550,7 @@ fn hub_progress_resets_receive_idle_timeout_instead_of_total_load_deadline() {
         event(&conn, Event::Done);
     });
     let client = PushClient::at(server.client.socket.clone(), Duration::from_millis(120)).unwrap();
-    let group = client.create(vec![], &no_plan()).unwrap();
+    let mut group = client.create(one_rank(), &no_plan()).unwrap();
     group.start().unwrap();
     let started = std::time::Instant::now();
     for expected in 0..20 {
@@ -573,7 +577,7 @@ fn full_socket_backlog_cannot_hang_model_loading() {
         setting: "push socket",
     };
     assert_fallback(&client, |client| {
-        let error = match client.create(vec![], &no_plan()) {
+        let error = match client.create(one_rank(), &no_plan()) {
             Ok(_) => panic!("full listener backlog connected"),
             Err(error) => error,
         };
@@ -651,7 +655,7 @@ fn eof_refusal_failure_and_wrong_phase_events_are_errors() {
                 event(&conn, e);
             }
         });
-        let group = server.client.create(vec![], &no_plan()).unwrap();
+        let mut group = server.client.create(one_rank(), &no_plan()).unwrap();
         assert!(group.next().is_err());
         server.finish();
     }
@@ -684,7 +688,7 @@ fn socket_endpoint_limits_count_bytes_and_distinguish_abstract_names() {
 #[test]
 fn overlong_env_endpoint_fails_before_create_or_join_connects() {
     let client = PushClient::configured(Some("x".repeat(108)));
-    let create = match client.create(vec![], &no_plan()) {
+    let create = match client.create(one_rank(), &no_plan()) {
         Ok(_) => panic!("overlong endpoint accepted"),
         Err(error) => error,
     };

@@ -114,3 +114,15 @@ fn entries_outside_the_group_or_plan_are_refused() {
     assert!(split((0..6).map(spec).collect(), &plan, usize::MAX).is_err());
     assert!(split(vec![spec(1)], &Plan { files: vec![], patterns: vec![], entries: vec![] }, usize::MAX).is_err());
 }
+
+#[test]
+fn a_group_without_ranks_is_refused_not_split_into_an_empty_part() {
+    // Even a file list past the limit must not become a part with no ranks.
+    let files = (1..64).flat_map(|layer| (0..32).map(move |chunk| path(layer, chunk))).collect::<Vec<_>>();
+    for plan in [Plan { files, patterns: vec![], entries: vec![] },
+        Plan { files: vec![], patterns: vec![], entries: vec![] }] {
+        let error = split(vec![], &plan, proto::MAX_MSG).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "push group has no ranks");
+    }
+}

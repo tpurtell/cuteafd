@@ -114,7 +114,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
             Err(error) => { failures.push((None, format!("push setup: {error:#}"))); None }
         }
     } else { None };
-    let Some(group) = group else {
+    let Some(mut group) = group else {
         // Every rank learns the real cause: one that may not mount must name it.
         let reason = Some(bounded(failures.iter().map(|(rank, cause)| match rank {
             Some(rank) => format!("rank {rank}: {cause}"),
