@@ -110,12 +110,11 @@ pub(crate) fn prepare(snapshot: &Path, catalog: &cuteafd_loader::OfficialV41Cata
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let source_checked = started.elapsed();
-    let group = PushClient::default().create(ranks, checked.plan.files.clone())?;
+    let group = PushClient::default().create(ranks, &checked.plan)?;
     let created = started.elapsed();
-    checked.upload(&group)?;
     tracing::info!(ranks = offers.len(), plan_ms = checked_at.as_millis(),
         source_check_ms = (source_checked - checked_at).as_millis(),
-        create_ms = (created - source_checked).as_millis(), upload_ms = (started.elapsed() - created).as_millis(),
+        create_upload_ms = (created - source_checked).as_millis(), groups = group.groups(),
         "Spark EXLR8 push group prepared");
     Ok(group)
 }

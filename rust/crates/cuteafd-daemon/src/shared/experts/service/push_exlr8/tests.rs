@@ -144,7 +144,8 @@ fn exlr8_ring_commit_corruption_and_failure_drain_before_mount() -> Result<()> {
             Ok(())
         });
         let client = PushClient::at(socket, Duration::from_secs(10))?;
-        let layers = receive(&library, plan, &checked, &budgets, 3, &client, &mut worker, 7, 11)?;
+        let layers = receive(&library, plan, &checked, &budgets, 3, &client, &mut worker,
+            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 3 })?;
         server
             .join()
             .map_err(|_| anyhow::anyhow!("fake native push server panicked"))??;

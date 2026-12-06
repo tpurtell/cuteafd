@@ -473,7 +473,6 @@ pub(crate) fn prepare(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let group = PushClient::default().create(ranks, checked.plan.files.clone())?;
-    checked.upload(&group)?;
+    let group = PushClient::default().create(ranks, &checked.plan)?;
     Ok(group)
 }

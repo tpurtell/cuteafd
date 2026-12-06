@@ -6,6 +6,7 @@ mod tests;
 use super::{read, write};
 use anyhow::{ensure, Result};
 use cuteafd_core::SparkSlice;
+pub use cuteafd_loader::push_load::Credentials;
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 
@@ -30,7 +31,9 @@ pub struct Offer {
 enum Frame {
     /// `reason` says why a rank offers no push (absent `offer`).
     Offer { offer: Option<Offer>, #[serde(default)] reason: Option<String> },
-    Begin { credentials: Option<(u64, u64)> },
+    /// This rank's part of the group, or (absent `credentials`) why the
+    /// group did not open.
+    Begin { credentials: Option<Credentials>, #[serde(default)] reason: Option<String> },
     /// `reason` is the rank's own cause when it could not join or initialize.
     Joined { success: bool, #[serde(default)] reason: Option<String> },
     Completed { success: bool, #[serde(default)] reason: Option<String> },
@@ -65,15 +68,28 @@ pub fn coordinate_outcome(streams: &mut [TcpStream],
 use cuteafd_core::push_outcome::Outcome;
 
 /// The group as a whole: every failing rank's own cause (rank `None` for the
-/// driver), logged at WARN.
+/// driver), logged at WARN. Each rank then loads through the mount, or refuses
+/// where its namespace forbids the mount.
 fn fell_back(group: Option<u64>, failures: Vec<(Option<usize>, String)>) -> Outcome {
     for (rank, reason) in &failures {
-        tracing::warn!(group, rank, %reason, "weight push fell back to the mount for the whole group");
+        tracing::warn!(group, rank, %reason, "weight push group failed; ranks fall back to the mount where allowed");
     }
     Outcome::Fallback {
         group,
         failures,
     }
+}
+
+/// A Begin cause stays well inside one control frame.
+fn bounded(mut reason: String) -> String {
+    const LIMIT: usize = 4096;
+    if reason.len() > LIMIT {
+        let mut end = LIMIT;
+        while !reason.is_char_boundary(end) { end -= 1; }
+        reason.truncate(end);
+        reason.push_str(" …");
+    }
+    reason
 }
 
 fn coordinate_inner(streams: &mut [TcpStream],
@@ -93,14 +109,24 @@ fn coordinate_inner(streams: &mut [TcpStream],
     }
     let group = if failures.is_empty() {
         match prepare(&offers) {
-            Ok(group) => Some(group),
+            Ok(group) if (0..streams.len()).all(|rank| group.credentials(rank).is_some()) => Some(group),
+            Ok(_) => { failures.push((None, "push setup: the hub groups do not cover every rank".into())); None }
             Err(error) => { failures.push((None, format!("push setup: {error:#}"))); None }
         }
     } else { None };
-    let credentials = group.as_ref().map(|group| group.credentials());
-    for stream in streams.iter_mut() { write(stream, &Frame::Begin { credentials })?; }
-    let Some(group) = group else { return Ok(fell_back(None, failures)) };
-    let id = credentials.map(|(id, _)| id);
+    let Some(group) = group else {
+        // Every rank learns the real cause: one that may not mount must name it.
+        let reason = Some(bounded(failures.iter().map(|(rank, cause)| match rank {
+            Some(rank) => format!("rank {rank}: {cause}"),
+            None => cause.clone(),
+        }).collect::<Vec<_>>().join("; ")));
+        for stream in streams.iter_mut() { write(stream, &Frame::Begin { credentials: None, reason: reason.clone() })?; }
+        return Ok(fell_back(None, failures));
+    };
+    for (rank, stream) in streams.iter_mut().enumerate() {
+        write(stream, &Frame::Begin { credentials: group.credentials(rank), reason: None })?;
+    }
+    let (id, hub_groups) = (Some(group.id()), group.groups());
     for (rank, stream) in streams.iter().enumerate() {
         match read(stream)? {
             Frame::Joined { success, reason } => if !success {
@@ -135,7 +161,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
     drop(group);
     let success = failures.is_empty();
     let outcome = if success {
-        tracing::info!(group = id, ranks = streams.len(), "weight push committed on every rank");
+        tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push committed on every rank");
         Outcome::Committed { group: id.unwrap_or_default(), ranks: streams.len() }
     } else {
         fell_back(id, failures)
@@ -151,12 +177,27 @@ fn coordinate_inner(streams: &mut [TcpStream],
     Ok(outcome)
 }
 
-pub fn offer(stream: &mut TcpStream, offer: Option<Offer>) -> Result<Option<(u64, u64)>> {
+/// The coordinator's decision for one rank's offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Begin {
+    /// Join this part of the group.
+    Join(Credentials),
+    /// The group did not open, for this cause.
+    Declined(String),
+}
+
+impl Begin {
+    pub fn credentials(self) -> Option<Credentials> {
+        match self { Self::Join(credentials) => Some(credentials), Self::Declined(_) => None }
+    }
+}
+
+pub fn offer(stream: &mut TcpStream, offer: Option<Offer>) -> Result<Begin> {
     offer_with(stream, offer.ok_or_else(|| "unavailable".to_string()))
 }
 
 /// Offer this rank, or say why it cannot push.
-pub fn offer_with(stream: &mut TcpStream, offer: std::result::Result<Offer, String>) -> Result<Option<(u64, u64)>> {
+pub fn offer_with(stream: &mut TcpStream, offer: std::result::Result<Offer, String>) -> Result<Begin> {
     let mut frame = match offer {
         Ok(offer) => Frame::Offer { offer: Some(offer), reason: None },
         Err(reason) => Frame::Offer { offer: None, reason: Some(reason) },
@@ -168,7 +209,9 @@ pub fn offer_with(stream: &mut TcpStream, offer: std::result::Result<Offer, Stri
     }
     write(stream, &frame)?;
     match read(stream)? {
-        Frame::Begin { credentials } => Ok(credentials),
+        Frame::Begin { credentials: Some(credentials), .. } => Ok(Begin::Join(credentials)),
+        Frame::Begin { credentials: None, reason } =>
+            Ok(Begin::Declined(reason.unwrap_or_else(|| "the coordinator gave no cause".into()))),
         _ => anyhow::bail!("expected push begin decision"),
     }
 }

@@ -14,7 +14,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig, resident: usize, admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream)
     -> Result<Option<Vec<ExpertWeights<'a>>>> {
-    let Some(((plan, checked, selections, budgets), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, checked, selections, budgets), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let selections = config.resident_layers(catalog.routed_experts().layers)?.into_iter()
             .map(|layer| config.selection(layer)).collect::<Result<Vec<_>>>()?;
         let mut slices = Vec::new();
@@ -43,7 +43,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         Ok(((plan, checked, selections, budgets), offer))
     })? else { return Ok(None); };
     super::push::required_receive(receive(library, plan, &checked, &selections, &budgets, config.rank,
-        &PushClient::default(), stream, group, token))
+        &PushClient::default(), stream, credentials))
 }
 
 /// The push load transient plus the device transform scratch that coexists
@@ -56,15 +56,16 @@ fn load_peak(resident: usize, scratch: usize, host: usize, headroom: usize) -> R
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan,
     selections: &[ExpertLayer], budgets: &[ExpertLoadBudget], rank_id: usize,
-    client: &PushClient, stream: &mut TcpStream, group: u64, token: u64)
+    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials)
     -> Result<Option<Vec<ExpertWeights<'a>>>> {
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device { library, id: library.cuda_get_device()? };
     tracing::info!(group, rank = rank_id, "Spark native planes push rank joining load group");
     let joined = (|| -> Result<_> {
         let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = plan.scales.destination(device, plan.layout.clone(), expected)?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
-        let rank = client.join(JoinArgs { group, token, rank: u32::try_from(rank_id)?,
+        let rank = client.join(JoinArgs { group, token, rank: member,
             ring_fd: ring.fd().as_raw_fd(), slots: u32::try_from(ring.slots())?,
             slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, rank))

@@ -116,13 +116,12 @@ pub(crate) fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog, layers: &[u
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let source_checked = started.elapsed();
-    let group = PushClient::default().create(ranks, checked.plan.files.clone())?;
+    let group = PushClient::default().create(ranks, &checked.plan)?;
     let created = started.elapsed();
-    checked.upload(&group)?;
     tracing::info!(ranks = offers.len(), rank_plan_ms = planned.as_millis(),
         append_ms = (appended - planned).as_millis(), check_ms = (checked_at - appended).as_millis(),
         source_check_ms = (source_checked - checked_at).as_millis(),
-        create_ms = (created - source_checked).as_millis(), upload_ms = (started.elapsed() - created).as_millis(),
+        create_upload_ms = (created - source_checked).as_millis(), groups = group.groups(),
         "Spark EXL3 push group prepared");
     Ok(group)
 }
@@ -147,8 +146,7 @@ pub(crate) fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41C
     let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
-    let group = client.create(ranks, checked.plan.files.clone())?;
-    checked.upload(&group)?;
+    let group = client.create(ranks, &checked.plan)?;
     Ok(group)
 }
 

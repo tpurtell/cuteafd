@@ -1670,7 +1670,7 @@ mod push_admission_tests {
         let policy = PushPolicy::Required;
         assert!(matches!(policy.plan::<()>(|| anyhow::bail!("unsupported expert payload")),
             Err(PushStartupError::Planning(_))));
-        assert!(matches!(policy.committed::<()>(Ok(None)), Err(PushStartupError::Uncommitted)));
+        assert!(matches!(policy.committed::<()>(Ok(None)), Err(PushStartupError::Uncommitted(None))));
         assert!(matches!(policy.committed::<()>(Err(anyhow::anyhow!("peer failed"))),
             Err(PushStartupError::Delivery(_))));
         assert_eq!(PushPolicy::Mount.plan(|| -> Result<()> { panic!("mounted startup must not plan push") }).unwrap(), None);

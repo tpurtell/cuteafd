@@ -1211,8 +1211,10 @@ mod tests {
                 }).collect::<Vec<_>>();
                 Ok((outcome, errors))
             })?;
-            let uncommitted = |error: &anyhow::Error| matches!(error.downcast_ref::<PushStartupError>(),
-                Some(PushStartupError::Uncommitted));
+            // A rank that may not mount names the coordinator's own cause.
+            let uncommitted = |error: &anyhow::Error, cause: &str| matches!(error.downcast_ref::<PushStartupError>(),
+                Some(PushStartupError::Uncommitted(Some(named))) if named.contains(cause))
+                && format!("{error:#}").starts_with(&format!("required coordinator push did not commit ({cause}"));
             let Outcome::Fallback { group: None, failures } = outcome else {
                 panic!("over={over}: the group must fall back before it opens: {outcome:?}");
             };
@@ -1226,12 +1228,14 @@ mod tests {
                 assert!(reason.contains("Spark worker push needs") && reason.contains(&format!(
                     "/ {} at serve but only {available} bytes are available", available + 1)), "{reason}");
                 assert!(format!("{:#}", errors[1]).contains("Spark worker push needs"), "{:#}", errors[1]);
-                assert!(uncommitted(&errors[0]), "{:#}", errors[0]);
+                assert!(uncommitted(&errors[0], "rank 1: no push offer: "), "{:#}", errors[0]);
+                assert!(format!("{:#}", errors[0]).contains("Spark worker push needs"), "{:#}", errors[0]);
             } else {
                 // Exactly live memory admits: both ranks offer to the driver.
                 assert_eq!(prepared.load(Ordering::SeqCst), 2, "{failures:?}");
                 assert_eq!(failures, vec![(None, "push setup: fixture stops the group before any rank joins".into())]);
-                assert!(errors.iter().all(uncommitted), "{errors:?}");
+                assert!(errors.iter().all(|error| uncommitted(error,
+                    "push setup: fixture stops the group before any rank joins")), "{errors:?}");
             }
             // No rank reached receive: no device or host allocation, no memory charged.
             assert_eq!(fixture.events()?, events, "over={over}: a rank allocated before the group committed");

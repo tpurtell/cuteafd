@@ -21,7 +21,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceC
     workspace: usize, retained_host: usize, descriptors: usize, admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Exlr8Weights<'a>>>> {
-    let Some(((plan, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::from_residencies(&config.snapshot, residencies.to_vec(), resident)?;
         let checked = plan.checked(&config.snapshot, &root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file|
@@ -42,20 +42,21 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceC
         Ok(((plan, checked), offer))
     })? else { return Ok(None); };
     super::push::required_receive(receive(library, plan, &checked, budgets, config.rank,
-        &PushClient::default(), stream, group, token))
+        &PushClient::default(), stream, credentials))
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
-    rank_id: usize, client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,
+    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
 ) -> Result<Option<Vec<Exlr8Weights<'a>>>> {
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device { library, id: library.cuda_get_device()? };
     tracing::info!(group, rank = rank_id, "Spark EXLR8 push rank joining load group");
     let joined = (|| -> Result<_> {
         let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = LoadingArena::new(device, plan.layout.clone(), expected, ArenaTag::experts("experts/spark-exlr8"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
-        let rank = client.join(JoinArgs { group, token, rank: u32::try_from(rank_id)?,
+        let rank = client.join(JoinArgs { group, token, rank: member,
             ring_fd: ring.fd().as_raw_fd(), slots: u32::try_from(ring.slots())?,
             slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, rank))

@@ -2,6 +2,7 @@ use super::*;
 use cuteafd_loader::push_load::builder::Builder;
 use crate::shared::memory::device::Device;
 use anyhow::Context;
+use cuteafd_loader::push_load::Credentials;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, push_ring::DEFAULT_SLOT_BYTES};
 use cuteafd_loader::{plan::testing::{qwen4_config, qwen4_exl3, write_snapshot},
     push_load::{proto::{Event, Request}, slot, PushClient}};
@@ -361,7 +362,7 @@ fn coordinator_tp2_pair_is_mount_exact_on_two_devices_and_drops_before_retry() -
         let results = workers.into_iter().zip(plans).zip(&checked).enumerate().map(|(gpu, (((mut worker, socket), plan), checked))| {
             let client = PushClient::at(socket, Duration::from_secs(10))?;
             let device = Device { library: &library, id: gpu as i32 };
-            receive_tp2(device, &catalog, plan, checked, sparks + gpu, &client, &mut worker, (7, 11), 8, DEFAULT_SLOT_BYTES)
+            receive_tp2(device, &catalog, plan, checked, sparks + gpu, &client, &mut worker, fixture_credentials(sparks + gpu)?, 8, DEFAULT_SLOT_BYTES)
         }).collect::<Vec<Result<_>>>();
         let served = servers.into_iter().map(|s| s.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked")).and_then(|r| r))
             .collect::<Vec<_>>();
@@ -501,7 +502,7 @@ fn combined_rank_lands_dense_operands_and_tp2_halves_exactly() -> Result<()> {
     let client = PushClient::at(socket, Duration::from_secs(10))?;
     let device = Device { library: &library, id: 0 };
     let weights = receive_rank(device, Some((&catalog, plan, &checked_tp2)), Some(DenseRank { destination: dense, base }),
-        rank, &client, &mut worker, (7, 11), 8, DEFAULT_SLOT_BYTES)?;
+        rank, &client, &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES)?;
     server.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked"))??;
     let weights = weights.context("combined push fell back")?.exl3()?;
     assert_eq!(weights.len(), 2);
@@ -612,7 +613,7 @@ fn dense_error_mount_group(library: &cuteafd_ffi::NativeLibrary, root: &std::pat
     let (pushed, ()) = push.receive_with(devices.to_vec(), Some(catalog), sparks, dense, || ());
     assert!(pushed.is_err(), "an uncommitted required coordinator group must fail startup after draining");
     assert!(!driver.join().map_err(|_| anyhow::anyhow!("driver panicked"))??, "the group driver must not prepare a group");
-    assert_eq!(spark_thread.join().map_err(|_| anyhow::anyhow!("spark panicked"))??, None,
+    assert_eq!(spark_thread.join().map_err(|_| anyhow::anyhow!("spark panicked"))??.credentials(), None,
         "the Spark rank receives the whole-group mount decision");
     Ok(())
 }
@@ -867,7 +868,7 @@ pub(crate) fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cutea
     let tp2 = tp2.into_iter().zip(&tp2_checked).map(|(plan, checked)|
         Ok((Some(catalog.context("expert catalog")?), plan, checked))).collect::<Result<Vec<_>>>()?;
     let received = receive_sets_rank(device, tp2, Some(DenseRank { destination: dense, base }), rank, &client,
-        &mut worker, (7, 11), 8, DEFAULT_SLOT_BYTES);
+        &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES);
     if !server.is_finished() {
         // A rank that failed before joining never connects: wake the fake source.
         let _ = cuteafd_loader::push_load::Conn::connect(&socket);
@@ -1437,7 +1438,7 @@ fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()
                     device: gpu as i32 };
                 let client = PushClient::at(socket, Duration::from_secs(10))?;
                 let weights = receive_rank(device, Some((&catalog, plan, &checked_tp2)),
-                    Some(DenseRank { destination: dense, base }), rank, &client, &mut worker, (7, 11), 8, DEFAULT_SLOT_BYTES)?;
+                    Some(DenseRank { destination: dense, base }), rank, &client, &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES)?;
                 server.join().map_err(|_| anyhow::anyhow!("EXLR8 fake source panicked"))??;
                 if fail { assert!(weights.is_none()); continue; }
                 assert_eq!(*delivered.lock().unwrap(), dense_bytes);
@@ -1488,4 +1489,9 @@ fn selected_view_group_rejects_cross_mode_expert_catalog() -> Result<()> {
     assert!(validate_selected_catalog(&original, Some(&legacy)).is_err());
     validate_selected_catalog(&compact, None)?;
     Ok(())
+}
+
+/// The fixture hub's one group (7, token 11), joined at the group-wide rank.
+fn fixture_credentials(rank: usize) -> Result<Credentials> {
+    Ok(Credentials { group: 7, token: 11, rank: u32::try_from(rank)? })
 }

@@ -59,7 +59,7 @@ pub(super) fn load_layers<'a>(
     admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
-    let Some(((plan, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(
@@ -94,7 +94,7 @@ pub(super) fn load_layers<'a>(
         Ok(((plan, checked), offer))
     })? else { return Ok(None); };
     super::push::required_receive(receive(library, plan, &checked, config.rank,
-        &PushClient::default(), stream, group, token))
+        &PushClient::default(), stream, credentials))
 }
 
 fn receive<'a>(
@@ -104,9 +104,9 @@ fn receive<'a>(
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
-    group: u64,
-    token: u64,
+    credentials: cuteafd_loader::push_load::Credentials,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device {
         library,
         id: library.cuda_get_device()?,
@@ -125,7 +125,7 @@ fn receive<'a>(
         let rank = client.join(JoinArgs {
             group,
             token,
-            rank: u32::try_from(rank_id)?,
+            rank: member,
             ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?,
             slot_bytes: u32::try_from(ring.slot_bytes())?,

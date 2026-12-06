@@ -66,13 +66,6 @@ pub struct CheckedPlan {
     pub totals: Totals,
 }
 
-impl CheckedPlan {
-    /// The shared client batches automatically, preserving pattern IDs.
-    pub fn upload(&self, group: &super::PushGroup) -> std::io::Result<()> {
-        group.patterns(self.plan.patterns.clone())?;
-        group.entries(self.plan.entries.clone())
-    }
-}
 
 pub struct Builder {
     mount: PathBuf,

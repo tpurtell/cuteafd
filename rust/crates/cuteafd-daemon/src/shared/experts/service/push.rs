@@ -17,7 +17,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig, layers: &[usize], budgets: &[ExpertLoadBudget],
     resident: usize, admitted: &SparkAdmissionBudget, stream: &mut TcpStream)
     -> Result<Option<Vec<Exl3Weights<'a>>>> {
-    let Some(((plan, checked), (group, token))) = plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, checked), credentials)) = plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
@@ -38,7 +38,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
             placement: plan.placement.clone() };
         Ok(((plan, checked), offer))
     })? else { return Ok(None); };
-    required_receive(receive(library, plan, &checked, budgets, config.rank, &PushClient::default(), stream, group, token))
+    required_receive(receive(library, plan, &checked, budgets, config.rank, &PushClient::default(), stream, credentials))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,14 +61,14 @@ pub(super) fn catch_startup<T>(phase: &'static str, work: impl FnOnce() -> Resul
 /// No allocation occurs for snapshots outside a SparkNest namespace.
 pub(super) fn plan_offer<T>(snapshot: &std::path::Path, stream: &mut TcpStream,
     plan: impl FnOnce(&std::path::Path, &str) -> Result<(T, Offer)>)
-    -> Result<Option<(T, (u64, u64))>> {
+    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
     plan_offer_namespace(snapshot, stream, cuteafd_loader::push_load::namespace(snapshot), plan)
 }
 
 fn plan_offer_namespace<T>(snapshot: &std::path::Path, stream: &mut TcpStream,
     namespace: std::io::Result<(std::path::PathBuf, String)>,
     plan: impl FnOnce(&std::path::Path, &str) -> Result<(T, Offer)>)
-    -> Result<Option<(T, (u64, u64))>> {
+    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
     use crate::shared::experts::rtx::push::{PushPolicy, PushStartupError};
     let planned = catch_startup("push planning", || -> Result<_> {
         match namespace {
@@ -84,10 +84,12 @@ fn plan_offer_namespace<T>(snapshot: &std::path::Path, stream: &mut TcpStream,
         Ok(None) => Err("snapshot is not a SparkNest namespace".into()),
         Err(error) => Err(format!("{error:#}")),
     };
-    let credentials = push::offer_with(stream, offer).map_err(PushStartupError::Delivery)?;
+    let begin = push::offer_with(stream, offer).map_err(PushStartupError::Delivery)?;
     let Some((planned, _)) = planned? else { return Ok(None); };
-    let credentials = credentials.ok_or(PushStartupError::Uncommitted)?;
-    Ok(Some((planned, credentials)))
+    match begin {
+        push::Begin::Join(credentials) => Ok(Some((planned, credentials))),
+        push::Begin::Declined(cause) => Err(PushStartupError::Uncommitted(Some(cause)).into()),
+    }
 }
 
 /// Receive routines return only after the whole group commits or drains.
@@ -119,8 +121,9 @@ pub(super) fn admit(library: &NativeLibrary, rank: usize, admitted: &SparkAdmiss
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
-    rank_id: usize, client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,
+    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
 ) -> Result<Option<Vec<Exl3Weights<'a>>>> {
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     tracing::info!(group, rank = rank_id, "Spark push rank joining load group");
     let device = Device { library, id: library.cuda_get_device()? };
     let joined = (|| -> Result<_> {
@@ -128,7 +131,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
         let arena = LoadingArena::new(device, plan.layout.clone(), expected, cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-exl3-push"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let rank = client.join(JoinArgs { group, token,
-            rank: u32::try_from(rank_id)?, ring_fd: ring.fd().as_raw_fd(),
+            rank: member, ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, rank))
     })();
