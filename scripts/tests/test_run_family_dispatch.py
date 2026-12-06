@@ -8754,6 +8754,39 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
         assert token in result.stderr, (token, result.stderr)
 
 
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
+    ("on", "on", None),
+    ("off", "auto", None),
+    ("off", "off", None),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_lfm3_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # LFM3 is wired but not qualified: `on` reaches serve-lfm3, where the shared resolver
+    # fails closed on anything missing; unset and auto keep its padded ladder.
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nDECODE_GRAPHS={graphs}\n"
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4", keys,
+        extra_args=("--wip", "lfm3-test"),
+    )
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert "serve-lfm3 --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == buckets
+
+
 @pytest.mark.parametrize("base,extra,message", [
     ("RTX_GPUS=1\n", "SPARK_COUNT=1\n", "LFM3 is RTX-only and has no Spark layout"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\n", "EXPERT_BACKEND=spark\n", "LFM3 is RTX-only and has no Spark layout"),
