@@ -532,6 +532,27 @@ pub(crate) unsafe fn copy_device_ordered(library: &NativeLibrary, destination: C
     }
 }
 
+/// Rows form of [`copy_device_ordered`] for zero-waste `*d_live_rows` bucketed
+/// decode graphs (`shared::decode_graph`): with a live header it records the
+/// shared live row copy (`cuteafd_peer_copy_rows_live_async`), so every replay of
+/// a capture at the bucket's `rows` copies only the live rows; a null header is
+/// the exact-row [`copy_device_ordered`] of `rows * row_bytes`.
+///
+/// # Safety
+/// As [`copy_device_ordered`]; a non-null `live_rows_ptr` is a device `u32` on
+/// the stream's device that outlives every replay of the capture recording it.
+pub(crate) unsafe fn copy_device_rows_ordered(library: &NativeLibrary, destination: CuteafdDeviceBuffer,
+    source: CuteafdDeviceBuffer, row_bytes: usize, rows: usize, live_rows_ptr: *const u32,
+    stream: *mut c_void) -> Result<()> {
+    let bytes = rows.checked_mul(row_bytes).ok_or_else(|| anyhow::anyhow!("device-ordered row copy extent overflow"))?;
+    if live_rows_ptr.is_null() || bytes == 0 || destination.ptr == source.ptr {
+        // SAFETY: forwarded caller contract.
+        return unsafe { copy_device_ordered(library, destination, source, bytes, stream) };
+    }
+    // SAFETY: forwarded caller contract; the wrapper checks device, extents and disjointness.
+    unsafe { library.copy_rows_live_async(destination, source, row_bytes, rows, live_rows_ptr, stream) }
+}
+
 /// Pure routing helper for [`copy_device_ordered_batch`]: validates every entry
 /// up front (all-or-nothing on device/extent errors before any launch), skips
 /// zero-byte and same-pointer no-ops, batches SM-eligible entries up to
