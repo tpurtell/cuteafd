@@ -361,6 +361,28 @@ mod tests {
     }
 
     #[test]
+    fn startup_warm_widths_capture_the_rung_lookup_uses() {
+        let header = 0u32;
+        let graphs = bucketed_graphs(&header);
+        // Trace rows 3 and 17/20 under a cap of 20: warm at admitted widths, never at 4 or 32.
+        let warm = super::super::live_rows::startup_rows(|rows| graphs.graph_rows(rows),
+            &[(3, true), (17, false), (20, false)]);
+        assert_eq!(warm, [(3, true), (20, false)]);
+        for (width, _) in warm {
+            let capture = graphs.graph_key(Key { layer: 0, rows: width, section: Section::Dense, prev_finish: false });
+            assert!(capture.rows > width, "rung {} above warm width {width}", capture.rows);
+            for live in (1..=capture.rows).filter(|&live| graphs.graph_rows(live) == capture.rows) {
+                assert_eq!(graphs.graph_key(Key { rows: live, ..capture }), capture, "lookup at {live}");
+            }
+        }
+        // Startup dedupes with the banks' own key, not a second rounding rule.
+        let backend = include_str!("backend.rs");
+        assert!(backend.contains("startup_rows(|rows| self.execution.graph_rows(rows),"));
+        let execution = include_str!("execution.rs");
+        assert!(execution.contains("|bank| bank.graph_rows(rows))"));
+    }
+
+    #[test]
     fn bucketed_pins_and_warm_gating_use_the_rung() {
         let header = 0u32;
         let mut graphs = bucketed_graphs(&header);
