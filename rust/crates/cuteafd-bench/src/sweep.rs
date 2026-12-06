@@ -6,7 +6,7 @@
 //! draft-policy gates read). It runs in the driver's own binary, so both arms
 //! of an A/B measure the same workload whatever their server builds contain.
 use crate::client::Client;
-use crate::panels::common::{aggregate, expert_usage_interval, graph_interval, mapped_interval, median, phase_counters, plain, wave, Timed};
+use crate::panels::common::{aggregate, expert_usage_interval, graph_interval, mapped_interval, median, phase_counters, plain, wave, wave_cold, Timed};
 use crate::panels::speed::CONTENT;
 use crate::text::{corpus, decode_nonce, nonce};
 use anyhow::{bail, Context, Result};
@@ -967,27 +967,39 @@ fn measure_with_policy(
     let base_scope = scope(pass, phase);
     let prompts_r0 = c1.map(|(context, seed)| context_prompts(&base_scope, context, seed))
         .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fixed(&base_scope, c));
-    let batch = |texts: &[String], cold_single: bool| -> Vec<Result<Timed>> {
-        if cold_single && texts.len() == 1 {
-            let started = std::time::Instant::now();
-            let result = client.chat(plain(client, &texts[0], tokens),
-                Some(cuteafd_api::openai::probe::ProbeSpec { cold: true, ..Default::default() }))
-                .map(|chat| Timed { chat, sent: started.elapsed().as_secs_f64() });
-            return vec![result];
+    // Every attempt (attempt 0 and every dirty retry) at every concurrency uses the
+    // exact same CLI streaming `/v1/chat/completions` path (`wave` / `wave_cold`),
+    // never `/v1/bench/probe`, so timings stay strictly like-for-like across attempts
+    // and A/B arms. Cold attempts carry `COLD_HEADER` to bypass prefix-cache lookup
+    // and retention even for concurrent C4/C8/C16 waves.
+    let batch = |texts: &[String], cold: bool| -> Vec<Result<Timed>> {
+        let bodies = texts.iter().map(|text| plain(client, text, tokens)).collect();
+        if cold {
+            wave_cold(client, bodies)
+        } else {
+            wave(client, bodies)
         }
-        wave(client, texts.iter().map(|text| plain(client, text, tokens)).collect())
     };
-    // A repeat only means something if nothing came from the prefix cache.
-    let uncached = |results: Vec<Result<Timed>>| -> Result<Vec<Result<Timed>>> {
-        if repeat.is_some() || c1.is_some() {
+    // Cold/repeated measurements and EVERY dirty retry must report zero cached tokens
+    // so a warm prefix-cache hit is never silently blended into a cold A/B comparison.
+    let uncached = |results: Vec<Result<Timed>>, cold_required: bool, retry_attempt: Option<u32>| -> Result<Vec<Result<Timed>>> {
+        if cold_required {
             if let Some(hit) = results.iter().flatten().map(|r| r.chat.timing.cached_tokens).find(|&n| n > 0) {
+                if let Some(attempt) = retry_attempt {
+                    bail!(
+                        "C{c} {phase}: dirty retry attempt {attempt} reported {hit} cached tokens; \
+                        cold retries require zero prefix-cache reuse (server must honour {} or run with PREFIX_CACHE_ENTRIES=0)",
+                        crate::client::COLD_HEADER,
+                    );
+                }
                 bail!("C{c} {phase}: a repeated request reported {hit} cached tokens; cold/repeated measurements require zero prefix-cache reuse");
             }
         }
         Ok(results)
     };
     // Prime each width once: graphs, workspaces and mapped tables.
-    uncached(batch(&prompts_r0.warm, false))?.into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
+    uncached(batch(&prompts_r0.warm, c1.is_some()), repeat.is_some() || c1.is_some(), None)?
+        .into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
     timed(on_timed)?;
 
     let repeat_count = if c1.is_some() { 1 } else { policy.level_repeats };
@@ -1018,12 +1030,15 @@ fn measure_with_policy(
             let timed_mark = client.thermal_mark();
             let psi_before = psi_sampler();
             let wall_start = std::time::Instant::now();
-            // Retries re-send the exact same deterministic prompts for `(pass, phase, c, repeat_idx)`.
-            let timed_results = batch(&timed_prompts, c1.is_some() && attempt > 0);
+            // Retries re-send the exact same deterministic prompts for `(pass, phase, c, repeat_idx)`
+            // through `wave_cold` (same `/v1/chat/completions` streaming path, with `COLD_HEADER`)
+            // so attempt > 0 never reuses attempt 0's cached KV prefix at any concurrency.
+            let cold = c1.is_some() || attempt > 0 || (repeat.is_some() && repeat_idx > 0);
+            let timed_results = batch(&timed_prompts, cold);
             let wall_s = wall_start.elapsed().as_secs_f64();
             let psi_after = psi_sampler();
             let timed_thermal = client.thermal_since(timed_mark);
-            let results = uncached(timed_results)?;
+            let results = uncached(timed_results, cold || repeat.is_some(), (attempt > 0).then_some(attempt))?;
             let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
             let after = phase_counters(client);
             let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
@@ -2481,5 +2496,263 @@ mod tests {
         assert!(!pts[0].contaminated);
         assert_eq!(pts[0].prompt_sha256, pts[0].attempts[0].prompt_sha256);
         assert_eq!(pts[0].prompt_sha256, pts[0].attempts[1].prompt_sha256);
+    }
+
+    /// Stateful mock server simulating real prefix caching: any prompt sent to
+    /// `/v1/chat/completions` without `COLD_HEADER: 1` is cached; subsequent
+    /// requests for the same prompt report `cached_tokens = 72` unless
+    /// `honour_cold_header && COLD_HEADER == "1"`. Any `/v1/bench/probe` call
+    /// panics to prove decode retries never switch measurement paths.
+    #[derive(Debug, Clone)]
+    struct RecordedChat {
+        prompt: String,
+        cold_header: bool,
+        cached_tokens: u64,
+    }
+
+    fn spawn_prefix_caching_sweep_server(
+        honour_cold_header: bool,
+        stats_captures: Vec<u64>,
+        chat_delay_ms: u64,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        Arc<std::sync::Mutex<Vec<RecordedChat>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::collections::HashSet;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use serde_json::json;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::<RecordedChat>::new()));
+        let cache = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let stats_idx = Arc::new(Mutex::new(0usize));
+        let (stop, seen) = (done.clone(), log.clone());
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let (socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                let seen = seen.clone();
+                let cache = cache.clone();
+                let stats_idx = stats_idx.clone();
+                let stats_captures = stats_captures.clone();
+                workers.push(std::thread::spawn(move || {
+                    let mut socket = socket;
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_string();
+                    let mut length = 0usize;
+                    let mut cold_header = false;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" { break; }
+                        let lower = line.to_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                        if lower.trim_end() == format!("{}: 1", crate::client::COLD_HEADER) {
+                            cold_header = true;
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let (status, kind, reply) = match path.as_str() {
+                        "/v1/chat/completions" => {
+                            let body: Value = serde_json::from_slice(&bytes).unwrap();
+                            let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                            let bypass = honour_cold_header && cold_header;
+                            let cached_tokens = {
+                                let mut cached = cache.lock().unwrap();
+                                if bypass {
+                                    0
+                                } else if cached.contains(&prompt) {
+                                    72
+                                } else {
+                                    cached.insert(prompt.clone());
+                                    0
+                                }
+                            };
+                            seen.lock().unwrap().push(RecordedChat { prompt, cold_header, cached_tokens });
+                            let first = json!({"choices":[{"delta":{"content":"hello "}}]});
+                            let second = json!({"choices":[{"delta":{"content":"world"}, "finish_reason":"stop"}],
+                                "usage":{"prompt_tokens":72, "completion_tokens":11,
+                                         "prompt_tokens_details":{"cached_tokens":cached_tokens}}});
+                            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            socket.write_all(header.as_bytes()).unwrap();
+                            let c1 = format!("data: {first}\n\n");
+                            write!(socket, "{:x}\r\n{c1}\r\n", c1.len()).unwrap();
+                            socket.flush().unwrap();
+                            if chat_delay_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(chat_delay_ms));
+                            }
+                            let c2 = format!("data: {second}\n\ndata: [DONE]\n\n");
+                            write!(socket, "{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len()).unwrap();
+                            socket.flush().unwrap();
+                            return;
+                        }
+                        "/v1/bench/probe" => panic!("decode sweep must use streaming /v1/chat/completions, never /v1/bench/probe"),
+                        "/v1/stats" => {
+                            let mut idx = stats_idx.lock().unwrap();
+                            let caps = stats_captures.get(*idx).copied()
+                                .unwrap_or_else(|| stats_captures.last().copied().unwrap_or(0));
+                            *idx += 1;
+                            let body = json!({
+                                "graph_captures": caps,
+                                "graph_capture_sites": [],
+                                "graph_cache": [{"device": 0, "cycles": {"decode": {"captures": caps}},
+                                    "update_sites": {}, "epochs": {"completed": [1], "boundary_drains": 0,
+                                    "boundary_wait_us": 0, "event_pending_cycles": 0}, "charged": 0}],
+                                "graph_missing_variants": []
+                            });
+                            ("200 OK", "application/json", body.to_string())
+                        }
+                        "/v1/thermal" => ("200 OK", "application/json", json!({"available": false}).to_string()),
+                        _ => ("404 Not Found", "application/json", "{}".into()),
+                    };
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        (address, done, log, server)
+    }
+
+    #[test]
+    fn wave_cold_records_send_offset_before_request_completion_for_concurrent_waves() {
+        use std::sync::atomic::Ordering;
+        let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![], 40);
+        let client = Client::new(&format!("http://{addr}"), None, Default::default());
+        let bodies = vec![plain(&client, "prompt-a", 8), plain(&client, "prompt-b", 8)];
+        let results: Vec<Timed> = wave_cold(&client, bodies).into_iter().collect::<Result<Vec<_>>>().unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(results.len(), 2);
+        for timed in &results {
+            // `sent` must be the launch offset (near 0), never the >=40ms total request duration.
+            assert!(timed.sent < 0.025, "sent offset was {}, expected < 0.025s", timed.sent);
+            assert!(timed.chat.timing.decode_s >= 0.035, "expected real streamed decode delay");
+            assert_eq!(timed.chat.timing.cached_tokens, 0);
+        }
+        let seen = log.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|r| r.cold_header && r.cached_tokens == 0));
+    }
+
+    #[test]
+    fn dirty_retries_stay_cold_on_streaming_path_across_c1_levels_post_load_and_post_load_repeat() {
+        use std::sync::atomic::Ordering;
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+
+        // 1. c1_context: warm-up, attempt 0 (dirty), and attempt 1 (clean) ALL use streaming wave_cold
+        //    on /v1/chat/completions (never /v1/bench/probe) and stay cold (cached_tokens == 0).
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let (pt, _) = measure_with_policy(&client, 1, 1, "c1_context", None, 8, &mut hook, Some((64, 4242)), &policy, &mut psi).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            let seen = log.lock().unwrap().clone();
+            assert_eq!(seen.len(), 3, "c1_context: 1 warm + 2 timed attempts");
+            assert!(seen.iter().all(|r| r.cold_header && r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(seen[1].prompt, seen[2].prompt);
+            assert_eq!(pt.selected_attempt, Some(1));
+            assert_eq!(pt.cached_tokens, Some(0));
+            assert!(!pt.contaminated);
+        }
+
+        // 2. Non-C1 levels C4: attempt 0 caches all 4 prompts on the server and is dirty;
+        //    attempt 1 re-sends the exact same 4 prompts concurrently with COLD_HEADER -> 0 cached tokens.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let (pt, _) = measure_with_policy(&client, 1, 4, "levels", None, 8, &mut hook, None, &policy, &mut psi).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            let seen = log.lock().unwrap().clone();
+            assert_eq!(seen.len(), 12, "C4: 4 warm + 4 attempt0 + 4 attempt1");
+            assert!(seen[..8].iter().all(|r| !r.cold_header && r.cached_tokens == 0), "warm & attempt0 non-cold");
+            assert!(seen[8..12].iter().all(|r| r.cold_header && r.cached_tokens == 0), "attempt1 retry must be cold");
+            let mut a0_prompts: Vec<_> = seen[4..8].iter().map(|r| r.prompt.clone()).collect();
+            let mut a1_prompts: Vec<_> = seen[8..12].iter().map(|r| r.prompt.clone()).collect();
+            a0_prompts.sort();
+            a1_prompts.sort();
+            assert_eq!(a0_prompts, a1_prompts, "C4 retry must re-send identical prompts");
+            assert_eq!(pt.selected_attempt, Some(1));
+            assert!(!pt.contaminated);
+            assert_eq!(pt.prompt_sha256, pt.attempts[0].prompt_sha256);
+            assert_eq!(pt.output_sha256, pt.attempts[0].output_sha256);
+            assert!(pt.requests.iter().all(|r| r.cached_tokens == 0));
+        }
+
+        // 3. post_load AND post_load_repeat: attempt 0 caches the prompt and is dirty;
+        //    attempt 1 sends COLD_HEADER, reports cached_tokens == 0, and passes `uncached`.
+        for (phase, with_repeat) in [("post_load", false), ("post_load_repeat", true)] {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let rep_prompts = Prompts::fixed(&scope(1, "levels"), 1);
+            let repeat = with_repeat.then_some(&rep_prompts);
+            let (pt, _) = measure_with_policy(&client, 1, 1, phase, repeat, 8, &mut hook, None, &policy, &mut psi).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            let seen = log.lock().unwrap().clone();
+            assert_eq!(seen.len(), 3, "{phase}: 1 warm + 2 timed attempts");
+            assert!(!seen[1].cold_header && seen[1].cached_tokens == 0);
+            assert!(seen[2].cold_header && seen[2].cached_tokens == 0);
+            assert_eq!(seen[1].prompt, seen[2].prompt);
+            assert_eq!(pt.selected_attempt, Some(1));
+            assert!(!pt.contaminated);
+        }
+    }
+
+    #[test]
+    fn dirty_retry_fails_closed_when_server_ignores_cold_header_and_returns_cached_tokens() {
+        use std::sync::atomic::Ordering;
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+        let rep_prompts = Prompts::fixed(&scope(1, "levels"), 1);
+
+        for (c, phase, repeat, c1) in [
+            (4usize, "levels", None, None),
+            (1usize, "post_load", None, None),
+            (1usize, "post_load_repeat", Some(&rep_prompts), None),
+            (1usize, "c1_context", None, Some((64u64, 4242u64))),
+        ] {
+            let (addr, done, _log, server) = spawn_prefix_caching_sweep_server(false, vec![0, 25, 25, 25], 2);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let err = measure_with_policy(&client, 1, c, phase, repeat, 8, &mut hook, c1, &policy, &mut psi)
+                .unwrap_err().to_string();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert!(err.contains("dirty retry attempt 1 reported 72 cached tokens"), "{phase} C{c}: {err}");
+        }
     }
 }

@@ -154,161 +154,6 @@ def parse_window_captures_max(value):
     return int(text)
 
 
-def parse_cpu_psi_some(text):
-    """Parse `/proc/pressure/cpu` `some` line -> `(total_us, avg10)`."""
-    if not isinstance(text, str):
-        return None, None
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        if not stripped.startswith('some '):
-            continue
-        total_us = None
-        avg10 = None
-        for token in stripped.split():
-            if token.startswith('total='):
-                raw = token[6:]
-                if raw.isascii() and raw.isdigit():
-                    total_us = int(raw)
-            elif token.startswith('avg10='):
-                try:
-                    val = float(token[6:])
-                    if math.isfinite(val) and val >= 0.0:
-                        avg10 = val
-                except ValueError:
-                    pass
-        return total_us, avg10
-    return None, None
-
-
-def compute_window_cpu_psi_pct(before_us, after_us, wall_s):
-    """Exact `(delta_us, pct)` from two cumulative `/proc/pressure/cpu` `some total=` readings."""
-    if before_us is None or after_us is None or after_us < before_us:
-        return None, None
-    delta_us = after_us - before_us
-    if not isinstance(wall_s, (int, float)) or not math.isfinite(wall_s) or wall_s <= 0.0:
-        return delta_us, None
-    return delta_us, (delta_us / (wall_s * 1e6)) * 100.0
-
-
-def graph_captures_delta(graph):
-    """Graph capture count delta for one timed window, or None when unavailable."""
-    if not isinstance(graph, dict) or graph.get('available') is False:
-        return None
-    process = graph.get('captures')
-    process = process if type(process) is int and process >= 0 else None
-    devices = graph.get('devices')
-    device = None
-    if isinstance(devices, list) and devices:
-        totals = [((d.get('totals') or {}).get('captures')) for d in devices if isinstance(d, dict)]
-        if len(totals) == len(devices) and all(type(v) is int and v >= 0 for v in totals):
-            device = sum(totals)
-    if process is not None and device is not None:
-        return max(process, device)
-    return process if process is not None else device
-
-
-def _format_psi_threshold(threshold):
-    return f'{threshold:.1f}' if abs((threshold * 10.0) - round(threshold * 10.0)) < 1e-9 else f'{threshold}'
-
-
-def classify_window_health(window_cpu_psi_pct, cpu_psi_avg10, captures_delta, *,
-                           cpu_psi_max_pct=DEFAULT_WINDOW_CPU_PSI_MAX,
-                           captures_max=DEFAULT_WINDOW_CAPTURES_MAX,
-                           cpu_psi_total_delta_us=None, window_wall_s=None, fabric=None):
-    """Classify one timed sweep window as clean or dirty with explicit structured reasons."""
-    fabric_load = (fabric or {}).get('host_load') or {} if isinstance(fabric, dict) else {}
-    avg10 = cpu_psi_avg10 if cpu_psi_avg10 is not None else fabric_load.get('cpu_some_avg10')
-    effective = window_cpu_psi_pct
-    if effective is None:
-        effective = fabric_load.get('cpu_some_window_pct')
-    if effective is None:
-        effective = avg10
-    reasons = []
-    if effective is not None and cpu_psi_max_pct is not None and effective > cpu_psi_max_pct:
-        reasons.append(f'cpu_psi>{_format_psi_threshold(cpu_psi_max_pct)}%')
-    if captures_delta is not None and captures_max is not None and captures_delta > captures_max:
-        reasons.append(f'graph_captures>{captures_max}')
-    return dict(
-        window_cpu_psi_pct=window_cpu_psi_pct,
-        cpu_psi_total_delta_us=cpu_psi_total_delta_us,
-        window_wall_s=window_wall_s if isinstance(window_wall_s, (int, float)) and math.isfinite(window_wall_s) and window_wall_s > 0.0 else None,
-        cpu_psi_avg10=avg10,
-        effective_cpu_psi_pct=effective,
-        graph_captures_delta=captures_delta,
-        dirty=bool(reasons),
-        dirty_reasons=reasons,
-    )
-
-
-def select_window_attempt(attempts, *, captures_max=DEFAULT_WINDOW_CAPTURES_MAX):
-    """Pick `(selected_index, contaminated)` across a window's attempts.
-    Prefers the first clean attempt; if all attempts are dirty, picks the least-contaminated
-    attempt (fewer dirty reasons, lower capture excess, lower PSI, latest tie-break) with `contaminated=True`."""
-    if not attempts:
-        raise ValueError('attempts must be non-empty')
-    for idx, attempt in enumerate(attempts):
-        health = attempt.get('window_health') or {}
-        if not health.get('dirty'):
-            return idx, False
-    best_idx = 0
-    best_key = (float('inf'), float('inf'), float('inf'))
-    for idx, attempt in enumerate(attempts):
-        health = attempt.get('window_health') or {}
-        reasons = health.get('dirty_reasons') or []
-        caps = health.get('graph_captures_delta')
-        cap_excess = max(0, caps - captures_max) if (caps is not None and captures_max is not None) else 0
-        psi = health.get('effective_cpu_psi_pct')
-        psi_key = psi if isinstance(psi, (int, float)) and math.isfinite(psi) and psi >= 0.0 else float('inf')
-        key = (len(reasons), cap_excess, psi_key)
-        if key <= best_key:
-            best_key = key
-            best_idx = idx
-    return best_idx, True
-
-
-def aggregate_level_windows(windows):
-    """Aggregate K repeat windows for one concurrency level via statistical median.
-    Uses clean windows when any exist; uses all windows and flags `contaminated=True` when all are dirty."""
-    if not windows:
-        raise ValueError('windows must be non-empty')
-    clean_indices = [i for i, w in enumerate(windows) if not w.get('contaminated')]
-    if clean_indices:
-        used_indices = clean_indices
-        contaminated = False
-    else:
-        used_indices = list(range(len(windows)))
-        contaminated = True
-    used = [windows[i] for i in used_indices]
-    med_agg = statistics.median([w['aggregate_tok_s'] for w in used])
-    per_vals = [w['per_request_tok_s'] for w in used if isinstance(w.get('per_request_tok_s'), (int, float))]
-    ttft_vals = [w['ttft_s'] for w in used if isinstance(w.get('ttft_s'), (int, float))]
-    med_per = statistics.median(per_vals) if per_vals else None
-    med_ttft = statistics.median(ttft_vals) if ttft_vals else None
-
-    def rep_key(idx):
-        w = windows[idx]
-        psi = (w.get('window_health') or {}).get('effective_cpu_psi_pct')
-        psi_val = psi if isinstance(psi, (int, float)) and math.isfinite(psi) else float('inf')
-        return (abs(w['aggregate_tok_s'] - med_agg), psi_val, idx)
-
-    selected_window = min(used_indices, key=rep_key)
-    total_windows = len(windows)
-    clean_windows = len(clean_indices)
-    total_attempts = sum(max(1, len(w.get('attempts') or [])) for w in windows)
-    return dict(
-        aggregate_tok_s=med_agg,
-        per_request_tok_s=med_per,
-        ttft_s=med_ttft,
-        total_windows=total_windows,
-        clean_windows=clean_windows,
-        dirty_windows=total_windows - clean_windows,
-        used_windows=used_indices,
-        selected_window=selected_window,
-        contaminated=contaminated,
-        total_attempts=total_attempts,
-    )
-
-
 def _compact_attempt(attempt, value_key='aggregate_tok_s'):
     health = attempt.get('window_health') or {}
     return dict(
@@ -971,7 +816,7 @@ def generate(entry, arm_name, arm, state, key_file, overrides, probes, expected_
             sample['argv'] = window_argv([previous['argv'], sample['argv']])
             sample['timeout_s'] += previous.get('timeout_s', 0)
         window['close'] = sample
-    timeout = int(entry.get('timeout_s', 900)) + int(entry.get('run_timeout_s', 900)) * entry_passes(entry) + 120
+    timeout = int(entry.get('timeout_s', 900)) + int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * entry_window_scale(entry) + 120
     if probes & {'memory', 'console'} or trace:
         entry['observer'] = dict(argv=hook + ['--observe', str(dest / 'job.json')], timeout_s=min(timeout, 7200),
                                  finish_timeout_s=OBSERVER_FINISH_TIMEOUT_S, required=True)
@@ -1125,6 +970,14 @@ def entry_passes(entry):
     return int(entry.get('sweep_passes') or 1)
 
 
+def entry_window_scale(entry):
+    """Upper-bound multiplier for sweep_window repeats and dirty-window retries."""
+    window = entry.get('sweep_window') or {}
+    level_repeats = int(window.get('level_repeats') or 1)
+    dirty_retries = int(window.get('dirty_retries') or 0)
+    return level_repeats * (1 + dirty_retries)
+
+
 def runs_context_load(profile):
     """Whether a profile runs the server's context_load panel (explicit panels, or the
     built-in profiles that plan it)."""
@@ -1169,8 +1022,9 @@ def job_max_run(job):
     window = entry.get('sweep_window') or {}
     level_repeats = int(window.get('level_repeats') or 1)
     dirty_retries = int(window.get('dirty_retries') or 0)
-    # run_timeout_s bounds each same-server pass (smoke scales the panel deadline).
-    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * level_repeats
+    # run_timeout_s bounds each same-server pass (smoke scales the panel deadline);
+    # dirty retries and per-level repeats scale the sweep run bound accordingly.
+    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * level_repeats * (1 + dirty_retries)
     bound = int(entry.get('timeout_s', 900)) + run + 120
     if sweeping(entry) and entry.get('profile') != 'panels:':
         bound += run  # panels and a sweep: smoke bounds only the panels by run_timeout_s

@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Header carrying the active run's token past the lockout.
 pub const BENCH_HEADER: &str = "x-cuteafd-bench";
+/// Header requesting a cold (no prefix-cache lookup or retention) benchmark
+/// chat completion on the ordinary `/v1/chat/completions` streaming path.
+/// Authorised by the server's benchmark control credential in [`crate::http::lockout`].
+pub const COLD_HEADER: &str = "x-cuteafd-bench-cold";
 
 #[derive(Clone)]
 pub struct Client {
@@ -352,14 +356,26 @@ impl Client {
                     .context("remote benchmark probe response");
             }
         }
-        self.chat_inner(body, probe, false)
+        self.chat_inner(body, probe, false, false)
+    }
+
+    /// A streamed cold chat completion (no prefix-cache lookup or retention) on
+    /// the ordinary `/v1/chat/completions` path. Unlike `chat(..., Some(cold))`
+    /// on external clients, this never routes through `/v1/bench/probe` or its
+    /// single-run lock, so single-stream and concurrent waves share the exact
+    /// same streaming measurement path.
+    pub fn chat_cold(&self, body: Value) -> Result<Chat> {
+        if self.local_probes {
+            return self.chat_inner(body, Some(ProbeSpec { cold: true, ..Default::default() }), false, false);
+        }
+        self.chat_inner(body, None, false, true)
     }
 
     pub(crate) fn chat_diagnostic(&self, body: Value) -> Result<Chat> {
-        self.chat_inner(body, None, true)
+        self.chat_inner(body, None, true, false)
     }
 
-    fn chat_inner(&self, mut body: Value, probe: Option<ProbeSpec>, capture_choices: bool) -> Result<Chat> {
+    fn chat_inner(&self, mut body: Value, probe: Option<ProbeSpec>, capture_choices: bool, cold_header: bool) -> Result<Chat> {
         self.check()?;
         crate::request::validate(&self.configuration, &body)?;
         body["model"] = json!(self.model);
@@ -369,6 +385,9 @@ impl Client {
             .set("content-type", "application/json");
         if let Some(token) = &self.token {
             request = request.set(BENCH_HEADER, token);
+        }
+        if cold_header {
+            request = request.set(COLD_HEADER, "1");
         }
         let registered = probe.map(|spec| probe::registry().register(spec));
         if let Some((id, _)) = &registered {
@@ -839,6 +858,50 @@ mod tests {
         client.model = "model".into();
         client.media_probe(json!({"messages": []}), json!({"media": [{"key":"key"}]})).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn chat_cold_uses_streaming_chat_path_with_cold_header() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "unexpected request: {line}");
+            let (mut length, mut cold, mut auth) = (0usize, false, false);
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" { break; }
+                let lower = line.to_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                if lower.trim_end() == format!("{COLD_HEADER}: 1") { cold = true; }
+                if lower.trim_end() == "authorization: bearer bench-key" { auth = true; }
+                assert!(!lower.starts_with("x-cuteafd-probe:"), "external client must not send local probe IDs");
+            }
+            assert!(cold, "chat_cold must send {COLD_HEADER}: 1");
+            assert!(auth, "chat_cold must authorize with API key");
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["stream"], true);
+            let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"cold\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":72,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()).unwrap();
+        });
+        let key = cuteafd_api::openai::auth::ApiKey::new("bench-key").unwrap();
+        let client = Client::new(&base, None, Arc::new(AtomicBool::new(false))).with_api_key(Some(key));
+        let chat = client.chat_cold(json!({"messages":[{"role":"user","content":"prompt"}]})).unwrap();
+        server.join().unwrap();
+        assert_eq!(chat.content, "cold");
+        assert_eq!(chat.timing.prompt_tokens, 72);
+        assert_eq!(chat.timing.cached_tokens, 0);
     }
 
     #[test]

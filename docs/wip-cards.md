@@ -193,9 +193,13 @@ and arms for cleanup. Source worktrees are retained for inspection.
   times (default `2` for `--levels`/`--prefill-lengths`; `0` disables retries
   and leaves older smoke binaries usable when thresholds and repeats are default),
   stopping early on the first clean attempt. Every retry re-sends the exact same
-  deterministic prompts (preserving `prompt_sha256`, `output_sha256`, and matched
-  A/B `CUTEAFD_BENCH_NONCE_SEED` prompt-token hash verification across arms even
-  when only one arm retried). If all `1 + N` attempts remain dirty, the
+  deterministic prompts on the same `/v1/chat/completions` streaming client path
+  with `x-cuteafd-bench-cold: 1` (bypassing prefix-cache lookup and retention at
+  every concurrency so retries stay cold and like-for-like, failing closed if a
+  server reports `cached_tokens > 0` on a retry, while preserving `prompt_sha256`,
+  `output_sha256`, and matched A/B `CUTEAFD_BENCH_NONCE_SEED` prompt-token hash
+  verification across arms even when only one arm retried). If all `1 + N`
+  attempts remain dirty, the
   least-contaminated attempt is retained and marked `contaminated: true` with
   every raw attempt preserved in `sweep.json` and `summary.json`. Optional
   `--level-repeats K` (default `1`, `1..=11`, requires `--levels`) measures `K`

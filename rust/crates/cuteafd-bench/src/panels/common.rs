@@ -78,6 +78,24 @@ pub fn wave(client: &Client, bodies: Vec<Value>) -> Vec<Result<Timed>> {
     send(client, bodies.into_iter().map(|body| (body, None)).collect())
 }
 
+/// Sends every body at once through the ordinary streaming `/v1/chat/completions`
+/// path with [`crate::client::COLD_HEADER`] (no prefix-cache lookup or retention),
+/// preserving exact measurement-path, `sent`-offset, and concurrency parity with [`wave`].
+pub fn wave_cold(client: &Client, bodies: Vec<Value>) -> Vec<Result<Timed>> {
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = bodies.into_iter().map(|body| {
+            let client = client.clone();
+            scope.spawn(move || {
+                let sent = start.elapsed().as_secs_f64();
+                client.chat_cold(body).map(|chat| Timed { chat, sent })
+            })
+        }).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("request thread panicked"))))
+            .collect()
+    })
+}
+
 /// [`wave`] of prompts that re-render model output (a retained base or a
 /// follow-up turn), so every request carries [`output_dependent`].
 pub fn wave_output_dependent(client: &Client, bodies: Vec<Value>) -> Vec<Result<Timed>> {
