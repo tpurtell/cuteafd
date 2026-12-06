@@ -20,9 +20,14 @@ __device__ float norm_inv(float sum, float* s, int width) {
 }
 
 // SiTU, not clipped SiLU: both tanh terms and sigmoid are evaluated in F32.
-__global__ void situ(const B* gate, const B* up, B* out, size_t count) {
+template<bool Live>
+__global__ void situ(const B* gate, const B* up, B* out, size_t count,
+    int width, const uint32_t* live_rows) {
     const size_t i = size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if (i >= count) return;
+    if constexpr (Live) {
+        if (i >= size_t(__ldcg(live_rows)) * width) return;
+    }
     const float g = __bfloat162float(gate[i]), u = __bfloat162float(up[i]);
     const float sigmoid = 1.f/(1.f+expf(-g));
     const float a = (4.f*tanhf(g/4.f))*sigmoid;
@@ -33,10 +38,14 @@ __global__ void situ(const B* gate, const B* up, B* out, size_t count) {
 // Keep the original join's explicit BF16 round before the post mix. The
 // standalone ernie55f_mhc_post AOT uses one FMUL and four FFMA in this
 // source-lane order, then BF16 RNE. It is independent of the launch's rows.
+template<bool Live>
 __global__ void moe_post(const B* routed, const B* shared, const B* residual,
-    const float* post, const float* comb, B* out) {
+    const float* post, const float* comb, B* out, const uint32_t* live_rows) {
     constexpr int H = 4096, C = 4;
     const int row = blockIdx.y;
+    if constexpr (Live) {
+        if (uint32_t(row) >= __ldcg(live_rows)) return;
+    }
     const int h = blockIdx.x * Threads + threadIdx.x;
     const size_t input_at = size_t(row) * H + h;
     const size_t residual_at = size_t(row) * C * H + h;
@@ -77,7 +86,13 @@ __global__ void mask_inactive_routes(const int32_t* slots, int32_t* ids,
 
 // The routed weighted sum is F32 through the full rank meet. Normalize it
 // before narrowing; never apply this to an individual rank or expert result.
-__global__ void latent_norm(const float* x, const B* weight, B* y) {
+template<bool Live>
+__global__ void latent_norm(const float* x, const B* weight, B* y,
+    const uint32_t* live_rows) {
+    // Uniform across the CTA, before any read or reduction/barrier.
+    if constexpr (Live) {
+        if (blockIdx.x >= __ldcg(live_rows)) return;
+    }
     __shared__ float s[Threads];
     const int t = threadIdx.x;
     x += blockIdx.x*2048; y += blockIdx.x*2048;
@@ -94,21 +109,21 @@ extern "C" int32_t cuteafd_ernie55_target_situ(const B* gate, const B* up, B* ou
     if (!gate || !up || !out || rows<1 || rows>4096 ||
         (width!=1024 && width!=2048 && width!=7168 && width!=14336)) return cudaErrorInvalidValue;
     const size_t count = size_t(rows)*width;
-    situ<<<(count+Threads-1)/Threads,Threads,0,static_cast<cudaStream_t>(stream)>>>(gate,up,out,count);
+    situ<false><<<(count+Threads-1)/Threads,Threads,0,static_cast<cudaStream_t>(stream)>>>(gate,up,out,count,0,nullptr);
     return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_ernie55_target_latent_norm(const float* x, const B* weight,
     B* out, int rows, void* stream) {
     if (!x || !weight || !out || rows<1 || rows>4096) return cudaErrorInvalidValue;
-    latent_norm<<<rows,Threads,0,static_cast<cudaStream_t>(stream)>>>(x,weight,out);
+    latent_norm<false><<<rows,Threads,0,static_cast<cudaStream_t>(stream)>>>(x,weight,out,nullptr);
     return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_ernie55_target_moe_post(const B* routed, const B* shared,
     const B* residual, const float* post, const float* comb, B* out, int rows, void* stream) {
     if (!routed || !shared || !residual || !post || !comb || !out || rows < 1 || rows > 4096)
         return cudaErrorInvalidValue;
-    moe_post<<<dim3(4096 / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        routed, shared, residual, post, comb, out);
+    moe_post<false><<<dim3(4096 / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        routed, shared, residual, post, comb, out, nullptr);
     return cudaGetLastError();
 }
 
@@ -118,5 +133,33 @@ extern "C" int32_t cuteafd_ernie55_mask_inactive_routes(const int32_t* slots,
     const int count = rows * 10;
     mask_inactive_routes<<<(count + Threads - 1) / Threads, Threads, 0,
         static_cast<cudaStream_t>(stream)>>>(slots, ids, weights, count);
+    return cudaGetLastError();
+}
+
+// Separate graph-only ABIs preserve original exact-row entry point signatures.
+// The immutable host bucket controls launch extent; its device live bound can
+// only skip work, never select a reduction implementation.
+extern "C" int32_t cuteafd_ernie55_target_situ_live(const B* gate, const B* up,
+    B* out, int rows, int width, const uint32_t* live_rows, void* stream) {
+    if (!gate || !up || !out || !live_rows || rows<1 || rows>4096 ||
+        (width!=1024 && width!=2048 && width!=7168 && width!=14336)) return cudaErrorInvalidValue;
+    size_t count = size_t(rows)*width;
+    situ<true><<<(count+Threads-1)/Threads,Threads,0,static_cast<cudaStream_t>(stream)>>>
+        (gate,up,out,count,width,live_rows);
+    return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_ernie55_target_latent_norm_live(const float* x,
+    const B* weight, B* out, int rows, const uint32_t* live_rows, void* stream) {
+    if (!x || !weight || !out || !live_rows || rows<1 || rows>4096) return cudaErrorInvalidValue;
+    latent_norm<true><<<rows,Threads,0,static_cast<cudaStream_t>(stream)>>>(x,weight,out,live_rows);
+    return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_ernie55_target_moe_post_live(const B* routed,
+    const B* shared, const B* residual, const float* post, const float* comb,
+    B* out, int rows, const uint32_t* live_rows, void* stream) {
+    if (!routed || !shared || !residual || !post || !comb || !out || !live_rows ||
+        rows<1 || rows>4096) return cudaErrorInvalidValue;
+    moe_post<true><<<dim3(4096 / Threads, rows),Threads,0,static_cast<cudaStream_t>(stream)>>>
+        (routed,shared,residual,post,comb,out,live_rows);
     return cudaGetLastError();
 }

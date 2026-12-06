@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct NativeTarget<'a> {
     programs: BTreeMap<&'static str, BoundProgram<'a>>,
+    live: super::programs::LivePrograms<'a>,
     capacity: usize,
     heads: usize,
     context: usize,
@@ -34,7 +35,7 @@ impl<'a> NativeTarget<'a> {
         for c in contracts {
             loaded.insert(c.name, load_contract(c, programs, if c.name == "ernie55f_phase_target" { context } else { rows })?);
         }
-        Ok(Self { programs: loaded, capacity: rows, heads: 64 / tp, context })
+        Ok(Self { programs: loaded, live: super::programs::LivePrograms::new(), capacity: rows, heads: 64 / tp, context })
     }
 
     pub fn context(&self) -> usize { self.context }
@@ -43,12 +44,29 @@ impl<'a> NativeTarget<'a> {
         self.programs.get(name).with_context(|| format!("ERNIE rank has no {name} program"))
     }
 
+    pub(super) fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
+        self.live.bind(programs, self.programs.keys().copied()
+            .filter(|name| *name != "ernie55f_phase_target"))
+    }
+
+    /// # Safety
+    /// See LivePrograms::scoped; caller retains the header/stream.
+    pub(super) unsafe fn with_live<T>(&self, header: *const u32,
+        work: impl FnOnce() -> Result<T>) -> Result<T> {
+        unsafe { self.live.scoped(header, work) }
+    }
+
+    unsafe fn launch(&self, name: &str, pointers: &[*mut std::ffi::c_void],
+        scalars: &[Scalar], stream: *mut std::ffi::c_void) -> Result<()> {
+        unsafe { self.live.launch(name, self.get(name)?, pointers, scalars, stream) }
+    }
+
     /// # Safety
     /// The output is a retained F32 [context,64] target YaRN phase table.
     pub unsafe fn phase(&self, phase: Buffer, stream: &Stream<'_>) -> Result<()> {
         ensure!(phase.bytes >= self.context * 64 * 4, "ERNIE phase table extent");
         // SAFETY: caller retains the documented phase table.
-        unsafe { self.get("ernie55f_phase_target")?.launch(&[phase.ptr],
+        unsafe { self.launch("ernie55f_phase_target", &[phase.ptr],
             &[Scalar::I32(i32::try_from(self.context)?)], stream.raw) }
     }
 
@@ -59,7 +77,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn mhc_pre(&self, operands: [Buffer; 9], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE mHC extent");
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get("ernie55f_mhc_pre")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_mhc_pre", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -68,7 +86,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn mhc_post(&self, operands: [Buffer; 5], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE mHC extent");
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get("ernie55f_mhc_post")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_mhc_post", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -84,7 +102,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn mhc_post_pre(&self, operands: [Buffer; 13], rows: usize, stream: &Stream<'_>) -> Result<()> {
         check_mhc_post_pre(self.capacity, stream.device.id, &operands, rows)?;
         // SAFETY: validated operand extents, alignments, and aliasing on one device.
-        unsafe { self.get("ernie55f_mhc_post_pre")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_mhc_post_pre", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -96,7 +114,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn router(&self, operands: [Buffer; 8], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE router extent");
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get("ernie55f_router")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_router", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -111,7 +129,7 @@ impl<'a> NativeTarget<'a> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE VHA extent");
         let (heads, dim) = if mla { (64, 256) } else { (self.heads, 512) };
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get(&format!("ernie55f_vha_partial_{heads}_{dim}"))?.launch(
+        unsafe { self.launch(&format!("ernie55f_vha_partial_{heads}_{dim}"),
             &[o.ptr, u.ptr, z.ptr], &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -122,7 +140,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn mla_vha_apply(&self, operands: [Buffer; 4], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE MLA VHA extent");
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get("ernie55f_vha_apply_64_256")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_vha_apply_64_256", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -134,7 +152,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn hca_vha_apply(&self, operands: [Buffer; 6], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE HCA VHA extent");
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get(&format!("ernie55f_vha_apply_{}_512", self.heads))?.launch(
+        unsafe { self.launch(&format!("ernie55f_vha_apply_{}_512", self.heads),
             &operands.map(|b| b.ptr), &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -145,7 +163,7 @@ impl<'a> NativeTarget<'a> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE gate extent");
         let width = if mla { 16384 } else { 8192 * self.heads / 64 };
         // SAFETY: caller retains the documented E2 operands.
-        unsafe { self.get(&format!("ernie55f_gate{width}"))?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch(&format!("ernie55f_gate{width}"), &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -169,16 +187,16 @@ impl<'a> NativeTarget<'a> {
         );
         let count = Scalar::I32(i32::try_from(rows)?);
         let stride = Scalar::I32(i32::try_from(table_stride)?);
-        let attn = self.get(&format!("ernie55f_hca{}", self.heads))?;
+        let attn = format!("ernie55f_hca{}", self.heads);
         // SAFETY: buffers, extents and reader lifetimes are the caller's contract.
         // dsv4_programs.cc injects device_sm_count for the trailing 's' scalar slot.
         unsafe {
-            self.get("ernie55f_swa")?.launch(&[b.swa_projection.ptr, b.swa_norm.ptr, b.phase.ptr,
+            self.launch("ernie55f_swa", &[b.swa_projection.ptr, b.swa_norm.ptr, b.phase.ptr,
                 b.positions.ptr, b.swa_write_slots.ptr, b.swa_cache.ptr], &[count], stream.raw)?;
-            self.get("ernie55f_pool")?.launch(&[b.compress_kv.ptr, b.compress_gate.ptr, b.ape.ptr,
+            self.launch("ernie55f_pool", &[b.compress_kv.ptr, b.compress_gate.ptr, b.ape.ptr,
                 b.compress_norm.ptr, b.phase.ptr, b.meta.ptr, b.pending_kv.ptr, b.pending_score.ptr,
                 b.compressed_cache.ptr], &[count], stream.raw)?;
-            attn.launch(&[b.query.ptr, b.positions.ptr, b.sequence_ids.ptr, b.compressed_pages.ptr,
+            self.launch(&attn, &[b.query.ptr, b.positions.ptr, b.sequence_ids.ptr, b.compressed_pages.ptr,
                 b.compressed_cache.ptr, b.swa_read_slots.ptr, b.swa_cache.ptr, b.sink.ptr, b.out.ptr,
                 b.lse.ptr, b.scratch.ptr], &[count, stride], stream.raw)?;
         }
@@ -190,7 +208,7 @@ impl<'a> NativeTarget<'a> {
     /// come from the same unpermuted projections that produced the pool.
     pub unsafe fn commit_hca(&self, operands: [Buffer; 6], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE HCA commit extent");
-        unsafe { self.get("ernie55f_commit")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_commit", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -201,7 +219,7 @@ impl<'a> NativeTarget<'a> {
     pub unsafe fn head_features(&self, operands: [Buffer; 7], rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE head extent");
         // SAFETY: caller owns the E2 operands until the stream drains.
-        unsafe { self.get("ernie55f_mhc_head")?.launch(&operands.map(|b| b.ptr),
+        unsafe { self.launch("ernie55f_mhc_head", &operands.map(|b| b.ptr),
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
@@ -213,7 +231,7 @@ impl<'a> NativeTarget<'a> {
         rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(rows > 0 && rows <= self.capacity, "ERNIE multimax extent");
         // SAFETY: full [rows,201216] F32 logits, four BF16 range and slope entries.
-        unsafe { self.get("ernie55f_multimax")?.launch(&[logits.ptr, ranges.ptr, ts.ptr, out.ptr],
+        unsafe { self.launch("ernie55f_multimax", &[logits.ptr, ranges.ptr, ts.ptr, out.ptr],
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 }

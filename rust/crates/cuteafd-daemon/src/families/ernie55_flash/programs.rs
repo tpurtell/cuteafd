@@ -84,3 +84,133 @@ mod tests {
         Ok(())
     }
 }
+
+/// A live variant must have exactly the original row ABI, followed by the
+/// shared device-header pointer. In particular, don't accept a changed
+/// reduction geometry, scratch extent, or scalar order based on a suffix.
+pub(super) fn validate_live_variant(
+    base: &cuteafd_ffi::programs::ProgramSpec,
+    live: &cuteafd_ffi::programs::ProgramSpec,
+) -> Result<()> {
+    use anyhow::ensure;
+    ensure!(live.name == format!("{}_live", base.name)
+        && live.pointers.len() == base.pointers.len() + 1
+        && live.pointers[..base.pointers.len()] == base.pointers[..]
+        && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
+        && live.scalar_kinds == base.scalar_kinds
+        && live.capacity_rows == base.capacity_rows
+        && live.scratch == base.scratch
+        && live.geometry["live_rows"] == true,
+        "{}: incompatible live-row ABI", base.name);
+    ensure!(base.geometry.as_object().is_some_and(|fields|
+        fields.iter().all(|(key, value)| live.geometry.get(key) == Some(value))),
+        "{}: live-row geometry changed", base.name);
+    Ok(())
+}
+
+/// Bound on the owning device only after the whole family probe has admitted
+/// the relevant live programs. The caller owns the captured header pointer.
+pub(super) fn bind_live_variant<'a>(
+    programs: &Programs<'a>,
+    name: &str,
+) -> Result<BoundProgram<'a>> {
+    let live_name = format!("{name}_live");
+    let base = programs.spec(name)?;
+    let live = programs.spec(&live_name)?;
+    validate_live_variant(base, live)?;
+    let pointers: Vec<&str> = live.pointers.iter().map(String::as_str).collect();
+    programs.bound(&live_name, &pointers)
+}
+
+#[cfg(test)]
+mod live_variant_tests {
+    use super::*;
+    use cuteafd_ffi::programs::ProgramSpec;
+
+    #[test]
+    fn live_variant_requires_same_geometry_and_trailing_header() {
+        // Only an ABI declaration, not a numerical reference.
+        let base = ProgramSpec {
+            name: "ernie55f_hca64".into(),
+            pointers: vec!["q".into(), "scratch".into()],
+            scalar_kinds: b"ii".to_vec(),
+            capacity_rows: 64,
+            scratch: [("scratch".into(), 64)].into(),
+            geometry: serde_json::json!({"heads":64,"max_splits":4}),
+        };
+        let mut live = base.clone();
+        live.name.push_str("_live");
+        live.pointers.push("live_rows_ptr".into());
+        live.geometry["live_rows"] = true.into();
+        assert!(validate_live_variant(&base, &live).is_ok());
+        live.geometry["max_splits"] = 2.into();
+        assert!(validate_live_variant(&base, &live).is_err());
+        live.geometry["max_splits"] = 4.into();
+        live.pointers.swap(0, 2);
+        assert!(validate_live_variant(&base, &live).is_err());
+    }
+}
+
+/// Native variants are pre-bound only as part of an admitted live graph
+/// program set. The host scope selects a trailing device header; the count
+/// is read by each kernel on replay, not by host routing. Eager callers see
+/// no active header.
+pub(super) struct LivePrograms<'a> {
+    bound: std::cell::RefCell<std::collections::BTreeMap<String, BoundProgram<'a>>>,
+    active: std::cell::Cell<*const u32>,
+}
+
+impl<'a> LivePrograms<'a> {
+    pub(super) fn new() -> Self {
+        Self { bound: Default::default(), active: std::cell::Cell::new(std::ptr::null()) }
+    }
+
+    pub(super) fn bind<'n>(
+        &self, programs: &Programs<'a>, names: impl IntoIterator<Item = &'n str>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.active.get().is_null(), "ERNIE live program bind during capture");
+        let mut bound = std::collections::BTreeMap::new();
+        for name in names {
+            bound.insert(name.to_owned(), bind_live_variant(programs, name)?);
+        }
+        *self.bound.borrow_mut() = bound;
+        Ok(())
+    }
+
+    /// # Safety
+    /// The device header is a stable, aligned, stream-ordered owner through
+    /// every recorded graph's lifetime. Caller has admitted all row kernels.
+    pub(super) unsafe fn scoped<T>(
+        &self, header: *const u32, work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        anyhow::ensure!(!header.is_null() && (header as usize).is_multiple_of(16)
+            && self.active.get().is_null() && !self.bound.borrow().is_empty(),
+            "ERNIE live capture scope lacks header or bound programs");
+        struct Reset<'a>(&'a std::cell::Cell<*const u32>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(std::ptr::null()); }
+        }
+        self.active.set(header);
+        let _reset = Reset(&self.active);
+        work()
+    }
+
+    /// # Safety
+    /// All operands are retained through drain, and any scoped header is
+    /// live. A missing live variant fails closed without exact fallback.
+    pub(super) unsafe fn launch(
+        &self, name: &str, base: &BoundProgram<'a>,
+        pointers: &[*mut std::ffi::c_void], scalars: &[cuteafd_ffi::programs::Scalar],
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let header = self.active.get();
+        if header.is_null() {
+            return unsafe { base.launch(pointers, scalars, stream) };
+        }
+        let bound = self.bound.borrow();
+        let program = bound.get(name).ok_or_else(|| anyhow::anyhow!("ERNIE live capture missing {name}_live"))?;
+        let mut live = pointers.to_vec();
+        live.push(header.cast_mut().cast());
+        unsafe { program.launch(&live, scalars, stream) }
+    }
+}

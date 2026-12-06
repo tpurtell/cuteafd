@@ -392,9 +392,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                 || {
                                     attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
                                     attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                    finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                    finish_local_front(&ffn, layer, dense, bucket_rows)
                                 },
                             )?;
+                            if !dense {
+                                finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
+                            }
                         }
                     } else {
                         let attn = rank.rank_view(0, false)?;
@@ -451,9 +454,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                         attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)?;
                                         finish_hca_post_attn(&attn, layer, bucket_rows)?;
                                         attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                        finish_local_front(&ffn, layer, dense, bucket_rows)
                                     },
                                 )?;
+                                if !dense {
+                                    finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
+                                }
                             }
                         } else {
                             let attn = rank.rank_view(0, false)?;
@@ -516,9 +522,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     || {
                                         finish_hca_post_attn(&attn, layer, bucket_rows)?;
                                         attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                        finish_local_front(&ffn, layer, dense, bucket_rows)
                                     },
                                 )?;
+                                if !dense {
+                                    finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
+                                }
                             }
                         } else {
                             let attn = rank.rank_view(0, false)?;
@@ -766,25 +775,21 @@ unsafe fn finish_local_routed(
     stream: &Stream<'_>,
 ) -> Result<()> {
     unsafe {
-        let route = ffn.route_after_pre_bucket(layer, rows)?;
-        super::super::experts::enqueue_resident(local, layer, rows, route, stream)?;
+        super::super::experts::enqueue_resident(local, layer, rows, ffn.route_views()?, stream)?;
         ffn.land_local(layer, rows)
     }
 }
 
-unsafe fn finish_local_ffn(
-    local: Option<&mut Exl3Tp2<'_>>,
+unsafe fn finish_local_front(
     ffn: &OrdinaryRank<'_, '_, '_>,
     layer: usize,
     dense: bool,
     rows: usize,
-    stream: &Stream<'_>,
 ) -> Result<()> {
     if dense {
         unsafe { ffn.dense_ffn_after_pre(layer, rows) }
     } else {
-        let local = local.context("ERNIE local routed owner missing")?;
-        unsafe { finish_local_routed(local, ffn, layer, rows, stream) }
+        unsafe { ffn.route_after_pre_bucket(layer, rows).map(|_| ()) }
     }
 }
 

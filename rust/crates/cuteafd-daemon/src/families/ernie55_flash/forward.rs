@@ -691,6 +691,17 @@ impl OrdinaryRank<'_, '_, '_> {
         }
     }
 
+    /// The stable route planes produced by a captured frontend; retrieving
+    /// views does not launch kernels. This is safe on graph cache hits too.
+    pub(super) fn route_views(&self) -> Result<RouteViews> {
+        Ok(RouteViews {
+            latent: self.b("latent")?,
+            ids: self.b("route_ids")?,
+            weights: self.b("route_weights")?,
+            sum: self.b(if self.forward.ranks == 2 { "latent_partial" } else { "latent_sum" })?,
+        })
+    }
+
     /// Pure rank-local FFN routing frontend consuming an already-populated
     /// `normalized` buffer (`latent_route + shared_ffn`).
     pub(super) unsafe fn route_after_pre(&self, layer: usize, rows: usize) -> Result<RouteViews> {
@@ -698,10 +709,7 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |name| self.b(name);
         let tp2 = self.forward.ranks == 2;
         let stream = self.section.stream();
-        let views = RouteViews {
-            latent: b("latent")?, ids: b("route_ids")?, weights: b("route_weights")?,
-            sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
-        };
+        let views = self.route_views()?;
         unsafe {
             self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
                 views.weights, b("router_scratch")?, self.scratch, stream)?;
@@ -1484,19 +1492,22 @@ mod tests {
             < meet.find("cuda_zero_bytes_async(").unwrap());
         for executor in [include_str!("executor.rs"), include_str!("executor/spark.rs")] {
             let executor = executor.split("#[cfg(test)]").next().unwrap();
-            assert!(executor.contains("finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows, actual_rows)"));
+            assert!(executor.contains("finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows, actual_rows)")
+                || executor.contains("finish_tail_tp1(tail_ffn, final_residual, bucket_rows, actual_rows)"));
         }
         let resident = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!resident.contains("route_after_pre(layer, bucket_rows)"));
         assert_eq!(resident.matches("route_after_pre_bucket(layer, bucket_rows)").count(), 4);
         let spark = include_str!("executor/spark.rs").split("#[cfg(test)]").next().unwrap();
-        // Remote routes already send only actual rows; the local resident
-        // path must mask before passing the fixed bucket to EXL3 instead.
+        // Remote and resident dispatch consume only actual rows. The
+        // captured frontend masks inactive route slots before eager dispatch.
         assert_eq!(spark.matches("route_after_pre(layer, bucket_rows)").count(), 3);
         let local = spark.split("unsafe fn finish_local_routed(").nth(1).unwrap()
-            .split("unsafe fn finish_local_ffn(").next().unwrap();
-        assert!(local.find("route_after_pre_bucket(layer, rows)").unwrap()
-            < local.find("enqueue_resident(").unwrap());
+            .split("unsafe fn finish_local_front(").next().unwrap();
+        assert!(local.contains("enqueue_resident(local, layer, rows, ffn.route_views()?"));
+        assert!(spark.contains("finish_local_routed(local.as_mut().context("));
+        assert!(!resident.contains("enqueue_resident(experts, layer, bucket_rows"));
+        assert!(resident.contains("enqueue_resident(experts, layer, actual_rows, ffn.route_views()?"));
         let remote = spark.split("unsafe fn send_and_land_spark(").nth(1).unwrap();
         assert!(remote.contains("RouteStaging::new(actual_rows,") && remote.contains("exchange.send(\n            actual_rows,"));
         let tail = include_str!("executor.rs").split("unsafe fn finish_tail_tp1(").nth(1).unwrap()

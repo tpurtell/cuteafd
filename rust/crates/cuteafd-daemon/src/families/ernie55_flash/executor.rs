@@ -316,6 +316,21 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         self.graphs.set_draft_buckets(buckets)
     }
 
+    /// Header for the pending fully admitted live-capture path. Legacy graphs
+    /// do not upload an unused header or claim zero-waste.
+    fn upload_live_step_header(&self, step: &PreparedStep) -> Result<*const u32> {
+        self.section.upload_decode_step(cuteafd_ffi::DecodeStepHeader::new(
+            step.actual_rows, step.bucket_rows, step.spec)?)
+    }
+
+    /// SAFETY: caller has admitted every captured consumer (including shared
+    /// projections) and the header remains owned until graph retirement.
+    unsafe fn with_native_live_step<T>(&self, header: *const u32,
+        work: impl FnOnce() -> Result<T>) -> Result<T> {
+        unsafe { self.forward.native.with_live(header, ||
+            self.forward.mla_native().with_live(header, work)) }
+    }
+
     fn upload_step_metadata(&self, step: &PreparedStep) -> Result<()> {
         self.section.upload_hca(&step.batch)?;
         self.section.upload_slots(&step.mla_slots)
@@ -381,6 +396,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             tokens,
             batch,
             heads,
+            ..
         } = input;
         ensure!(
             self.rank == 0
@@ -736,11 +752,13 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         if dense {
                             ffn.dense_ffn_after_pre(layer, bucket_rows)
                         } else {
-                            let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
-                            super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
-                            ffn.land_local(layer, bucket_rows)
+                            ffn.route_after_pre_bucket(layer, bucket_rows).map(|_| ())
                         }
                     })?;
+                    if !dense {
+                        super::experts::enqueue_resident(experts, layer, actual_rows, ffn.route_views()?, &self.stream)?;
+                        ffn.land_local(layer, actual_rows)?;
+                    }
                 }
             } else {
                 let hca_index = hca_ordinal;
@@ -759,11 +777,13 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         if dense {
                             ffn.dense_ffn_after_pre(layer, bucket_rows)
                         } else {
-                            let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
-                            super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
-                            ffn.land_local(layer, bucket_rows)
+                            ffn.route_after_pre_bucket(layer, bucket_rows).map(|_| ())
                         }
                     })?;
+                    if !dense {
+                        super::experts::enqueue_resident(experts, layer, actual_rows, ffn.route_views()?, &self.stream)?;
+                        ffn.land_local(layer, actual_rows)?;
+                    }
                 }
             }
             if dense {
@@ -1492,17 +1512,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
                                 || {
                                     attn.post_pre(layer, true, bucket_rows, delta)?;
-                                    let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
-                                    super::experts::enqueue_resident_half(
-                                        &mut experts[r],
-                                        r,
-                                        layer,
-                                        bucket_rows,
-                                        route,
-                                        &ranks[r].stream,
-                                        &mut abort,
-                                    )
+                                    ffn.route_after_pre_bucket(layer, bucket_rows).map(|_| ())
                                 },
+                            )?;
+                            super::experts::enqueue_resident_half(
+                                &mut experts[r], r, layer, actual_rows, ffn.route_views()?,
+                                &ranks[r].stream, &mut abort,
                             )?;
                         }
                     }
@@ -1628,19 +1643,16 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                     if dense {
                                         ffn.dense_ffn_after_pre(layer, bucket_rows)
                                     } else {
-                                        let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
-                                        super::experts::enqueue_resident_half(
-                                            &mut experts[r],
-                                            r,
-                                            layer,
-                                            bucket_rows,
-                                            route,
-                                            &ranks[r].stream,
-                                            &mut abort,
-                                        )
+                                        ffn.route_after_pre_bucket(layer, bucket_rows).map(|_| ())
                                     }
                                 },
                             )?;
+                            if !dense {
+                                super::experts::enqueue_resident_half(
+                                    &mut experts[r], r, layer, actual_rows, ffn.route_views()?,
+                                    &ranks[r].stream, &mut abort,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1997,6 +2009,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 }
 
 pub(super) struct PreparedStep {
+    spec: bool,
     pub actual_rows: usize,
     pub bucket_rows: usize,
     pub tokens: Vec<u32>,
@@ -2022,6 +2035,7 @@ impl PreparedStep {
         let mut mla = cache.mla_batch(&input.batch, context)?;
         mla.pad_to(bucket_rows)?;
         Ok(Self {
+            spec: input.spec,
             actual_rows,
             bucket_rows,
             tokens,
