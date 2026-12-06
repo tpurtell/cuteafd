@@ -655,7 +655,11 @@ mod tests {
                     let mut spans = Vec::new();
                     for (name, view) in wave.arena.views() {
                         assert_eq!(view.offset() % 256, 0, "wave {name} unaligned");
-                        assert!(view.bytes() >= 256);
+                        if name == "step_header" {
+                            assert_eq!(view.bytes(), 16, "decode step header extent");
+                        } else {
+                            assert!(view.bytes() >= 256, "wave {name} extent");
+                        }
                         spans.push((view.offset(), view.offset() + view.bytes(), name.as_str()));
                     }
                     spans.sort_by_key(|&(s, _, _)| s);
