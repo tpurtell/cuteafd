@@ -40,8 +40,12 @@ pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
     assert!(unique.is_empty() || unique.len() == integer.len(),
         "{} of {} integer-record programs are published", unique.len(), integer.len());
     let mut baseline = published.clone();
-    baseline["programs"].as_array_mut().unwrap().retain(|entry|
-        !entry["name"].as_str().is_some_and(|name| integer.contains(name)));
+    baseline["programs"].as_array_mut().unwrap().retain(|entry| {
+        !entry["name"].as_str().is_some_and(|name| {
+            integer.contains(name)
+                || name.strip_suffix("_live").is_some_and(|base| integer.contains(base))
+        })
+    });
     if !unique.is_empty() { return (baseline, published.clone()); }
     let mut full = baseline.clone();
     let programs = full["programs"].as_array_mut().unwrap();

@@ -336,22 +336,51 @@ impl KvFormats {
         Ok(())
     }
 
-    /// The module charge of the planner and serve: [`Self::launch_programs`], unioned once with
-    /// [`Self::split_programs`] for `scope` and any resolved `native` attention program names,
-    /// sorted and deduplicated.
+    /// Optional exported/loaded `*_live` decode twins of `split` and `native` present in
+    /// `available`, sorted and deduplicated. Kept separate from [`Self::split_programs`] so the
+    /// non-live split set stays exact.
+    pub fn split_and_native_live_twins<'a>(
+        split: &[String],
+        native: &[String],
+        available: &BTreeSet<&'a str>,
+    ) -> Vec<String> {
+        let mut live: Vec<String> = split.iter().chain(native.iter())
+            .map(|name| format!("{name}_live"))
+            .filter(|live| available.contains(live.as_str()))
+            .collect();
+        live.sort();
+        live.dedup();
+        live
+    }
+
+    /// The base module charge for an already-filtered [`ProgramSet`]: [`Self::launch_programs`],
+    /// unioned once with [`Self::split_programs`] for `scope` and any resolved `native` attention
+    /// program names, sorted and deduplicated.
+    ///
+    /// Planner and startup entry points ([`Self::charged_programs_from_manifest`] and
+    /// [`Self::charged_programs_from_names`]) additionally union any exported/loaded `*_live`
+    /// decode twins of `split` and `native` separately from [`Self::split_programs`], so
+    /// `charged \ launch == split ∪ native ∪ split_and_native_live_twins(split, native, available)`.
     pub fn charged_programs(self, set: ProgramSet, scope: ProgramChargeScope, native: &[String])
         -> Result<ProgramSet> {
         let split = self.split_programs(scope)?;
-        self.charged_programs_with_split(set, scope, split, native)
+        self.charged_programs_with_extras(set, scope, &split, native, &[])
     }
 
-    fn charged_programs_with_split(self, set: ProgramSet, scope: ProgramChargeScope,
-        split: Vec<String>, native: &[String]) -> Result<ProgramSet> {
+    fn charged_programs_with_extras(
+        self,
+        set: ProgramSet,
+        scope: ProgramChargeScope,
+        split: &[String],
+        native: &[String],
+        live_twins: &[String],
+    ) -> Result<ProgramSet> {
         ensure!(set.families.iter().any(|family| family == "kimik31") == scope.is_k31,
             "Kimi program set families {:?} do not match is_k31={}", set.families, scope.is_k31);
         let mut set = self.launch_programs(set);
-        set.names.extend(split);
+        set.names.extend(split.iter().cloned());
         set.names.extend(native.iter().cloned());
+        set.names.extend(live_twins.iter().cloned());
         set.names.sort();
         set.names.dedup();
         Ok(set)
@@ -359,10 +388,10 @@ impl KvFormats {
 
     /// Offline planner entry point: selects [`program_families`] from `manifest`, validates that
     /// every required [`Self::split_programs`] entry is exported by `manifest`, and unions once
-    /// with `native` (plus any exported `*_live` decode twins of `split`/`native`).
+    /// with `split`, `native`, and any exported `*_live` decode twins of `split`/`native`.
     pub fn charged_programs_from_manifest(self, manifest: &serde_json::Value,
         scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
-        let mut split = self.split_programs(scope)?;
+        let split = self.split_programs(scope)?;
         let entries = manifest["programs"].as_array()
             .context("Kimi program manifest has no programs")?;
         let available: BTreeSet<&str> = entries
@@ -370,16 +399,13 @@ impl KvFormats {
             .filter_map(|entry| entry["name"].as_str())
             .collect();
         Self::ensure_split_programs_present(&split, &available, "program manifest")?;
-        let live_extras: Vec<String> = split.iter().chain(native.iter())
-            .map(|name| format!("{name}_live"))
-            .filter(|live| available.contains(live.as_str()))
-            .collect();
-        split.extend(live_extras);
-        let mut set = self.charged_programs_with_split(
+        let live_twins = Self::split_and_native_live_twins(&split, native, &available);
+        let mut set = self.charged_programs_with_extras(
             ProgramSet::from_manifest(manifest, program_families(scope.is_k31)),
             scope,
-            split,
+            &split,
             native,
+            &live_twins,
         )?;
         // Collect manifest scratch metadata for explicitly selected out-of-family programs
         // (split, native, and their `*_live` twins) not already captured by `ProgramSet::from_manifest`.
@@ -400,23 +426,20 @@ impl KvFormats {
 
     /// Runtime startup entry point: selects [`program_families`] from loaded program names,
     /// validates that every required [`Self::split_programs`] entry is present in `names`, and
-    /// unions once with `native` (plus any loaded `*_live` decode twins of `split`/`native`).
+    /// unions once with `split`, `native`, and any loaded `*_live` decode twins of `split`/`native`.
     pub fn charged_programs_from_names<'a>(self, names: impl IntoIterator<Item = &'a str>,
         scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
-        let mut split = self.split_programs(scope)?;
+        let split = self.split_programs(scope)?;
         let names: Vec<&'a str> = names.into_iter().collect();
         let available: BTreeSet<&str> = names.iter().copied().collect();
         Self::ensure_split_programs_present(&split, &available, "program table")?;
-        let live_extras: Vec<String> = split.iter().chain(native.iter())
-            .map(|name| format!("{name}_live"))
-            .filter(|live| available.contains(live.as_str()))
-            .collect();
-        split.extend(live_extras);
-        self.charged_programs_with_split(
+        let live_twins = Self::split_and_native_live_twins(&split, native, &available);
+        self.charged_programs_with_extras(
             ProgramSet::from_names(program_families(scope.is_k31), names),
             scope,
-            split,
+            &split,
             native,
+            &live_twins,
         )
     }
 
@@ -749,11 +772,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn installed_kimi_launches_are_charged_the_same_with_integer_records_added() -> Result<()> {
-        let (manifest, mixed) = crate::plan::testing::kimi_record_manifests(&installed_manifest()?);
+    fn assert_installed_charge_invariants(published_manifest: &serde_json::Value, expect_live_split_twins: bool) -> Result<()> {
+        let (manifest, mixed) = crate::plan::testing::kimi_record_manifests(published_manifest);
         let mixed_names: Vec<&str> = mixed["programs"].as_array().unwrap().iter()
             .map(|p| p["name"].as_str().unwrap()).collect();
+        let mixed_name_set: BTreeSet<&str> = mixed_names.iter().copied().collect();
         for scope in all_scopes() {
             let families = program_families(scope.is_k31);
             for formats in float_formats() {
@@ -769,11 +792,27 @@ mod tests {
                 assert_eq!(full_charged, baseline_charged, "{scope:?} {formats:?}: integer record changed charged set");
                 assert_eq!(full_charged.module_bytes(), baseline_charged.module_bytes(), "{scope:?} {formats:?}");
 
-                // Exact set difference charged \ launch == split_programs(scope).
+                // Exact set difference charged \ launch == split_programs(scope) ∪ exported split *_live twins.
                 let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
                 let charged_set: BTreeSet<String> = full_charged.names.iter().cloned().collect();
                 let split_set: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
-                assert_eq!(charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(), split_set);
+                assert!(split_set.iter().all(|name| !name.ends_with("_live")), "{scope:?}: split_programs must stay non-live");
+                let live_split_set: BTreeSet<String> = split_set.iter()
+                    .map(|name| format!("{name}_live"))
+                    .filter(|live| mixed_name_set.contains(live.as_str()))
+                    .collect();
+                if expect_live_split_twins && !split_set.is_empty() {
+                    assert!(!live_split_set.is_empty(), "{scope:?} {formats:?}: expected exported split *_live twins");
+                }
+                assert!(launch_set.is_disjoint(&split_set), "{scope:?} {formats:?}");
+                assert!(launch_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                assert!(split_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                let expected_extra: BTreeSet<String> = split_set.union(&live_split_set).cloned().collect();
+                assert_eq!(
+                    charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(),
+                    expected_extra,
+                    "{scope:?} {formats:?}: charged \\ launch",
+                );
 
                 // Serve builds its set from the program table's names; must match planner exactly.
                 let serve = formats.charged_programs_from_names(mixed_names.iter().copied(), scope, &[])?;
@@ -788,6 +827,55 @@ mod tests {
                 > ProgramSet::from_manifest(&manifest, families).module_bytes(), "is_k31={is_k31}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn installed_kimi_launches_are_charged_the_same_with_integer_records_added() -> Result<()> {
+        assert_installed_charge_invariants(&installed_manifest()?, false)
+    }
+
+    #[test]
+    fn installed_kimi_launches_preserve_invariants_with_exported_split_live_twins() -> Result<()> {
+        let mut with_live = installed_manifest()?;
+        let existing: BTreeSet<String> = with_live["programs"].as_array().unwrap().iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect();
+        // Append the complete `kimi_split_live_programs` set from `python/tools/aot/live_programs/kimik3.py`
+        // plus representative integer-record `*_live` twins.
+        let mut live_entries: Vec<(String, &'static str)> = vec![("kda_output_h96_live".into(), "kimi_split")];
+        for rows in [64usize, 128] {
+            live_entries.push((format!("kda_fused_h96_m{rows}_live"), "kimi_split"));
+            for heads in [48usize, 96] {
+                live_entries.push((format!("kda_core_h{heads}_m{rows}_live"), "kimi_split"));
+                for prefix in ["", "kimik31_"] {
+                    live_entries.push((format!("{prefix}mla_query_h{heads}_m{rows}_live"), "kimi_split"));
+                    live_entries.push((format!("{prefix}mla_gate_output_h{heads}_m{rows}_live"), "kimi_split"));
+                }
+            }
+        }
+        for prefix in ["", "kimik31_"] {
+            for &record in MlaKvLayout::ALL {
+                let suffix = record.program_suffix();
+                for stride in [576usize, 640] {
+                    live_entries.push((format!("{prefix}mla_rank_norm_kv{stride}{suffix}_m4096_live"), "kimi_split"));
+                }
+            }
+        }
+        live_entries.extend([
+            ("kimik3_dense_mla_decode_i8_m64_live".into(), "kimik3"),
+            ("kimik31_sparse_mla_i4_m64_live".into(), "kimik31"),
+        ]);
+        let programs = with_live["programs"].as_array_mut().unwrap();
+        for (name, family) in live_entries {
+            if !existing.contains(&name) {
+                programs.push(serde_json::json!({
+                    "name": name,
+                    "family": family,
+                    "scratch_bytes_at_capacity": {"scratch": 4096},
+                }));
+            }
+        }
+        assert_installed_charge_invariants(&with_live, true)
     }
 
     #[test]

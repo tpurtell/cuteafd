@@ -364,15 +364,18 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let expert_modules: [_; RANKS] = expert_modules.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi expert module physical rank inventory"))?;
     memory.sample("modules-rtx-experts")?;
+    let active_decode_rows = decode_rows.min(unit);
+    let decode_buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(active_decode_rows);
+    let max_bucket_rows = decode_buckets.last().copied().unwrap_or(active_decode_rows);
     let context_programs = devices.iter().map(|device|
         (options.attention == Some(cuteafd_loader::placement::AttentionPlacement::Context))
-            .then(|| device.run(|| super::context::Programs::load_for_config_rows(programs, options.cache_format, full, decode_rows).map(Rc::new)))
+            .then(|| device.run(|| super::context::Programs::load_for_config_rows(
+                programs, options.cache_format, full, decode_rows, max_bucket_rows,
+            ).map(Rc::new)))
             .transpose()).collect::<Result<Vec<_>>>()?;
     let context_programs = context_programs.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
     memory.sample("modules-context-attention")?;
-    let active_decode_rows = decode_rows.min(unit);
-    let decode_buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(active_decode_rows);
     let effective_bucket_mode = effective_mode(options.decode_graph_buckets, QUALIFIED);
     let decode_buckets_active = resolve_decode_graph_buckets_mode(
         options.decode_graph_buckets,
@@ -722,8 +725,9 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
 }
 
 /// The programs a launch's module charge counts: its families' exports without the KV programs
-/// `formats` leaves out, its exact per-launch unprefixed `kimi_split` programs for `scope`, and
-/// its resolved native attention programs (the shared offline planner rule).
+/// `formats` leaves out, its exact per-launch unprefixed `kimi_split` programs for `scope`, its
+/// resolved native attention programs, and any loaded `*_live` decode twins of those split/native
+/// programs (the shared offline planner rule).
 pub(super) fn charged_programs<'a>(
     formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
     names: impl IntoIterator<Item = &'a str>,
@@ -805,16 +809,16 @@ mod tests {
     use cuteafd_loader::families::kimi_k3::core::{CoreInventory,CoreProjection,CoreSplit};
     use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
 
-    #[test]
-    fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+    fn assert_installed_launch_charge_invariants(
+        manifest: &serde_json::Value,
+        expect_live_split_twins: bool,
+    ) -> Result<()> {
         use std::collections::BTreeSet;
         use cuteafd_loader::families::kimi_k3::records::{ProgramChargeScope, program_families};
-        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
-            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(manifest);
         let [published, full_names] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
             .map(|program| program["name"].as_str().expect("installed program name")).collect::<Vec<_>>());
+        let published_set: BTreeSet<&str> = published.iter().copied().collect();
         let formats = [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8].map(|target|
             KvFormats::new(target, DraftKv::Absent).unwrap());
         for is_k31 in [false, true] {
@@ -828,15 +832,29 @@ mod tests {
                                 cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied()));
                             let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
                             let split_set: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
+                            assert!(split_set.iter().all(|name| !name.ends_with("_live")),
+                                "{scope:?} {formats:?}: split_programs must stay non-live");
+                            let live_split_set: BTreeSet<String> = split_set.iter()
+                                .map(|name| format!("{name}_live"))
+                                .filter(|live| published_set.contains(live.as_str()))
+                                .collect();
+                            if expect_live_split_twins && !split_set.is_empty() {
+                                assert!(!live_split_set.is_empty(),
+                                    "{scope:?} {formats:?}: expected exported split *_live twins");
+                            }
                             assert!(launch_set.is_disjoint(&split_set), "{scope:?} {formats:?}");
+                            assert!(launch_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                            assert!(split_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                            let expected_extra: BTreeSet<String> = split_set.union(&live_split_set).cloned().collect();
 
                             let charged = charged_programs(formats, published.iter().copied(), scope, &[])?;
                             let charged_set: BTreeSet<String> = charged.names.iter().cloned().collect();
                             assert_eq!(charged.names.len(), charged_set.len(), "{scope:?} {formats:?}: duplicate");
                             assert_eq!(charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(),
-                                split_set, "{scope:?} {formats:?}: exact set difference");
+                                expected_extra, "{scope:?} {formats:?}: exact set difference");
 
-                            // Baseline vs full published manifest parity: integer records never enter float launches.
+                            // Baseline vs full published manifest parity: integer records (and their
+                            // `*_live` twins) never enter float launches.
                             let mixed = charged_programs(formats, full_names.iter().copied(), scope, &[])?;
                             assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{scope:?}: serve charges an integer record");
                             assert_eq!(mixed, charged, "{scope:?}: serve counts an integer record");
@@ -849,6 +867,117 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        assert_installed_launch_charge_invariants(&manifest, false)
+    }
+
+    #[test]
+    fn installed_launches_account_for_exported_kimi_split_live_twins() -> Result<()> {
+        use std::collections::BTreeSet;
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::kimi_k3::records::ProgramChargeScope;
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let mut with_live: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let existing: BTreeSet<String> = with_live["programs"].as_array().unwrap().iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect();
+        // Simulate an installed PROGRAMS.json after `python/tools/aot/live_programs/kimik3.py`'s
+        // `kimi_split_live_programs` twins (plus integer-record `*_live` twins) are exported.
+        let mut live_entries: Vec<(String, &'static str)> = vec![("kda_output_h96_live".into(), "kimi_split")];
+        for rows in [64usize, 128] {
+            live_entries.push((format!("kda_fused_h96_m{rows}_live"), "kimi_split"));
+            for heads in [48usize, 96] {
+                live_entries.push((format!("kda_core_h{heads}_m{rows}_live"), "kimi_split"));
+                for prefix in ["", "kimik31_"] {
+                    live_entries.push((format!("{prefix}mla_query_h{heads}_m{rows}_live"), "kimi_split"));
+                    live_entries.push((format!("{prefix}mla_gate_output_h{heads}_m{rows}_live"), "kimi_split"));
+                }
+            }
+        }
+        for prefix in ["", "kimik31_"] {
+            for &record in MlaKvLayout::ALL {
+                let suffix = record.program_suffix();
+                for stride in [576usize, 640] {
+                    live_entries.push((format!("{prefix}mla_rank_norm_kv{stride}{suffix}_m4096_live"), "kimi_split"));
+                }
+            }
+        }
+        live_entries.extend([
+            ("kimik3_dense_mla_decode_i8_m64_live".into(), "kimik3"),
+            ("kimik31_sparse_mla_i4_m64_live".into(), "kimik31"),
+        ]);
+        let programs = with_live["programs"].as_array_mut().unwrap();
+        for (name, family) in live_entries {
+            if !existing.contains(&name) {
+                programs.push(serde_json::json!({
+                    "name": name,
+                    "family": family,
+                    "scratch_bytes_at_capacity": {"scratch": 4096},
+                }));
+            }
+        }
+
+        // Full 32-case (16 scopes x BF16/FP8) invariant must pass cleanly with all live twins exported.
+        assert_installed_launch_charge_invariants(&with_live, true)?;
+
+        // Spot-check exact scope gating for key unprefixed `kimi_split_live_programs` twins.
+        let all_names: Vec<&str> = with_live["programs"].as_array().unwrap().iter()
+            .map(|p| p["name"].as_str().unwrap()).collect();
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent)?;
+        let k3_split_1x = charged_programs(
+            fp8,
+            all_names.iter().copied(),
+            ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 1, decode_rows: 64 },
+            &[],
+        )?;
+        for expected in [
+            "kda_output_h96_live",
+            "kda_fused_h96_m64_live",
+            "kda_core_h96_m64_live",
+            "mla_query_h48_m64_live",
+            "mla_query_h96_m64_live",
+            "mla_gate_output_h48_m64_live",
+            "mla_gate_output_h96_m64_live",
+            "mla_rank_norm_kv576_fp8_m4096_live",
+            "mla_rank_norm_kv640_fp8_m4096_live",
+        ] {
+            assert!(k3_split_1x.names.iter().any(|n| n == expected), "1-RTX K3 split missing {expected}");
+        }
+        for excluded in [
+            "kda_core_h48_m64_live",
+            "kda_fused_h96_m128_live",
+            "mla_rank_norm_kv576_i8_m4096_live",
+            "kimik3_dense_mla_decode_i8_m64_live",
+        ] {
+            assert!(!k3_split_1x.names.iter().any(|n| n == excluded), "1-RTX K3 split leaked {excluded}");
+        }
+
+        let k31_split_2x = charged_programs(
+            fp8,
+            all_names.iter().copied(),
+            ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 2, decode_rows: 64 },
+            &[],
+        )?;
+        assert!(k31_split_2x.names.iter().any(|n| n == "kda_core_h48_m64_live"));
+        for excluded in [
+            "kda_output_h96_live",
+            "kda_fused_h96_m64_live",
+            "kda_core_h96_m64_live",
+            "mla_query_h48_m64_live",
+            "mla_gate_output_h48_m64_live",
+            "kimik31_sparse_mla_i4_m64_live",
+            "kimik31_mla_rank_norm_kv576_i8_m4096_live",
+        ] {
+            assert!(!k31_split_2x.names.iter().any(|n| n == excluded), "2-RTX K3.1 split leaked {excluded}");
         }
         Ok(())
     }

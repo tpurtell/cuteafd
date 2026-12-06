@@ -20,6 +20,10 @@ pub(crate) struct Programs<'a> {
     pub sms: usize,
 }
 
+const COMBINE_LIVE_POINTERS: [&str; 7] = [
+    "o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr",
+];
+
 fn validate_combine_live_spec(
     name: &str,
     spec: &cuteafd_ffi::programs::ProgramSpec,
@@ -29,8 +33,12 @@ fn validate_combine_live_spec(
         max_bucket_rows > 0,
         "Kimi context combine {name} requires positive bucket capacity"
     );
+    let pointers_match = spec.pointers.len() == COMBINE_LIVE_POINTERS.len()
+        && (spec.pointers[0].starts_with('#')
+            || spec.pointers.iter().map(String::as_str).eq(COMBINE_LIVE_POINTERS));
     ensure!(
-        spec.scalar_kinds == b"i"
+        pointers_match
+            && spec.scalar_kinds == b"i"
             && spec.geometry["heads"] == 48
             && spec.geometry["has_sink"] == false
             && spec.geometry["live_rows"] == true,
@@ -55,33 +63,38 @@ fn load_combine_live<'a>(
     max_bucket_rows: usize,
 ) -> Result<Option<cuteafd_ffi::programs::BoundProgram<'a>>> {
     let Some(spec) = programs.spec_optional(name)? else { return Ok(None); };
-    validate_combine_live_spec(name, spec, max_bucket_rows)?;
-    Ok(Some(programs.bound(name, &["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"])?))
+    if let Err(error) = validate_combine_live_spec(name, spec, max_bucket_rows) {
+        tracing::warn!(%error, name, "Kimi context live combine export unusable; bucketed decode will report it missing");
+        return Ok(None);
+    }
+    Ok(Some(programs.bound(name, &COMBINE_LIVE_POINTERS)?))
 }
 
 impl<'a> Programs<'a> {
     pub(crate) fn load(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout) -> Result<Self> {
-        Self::load_variant(programs, format, false, 64)
+        Self::load_variant(programs, format, false, 64, 64)
     }
 
     pub(crate) fn load_for_config(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config) -> Result<Self> {
-        Self::load_for_config_rows(programs, format, cfg, 64)
+        Self::load_for_config_rows(programs, format, cfg, 64, 64)
     }
 
     pub(crate) fn load_for_config_rows(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config,
-        decode_rows: usize) -> Result<Self> {
-        Self::load_variant(programs, format, cfg.dsa.is_some(), decode_rows)
+        decode_rows: usize,
+        max_bucket_rows: usize) -> Result<Self> {
+        Self::load_variant(programs, format, cfg.dsa.is_some(), decode_rows, max_bucket_rows)
     }
 
     fn load_variant(programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        format: cuteafd_core::MlaKvLayout, dsa: bool, decode_rows: usize) -> Result<Self> {
-        let max_bucket = crate::shared::decode_graph::effective_zero_waste_row_buckets(decode_rows)
-            .last().copied().unwrap_or(decode_rows);
+        format: cuteafd_core::MlaKvLayout, dsa: bool, decode_rows: usize, max_bucket_rows: usize) -> Result<Self> {
+        let clamped_rows = max_bucket_rows.min(decode_rows);
+        let max_bucket = crate::shared::decode_graph::effective_zero_waste_row_buckets(clamped_rows)
+            .last().copied().unwrap_or(clamped_rows);
         if dsa {
             let combine = programs.spec("kimik31_lse_combine2")?;
             ensure!(combine.scalar_kinds == b"i" && combine.geometry["heads"] == 48
@@ -1094,13 +1107,16 @@ mod tests {
             assert!(err.contains("scratch"), "{err}");
         }
 
-        // End-to-end `load_combine_live` via CPU fixture rejects undersized or scratch-requiring records.
+        // End-to-end `load_combine_live` and `Programs::load_for_config_rows` via CPU fixture:
+        // unusable optional `*_live` combine exports (undersized or scratch-declaring) warn and
+        // return `Ok(None)` so `off`/`auto` startup succeeds while `missing_live()` fails closed
+        // for `--decode-graph-buckets on`.
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let ptrs: Vec<_> = ["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"]
+        let ptrs: Vec<_> = COMBINE_LIVE_POINTERS
             .into_iter().map(|name| serde_json::json!({"name": name})).collect();
-        let entry = |cap: u32, scratch: serde_json::Value| serde_json::json!({
-            "name": "kimik3_lse_combine2_live",
+        let entry = |name: &str, cap: u32, scratch: serde_json::Value| serde_json::json!({
+            "name": name,
             "pointers": ptrs,
             "scalars": [{"type": "int32"}],
             "capacity_rows": cap,
@@ -1108,29 +1124,178 @@ mod tests {
             "geometry": {"heads": 48, "has_sink": false, "live_rows": true},
         });
 
-        let ok_entries = vec![entry(128, serde_json::json!({}))];
+        let ok_entries = vec![entry("kimik3_lse_combine2_live", 128, serde_json::json!({}))];
         fixture.register_programs(&library, &ok_entries)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": ok_entries}))?;
         assert!(load_combine_live(&programs, "kimik3_lse_combine2_live", 128)?.is_some());
         assert!(load_combine_live(&programs, "kimik31_lse_combine2_live", 128)?.is_none());
 
-        let small_entries = vec![entry(64, serde_json::json!({}))];
+        let small_entries = vec![entry("kimik3_lse_combine2_live", 64, serde_json::json!({}))];
         fixture.register_programs(&library, &small_entries)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": small_entries}))?;
-        let err = match load_combine_live(&programs, "kimik3_lse_combine2_live", 128) {
-            Ok(_) => anyhow::bail!("undersized combine_live must fail closed"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("capacity_rows"), "{err}");
+        assert!(load_combine_live(&programs, "kimik3_lse_combine2_live", 128)?.is_none());
+        assert!(load_combine_live(&programs, "kimik3_lse_combine2_live", 64)?.is_some());
 
-        let scratch_entries = vec![entry(4096, serde_json::json!({"work": 1024}))];
+        let scratch_entries = vec![entry("kimik3_lse_combine2_live", 4096, serde_json::json!({"work": 1024}))];
         fixture.register_programs(&library, &scratch_entries)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": scratch_entries}))?;
-        let err = match load_combine_live(&programs, "kimik3_lse_combine2_live", 64) {
-            Ok(_) => anyhow::bail!("scratch-requiring combine_live must fail closed"),
-            Err(err) => err.to_string(),
+        assert!(load_combine_live(&programs, "kimik3_lse_combine2_live", 64)?.is_none());
+
+        // Full `Programs::load_for_config_rows` with both DSA (K3.1) and dense (K3) manifests:
+        // (1) undersized / scratch-declaring `*_lse_combine2_live` does not fail `Programs::load*`,
+        //     but causes `missing_live()` to report it so `--decode-graph-buckets on` fails closed
+        //     while `off` and `auto` start cleanly;
+        // (2) clamped `max_bucket = decode_rows.min(unit)` accepts a combine export sized for the
+        //     clamped ladder top even when raw `decode_rows > unit`.
+        use crate::shared::decode_graph::{
+            DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
         };
-        assert!(err.contains("scratch"), "{err}");
+        use cuteafd_core::MlaKvLayout;
+        let format = MlaKvLayout::Fp8;
+        let tag = format.program_suffix();
+        let combine_ptrs: Vec<_> = ["o0", "l0", "o1", "l1", "sink", "out"]
+            .into_iter().map(|p| serde_json::json!({"name": p})).collect();
+        let combine_base = |name: &str| serde_json::json!({
+            "name": name,
+            "pointers": combine_ptrs,
+            "scalars": [{"type": "int32"}],
+            "capacity_rows": 4096,
+            "scratch_bytes_at_capacity": {},
+            "geometry": {"heads": 48, "has_sink": false},
+        });
+        let gather_ptrs: Vec<_> = ["pool", "table", "staging"]
+            .into_iter().map(|p| serde_json::json!({"name": p})).collect();
+        let gather_base = |name: &str| serde_json::json!({
+            "name": name,
+            "pointers": gather_ptrs,
+            "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+            "capacity_rows": 4096,
+            "scratch_bytes_at_capacity": {},
+            "geometry": {
+                "row_bytes": format.record_bytes(),
+                "page_rows": 64,
+                "page_bytes": 64 * format.record_bytes(),
+            },
+        });
+        let partial_entries = |decode_cap: usize| -> Vec<serde_json::Value> {
+            let routes: Vec<usize> = (1..=decode_cap).map(|r| if r < 4 { 8 } else { 16 }).collect();
+            let n = decode_cap * 48 * 16;
+            let scratch = (n * 512 * 2).div_ceil(1024) * 1024 + n * 4;
+            let mut out = Vec::new();
+            for begin in [0usize, 48] {
+                for tile in [8usize, 16] {
+                    let base_name = format!("kimik3_mla_partial{tag}_h{begin}_t{tile}_m{decode_cap}");
+                    for live in [false, true] {
+                        let ptr_names: &[&str] = if live {
+                            &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q",
+                                "attn", "lse", "scratch", "active_splits", "live_rows_ptr"]
+                        } else {
+                            &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q",
+                                "attn", "lse", "scratch", "active_splits"]
+                        };
+                        let mut geo = serde_json::json!({
+                            "heads": 96, "head_count": 48, "head_begin": begin, "hidden": 7168,
+                            "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_dim": 128,
+                            "qk_rope_dim": 64, "v_head_dim": 128, "page_rows": 64, "lse_base": 2,
+                            "max_rows": decode_cap, "max_context": 8192, "num_splits": 16,
+                            "runtime_splits": true, "device_splits": true, "fixed_split_grid": 16,
+                            "heads_per_tile": tile, "context_heads_per_tile": routes,
+                            "kv_cache": format.kernel_kv_cache(true), "norm_eps": 1e-6,
+                        });
+                        if live {
+                            geo["live_rows"] = serde_json::json!(true);
+                        }
+                        out.push(serde_json::json!({
+                            "name": if live { format!("{base_name}_live") } else { base_name.clone() },
+                            "pointers": ptr_names.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+                            "scalars": [{"type": "int32"}, {"type": "int64"}],
+                            "capacity_rows": decode_cap,
+                            "scratch_bytes_at_capacity": {"scratch": scratch},
+                            "geometry": geo,
+                        }));
+                    }
+                }
+            }
+            out
+        };
+
+        let k3_raw = cuteafd_loader::plan::testing::kimi_k3_config();
+        let k3_cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&k3_raw)?;
+        let mut k31_raw = k3_raw.clone();
+        k31_raw["model_type"] = serde_json::json!("kimi_k31");
+        k31_raw["text_config"]["dsa_config"] = serde_json::json!({
+            "dsa_layers": k31_raw["text_config"]["linear_attn_config"]["full_attn_layers"],
+            "index_num_heads": 32, "index_head_dim": 128, "index_topk": 2048,
+            "index_rope_dim": 0, "index_k_norm_type": "layernorm",
+            "index_topk_freq": 1, "index_skip_topk_offset": 1,
+        });
+        let k31_cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&k31_raw)?;
+
+        for (dsa, cfg, combine_name, combine_live_name, gather_name) in [
+            (true, &k31_cfg, "kimik31_lse_combine2", "kimik31_lse_combine2_live", format!("kimik31_paged_staging_gather{tag}")),
+            (false, &k3_cfg, "kimik3_lse_combine2", "kimik3_lse_combine2_live", format!("kimik3_paged_staging_gather{tag}")),
+        ] {
+            let build_manifest = |decode_cap: usize, cap: u32, scratch: serde_json::Value| {
+                let mut entries = vec![
+                    combine_base(combine_name),
+                    gather_base(&gather_name),
+                    entry(combine_live_name, cap, scratch),
+                ];
+                if !dsa {
+                    entries.extend(partial_entries(decode_cap));
+                }
+                entries
+            };
+
+            // (a) Undersized (cap=64 < max_bucket=128) and scratch-declaring combine_live both
+            // load cleanly without aborting startup, while missing_live() reports them and fails
+            // closed only for `--decode-graph-buckets on`.
+            for (case, decode_rows, max_bucket_rows, cap, scratch) in [
+                ("undersized", 128usize, 128usize, 64u32, serde_json::json!({})),
+                ("scratch-nonzero", 64usize, 64usize, 4096u32, serde_json::json!({"work": 1024})),
+                ("scratch-zero", 64usize, 64usize, 4096u32, serde_json::json!({"work": 0})),
+            ] {
+                let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+                let entries = build_manifest(decode_cap, cap, scratch);
+                fixture.register_programs(&library, &entries)?;
+                let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;
+                let loaded = Programs::load_for_config_rows(&programs, format, cfg, decode_rows, max_bucket_rows)?;
+                assert!(loaded.combine_live.is_none(), "dsa={dsa} {case}: unusable live combine must be None");
+                assert!(!loaded.has_live(), "dsa={dsa} {case}");
+                assert_eq!(loaded.missing_live(), vec![combine_live_name.to_string()], "dsa={dsa} {case}");
+
+                let buckets = effective_zero_waste_row_buckets(max_bucket_rows);
+                let req = || LiveDecodeRequirements::checked(Vec::new(), loaded.missing_live());
+                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::Off, true, true, &buckets, req, |_| Ok(()),
+                )?, "dsa={dsa} {case}: off must start cleanly");
+                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::Auto, super::super::startup::QUALIFIED, true, &buckets, req, |_| Ok(()),
+                )?, "dsa={dsa} {case}: unqualified auto must start cleanly");
+                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::Auto, true, true, &buckets, req, |_| Ok(()),
+                )?, "dsa={dsa} {case}: qualified auto must fall back cleanly");
+                let err = super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::On, super::super::startup::QUALIFIED, true, &buckets, req, |_| Ok(()),
+                ).unwrap_err().to_string();
+                assert!(err.contains(combine_live_name), "dsa={dsa} {case}: on must fail closed: {err}");
+            }
+
+            // (b) Clamped ladder top `decode_rows.min(unit)` accepts a combine export sized for
+            // the clamped max bucket even when raw `decode_rows > unit`.
+            for (raw_decode_rows, unit, export_cap) in [(128usize, 64usize, 64u32), (128, 48, 48)] {
+                let clamped = raw_decode_rows.min(unit);
+                let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(raw_decode_rows);
+                let entries = build_manifest(decode_cap, export_cap, serde_json::json!({}));
+                fixture.register_programs(&library, &entries)?;
+                let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;
+                let loaded = Programs::load_for_config_rows(&programs, format, cfg, raw_decode_rows, clamped)?;
+                assert!(loaded.combine_live.is_some(),
+                    "dsa={dsa} raw={raw_decode_rows} unit={unit} cap={export_cap}: clamped ladder top must accept");
+                assert!(loaded.has_live(), "dsa={dsa} raw={raw_decode_rows} unit={unit}");
+                assert!(loaded.missing_live().is_empty(), "dsa={dsa} raw={raw_decode_rows} unit={unit}");
+            }
+        }
         Ok(())
     }
 }
