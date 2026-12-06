@@ -1,8 +1,8 @@
 //! Explicit phase-static Ergo Spark partial-reply policy and wire bounds.
 //!
-//! Every prefill step selects the prefill phase wire format (`Nvfp4` by
-//! default) and every decode/verify step selects the decode phase wire format
-//! (`Bf16` by default). Format choice never depends on per-request segment
+//! Every prefill step selects the prefill phase wire format and every
+//! decode/verify step selects the decode phase wire format; both default to
+//! `Bf16`. Format choice never depends on per-request segment
 //! length, batch composition, or batch row count, preserving strict
 //! decode/speculative invariance and exact prefix-cache restores.
 
@@ -60,7 +60,13 @@ impl Default for ErgoPartialPolicy {
 impl ErgoPartialPolicy {
     pub fn from_formats(formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Self {
         Self {
-            prefill: formats.prefill(true).into(),
+            // BF16 unless SPARK_PREFILL_REPLY_FORMAT asks otherwise. The NVFP4 reply
+            // quantizes raw expert outputs before the per-expert RMS norm, with one E4M3
+            // scale per 16 values, no per-row scale and a 2^-9 scale floor
+            // (sparkinfer ergo_mxfp4.py). Small rows (late-layer outputs peak at 0.06-0.2)
+            // lose most of their values, and the norm then amplifies the loss. Follow-up:
+            // per-row scaling or normalizing before quantizing, then re-measure NVFP4.
+            prefill: formats.prefill(false).into(),
             decode: formats.decode().into(),
         }
     }
@@ -114,10 +120,25 @@ mod tests {
     use super::*;
     use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
 
+    /// Unset reply formats are BF16 in both phases: the NVFP4 prefill reply's 2^-9
+    /// scale floor before the per-expert RMS norm wrecks small expert outputs (#240).
+    /// NVFP4 stays an explicit request.
+    #[test]
+    fn unset_prefill_replies_stay_bf16_and_nvfp4_is_opt_in() {
+        let unset = ErgoPartialPolicy::from_formats(SparkReplyFormats::default());
+        assert_eq!((unset.prefill, unset.decode), (PartialFormat::Bf16, PartialFormat::Bf16));
+        assert_eq!(ErgoPartialPolicy::default(), unset);
+        let nvfp4 = ErgoPartialPolicy::from_formats(SparkReplyFormats {
+            prefill: Some(SparkReplyFormat::Nvfp4),
+            decode: None,
+        });
+        assert_eq!((nvfp4.prefill, nvfp4.decode), (PartialFormat::Nvfp4, PartialFormat::Bf16));
+    }
+
     #[test]
     fn phase_static_policy_ignores_segment_lengths_and_covers_all_pairs() {
         let default = ErgoPartialPolicy::default();
-        assert_eq!(default.prefill, PartialFormat::Nvfp4);
+        assert_eq!(default.prefill, PartialFormat::Bf16);
         assert_eq!(default.decode, PartialFormat::Bf16);
         assert_eq!(PartialFormat::Bf16.row_bytes(8192), 16384);
         assert_eq!(PartialFormat::Fp8.row_bytes(8192), 8448);
