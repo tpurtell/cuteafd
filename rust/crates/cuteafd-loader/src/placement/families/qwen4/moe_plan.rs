@@ -3415,7 +3415,7 @@ pub(crate) mod tests {
     /// on any other contiguous cut. Explicit `GPU_GRAPH_RESERVE` overrides preserve
     /// calibrated growth headroom; invalid overrides fail closed with `Refusal::InvalidFact`.
     #[test]
-    fn single_0spark_decode_graphs_admit_calibrated_reserve_and_uncalibrated_shapes_fail_closed() -> Result<()> {
+    fn qwen4_moe_decode_graphs_admit_calibrated_reserves_all_topologies() -> Result<()> {
         use crate::serving_capacity::qwen_graphs::{
             qwen4_moe_working_set, qwen4_moe_working_set_for_cut,
             QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT, QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
@@ -3957,7 +3957,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dual_0spark_golden_graph_census_trial_cap_charges_both_ranks_pre_kv_and_keeps_uncalibrated_refusal() -> Result<()> {
+    fn dual_0spark_golden_graph_census_trial_cap_charges_both_ranks_pre_kv_and_rejects_invalid_ranks() -> Result<()> {
         use crate::serving_capacity::qwen_graphs::{
             qwen4_moe_resolve_reserve, qwen4_moe_working_set, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
         };
