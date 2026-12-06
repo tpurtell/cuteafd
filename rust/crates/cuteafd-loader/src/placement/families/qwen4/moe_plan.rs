@@ -1400,12 +1400,13 @@ impl<'a> QwenMoe<'a> {
                             staging_rows: u32::try_from(rows)?,
                             buffered_units,
                         };
-                        let wave = spark_waves::qwen4_moe_wave_layout(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
+                        let geometry = plan_slot.arenas[0].geometry();
+                        let wave = spark_waves::qwen4_moe_wave_layout(extent, geometry)?;
                         let wave_staging_io = wave
                             .plane_bytes
                             .checked_add(wave.table_bytes)
                             .context("Spark worker wave staging I/O overflow")?;
-                        let merged_io = spark_waves::qwen4_moe_merged_io_bytes(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
+                        let merged_io = spark_waves::qwen4_moe_merged_io_bytes(extent, geometry)?;
                         let route_staging = base_route_staging
                             .checked_add(wave.pinned_per_unit)
                             .and_then(|per_unit| per_unit.checked_mul(u64::from(buffered_units)))

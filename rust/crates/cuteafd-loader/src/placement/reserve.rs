@@ -13,16 +13,6 @@ pub fn host(total_bytes: u64, floor_bytes: u64) -> u64 {
     floor_bytes.max(total_bytes / 10)
 }
 
-#[test]
-fn host_reserve_keeps_the_configured_floor_or_one_tenth() {
-    let crossover = 80 << 30;
-    assert_eq!(host(crossover - 1, DEFAULT_HOST_FLOOR), 8 << 30);
-    assert_eq!(host(crossover, DEFAULT_HOST_FLOOR), 8 << 30);
-    assert_eq!(host(crossover + 10, DEFAULT_HOST_FLOOR), (8 << 30) + 1);
-    assert_eq!(host(100, 0), 10);
-    assert_eq!(host(100, 19), 19);
-}
-
 /// GLM 5.3 and Mistral Large 4 (GLM DSA executor). Inherited: 2 GiB hardcoded
 /// headroom (`families/glm5/mod.rs:1274` serve, `LayoutOptions::headroom_bytes`
 /// plan, dev `3ce3fbd19`). Probably covered allocator rounding and post-ready
@@ -364,6 +354,16 @@ pub fn log_placement(placement: &super::Placement, request: &super::PlacementReq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_reserve_keeps_the_configured_floor_or_one_tenth() {
+        let crossover = 80 << 30;
+        assert_eq!(host(crossover - 1, DEFAULT_HOST_FLOOR), 8 << 30);
+        assert_eq!(host(crossover, DEFAULT_HOST_FLOOR), 8 << 30);
+        assert_eq!(host(crossover + 10, DEFAULT_HOST_FLOOR), (8 << 30) + 1);
+        assert_eq!(host(100, 0), 10);
+        assert_eq!(host(100, 19), 19);
+    }
 
     #[test]
     fn allocating_breakdown_keeps_zero_override_without_reconstructing_policy_padding() {

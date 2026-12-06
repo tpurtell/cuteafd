@@ -588,7 +588,8 @@ impl<'a> ExpertSlot<'a> {
             scratch: self.scratch.buffer.ptr.cast(),
         };
         if let Some(src) = wire_weights {
-            check(src, self.device.id, ids_bytes, 4)?;
+            let wire_weight_bytes = routes.checked_mul(size_of::<f32>()).context("expert wire weight extent overflow")?;
+            check(src, self.device.id, wire_weight_bytes, align_of::<f32>())?;
         }
         self.device.run(|| {
             if let Some(src) = wire_weights {
