@@ -826,35 +826,39 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     /// Record exact target rows on this device without running a synthetic query.
     /// Bindings come from the real admitted cache/index owners and must remain
     /// stable until this lane's graph bank is destroyed.
+    /// `rows` are this device's startup decode rows (`graph_policy::decode_prewarm`).
     pub(crate) fn capture_startup(
         &mut self, sinks: &[CuteafdDeviceBuffer], selections: &[Option<CuteafdDeviceBuffer>],
-        aligned: bool, local: &[bool; 40],
+        aligned: bool, local: &[bool; 40], rows: &[usize],
     ) -> Result<()> {
-        self.capture_startup_kind(sinks, selections, aligned, true, local)
+        self.capture_startup_kind(sinks, selections, aligned, Some(rows), local)
     }
+    /// This lane's device, the graph cache its startup captures charge.
+    pub(crate) fn startup_device(&self) -> i32 { self.block.inputs()[0].device_id }
     /// Warm only nonwindowed prompt/replay primitive shapes. Sparse prefill
     /// geometry depends on live request history and is captured lazily instead.
     pub(crate) fn capture_startup_prefill(&mut self, local: &[bool; 40]) -> Result<()> {
         // Only a successful window selection on an idle lane may be rearmed.
         // Invalid also represents failed execution and must never be revived.
         rearm_startup_prefill(&mut self.phase)?;
-        self.capture_startup_kind(&[], &[], false, false, local)
+        self.capture_startup_kind(&[], &[], false, None, local)
     }
     pub(crate) fn startup_prefill_rows(&self) -> Vec<usize> {
         super::graph_policy::prefill_prewarm_rows(self.block.inputs()[0].device_id as usize, self.capacity)
     }
     fn capture_startup_kind(
         &mut self, sinks: &[CuteafdDeviceBuffer], selections: &[Option<CuteafdDeviceBuffer>],
-        aligned: bool, decode: bool, local: &[bool; 40],
+        aligned: bool, decode_rows: Option<&[usize]>, local: &[bool; 40],
     ) -> Result<()> {
+        let decode = decode_rows.is_some();
         ensure!(self.phase == Phase::Idle && !self.window.is_windowed()
             && self.dual_sparse.is_none() && self.tp2_query.is_none() && self.tp2_output.is_none()
             && !self.weights.split_query_b && !self.weights.split_output_b,
             "startup prototype requires idle unsplit target lanes");
-        let prewarm: Vec<_> = if decode {
-            cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(crate::families::deepseek_v41::graph_policy::ranks(), self.block.inputs()[0].device_id as usize, super::graph_policy::max_decode_rows() as usize)
-                .into_iter().map(|entry| entry.rows).collect()
-        } else { super::graph_policy::prefill_prewarm_rows(self.block.inputs()[0].device_id as usize, self.capacity) };
+        let prewarm: Vec<_> = match decode_rows {
+            Some(rows) => rows.to_vec(),
+            None => super::graph_policy::prefill_prewarm_rows(self.block.inputs()[0].device_id as usize, self.capacity),
+        };
         ensure!(prewarm.iter().all(|&row| row <= self.capacity) && (!decode || (sinks.len() == 40 && selections.len() == 40)),
             "startup target capacity or bindings differ");
         let device = self.block.inputs()[0].device_id;

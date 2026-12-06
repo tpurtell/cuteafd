@@ -209,17 +209,26 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     }
     pub(crate) fn capture_startup(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup graph capture requires idle target pass");
-        let rows: Vec<_> = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(crate::families::deepseek_v41::graph_policy::ranks(), 0,
-            crate::families::deepseek_v41::graph_policy::max_decode_rows() as usize).into_iter().map(|entry| entry.rows).collect();
-        let resources = &mut self.resources;
-        resources.execution.capture_startup(bank, &rows)?;
-        resources.index.capture_startup(&rows, |layer, row| resources.execution.startup_source(bank, layer, row))?;
-        let selections = resources.index.startup_selections();
-        resources.lane.capture_startup(resources.execution.startup_sinks(), &selections, true, local)?;
-        for gate in &mut resources.gates { gate.capture_startup(&rows)?; }
-        resources.head.capture_startup(&rows)?;
+        use crate::families::deepseek_v41::graph_policy;
+        let plan = graph_policy::decode_prewarm(graph_policy::traced_decode_rows(0));
+        self.capture_startup_rows(bank, local, &plan.traced)?;
+        let device = self.resources.lane.startup_device();
+        graph_policy::warm_extension(&[device], &plan, |rows| self.capture_startup_rows(bank, local, rows))?;
+        let library = self.resources.head.library();
         unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
-            crate::shared::decode_graph::device::observe_completed(resources.head.library(), |f| self.visit_graph_banks(f)) }
+            crate::shared::decode_graph::device::observe_completed(library, |f| self.visit_graph_banks(f)) }
+    }
+
+    /// Every decode startup owner at `rows`; bucketed owners skip resident rungs.
+    fn capture_startup_rows(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>,
+        local: &[bool; 40], rows: &[usize]) -> Result<()> {
+        let resources = &mut self.resources;
+        resources.execution.capture_startup(bank, rows)?;
+        resources.index.capture_startup(rows, |layer, row| resources.execution.startup_source(bank, layer, row))?;
+        let selections = resources.index.startup_selections();
+        resources.lane.capture_startup(resources.execution.startup_sinks(), &selections, true, local, rows)?;
+        for gate in &mut resources.gates { gate.capture_startup(rows)?; }
+        resources.head.capture_startup(rows)
     }
 
     pub(crate) fn visit_graph_banks(&mut self, f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>) -> Result<()> {

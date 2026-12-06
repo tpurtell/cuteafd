@@ -110,15 +110,31 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     pub(crate) fn capture_startup(&mut self,
         bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup graph capture requires idle target pass");
-        let rows: Vec<_> = cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(crate::families::deepseek_v41::graph_policy::ranks(),
-            crate::families::deepseek_v41::graph_policy::max_decode_rows() as usize);
+        use crate::families::deepseek_v41::graph_policy;
+        // Joined owners capture only rows traced on both ranks; each rank lane
+        // keeps its own traced rows. The extension is every other row on both.
+        let ranks = graph_policy::ranks();
+        let joint = cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(ranks,
+            graph_policy::max_decode_rows() as usize);
+        let devices = [0, 1].map(|gpu| self.resources.lanes[gpu].device.id);
+        let lane_rows = devices.map(|device| graph_policy::traced_decode_rows(device as usize));
+        let plan = graph_policy::decode_prewarm(joint);
+        self.capture_startup_rows(bank, local, &plan.traced, &lane_rows)?;
+        graph_policy::warm_extension(&devices, &plan, |rows| {
+            self.capture_startup_rows(bank, local, rows, &[rows.to_vec(), rows.to_vec()])
+        })
+    }
+    /// Every decode startup owner: joined owners at `rows`, rank lanes at
+    /// `lane_rows`; bucketed owners skip resident rungs.
+    fn capture_startup_rows(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>,
+        local: &[bool; 40], rows: &[usize], lane_rows: &[Vec<usize>; 2]) -> Result<()> {
         let resources = &mut self.resources;
         bank.capture_startup_producers(&mut resources.execution.producers.windows,
-            &mut resources.execution.producers.sources, &rows)?;
+            &mut resources.execution.producers.sources, rows)?;
         for gpu in 0..2 {
             let index = resources.indices[gpu].as_mut().context("startup index lane absent")?;
             let device = index.device;
-            device.run(|| index.get_mut().capture_startup(&rows, |layer, row|
+            device.run(|| index.get_mut().capture_startup(rows, |layer, row|
                 resources.execution.startup_source(bank, layer, row)))?;
             let selections = index.startup_selections();
             let sinks = resources.execution.startup_sinks();
@@ -126,10 +142,10 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             let device = lane.device;
             // Admitted CUDA planes have native allocation alignment; live views
             // are validated again before every replay.
-            device.run(|| lane.get_mut().capture_startup(sinks, &selections, true, local))?;
+            let lane_rows = &lane_rows[gpu];
+            device.run(|| lane.get_mut().capture_startup(sinks, &selections, true, local, lane_rows))?;
         }
-        resources.engram.capture_startup(&rows)?;
-        Ok(())
+        resources.engram.capture_startup(rows)
     }
     pub fn bind_execution_plan(&mut self, placement: &cuteafd_loader::placement::Placement) -> Result<()> {
         use cuteafd_loader::placement::{HopKind, HopPoint, LayerExecutionPlan};
