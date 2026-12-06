@@ -1,6 +1,7 @@
 //! DeepSeek V4 (Flash / Pro) coordinator engine over the exported b12x programs.
 mod graph_sites;
 pub(crate) mod engine;
+pub(crate) mod live_rows;
 pub(crate) mod admission;
 mod packed_check;
 #[cfg(test)]
@@ -31,6 +32,11 @@ pub(crate) struct EngineArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` bucketed decode segments (shared switch, #300): `on` captures
+    /// them and fails closed when a `*_live` program or symbol is missing; `auto` stays on
+    /// exact-row graphs until DeepSeek V4 qualifies; `off` forces exact-row graphs.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed backbone expert routes by phase (disable with =false).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1,
         default_missing_value = "true", require_equals = true)]
@@ -845,6 +851,7 @@ pub(crate) fn with_engine<T>(
         // The prewarm shape is the resolved layout (coordinator GPUs x Sparks
         // attached), the same key admission selected, not whether experts are
         // remote: onboarding captures graphs either way.
+        engine.configure_decode_buckets(args.decode_graph_buckets, args.decode_graphs)?;
         engine.configure_graph_cache(&graphs.reserves, &graphs.bootstraps, !peers.is_empty())?;
         for (rank, policy) in cuteafd_loader::serving_capacity::v4_graphs::v4_reserve_policies(
                 graphs.reserves.len(), !peers.is_empty(), args.decode_graphs).map_err(anyhow::Error::msg)?.iter().enumerate() {
@@ -1430,6 +1437,13 @@ mod program_selection_tests {
                 assert!(checked >= 20, "dispatch parser must cover engine and drafter calls");
                 for source in sources {
                     for call in source.split("self.programs.program(").skip(1) {
+                        if call.starts_with("&resolved, &names)") {
+                            // run_on: `{family}_{name}`, or its `_live` twin inside a bucketed
+                            // segment, which the startup bucket probe requires (live_rows.rs).
+                            assert!(source.contains("let full_name = format!(\"{family}_{name}\");")
+                                && source.contains("resolve_live_program(self.programs, &full_name, live)?"));
+                            continue;
+                        }
                         let template = call.split('"').nth(1).unwrap();
                         if template.contains("block_fp8_scale_prep") {
                             let name = format!("{family}_block_fp8_scale_prep");
