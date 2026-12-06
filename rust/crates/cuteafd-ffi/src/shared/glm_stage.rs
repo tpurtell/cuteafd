@@ -176,8 +176,8 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     {
         return Err(invalid("capacity disagrees with stage table"));
     }
-    if live_rows && (!flash || capacity > 128) {
-        return Err(invalid("live_rows only applies to Flash decode attention stages"));
+    if live_rows && capacity > 128 {
+        return Err(invalid("live_rows only applies to decode attention stages"));
     }
     let name = if flash {
         name.strip_suffix("_fp8")
@@ -257,7 +257,8 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         || g["norm_eps"].as_f64() != Some(1e-5)
         || g["index_norm_eps"].as_f64() != Some(1e-6)
         || g["fp8_weights"].as_bool() != Some(layout.fp8)
-        || g["live_rows"].as_bool().unwrap_or(false) != live_rows
+        || (live_rows && g["live_rows"].as_bool() != Some(true))
+        || (!live_rows && g.as_object().is_none_or(|o| o.get("live_rows").is_some_and(|v| v != false)))
         || (layout.fp8
             && g["mode"].as_str() != Some(if capacity <= 128 { "decode" } else { "prefill" }))
         || (!layout.fp8 && !g["mode"].is_null())

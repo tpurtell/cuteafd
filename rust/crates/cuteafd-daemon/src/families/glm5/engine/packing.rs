@@ -156,7 +156,7 @@ fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item =
     let required = names.into_iter().filter(|name| {
         (selected.contains(name)
             || cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, split))
-            && !name.ends_with("_m64") && !name.contains("_decode_")
+            && !name.ends_with("_m64") && !name.contains("_decode_") && !name.ends_with("_live")
     }).collect::<Vec<_>>();
     let mut inventory = Vec::new();
     for &name in &required {
@@ -197,7 +197,7 @@ fn variant_inventory<'n>(family: &str, names: impl IntoIterator<Item = &'n str>)
     use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family, split_family: None };
     let required = names.into_iter().filter(|name| selected.contains(name)
-        && !name.ends_with("_m64") && !name.contains("_decode_")).collect::<Vec<_>>();
+        && !name.ends_with("_m64") && !name.contains("_decode_") && !name.ends_with("_live")).collect::<Vec<_>>();
     let mut inventory = Vec::new();
     for &name in &required {
         let suffix = &name[family.len() + 1..];
@@ -261,9 +261,9 @@ mod tests {
         use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
         let cfg = GlmDsaConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../../cuteafd-loader/src/families/mistral_large4/official-config.json"))?)?;
-        let names = ["ml4_norm", "ml4_index_kw", "ml4_index_q_m4096", "ml4_query_scale_nope_m4096", "ml4_swiglu_i3072",
-            "ml4_absorb_m4096", "ml4_sparse_mla_nope_prefill_m4096", "ml4_index_topk_prefill_m4096",
-            "ml4_sparse_mla_decode_m64", "glm_norm"];
+        let names = ["ml4_norm", "ml4_norm_live", "ml4_index_kw", "ml4_index_q_m4096", "ml4_query_scale_nope_m4096",
+            "ml4_swiglu_i3072", "ml4_swiglu_i3072_live", "ml4_absorb_m4096", "ml4_sparse_mla_nope_prefill_m4096",
+            "ml4_index_topk_prefill_m4096", "ml4_sparse_mla_decode_m64", "ml4_query_scale_m64_live", "glm_norm"];
         let inventory = coordinator_inventory(&cfg, names, false)?;
         for name in ["ml4_norm", "ml4_index_kw", "ml4_index_q_m4096", "ml4_query_scale_nope_m4096", "ml4_swiglu_i3072"] {
             assert!(inventory.contains(&(name.to_owned(), PackedRows)), "{name}");
@@ -271,7 +271,7 @@ mod tests {
         for name in ["ml4_absorb_m4096", "ml4_sparse_mla_nope_prefill_m4096", "ml4_index_topk_prefill_m4096"] {
             assert!(inventory.contains(&(name.to_owned(), SequenceLocal)), "{name}");
         }
-        assert!(!inventory.iter().any(|(n, _)| n.ends_with("_m64") || n.starts_with("glm_")));
+        assert!(!inventory.iter().any(|(n, _)| n.ends_with("_m64") || n.ends_with("_live") || n.starts_with("glm_")));
         assert!(coordinator_inventory(&cfg, ["ml4_new_stage_m4096"], false).is_err());
         Ok(())
     }
@@ -330,9 +330,9 @@ mod tests {
     #[test]
     fn exact_inventory_reviews_startup_programs_and_rejects_new_routes() -> Result<()> {
         use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
-        let names = ["glm_norm", "glm_norm_head_split", "glm_router_scores", "glm_expert_input_quant",
-            "glm_ffn_i2048_m4096", "glm_ffn_i12288_pt_m4096", "glm_producer_m4096",
-            "glm_index_topk_prefill_m4096", "glm_stage_swiglu_i2048",
+        let names = ["glm_norm", "glm_norm_live", "glm_norm_head_split", "glm_router_scores", "glm_expert_input_quant",
+            "glm_ffn_i2048_m4096", "glm_ffn_i12288_pt_m4096", "glm_producer_m4096", "glm_producer_m64_live",
+            "glm_index_topk_prefill_m4096", "glm_stage_swiglu_i2048", "glm_stage_swiglu_i2048_live",
             "glm2_ffn_i1024_bf16_m4096", "glm2_stage_query_rope_context_m4096",
             "glm_sparse_mla_decode_m64"];
         let inventory = coordinator_inventory(&glm_cfg(), names, true)?;
@@ -343,7 +343,7 @@ mod tests {
         }
         assert!(inventory.contains(&("glm_producer_m4096".into(), SequenceLocal)));
         assert!(inventory.contains(&("glm2_stage_query_rope_context_m4096".into(), SequenceLocal)));
-        assert!(!inventory.iter().any(|(n, _)| n.ends_with("_m64")));
+        assert!(!inventory.iter().any(|(n, _)| n.ends_with("_m64") || n.ends_with("_live")));
         assert!(coordinator_inventory(&glm_cfg(), ["glm_new_projection_m4096"], false).is_err());
         assert!(coordinator_inventory(&glm_cfg(), ["glm_stage_new_transform_m4096"], false).is_err());
         let limits = Limits { rows: 64, chunk_rows: 4096, max_context: 4096, taps: None };

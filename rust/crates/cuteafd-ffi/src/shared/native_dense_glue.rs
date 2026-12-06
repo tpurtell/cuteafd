@@ -109,7 +109,19 @@ pub fn op_of(entry: &serde_json::Value) -> Result<Option<Op>> {
 /// Validate a companion entry's pointer and scalar ABI against its kind.
 pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<Op> {
     let op = op_of(entry)?.ok_or_else(|| invalid(format!("{}: not a native dense companion", spec.name)))?;
-    let (pointers, scalars) = op.contract();
+    let (mut pointers, scalars) = op.contract();
+    let live_rows = spec.name.ends_with("_live");
+    if live_rows {
+        if !matches!(op, Op::SwigluSplit { .. }) {
+            return Err(invalid(format!("{}: live_rows is only supported for SwigluSplit companions", spec.name)));
+        }
+        if spec.geometry["live_rows"].as_bool() != Some(true) {
+            return Err(invalid(format!("{}: missing geometry.live_rows: true", spec.name)));
+        }
+        pointers.push(("live_rows_ptr", "int32", "[1]".into(), "in"));
+    } else if spec.geometry.as_object().is_some_and(|o| o.get("live_rows").is_some_and(|v| v != false)) {
+        return Err(invalid(format!("{}: non-live companion sets geometry.live_rows", spec.name)));
+    }
     let listed = entry["pointers"].as_array().ok_or_else(|| invalid("pointer metadata"))?;
     if listed.len() != pointers.len() || !listed.iter().zip(&pointers).all(|(p, (name, dtype, shape, role))|
         p["name"].as_str() == Some(name) && p["dtype"].as_str() == Some(dtype)

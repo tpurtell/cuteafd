@@ -837,9 +837,15 @@ fn validate_glm_stage_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Re
     } else {
         bail!("{}: unknown GLM stage table", spec.name);
     };
-    if let Some(width) = name.strip_prefix("swiglu_i") {
+    if let Some(rest) = name.strip_prefix("swiglu_i") {
+        let (width, live_rows) = rest.strip_suffix("_live").map_or((rest, false), |w| (w, true));
         let inter: u32 = width.parse().context("invalid GLM split-SwiGLU width")?;
-        ensure!(widths.contains(&inter) && name == format!("swiglu_i{inter}"),
+        let expected_name = if live_rows {
+            format!("swiglu_i{inter}_live")
+        } else {
+            format!("swiglu_i{inter}")
+        };
+        ensure!(widths.contains(&inter) && name == expected_name,
             "{}: unsupported GLM split-SwiGLU width", spec.name);
         let op = super::native_dense_glue::validate_entry(spec, entry)?;
         ensure!(op == super::native_dense_glue::Op::SwigluSplit { inter },
@@ -979,6 +985,135 @@ mod tests {
             assert!(validate_glm_stage_entry(&wrong_name, entry).is_err(), "{}: name", spec.name);
         }
         assert_eq!(swiglu, 4);
+    }
+
+    #[test]
+    fn programs_attach_accepts_glm_stage_live_and_rejects_malformed_variants() -> Result<()> {
+        use serde_json::json;
+
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/glm_stage_programs_sm120.json"
+        ))?;
+        let base_entries = manifest["programs"].as_array().unwrap();
+        let make_live = |entry: &serde_json::Value| -> serde_json::Value {
+            let mut live = entry.clone();
+            let base_name = entry["name"].as_str().unwrap();
+            live["name"] = json!(format!("{base_name}_live"));
+            live["geometry"]["live_rows"] = json!(true);
+            live["pointers"].as_array_mut().unwrap().push(json!({
+                "name": "live_rows_ptr",
+                "dtype": "int32",
+                "shape": "[1]",
+                "role": "in",
+            }));
+            live
+        };
+
+        // 1. Attach all real GLM/GLM2 base stages + every decode (`_m64`) and `swiglu_i*` live twin
+        //    plus a K2 record `glm_stage_rank_pack_kvi8_m64_live` entry through `Programs::attach`.
+        let mut entries = base_entries.clone();
+        let mut live_pairs = Vec::new();
+        for entry in base_entries {
+            let name = entry["name"].as_str().unwrap();
+            if name.ends_with("_m64") || entry["op"] == "swiglu_split" {
+                let live = make_live(entry);
+                live_pairs.push((name.to_owned(), live["name"].as_str().unwrap().to_owned()));
+                entries.push(live);
+            }
+        }
+        assert!(live_pairs.iter().any(|(_, l)| l == "glm_stage_rank_pack_m64_live"));
+        assert!(live_pairs.iter().any(|(_, l)| l == "glm2_stage_absorb_bf16_context_m64_live"));
+        assert!(live_pairs.iter().any(|(_, l)| l == "glm_stage_swiglu_i2048_live"));
+        assert!(live_pairs.iter().any(|(_, l)| l == "glm2_stage_swiglu_i6144_live"));
+
+        // K2 record live rank_pack variant (`_kvi8_m64_live`).
+        let mut kvi8_live = make_live(
+            base_entries.iter().find(|e| e["name"] == "glm_stage_rank_pack_m64").unwrap(),
+        );
+        kvi8_live["name"] = json!("glm_stage_rank_pack_kvi8_m64_live");
+        kvi8_live["geometry"]["kv_cache"] = json!("i8");
+        kvi8_live["geometry"]["record_bytes"] = json!(672);
+        kvi8_live["pointers"].as_array_mut().unwrap()[7]["shape"] = json!("[pages,43008]");
+        entries.push(kvi8_live);
+
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        for (base_name, live_name) in &live_pairs {
+            crate::validate_live_twin(programs.spec(base_name)?, programs.spec(live_name)?, &[])?;
+        }
+        assert!(programs.spec("glm_stage_rank_pack_kvi8_m64_live")?.geometry["live_rows"] == true);
+
+        // 2. Helper to attempt `Programs::attach` on a single mutated stage entry.
+        let try_attach = |entry: serde_json::Value| -> Result<()> {
+            let list = vec![entry];
+            fixture.register_programs(&library, &list)?;
+            library.programs()?.with_manifest_value(json!({"programs": list}))?;
+            Ok(())
+        };
+
+        let rank_pack_m64 = base_entries.iter().find(|e| e["name"] == "glm_stage_rank_pack_m64").unwrap();
+        let rank_pack_m4096 = base_entries.iter().find(|e| e["name"] == "glm_stage_rank_pack_m4096").unwrap();
+        let swiglu_2048 = base_entries.iter().find(|e| e["name"] == "glm_stage_swiglu_i2048").unwrap();
+        let swiglu_6144 = base_entries.iter().find(|e| e["name"] == "glm2_stage_swiglu_i6144").unwrap();
+
+        // Missing trailing `live_rows_ptr` on both attention stage and SwiGLU live twins.
+        for base in [rank_pack_m64, swiglu_2048] {
+            let mut bad = make_live(base);
+            bad["pointers"].as_array_mut().unwrap().pop();
+            assert!(try_attach(bad).is_err(), "{}: missing live_rows_ptr", base["name"]);
+        }
+        // Wrong `live_rows_ptr` dtype/role.
+        for base in [rank_pack_m64, swiglu_2048] {
+            let mut bad = make_live(base);
+            bad["pointers"].as_array_mut().unwrap().last_mut().unwrap()["dtype"] = json!("uint32");
+            assert!(try_attach(bad).is_err(), "{}: wrong live_rows_ptr dtype", base["name"]);
+        }
+        // Missing or false `geometry.live_rows` on `_live` entries.
+        for base in [rank_pack_m64, swiglu_2048] {
+            let mut bad = make_live(base);
+            bad["geometry"].as_object_mut().unwrap().remove("live_rows");
+            assert!(try_attach(bad).is_err(), "{}: missing geometry.live_rows", base["name"]);
+            let mut bad_false = make_live(base);
+            bad_false["geometry"]["live_rows"] = json!(false);
+            assert!(try_attach(bad_false).is_err(), "{}: false geometry.live_rows", base["name"]);
+        }
+        // Non-live entry claiming `geometry.live_rows: true`.
+        for base in [rank_pack_m64, swiglu_2048] {
+            let mut bad = base.clone();
+            bad["geometry"]["live_rows"] = json!(true);
+            assert!(try_attach(bad).is_err(), "{}: non-live sets live_rows", base["name"]);
+        }
+        // Prefill capacity (`capacity > 128`) and Flash-only `128` capacity rejected for `glm_stage_*_live`.
+        assert!(try_attach(make_live(rank_pack_m4096)).is_err(), "m4096_live must fail closed");
+        let mut cap128 = make_live(rank_pack_m64);
+        cap128["name"] = json!("glm_stage_rank_pack_m128_live");
+        cap128["capacity_rows"] = json!(128);
+        cap128["geometry"]["max_rows"] = json!(128);
+        assert!(try_attach(cap128).is_err(), "glm_stage m128_live must fail closed");
+
+        // Wrong rank-namespace SwiGLU width rejected even with `_live`.
+        let mut wrong_width = make_live(swiglu_6144);
+        wrong_width["name"] = json!("glm_stage_swiglu_i6144_live");
+        assert!(try_attach(wrong_width).is_err(), "glm_stage_swiglu_i6144_live must fail closed");
+
+        // Non-SwigluSplit `exlr8_dense_*_live` companion rejected by `native_dense_glue::validate_entry`.
+        let bad_companion = json!({
+            "name": "exlr8_dense_f32_narrow_pack_n576_p2624_live",
+            "op": "f32_narrow_pack",
+            "capacity_rows": 4096,
+            "geometry": {"width": 576, "pitch": 2624, "live_rows": true},
+            "pointers": [
+                {"name": "input", "dtype": "float32", "shape": "[rows,576]", "role": "in"},
+                {"name": "output", "dtype": "bfloat16", "shape": "[rows,2624]", "role": "out"},
+                {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"},
+            ],
+            "scalars": [{"name": "rows", "type": "int32"}, {"name": "c0", "type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+        });
+        assert!(try_attach(bad_companion).is_err(), "non-SwigluSplit companion _live must fail closed");
+        Ok(())
     }
 
     #[test]
