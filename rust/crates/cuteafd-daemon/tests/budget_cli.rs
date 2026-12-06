@@ -10,6 +10,49 @@ fn launcher_command(binary: impl AsRef<std::ffi::OsStr>, private: &tempfile::Tem
     cuteafd_loader::plan::testing::SimulatedHost::raptor().launcher_command(binary, private.path())
 }
 
+/// Bounded worker count for independent subprocess sweeps within a single test.
+/// Honors explicit `RUST_TEST_THREADS` (e.g. `1` stays serial) and caps at 8 so
+/// nested subprocesses never oversubscribe smaller hosts.
+fn budget_cli_workers() -> usize {
+    if let Ok(raw) = std::env::var("RUST_TEST_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return n.min(8);
+            }
+        }
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8))
+}
+
+fn run_bounded_parallel<T: Sync, F: Fn(&T) + Sync>(workers: usize, items: &[T], f: F) {
+    let lanes = workers.clamp(1, items.len().max(1));
+    if lanes <= 1 || items.len() <= 1 {
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..lanes)
+            .map(|_| {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    f(&items[idx]);
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+}
+
 #[test]
 fn plan_accepts_the_global_memory_policy_and_refuses_removed_budget_flags() {
     for (flag, value, accepted) in [
@@ -214,7 +257,7 @@ fn global_resident_weight_flag_reaches_plan_admission() {
     testing::write_kimi_snapshot(snapshot.path(), true);
     let package = tempfile::tempdir().unwrap();
     let manifest = testing::write_kimi_installed_inventory(package.path(), false);
-    for (gib, accepted) in [("80", true), ("1", false)] {
+    run_bounded_parallel(budget_cli_workers().min(2), &[("80", true), ("1", false)], |&(gib, accepted)| {
         let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
             .args(["--coordinator-weight-budget-gib", gib, "plan"])
             .arg(snapshot.path()).arg("--workspace-manifest").arg(&manifest)
@@ -236,7 +279,7 @@ fn global_resident_weight_flag_reaches_plan_admission() {
             assert_eq!(report["fits"], false, "{report}");
             assert!(stderr.contains("resident weights need") && stderr.contains("1073741824 byte weight budget"), "{stderr}");
         }
-    }
+    });
 }
 
 #[test]
@@ -246,8 +289,12 @@ fn simulated_host_reaches_the_real_plan_binary() {
     testing::write_kimi_snapshot(snapshot.path(), true);
     let package = tempfile::tempdir().unwrap();
     let manifest = testing::write_kimi_installed_inventory(package.path(), false);
-    for (host, accepted) in [(SimulatedHost::raptor(), true),
-        (SimulatedHost { host_ram: (1 << 30, 0), ..SimulatedHost::raptor() }, false)] {
+    let cases = [
+        (SimulatedHost::raptor(), true),
+        (SimulatedHost { host_ram: (1 << 30, 0), ..SimulatedHost::raptor() }, false),
+    ];
+    run_bounded_parallel(budget_cli_workers().min(2), &cases, |(host, accepted)| {
+        let accepted = *accepted;
         let output = host.plan_command(env!("CARGO_BIN_EXE_cuteafd"))
             .arg("plan").arg(snapshot.path()).arg("--workspace-manifest").arg(&manifest)
             .args(["--layout", "--rtx", "2", "--spark-ranks", "6", "--spark-memory-cap", "256GiB",
@@ -262,7 +309,7 @@ fn simulated_host_reaches_the_real_plan_binary() {
         assert_eq!(report["fits"], accepted, "test binary ignored simulated host {host:?}: {stderr}; {report}");
         assert_eq!(output.status.success(), accepted, "{stderr}");
         if !accepted { assert!(stderr.contains("host"), "{stderr}"); }
-    }
+    });
 }
 
 #[test]
@@ -1105,6 +1152,7 @@ fn installed_launcher_and_direct_config_resolver_parity() {
         .map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|v| v == "config")
             && !retired.contains(path.strip_prefix(&root).unwrap().to_str().unwrap())).collect::<Vec<_>>();
     examples.sort();
+    let mut cases = Vec::new();
     for example in examples {
         let raw = std::fs::read_to_string(&example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
@@ -1113,9 +1161,33 @@ fn installed_launcher_and_direct_config_resolver_parity() {
             continue;
         }
         let snapshot = require_installed_snapshot(example.to_str().unwrap(), config["MODEL_ID"], config.get("MODEL_REVISION").copied(), &hf_home);
-        eprintln!("resolver parity: {}", example.display());
-        installed_real_planner_launch(&root, "capture_resolver_config_parity", &snapshot, &example, &programs, &hf_home);
+        cases.push(serde_json::json!({
+            "snapshot": snapshot,
+            "example": example,
+        }));
     }
+    assert!(!cases.is_empty(), "resolver parity found zero non-exempt live example configs");
+    let temporary = tempfile::tempdir().unwrap();
+    let manifest = temporary.path().join("resolver-parity-cases.json");
+    std::fs::write(&manifest, serde_json::to_vec(&cases).unwrap()).unwrap();
+    let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
+        .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
+    let private = tempfile::tempdir().unwrap();
+    let workers = budget_cli_workers();
+    let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
+from test_run_family_dispatch import capture_resolver_config_parity_batch
+capture_resolver_config_parity_batch(
+    Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
+    Path(sys.argv[5]), Path(sys.argv[6]), int(sys.argv[7]),
+)
+"#]).arg(&root).arg(&manifest).arg(env!("CARGO_BIN_EXE_cuteafd"))
+        .arg(&programs).arg(&hf_home).arg(temporary.path()).arg(workers.to_string())
+        .output().unwrap();
+    assert!(output.status.success(), "resolver parity batch ({} configs, {} workers): {}",
+        cases.len(), workers, String::from_utf8_lossy(&output.stderr));
 }
 
 fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
@@ -1880,6 +1952,7 @@ fn installed_pe_min_max_plans_charge_one_native_tower_arena() {
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let mut cases = Vec::new();
     for (model, revision, layouts, expected_weights) in [
         ("Inkling-2-Small-EXL3-K4-MC", "6caa0ba08eb564ddc88b98df06ac73e853cc559e", [("1", "4"), ("2", "6")], 655_386_688u64),
         ("Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", [("1", "3"), ("2", "6")], 3_962_029_664),
@@ -1888,35 +1961,38 @@ fn installed_pe_min_max_plans_charge_one_native_tower_arena() {
             &format!("wrldsuksgo2mars/{model}"), Some(revision), &hf_home);
         for (gpus, ranks) in layouts {
             for vision in ["auto", "spark", "off"] {
-                let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
-                    .arg("plan").arg(&snapshot).args(["--core-view", "original", "--layout", "--rtx", gpus,
-                        "--spark-ranks", ranks, "--concurrency", "16", "--max-context-tokens", "auto",
-                        "--no-speculator", "--vision", vision, "--audio", "off", "--json", "--workspace-manifest"])
-                    .arg(&programs).env("HF_HOME", &hf_home).output().unwrap();
-                assert!(output.status.success(), "{model}/{gpus}RTX/{vision}: {}", String::from_utf8_lossy(&output.stderr));
-                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(report["placement_supported"], true, "{model}/{gpus}RTX/{vision}: {}", report["hints"]);
-                let items = report["memory_layout"]["devices"].as_array().unwrap().iter()
-                    .flat_map(|device| device["items"].as_array().unwrap()).collect::<Vec<_>>();
-                let weights = items.iter().filter(|item| item["group"] == "vision packed weight arena").collect::<Vec<_>>();
-                let scratch = items.iter().filter(|item| item["group"] == "vision scratch").collect::<Vec<_>>();
-                if vision != "off" {
-                    assert_eq!(report["encoder"]["kind"]["kind"], "spark", "{model}/{gpus}RTX: {}", report["encoder"]);
-                    assert_eq!(report["encoder"]["weights"], expected_weights);
-                    assert_eq!(weights.len(), 1, "{model}/{gpus}RTX: packed arena charged more than once");
-                    assert_eq!(weights[0]["bytes"], expected_weights);
-                    assert_eq!(scratch.len(), 1);
-                    assert_eq!(scratch[0]["bytes"], report["encoder"]["scratch"]);
-                } else {
-                    assert!(weights.is_empty() && scratch.is_empty(), "off retains a PE charge");
-                }
-                for phase in report["phase_ledger"]["phases"].as_array().unwrap() {
-                    assert!(phase["owned"].as_u64().unwrap() + phase["opaque"].as_u64().unwrap()
-                        <= phase["available"].as_u64().unwrap(), "{model}/{gpus}RTX/{vision}: {phase}");
-                }
+                cases.push((model, snapshot.clone(), gpus, ranks, vision, expected_weights));
             }
         }
     }
+    run_bounded_parallel(budget_cli_workers().min(6), &cases, |(model, snapshot, gpus, ranks, vision, expected_weights)| {
+        let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
+            .arg("plan").arg(snapshot).args(["--core-view", "original", "--layout", "--rtx", *gpus,
+                "--spark-ranks", *ranks, "--concurrency", "16", "--max-context-tokens", "auto",
+                "--no-speculator", "--vision", *vision, "--audio", "off", "--json", "--workspace-manifest"])
+            .arg(&programs).env("HF_HOME", &hf_home).output().unwrap();
+        assert!(output.status.success(), "{model}/{gpus}RTX/{vision}: {}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["placement_supported"], true, "{model}/{gpus}RTX/{vision}: {}", report["hints"]);
+        let items = report["memory_layout"]["devices"].as_array().unwrap().iter()
+            .flat_map(|device| device["items"].as_array().unwrap()).collect::<Vec<_>>();
+        let weights = items.iter().filter(|item| item["group"] == "vision packed weight arena").collect::<Vec<_>>();
+        let scratch = items.iter().filter(|item| item["group"] == "vision scratch").collect::<Vec<_>>();
+        if *vision != "off" {
+            assert_eq!(report["encoder"]["kind"]["kind"], "spark", "{model}/{gpus}RTX: {}", report["encoder"]);
+            assert_eq!(report["encoder"]["weights"], *expected_weights);
+            assert_eq!(weights.len(), 1, "{model}/{gpus}RTX: packed arena charged more than once");
+            assert_eq!(weights[0]["bytes"], *expected_weights);
+            assert_eq!(scratch.len(), 1);
+            assert_eq!(scratch[0]["bytes"], report["encoder"]["scratch"]);
+        } else {
+            assert!(weights.is_empty() && scratch.is_empty(), "off retains a PE charge");
+        }
+        for phase in report["phase_ledger"]["phases"].as_array().unwrap() {
+            assert!(phase["owned"].as_u64().unwrap() + phase["opaque"].as_u64().unwrap()
+                <= phase["available"].as_u64().unwrap(), "{model}/{gpus}RTX/{vision}: {phase}");
+        }
+    });
 }
 
 #[test]

@@ -1651,6 +1651,15 @@ def test_a_launch_never_starts_with_a_folder_outside_its_test(tmp_path: Path, mo
                               "SPECULATOR=off\nVISION=off\nAUDIO=off\n", extra_env=extra_env)
 
 
+def _build_wip_native_fixture(path: Path) -> Path:
+    exports = ('_mlir_cuteafd_vision_attention_d64_cuda_init', '_mlir_cuteafd_vision_attention_d72_cuda_init',
+               'cuteafd_audio_create', '_mlir_cuteafd_audio_layer_norm_1024_1_1_cuda_init',
+               'cuteafd_pcm_create', '_mlir_cuteafd_audio_pcm_causal_conv7_h256_cuda_init')
+    subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(path)],
+                   input=''.join(f'void {name}(void) {{}}\n' for name in exports), text=True, check=True)
+    return path
+
+
 def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys: str,
                           physical_gpus: tuple[int, ...] | None = None, *, preflight_error: bool = False,
                           busy_gpus: tuple[int, ...] = (), plan_rtx_bytes: int | None = None,
@@ -1758,12 +1767,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n")
     (bin_dir / "ss").chmod(0o755)
     if native_fixture is None and wip:
-        native_fixture = tmp_path / 'fixture-native.so'
-        exports = ('_mlir_cuteafd_vision_attention_d64_cuda_init', '_mlir_cuteafd_vision_attention_d72_cuda_init',
-                   'cuteafd_audio_create', '_mlir_cuteafd_audio_layer_norm_1024_1_1_cuda_init',
-                   'cuteafd_pcm_create', '_mlir_cuteafd_audio_pcm_causal_conv7_h256_cuda_init')
-        subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(native_fixture)],
-                       input=''.join(f'void {name}(void) {{}}\n' for name in exports), text=True, check=True)
+        native_fixture = _build_wip_native_fixture(tmp_path / 'fixture-native.so')
     audio_backend = ("pcm-bf16-aot-v1" if family_config.get("model_type") == "muse_spark" else
                      "mimo_audio_fp32_v1/cuda13000/cufft12000/cublas13.0.0/cute_aot_sm121/export" + "cd" * 32)
     for tool in ("docker", "ssh", "nest") if with_nest else ("docker", "ssh"):
@@ -2095,7 +2099,7 @@ if os.environ.get("STUB_REAL_PLANNER"):
     args += ["--workspace-manifest", os.environ["STUB_REAL_PROGRAMS"],
              "--hf-home", os.environ["STUB_REAL_HF_HOME"]]
     result = subprocess.run([os.environ["STUB_REAL_PLANNER"], *args],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=int(os.environ.get("STUB_REAL_PLANNER_TIMEOUT", "30")),
         env={**os.environ, "HF_HOME": os.environ["STUB_REAL_HF_HOME"]})
     open(os.environ["STUB_REAL_PLAN_OUTPUT"], "w").write(result.stdout)
     print(result.stdout, end="")
@@ -2403,7 +2407,9 @@ def _capture_real_planner_launch(snapshot: Path, example: Path, binary: Path,
 
 
 def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
-                                   programs: Path, hf_home: Path, temporary: Path) -> None:
+                                   programs: Path, hf_home: Path, temporary: Path,
+                                   *, native_fixture: Path | None = None,
+                                   plan_timeout: int = 30) -> None:
     """Real launcher and direct config plan, identical explicit device inputs."""
     raw = example.read_text()
     config = dict(line.split("=", 1) for line in raw.splitlines()
@@ -2429,10 +2435,12 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
     result = _family_launch_result(temporary, json.loads((snapshot / "config.json").read_text()),
         identity, keys, physical_gpus=tuple(range(gpus)), root_launcher=True,
         cuda_total_bytes=101_973_491_712, gpu_free_mib=98304,
+        native_fixture=native_fixture,
         extra_args=("--wip", "real-planner-test"), extra_env={
             "STUB_REAL_PLANNER": str(binary), "STUB_REAL_SNAPSHOT": str(snapshot),
             "STUB_REAL_PROGRAMS": str(programs), "STUB_REAL_HF_HOME": str(hf_home),
             "STUB_REAL_PLAN_OUTPUT": str(output), "CUTEAFD_CDI_CHECK": "off",
+            "STUB_REAL_PLANNER_TIMEOUT": str(plan_timeout),
             "STUB_SPARK_ROLES": f"tp{config['SPARK_COUNT']}",
             "STUB_SERVED_MODEL_ID": identity})
     assert result.returncode == 0, result.stderr
@@ -2446,7 +2454,7 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         "--gpu-memory-cap", argv[argv.index("--gpu-memory-cap") + 1],
         *(["--spark-memory-samples", json.dumps(launched["spark_memory_measurements"])]
           if "--spark-memory-samples" in argv else [])],
-        capture_output=True, text=True, timeout=30, env={**os.environ, "HF_HOME": str(hf_home)})
+        capture_output=True, text=True, timeout=plan_timeout, env={**os.environ, "HF_HOME": str(hf_home)})
     assert direct.returncode == 0, direct.stderr
     planned = json.loads(direct.stdout)
     for key in launched["resolved_settings"]:
@@ -2460,6 +2468,70 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         assert onboard(planned) == 18, planned
         assert planned["memory_layout"]["pool_tokens"] >= 2_097_152, planned
         assert planned["resolved_settings"]["index_cache"]["value"] == "compact"
+
+
+def capture_resolver_config_parity_batch(manifest_path: Path, binary: Path,
+                                         programs: Path, hf_home: Path,
+                                         temporary: Path, workers: int) -> None:
+    """Run capture_resolver_config_parity across all live example configs once per process.
+
+    Reuses one read-only launcher template cache and one compiled dummy WIP native fixture
+    across isolated per-config sandboxes, parallelized up to `workers` subprocess lanes.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import sys
+    import launcher_sandbox
+
+    cases = json.loads(manifest_path.read_text())
+    if not cases:
+        return
+    templates = temporary / "sandbox-templates"
+    templates.mkdir(parents=True, exist_ok=True)
+    launcher_sandbox.configure(templates)
+    shared_native = _build_wip_native_fixture(temporary / "fixture-native.so")
+
+    # Schedule heaviest families first (longest-processing-time-first) to avoid tail stalls.
+    heavy_prefixes = ("kimi-", "step5-", "muse-", "glm53-", "deepseek-", "v41-", "hy4-", "mistral-")
+    def priority(item: tuple[int, dict]) -> tuple[int, str]:
+        name = Path(item[1]["example"]).name
+        rank = next((i for i, p in enumerate(heavy_prefixes) if name.startswith(p)), len(heavy_prefixes))
+        return (rank, name)
+
+    ordered = sorted(enumerate(cases), key=priority)
+    plan_timeout = 60 if workers > 1 else 30
+
+    def run_case(index: int, entry: dict) -> tuple[str, float]:
+        case_dir = temporary / f"case-{index}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        example = Path(entry["example"])
+        snapshot = Path(entry["snapshot"])
+        started = time.monotonic()
+        capture_resolver_config_parity(
+            snapshot, example, binary, programs, hf_home, case_dir,
+            native_fixture=shared_native, plan_timeout=plan_timeout,
+        )
+        return example.name, time.monotonic() - started
+
+    if workers <= 1:
+        for index, entry in ordered:
+            name, elapsed = run_case(index, entry)
+            print(f"resolver parity: {name} ({elapsed:.2f}s)", file=sys.stderr)
+        return
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(run_case, index, entry): Path(entry["example"]).name for index, entry in ordered}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                _, elapsed = future.result()
+                print(f"resolver parity: {name} ({elapsed:.2f}s)", file=sys.stderr)
+            except BaseException as exc:
+                failures.append((name, exc))
+    if failures:
+        first_name, first_exc = failures[0]
+        summary = ", ".join(f"{name}: {exc}" for name, exc in failures[:5])
+        raise AssertionError(f"resolver parity failed for {len(failures)} config(s) ({summary})") from first_exc
 
 
 def capture_glm_real_planner_launch(snapshot: Path, example: Path, binary: Path,

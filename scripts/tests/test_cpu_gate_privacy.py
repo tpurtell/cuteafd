@@ -944,6 +944,11 @@ def test_planner_failure_text_becomes_a_code(tmp_path, monkeypatch, nextest, tex
     for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env: dict(env),
                         'nextest_for': lambda env: '/nextest' if nextest else None, 'checked': lambda cmd, **k: '',
                         'python_for': lambda source: Path('/python'), 'validate_full_test_ids': lambda *a: {},
+                        'prepare_nextest_reuse': lambda source, root, args, env, nextest: dict(
+                            cargo_metadata=gate.private_logs(root) / 'nextest-cargo-metadata.json',
+                            binaries_metadata=gate.private_logs(root) / 'nextest-binaries-metadata.json',
+                            nextest_meta_s=0,
+                        ),
                         'parse_nextest': lambda report: ([(8, 1, 0)], [test_id])}.items():
         monkeypatch.setattr(gate, name, value)
     monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: '/peerswarm')
@@ -970,7 +975,12 @@ def test_nextest_report_is_private_and_its_text_is_not_shared(tmp_path, monkeypa
         return 100 if 'nextest' in cmd else 0, 1.
     for name, value in {'run_logged': run_logged, 'compiler_cache_env': lambda source, root, env: dict(env),
                         'nextest_for': lambda env: '/nextest', 'checked': lambda cmd, **k: '',
-                        'python_for': lambda source: Path('/python'), 'validate_full_test_ids': lambda *a: {}}.items():
+                        'python_for': lambda source: Path('/python'), 'validate_full_test_ids': lambda *a: {},
+                        'prepare_nextest_reuse': lambda source, root, args, env, nextest: dict(
+                            cargo_metadata=gate.private_logs(root) / 'nextest-cargo-metadata.json',
+                            binaries_metadata=gate.private_logs(root) / 'nextest-binaries-metadata.json',
+                            nextest_meta_s=0,
+                        )}.items():
         monkeypatch.setattr(gate, name, value)
     monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: '/peerswarm')
     args = SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9, skip_live_planners=False)
@@ -1002,7 +1012,7 @@ def test_failed_helpers_and_uncaught_errors_share_no_text(tmp_path, monkeypatch,
     monkeypatch.setattr(gate, 'resolved_child_tools', lambda env: (env['PATH'], {}))
     monkeypatch.setattr(gate, 'toolchain_path', lambda env: (env['PATH'], None))
     monkeypatch.setattr(gate.shutil, 'which', lambda *a, **k: '/tool')
-    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'boom'])
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'boom', '--scripts'])
 
     def lease():
         raise RuntimeError(f'peerswarm resource hold failed: {secret}')  # quotes the helper's stderr
@@ -1121,10 +1131,14 @@ def _rust_steps(monkeypatch, tmp_path, on_command, nextest=True, after=lambda nu
     started = []
     listed = ''.join(f'{name}: test\n' for name in {*gate.FULL_TESTS, *gate.MERGE_INSTALLED_PLANNERS})
 
-    def run_logged(cmd, path, env, cwd, timeout):
+    def run_logged(cmd, path, env, cwd, timeout, stderr_path=None):
         on_command(len(started), cmd)
         started.append(cmd)
+        if stderr_path is not None:
+            Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(stderr_path).write_text('')
         Path(path).write_text('{"reason":"build-finished","success":true}\n' if '--no-run' in cmd else
+                              '{}' if ('metadata' in cmd or '--list-type' in cmd) else
                               listed if '--list' in cmd else 'test result: ok. 1 passed; 0 failed; 0 ignored\n')
         after(len(started) - 1)
         return 0, 1.
@@ -1139,7 +1153,8 @@ def _rust_steps(monkeypatch, tmp_path, on_command, nextest=True, after=lambda nu
     return link, started
 
 
-RUST_COMMANDS = ('build', 'test list', 'tests', 'doc tests', *('slow test',) * len(gate.SLOW_TESTS))
+RUST_COMMANDS = ('build', 'test list', 'nextest cargo metadata', 'nextest binaries metadata',
+                 'tests', 'doc tests', *('slow test',) * len(gate.SLOW_TESTS))
 
 
 @pytest.mark.parametrize('swapped_before', range(1, len(RUST_COMMANDS) + 1))
@@ -1232,7 +1247,7 @@ def test_two_runs_of_one_task_have_their_own_nextest_config_and_report(tmp_path,
                                              cargo_filter='some_test')
 
     def fake_nextest(number, cmd):
-        if 'nextest' not in cmd:
+        if 'nextest' not in cmd or 'run' not in cmd:
             return
         run = gate.RUN_ID
         if run == 'first':  # the other run does everything before this nextest reads its config
@@ -1247,11 +1262,17 @@ def test_two_runs_of_one_task_have_their_own_nextest_config_and_report(tmp_path,
     monkeypatch.setattr(gate, 'parse_nextest', PARSE_NEXTEST)
     monkeypatch.setattr(gate, 'RUN_ID', 'first')
     results['first'] = gate.cargo(ROOT, link / 't', arguments, {'HOME': str(tmp_path)})
-    configs = [cmd[cmd.index('--config-file') + 1] for cmd in started if 'nextest' in cmd]
+    nextest_runs = [cmd for cmd in started if 'nextest' in cmd and 'run' in cmd]
+    configs = [cmd[cmd.index('--config-file') + 1] for cmd in nextest_runs]
+    cargo_metas = [cmd[cmd.index('--cargo-metadata') + 1] for cmd in nextest_runs]
+    bin_metas = [cmd[cmd.index('--binaries-metadata') + 1] for cmd in nextest_runs]
     assert len(set(configs)) == 2, 'both runs use one nextest config'
+    assert len(set(cargo_metas)) == 2 and len(set(bin_metas)) == 2, 'both runs share nextest metadata'
     for run in ('first', 'second'):
         assert results[run]['status'] == 'pass', f'the {run} run lost its report to the other run'
         assert f'private-{run}/' in next(config for config in configs if f'private-{run}/' in config)
+        assert f'private-{run}/' in next(meta for meta in cargo_metas if f'private-{run}/' in meta)
+        assert f'private-{run}/' in next(meta for meta in bin_metas if f'private-{run}/' in meta)
         report = (link / f't/logs/private-{run}/nextest/cpu-gate/junit.xml').read_text()
         assert f'name="{run}"' in report, f"the {run} run's report holds the other run's results"
 

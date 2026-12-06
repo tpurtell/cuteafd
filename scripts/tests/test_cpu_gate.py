@@ -63,6 +63,14 @@ def _fake(monkeypatch, outputs):
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'run_logged', run_logged)
     monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    monkeypatch.setattr(
+        gate, 'prepare_nextest_reuse',
+        lambda source, root, args, env, nextest: dict(
+            cargo_metadata=gate.private_logs(root) / 'nextest-cargo-metadata.json',
+            binaries_metadata=gate.private_logs(root) / 'nextest-binaries-metadata.json',
+            nextest_meta_s=0,
+        ),
+    )
     monkeypatch.setattr(gate, 'checked', lambda cmd, **k: '')
     return calls
 
@@ -1934,7 +1942,7 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
         env.pop('CUTEAFD_HW_LOCKS_HELD', None)
         process = subprocess.Popen(
             [sys.executable, str(ROOT / 'scripts/dev/cpu-gate'), '--task', 'terminated-lease',
-             '--skip-live-planners'],
+             '--scripts'],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -2793,3 +2801,269 @@ def test_clean_scratch_opens_locks_rdwr_with_ro_fallback_and_fails_closed_on_flo
     assert any(tag == 'rdonly_ok' for tag, _ in fallback_seen)
     assert str(overflow) in removed and not overflow.exists() and not overflow_lock.exists()
     assert not run_dir.exists() and not run_lock.exists() and not (head / 'tmp').exists()
+
+
+def test_phase_a_build_lease_acquired_and_released_strictly_before_cpu_gate_lease(tmp_path, monkeypatch):
+    """Phase A holds ONLY --locks build; Phase B holds ONLY cpu-gate; never nested and target flock stays held."""
+    import fcntl as _fcntl
+
+    events = []
+    held_locks = set()
+    target_dir_seen = []
+
+    def fake_exec_argv(locks, command, **kwargs):
+        return ['fake-hwlock', ','.join(locks), '--', *command]
+
+    def fake_run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        if stderr_path is not None:
+            Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(stderr_path).write_text('')
+        if cmd[0] == 'fake-hwlock':
+            locks = cmd[1].split(',')
+            assert 'cpu-gate' not in held_locks, f'cpu-gate held while acquiring {locks}: {events}'
+            events.append(f'build:enter:{cmd[1]}')
+            held_locks.update(locks)
+            target_dir_seen.append(Path(env['CARGO_TARGET_DIR']))
+            Path(log_path).write_text(BUILD_OK)
+            held_locks.difference_update(locks)
+            events.append(f'build:exit:{cmd[1]}')
+            return 0, 1.0
+        if 'metadata' in cmd or '--list-type' in cmd:
+            assert 'cpu-gate' not in held_locks, 'nextest metadata preparation must run in Phase A before cpu-gate'
+            events.append('phase-a:nextest-meta')
+            Path(log_path).write_text('{}')
+            return 0, 0.1
+        if 'nextest' in cmd and 'run' in cmd:
+            assert 'cpu-gate' in held_locks and 'build' not in held_locks, f'bad locks in Phase B: {held_locks}'
+            assert '--cargo-metadata' in cmd and '--binaries-metadata' in cmd
+            assert '--workspace' not in cmd and '--locked' not in cmd
+            # Verify primary target flock is STILL held across Phase A -> Phase B.
+            lock_path = gate._target_lock_path(target_dir_seen[0].parent, target_dir_seen[0].name)
+            fd = os.open(lock_path, os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            events.append('phase-b:nextest-run')
+            Path(log_path).write_text('')
+            return 0, 1.0
+        if '--doc' in cmd:
+            assert 'cpu-gate' in held_locks and 'build' not in held_locks
+            events.append('phase-b:doc')
+            Path(log_path).write_text('test result: ok. 2 passed; 0 failed; 0 ignored\n')
+            return 0, 0.5
+        events.append('phase-b:other')
+        Path(log_path).write_text('test result: ok. 1 passed; 0 failed; 0 ignored\n')
+        return 0, 0.5
+
+    @contextlib.contextmanager
+    def fake_gate_lease():
+        assert 'build' not in held_locks, f'build still held when acquiring cpu-gate: {events}'
+        events.append('cpu-gate:enter')
+        held_locks.add('cpu-gate')
+        try:
+            yield {'slot': 0, 'slots': 3, 'ticket': 101, 'wait_s': 0.0}
+        finally:
+            held_locks.discard('cpu-gate')
+            events.append('cpu-gate:exit')
+
+    def fake_scripts(source, root, args, env):
+        assert 'cpu-gate' in held_locks and 'build' not in held_locks, f'bad locks in pytest: {held_locks}'
+        events.append('phase-b:pytest')
+        return dict(suite='scripts', status='pass', passed=5, failed=0, skipped=0, failing=[], exit=0, test_s=1)
+
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', fake_exec_argv)
+    monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
+    monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
+    monkeypatch.setattr(gate, 'scripts', fake_scripts)
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+    monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(10, 0, 0)], []))
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'a' * 40 if 'rev-parse' in cmd else '')
+
+    args = SimpleNamespace(**vars(ARGS), cargo=True, scripts=True, benches=False, cargo_filter=None,
+                           pytest_target='scripts/tests', jobs=4, full=False, slow=False)
+    record = gate.gate(ROOT, tmp_path / 'head', args, take_lease=True)
+    assert record['status'] == 'pass'
+    assert record['gate_lease'] == {'slot': 0, 'slots': 3, 'ticket': 101, 'wait_s': 0.0}
+    assert events.index('build:enter:build') < events.index('build:exit:build')
+    assert events.index('build:exit:build') < events.index('cpu-gate:enter')
+    assert events.index('cpu-gate:enter') < events.index('phase-b:nextest-run') < events.index('cpu-gate:exit')
+    assert events.index('cpu-gate:enter') < events.index('phase-b:pytest') < events.index('cpu-gate:exit')
+
+
+@pytest.mark.parametrize('mode', ['cargo', 'benches', 'base'])
+def test_compile_failure_never_acquires_cpu_gate_lease(tmp_path, monkeypatch, mode):
+    """Failed Phase A compiles must release immediately without acquiring cpu-gate or running pytest/base."""
+    monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('compile failure acquired cpu-gate lease'))
+    monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('compile failure ran scripts suite'))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    checked_cmds = []
+
+    def fake_checked(cmd, **k):
+        checked_cmds.append(cmd)
+        return 'a' * 40 if 'rev-parse' in cmd else ''
+
+    monkeypatch.setattr(gate, 'checked', fake_checked)
+
+    def fail_compile(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(log_path).write_text('error[E0308]: mismatched types\n')
+        return 101, 2.0
+
+    monkeypatch.setattr(gate, 'run_logged', fail_compile)
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', lambda locks, command, **k: ['hwlock', *command])
+
+    args = SimpleNamespace(
+        **vars(ARGS),
+        task='fail-phase-a',
+        source=ROOT,
+        cargo=(mode in ('cargo', 'base')),
+        scripts=(mode in ('cargo', 'base')),
+        benches=(mode == 'benches'),
+        cargo_filter=None,
+        pytest_target='scripts/tests',
+        jobs=4,
+        full=False,
+        slow=False,
+        base='HEAD~1' if mode == 'base' else None,
+        take_gate_lease=True,
+    )
+    code = gate.run_gate(args, tmp_path)
+    assert code == 1
+    receipt = json.loads((tmp_path / 'cpu-gate.json').read_text())
+    assert receipt['verdict'] == 'failed'
+    assert receipt.get('gate_lease') is None
+    assert 'base' not in receipt
+    assert not any('worktree' in cmd for cmd in checked_cmds), 'base worktree should not be prepared after head compile failure'
+
+
+def test_base_mode_decouples_build_and_gate_lease_per_side(tmp_path, monkeypatch):
+    """With --base, head and base each complete Phase A (build) before acquiring Phase B (cpu-gate)."""
+    events = []
+
+    def fake_exec_argv(locks, command, **k):
+        return ['fake-hwlock', *command]
+
+    def fake_run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        side = 'base' if 'base-src' in str(cwd) else 'head'
+        if cmd[0] == 'fake-hwlock':
+            events.append(f'{side}:build')
+            Path(log_path).write_text(BUILD_OK)
+            return 0, 1.0
+        events.append(f'{side}:test')
+        Path(log_path).write_text('test result: ok. 2 passed; 0 failed; 0 ignored\n')
+        return 0, 1.0
+
+    @contextlib.contextmanager
+    def fake_gate_lease():
+        events.append('cpu-gate:enter')
+        try:
+            yield {'slot': 0, 'slots': 3, 'ticket': len(events), 'wait_s': 0.0}
+        finally:
+            events.append('cpu-gate:exit')
+
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', fake_exec_argv)
+    monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
+    monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    monkeypatch.setattr(gate, 'test_policy', lambda source, args: {
+        'FULL_TESTS': (), 'LIVE_PLANNERS': (), 'INSTALLED_PLANNERS': (), 'MERGE_INSTALLED_PLANNERS': ()
+    })
+
+    def fake_checked(cmd, **k):
+        if 'worktree' in cmd:
+            (tmp_path / 'base-src/rust').mkdir(parents=True, exist_ok=True)
+            return ''
+        return 'b' * 40 if 'rev-parse' in cmd else ''
+
+    monkeypatch.setattr(gate, 'checked', fake_checked)
+    args = SimpleNamespace(
+        **vars(ARGS), task='base-decouple', source=ROOT, base='HEAD~1',
+        cargo=True, scripts=False, benches=False, cargo_filter=None,
+        pytest_target='scripts/tests', jobs=4, full=False, slow=False, take_gate_lease=True,
+    )
+    assert gate.run_gate(args, tmp_path) == 0
+    assert events == [
+        'head:build', 'cpu-gate:enter', 'head:test', 'cpu-gate:exit',
+        'base:build', 'cpu-gate:enter', 'base:test', 'cpu-gate:exit',
+    ]
+
+
+def test_nextest_phase_b_uses_prebuilt_metadata_and_never_recompiles(tmp_path, monkeypatch):
+    """End-to-end with real cargo-nextest: Phase B runs prebuilt binaries even when src is broken and cargo/rustc are absent."""
+    import platform as _platform
+    import pwd as _pwd
+    nextest_bin = gate.nextest_for(os.environ)
+    if not nextest_bin:
+        real_home = Path(_pwd.getpwuid(os.getuid()).pw_dir)
+        candidate = real_home / 'Developer/cuteafd/peerswarm.state/caches/cargo-home' / _platform.machine() / 'bin/cargo-nextest'
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            nextest_bin = str(candidate)
+    if not nextest_bin:
+        pytest.skip('cargo-nextest not installed on this host')
+    repo = tmp_path / 'mini-repo'
+    rust = repo / 'rust'
+    (rust / 'src').mkdir(parents=True)
+    (rust / '.config').mkdir(parents=True)
+    (rust / '.config/nextest.toml').write_text(
+        '[profile.cpu-gate]\nretries = 0\nfail-fast = false\n'
+        '[profile.cpu-gate.junit]\npath = "junit.xml"\nreport-skipped = "all"\n'
+    )
+    (rust / 'Cargo.toml').write_text('[package]\nname = "mini"\nversion = "0.1.0"\nedition = "2021"\n')
+    (rust / 'src/lib.rs').write_text('#[test]\nfn phase_b_no_rebuild() { assert_eq!(2 + 2, 4); }\n')
+    # Generate Cargo.lock so --locked works offline.
+    subprocess.run(['cargo', 'generate-lockfile'], cwd=rust, check=True, capture_output=True)
+
+    task_root = tmp_path / 'builds/mini-task'
+    task_root.mkdir(parents=True)
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: nextest_bin)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    monkeypatch.setattr(gate, 'test_policy', lambda source, args: {
+        'FULL_TESTS': (), 'LIVE_PLANNERS': (), 'INSTALLED_PLANNERS': (), 'MERGE_INSTALLED_PLANNERS': ()
+    })
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', lambda locks, command, **k: list(command))
+
+    builds = gate.build_folder(task_root)
+    env = {
+        'PATH': os.environ['PATH'],
+        'HOME': os.environ['HOME'],
+        'CUTEAFD_BUILD_ROOT': str(builds),
+        'CARGO_NET_OFFLINE': 'true',
+    }
+    args = SimpleNamespace(
+        cargo_build_timeout=120, cargo_timeout=60, skip_live_planners=True,
+        cargo_jobs=2, cargo_filter='phase_b_no_rebuild', full=False, slow=False, keep=False,
+    )
+    target = task_root / 'target-cpu-gate-plain'
+    target.mkdir()
+    prepared, failure = gate.build_cargo(repo, task_root, args, env, target, task_root / 'cache-run', [])
+    assert failure is None and prepared is not None
+    cargo_meta, bins_meta = prepared['nextest_reuse']
+    assert cargo_meta.is_file() and bins_meta.is_file()
+
+    # Corrupt source AND poison CARGO/RUSTC in Phase B: any recompile attempt would immediately fail!
+    (rust / 'src/lib.rs').write_text('THIS IS NOT VALID RUST SYNTAX {{{{\n')
+    prepared['env']['CARGO'] = '/nonexistent/cargo'
+    prepared['env']['RUSTC'] = '/nonexistent/rustc'
+    result = gate.run_cargo_tests(repo, task_root, args, prepared)
+    assert result['status'] == 'pass' and result['passed'] == 1 and result['failed'] == 0

@@ -3,7 +3,9 @@ from pathlib import Path
 import json
 import shutil
 import tempfile
+import threading
 
+_LOCK = threading.Lock()
 _ROOT = None
 _TEMPLATES = {}
 
@@ -14,8 +16,9 @@ LAUNCHER_SHARED_INPUTS = tuple(json.loads(
 
 def configure(root):
     global _ROOT
-    _ROOT = root
-    _TEMPLATES.clear()
+    with _LOCK:
+        _ROOT = root
+        _TEMPLATES.clear()
 
 
 def _template_dir():
@@ -38,17 +41,23 @@ def copy_input(source, destination):
             staged = destination.parent / shared
             if not staged.exists():
                 copy_input(root / "scripts" / "lib" / shared, staged)
-    if _ROOT is None:
+    with _LOCK:
+        root = _ROOT
+        if root is None:
+            cached = None
+        else:
+            key = source.resolve()
+            cached = _TEMPLATES.get(key)
+            if cached is None:
+                cached = _template_dir() / source.name
+                shutil.copy(source, cached)
+                _TEMPLATES[key] = cached
+    if cached is None:
         return shutil.copy(source, destination)
-    key = source.resolve()
-    if key not in _TEMPLATES:
-        cached = _template_dir() / source.name
-        shutil.copy(source, cached)
-        _TEMPLATES[key] = cached
     # A shared dependency may already have been staged before an explicit copy.
     if destination.exists():
         destination.unlink()
-    destination.hardlink_to(_TEMPLATES[key])
+    destination.hardlink_to(cached)
     return str(destination)
 
 
@@ -196,13 +205,18 @@ def copy_tree(source, destination, **kwargs):
     Source registries, launch scripts and verifier are edited by capture tests,
     so those use real copies. All other files are read-only inputs.
     """
-    if _ROOT is None:
+    with _LOCK:
+        if _ROOT is None:
+            cached = None
+        else:
+            key = ('tree', Path(source).resolve())
+            cached = _TEMPLATES.get(key)
+            if cached is None:
+                cached = _template_dir() / "tree"
+                shutil.copytree(source, cached, **kwargs)
+                _TEMPLATES[key] = cached
+    if cached is None:
         return shutil.copytree(source, destination, **kwargs)
-    key = ('tree', Path(source).resolve())
-    if key not in _TEMPLATES:
-        cached = _template_dir() / "tree"
-        shutil.copytree(source, cached, **kwargs)
-        _TEMPLATES[key] = cached
 
     def clone(src, dst):
         path = Path(src)
@@ -211,7 +225,7 @@ def copy_tree(source, destination, **kwargs):
         Path(dst).hardlink_to(src)
         return dst
 
-    return shutil.copytree(_TEMPLATES[key], destination, symlinks=True, copy_function=clone)
+    return shutil.copytree(cached, destination, symlinks=True, copy_function=clone)
 
 
 FAKE_GPU_UUIDS = tuple(f"GPU-{d * 8}-{d * 4}-{d * 4}-{d * 4}-{d * 12}" for d in "0123")

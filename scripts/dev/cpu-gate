@@ -50,8 +50,11 @@ recording each bench's medians. Everything lives under
 directories guarded by a non-blocking per-target flock, falling back to -{run_id} overflow only
 on concurrent contention for the same task+mode), per-invocation TMPDIR (tmp/run-<run_id>/) and
 pytest's basetemp. Submodules are initialized at their pinned commits first.
-Compiling (cargo test --no-run) holds a build slot (scripts/build/build-slot.sh,
-slot 0 is build.lock); running the tests holds none. Each suite has its own
+Compiling (cargo test --no-run) runs in Phase A holding ONLY a PeerSwarm build slot
+(no cpu-gate lease); failed compiles exit cleanly without ever acquiring cpu-gate.
+Phase B acquires ONLY the cpu-gate lease (no build slot) and runs the already-compiled
+test binaries (via cargo-nextest --cargo-metadata/--binaries-metadata when nextest is
+installed, preventing any Phase B rebuild) alongside pytest. Each suite has its own
 timeout. The python is always <cache root>/gate-venv, verified against
 scripts/dev/gate-requirements.txt. The gate stops when it is missing or does not
 match, and never installs anything.
@@ -178,7 +181,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import fcntl
 import importlib.util
@@ -486,9 +489,11 @@ def checked_identity():
     return BUILD_FOLDERS[str(BUILDS)][1]
 
 
-def run_cargo(cmd, log_path, env, root, cwd, timeout):
+def run_cargo(cmd, log_path, env, root, cwd, timeout, *, stderr_path=None):
     """run_logged for a Cargo command that can compile: the build folder is checked again first."""
     build_folder(root, env)
+    if stderr_path is not None:
+        return run_logged(cmd, log_path, env, cwd, timeout, stderr_path=stderr_path)
     return run_logged(cmd, log_path, env, cwd, timeout)
 
 
@@ -584,14 +589,24 @@ def pin_changes(source):
     return sorted(moved)
 
 
-def run_logged(cmd, log_path, env, cwd, timeout):
+def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
     started = time.monotonic()
-    with privacy.create_private(log_path) as output:
+    with ExitStack() as stack:
+        output = stack.enter_context(privacy.create_private(log_path))
+        err_output = stack.enter_context(privacy.create_private(stderr_path)) if stderr_path is not None else None
+        status_stream = err_output if err_output is not None else output
         if STOPPING.is_set():
-            output.write('cpu-gate: terminated before start\n')
+            status_stream.write('cpu-gate: terminated before start\n')
             return 130, 0.0
         # Own session: an interrupt or timeout stops the whole tree (rustc, test binaries, xdist workers).
-        process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=output,
+            stderr=err_output if err_output is not None else subprocess.STDOUT,
+            start_new_session=True,
+        )
         with CHILDREN_LOCK:
             CHILDREN.add(process)
         try:
@@ -599,7 +614,7 @@ def run_logged(cmd, log_path, env, cwd, timeout):
         except subprocess.TimeoutExpired:
             stop_tree(process)
             code = 124
-            output.write(f'\ncpu-gate: timed out after {timeout} s\n')
+            status_stream.write(f'\ncpu-gate: timed out after {timeout} s\n')
         finally:
             stop_tree(process)
             with CHILDREN_LOCK:
@@ -1907,6 +1922,205 @@ def fetch_dependencies(source, root, args, env):
     return f'dependency fetch failed (exit {code}; private log {path})' if code else None
 
 
+def prepare_nextest_reuse(source, root, args, env, nextest):
+    """Export nextest cargo/binaries metadata in Phase A so Phase B never invokes cargo/rustc."""
+    logs = private_logs(root)
+    cargo_meta = logs / 'nextest-cargo-metadata.json'
+    cargo_meta_err = logs / 'nextest-cargo-metadata.stderr.log'
+    code, meta_s = run_cargo(
+        ['nice', '-n', '19', 'cargo', 'metadata', '--format-version', '1', '--locked'],
+        cargo_meta, env, root, source / 'rust', args.cargo_timeout, stderr_path=cargo_meta_err,
+    )
+    if code:
+        return dict(error=f'nextest cargo metadata failed (exit {code}; private log {cargo_meta_err})',
+                    nextest_meta_s=round(meta_s))
+    try:
+        parsed = json.loads(cargo_meta.read_text(errors='replace'))
+        if not isinstance(parsed, dict):
+            raise ValueError('expected JSON object')
+    except (OSError, ValueError):
+        return dict(error=f'nextest cargo metadata invalid JSON (private log {cargo_meta_err})',
+                    nextest_meta_s=round(meta_s))
+    bins_meta = logs / 'nextest-binaries-metadata.json'
+    bins_meta_err = logs / 'nextest-binaries-metadata.stderr.log'
+    code, bins_s = run_cargo(
+        ['nice', '-n', '19', nextest, 'nextest', 'list', '--workspace', '--locked',
+         '--list-type', 'binaries-only', '--message-format', 'json'],
+        bins_meta, env, root, source / 'rust', args.cargo_build_timeout, stderr_path=bins_meta_err,
+    )
+    if code:
+        return dict(error=f'nextest binaries metadata failed (exit {code}; private log {bins_meta_err})',
+                    nextest_meta_s=round(meta_s + bins_s))
+    try:
+        parsed = json.loads(bins_meta.read_text(errors='replace'))
+        if not isinstance(parsed, dict):
+            raise ValueError('expected JSON object')
+    except (OSError, ValueError):
+        return dict(error=f'nextest binaries metadata invalid JSON (private log {bins_meta_err})',
+                    nextest_meta_s=round(meta_s + bins_s))
+    return dict(cargo_metadata=cargo_meta, binaries_metadata=bins_meta, nextest_meta_s=round(meta_s + bins_s))
+
+
+def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease):
+    """Phase A: compile Cargo tests holding ONLY --locks build (never cpu-gate), validate inventory & nextest reuse."""
+    assert_build_filesystem(target)
+    env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
+           'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
+    env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
+                   str(cuteafd_paths.builds_root(source, lookup_env(env)) / 'placement-inputs/current/share/PROGRAMS.json'))
+    placement = getattr(args, 'placement_inputs', None)
+    log('cargo: compiling tests (build slot held while compiling; no cpu-gate lease)')
+    build_log = private_logs(root) / 'cargo-build.log'
+    code, build_s = run_logged(
+        HWLOCK.exec_argv(
+            ['build'],
+            privacy.keep_only(sys.executable, env, [
+                'cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+                checked_identity()),
+            nice=19,
+            owner='cpu-gate-cargo',
+        ),
+        build_log,
+        lock_env(env),
+        source / 'rust',
+        args.cargo_build_timeout,
+    )
+    complete = cargo_build_succeeded(build_log)
+    result = dict(suite='cargo', build_exit=code, build_complete=complete, build_s=round(build_s), build_log=str(build_log),
+                  compiler_cache=compiler_cache_receipt(env, target, cache_run),
+                  scrubbed_env=scrubbed_lease, deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
+                  **({'placement_inputs': placement} if placement is not None else {}))
+    if code or not complete:
+        return None, {**result, 'status': 'failed', 'error': f'compile failed: {compile_failure(build_log, code)}'}
+    try:
+        policy = test_policy(source, args)
+    except (OSError, ValueError, SyntaxError, KeyError):
+        return None, {**result, 'status': 'failed', 'error': 'cannot read checkout test policy'}
+    if not getattr(args, 'cargo_filter', None):
+        result.update(validate_full_test_ids(source, root, args, env))
+    if 'error' in result:
+        return None, {**result, 'status': 'failed'}
+    nextest = nextest_for(env)
+    nextest_reuse = None
+    if nextest:
+        reuse = prepare_nextest_reuse(source, root, args, env, nextest)
+        if 'error' in reuse:
+            return None, {**result, 'status': 'failed', 'error': reuse['error']}
+        nextest_reuse = (reuse['cargo_metadata'], reuse['binaries_metadata'])
+    return dict(env=env, result=result, policy=policy, nextest=nextest, nextest_reuse=nextest_reuse), None
+
+
+def run_cargo_tests(source, root, args, prepared):
+    """Phase B: run already-compiled Cargo tests holding ONLY cpu-gate (never --locks build)."""
+    env = dict(prepared['env'])
+    result = dict(prepared['result'])
+    policy = prepared['policy']
+    nextest = prepared['nextest']
+    nextest_reuse = prepared['nextest_reuse']
+    full = getattr(args, 'full', False)
+    test_filter = getattr(args, 'cargo_filter', None)
+    # Installed launcher checks import the same pytest helpers as the script suite.
+    # spark_topology.rs otherwise looks for a Python under its own cache root.
+    env['CUTEAFD_TEST_PYTHON'] = str(python_for(source))
+    if not args.skip_live_planners:
+        env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
+                       env.get('HF_HOME') or str(Path(env.get('HOME', str(Path.home()))) / '.cache/huggingface'))
+    skipped_full = [] if full else list(policy['FULL_TESTS'])
+    skipped_live = [name for key in ('LIVE_PLANNERS', 'INSTALLED_PLANNERS', 'MERGE_INSTALLED_PLANNERS') for name in policy[key]] if args.skip_live_planners else []
+    skipped = list(dict.fromkeys(skipped_full + skipped_live))
+    skips = [flag for name in skipped for flag in ('--skip', name)]
+    test_args = ['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--no-fail-fast', '--', *skips]
+    if test_filter:
+        test_args.insert(test_args.index('--'), test_filter)
+    if skips and not test_filter:
+        test_args.append('--exact')
+    # nextest's store is workspace-relative, independent of CARGO_TARGET_DIR.
+    profile_name = 'cpu-gate-full' if full else 'cpu-gate'
+    report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
+    if nextest:
+        # In this run's own folder, like the report: two runs of one task never share it.
+        config = private_logs(root) / 'nextest.toml'
+        profile = source / 'rust/.config/nextest.toml'
+        if not profile.is_file():  # --base may predate nextest support.
+            profile = REPO / 'rust/.config/nextest.toml'
+        profile_text = profile.read_text()
+        if full and '[profile.cpu-gate-full]' not in profile_text:
+            full_profile = (REPO / 'rust/.config/nextest.toml').read_text().split('[profile.cpu-gate-full]', 1)[1]
+            profile_text += '\n[profile.cpu-gate-full]' + full_profile
+        config.write_text('[store]\ndir = ' + json.dumps(str(private_logs(root) / 'nextest')) + '\n' + profile_text)
+        cargo_meta, binaries_meta = nextest_reuse
+        test_args = ['nice', '-n', '19', nextest, 'nextest', 'run',
+                     '--cargo-metadata', str(cargo_meta), '--binaries-metadata', str(binaries_meta),
+                     '--config-file', str(config), '--profile', profile_name, '--no-fail-fast', '--test-threads',
+                     env['RUST_TEST_THREADS']]
+        expressions = [f'not test(={name})' for name in skipped]
+        if test_filter:
+            expressions.append(f'test({test_filter})')
+        if expressions:
+            test_args += ['-E', ' & '.join(expressions)]
+    if nextest:
+        report.unlink(missing_ok=True)
+    log(f"cargo: running tests ({'nextest' if nextest else 'cargo test'}, {env['RUST_TEST_THREADS']} workers, no build slot)")
+    test_log = private_logs(root) / 'cargo-test.log'
+    code, test_s = run_cargo(test_args, test_log, env, root, source / 'rust', args.cargo_timeout)
+    text = test_log.read_text(errors='replace')
+    totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
+    certain = nextest or cargo_summaries_complete(text, totals)
+    if nextest:
+        if report.is_file():
+            report.chmod(0o600)  # nextest made it with the normal umask, inside our 0700 directory
+        totals, nextest_ids = parse_nextest(report)
+        if not sum(t[0] + t[1] for t in totals):
+            code = code or 1  # Passing doctests cannot mask an empty/missing nextest run.
+            certain = False
+    passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
+    ids = nextest_ids if nextest else sorted(set(CARGO_FAIL.findall(text)))
+    if nextest and code != 124 and not test_filter:
+        doc_log = private_logs(root) / 'cargo-doc.log'
+        doc_code, doc_s = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--doc'],
+                                   doc_log, env, root, source / 'rust', args.cargo_timeout)
+        doc_text = doc_log.read_text(errors='replace')
+        doc_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(doc_text)]
+        certain = certain and cargo_summaries_complete(doc_text, doc_totals) and doc_code != 124
+        passed += sum(t[0] for t in doc_totals)
+        failed += sum(t[1] for t in doc_totals)
+        ignored += sum(t[2] for t in doc_totals)
+        ids = sorted(set(ids + CARGO_FAIL.findall(doc_text)))
+        totals.extend(doc_totals)
+        code = code or doc_code
+        test_s += doc_s
+    if getattr(args, 'slow', False):
+        for crate, name in SLOW_TESTS:
+            slow_log = private_logs(root) / f'slow-{name.replace("::", "-")}.log'
+            slow_code, seconds = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--locked', '-p', crate,
+                                            name, '--', '--ignored'], slow_log, env, root, source / 'rust', args.cargo_timeout)
+            slow_text = slow_log.read_text(errors='replace')
+            slow_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(slow_text)]
+            certain = certain and cargo_summaries_complete(slow_text, slow_totals) and slow_code != 124
+            passed += sum(t[0] for t in slow_totals)
+            ignored = max(0, ignored - min(1, sum(t[0] + t[1] for t in slow_totals)))
+            failed += sum(t[1] for t in slow_totals)
+            ids = sorted(set(ids + CARGO_FAIL.findall(slow_text)))
+            code = code or slow_code or (0 if sum(t[0] + t[1] for t in slow_totals) == 1 else 1)
+            test_s += seconds
+    result.update(exit=code, test_s=round(test_s), log=str(test_log), passed=passed, failed=failed, ignored=ignored,
+                  binaries=len(totals), failing=ids, full=full, ids_certain=bool(certain) if code or failed or ids else True,
+                  skipped_full_tests=skipped_full, skipped_live_planners=skipped_live)
+    if code == 124:
+        result.update(status='failed', error=f'timed out after {args.cargo_timeout} s')
+    elif passed == 0:
+        result.update(status='failed', error='no test summaries parsed (nothing ran?)')
+    elif failed or ids or code:
+        result.update(status='failed', error=f'{failed} failed' + ('' if failed or ids else f' (exit {code}, no failing ids parsed)'))
+    else:
+        result['status'] = 'pass'
+    if result['status'] == 'failed' and set(ids).intersection(INSTALLED_INPUT_TESTS):
+        reasons = [code for code, pattern in PLACEMENT_INPUT_REASONS if pattern.search(text)]
+        if reasons:
+            result['error'] += '; placement inputs: ' + ', '.join(reasons)
+    return result
+
+
 def cargo(source, root, args, env):
     env, scrubbed_lease = scrub_lease_env(env)  # before anything can run project code
     run_id = uuid.uuid4().hex[:12]
@@ -1915,144 +2129,13 @@ def cargo(source, root, args, env):
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     build_folder(root, env)
     with acquire_target_dir(root, 'target-cpu-gate', mode, run_id, keep=getattr(args, 'keep', False)) as target:
-        assert_build_filesystem(target)
-        env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
-               'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
-        env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
-                       str(cuteafd_paths.builds_root(source, lookup_env(env)) / 'placement-inputs/current/share/PROGRAMS.json'))
-        placement = getattr(args, 'placement_inputs', None)
-        log('cargo: compiling tests (build slot held while compiling)')
-        build_log = private_logs(root) / 'cargo-build.log'
-        code, build_s = run_logged(
-            HWLOCK.exec_argv(
-                ['build'],
-                privacy.keep_only(sys.executable, env, [
-                    'cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics'],
-                    checked_identity()),
-                nice=19,
-                owner='cpu-gate-cargo',
-            ),
-            build_log,
-            lock_env(env),
-            source / 'rust',
-            args.cargo_build_timeout,
-        )
-        complete = cargo_build_succeeded(build_log)
-        result = dict(suite='cargo', build_exit=code, build_complete=complete, build_s=round(build_s), build_log=str(build_log),
-                      compiler_cache=compiler_cache_receipt(env, target, cache_run),
-                      scrubbed_env=scrubbed_lease, deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
-                      **({'placement_inputs': placement} if placement is not None else {}))
-        if code or not complete:
-            return {**result, 'status': 'failed', 'error': f'compile failed: {compile_failure(build_log, code)}'}
-        try:
-            policy = test_policy(source, args)
-        except (OSError, ValueError, SyntaxError, KeyError):
-            return {**result, 'status': 'failed', 'error': 'cannot read checkout test policy'}
-        if not getattr(args, 'cargo_filter', None):
-            result.update(validate_full_test_ids(source, root, args, env))
-        if 'error' in result:
-            return {**result, 'status': 'failed'}
-        full = getattr(args, 'full', False)
-        test_filter = getattr(args, 'cargo_filter', None)
-        # Installed launcher checks import the same pytest helpers as the script suite.
-        # spark_topology.rs otherwise looks for a Python under its own cache root.
-        env['CUTEAFD_TEST_PYTHON'] = str(python_for(source))
-        if not args.skip_live_planners:
-            env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
-                           env.get('HF_HOME') or str(Path(env.get('HOME', str(Path.home()))) / '.cache/huggingface'))
-        skipped_full = [] if full else list(policy['FULL_TESTS'])
-        skipped_live = [name for key in ('LIVE_PLANNERS', 'INSTALLED_PLANNERS', 'MERGE_INSTALLED_PLANNERS') for name in policy[key]] if args.skip_live_planners else []
-        skipped = list(dict.fromkeys(skipped_full + skipped_live))
-        skips = [flag for name in skipped for flag in ('--skip', name)]
-        test_args = ['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--no-fail-fast', '--', *skips]
-        if test_filter:
-            test_args.insert(test_args.index('--'), test_filter)
-        if skips and not test_filter:
-            test_args.append('--exact')
-        nextest = nextest_for(env)
-        # nextest's store is workspace-relative, independent of CARGO_TARGET_DIR.
-        profile_name = 'cpu-gate-full' if full else 'cpu-gate'
-        report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
-        if nextest:
-            # In this run's own folder, like the report: two runs of one task never share it.
-            config = private_logs(root) / 'nextest.toml'
-            profile = source / 'rust/.config/nextest.toml'
-            if not profile.is_file():  # --base may predate nextest support.
-                profile = REPO / 'rust/.config/nextest.toml'
-            profile_text = profile.read_text()
-            if full and '[profile.cpu-gate-full]' not in profile_text:
-                full_profile = (REPO / 'rust/.config/nextest.toml').read_text().split('[profile.cpu-gate-full]', 1)[1]
-                profile_text += '\n[profile.cpu-gate-full]' + full_profile
-            config.write_text('[store]\ndir = ' + json.dumps(str(private_logs(root) / 'nextest')) + '\n' + profile_text)
-            test_args = ['nice', '-n', '19', nextest, 'nextest', 'run', '--workspace', '--locked',
-                         '--config-file', str(config), '--profile', profile_name, '--no-fail-fast', '--test-threads',
-                         env['RUST_TEST_THREADS']]
-            expressions = [f'not test(={name})' for name in skipped]
-            if test_filter:
-                expressions.append(f'test({test_filter})')
-            if expressions:
-                test_args += ['-E', ' & '.join(expressions)]
-        if nextest:
-            report.unlink(missing_ok=True)
-        log(f"cargo: running tests ({'nextest' if nextest else 'cargo test'}, {env['RUST_TEST_THREADS']} workers, no build slot)")
-        test_log = private_logs(root) / 'cargo-test.log'
-        code, test_s = run_cargo(test_args, test_log, env, root, source / 'rust', args.cargo_timeout)
-        text = test_log.read_text(errors='replace')
-        totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
-        certain = nextest or cargo_summaries_complete(text, totals)
-        if nextest:
-            if report.is_file():
-                report.chmod(0o600)  # nextest made it with the normal umask, inside our 0700 directory
-            totals, nextest_ids = parse_nextest(report)
-            if not sum(t[0] + t[1] for t in totals):
-                code = code or 1  # Passing doctests cannot mask an empty/missing nextest run.
-                certain = False
-        passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
-        ids = nextest_ids if nextest else sorted(set(CARGO_FAIL.findall(text)))
-        if nextest and code != 124 and not test_filter:
-            doc_log = private_logs(root) / 'cargo-doc.log'
-            doc_code, doc_s = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--doc'],
-                                       doc_log, env, root, source / 'rust', args.cargo_timeout)
-            doc_text = doc_log.read_text(errors='replace')
-            doc_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(doc_text)]
-            certain = certain and cargo_summaries_complete(doc_text, doc_totals) and doc_code != 124
-            passed += sum(t[0] for t in doc_totals)
-            failed += sum(t[1] for t in doc_totals)
-            ignored += sum(t[2] for t in doc_totals)
-            ids = sorted(set(ids + CARGO_FAIL.findall(doc_text)))
-            totals.extend(doc_totals)
-            code = code or doc_code
-            test_s += doc_s
-        if getattr(args, 'slow', False):
-            for crate, name in SLOW_TESTS:
-                slow_log = private_logs(root) / f'slow-{name.replace("::", "-")}.log'
-                slow_code, seconds = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--locked', '-p', crate,
-                                                name, '--', '--ignored'], slow_log, env, root, source / 'rust', args.cargo_timeout)
-                slow_text = slow_log.read_text(errors='replace')
-                slow_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(slow_text)]
-                certain = certain and cargo_summaries_complete(slow_text, slow_totals) and slow_code != 124
-                passed += sum(t[0] for t in slow_totals)
-                ignored = max(0, ignored - min(1, sum(t[0] + t[1] for t in slow_totals)))
-                failed += sum(t[1] for t in slow_totals)
-                ids = sorted(set(ids + CARGO_FAIL.findall(slow_text)))
-                code = code or slow_code or (0 if sum(t[0] + t[1] for t in slow_totals) == 1 else 1)
-                test_s += seconds
-        result.update(exit=code, test_s=round(test_s), log=str(test_log), passed=passed, failed=failed, ignored=ignored,
-                      binaries=len(totals), failing=ids, full=full, ids_certain=bool(certain) if code or failed or ids else True,
-                      skipped_full_tests=skipped_full, skipped_live_planners=skipped_live)
-        if code == 124:
-            result.update(status='failed', error=f'timed out after {args.cargo_timeout} s')
-        elif passed == 0:
-            result.update(status='failed', error='no test summaries parsed (nothing ran?)')
-        elif failed or ids or code:
-            result.update(status='failed', error=f'{failed} failed' + ('' if failed or ids else f' (exit {code}, no failing ids parsed)'))
-        else:
-            result['status'] = 'pass'
-        if result['status'] == 'failed' and set(ids).intersection(INSTALLED_INPUT_TESTS):
-            reasons = [code for code, pattern in PLACEMENT_INPUT_REASONS if pattern.search(text)]
-            if reasons:
-                result['error'] += '; placement inputs: ' + ', '.join(reasons)
-        return result
+        prepared, failure = build_cargo(source, root, args, env, target, cache_run, scrubbed_lease)
+        if failure is not None:
+            return failure
+        return run_cargo_tests(source, root, args, prepared)
+
+
+_DEFAULT_CARGO = cargo
 
 
 def parse_nextest(report):
@@ -2073,6 +2156,84 @@ def parse_nextest(report):
     return totals, sorted(set(ids))
 
 
+def build_benches(source, root, args, env, target, cache_run, scrubbed_lease):
+    """Phase A: compile release benches holding ONLY --locks build (never cpu-gate)."""
+    assert_build_filesystem(target)
+    env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16))}
+    result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
+    build_s = 0.
+    compiled = []
+    for crate, test, test_target, test_name, bounds in BENCHES:
+        build_folder(root, env)
+        log(f'benches: compiling {crate}/{test} (release, build slot held while compiling; no cpu-gate lease)')
+        build_log = private_logs(root) / f'bench-{test}-build.log'
+        code, seconds = run_logged(
+            HWLOCK.exec_argv(
+                ['build'],
+                privacy.keep_only(sys.executable, env, [
+                    'cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, '--no-run',
+                    '--message-format=json-render-diagnostics'], checked_identity()),
+                nice=19,
+                owner='cpu-gate-bench',
+            ),
+            build_log,
+            lock_env(env),
+            source / 'rust',
+            args.cargo_build_timeout,
+        )
+        build_s += seconds
+        if code or not cargo_build_succeeded(build_log):
+            result['failed'] += 1
+            result['failing'].append(test)
+            result.setdefault('errors', []).append(f'{test}: compile failed: {compile_failure(build_log, code)}')
+            continue
+        compiled.append((crate, test, test_target, test_name, bounds))
+    if not compiled:
+        result.update(compiler_cache=compiler_cache_receipt(env, target, cache_run),
+                      build_s=round(build_s), test_s=0, bounds={t: b for _, t, _, _, b in BENCHES},
+                      build_exit=1, build_complete=False,
+                      status='failed', error='; '.join(result.get('errors', [])))
+        return None, result
+    return dict(env=env, target=target, cache_run=cache_run, result=result, build_s=build_s, compiled=compiled), None
+
+
+def run_benches_tests(source, root, args, prepared):
+    """Phase B: run already-compiled release benches holding ONLY cpu-gate (never --locks build)."""
+    env = prepared['env']
+    target = prepared['target']
+    cache_run = prepared['cache_run']
+    result = dict(prepared['result'])
+    build_s = prepared['build_s']
+    test_s = 0.
+    for crate, test, test_target, test_name, bounds in prepared['compiled']:
+        test_log = private_logs(root) / f'bench-{test}.log'
+        test_env = {**env, **bounds}
+        code, seconds = run_cargo(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
+                                   '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env, root,
+                                  source / 'rust', args.cargo_timeout)
+        test_s += seconds
+        text = test_log.read_text(errors='replace')
+        totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
+        ran = sum(t[0] + t[1] for t in totals)
+        medians = BENCH_MEDIANS.findall(text)
+        if medians:
+            result['medians'][test] = {name: float(value) for name, value in BENCH_VALUE.findall(medians[-1])}
+        result['logs'].append(str(test_log))
+        if code == 0 and ran > 0 and not any(t[1] for t in totals):
+            result['passed'] += 1
+        else:
+            result['failed'] += 1
+            result['failing'].append(test)
+            result.setdefault('errors', []).append(f'{test}: ' + ('timed out' if code == 124 else 'did not run' if not ran
+                                                                 else f'bound exceeded or failed (exit {code})'))
+    result.update(compiler_cache=compiler_cache_receipt(env, target, cache_run),
+                  build_s=round(build_s), test_s=round(test_s), bounds={t: b for _, t, _, _, b in BENCHES},
+                  status='pass' if result['passed'] == len(BENCHES) else 'failed')
+    if result['status'] == 'failed':
+        result['error'] = '; '.join(result.get('errors', []))
+    return result
+
+
 def benches(source, root, args, env):
     """Release-mode bound checks: each bench passes only when its test ran and passed."""
     env, scrubbed_lease = scrub_lease_env(env)
@@ -2082,60 +2243,13 @@ def benches(source, root, args, env):
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     build_folder(root, env)
     with acquire_target_dir(root, 'target-cpu-gate-release', mode, run_id, keep=getattr(args, 'keep', False)) as target:
-        assert_build_filesystem(target)
-        env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16))}
-        result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
-        build_s = test_s = 0.
-        for crate, test, test_target, test_name, bounds in BENCHES:
-            build_folder(root, env)
-            log(f'benches: compiling {crate}/{test} (release, build slot held while compiling)')
-            build_log = private_logs(root) / f'bench-{test}-build.log'
-            code, seconds = run_logged(
-                HWLOCK.exec_argv(
-                    ['build'],
-                    privacy.keep_only(sys.executable, env, [
-                        'cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, '--no-run',
-                        '--message-format=json-render-diagnostics'], checked_identity()),
-                    nice=19,
-                    owner='cpu-gate-bench',
-                ),
-                build_log,
-                lock_env(env),
-                source / 'rust',
-                args.cargo_build_timeout,
-            )
-            build_s += seconds
-            if code or not cargo_build_succeeded(build_log):
-                result['failed'] += 1
-                result['failing'].append(test)
-                result.setdefault('errors', []).append(f'{test}: compile failed: {compile_failure(build_log, code)}')
-                continue
-            test_log = private_logs(root) / f'bench-{test}.log'
-            test_env = {**env, **bounds}
-            code, seconds = run_cargo(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
-                                       '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env, root,
-                                      source / 'rust', args.cargo_timeout)
-            test_s += seconds
-            text = test_log.read_text(errors='replace')
-            totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
-            ran = sum(t[0] + t[1] for t in totals)
-            medians = BENCH_MEDIANS.findall(text)
-            if medians:
-                result['medians'][test] = {name: float(value) for name, value in BENCH_VALUE.findall(medians[-1])}
-            result['logs'].append(str(test_log))
-            if code == 0 and ran > 0 and not any(t[1] for t in totals):
-                result['passed'] += 1
-            else:
-                result['failed'] += 1
-                result['failing'].append(test)
-                result.setdefault('errors', []).append(f'{test}: ' + ('timed out' if code == 124 else 'did not run' if not ran
-                                                                     else f'bound exceeded or failed (exit {code})'))
-        result.update(compiler_cache=compiler_cache_receipt(env, target, cache_run),
-                      build_s=round(build_s), test_s=round(test_s), bounds={t: b for _, t, _, _, b in BENCHES},
-                      status='pass' if result['passed'] == len(BENCHES) else 'failed')
-        if result['status'] == 'failed':
-            result['error'] = '; '.join(result.get('errors', []))
-        return result
+        prepared, failure = build_benches(source, root, args, env, target, cache_run, scrubbed_lease)
+        if failure is not None:
+            return failure
+        return run_benches_tests(source, root, args, prepared)
+
+
+_DEFAULT_BENCHES = benches
 
 
 def script_tools(path):
@@ -2259,15 +2373,15 @@ def scripts(source, root, args, env):
     return result
 
 
-def gate(source, root, args, owned=False):
+def gate(source, root, args, owned=False, take_lease=False):
     if args.scripts or args.cargo:
         python_for(source)
     builds = build_folder(root)
     with acquire_scratch_dir(root, uuid.uuid4().hex[:12], keep=getattr(args, 'keep', False)) as run_tmp:
-        return _gate_body(source, root, args, owned, builds, run_tmp)
+        return _gate_body(source, root, args, owned, builds, run_tmp, take_lease=take_lease)
 
 
-def _gate_body(source, root, args, owned, builds, run_tmp):
+def _gate_body(source, root, args, owned, builds, run_tmp, take_lease=False):
     prepare(source, root, owned)
     # Record the gated commit before running: a checkout that moves during the
     # gate would otherwise be credited with tests that ran against older source.
@@ -2284,34 +2398,86 @@ def _gate_body(source, root, args, owned, builds, run_tmp):
            'CARGO_HOME': fetch_env['CARGO_HOME'], 'CARGO_NET_OFFLINE': 'true',
            'CUTEAFD_BUILD_ROOT': str(builds)}
     script_env = {**child_env(), **own, **privacy.NO_LOGINS}
-    held = sorted(name for name in privacy.LOCK_NAMES if name in os.environ)
+    held = set(name for name in privacy.LOCK_NAMES if name in os.environ)
     placement, error = placement_inputs(source, env, args)
     args.placement_inputs = placement
     if error:
         log(f'placement inputs: {error}')
         return dict(source=str(source), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
-                    placement_inputs=placement, status='failed',
+                    placement_inputs=placement, gate_lease=None, phase_a_failed=True, status='failed',
                     suites=[dict(suite='cargo', status='failed', error=f'placement inputs: {error}',
                                  passed=0, failed=0, failing=[], placement_inputs=placement)])
     env = apply_placement_inputs(env, placement)
     error = fetch_dependencies(source, root, args, fetch_env) if args.cargo or args.benches else None
     if error:
         return dict(source=str(source), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
-                    placement_inputs=placement, status='failed', private_logs=str(private_logs(root)),
+                    placement_inputs=placement, gate_lease=None, phase_a_failed=True, status='failed',
+                    private_logs=str(private_logs(root)),
                     suites=[dict(suite='cargo' if args.cargo else 'benches', status='failed', error=error,
                                  passed=0, failed=0, failing=[])])
     scrubbed_env = []
-    requested = [fn for enabled, fn in ((args.cargo, cargo), (args.scripts, scripts),
-                                         (args.benches, benches)) if enabled]
-    # Cargo and its release benches share compiler resources; only pytest overlaps them.
-    def rust_suites():
-        return [fn(source, root, args, env) for fn in requested if fn is not scripts]
-    with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
-        rust = pool.submit(rust_suites)
-        python = pool.submit(scripts, source, root, args, script_env) if args.scripts else None
-        suites = rust.result()
-        if python is not None:
-            suites.append(python.result())
+    # Phase A: build Rust targets holding ONLY --locks build (never cpu-gate).
+    # Keep per-task target dir flocks open across Phase A -> Phase B so no sibling run
+    # can overwrite compiled binaries while this run waits for a cpu-gate slot.
+    use_two_phase_cargo = args.cargo and cargo is _DEFAULT_CARGO
+    use_two_phase_benches = args.benches and benches is _DEFAULT_BENCHES
+    lease = None
+    with ExitStack() as stack:
+        cargo_prepared = None
+        benches_prepared = None
+        phase_a_failures = []
+        if use_two_phase_cargo:
+            c_env, c_scrubbed = scrub_lease_env(env)
+            c_run_id = uuid.uuid4().hex[:12]
+            c_cache_run = root / 'compiler-cache-runs' / c_run_id
+            c_env = compiler_cache_env(source, c_cache_run, c_env)
+            c_mode = 'kache' if c_env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
+            build_folder(root, c_env)
+            c_target = stack.enter_context(
+                acquire_target_dir(root, 'target-cpu-gate', c_mode, c_run_id, keep=getattr(args, 'keep', False))
+            )
+            cargo_prepared, c_failure = build_cargo(source, root, args, c_env, c_target, c_cache_run, c_scrubbed)
+            if c_failure is not None:
+                phase_a_failures.append(c_failure)
+        if use_two_phase_benches and not phase_a_failures:
+            b_env, b_scrubbed = scrub_lease_env(env)
+            b_run_id = uuid.uuid4().hex[:12]
+            b_cache_run = root / 'compiler-cache-runs' / b_run_id
+            b_env = compiler_cache_env(source, b_cache_run, b_env)
+            b_mode = 'kache' if b_env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
+            build_folder(root, b_env)
+            b_target = stack.enter_context(
+                acquire_target_dir(root, 'target-cpu-gate-release', b_mode, b_run_id, keep=getattr(args, 'keep', False))
+            )
+            benches_prepared, b_failure = build_benches(source, root, args, b_env, b_target, b_cache_run, b_scrubbed)
+            if b_failure is not None:
+                phase_a_failures.append(b_failure)
+
+        if phase_a_failures:
+            # Compile failed in Phase A: exit cleanly without ever acquiring a cpu-gate lease.
+            suites = phase_a_failures
+        else:
+            # Phase B: acquire ONLY cpu-gate (no build lease held) and run prebuilt tests + pytest.
+            with gate_lease() if take_lease else nullcontext(None) as acquired_lease:
+                lease = acquired_lease
+                held.update(name for name in privacy.LOCK_NAMES if name in os.environ)
+
+                def rust_suites():
+                    out = []
+                    if args.cargo:
+                        out.append(run_cargo_tests(source, root, args, cargo_prepared)
+                                   if use_two_phase_cargo else cargo(source, root, args, env))
+                    if args.benches:
+                        out.append(run_benches_tests(source, root, args, benches_prepared)
+                                   if use_two_phase_benches else benches(source, root, args, env))
+                    return out
+
+                with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
+                    rust = pool.submit(rust_suites) if (args.cargo or args.benches) else None
+                    python = pool.submit(scripts, source, root, args, script_env) if args.scripts else None
+                    suites = rust.result() if rust is not None else []
+                    if python is not None:
+                        suites.append(python.result())
     for suite in suites:
         suite['scrubbed_env'] = listed({*suite.get('scrubbed_env', []), *scrubbed_env, *held})
     suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
@@ -2320,8 +2486,9 @@ def _gate_body(source, root, args, owned, builds, run_tmp):
     dirty = bool(checked(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).strip())
     passed = suites and all(s['status'] == 'pass' for s in suites) and not moved
     return dict(source=str(source), head=head, dirty=dirty, moved=moved, suites=suites, scratch=scratch,
-                scrubbed_env=scrubbed_env, placement_inputs=placement, private_logs=str(private_logs(root)),
-                status='pass' if passed else 'failed')
+                scrubbed_env=scrubbed_env, placement_inputs=placement, gate_lease=lease,
+                phase_a_failed=bool(phase_a_failures),
+                private_logs=str(private_logs(root)), status='pass' if passed else 'failed')
 
 
 # Everything a receipt may hold. A field that is not listed here is never written.
@@ -2545,7 +2712,10 @@ def main():
                 return 1
         try:
             whole_gate = 'cpu-gate' in required_peerswarm_locks(args)
-            with gate_lease() if whole_gate else nullcontext(None) as lease:
+            has_rust_build = args.cargo or args.benches
+            args.take_gate_lease = whole_gate and has_rust_build
+            args.gate_lease = None
+            with gate_lease() if (whole_gate and not has_rust_build) else nullcontext(None) as lease:
                 args.gate_lease = lease
                 return run_gate(args, root)
         except (Exception, KeyboardInterrupt, SystemExit) as error:
@@ -2610,19 +2780,31 @@ def compare_suites(record, args):
 
 
 def run_gate(args, root):
+    take_lease = getattr(args, 'take_gate_lease', False)
+    head_record = gate(args.source.resolve(), root / 'head', args, take_lease=take_lease)
     record = {'task': args.task, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
               'gate_lease': getattr(args, 'gate_lease', None),
               'resolved_tools': getattr(args, 'resolved_tools', None),
               'full': getattr(args, 'full', False),
-              'skip_live_planners': args.skip_live_planners, **gate(args.source.resolve(), root / 'head', args)}
+              'skip_live_planners': args.skip_live_planners,
+              **head_record}
+    if record.get('gate_lease') is None and getattr(args, 'gate_lease', None) is not None:
+        record['gate_lease'] = args.gate_lease
     if args.base:
-        base_source = root / 'base-src'
-        if base_source.exists():
-            checked(['git', '-C', str(base_source), 'checkout', '-q', '--detach', args.base])
+        head_phase_a_failed = bool(record.get('phase_a_failed')) or any(
+            s.get('build_exit', 0) != 0 or not s.get('build_complete', True)
+            for s in record.get('suites', [])
+        )
+        if head_phase_a_failed:
+            record['verdict'] = 'failed'
         else:
-            checked(['git', '-C', str(args.source), 'worktree', 'add', '-q', '--detach', str(base_source), args.base])
-        record['base'] = gate(base_source, root / 'base', args, owned=True)
-        compare_suites(record, args)
+            base_source = root / 'base-src'
+            if base_source.exists():
+                checked(['git', '-C', str(base_source), 'checkout', '-q', '--detach', args.base])
+            else:
+                checked(['git', '-C', str(args.source), 'worktree', 'add', '-q', '--detach', str(base_source), args.base])
+            record['base'] = gate(base_source, root / 'base', args, owned=True, take_lease=take_lease)
+            compare_suites(record, args)
     else:
         record['verdict'] = record['status']
     verdict, text = publish(record, root)
