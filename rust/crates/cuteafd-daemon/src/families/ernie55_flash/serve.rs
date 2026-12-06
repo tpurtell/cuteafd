@@ -37,6 +37,8 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
     #[arg(long, action=clap::ArgAction::Set)] pub decode_graphs: Option<bool>,
+    #[arg(long, value_enum, default_value="auto")]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value="0.0.0.0:8000")] pub listen: SocketAddr,
     #[arg(long)] pub model_id: Option<String>,
     #[command(flatten)] pub prefix: PrefixArgs,
@@ -203,7 +205,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
             // scheduler borrows allocating fit/owners and drains before release.
             unsafe { startup::serve_target(&input, request, topology, &worker_args.native_lib,
                 &worker_args.manifest, &mut receive, &worker_stats, worker_args.max_sequences,
-                eos, worker_args.draft_length, worker_args.decode_graphs(), worker_args.decode_share,
+                eos, worker_args.draft_length, worker_args.decode_graphs(), worker_args.decode_graph_buckets, worker_args.decode_share,
                 worker_args.prefix.clone(), worker_args.loop_abort.config(), worker_args.token_io.token_select, |fit| {
                     let served = usize::try_from(context.served(fit.pool_tokens))?;
                     worker_args.prefix.reserve.config(served)?;
