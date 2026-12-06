@@ -10,7 +10,6 @@ use std::{io, path::Path, time::Duration};
 
 use nest_push::{
     client::{Coordinator, Rank},
-    plan::{Entry, Pattern},
     proto::{Event, Forecast, RankSpec, SOCKET},
 };
 
@@ -210,7 +209,8 @@ impl PushClient {
 
     /// Open the hub group(s) for `plan` and upload it. A plan whose `Create`
     /// request would pass the push message limit is split by rank into
-    /// several hub groups (see [`setup`]); each rank joins its own part.
+    /// several hub groups (see [`setup`]); each rank joins its own part. A
+    /// part whose manifest alone passes the limit sends it in `Files`.
     pub fn create(&self, ranks: Vec<RankSpec>, plan: &plan::Plan) -> io::Result<PushGroup> {
         validate_endpoint(&self.socket, self.setting)?;
         let parts = setup::split(ranks, plan, proto::MAX_MSG)?;

@@ -28,7 +28,7 @@ daachorse.workspace = true
 tokenizers.workspace = true
 base64 = "=0.22.1"
 tracing.workspace = true
-nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "752e39a3ef6c805d3ae0230c90d797f6bd2cc38c" }
+nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]

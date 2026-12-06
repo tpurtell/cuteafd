@@ -1,13 +1,14 @@
 //! Push group setup under the SparkNest control message limit.
 //!
-//! sparknestd takes a group's whole file manifest in its one `Create`
-//! request: one SEQPACKET message, read into a `proto::MAX_MSG` buffer. A
-//! larger request fails at the socket with EMSGSIZE (os error 90) or is
-//! truncated by the hub. A plan whose `Create` would not fit is therefore
-//! split by destination rank into parts that each fit. Every part is its own
-//! hub group, with its ranks numbered 0.. within it and only the files,
-//! patterns and entries those ranks read; a rank joins exactly one part.
-//! `Patterns` and `Entries` are already batched below the limit by the client.
+//! sparknestd reads each push request as one SEQPACKET message into a
+//! `proto::MAX_MSG` buffer; a larger request fails at the socket with EMSGSIZE
+//! (os error 90). A plan whose `Create` would not fit is therefore split by
+//! destination rank into parts that each fit. Every part is its own hub
+//! group, with its ranks numbered 0.. within it and only the files, patterns
+//! and entries those ranks read; a rank joins exactly one part. A rank whose
+//! manifest alone passes the limit gets a part of its own, whose files the
+//! nest-push client sends after `Create` in `Files` batches (sparknestd 0.9.5
+//! and later). `Patterns` and `Entries` are batched by the client too.
 
 use nest_push::{
     plan::{Entry, Pattern, Plan},
@@ -28,18 +29,6 @@ pub(super) struct Part {
     pub plan: Plan,
 }
 
-/// A single rank's source manifest cannot fit one `Create` request.
-#[derive(Debug, thiserror::Error)]
-#[error("rank {rank}'s source manifest of {files} files makes a {bytes}-byte push Create request, \
-    over the {limit}-byte SparkNest push message limit (a larger SEQPACKET message fails with \
-    EMSGSIZE, os error 90)")]
-pub struct ManifestTooLarge {
-    pub rank: u32,
-    pub files: usize,
-    pub bytes: usize,
-    pub limit: usize,
-}
-
 /// The encoded size of the `Create` request for `specs` and `files`.
 pub(super) fn create_bytes(specs: &[RankSpec], files: &[String]) -> usize {
     proto::encode(&Request::Create { version: proto::VERSION, ranks: specs.to_vec(), files: files.to_vec() })
@@ -47,8 +36,9 @@ pub(super) fn create_bytes(specs: &[RankSpec], files: &[String]) -> usize {
 }
 
 /// Split `plan` into parts whose `Create` requests each encode to at most
-/// `limit` bytes. A plan that fits stays one part, unchanged. Ranks are packed
-/// greedily in order, so co-located ranks that share sources stay together.
+/// `limit` bytes, except a rank's own part when its manifest alone is larger.
+/// A plan that fits stays one part, unchanged. Ranks are packed greedily in
+/// order, so co-located ranks that share sources stay together.
 pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Result<Vec<Part>> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
     if ranks.is_empty() {
@@ -81,14 +71,9 @@ pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Resu
         let mut candidate = members.clone();
         candidate.push(rank);
         let union = files.union(read).copied().collect::<BTreeSet<_>>();
-        if create_bytes(&renumbered(&candidate), &names(&union)) <= limit {
+        if members.is_empty() || create_bytes(&renumbered(&candidate), &names(&union)) <= limit {
             (members, files) = (candidate, union);
             continue;
-        }
-        let bytes = create_bytes(&renumbered(&[rank]), &names(read));
-        if bytes > limit {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                ManifestTooLarge { rank: rank as u32, files: read.len(), bytes, limit }));
         }
         groups.push(std::mem::replace(&mut members, vec![rank]));
         files = read.clone();

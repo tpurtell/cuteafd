@@ -232,24 +232,23 @@ fn large_manifest(ranks: u32, files_per_rank: u32) -> Plan {
     Plan { files, patterns, entries }
 }
 
-#[test]
-fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Result<()> {
-    const RANKS: usize = 3;
-    let plan = large_manifest(RANKS as u32, 600);
-    let whole = proto::encode(&Request::Create { version: proto::VERSION,
-        ranks: specs(&(0..RANKS).map(rank_offer).collect::<Vec<_>>()), files: plan.files.clone() }).len();
-    assert!(whole > 212_992 && whole > proto::MAX_MSG, "fixture manifest is {whole} bytes");
+/// Each hub group as a fake hub received it: its rank conns until Start,
+/// then its ranks and plan.
+type Parts = std::collections::BTreeMap<u64, (Vec<Conn>, Option<(Vec<proto::RankSpec>, Plan)>)>;
+
+/// Run `plan` over `ranks` ranks through a fake hub that, like sparknestd,
+/// reads each request as one message under the limit and takes `Files`
+/// after `Create`. The outcome, each rank's credentials and the hub groups.
+fn split_load(plan: &Plan, ranks: usize) -> Result<(Outcome, Vec<Credentials>, Parts)> {
     let directory = tempfile::Builder::new().prefix("ws-").tempdir_in("/tmp")?;
     let socket = directory.path().join("push.sock").to_string_lossy().into_owned();
     let listener = Listener::bind(&socket)?;
-    // group -> (rank conns, the part as the hub received it)
-    type Parts = std::sync::Mutex<std::collections::BTreeMap<u64, (Vec<Conn>, Option<(Vec<proto::RankSpec>, Plan)>)>>;
-    let parts: Arc<Parts> = Arc::default();
+    let parts: Arc<std::sync::Mutex<Parts>> = Arc::default();
     let hub = {
         let parts = parts.clone();
         thread::spawn(move || -> Result<()> {
             let mut handlers = Vec::new();
-            for _ in 0..2 * RANKS {
+            for _ in 0..2 * ranks {
                 let conn = listener.accept()?;
                 conn.set_timeout(Some(Duration::from_secs(5)))?;
                 let parts = parts.clone();
@@ -267,6 +266,7 @@ fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Re
                             let mut plan = Plan { files, patterns: vec![], entries: vec![] };
                             loop {
                                 match request(&conn)? {
+                                    Request::Files(batch) => plan.files.extend(batch),
                                     Request::Patterns(batch) => plan.patterns.extend(batch),
                                     Request::Entries(batch) => plan.entries.extend(batch),
                                     Request::Start => break,
@@ -304,7 +304,7 @@ fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Re
             Ok(())
         })
     };
-    let pairs = (0..RANKS).map(|_| pair()).collect::<Result<Vec<_>>>()?;
+    let pairs = (0..ranks).map(|_| pair()).collect::<Result<Vec<_>>>()?;
     let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| {
         let socket = socket.clone();
@@ -322,21 +322,25 @@ fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Re
         })
     }).collect::<Vec<_>>();
     let client = PushClient::at(socket, Duration::from_secs(5))?;
-    let expected = plan.clone();
-    let outcome = coordinate_outcome(&mut clients, |offers| Ok(client.create(specs(offers), &expected)?))?;
+    let outcome = coordinate_outcome(&mut clients, |offers| Ok(client.create(specs(offers), plan)?))?;
     let credentials = jobs.into_iter().map(|job| job.join().unwrap()).collect::<Result<Vec<_>>>()?;
     hub.join().unwrap()?;
-    assert!(matches!(outcome, Outcome::Committed { group: 100, ranks: RANKS }), "{outcome:?}");
-    // Any two ranks' manifests are past the limit: one hub group per rank.
     let parts = std::mem::take(&mut *parts.lock().unwrap());
-    assert_eq!(parts.len(), RANKS);
+    Ok((outcome, credentials, parts))
+}
+
+/// Each rank's part, as the hub received it, carries exactly that rank's
+/// planned entries; the part's ranks and the Create request size.
+fn assert_one_part_per_rank(plan: &Plan, credentials: &[Credentials], parts: &Parts) -> Result<Vec<usize>> {
+    assert_eq!(parts.len(), credentials.len());
     let mut received = Vec::new();
+    let mut sizes = Vec::new();
     for (rank, credentials) in credentials.iter().enumerate() {
         assert_eq!(credentials.rank, 0, "rank {rank} is the first rank of its own part");
         let (specs, part) = parts[&credentials.group].1.clone().context("part never started")?;
         assert_eq!(specs, vec![proto::RankSpec { rank: 0, ..specs_for(rank) }]);
-        assert!(proto::encode(&Request::Create { version: proto::VERSION, ranks: specs, files: part.files.clone() })
-            .len() <= proto::MAX_MSG);
+        sizes.push(proto::encode(&Request::Create { version: proto::VERSION, ranks: specs, files: part.files.clone() })
+            .len());
         received.extend(part.entries.iter().map(|entry| (rank as u32, part.files[entry.file as usize].clone(),
             part.patterns[entry.pattern as usize].clone(), entry.src_base, entry.dst_base)));
     }
@@ -345,6 +349,22 @@ fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Re
     received.sort_by(|a, b| (a.0, &a.1, a.4).cmp(&(b.0, &b.1, b.4)));
     sent.sort_by(|a, b| (a.0, &a.1, a.4).cmp(&(b.0, &b.1, b.4)));
     assert!(received == sent, "split parts must deliver exactly the planned entries");
+    Ok(sizes)
+}
+
+#[test]
+fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Result<()> {
+    const RANKS: usize = 3;
+    let plan = large_manifest(RANKS as u32, 600);
+    let whole = proto::encode(&Request::Create { version: proto::VERSION,
+        ranks: specs(&(0..RANKS).map(rank_offer).collect::<Vec<_>>()), files: plan.files.clone() }).len();
+    assert!(whole > 212_992 && whole > proto::MAX_MSG, "fixture manifest is {whole} bytes");
+    let (outcome, credentials, parts) = split_load(&plan, RANKS)?;
+    assert!(matches!(outcome, Outcome::Committed { group: 100, ranks: RANKS }), "{outcome:?}");
+    // Any two ranks' manifests are past the limit: one hub group per rank.
+    for bytes in assert_one_part_per_rank(&plan, &credentials, &parts)? {
+        assert!(bytes <= proto::MAX_MSG, "{bytes}");
+    }
     Ok(())
 }
 
@@ -352,29 +372,18 @@ fn specs_for(rank: usize) -> proto::RankSpec {
     specs(&[rank_offer(rank)]).remove(0)
 }
 
+/// The Ergo witness (issue 240): one rank's 1600 files make a 248 KB Create
+/// request. That rank's part sends its manifest after Create in Files
+/// batches, and the whole group still commits once, every rank together.
 #[test]
-fn single_rank_manifest_past_the_limit_declines_naming_emsgsize_and_size() -> Result<()> {
-    let plan = large_manifest(1, 1200);
-    let pairs = (0..2).map(|_| pair()).collect::<Result<Vec<_>>>()?;
-    let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-    let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| thread::spawn(move || -> Result<Begin> {
-        offer(&mut stream, Some(rank_offer(rank)))
-    })).collect::<Vec<_>>();
-    // No hub listens: the size is refused before any socket is opened.
-    let client = PushClient::at("/tmp/ws-no-hub-for-this-test.sock".into(), Duration::from_secs(5))?;
-    let outcome = coordinate_outcome(&mut clients, |offers| Ok(client.create(specs(offers), &plan)?))?;
-    let Outcome::Fallback { group: None, failures } = outcome else { panic!("{outcome:?}") };
-    let [(None, cause)] = failures.as_slice() else { panic!("{failures:?}") };
-    for job in jobs {
-        let Begin::Declined(reason) = job.join().unwrap()? else { panic!("declined group joined") };
-        assert_eq!(&reason, cause, "every rank gets the coordinator's own cause");
+fn a_rank_manifest_past_the_limit_goes_in_files_batches_and_commits() -> Result<()> {
+    const RANKS: usize = 2;
+    let plan = large_manifest(RANKS as u32, 1600);
+    let (outcome, credentials, parts) = split_load(&plan, RANKS)?;
+    assert!(matches!(outcome, Outcome::Committed { group: 100, ranks: RANKS }), "{outcome:?}");
+    for bytes in assert_one_part_per_rank(&plan, &credentials, &parts)? {
+        assert!(bytes > 200_000 && bytes > proto::MAX_MSG, "{bytes}");
     }
-    let bytes = proto::encode(&Request::Create { version: proto::VERSION, ranks: vec![proto::RankSpec {
-        rank: 0, ..specs_for(0) }], files: plan.files.clone() }).len();
-    assert!(cause.starts_with("push setup: rank 0's source manifest of 1200 files"), "{cause}");
-    assert!(cause.contains(&format!("{bytes}-byte push Create request")), "{cause}");
-    assert!(cause.contains(&format!("{}-byte SparkNest push message limit", proto::MAX_MSG)), "{cause}");
-    assert!(cause.contains("EMSGSIZE, os error 90"), "{cause}");
     Ok(())
 }
 

@@ -88,19 +88,41 @@ fn a_manifest_that_fits_stays_one_unchanged_group() -> io::Result<()> {
 }
 
 #[test]
-fn one_rank_past_the_limit_is_refused_naming_its_size_and_emsgsize() {
+fn a_rank_past_the_limit_gets_a_part_of_its_own() -> io::Result<()> {
+    // Every Spark's 392 files, and the RTX ranks' 448, pass this limit alone.
     let plan = ergo_plan();
     let limit = 50_000;
-    let error = split((0..6).map(spec).collect(), &plan, limit).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    let too_large = error.get_ref().and_then(|inner| inner.downcast_ref::<ManifestTooLarge>())
-        .expect("typed manifest refusal");
-    let files = (0..8).flat_map(|chunk| (15..64).map(move |layer| path(layer, chunk))).collect::<BTreeSet<_>>();
-    let bytes = create_bytes(&[spec(0)], &files.into_iter().collect::<Vec<_>>());
-    assert_eq!((too_large.rank, too_large.files, too_large.bytes, too_large.limit), (0, 392, bytes, limit));
-    assert_eq!(error.to_string(), format!("rank 0's source manifest of 392 files makes a {bytes}-byte push \
-        Create request, over the 50000-byte SparkNest push message limit (a larger SEQPACKET message fails with \
-        EMSGSIZE, os error 90)"));
+    let parts = split((0..6).map(spec).collect(), &plan, limit)?;
+    assert_eq!(parts.iter().map(|part| part.ranks.clone()).collect::<Vec<_>>(),
+        (0..6).map(|rank| vec![rank]).collect::<Vec<_>>());
+    for part in &parts {
+        assert!(create_bytes(&part.specs, &part.plan.files) > limit);
+        assert_eq!(part.specs.iter().map(|spec| spec.rank).collect::<Vec<_>>(), [0]);
+    }
+    let mut want = plan.entries.iter().map(|entry| (entry.rank, plan.files[entry.file as usize].clone(),
+        plan.patterns[entry.pattern as usize].clone(), entry.src_base, entry.dst_base)).collect::<Vec<_>>();
+    want.sort_by(|a, b| (a.0, &a.1, a.4).cmp(&(b.0, &b.1, b.4)));
+    assert!(delivered(&parts) == want, "parts must carry exactly the planned entries");
+    Ok(())
+}
+
+/// The Ergo witness's rank 0 (issue 240): 1600 files, a 248 KB `Create`.
+fn rank0_plan() -> (Vec<RankSpec>, Plan) {
+    let files = (1..51).flat_map(|layer| (0..32).map(move |chunk| path(layer, chunk))).collect::<Vec<_>>();
+    let entries = (0..files.len() as u32).map(|file| Entry { file, pattern: 0, src_base: 4096,
+        dst_base: u64::from(file) * 128, rank: 0 }).collect();
+    (vec![spec(0)], Plan { files, patterns: vec![Pattern { run: 128, dims: vec![] }], entries })
+}
+
+#[test]
+fn a_lone_rank_past_the_limit_stays_one_unchanged_group() -> io::Result<()> {
+    let (ranks, plan) = rank0_plan();
+    assert_eq!(plan.files.len(), 1600);
+    let bytes = create_bytes(&ranks, &plan.files);
+    assert!(bytes > 200_000 && bytes > proto::MAX_MSG, "{bytes}");
+    let parts = split(ranks.clone(), &plan, proto::MAX_MSG)?;
+    assert_eq!(parts, [Part { ranks: vec![0], specs: ranks, plan }]);
+    Ok(())
 }
 
 #[test]

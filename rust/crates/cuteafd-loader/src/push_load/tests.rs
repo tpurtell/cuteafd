@@ -638,6 +638,85 @@ fn create_uploads_plan_in_batches_without_changing_ids() {
     server.finish();
 }
 
+/// The Ergo witness's rank 0 (issue 240): 1600 snapshot paths, a 248 KB
+/// Create request.
+fn rank0_plan() -> Plan {
+    use nest_push::plan::{Entry, Pattern};
+    let files = (0..1600).map(|shard| format!("hf-home/hub/models--org--Model-EXL3-K4-MC/snapshots/{:040x}/\
+        shared-layer-{:03}-experts-{:03}-{:03}-0001-padded.safetensors", 0x6e3b_u64, shard / 32 + 1, shard % 32 * 8,
+        shard % 32 * 8 + 8)).collect::<Vec<_>>();
+    let entries = (0..files.len() as u32).map(|file| Entry { file, pattern: 0, src_base: 4096,
+        dst_base: u64::from(file) * 128, rank: 0 }).collect();
+    Plan { files, patterns: vec![Pattern { run: 128, dims: vec![] }], entries }
+}
+
+#[test]
+fn a_lone_rank_manifest_past_the_limit_commits_via_create_and_files() {
+    let plan = rank0_plan();
+    let ranks = vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 1 << 30 }];
+    let whole = setup::create_bytes(&ranks, &plan.files);
+    assert!(whole > 240_000 && whole > proto::MAX_MSG, "{whole}");
+    let want = plan.clone();
+    let server = Server::new(move |conn| {
+        let Request::Create { files, .. } = request(&conn) else { panic!("expected Create") };
+        assert!(files.is_empty(), "the manifest follows Create");
+        event(&conn, Event::Created { group: 7, token: 11 });
+        let mut got = Plan { files, patterns: vec![], entries: vec![] };
+        let mut batches = 0;
+        loop {
+            let mut bytes = Vec::new();
+            assert!(conn.recv(&mut bytes).unwrap().is_some());
+            assert!(bytes.len() <= proto::MAX_MSG);
+            match proto::decode(&bytes).unwrap() {
+                Request::Files(batch) => { batches += 1; got.files.extend(batch) }
+                Request::Patterns(batch) => got.patterns.extend(batch),
+                Request::Entries(batch) => got.entries.extend(batch),
+                Request::Start => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(batches > 1, "{batches} Files batches");
+        assert!(got == want, "the hub's plan differs from the one sent");
+        event(&conn, Event::Planned(Forecast::default()));
+        event(&conn, Event::Done);
+        assert!(conn.event().unwrap().is_none());
+    });
+    {
+        let mut group = server.client.create(ranks, &plan).unwrap();
+        assert_eq!((group.groups(), group.credentials(0)), (1, Some(Credentials { group: 7, token: 11, rank: 0 })));
+        group.start().unwrap();
+        assert_eq!(group.next().unwrap(), Event::Done);
+    }
+    server.finish();
+}
+
+/// sparknestd 0.9.4 and earlier cannot decode Files and close the socket:
+/// the whole group loads through the mount, and the cause says why.
+#[test]
+fn an_old_hub_that_cannot_decode_files_fails_the_whole_group() {
+    let server = Server::new(|conn| {
+        created(&conn);
+        let mut bytes = Vec::new();
+        assert!(conn.recv(&mut bytes).unwrap().is_some());
+        assert!(matches!(proto::decode(&bytes).unwrap(), Request::Files(_)));
+        // An older engine loop ends on the undecodable request.
+    });
+    let cause = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let seen = cause.clone();
+    let plan = rank0_plan();
+    assert_fallback(&server.client, |c| {
+        let result = (|| {
+            let mut group = c.create(vec![RankSpec { rank: 0, host: "h".into(), arena_bytes: 1 << 30 }], &plan)?;
+            group.start()?;
+            group.next().map(|_| ())
+        })();
+        if let Err(error) = &result { *seen.borrow_mut() = error.to_string(); }
+        result
+    });
+    assert!(cause.borrow().contains("sparknestd 0.9.4 and earlier cannot decode them"), "{}", cause.borrow());
+    server.finish();
+}
+
 #[test]
 fn eof_refusal_failure_and_wrong_phase_events_are_errors() {
     for response in [
