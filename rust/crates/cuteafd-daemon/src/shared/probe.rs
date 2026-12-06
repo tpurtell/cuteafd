@@ -135,7 +135,7 @@ pub(crate) fn graph_capture_stats(stats: &mut serde_json::Value) {
     record_graph_captures(stats, cuteafd_ffi::graph_captures(), sites, &mut previous);
     stats["graph_missing_variants"] = serde_json::json!(crate::shared::decode_graph::missing_variants()
         .into_iter().map(|miss| serde_json::json!({
-            "family": miss.family, "shape": miss.shape, "runs": miss.runs })).collect::<Vec<_>>());
+            "family": miss.family, "shape": miss.shape, "cycle": miss.cycle, "runs": miss.runs })).collect::<Vec<_>>());
     let decoding = stats.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     stats["phases"] = crate::shared::phase_stats::GLOBAL.snapshot(
         &crate::shared::prefill_share::round_stats::GLOBAL,

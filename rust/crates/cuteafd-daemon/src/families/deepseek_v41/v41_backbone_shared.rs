@@ -309,10 +309,20 @@ impl<'a> BackboneSharedWave<'_, 'a> {
     fn graph_rows(&self, rows: u32) -> u32 {
         super::graph_policy::graph_rows(rows, self.capacity)
     }
+    /// Record this layer's shared-expert graph for `rows` at startup, beside
+    /// the router and query graphs the lane warms for the same rows. Without
+    /// it a prewarmed width still captures this site inside timed work.
+    pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
+        self.validate(rows)?;
+        self.stream().require_complete()?;
+        // SAFETY: capture records stable owned buffers and borrowed weights;
+        // no kernel executes and no output is published during startup.
+        unsafe { self.capture_ready(rows) }
+    }
     // Warmup has completed. Capture never yields with the stream in capture mode.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.layer, rows), super::graph_policy::pinned_shape(self.input().device_id, rows), None) else {
-            super::graph_policy::note_miss(format!("backbone_shared rows={rows} layer={}", self.layer), || "graph cache selected eager".into());
+            super::graph_policy::note_miss(format!("backbone_shared rows={rows} layer={}", self.layer), self.graphs.cache_site_cycle(), || "graph cache selected eager".into());
             return Ok(());
         };
         self.invalidate();

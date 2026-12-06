@@ -398,7 +398,7 @@ impl IndexQueryWave<'_, '_> {
     }
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.hidden.buffer.device_id, rows), None) else {
-            super::graph_policy::note_miss(format!("index_query rows={rows} layer={}", self.weights.layer), || "graph cache selected eager".into());
+            super::graph_policy::note_miss(format!("index_query rows={rows} layer={}", self.weights.layer), self.graphs.cache_site_cycle(), || "graph cache selected eager".into());
             return Ok(());
         };
         unsafe {

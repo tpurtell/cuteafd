@@ -20,7 +20,7 @@ across their own warmed interval.
 | `graph_captures` | count | Cumulative CUDA graph captures recorded in `cuteafd-ffi` | All 15 |
 | `graph_capture_sites` | `[site, count][]` | Cumulative graph captures per capture site | All 15 |
 | `graph_capture_site_deltas` | `[site, delta][]` | Per-site capture delta since the previous `/v1/stats` fetch | All 15 |
-| `graph_missing_variants` | `{family, shape, runs}[]` | Shapes that ran eagerly because no sealed graph covered them | All 15 |
+| `graph_missing_variants` | `{family, shape, cycle, runs}[]` | Shapes that ran eagerly because no sealed graph covered them, one entry per reporting bank cycle (`prefill`, `verify`, ...; `null` when the owner has no bank) | All 15 |
 | `graph_instantiate_ns` | ns | Cumulative host time inside `cudaGraphInstantiate` + `cudaGraphUpload` in the shared `GraphBank` (failed instantiations included) | All 15 |
 
 ### Serve-loop phase counters (`phases`)

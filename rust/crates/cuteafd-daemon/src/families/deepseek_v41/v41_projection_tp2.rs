@@ -158,7 +158,7 @@ impl<'w,'a> Rank<'w,'a> {
             || self.graphs.get_shape(layer,weights,rows).is_some() { return Ok(()); }
         let device=self.storage.stream.device;
         let Some(mut ticket) = self.graphs.cache_ticket(&(layer,rows), super::graph_policy::pinned_shape(device.id, rows), None) else {
-            super::graph_policy::note_miss(format!("projection_rank rows={rows}"), || "graph cache selected eager".into());
+            super::graph_policy::note_miss(format!("projection_rank rows={rows}"), self.graphs.cache_site_cycle(), || "graph cache selected eager".into());
             return Ok(());
         };
         device.run(||unsafe {
@@ -313,7 +313,7 @@ impl<'w,'a> Wave<'w,'a> {
             || self.gather_graphs.get_shape(0,weights,rows).is_some() { return Ok(()); }
         let stream=self.ranks[self.owner].storage.stream.raw;let device=self.storage.output.device;
         let Some(mut ticket) = self.gather_graphs.cache_ticket(&(0,rows), super::graph_policy::pinned_shape(device.id, rows), None) else {
-            super::graph_policy::note_miss(format!("projection_gather rows={rows}"), || "graph cache selected eager".into());
+            super::graph_policy::note_miss(format!("projection_gather rows={rows}"), self.gather_graphs.cache_site_cycle(), || "graph cache selected eager".into());
             return Ok(());
         };
         device.run(||unsafe {
