@@ -792,6 +792,9 @@ pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph
 
 #[derive(Clone, Copy)]
 enum GraphReserveSource {
+    /// Checked-in cut-aware calibrated working-set table (`qwen4_moe_resolve_reserve_for_cut`).
+    Default,
+    /// Explicit census callback injected via `with_graph_census` (tests).
     Census(GraphCensus),
     /// Sealed golden-only diagnostic trial cap (`0 < cap_bytes <= 4 GiB` per coordinator
     /// rank), restricted to 1 or 2 RTX whole-layer coordinators with 0..=8 Sparks (all-local
@@ -900,9 +903,7 @@ impl<'a> QwenMoe<'a> {
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
-            graph_census: GraphReserveSource::Census(
-                crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve,
-            ),
+            graph_census: GraphReserveSource::Default,
             context, pool, counts, profiles })
     }
 
@@ -979,10 +980,13 @@ impl<'a> QwenMoe<'a> {
         Ok(self)
     }
 
-    fn resolve_graph_reserve(&self, key: QwenGraphShapeKey, rank: usize)
+    fn resolve_graph_reserve(&self, key: QwenGraphShapeKey, rank: usize, dual_cut: Option<usize>)
         -> std::result::Result<graph_reserve::Resolved, GraphCensusError>
     {
         match self.graph_census {
+            GraphReserveSource::Default => {
+                crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(key, rank, dual_cut)
+            }
             GraphReserveSource::Census(census) => census(key, rank),
             GraphReserveSource::GoldenCensusTrial { cap_bytes } => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_trial_reserve(key, rank, cap_bytes)
@@ -1212,32 +1216,11 @@ impl<'a> QwenMoe<'a> {
             }
         }
 
-        // Decode-graph working sets of every coordinator rank, charged before KV sizing.
-        // Spark ranks capture no `qwen4_moe.segment` graphs: routed experts run outside replay.
-        if s.graphs {
-            let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
-            for rank in 0..s.rtx {
-                // Only a missing calibration is the capability gap; any other census error
-                // keeps its cause.
-                let resolved = self.resolve_graph_reserve(key, rank).map_err(|error| match error {
-                    GraphCensusError::Uncalibrated { .. } => Refusal::Unqualified {
-                        family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" },
-                    error @ GraphCensusError::Reserve { .. } => Refusal::InvalidFact(format!("{error}")),
-                })?;
-                let location = Location::coordinator(rank as u8);
-                c.components.push(Component {
-                    activation: Activation::always(),
-                    bytes: ByteCurve::fixed(resolved.bytes, max),
-                    kind: ComponentKind::Allowance(Allowance {
-                        location,
-                        bytes: resolved.bytes,
-                        lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-                        source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
-                        assumed: false,
-                    }),
-                });
-            }
-        }
+        // Decode-graph working sets of every coordinator rank are charged per attention
+        // profile below (before KV sizing), so `Dual0Spark` uses the exact `#6820`
+        // per-rank reserves on the measured `12/28` cut and the cut-safe cross-census
+        // upper bound on every other contiguous cut. Spark ranks capture no
+        // `qwen4_moe.segment` graphs: routed experts run outside replay.
 
         // Bundled 2048-width vision tower weights, scratch, and cuBLAS media handle when `s.vision`.
         if s.vision {
@@ -1300,6 +1283,31 @@ impl<'a> QwenMoe<'a> {
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
             self.model.core_profile(&mut c, s, owners, self.core, &act)?;
+            if s.graphs {
+                let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
+                let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
+                for rank in 0..s.rtx {
+                    // Only a missing calibration is the capability gap; any other census error
+                    // keeps its cause.
+                    let resolved = self.resolve_graph_reserve(key, rank, dual_cut).map_err(|error| match error {
+                        GraphCensusError::Uncalibrated { .. } => Refusal::Unqualified {
+                            family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" },
+                        error @ GraphCensusError::Reserve { .. } => Refusal::InvalidFact(format!("{error}")),
+                    })?;
+                    let location = Location::coordinator(rank as u8);
+                    c.components.push(Component {
+                        activation: act.clone(),
+                        bytes: ByteCurve::fixed(resolved.bytes, max),
+                        kind: ComponentKind::Allowance(Allowance {
+                            location,
+                            bytes: resolved.bytes,
+                            lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                            source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
+                            assumed: false,
+                        }),
+                    });
+                }
+            }
             // Driver stream slabs of each rank's own live streams (PLE only on its owner).
             for rank in 0..s.rtx {
                 let peak = rank_stream_peak(s.mount_mode, ple_layer.is_some_and(|layer| owners[layer] == rank),
@@ -1664,8 +1672,9 @@ impl<'a> QwenMoe<'a> {
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
         let host = host_owners(cfg, s, table, memory, context, remote)?;
         let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
+        let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
         let graph_reserves = (0..s.rtx).map(|rank| if s.graphs {
-            let resolved = self.resolve_graph_reserve(key, rank)
+            let resolved = self.resolve_graph_reserve(key, rank, dual_cut)
                 .map_err(|error| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {error}"))?;
             let expected_source = graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"));
             let expected_loc = Location::coordinator(rank as u8);
@@ -3457,31 +3466,107 @@ pub(crate) mod tests {
                     ("Dual0Spark admit", &dual_live_solved, &dual_live_exec, dual_off_admit.pool_tokens),
                     ("Dual0Spark forecast", &dual_plan_solved, &dual_plan_exec, dual_off_forecast.pool_tokens),
                 ] {
+                    let cut = exec.owners.iter().filter(|&&o| o == 0).count();
+                    let expected_per_rank = if cut == crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT {
+                        [(0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
+                         (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20)]
+                    } else {
+                        [(0usize, 134u64 << 20, 8u64 << 20, 142u64 << 20),
+                         (1usize, 134u64 << 20, 8u64 << 20, 142u64 << 20)]
+                    };
                     let graph_owners: Vec<_> = solved.facts.allowances.iter()
                         .filter(|owner| graph_reserve::is_source(&owner.source))
                         .collect();
                     assert_eq!(graph_owners.len(), 2, "{label}: must charge each RTX rank once: {graph_owners:?}");
                     assert_eq!(exec.graph_reserves.len(), 2, "{label}");
-                    for (rank, expected_soft, expected_headroom, expected_hard) in [
-                        (0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
-                        (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20),
-                    ] {
+                    for (rank, expected_soft, expected_headroom, expected_hard) in expected_per_rank {
                         let owner = graph_owners
                             .iter()
                             .find(|o| o.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")))
                             .unwrap_or_else(|| panic!("{label}: missing graph allowance for rtx{rank}"));
                         assert_eq!(owner.location, Location::coordinator(rank as u8), "{label} rtx{rank}");
-                        assert_eq!(owner.bytes, expected_hard, "{label} rtx{rank}");
+                        assert_eq!(owner.bytes, expected_hard, "{label} rtx{rank} (cut={cut})");
                         assert_eq!(owner.lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth }, "{label} rtx{rank}");
                         assert!(!owner.assumed, "{label} rtx{rank}");
                         let r = exec.graph_reserves[rank];
                         assert_eq!(
                             (r.base_bytes, r.growth_headroom, r.bytes, r.source),
                             (expected_soft, Some(expected_headroom), expected_hard, "working-set reserve"),
-                            "{label} rtx{rank}",
+                            "{label} rtx{rank} (cut={cut})",
                         );
                     }
                     assert!(solved.pool_tokens < off_pool, "{label}: calibrated pre-KV graph charge must shrink unpinned KV pool");
+                }
+                // Symmetric unpinned 96/96 GiB maximizes the KV pool at balanced cut=20 (not the
+                // pinned-pool #6820 cut=12), so BOTH ranks safely take the cross-census upper bound
+                // (134/8/142 MiB) rather than under-reserving rank 0 at the 13-segment 108 MiB mark.
+                let sym_cut = dual_live_exec.owners.iter().filter(|&&o| o == 0).count();
+                assert_ne!(
+                    sym_cut,
+                    crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                    "unpinned symmetric 96/96 GiB Dual0Spark solves at a balanced non-12 cut",
+                );
+                assert_eq!(
+                    (dual_live_exec.graph_reserves[0].bytes, dual_live_exec.graph_reserves[1].bytes),
+                    (142 << 20, 142 << 20),
+                );
+
+                // Exact #6820 measured `12/28` cut (`cut == 12`) exercised end-to-end through
+                // `contract()` + `admit()` + `execution()` -> exact #6820 per-rank reserves (108 / 130 MiB).
+                let mut cut12_shape = dual_on.clone();
+                cut12_shape.pool_pin = Some(32_768);
+                let mut cut12_recipe = recipe(&model, &cut12_shape, dual_budgets.clone(), &expert, &core)?;
+                cut12_recipe.profiles.retain(|p| {
+                    p.iter().filter(|&&o| o == 0).count()
+                        == crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT
+                });
+                let cut12_solved = cut12_recipe.admit()?;
+                assert_rank_owners(&cut12_shape, &dual_budgets, &cut12_solved);
+                let cut12_exec = cut12_recipe.execution(&cut12_solved)?;
+                let cut12_layers = cut12_exec.owners.iter().filter(|&&o| o == 0).count();
+                assert_eq!(
+                    cut12_layers,
+                    crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                    "pinned cut=12 recipe must solve at measured #6820 cut=12",
+                );
+                assert_eq!(
+                    (
+                        cut12_exec.graph_reserves[0].base_bytes,
+                        cut12_exec.graph_reserves[0].growth_headroom,
+                        cut12_exec.graph_reserves[0].bytes,
+                        cut12_exec.graph_reserves[1].base_bytes,
+                        cut12_exec.graph_reserves[1].growth_headroom,
+                        cut12_exec.graph_reserves[1].bytes,
+                    ),
+                    (104 << 20, Some(4 << 20), 108 << 20, 122 << 20, Some(8 << 20), 130 << 20),
+                );
+
+                // Asymmetric 2-RTX budgets (tight rtx1 forces cut > 20, shifting even more layers onto rtx0):
+                // MUST NOT inherit the 13-segment rank-0 reserve; both ranks take the cut-safe
+                // cross-census upper bound (134/8/142 MiB), matching solver ledger byte-for-byte.
+                let mut asym_budgets = dual_budgets.clone();
+                let rtx1 = asym_budgets.iter_mut().find(|b| b.id == "rtx1").unwrap();
+                let tight_rtx1 = 44u64 << 30;
+                rtx1.physical_bytes = tight_rtx1;
+                rtx1.logical_bytes = tight_rtx1;
+                rtx1.baseline = Baseline::Sampled {
+                    free: tight_rtx1 - (1 << 30),
+                    phase: Phase::Load,
+                    source: "asymmetric 44 GiB rtx1 sample".into(),
+                };
+                let asym_recipe = recipe(&model, &dual_on, asym_budgets.clone(), &expert, &core)?;
+                let asym_solved = asym_recipe.admit()?;
+                assert_rank_owners(&dual_on, &asym_budgets, &asym_solved);
+                let asym_exec = asym_recipe.execution(&asym_solved)?;
+                let asym_cut = asym_exec.owners.iter().filter(|&&o| o == 0).count();
+                assert!(asym_cut > sym_cut, "tight rtx1 must shift layers onto rtx0 (asym={asym_cut} > sym={sym_cut})");
+                for rank in 0..2 {
+                    let r = asym_exec.graph_reserves[rank];
+                    assert_eq!(
+                        (r.base_bytes, r.growth_headroom, r.bytes, r.source),
+                        (134 << 20, Some(8 << 20), 142 << 20, "working-set reserve"),
+                        "asymmetric Dual0Spark cut={asym_cut} rtx{rank} must use cut-safe 142 MiB bound",
+                    );
                 }
             }
 
@@ -3625,8 +3710,8 @@ pub(crate) mod tests {
 
         let mut on = base.clone();
         on.graphs = true;
-        // Ordinary Dual0Spark admit() and forecast() now admit the calibrated 104/108 MiB (rank 0)
-        // and 122/130 MiB (rank 1) working-set reserves.
+        // Ordinary unpinned Dual0Spark admit() and forecast() solve at a balanced cut != 12
+        // and therefore admit the cut-safe cross-census upper bound (134/8/142 MiB per rank).
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
             let calibrated_admit = recipe(&model, &on, budgets.clone(), &expert, &core)?;
             let calibrated_solved = calibrated_admit.admit()?;
@@ -3636,9 +3721,9 @@ pub(crate) mod tests {
                 .iter()
                 .map(|r| r.bytes)
                 .collect();
-            assert_eq!(calibrated_reserves, vec![108 << 20, 130 << 20]);
+            assert_eq!(calibrated_reserves, vec![142 << 20, 142 << 20]);
             let calibrated_forecast = recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)?;
-            for (rank, expected) in [(0usize, 108u64 << 20), (1usize, 130u64 << 20)] {
+            for (rank, expected) in [(0usize, 142u64 << 20), (1usize, 142u64 << 20)] {
                 assert!(calibrated_forecast.facts.allowances.iter().any(|owner|
                     owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"))
                         && owner.bytes == expected));
