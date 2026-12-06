@@ -1462,6 +1462,11 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn has_fused_live(&self) -> bool { self.native.has_fused_live() }
     pub fn has_unfused_live(&self) -> bool { self.native.has_unfused_live() }
     pub fn has_output_live(&self) -> bool { self.native.has_output_live() }
+    /// Whether any live route is bound (fused K8 `_live`, non-fused live core or output twin).
+    /// Admission uses the exact probes [`Self::live_covers`] / [`Self::missing_output_live`].
+    pub fn has_live(&self) -> bool {
+        self.native.has_fused_live() || self.native.has_unfused_live() || self.native.has_output_live()
+    }
     /// Whether the exact route of `route` at `rows` is a fused K8 program (so its live form
     /// must be the fused K8 `_live` program, never the non-fused chain).
     fn fused_route(&self, route: TrellisRoute, rows: usize) -> bool {
@@ -1714,7 +1719,12 @@ impl DenseTrellisDispatch<'_> {
             // points to a live 4-byte aligned u32 on the stream's device.
             unsafe { add.launch_live(rank0,rank1,reduced,rows,self.policy.output,live_rows_ptr,stream)?; }
             Ok(reduced)
-        },|sum|self.output(rows,sum,svh,output,stream))
+        },|sum| if self.native.has_output_live() {
+            // Same `trellis_output` arithmetic, bounded by the live rows (#309).
+            self.native.output_live(rows,sum,svh,output,live_rows_ptr,stream)
+        } else {
+            self.output(rows,sum,svh,output,stream)
+        })
     }
 }
 #[cfg(test)]

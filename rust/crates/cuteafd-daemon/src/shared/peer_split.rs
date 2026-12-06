@@ -1048,6 +1048,47 @@ impl<'a> PeerExchange<'a> {
         self.narrow_partial_on(rank, sum_f32, output_bf16, count, stream)
     }
 
+    /// Zero-waste [`Self::reduce_partial_narrow_on`] (#309) over `rows` x `width` elements:
+    /// the same rank-ordered BF16 widening add and one RNE narrow, bounded by `*live_rows_ptr`
+    /// (`rows` is the bucket). A null `live_rows_ptr` is [`Self::reduce_partial_narrow_on`].
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // Bound by the family bucket rollouts (#300 W1/W2).
+    pub fn reduce_partial_narrow_on_live(
+        &self,
+        rank: usize,
+        local_bf16: cuteafd_ffi::CuteafdDeviceBuffer,
+        peer_ptr: *const c_void,
+        sum_f32: cuteafd_ffi::CuteafdDeviceBuffer,
+        output_bf16: cuteafd_ffi::CuteafdDeviceBuffer,
+        rows: usize,
+        width: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let count = rows.checked_mul(width).context("partial reduction extent overflow")?;
+        if live_rows_ptr.is_null() {
+            return self.reduce_partial_narrow_on(rank, local_bf16, peer_ptr, sum_f32, output_bf16, count, stream);
+        }
+        ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for partial reduction");
+        let ops = self.partial_ops(rank)?;
+        let bytes = count.checked_mul(2).filter(|&b| b > 0).context("invalid partial reduction count")?;
+        let device = self.device(rank);
+        ensure!(
+            !local_bf16.ptr.is_null() && !peer_ptr.is_null() && local_bf16.device_id == device
+                && local_bf16.bytes >= bytes,
+            "reduce_partial buffer device or extent mismatch"
+        );
+        validate_narrow_partial(device, sum_f32, output_bf16, count)?;
+        let peer = cuteafd_ffi::CuteafdDeviceBuffer { ptr: peer_ptr.cast_mut(), bytes, device_id: device, flags: 0 };
+        let (rank0, rank1) = if rank == 0 { (local_bf16, peer) } else { (peer, local_bf16) };
+        // SAFETY: peer wait ordered `peer_ptr`; `sum_f32` and `output_bf16` are disjoint from the
+        // inputs on `stream`; the caller keeps `live_rows_ptr` valid through every replay.
+        self.on(rank, || unsafe {
+            ops.bf16_f32_add.launch_live(rank0, rank1, sum_f32, rows, width, live_rows_ptr, stream)?;
+            ops.narrow.launch_live(sum_f32.ptr.cast_const(), output_bf16.ptr, rows, width, live_rows_ptr, stream)
+        })
+    }
+
     /// [`Self::reduce_partial_narrow_on`] on `rank`'s exchange stream.
     pub fn reduce_partial_narrow(
         &self,

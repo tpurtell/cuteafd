@@ -626,6 +626,23 @@ impl<'a> Projection<'a> {
         let core=self.core(rows,input,weights,scratch,stream)?;
         self.program.output(rows,core,weights.svh.buffer,output,stream)?;Ok(())
     }
+    /// Zero-waste [`Self::local_partial`]: [`Self::core_live`] then the live H128/svh egress
+    /// ([`DenseTrellisDispatch::output_live`]); `rows` is the bucket, `*live_rows_ptr` the bound.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // Bound by the family bucket rollouts (#300 W1/W2).
+    pub(crate) fn local_partial_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        let core=self.core_live(rows,input,weights,scratch,live_rows_ptr,stream)?;
+        self.program.output_live(rows,core,weights.svh.buffer,output,live_rows_ptr,stream)?;Ok(())
+    }
+    /// Whether any live route of this projection is bound; admission uses [`Self::live_covers`].
+    #[allow(dead_code)] // Probed by the family bucket rollouts (#300 W1/W2).
+    pub(crate) fn has_live(&self)->bool { self.program.has_live() }
+    /// Exact coverage probe ([`DenseTrellisDispatch::live_covers`]).
+    #[allow(dead_code)] // Probed by the family bucket rollouts (#300 W1/W2).
+    pub(crate) fn live_covers(&self,route:cuteafd_ffi::dense_trellis::TrellisRoute,rows:usize)->bool {
+        self.program.live_covers(route,rows)
+    }
     pub(crate) fn reduced_f32(&self,add:&cuteafd_ffi::F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
         weights:&CoreWeights<'_>,output:Buffer,stream:*mut c_void)->Result<()> {
         self.program.reduce_f32_output(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,stream)?;Ok(())
@@ -874,5 +891,9 @@ mod core_into_live_tests {
         assert!(into.contains("DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)}"));
         assert!(into.contains("self.program.core_live(rows,b,live_rows_ptr,stream)"));
         assert!(into.contains("accumulator.bytes>=rows*policy.output*4"));
+        // The input-split partial egress is the same live core plus the live output twin.
+        let partial = body("local_partial_live");
+        assert!(partial.contains("let core=self.core_live(rows,input,weights,scratch,live_rows_ptr,stream)?;"));
+        assert!(partial.contains("self.program.output_live(rows,core,weights.svh.buffer,output,live_rows_ptr,stream)"));
     }
 }
