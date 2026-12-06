@@ -6,7 +6,7 @@
 //! `load_group` then invokes the existing mount loader once for the whole group.
 //! Arena/ring integration is deliberately separate from this client boundary.
 
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path, sync::atomic::{AtomicUsize, Ordering}, time::Duration};
 
 use nest_push::{
     client::{Coordinator, Rank},
@@ -17,6 +17,7 @@ use nest_push::{
 pub use nest_push::{client::{JoinArgs, Poll, Conn, Listener}, plan, proto, slot};
 pub mod builder;
 pub mod native;
+pub mod setup;
 
 /// Concurrent H2D streams per push destination; admission shares this count.
 pub const COPY_STREAMS: usize = 4;
@@ -207,10 +208,34 @@ impl PushClient {
         Ok(Self { socket, timeout, setting: "push socket" })
     }
 
-    pub fn create(&self, ranks: Vec<RankSpec>, files: Vec<String>) -> io::Result<PushGroup> {
+    /// Open the hub group(s) for `plan` and upload it. A plan whose `Create`
+    /// request would pass the push message limit is split by rank into
+    /// several hub groups (see [`setup`]); each rank joins its own part.
+    pub fn create(&self, ranks: Vec<RankSpec>, plan: &plan::Plan) -> io::Result<PushGroup> {
         validate_endpoint(&self.socket, self.setting)?;
-        Coordinator::create(&self.socket, ranks, files, Some(self.timeout))
-            .map(|coordinator| PushGroup { coordinator })
+        let parts = setup::split(ranks, plan, proto::MAX_MSG)?;
+        let mut opened = Vec::with_capacity(parts.len());
+        for setup::Part { ranks, specs, plan } in parts {
+            let coordinator = self.open(specs, plan.files)?;
+            if !plan.patterns.is_empty() { coordinator.patterns(plan.patterns)?; }
+            if !plan.entries.is_empty() { coordinator.entries(plan.entries)?; }
+            opened.push(Part { coordinator, ranks });
+        }
+        if opened.len() > 1 {
+            tracing::info!(groups = opened.len(), files = plan.files.len(),
+                "push setup split by rank to fit the SparkNest push message limit");
+        }
+        Ok(PushGroup { parts: opened, waiting: AtomicUsize::new(0) })
+    }
+
+    /// One hub group. EMSGSIZE names the request size it refused.
+    fn open(&self, specs: Vec<RankSpec>, files: Vec<String>) -> io::Result<Coordinator> {
+        let (bytes, count) = (setup::create_bytes(&specs, &files), files.len());
+        Coordinator::create(&self.socket, specs, files, Some(self.timeout)).map_err(|error| {
+            if error.raw_os_error() != Some(rustix::io::Errno::MSGSIZE.raw_os_error()) { return error; }
+            io::Error::new(error.kind(), format!("SparkNest push socket refused the {bytes}-byte Create \
+                request ({count} files; push message limit {} bytes) with EMSGSIZE: {error}", proto::MAX_MSG))
+        })
     }
 
     pub fn join(&self, args: JoinArgs) -> io::Result<PushRank> {
@@ -219,32 +244,80 @@ impl PushClient {
     }
 }
 
+/// What one rank joins: its hub group, and its rank within that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credentials {
+    pub group: u64,
+    pub token: u64,
+    pub rank: u32,
+}
+
+/// One push transaction. It is one hub group unless its setup had to be split
+/// (see [`setup`]); then it commits only when every part is Done, and dropping
+/// it closes, and so cancels, every part.
 pub struct PushGroup {
+    parts: Vec<Part>,
+    /// The first part not yet Done.
+    waiting: AtomicUsize,
+}
+
+struct Part {
     coordinator: Coordinator,
+    /// Group-wide rank of each of the part's ranks.
+    ranks: Vec<u32>,
 }
 
 impl PushGroup {
-    pub fn credentials(&self) -> (u64, u64) {
-        (self.coordinator.group, self.coordinator.token)
+    /// The first hub group's id, for logs and the push outcome.
+    pub fn id(&self) -> u64 {
+        self.parts.first().map_or(0, |part| part.coordinator.group)
     }
 
-    pub fn patterns(&self, patterns: Vec<Pattern>) -> io::Result<()> {
-        self.coordinator.patterns(patterns)
+    /// The hub groups this transaction opened.
+    pub fn groups(&self) -> usize {
+        self.parts.len()
     }
 
-    /// The shared client batches entries below the socket message limit.
-    pub fn entries(&self, entries: Vec<Entry>) -> io::Result<()> {
-        self.coordinator.entries(entries)
+    /// What group-wide `rank` joins; `None` if no part holds it.
+    pub fn credentials(&self, rank: usize) -> Option<Credentials> {
+        self.parts.iter().find_map(|part| {
+            let local = part.ranks.iter().position(|&member| member as usize == rank)?;
+            Some(Credentials { group: part.coordinator.group, token: part.coordinator.token,
+                rank: u32::try_from(local).ok()? })
+        })
     }
 
+    /// Start every part; the forecast covers all of them, by group-wide rank.
     pub fn start(&self) -> io::Result<Forecast> {
-        self.coordinator.start()
+        let mut forecast = Forecast::default();
+        for part in &self.parts {
+            let planned = part.coordinator.start()?;
+            forecast.streams.extend(planned.streams);
+            forecast.millis = forecast.millis.max(planned.millis);
+            for (&rank, bytes) in part.ranks.iter().zip(planned.rank_bytes) {
+                let rank = rank as usize;
+                if forecast.rank_bytes.len() <= rank { forecast.rank_bytes.resize(rank + 1, 0); }
+                forecast.rank_bytes[rank] = bytes;
+            }
+        }
+        Ok(forecast)
     }
 
+    /// Progress from any part, then Done once every part is Done. Parts are
+    /// read in order; a later part's events wait in its socket meanwhile.
     pub fn next(&self) -> io::Result<Event> {
-        match checked_event(self.coordinator.next()?)? {
-            event @ (Event::Progress { .. } | Event::Done) => Ok(event),
-            other => Err(unexpected(other)),
+        loop {
+            let waiting = self.waiting.load(Ordering::Relaxed);
+            let last = self.parts.len().saturating_sub(1);
+            let part = self.parts.get(waiting.min(last))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "push group has no hub group"))?;
+            match checked_event(part.coordinator.next()?)? {
+                event @ Event::Progress { .. } => return Ok(event),
+                Event::Done if waiting < last => self.waiting.store(waiting + 1, Ordering::Relaxed),
+                Event::Done => return Ok(Event::Done),
+                other => return Err(unexpected(other)),
+            }
         }
     }
 }

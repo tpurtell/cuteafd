@@ -1,5 +1,7 @@
 use super::*;
-use cuteafd_loader::push_load::{proto::{self, Event, Forecast, Request}, Conn, JoinArgs, Listener, PushClient};
+use anyhow::Context;
+use cuteafd_loader::push_load::{plan::{Dim, Entry, Pattern, Plan, Steps}, proto::{self, Event, Forecast, Request},
+    Conn, JoinArgs, Listener, PushClient};
 use std::os::fd::AsRawFd;
 use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, thread, time::Duration};
 
@@ -12,6 +14,13 @@ fn pair() -> Result<(TcpStream, TcpStream)> {
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     }
     Ok((client, server))
+}
+fn specs(offers: &[Offer]) -> Vec<proto::RankSpec> {
+    offers.iter().map(|offer| proto::RankSpec { rank: offer.rank as u32, host: offer.host.clone(),
+        arena_bytes: offer.arena_bytes }).collect()
+}
+fn empty_plan() -> Plan {
+    Plan { files: vec![], patterns: vec![], entries: vec![] }
 }
 fn rank_offer(rank: usize) -> Offer {
     Offer { rank, host: format!("rank-{rank}"), arena_bytes: 4096, placement: vec![] }
@@ -28,7 +37,10 @@ fn absent_rank_or_rejected_plan_uses_mount_without_joining() -> Result<()> {
         let pairs = (0..2).map(|_| pair()).collect::<Result<Vec<_>>>()?;
         let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
         let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| thread::spawn(move || -> Result<()> {
-            assert!(offer(&mut stream, if missing && rank == 1 { None } else { Some(rank_offer(rank)) })?.is_none());
+            let begin = offer(&mut stream, if missing && rank == 1 { None } else { Some(rank_offer(rank)) })?;
+            let Begin::Declined(cause) = begin else { panic!("rank {rank} joined a declined group") };
+            let want = if missing { "rank 1: no push offer: unavailable" } else { "push setup: fixture plan rejected" };
+            assert_eq!(cause, want);
             Ok(())
         })).collect::<Vec<_>>();
         coordinate(&mut clients, |_| anyhow::bail!("fixture plan rejected"))?;
@@ -43,7 +55,8 @@ fn fallback_records_every_failing_rank_and_its_own_cause() -> Result<()> {
     let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| thread::spawn(move || -> Result<()> {
         let offered = if rank == 0 { Ok(rank_offer(rank)) } else { Err(format!("fixture cause {rank}")) };
-        assert!(offer_with(&mut stream, offered)?.is_none());
+        assert_eq!(offer_with(&mut stream, offered)?, Begin::Declined(
+            "rank 1: no push offer: fixture cause 1; rank 2: no push offer: fixture cause 2".into()));
         Ok(())
     })).collect::<Vec<_>>();
     let outcome = coordinate_outcome(&mut clients, |_| unreachable!("an absent offer never prepares"))?;
@@ -86,7 +99,8 @@ fn commit_waits_for_every_initialized_rank_and_retry_waits_for_owner_drops() -> 
         let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| {
             let live = live.clone(); let initialized = initialized.clone();
             thread::spawn(move || -> Result<()> {
-                assert_eq!(offer(&mut stream, Some(rank_offer(rank)))?, Some((7, 11)));
+                assert_eq!(offer(&mut stream, Some(rank_offer(rank)))?,
+                    Begin::Join(Credentials { group: 7, token: 11, rank: rank as u32 }));
                 joined(&mut stream, !(failure == 1 && rank == 1))?;
                 initialized.fetch_add(1, Ordering::SeqCst);
                 let committed = completed(&mut stream, !(failure != 0 && rank == 1))?;
@@ -101,7 +115,7 @@ fn commit_waits_for_every_initialized_rank_and_retry_waits_for_owner_drops() -> 
             })
         }).collect::<Vec<_>>();
         let client = PushClient::at(socket, Duration::from_secs(5))?;
-        coordinate(&mut clients, |_| Ok(client.create(vec![], vec![])?))?;
+        coordinate(&mut clients, |offers| Ok(client.create(specs(offers), &empty_plan())?))?;
         for job in jobs { job.join().unwrap()?; }
         hub.join().unwrap()?;
     }
@@ -153,11 +167,13 @@ fn socket_join_transaction(reject_before_start: bool) -> Result<()> {
     let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| {
         let socket = socket.clone(); let live = live.clone(); let mounted = mounted.clone();
         thread::spawn(move || -> Result<()> {
-            let (group, token) = offer(&mut stream, Some(rank_offer(rank)))?.expect("group missing");
+            let credentials = offer(&mut stream, Some(rank_offer(rank)))?.credentials().expect("group missing");
+            assert_eq!(credentials.rank, rank as u32, "one hub group keeps group-wide ranks");
+            let Credentials { group, token, rank: member } = credentials;
             let client = PushClient::at(socket, Duration::from_secs(5))?;
             let ring = tempfile::tempfile()?;
             ring.set_len(4096)?;
-            let consumer = client.join(JoinArgs { group, token, rank: rank as u32,
+            let consumer = client.join(JoinArgs { group, token, rank: member,
                 ring_fd: ring.as_raw_fd(), slots: 1, slot_bytes: 4096 });
             joined(&mut stream, consumer.is_ok())?;
             let initialized = match consumer {
@@ -180,9 +196,7 @@ fn socket_join_transaction(reject_before_start: bool) -> Result<()> {
         })
     }).collect::<Vec<_>>();
     let client = PushClient::at(socket, Duration::from_secs(5))?;
-    coordinate(&mut clients, |offers| Ok(client.create(offers.iter().map(|offer|
-        proto::RankSpec { rank: offer.rank as u32, host: offer.host.clone(), arena_bytes: offer.arena_bytes })
-        .collect(), vec![])?))?;
+    coordinate(&mut clients, |offers| Ok(client.create(specs(offers), &empty_plan())?))?;
     for job in jobs { job.join().unwrap()?; }
     hub.join().unwrap()?;
     assert_eq!(mounted.load(Ordering::SeqCst), if reject_before_start { 2 } else { 0 });
@@ -199,13 +213,179 @@ fn server_rejecting_join_before_start_falls_back_for_whole_group() -> Result<()>
     socket_join_transaction(true)
 }
 
+/// An Ergo-sized manifest (one 150-byte namespace path per expert shard): the
+/// whole group's Create request is past both the hub's 128 KiB message buffer
+/// and a default 208 KiB socket send buffer (EMSGSIZE, os error 90).
+fn large_manifest(ranks: u32, files_per_rank: u32) -> Plan {
+    let patterns = (0..2).map(|run| Pattern { run: 64 + run, dims: vec![Dim {
+        steps: Steps::Count(4), src_stride: 4096, dst_stride: 128 }] }).collect();
+    let mut files = Vec::new();
+    let mut entries = Vec::new();
+    for rank in 0..ranks {
+        for shard in 0..files_per_rank {
+            entries.push(Entry { file: files.len() as u32, pattern: shard % 2, src_base: 4096,
+                dst_base: u64::from(shard) * 512, rank });
+            files.push(format!("hf-home/hub/models--org--Model-EXL3-K4-MC/snapshots/{:040x}/\
+                shared-layer-{:03}-experts-{:03}-{:03}-0001.safetensors", 0x6e3b_u64, shard / 32, rank, shard % 32));
+        }
+    }
+    Plan { files, patterns, entries }
+}
+
+#[test]
+fn large_manifest_setup_splits_into_hub_groups_that_each_fit_and_commits() -> Result<()> {
+    const RANKS: usize = 3;
+    let plan = large_manifest(RANKS as u32, 600);
+    let whole = proto::encode(&Request::Create { version: proto::VERSION,
+        ranks: specs(&(0..RANKS).map(rank_offer).collect::<Vec<_>>()), files: plan.files.clone() }).len();
+    assert!(whole > 212_992 && whole > proto::MAX_MSG, "fixture manifest is {whole} bytes");
+    let directory = tempfile::Builder::new().prefix("ws-").tempdir_in("/tmp")?;
+    let socket = directory.path().join("push.sock").to_string_lossy().into_owned();
+    let listener = Listener::bind(&socket)?;
+    // group -> (rank conns, the part as the hub received it)
+    type Parts = std::sync::Mutex<std::collections::BTreeMap<u64, (Vec<Conn>, Option<(Vec<proto::RankSpec>, Plan)>)>>;
+    let parts: Arc<Parts> = Arc::default();
+    let hub = {
+        let parts = parts.clone();
+        thread::spawn(move || -> Result<()> {
+            let mut handlers = Vec::new();
+            for _ in 0..2 * RANKS {
+                let conn = listener.accept()?;
+                conn.set_timeout(Some(Duration::from_secs(5)))?;
+                let parts = parts.clone();
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    // A larger message would fail `recv` as truncated, as in sparknestd.
+                    match request(&conn)? {
+                        Request::Create { ranks, files, .. } => {
+                            let group = {
+                                let mut parts = parts.lock().unwrap();
+                                let group = 100 + parts.len() as u64;
+                                parts.insert(group, (Vec::new(), None));
+                                group
+                            };
+                            conn.send_event(&Event::Created { group, token: group + 1000 })?;
+                            let mut plan = Plan { files, patterns: vec![], entries: vec![] };
+                            loop {
+                                match request(&conn)? {
+                                    Request::Patterns(batch) => plan.patterns.extend(batch),
+                                    Request::Entries(batch) => plan.entries.extend(batch),
+                                    Request::Start => break,
+                                    other => anyhow::bail!("unexpected setup request {other:?}"),
+                                }
+                            }
+                            conn.send_event(&Event::Planned(Forecast::default()))?;
+                            // Every rank joined before the coordinator started.
+                            let rank_conns = {
+                                let mut parts = parts.lock().unwrap();
+                                let part = parts.get_mut(&group).unwrap();
+                                ensure!(part.0.len() == ranks.len(), "Start before every part rank joined");
+                                part.1 = Some((ranks, plan));
+                                std::mem::take(&mut part.0)
+                            };
+                            for rank in &rank_conns { rank.send_event(&Event::Done)?; }
+                            conn.send_event(&Event::Progress { done: 1, total: 1 })?;
+                            conn.send_event(&Event::Done)?;
+                            ensure!(conn.event()?.is_none(), "coordinator kept the group open");
+                        }
+                        Request::Join { group, token, .. } => {
+                            ensure!(token == group + 1000, "rank joined with another group's token");
+                            // Recorded before Joined: the coordinator starts once every rank reports it.
+                            let mut parts = parts.lock().unwrap();
+                            let part = parts.get_mut(&group).context("unknown group")?;
+                            conn.send_event(&Event::Joined)?;
+                            part.0.push(conn);
+                        }
+                        other => anyhow::bail!("unexpected first request {other:?}"),
+                    }
+                    Ok(())
+                }));
+            }
+            for handler in handlers { handler.join().unwrap()?; }
+            Ok(())
+        })
+    };
+    let pairs = (0..RANKS).map(|_| pair()).collect::<Result<Vec<_>>>()?;
+    let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| {
+        let socket = socket.clone();
+        thread::spawn(move || -> Result<Credentials> {
+            let credentials = offer(&mut stream, Some(rank_offer(rank)))?.credentials().context("group missing")?;
+            let ring = tempfile::tempfile()?;
+            ring.set_len(4096)?;
+            let consumer = PushClient::at(socket, Duration::from_secs(5))?.join(JoinArgs {
+                group: credentials.group, token: credentials.token, rank: credentials.rank,
+                ring_fd: ring.as_raw_fd(), slots: 1, slot_bytes: 4096 })?;
+            joined(&mut stream, true)?;
+            ensure!(matches!(consumer.next()?, Event::Done), "rank part not done");
+            ensure!(completed(&mut stream, true)?, "group did not commit");
+            Ok(credentials)
+        })
+    }).collect::<Vec<_>>();
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let expected = plan.clone();
+    let outcome = coordinate_outcome(&mut clients, |offers| Ok(client.create(specs(offers), &expected)?))?;
+    let credentials = jobs.into_iter().map(|job| job.join().unwrap()).collect::<Result<Vec<_>>>()?;
+    hub.join().unwrap()?;
+    assert!(matches!(outcome, Outcome::Committed { group: 100, ranks: RANKS }), "{outcome:?}");
+    // Any two ranks' manifests are past the limit: one hub group per rank.
+    let parts = std::mem::take(&mut *parts.lock().unwrap());
+    assert_eq!(parts.len(), RANKS);
+    let mut received = Vec::new();
+    for (rank, credentials) in credentials.iter().enumerate() {
+        assert_eq!(credentials.rank, 0, "rank {rank} is the first rank of its own part");
+        let (specs, part) = parts[&credentials.group].1.clone().context("part never started")?;
+        assert_eq!(specs, vec![proto::RankSpec { rank: 0, ..specs_for(rank) }]);
+        assert!(proto::encode(&Request::Create { version: proto::VERSION, ranks: specs, files: part.files.clone() })
+            .len() <= proto::MAX_MSG);
+        received.extend(part.entries.iter().map(|entry| (rank as u32, part.files[entry.file as usize].clone(),
+            part.patterns[entry.pattern as usize].clone(), entry.src_base, entry.dst_base)));
+    }
+    let mut sent = plan.entries.iter().map(|entry| (entry.rank, plan.files[entry.file as usize].clone(),
+        plan.patterns[entry.pattern as usize].clone(), entry.src_base, entry.dst_base)).collect::<Vec<_>>();
+    received.sort_by(|a, b| (a.0, &a.1, a.4).cmp(&(b.0, &b.1, b.4)));
+    sent.sort_by(|a, b| (a.0, &a.1, a.4).cmp(&(b.0, &b.1, b.4)));
+    assert!(received == sent, "split parts must deliver exactly the planned entries");
+    Ok(())
+}
+
+fn specs_for(rank: usize) -> proto::RankSpec {
+    specs(&[rank_offer(rank)]).remove(0)
+}
+
+#[test]
+fn single_rank_manifest_past_the_limit_declines_naming_emsgsize_and_size() -> Result<()> {
+    let plan = large_manifest(1, 1200);
+    let pairs = (0..2).map(|_| pair()).collect::<Result<Vec<_>>>()?;
+    let (mut clients, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let jobs = servers.into_iter().enumerate().map(|(rank, mut stream)| thread::spawn(move || -> Result<Begin> {
+        offer(&mut stream, Some(rank_offer(rank)))
+    })).collect::<Vec<_>>();
+    // No hub listens: the size is refused before any socket is opened.
+    let client = PushClient::at("/tmp/ws-no-hub-for-this-test.sock".into(), Duration::from_secs(5))?;
+    let outcome = coordinate_outcome(&mut clients, |offers| Ok(client.create(specs(offers), &plan)?))?;
+    let Outcome::Fallback { group: None, failures } = outcome else { panic!("{outcome:?}") };
+    let [(None, cause)] = failures.as_slice() else { panic!("{failures:?}") };
+    for job in jobs {
+        let Begin::Declined(reason) = job.join().unwrap()? else { panic!("declined group joined") };
+        assert_eq!(&reason, cause, "every rank gets the coordinator's own cause");
+    }
+    let bytes = proto::encode(&Request::Create { version: proto::VERSION, ranks: vec![proto::RankSpec {
+        rank: 0, ..specs_for(0) }], files: plan.files.clone() }).len();
+    assert!(cause.starts_with("push setup: rank 0's source manifest of 1200 files"), "{cause}");
+    assert!(cause.contains(&format!("{bytes}-byte push Create request")), "{cause}");
+    assert!(cause.contains(&format!("{}-byte SparkNest push message limit", proto::MAX_MSG)), "{cause}");
+    assert!(cause.contains("EMSGSIZE, os error 90"), "{cause}");
+    Ok(())
+}
+
 #[test]
 fn oversized_offer_selects_mount_without_corrupting_admission() -> Result<()> {
     let (client, mut worker) = pair()?;
     let job = thread::spawn(move || -> Result<()> {
         let mut reported = rank_offer(0);
         reported.host = "x".repeat(super::super::CONTROL_LIMIT);
-        assert!(offer(&mut worker, Some(reported))?.is_none());
+        assert_eq!(offer(&mut worker, Some(reported))?,
+            Begin::Declined("rank 0: no push offer: push offer exceeds the control frame limit".into()));
         write(&mut worker, &Frame::Drained)?;
         Ok(())
     });
@@ -243,8 +423,8 @@ fn delayed_begin_uses_coordinator_admission_bound_not_selection_timeout() -> Res
     let job = thread::spawn(move || offer(&mut worker, Some(rank_offer(0))));
     assert!(matches!(read::<Frame>(&coordinator)?, Frame::Offer { .. }));
     thread::sleep(Duration::from_millis(150));
-    write(&mut coordinator, &Frame::Begin { credentials: None })?;
-    assert!(job.join().unwrap()?.is_none());
+    write(&mut coordinator, &Frame::Begin { credentials: None, reason: None })?;
+    assert!(job.join().unwrap()?.credentials().is_none());
     Ok(())
 }
 

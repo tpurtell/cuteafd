@@ -7544,10 +7544,11 @@ def test_push_group_appends_coordinator_suffix_before_one_finish_and_upload(form
     assert plan.index("plan.append(") < plan.index("(coordinator.append)") < plan.index("builder.finish()?")
     assert "offers.len()" not in plan.split("let mut plans", 1)[1]
     assert prepare.count("checked_plan(") == 1
+    # One create opens the hub group(s) and uploads the whole checked plan.
+    assert prepare.count(".create(ranks, &checked.plan)?") == 1
     assert prepare.count(".create(") == 1
-    assert prepare.count("checked.upload(&group)?") == 1
     assert "builder.finish(" not in prepare
-    assert prepare.index("checked_plan(") < prepare.index(".create(") < prepare.index("checked.upload(")
+    assert prepare.index("checked_plan(") < prepare.index(".create(")
 
 
 @pytest.mark.parametrize("model_type,model", [

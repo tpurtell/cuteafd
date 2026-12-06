@@ -178,7 +178,7 @@ pub(crate) struct DenseRank<D> {
 pub(crate) fn receive_tp2<'a>(
     device: crate::shared::memory::device::Device<'a>, catalog: &OfficialV41Catalog, plan: CoordinatorExpertPlan,
     checked: &CheckedPlan, rank: usize, client: &cuteafd_loader::push_load::PushClient,
-    stream: &mut std::net::TcpStream, credentials: (u64, u64), slots: usize, slot_bytes: usize,
+    stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials, slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
     receive_rank::<NoDense>(device, Some((catalog, plan, checked)), None, rank, client, stream, credentials,
         slots, slot_bytes)
@@ -232,7 +232,7 @@ fn join_stage<T>(group: u64, rank: usize, device: i32, stage: &'static str, byte
 pub(crate) fn receive_rank<'a, D: PushDestination<Delivered = ()>>(
     device: crate::shared::memory::device::Device<'a>,
     tp2: Option<(&OfficialV41Catalog, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
-    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: (u64, u64),
+    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials,
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
     receive_sets_rank(device, tp2.into_iter().map(|(catalog, plan, checked)| (Some(catalog), plan, checked)).collect(),
@@ -248,7 +248,7 @@ fn single_set(mut sets: Vec<PushedExperts<'_>>) -> Result<PushedExperts<'_>> {
 fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     device: crate::shared::memory::device::Device<'a>,
     tp2: Vec<(Option<&OfficialV41Catalog>, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
-    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: (u64, u64),
+    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials,
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<Vec<PushedExperts<'a>>>> {
     use crate::shared::memory::{push_consumer, push_initialize, weight_arena::ExpectedCoverage};
@@ -258,7 +258,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     ensure!(!tp2.is_empty() || dense.is_some(), "coordinator rank receives nothing");
     let reads = crate::shared::memory::load_timing::Split::start();
     let library = device.library;
-    let (group, token) = credentials;
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     tracing::info!(group, rank, device = device.id, expert_sets = tp2.len(), dense = dense.is_some(),
         "coordinator push rank joining load group");
     let joined = device.run(|| -> Result<_> {
@@ -280,7 +280,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                     bytes: ring_bytes, owner: "receive ring", source: source.into() }.into()))?;
         let joined = join_stage(group, rank, device.id, "SparkNest client.join", ring_bytes, || {
             Ok(client.join(cuteafd_loader::push_load::JoinArgs { group, token,
-                rank: u32::try_from(rank)?, ring_fd: ring.fd().as_raw_fd(),
+                rank: member, ring_fd: ring.fd().as_raw_fd(),
                 slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?)
         })?;
         Ok((arena, ring, joined))
@@ -833,8 +833,15 @@ impl CoordinatorPush {
 /// Planning failures must participate in Begin/decline before being returned.
 fn planned_offer<T>(stream: &mut std::net::TcpStream, planned: Result<T>,
     offer: std::result::Result<cuteafd_transport::worker_selection::push::Offer, String>)
-    -> Result<Option<(T, (u64, u64))>> {
-    let credentials = cuteafd_transport::worker_selection::push::offer_with(stream, offer)?;
+    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
+    use cuteafd_transport::worker_selection::push::Begin;
+    let begin = cuteafd_transport::worker_selection::push::offer_with(stream, offer)?;
     let planned = planned.map_err(PushStartupError::Planning)?;
-    Ok(credentials.map(|credentials| (planned, credentials)))
+    Ok(match begin {
+        Begin::Join(credentials) => Some((planned, credentials)),
+        Begin::Declined(cause) => {
+            tracing::warn!(%cause, "coordinator push group declined");
+            None
+        }
+    })
 }

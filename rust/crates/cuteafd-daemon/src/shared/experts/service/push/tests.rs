@@ -88,7 +88,10 @@ fn namespace_access_failure_declines_all_spark_ranks_before_typed_startup_error(
         let error = plan_offer_namespace(std::path::Path::new("/fixture"), &mut second, planned,
             |_, host| Ok(((), Offer { rank: 1, host: host.into(), arena_bytes: 1, placement: vec![] })))
             .unwrap_err();
-        assert!(matches!(error.downcast_ref::<PushStartupError>(), Some(PushStartupError::Uncommitted)));
+        // The rank names the coordinator's own cause, not only "did not commit".
+        assert!(matches!(error.downcast_ref::<PushStartupError>(), Some(PushStartupError::Uncommitted(Some(cause)))
+            if cause.starts_with("rank 0: no push offer: cannot discover SparkNest namespace")
+                && cause.ends_with("(os error 13)")), "{error:#}");
         Ok(())
     });
     let error = plan_offer_namespace::<()>(root.path(), &mut first,
@@ -124,7 +127,7 @@ fn planning_panic_declines_before_typed_rejection_and_releases_peer() -> Result<
     });
     let peer = std::thread::spawn(move || -> Result<()> {
         assert!(push::offer_with(&mut second, Ok(Offer { rank: 1, host: "peer".into(), arena_bytes: 1,
-            placement: vec![] }))?.is_none());
+            placement: vec![] }))?.credentials().is_none());
         Ok(())
     });
     let error = plan_offer_namespace::<()>(std::path::Path::new("/fixture"), &mut first,
@@ -157,7 +160,7 @@ fn required_receive_reports_failure_only_after_the_peer_drain_barrier() -> Resul
         assert!(!push::completed_with(&mut worker, Err("injected delivery failure".into()))?);
         push::drained(&mut worker)?;
         let error = required_receive::<()>(Ok(None)).unwrap_err();
-        assert!(matches!(error.downcast_ref::<PushStartupError>(), Some(PushStartupError::Uncommitted)));
+        assert!(matches!(error.downcast_ref::<PushStartupError>(), Some(PushStartupError::Uncommitted(None))));
         Ok(())
     });
     let completed: serde_json::Value = read_control(&driver)?;
@@ -274,7 +277,8 @@ fn spark_exl3_ring_to_shared_owner_is_mount_exact_and_drops_before_retry() -> Re
         });
         let client = PushClient::at(socket, Duration::from_secs(10))?;
         let before = fixture.events()?;
-        let weights = receive(&library, plan, &checked, &budgets, 1, &client, &mut worker, 7, 11)?;
+        let weights = receive(&library, plan, &checked, &budgets, 1, &client, &mut worker,
+            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 1 })?;
         server.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked"))??;
         if fail {
             assert!(weights.is_none());

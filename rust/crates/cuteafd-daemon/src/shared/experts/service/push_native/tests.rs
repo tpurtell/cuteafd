@@ -170,7 +170,8 @@ fn native_planes_ring_exact_commit_and_failed_transactions_drain_before_mount() 
                 Ok(())
             });
             let client = PushClient::at(socket, Duration::from_secs(20))?;
-            let weights = receive(&library, plan, &checked, &selections, &budgets, 0, &client, &mut worker, 7, 11)?;
+            let weights = receive(&library, plan, &checked, &selections, &budgets, 0, &client, &mut worker,
+            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 0 })?;
             server.join().map_err(|_| anyhow::anyhow!("native fake server panicked"))??;
             if outcome == 0 {
                 let mut weights = weights.context("successful native push fell back")?;

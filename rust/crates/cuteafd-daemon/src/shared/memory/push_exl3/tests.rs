@@ -47,7 +47,7 @@ fn rendezvous_rejects_changed_worker_placement_for_the_complete_group() -> Resul
         if rank == 1 { placement[0].slice.unit_map = Some("different-source-units".into()); }
         jobs.push(thread::spawn(move || -> Result<()> {
             assert!(push::offer(&mut worker, Some(Offer { rank, host: format!("rank-{rank}"),
-                arena_bytes: 4100, placement }))?.is_none(), "mismatched group joined push");
+                arena_bytes: 4100, placement }))?.credentials().is_none(), "mismatched group joined push");
             Ok(())
         }));
     }

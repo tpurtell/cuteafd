@@ -179,7 +179,7 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
     use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     let first = plan.layers.first().context("Qwen4 MoE Spark rank has no layers")?.map().layer;
     let layers = first..first + plan.layers.len();
-    let Some(((pushed, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((pushed, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let pushed = RankPlan::new(&sources.inventory().geometry, layers, config.world, config.rank)?;
         let checked = pushed.checked(sources, root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
@@ -195,13 +195,14 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
             arena_bytes: pushed.layout.logical_bytes() as u64, placement: pushed.placement.clone() };
         Ok(((pushed, checked), offer))
     })? else { return Ok(None) };
-    super::push::required_receive(receive(library, &pushed, &checked, linked, rows, config.rank, stream, group, token))
+    super::push::required_receive(receive(library, &pushed, &checked, linked, rows, config.rank, stream, credentials))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qwen4moe::RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: &[usize],
-    rank_id: usize, stream: &mut std::net::TcpStream, group: u64, token: u64) -> Result<Option<ResidentExperts<'a, 'a>>> {
+    rank_id: usize, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials) -> Result<Option<ResidentExperts<'a, 'a>>> {
+    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
     use crate::shared::memory::{push_consumer, weight_arena::{ExpectedCoverage, LoadingArena}, HostAllocation};
     use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     use cuteafd_transport::worker_selection::push;
@@ -215,7 +216,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let window = device.run(|| HostAllocation::new(library, lookup_bytes(&plan.arena), Tag::staging("qwen4moe/push/first_unit")))?;
         let rank = cuteafd_loader::push_load::PushClient::default().join(cuteafd_loader::push_load::JoinArgs {
-            group, token, rank: u32::try_from(rank_id)?, ring_fd: ring.fd().as_raw_fd(),
+            group, token, rank: member, ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, window, rank))
     })();

@@ -75,8 +75,7 @@ pub(crate) fn prepare(snapshot: &Path, layers: Range<usize>,
     let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
-    let group = PushClient::default().create(ranks, checked.plan.files.clone())?;
-    checked.upload(&group)?;
+    let group = PushClient::default().create(ranks, &checked.plan)?;
     Ok(group)
 }
 

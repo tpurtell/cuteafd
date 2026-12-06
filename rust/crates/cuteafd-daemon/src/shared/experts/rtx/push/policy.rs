@@ -17,8 +17,10 @@ pub(crate) enum PushStartupError {
     Planning(#[source] anyhow::Error),
     #[error("required coordinator push delivery failed: {0:#}")]
     Delivery(#[source] anyhow::Error),
-    #[error("required coordinator push did not commit; mount loading is forbidden in a SparkNest namespace")]
-    Uncommitted,
+    /// The cause is the coordinator's, when the group never opened.
+    #[error("required coordinator push did not commit{}; mount loading is forbidden in a SparkNest namespace",
+        .0.as_deref().map(|cause| format!(" ({cause})")).unwrap_or_default())]
+    Uncommitted(Option<String>),
 }
 
 impl PushPolicy {
@@ -49,7 +51,7 @@ impl PushPolicy {
         match delivered.map_err(PushStartupError::Delivery)? {
             Some(value) => Ok(Some(value)),
             None if self == Self::Mount => Ok(None),
-            None => Err(PushStartupError::Uncommitted),
+            None => Err(PushStartupError::Uncommitted(None)),
         }
     }
 }
@@ -72,7 +74,7 @@ mod tests {
     fn engaged_push_never_turns_planning_or_delivery_failure_into_mount() {
         assert!(matches!(PushPolicy::Required.plan::<()>(|| anyhow::bail!("bad headers")),
             Err(PushStartupError::Planning(_))));
-        assert!(matches!(PushPolicy::Required.committed::<()>(Ok(None)), Err(PushStartupError::Uncommitted)));
+        assert!(matches!(PushPolicy::Required.committed::<()>(Ok(None)), Err(PushStartupError::Uncommitted(None))));
         assert!(matches!(PushPolicy::Required.committed::<()>(Err(anyhow::anyhow!("drained failure"))),
             Err(PushStartupError::Delivery(_))));
         assert_eq!(PushPolicy::Required.committed(Ok(Some(7))).unwrap(), Some(7));
