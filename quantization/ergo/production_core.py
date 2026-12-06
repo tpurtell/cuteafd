@@ -14,6 +14,10 @@ from inkling2 import numerical
 
 SUFFIXES = ("trellis", "suh", "svh", "mul1")
 BARS = {8: 1e-4, 6: 1e-3}
+# GPTQModel quantize._quantize_exl3_body offloads full FP32 work buffers
+# to host above this cell count. The pinned 2^31-cell head then owns ~52 GiB
+# transient per width, so overlapping K8/K6 is not admissible at 80 GiB.
+EXL3_CPU_BUFFER_OFFLOAD_CELLS = 500_000_000
 
 
 class _PinnedSlotWorker:
@@ -104,7 +108,11 @@ def _warmup_exl3_caches(device):
 def encode_dual_width(name, weight, covariance, widths, device, metrics):
     """Encode dual widths (e.g. K8 + K6) concurrently on two persistent CUDA streams."""
     dev = torch.device(device)
-    if (dev.type != "cuda" or len(widths) != 2 or weight.shape[1] > 16384):
+    if (dev.type != "cuda" or len(widths) != 2 or weight.shape[1] > 16384
+            or weight.numel() > EXL3_CPU_BUFFER_OFFLOAD_CELLS):
+        # Existing serial encode returns from each full projection before the
+        # next allocation; only the finished packed tensors/metrics survive.
+        # Keep identical per-width inputs, seed, arithmetic, and order.
         return encode(name, weight, covariance, widths, device, metrics)
     free, _ = torch.cuda.mem_get_info(dev)
     # Require >= 16 GiB free VRAM so two concurrent 8192/10240 LDLQ streams never pressure budget.

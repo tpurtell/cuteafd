@@ -74,6 +74,124 @@ ORCHESTRATION_UPGRADE_ALLOWLIST = frozenset((
 ))
 
 
+# Exactly one reviewed memory-scheduling patch, not a general permission to
+# change production_core. The restoration is scoped to the final head only;
+# qualification reuse cannot traverse this exception.
+HEAD_SERIAL_CORE = "quantization/ergo/production_core.py"
+HEAD_SERIAL_BEFORE = "1fd89da8ceaee082a19ef17f2530c2383e816fd790e96909884798bdde6ddd39"
+HEAD_SERIAL_AFTER = "75433cde9610929b97d23f5b66e96468446d944303e34e38535b1cd1f55aa1dd"
+HEAD_SERIAL_SCOPE = "ergo-final-head-host-serialization-v1"
+
+
+def _head_serialization_upgrade(old_code: dict, new_code: dict) -> bool:
+    return (isinstance(old_code, dict) and isinstance(new_code, dict)
+            and old_code.get(HEAD_SERIAL_CORE) == HEAD_SERIAL_BEFORE
+            and new_code.get(HEAD_SERIAL_CORE) == HEAD_SERIAL_AFTER)
+
+
+def _head_expected_frontier(parent_key: str) -> dict:
+    return dict(identity_sha256=parent_key, phase="head", next_layer=recipe.LAYERS,
+                stage=f"boundary-{recipe.LAYERS:03d}", retire=[])
+
+
+def _head_metric_names() -> set[str]:
+    return {f"layer-{i:03d}" for i in range(recipe.LAYERS)}
+
+
+def _head_group_names() -> set[str]:
+    return (_head_metric_names()
+            | {f"layer-{i:03d}-experts-{first:03d}-{first+8:03d}"
+               for i in range(1, recipe.LAYERS) for first in range(0, recipe.EXPERTS, 8)})
+
+
+def _head_stage_names() -> set[str]:
+    return {f"boundary-{recipe.LAYERS:03d}-{split}" for split in ("calibration", "heldout")}
+
+
+def _head_serialization_diagnosis(diag: dict, parent_key: str) -> dict:
+    """Persisted scope for the exact old/new production_core SHA exception.
+
+    Historical lineage can be loaded after the final frontier has advanced.
+    Its immutable original diagnosis must still carry the audited head scope.
+    """
+    witness = diag.get("head_serialization")
+    expected_fields = {"frontier", "frontier_sha256", "boundary_manifest_sha256",
+                       "decoder_metrics_sha256", "decoder_transfer_digest",
+                       "decoder_metric_count", "decoder_group_count",
+                       "producer_audit_sha256", "receiver_audit_sha256"}
+    if (diag.get("scope") != HEAD_SERIAL_SCOPE or not isinstance(witness, dict)
+            or set(witness) != expected_fields or witness["frontier"] != _head_expected_frontier(parent_key)
+            or witness["decoder_metric_count"] != 32768 or witness["decoder_group_count"] != 2080):
+        raise ValueError("head serialization upgrade requires the exact boundary-064 scope")
+    for key in ("frontier_sha256", "decoder_transfer_digest", "producer_audit_sha256", "receiver_audit_sha256"):
+        if not isinstance(witness[key], str) or not HEX64.fullmatch(witness[key]):
+            raise ValueError("head serialization scope has an invalid audit digest")
+    for key, names in (("boundary_manifest_sha256", _head_stage_names()),
+                       ("decoder_metrics_sha256", _head_metric_names())):
+        mapping = witness[key]
+        if (not isinstance(mapping, dict) or mapping.keys() != names
+                or any(not isinstance(sha, str) or not HEX64.fullmatch(sha) for sha in mapping.values())):
+            raise ValueError("head serialization scope has an incomplete sealed decoder inventory")
+    return witness
+
+
+def _verify_head_serialization_frontier(root: Path, diag: dict, parent_key: str, prior_attempt: dict) -> None:
+    """Read-only check before creating the narrow final-head transition."""
+    witness = _head_serialization_diagnosis(diag, parent_key)
+    root = Path(root)
+    frontier_raw = regular(root / "frontier.json").read_bytes()
+    if (prior_attempt.get("status") not in ("running", "failed")
+            or hashlib.sha256(frontier_raw).hexdigest() != witness["frontier_sha256"]
+            or json.loads(frontier_raw) != witness["frontier"]
+            or (root / "encoding-complete.json").exists()
+            or (root / "writers" / "outer").exists()):
+        raise ValueError("head serialization upgrade requires an interrupted final-head frontier")
+    metrics = root / "metrics"
+    expected_metrics = _head_metric_names()
+    if {p.name for p in metrics.iterdir()} != {name + ".json" for name in expected_metrics}:
+        raise ValueError("head serialization upgrade requires all 64 sealed decoder metrics and no head fit")
+    for name in sorted(expected_metrics):
+        raw = regular(metrics / (name + ".json")).read_bytes()
+        rows = json.loads(raw)
+        if (hashlib.sha256(raw).hexdigest() != witness["decoder_metrics_sha256"][name]
+                or not isinstance(rows, list) or len(rows) != (8 if name == "layer-000" else 520)):
+            raise ValueError("head serialization sealed decoder metric differs: " + name)
+    stages = root / "stages"
+    if {p.name for p in stages.iterdir()} != _head_stage_names():
+        raise ValueError("head serialization requires only the two sealed boundary-064 stages")
+    for name in sorted(_head_stage_names()):
+        directory = stages / name
+        raw = regular(directory / "manifest.json").read_bytes()
+        doc = json.loads(raw)
+        if (hashlib.sha256(raw).hexdigest() != witness["boundary_manifest_sha256"][name]
+                or doc.get("identity") != parent_key or doc.get("stage") != name
+                or not doc.get("entries")):
+            raise ValueError("head serialization boundary manifest differs: " + name)
+        for entry in doc["entries"]:
+            path = regular(directory / entry["filename"])
+            verify_receipt(path, entry)
+    # The preflight separately verifies actual remote ACKs and all numerical
+    # metrics. Bind its complete local manifest census here before mutation.
+    groups = []
+    labels = set()
+    for directory in sorted((root / "writers").iterdir()):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("head serialization foreign writer directory")
+        state = json.loads(regular(directory / "direct-write-state.json").read_bytes())
+        for label, group in state["groups"].items():
+            if label in labels or not group.get("complete"):
+                raise ValueError("head serialization incomplete or duplicate decoder group")
+            raw = regular(directory / ".transfer-manifests" / (label + ".json")).read_bytes()
+            manifest = json.loads(raw)
+            if manifest.get("label") != label or manifest.get("group") != group:
+                raise ValueError("head serialization producer seal differs: " + label)
+            groups.append(dict(writer=digest(manifest["identity"]), label=label,
+                               seal=digest(manifest), manifest_sha256=hashlib.sha256(raw).hexdigest()))
+            labels.add(label)
+    if labels != _head_group_names() or digest(sorted(groups, key=lambda row: row["label"])) != witness["decoder_transfer_digest"]:
+        raise ValueError("head serialization sealed decoder transfer inventory differs")
+
+
 def _atomic_bytes(path: Path, data: bytes) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +236,9 @@ def _check_code_upgrade_only(
             if path in old_code and path not in new_code:
                 raise ValueError(f"orchestration upgrade cannot drop tracked orchestration file: {path}")
             continue
+        if (path == HEAD_SERIAL_CORE and not for_qualification
+                and _head_serialization_upgrade(old_code, new_code)):
+            continue  # Exact SHA pair; record_transition also enforces final-head scope.
         if path == GPTQ_LOCK_FILE:
             if path not in old_code or path not in new_code:
                 if for_qualification:
@@ -293,6 +414,13 @@ def check_compatible_identities(parent: dict, child: dict) -> None:
             raise ValueError(
                 "GPTQModel fork/extension upgrade requires a fresh down_qualification_sha256 receipt"
             )
+    if _head_serialization_upgrade(parent.get("code"), child.get("code")):
+        p_code, c_code = parent["code"], child["code"]
+        changed = {path for path in set(p_code) | set(c_code) if p_code.get(path) != c_code.get(path)}
+        if (fork_changed or ext_changed or parent.get("down_qualification_sha256") == child.get("down_qualification_sha256")
+                or changed != {HEAD_SERIAL_CORE, "quantization/ergo/lineage.py"}
+                or "quantization/ergo/lineage.py" not in p_code or "quantization/ergo/lineage.py" not in c_code):
+            raise ValueError("head serialization permits only the exact core/lineage patch and a fresh qualification")
     _check_code_upgrade_only(
         parent.get("code"),
         child.get("code"),
@@ -475,6 +603,8 @@ def _validate_lineage_document(
             pending_attempts=pending_attempts if is_last else None,
         )
         check_diagnosis(prior_attempt, diag, parent_key)
+        if _head_serialization_upgrade(identities[parent_key]["code"], identities[child_key]["code"]):
+            _head_serialization_diagnosis(diag, parent_key)
         target = diag.get("target_identity_sha256")
         if target is not None and target != child_key:
             raise ValueError("lineage transition diagnosis target differs from child identity")
@@ -553,6 +683,8 @@ def record_transition(
     failure_sha = digest(prior_attempt)
     check_compatible_identities(parent_identity, child_identity)
     check_diagnosis(prior_attempt, diagnosis, parent_key)
+    if _head_serialization_upgrade(parent_identity["code"], child_identity["code"]):
+        _verify_head_serialization_frontier(root, diagnosis, parent_key, prior_attempt)
     target = diagnosis.get("target_identity_sha256")
     if target is not None and target != child_key:
         raise ValueError("diagnosis target_identity_sha256 differs from upgraded producer identity")
