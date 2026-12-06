@@ -146,8 +146,10 @@ pub fn select_rdma_route(ports: &[RdmaPort], peer: std::net::SocketAddr) -> Resu
 static FIXTURE_PORTS: std::sync::OnceLock<Vec<RdmaPort>> = std::sync::OnceLock::new();
 
 /// Test support: makes [`discover`] report one active RoCE v2 port whose GID is the
-/// loopback address, so control connections on 127.0.0.1 select `device` (a CPU
-/// stub native library's endpoints). Process-wide; the first installation wins.
+/// loopback address, and satisfies `verbs_host_available` / `verbs_host_preflight`
+/// without `/dev/infiniband`, so control connections on 127.0.0.1 select `device`
+/// (a CPU stub native library's endpoints) even on hosts without RDMA hardware.
+/// Process-wide; the first installation wins.
 #[cfg(feature = "test-support")]
 pub fn install_loopback_fixture_port(device: &str) {
     FIXTURE_PORTS.get_or_init(|| vec![RdmaPort {
@@ -155,6 +157,18 @@ pub fn install_loopback_fixture_port(device: &str) {
         netdev: None, mtu: Some(4200), roce_v2: vec![(3, Ipv4Addr::LOCALHOST)],
         subnets: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)], pci: None,
     }]);
+}
+
+/// Returns the installed loopback fixture device name when test-support installed one.
+pub(crate) fn loopback_fixture_device() -> Option<&'static str> {
+    #[cfg(feature = "test-support")]
+    {
+        FIXTURE_PORTS.get().and_then(|ports| ports.first()).map(|port| port.device.as_str())
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        None
+    }
 }
 
 /// Discovers this host's RDMA ports. A host without RDMA returns an empty report.

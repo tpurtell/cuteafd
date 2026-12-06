@@ -69,6 +69,12 @@ fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()>
     fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
     fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
     cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+    let preflight = cuteafd_transport::verbs_host_preflight()?;
+    ensure!(
+        preflight.infiniband_path == format!("fixture:{RDMA_DEVICE}")
+            && cuteafd_transport::verbs_host_available(),
+        "loopback fixture port must satisfy verbs-host preflight without /dev/infiniband: {preflight:?}"
+    );
     // The images' ENV: the transport opens its RDMA endpoints through this library.
     // Set before this child starts its runtime threads.
     std::env::set_var("CUTEAFD_NATIVE_LIB", fixture.module_path());
@@ -113,6 +119,7 @@ fn dry_run(onboard: usize) -> Result<()> {
             .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+            .env_remove("CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         anyhow::Ok(command)
     };
@@ -203,6 +210,12 @@ fn dry_run(onboard: usize) -> Result<()> {
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
         cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+        let preflight = cuteafd_transport::verbs_host_preflight()?;
+        ensure!(
+            preflight.infiniband_path == format!("fixture:{RDMA_DEVICE}")
+                && cuteafd_transport::verbs_host_available(),
+            "loopback fixture port must satisfy verbs-host preflight without /dev/infiniband: {preflight:?}"
+        );
         let library = std::sync::Arc::new(base.load()?);
         base.extent_only(&library)?;
         base.configure_memory(&library, 0, RTX_BYTES)?;

@@ -67,24 +67,70 @@ pub fn verbs_host_capabilities() -> TransportCapabilities {
     }
 }
 
-pub fn verbs_host_available() -> bool {
-    Path::new("/dev/infiniband").is_dir()
-}
-
-pub fn verbs_host_preflight() -> Result<VerbsHostPreflight> {
-    let infiniband_path = "/dev/infiniband";
-    if !Path::new(infiniband_path).is_dir() {
+fn verbs_host_preflight_for(
+    infiniband_path: &Path,
+    fixture_device: Option<&str>,
+) -> Result<VerbsHostPreflight> {
+    if let Some(device) = fixture_device {
+        return Ok(VerbsHostPreflight {
+            infiniband_path: format!("fixture:{device}"),
+            frame_protocol: EXPERT_PROTOCOL_V2_FRAME_PROTOCOL.to_owned(),
+            requires_pinned_host_memory: true,
+        });
+    }
+    if !infiniband_path.is_dir() {
         bail!(
-            "verbs-host transport requires RDMA host device directory {infiniband_path}; run on a Spark or native Linux host with RDMA exposed"
+            "verbs-host transport requires RDMA host device directory {}; run on a Spark or native Linux host with RDMA exposed",
+            infiniband_path.display()
         );
     }
     Ok(VerbsHostPreflight {
-        infiniband_path: infiniband_path.to_owned(),
+        infiniband_path: infiniband_path.display().to_string(),
         frame_protocol: EXPERT_PROTOCOL_V2_FRAME_PROTOCOL.to_owned(),
         requires_pinned_host_memory: true,
     })
 }
 
+pub fn verbs_host_available() -> bool {
+    crate::fabric::loopback_fixture_device().is_some() || Path::new("/dev/infiniband").is_dir()
+}
+
+pub fn verbs_host_preflight() -> Result<VerbsHostPreflight> {
+    verbs_host_preflight_for(
+        Path::new("/dev/infiniband"),
+        crate::fabric::loopback_fixture_device(),
+    )
+}
+
 pub fn verbs_host_app_transport_blocker() -> &'static str {
     VERBS_HOST_APP_TRANSPORT_BLOCKER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbs_host_preflight_accepts_loopback_fixture_without_dev_infiniband() {
+        let missing = Path::new("/nonexistent/cuteafd-test-no-infiniband");
+        assert!(!missing.is_dir());
+
+        let err = verbs_host_preflight_for(missing, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/nonexistent/cuteafd-test-no-infiniband"));
+
+        let fixture = verbs_host_preflight_for(missing, Some("fixture_rdma0")).unwrap();
+        assert_eq!(fixture.infiniband_path, "fixture:fixture_rdma0");
+        assert_eq!(fixture.frame_protocol, EXPERT_PROTOCOL_V2_FRAME_PROTOCOL);
+        assert!(fixture.requires_pinned_host_memory);
+
+        let existing = tempfile::tempdir().unwrap();
+        let fixture_precedence =
+            verbs_host_preflight_for(existing.path(), Some("fixture_rdma0")).unwrap();
+        assert_eq!(fixture_precedence.infiniband_path, "fixture:fixture_rdma0");
+
+        let host = verbs_host_preflight_for(existing.path(), None).unwrap();
+        assert_eq!(host.infiniband_path, existing.path().display().to_string());
+    }
 }
