@@ -320,6 +320,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                 }
                 if let Ok(buckets) = &buckets {
                     let mut missing = self.forward.weights.missing_live_projections(buckets);
+                    missing.extend(self.forward.missing_native_live(programs));
                     let native = self.stream.device.library;
                     missing.extend(native.missing_live_decode_abi(cuteafd_ffi::LiveDecodeAbiRequirements {
                         load_narrow_f32_bf16: true, ..Default::default()

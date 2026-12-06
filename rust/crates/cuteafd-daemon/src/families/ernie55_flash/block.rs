@@ -80,6 +80,17 @@ impl<'a> LiveBlock<'a> {
             header: std::cell::Cell::new(None) }
     }
 
+    pub(super) fn missing_live(&self, programs: &Programs<'a>, ranks: usize) -> Vec<String> {
+        let mut missing = match cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks) {
+            Ok(contract) => super::programs::missing_live_variants(programs, [contract.name.as_str()]),
+            Err(e) => vec![format!("ERNIE HCA query: {e:#}")],
+        };
+        if let Err(e) = programs.library().ernie_target_ops_live() {
+            missing.push(format!("ERNIE native live rowwise ABI: {e:#}"));
+        }
+        missing
+    }
+
     pub(super) fn bind(&self, programs: &Programs<'a>, ranks: usize) -> Result<()> {
         let contract = cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
         self.query.bind(programs, [contract.name.as_str()])?;

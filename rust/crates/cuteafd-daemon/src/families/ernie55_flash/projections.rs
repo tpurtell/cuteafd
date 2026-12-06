@@ -404,13 +404,11 @@ impl<'a> RankProjections<'a> {
                 } else {
                     cuteafd_ffi::dense_trellis::TrellisRoute::Local
                 };
-                // Never change an exact fused K8 route into a non-fused
-                // live route (even if shared coverage says it can launch).
-                if trellis.program.has_fused() && !trellis.program.has_fused_live() {
-                    missing.push("ERNIE exact fused trellis requires its fused live twin".into());
-                }
-                if p.layout.partial && !trellis.program.has_unfused_live() {
-                    missing.push("ERNIE F32 rank meet requires trellis output live egress".into());
+                // Shared #309 probes the exact route in each bucket (including
+                // fused K8, never a non-fused substitute). The caller-owned
+                // F32 rank meet independently requires the live output twin.
+                if p.layout.partial {
+                    missing.extend(trellis.program.missing_output_live());
                 }
                 for &rows in buckets {
                     missing.extend(trellis.missing_live(route, rows));
@@ -513,8 +511,7 @@ impl<'a> RankProjections<'a> {
                         } else {
                             cuteafd_ffi::dense_trellis::TrellisRoute::Local
                         };
-                        ensure!(program.missing_live(route, rows).is_empty()
-                            && (!program.program.has_fused() || program.program.has_fused_live()),
+                        ensure!(program.missing_live(route, rows).is_empty(),
                             "ERNIE live projection must retain its exact route");
                     }
                     if p.layout.partial {

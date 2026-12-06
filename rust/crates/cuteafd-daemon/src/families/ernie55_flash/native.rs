@@ -44,6 +44,10 @@ impl<'a> NativeTarget<'a> {
         self.programs.get(name).with_context(|| format!("ERNIE rank has no {name} program"))
     }
 
+    pub(super) fn missing_live(&self, programs: &Programs<'a>) -> Vec<String> {
+        super::programs::missing_live_variants(programs, self.programs.keys().copied().filter(|name| *name != "ernie55f_phase_target"))
+    }
+
     pub(super) fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
         self.live.bind(programs, self.programs.keys().copied()
             .filter(|name| *name != "ernie55f_phase_target"))

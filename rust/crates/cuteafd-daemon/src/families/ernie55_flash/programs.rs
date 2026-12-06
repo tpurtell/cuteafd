@@ -108,6 +108,19 @@ pub(super) fn validate_live_variant(
     Ok(())
 }
 
+/// Exact ABI probe without binding or launching a module.
+pub(super) fn missing_live_variants<'n>(
+    programs: &Programs<'_>, names: impl IntoIterator<Item = &'n str>,
+) -> Vec<String> {
+    names.into_iter().filter_map(|name| {
+        let live_name = format!("{name}_live");
+        let checked = (|| -> Result<()> {
+            validate_live_variant(programs.spec(name)?, programs.spec(&live_name)?)
+        })();
+        checked.err().map(|e| format!("{live_name}: {e:#}"))
+    }).collect()
+}
+
 /// Bound on the owning device only after the whole family probe has admitted
 /// the relevant live programs. The caller owns the captured header pointer.
 pub(super) fn bind_live_variant<'a>(
