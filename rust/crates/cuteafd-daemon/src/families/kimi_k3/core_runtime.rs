@@ -141,23 +141,26 @@ pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_
 
 /// Whole-FFN (`side == 1`, 1-RTX) projection.
 ///
-/// When `live_rows_ptr` is null (`DECODE_GRAPH_BUCKETS=off` and default `auto` while
-/// `QUALIFIED=false`), runs the exact pre-#316 `ffn_projected` (`down.projection.core`)
-/// + `down.projection.program.output` chain so default exact-row execution is unchanged.
+/// Unfused K8 `shared_down_owned` (`(bits=8, N=7168, K=6144)`, `side == 1`) has decode route
+/// edges at `8 / 32 / 48` rows in SparkInfer (`third_party/sparkinfer/b12x/gemm/trellis_linear/_native.py`
+/// `DECODE_ROWS_BY_SHAPE` / `decode_route_thresholds`), whereas `FusedK8TrellisDecode`
+/// (`fused_local` / `fused_local_live`, `third_party/sparkinfer/b12x/gemm/trellis_linear/_fused_k8.py`)
+/// runs a single row-invariant reduction across `1..=129` rows (`decode_route_thresholds == []`)
+/// and is also the sole K8 live route (`live_programs/_shared.py` intentionally omits non-fused
+/// K8 live cores whenever a `fused_program` exists, so `live_covers(TrellisRoute::Core, _) == false`).
 ///
-/// When `live_rows_ptr` is non-null (`DECODE_GRAPH_BUCKETS=on`), dispatches `down` via
-/// `down.projection.local_live`:
-/// - K6 (`bits == 6`) runs the matching non-fused 3-stage live chain
-///   (`unfused_core_live` + `output_live`).
-/// - K8 (`bits == 8`, `shared_down_owned` `6144x7168, side=1`) intentionally omits a
-///   non-fused K8 live core (`live_programs/_shared.py` routes every K8 shape with a
-///   `fused_program` exclusively through `*_k8_fused_live`), so `core_live` has no
-///   zero-waste live twin (`live_covers(TrellisRoute::Core, _) == false`). `local_live`
-///   launches `fused_local_live` (`FusedK8TrellisDecode`), which preserves the exact
-///   K128 `fma_rn_f32` and ascending split-K reduction order of the unfused 3-program
-///   `trellis_input + NativeTrellisLinear + trellis_output` chain across `1..=129` rows
-///   (`third_party/sparkinfer/b12x/gemm/trellis_linear/_fused_k8.py`), keeping `on == off`
-///   bitwise identical.
+/// [`whole_ffn_down_live`] therefore routes `down` uniformly through `Projection::local` on null
+/// `live_rows_ptr` (`DECODE_GRAPH_BUCKETS=off`, `auto`, and eager/null fallback) and
+/// `Projection::local_live` on non-null `live_rows_ptr` (`DECODE_GRAPH_BUCKETS=on`):
+/// - K8 (`bits == 8`, `rows <= 129`): BOTH `off` (`local` -> `fused_local`) and `on`
+///   (`local_live` -> `fused_local_live`) take the fused K8 local program (falling back to
+///   unfused `core + output` only above `max_rows = 129`), guaranteeing row-invariant
+///   `spec == decode` across `1..=64`, exact `on == off` cross-arm parity, and zero arithmetic
+///   drift on eager/null fallback (physically verified on `#6856` 22/22 Stage 1A + `#6918`
+///   `k31-k8-min-c1/c5` Stage 1B baseline fidelity & 10/10 lossless).
+/// - K6 (`bits == 6`, no fused program): BOTH `off` (`input + core + output`) and `on`
+///   (`unfused_core_live + output_live` for `rows <= 64`, unfused exact above `64`) stay on the
+///   matching unfused 3-stage chain.
 ///
 /// # Safety
 /// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
@@ -192,13 +195,15 @@ pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected
     whole_ffn_down_live(&down,rows,activated,output,live_rows_ptr,stream)
 }
 
+/// Dispatches 1-RTX whole-FFN `down` (`side == 1`) uniformly through `Projection::local` on null
+/// `live_rows_ptr` and `Projection::local_live` on non-null `live_rows_ptr`, keeping K8 (`<= 129`
+/// rows) on row-invariant fused local (`fused_local` / `fused_local_live`, avoiding unfused K8
+/// `shared_down_owned` `8/32/48` decode route edges) and K6/prefill on the matching unfused chain.
 fn whole_ffn_down_live(down:&Projected<'_,'_>,rows:usize,activated:Buffer,output:Buffer,
     live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
     ensure!(down.projection.program.policy().side == 1, "whole Kimi FFN must have native local egress");
     if live_rows_ptr.is_null() {
-        let partial=down.projection.core(rows,activated,down.weights,down.scratch,stream)?;
-        down.projection.program.output(rows,partial,down.weights.svh.buffer,output,stream)?;
-        return Ok(());
+        return down.projection.local(rows,activated,down.weights,down.scratch,output,stream);
     }
     down.projection.local_live(rows,activated,down.weights,down.scratch,output,live_rows_ptr,stream)
 }
@@ -945,7 +950,7 @@ mod runtime_layout_tests {
     }
 
     #[test]
-    fn whole_ffn_down_keeps_pre316_unfused_exact_chain_and_routes_live_by_width() -> Result<()> {
+    fn whole_ffn_down_routes_both_arms_through_fused_local_on_k8_and_unfused_on_k6() -> Result<()> {
         use crate::shared::memory::device::{Allocation, Device};
         use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, TrellisDType, TrellisRoute};
         use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
@@ -975,13 +980,15 @@ mod runtime_layout_tests {
         };
 
         // Case 1: K8 whole FFN (`shared_down_owned`, side=1, bits=8) as exported by
-        // `kimik3_fused_k8_live_programs` + `_shared.py`: has `fused` + `fused_live`,
-        // has `output_live`, and intentionally omits non-fused K8 core `_live`.
-        // Null `live_rows_ptr` MUST keep the exact pre-#316 unfused `ICO` chain (`core` + `output`),
-        // never taking `F` (`fused_local`), while non-null `live_rows_ptr` takes `L` (`fused_local_live`).
+        // `kimik3_fused_k8_live_programs` + `_shared.py`: unfused core carries `8/32/48`
+        // decode route edges (`_native.py:172,243`), has `fused` + `fused_live` (`max_rows=129`,
+        // `decode_route_thresholds=[]`), and intentionally omits non-fused K8 core `_live`.
+        // BOTH null (`off`/eager) AND non-null (`on`/bucketed) MUST route `rows <= 129` through
+        // fused local (`F` / `L`) and fall back to unfused `ICO` only above `fused_cap` (`> 129`).
         //
         // Case 2: K6 whole FFN (`shared_down_owned`, side=1, bits=6): no fused program,
-        // has unfused `input_live + core_live + output_live`. Null runs `ICO`; non-null runs `ico`.
+        // has unfused `input_live + core_live + output_live` up to 64 rows. Null runs `ICO` at
+        // every width; non-null runs `ico` for `rows <= 64` and falls back to `ICO` above 64.
         for (bits, has_fused) in [(8usize, true), (6usize, false)] {
             let suffix = if bits == 8 { "_k8" } else { "" };
             let core_stem = format!("trellis_shared_down_owned_mul1{suffix}");
@@ -1006,6 +1013,7 @@ mod runtime_layout_tests {
                         "abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
                         "codebook": "mul1", "sharded_side": 1, "rotation_count": 1, "max_rows": rows,
                         "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        "decode_route_thresholds": [8, 32, 48],
                     }), live),
                 })
             };
@@ -1061,9 +1069,14 @@ mod runtime_layout_tests {
             let projection = Projection::load_geometry_bits(&programs, k, n, 1, bits, "mul1", live_cap, TrellisDType::Bf16)?;
             assert_eq!(projection.program.has_fused(), has_fused);
             assert!(projection.live_covers(TrellisRoute::Local, 64));
+            assert_eq!(projection.program.decode_route_thresholds(TrellisRoute::Core, 64)?, vec![8, 32, 48]);
             if has_fused {
+                assert!(projection.program.decode_route_thresholds(TrellisRoute::Local, 64)?.is_empty(),
+                    "fused K8 local route avoids unfused 8/32/48 decode thresholds");
                 assert!(!projection.live_covers(TrellisRoute::Core, 64),
                     "K8 side=1 has no unfused or raw_f32 live core; only Local fused_local_live covers it");
+            } else {
+                assert_eq!(projection.program.decode_route_thresholds(TrellisRoute::Local, 64)?, vec![8, 32, 48]);
             }
 
             let mut scratch = ProjectionLayout::new(&projection.program, live_cap)?
@@ -1091,22 +1104,30 @@ mod runtime_layout_tests {
             weights.svh.buffer.flags = 0;
 
             let down = Projected { projection: &projection, weights: &weights, scratch: &scratch };
-            for rows in [1usize, 16, 64, 129] {
+            for rows in [1usize, 8, 16, 32, 48, 64, 129, 130, 160] {
+                let expected_null = if has_fused && rows <= fused_cap { "F" } else { "ICO" };
                 let before = fixture.events()?.len();
                 whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
                     std::ptr::null(), std::ptr::null_mut())?;
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
-                assert_eq!(got, "ICO", "bits={bits} rows={rows} null live_rows_ptr must preserve pre-#316 unfused ICO");
-            }
-            let expected_live = if has_fused { "L" } else { "ico" };
-            for rows in [1usize, 16, 64] {
+                assert_eq!(got, expected_null,
+                    "bits={bits} rows={rows} null live_rows_ptr must route via Projection::local");
+
+                let expected_live = if has_fused {
+                    if rows <= fused_cap { "L" } else { "ICO" }
+                } else if rows <= 64 {
+                    "ico"
+                } else {
+                    "ICO"
+                };
                 let before = fixture.events()?.len();
                 whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
                     live_ptr, std::ptr::null_mut())?;
                 let got: String = fixture.events()?[before..].chars()
                     .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
-                assert_eq!(got, expected_live, "bits={bits} rows={rows} non-null live_rows_ptr");
+                assert_eq!(got, expected_live,
+                    "bits={bits} rows={rows} non-null live_rows_ptr must route via Projection::local_live");
             }
             (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
         }

@@ -507,3 +507,171 @@ def test_kimik3_live_compilers_accept_live_rows_in_pinned_sparkinfer():
             assert fn in by_name, f"{rel} missing {fn}"
             arg_names = [a.arg for a in by_name[fn].args.args + by_name[fn].args.kwonlyargs]
             assert "live_rows" in arg_names, f"{rel}:{fn} missing live_rows kwarg"
+
+
+def _exec_ast_symbols(source: Path, *, names: set[str], extra_scope: dict | None = None) -> dict:
+    """Evaluate pure-Python top-level assignments and functions without importing CUDA/CuTe."""
+    tree = ast.parse(source.read_text())
+    selected = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(t in names for t in targets):
+                selected.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in names:
+            selected.append(node)
+    scope = dict(extra_scope or {})
+    exec(compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), str(source), "exec"), scope)
+    return scope
+
+
+def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi_env, monkeypatch):
+    """Pin Kimi K8 shared_down_owned (8, 7168, 6144) unfused 8/32/48 route edges vs fused K8 invariance.
+
+    Unfused K8 ``shared_down_owned`` crosses decode route edges at 8, 32, and 48 rows in
+    SparkInfer ``_native.py``, whereas fused K8 (``_fused_k8.py``) uses a single row-invariant
+    reduction across ``1..=129`` (``decode_route_thresholds == []``) and is the sole K8 live
+    program emitted for ``shared_down_owned``. Both ``off`` and ``on`` therefore route 1-RTX
+    whole-FFN ``down`` through ``Projection::local`` / ``local_live`` (fused K8 <= 129 rows).
+    """
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+
+    b12x_root = ROOT / "third_party" / "sparkinfer" / "b12x"
+    native_py = b12x_root / "gemm" / "trellis_linear" / "_native.py"
+    glmf_k8_py = b12x_root / "gemm" / "trellis_linear" / "_glmf_k8.py"
+    fused_k8_py = b12x_root / "gemm" / "trellis_linear" / "_fused_k8.py"
+    trellis_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_linear.py"
+
+    glmf_scope = _exec_ast_symbols(
+        glmf_k8_py,
+        names={"_GLMF_K8_SHAPES", "is_glmf_k8_mcg", "glmf_k8_route_thresholds"},
+    )
+    glmf_pkg = types.ModuleType("_kimi_contract_trellis")
+    glmf_pkg.__path__ = []
+    glmf_mod = types.ModuleType("_kimi_contract_trellis._glmf_k8")
+    glmf_mod.is_glmf_k8_mcg = glmf_scope["is_glmf_k8_mcg"]
+    glmf_mod.glmf_k8_route_thresholds = glmf_scope["glmf_k8_route_thresholds"]
+    monkeypatch.setitem(sys.modules, "_kimi_contract_trellis", glmf_pkg)
+    monkeypatch.setitem(sys.modules, "_kimi_contract_trellis._glmf_k8", glmf_mod)
+
+    native_scope = _exec_ast_symbols(
+        native_py,
+        names={
+            "_FOLDED_DECODE_ROWS",
+            "_GEMINI_NARROW_ROWS",
+            "_K6_NARROW_ROWS",
+            "_K6_DECODE_ROWS",
+            "_K6_WIDE2_ROWS",
+            "_K6_WIDE3_ROWS",
+            "_GROUPED_DECODE_ROWS",
+            "_GROUPED_WIDE2_ROWS",
+            "DECODE_ROWS_BY_SHAPE",
+            "_K6_VERIFY_WIDE1",
+            "_k6_selective_routes",
+            "decode_rows",
+            "decode_route_thresholds",
+        },
+        extra_scope={"__package__": "_kimi_contract_trellis"},
+    )
+    trellis_scope = _exec_ast_symbols(
+        trellis_aot_py,
+        names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+    )
+    fused_scope = _exec_ast_symbols(fused_k8_py, names={"FUSED_DECODE_MAX_ROWS"})
+
+    # 1. Unfused K8 shared_down_owned (bits=8, N=7168, K=6144, side=1) has route edges [8, 32, 48].
+    assert ("shared_down_owned", 6144, 7168, 1) in dense_aot.KIMI_SHAPES
+    assert native_scope["DECODE_ROWS_BY_SHAPE"][(8, 7168, 6144)] == (8, (1, 2))
+    for codebook in ("mcg", "mul1"):
+        g = trellis_scope["geometry"](
+            6144,
+            7168,
+            bits=8,
+            codebook=codebook,
+            sharded_side=1,
+            rotation_count=1,
+            max_rows=4096,
+            groups=1,
+            input_dtype="bf16",
+        )
+        assert list(native_scope["decode_route_thresholds"](g)) == [8, 32, 48], (
+            f"unfused K8 shared_down_owned ({codebook}) decode_route_thresholds drifted"
+        )
+
+    # 2. Fused K8 covers 1..=129 rows with a single route (decode_route_thresholds == []).
+    assert fused_scope["FUSED_DECODE_MAX_ROWS"] == 129
+    assert dense_aot.FUSED_K8_MAX_ROWS == 129
+    assert (6144, 7168, 1) not in dense_aot.FUSED_K8_EXCLUDED
+
+    fused_tree = ast.parse(fused_k8_py.read_text())
+    fused_cls = next(
+        n for n in fused_tree.body if isinstance(n, ast.ClassDef) and n.name == "FusedK8TrellisDecode"
+    )
+    exact_cap_fn = next(
+        n for n in fused_cls.body if isinstance(n, ast.FunctionDef) and n.name == "exact_row_cap"
+    )
+    exact_cap_fn.decorator_list = []
+    cap_scope: dict = {}
+    exec(
+        compile(ast.fix_missing_locations(ast.Module(body=[exact_cap_fn], type_ignores=[])), str(fused_k8_py), "exec"),
+        cap_scope,
+    )
+    assert cap_scope["exact_row_cap"](types.SimpleNamespace(max_rows=129)) == 129
+
+    aot_tree = ast.parse(trellis_aot_py.read_text())
+    fused_aot_fn = next(
+        n for n in aot_tree.body if isinstance(n, ast.FunctionDef) and n.name == "compile_trellis_linear_fused_aot"
+    )
+    compile_calls = [
+        n for n in ast.walk(fused_aot_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "compile_program"
+    ]
+    assert len(compile_calls) == 1
+    geom_kw = next(kw.value for kw in compile_calls[0].keywords if kw.arg == "geometry")
+    assert isinstance(geom_kw, ast.Dict)
+    thresholds_val = next(
+        v for k, v in zip(geom_kw.keys, geom_kw.values)
+        if isinstance(k, ast.Constant) and k.value == "decode_route_thresholds"
+    )
+    assert ast.literal_eval(thresholds_val) == [], "fused K8 must publish empty decode_route_thresholds"
+
+    # 3. Export policy and live catalog emit fused_live at max_rows=129 and omit non-fused K8 live.
+    policies = {
+        p["codebook"]: p
+        for p in dense_aot.row_policies(families=("kimik3",))
+        if p["shape"] == "shared_down_owned" and p.get("bits", 6) == 8
+    }
+    assert set(policies) == {"mcg", "mul1"}
+    for codebook, policy in policies.items():
+        assert policy["fused_program"] == f"trellis_shared_down_owned_{codebook}_k8_fused"
+
+    work: list = [
+        ("dense_trellis_k6", *item)
+        for item in dense_aot.programs(families=("kimik3",), input_dtype="bf16")
+    ]
+    exact_count = len(work)
+    live_programs.append_live_programs(work, ("kimik3",), _ctx(("dense_trellis_k6",), dense_families=("kimik3",)))
+    added_by_stem = {
+        kimi_env.program_stem(fam, suf, op): (op, params, thunk)
+        for fam, suf, op, params, thunk in work[exact_count:]
+    }
+    for codebook in ("mcg", "mul1"):
+        fused_live_stem = f"dense_trellis_k6_trellis_shared_down_owned_{codebook}_k8_fused_live"
+        assert fused_live_stem in added_by_stem, f"missing {fused_live_stem}"
+        op, params, thunk = added_by_stem[fused_live_stem]
+        assert op == "trellis_linear_fused"
+        assert params == {
+            "input_features": 6144,
+            "output_features": 7168,
+            "bits": 8,
+            "codebook": codebook,
+            "sharded_side": 1,
+            "max_rows": 129,
+            "input_dtype": "bf16",
+            "output_dtype": "bf16",
+            "live_rows": True,
+        }
+        _mod, fn, _args, kw = thunk()
+        assert fn == "compile_trellis_linear_fused_aot"
+        assert kw == params
+        assert f"dense_trellis_k6_trellis_shared_down_owned_{codebook}_k8_live" not in added_by_stem
