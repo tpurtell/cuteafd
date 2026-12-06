@@ -19,6 +19,14 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
+    /// Bucketed target sections. Pointer parity participates in the section key.
+    LiveInputs { input_a: bool },
+    LivePre { input_a: bool },
+    LiveAttention,
+    LivePostAttention { input_a: bool },
+    LiveDenseFfn,
+    LiveSharedFfn,
+    LiveEngram { input_a: bool },
     DraftFusion,
     DraftLayer,
     DraftCorrection,
@@ -273,6 +281,19 @@ fn retain(nodes: usize, inspected: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_graph_key_reuses_width_and_distinguishes_fixed_launch_arguments() {
+        use crate::shared::decode_graph::zero_waste_row_bucket;
+        let key = |rows, input_a, prev_ffn| Key::with_prev_ffn(
+            1, zero_waste_row_bucket(rows, 64), Section::LivePre { input_a }, prev_ffn,
+        );
+        assert_eq!(key(2, true, false), key(3, true, false));
+        assert_ne!(key(2, true, false), key(2, false, false));
+        assert_ne!(key(2, true, false), key(2, true, true));
+        let swa = |members| Key::swa(4, 4, members, Section::LiveAttention, false);
+        assert_ne!(swa(1), swa(2));
+    }
 
     #[test]
     fn sections_never_retain_single_node_or_unknown_topology() {

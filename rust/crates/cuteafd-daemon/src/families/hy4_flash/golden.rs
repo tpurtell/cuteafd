@@ -78,6 +78,9 @@ pub(crate) struct GoldenArgs {
     /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at` verification.
     #[arg(long)]
     pub(crate) decode_graphs: bool,
+    /// Match the target attention capture mode used by serving.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Save FP32 logits (`logits.bin`) to this directory.
     #[arg(long, hide = true)]
     pub(crate) save_logits: Option<PathBuf>,
@@ -432,6 +435,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         let layout = cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
         engine.configure_graphs(layout, true)?;
     }
+    engine.configure_live_buckets(args.decode_graph_buckets, &programs)?;
 
     if args.verify_waves {
         ensure!(prefill_waves >= 2, "--verify-waves requires --prefill-waves >= 2");
@@ -1006,7 +1010,7 @@ fn run_resume_check(
                         .map(|mut batch| batch.pop().expect("singleton DFly2 output")))
                         .collect::<Result<Vec<_>>>()?;
                     let together = engine.draft_batch(&members)?;
-                    if graph_parity {
+                    if graph_parity && engine.draft_graphs_active() {
                         let eager = engine.without_graphs(|engine| engine.draft_batch(&members))?;
                         // One eager first-touch, then replay the warmed exact member count.
                         for _ in 0..2 {

@@ -653,7 +653,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
     }
 
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        rows
+        self.engine.borrow().verify_bucket_rows(rows)
     }
 
     fn verify_attention_trace(

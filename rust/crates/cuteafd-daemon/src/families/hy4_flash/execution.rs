@@ -2,6 +2,10 @@
 //! supporting golden single-sequence verification and batched multi-sequence serving
 //! through the shared `run_prefill_units` (`PrefillHooks`) executor and zero-host-hop
 //! `DeviceLogits` vocabulary head handoff.
+use crate::families::hy4_common::live::{pad_dsa_tables, LivePrograms};
+use crate::shared::decode_graph::{BucketedTailCapturePolicy, DecodeGraphBuckets};
+use cuteafd_ffi::DecodeStepHeader;
+use cuteafd_loader::serving_capacity::decode_graph_buckets::zero_waste_row_bucket;
 use super::cache::{slice_buf, Hy4CacheRank, Hy4Placement, Hy4Prefix};
 use super::graphs::{Hy4Graphs, Key as GraphKey, Section as GraphSection};
 use super::native::Hy4NativeScratch;
@@ -119,6 +123,7 @@ fn routed_f32_input(
 /// that remains live across `PrefillHooks` boundaries for that wave slot.
 struct WaveScratch<'a> {
     _arena: DeviceArena<'a, arena_class::ReadWrite>,
+    step_header: Allocation<'a>,
     positions_i64: Allocation<'a>,
     positions_i32: Allocation<'a>,
     dsa_slots_i64: Allocation<'a>,
@@ -191,6 +196,7 @@ impl<'a> WaveScratch<'a> {
             engram_masked.push(view(&format!("engram_masked.{i}"))?);
         }
         Ok(Self {
+            step_header: view("step_header")?,
             positions_i64: view("positions_i64")?,
             positions_i32: view("positions_i32")?,
             dsa_slots_i64: view("dsa_slots_i64")?,
@@ -220,6 +226,7 @@ impl<'a> WaveScratch<'a> {
     fn inventory(&self, inventory: &mut Inventory<'_>, rank: usize, slot: usize) -> Result<()> {
         let prefix = format!("hy4_flash.wave.{rank}.{slot}");
         for (name, alloc) in [
+            ("step_header", &self.step_header),
             ("positions_i64", &self.positions_i64),
             ("positions_i32", &self.positions_i32),
             ("dsa_slots_i64", &self.dsa_slots_i64),
@@ -301,6 +308,7 @@ impl<'a> MetadataUpload<'a> {
             let wave = &r.waves[slot];
             let mut dst = [CuteafdDeviceBuffer::default(); WAVE_METADATA_CONTEXT.len()];
             let bufs = [
+                Some(wave.step_header.buffer),
                 Some(wave.positions_i64.buffer),
                 Some(wave.positions_i32.buffer),
                 Some(wave.dsa_slots_i64.buffer),
@@ -692,13 +700,28 @@ fn launch_proj_out(
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
-        return linear.launch(rows, input, output, scratch, r.stream.raw);
+        return linear.launch_live(rows, input, output, scratch, r.live.header(), r.stream.raw);
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        bf16_prog.launch(
+        r.live.launch(bf16_prog,
             &[input.ptr, r.weights.weight(stem)?.ptr, output.ptr],
             &[Scalar::I32(rows as i32)],
+            r.stream.raw,
+        )
+    }
+}
+
+fn crop_kv_a(r: &RankRuntime<'_>, rows: usize, output_576: CuteafdDeviceBuffer) -> Result<()> {
+    // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint admitted buffers.
+    unsafe {
+        r.device.library.copy_d2d_2d_async(
+            output_576,
+            KV_A_DIM * 2,
+            r.shared.kv_a_padded.buffer,
+            KV_A_PADDED * 2,
+            KV_A_DIM * 2,
+            rows,
             r.stream.raw,
         )
     }
@@ -713,23 +736,14 @@ fn launch_proj_kv_a(
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
-        linear.launch(rows, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?;
-        // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint admitted buffers.
-        return unsafe {
-            r.device.library.copy_d2d_2d_async(
-                output_576,
-                KV_A_DIM * 2,
-                r.shared.kv_a_padded.buffer,
-                KV_A_PADDED * 2,
-                KV_A_DIM * 2,
-                rows,
-                r.stream.raw,
-            )
-        };
+        linear.launch_live(rows, input, r.shared.kv_a_padded.buffer, scratch, r.live.header(), r.stream.raw)?;
+        // A bucketed input section emits the crop at exact rows immediately after replay.
+        if !r.live.header().is_null() { return Ok(()); }
+        return crop_kv_a(r, rows, output_576);
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        r.programs.proj_kv_a.launch(
+        r.live.launch(&r.programs.proj_kv_a,
             &[input.ptr, r.weights.weight(stem)?.ptr, output_576.ptr],
             &[Scalar::I32(rows as i32)],
             r.stream.raw,
@@ -750,15 +764,15 @@ fn launch_proj_split(
     if let Some(linear) = r.weights.native.get(stem) {
         let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
         return if gpus == 1 {
-            linear.launch(rows, input, out_tp1_bf16, scratch, r.stream.raw)
+            linear.launch_live(rows, input, out_tp1_bf16, scratch, r.live.header(), r.stream.raw)
         } else {
-            linear.partial(rows, input, out_tp2_f32, scratch, r.stream.raw)
+            linear.partial_live(rows, input, out_tp2_f32, scratch, r.live.header(), r.stream.raw)
         };
     }
     let out = if gpus == 1 { out_tp1_bf16.ptr } else { out_tp2_f32.ptr };
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
-        bf16_prog.launch(
+        r.live.launch(bf16_prog,
             &[input.ptr, r.weights.weight(stem)?.ptr, out],
             &[Scalar::I32(rows as i32)],
             r.stream.raw,
@@ -804,6 +818,7 @@ struct RankRuntime<'a> {
     device: Device<'a>,
     stream: Rc<Stream<'a>>,
     programs: Hy4Programs<'a>,
+    live: LivePrograms<'a>,
     mla_splits: MlaSplitPlan,
     weights: Hy4RankWeights<'a>,
     l2_prefetch: Option<crate::shared::l2_prefetch::L2Prefetch>,
@@ -819,6 +834,29 @@ struct RankRuntime<'a> {
 }
 
 impl<'a> RankRuntime<'a> {
+    /// The slot header upload precedes first touch, capture, and every replay on this stream.
+    fn target_section(&self, batch: &ActiveBatch, key: GraphKey,
+        mut work: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        if let Some(bucket) = batch.live_bucket {
+            let header = self.waves[batch.wave_slot].step_header.buffer.ptr;
+            self.graphs.run(key, &self.stream, || self.device.run(|| {
+                self.live.with_header(header, || work(bucket))
+            }))
+        } else {
+            self.device.run(|| work(batch.rows))
+        }
+    }
+
+    /// A whole-batch indexer tile may use the step header. If the score workspace
+    /// requires multiple tiles, their row origins differ from the header's origin.
+    fn index_rows<T>(&self, batch: &ActiveBatch, tile_capacity: usize, run: impl FnOnce(usize) -> Result<T>) -> Result<T> {
+        let w = &self.waves[batch.wave_slot];
+        self.device.run(|| match batch.live_bucket.filter(|&bucket| bucket <= tile_capacity) {
+            Some(bucket) => self.live.with_header(w.step_header.buffer.ptr, || run(bucket)),
+            None => run(batch.rows),
+        })
+    }
+
     fn engram_compute(&self, p: &str, slot: usize, wave_slot: usize, rows: usize, use_a: bool) -> Result<()> {
         let w = &self.waves[wave_slot];
         let r_cur = if use_a { w.r_a.buffer } else { w.r_b.buffer };
@@ -826,7 +864,7 @@ impl<'a> RankRuntime<'a> {
         let s = [Scalar::I32(rows as i32)];
         // SAFETY: admitted arena weight views & rank scratch live through stream drain.
         unsafe {
-            self.programs.engram_head_norm.launch(
+            self.live.launch(&self.programs.engram_head_norm,
                 &[
                     w.engram_raw[slot].buffer.ptr,
                     self.weights.buf(&format!("{ep}.lookup_per_head_norms.packed"))?.ptr,
@@ -834,15 +872,15 @@ impl<'a> RankRuntime<'a> {
                 ],
                 &s, self.stream.raw,
             )?;
-            self.programs.proj_engram_value.launch(
+            self.live.launch(&self.programs.proj_engram_value,
                 &[self.shared.engram_normed.buffer.ptr, self.weights.weight(&format!("{ep}.value_proj"))?.ptr, self.shared.engram_val.buffer.ptr],
                 &s, self.stream.raw,
             )?;
-            self.programs.proj_engram_key.launch(
+            self.live.launch(&self.programs.proj_engram_key,
                 &[self.shared.engram_normed.buffer.ptr, self.weights.buf(&format!("{ep}.key_projs.packed.weight"))?.ptr, self.shared.engram_keys.buffer.ptr],
                 &s, self.stream.raw,
             )?;
-            self.programs.engram_gate_add.launch(
+            self.live.launch(&self.programs.engram_gate_add,
                 &[
                     r_cur.ptr,
                     self.shared.engram_keys.buffer.ptr,
@@ -861,39 +899,16 @@ impl<'a> RankRuntime<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attn_pre(
-        &self,
-        p: &str,
-        layer: usize,
-        is_sparse: bool,
-        local_heads: usize,
-        wave_slot: usize,
-        rows: usize,
-        use_a: bool,
-        fused_prev_post: Option<bool>,
-        kv_cache_buf: CuteafdDeviceBuffer,
-    ) -> Result<()> {
+    fn attention_inputs(&self, p: &str, wave_slot: usize, rows: usize,
+        use_a: bool, fused_prev_post: Option<bool>) -> Result<()> {
         let w = &self.waves[wave_slot];
         let r_cur = if use_a { w.r_a.buffer } else { w.r_b.buffer };
         let s_rows = [Scalar::I32(rows as i32)];
-        let inv_freq = if is_sparse { self.weights.inv_freq_dsa.buffer.ptr } else { self.weights.inv_freq_swa.buffer.ptr };
-        let kv_slots_ptr = if is_sparse {
-            w.dsa_slots_i64.buffer.ptr
-        } else {
-            w.swa_slots_i64.buffer.ptr
-        };
-        let (w_uk, _) = self.weights.kv_b_absorbed(layer, local_heads)?;
-        let pack = if is_sparse { &self.programs.mla_rank_norm_pack_dsa } else { &self.programs.mla_rank_norm_pack_swa };
-        let (proj_qb, proj_gate, q_abs) = if is_sparse {
-            (&self.programs.proj_q_b_dsa, &self.programs.proj_linear_gate_dsa, &self.programs.mla_q_absorb_dsa)
-        } else {
-            (&self.programs.proj_q_b_swa, &self.programs.proj_linear_gate_swa, &self.programs.mla_q_absorb_swa)
-        };
-        // SAFETY: all arena weight views, cache planes, and scratch stay live through stream drain.
+        // SAFETY: the rank owns weights, inputs and outputs through stream drain.
         unsafe {
             if let Some(prev_use_a) = fused_prev_post {
                 let r_in = if prev_use_a { w.r_a.buffer } else { w.r_b.buffer };
-                self.programs.ihc_post_pre.launch(
+                self.live.launch(&self.programs.ihc_post_pre,
                     &[
                         self.shared.delta_norm.buffer.ptr,
                         r_in.ptr,
@@ -909,7 +924,7 @@ impl<'a> RankRuntime<'a> {
                     &s_rows, self.stream.raw,
                 )?;
             } else {
-                self.programs.ihc_pre.launch(
+                self.live.launch(&self.programs.ihc_pre,
                     &[
                         r_cur.ptr,
                         self.weights.buf(&format!("{p}.hc_attn_layer.hc_pre.hc_fn"))?.ptr,
@@ -937,7 +952,56 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.kv_a.buffer,
             )?;
-            pack.launch(
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_pre(
+        &self,
+        p: &str,
+        layer: usize,
+        is_sparse: bool,
+        local_heads: usize,
+        wave_slot: usize,
+        rows: usize,
+        use_a: bool,
+        fused_prev_post: Option<bool>,
+        kv_cache_buf: CuteafdDeviceBuffer,
+    ) -> Result<()> {
+        self.attention_inputs(p, wave_slot, rows, use_a, fused_prev_post)?;
+        self.attention_projections(p, layer, is_sparse, local_heads, wave_slot, rows, kv_cache_buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_projections(
+        &self,
+        p: &str,
+        layer: usize,
+        is_sparse: bool,
+        local_heads: usize,
+        wave_slot: usize,
+        rows: usize,
+        kv_cache_buf: CuteafdDeviceBuffer,
+    ) -> Result<()> {
+        let w = &self.waves[wave_slot];
+        let s_rows = [Scalar::I32(rows as i32)];
+        let inv_freq = if is_sparse { self.weights.inv_freq_dsa.buffer.ptr } else { self.weights.inv_freq_swa.buffer.ptr };
+        let kv_slots_ptr = if is_sparse {
+            w.dsa_slots_i64.buffer.ptr
+        } else {
+            w.swa_slots_i64.buffer.ptr
+        };
+        let (w_uk, _) = self.weights.kv_b_absorbed(layer, local_heads)?;
+        let pack = if is_sparse { &self.programs.mla_rank_norm_pack_dsa } else { &self.programs.mla_rank_norm_pack_swa };
+        let (proj_qb, proj_gate, q_abs) = if is_sparse {
+            (&self.programs.proj_q_b_dsa, &self.programs.proj_linear_gate_dsa, &self.programs.mla_q_absorb_dsa)
+        } else {
+            (&self.programs.proj_q_b_swa, &self.programs.proj_linear_gate_swa, &self.programs.mla_q_absorb_swa)
+        };
+        // SAFETY: all arena weight views, cache planes, and scratch stay live through stream drain.
+        unsafe {
+            self.live.launch(pack,
                 &[
                     self.shared.q_a.buffer.ptr,
                     self.shared.kv_a.buffer.ptr,
@@ -967,7 +1031,7 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.gate.buffer,
             )?;
-            q_abs.launch(
+            self.live.launch(q_abs,
                 &[self.shared.q_raw.buffer.ptr, w_uk, w.positions_i64.buffer.ptr, inv_freq, self.shared.query.buffer.ptr],
                 &s_rows, self.stream.raw,
             )
@@ -1057,12 +1121,12 @@ impl<'a> RankRuntime<'a> {
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: arena weight views and scratch live through stream drain.
         unsafe {
-            self.programs.proj_indexer_wk.launch(
+            self.live.launch(&self.programs.proj_indexer_wk,
                 &[w.y.buffer.ptr, self.weights.weight(&format!("{ip}.token_key_projection"))?.ptr, self.shared.idx_tk_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
             let tk_w = self.weights.buf(&format!("{ip}.token_key_norm.weight"))?.ptr;
-            self.programs.rms_norm_128.launch(
+            self.live.launch(&self.programs.rms_norm_128,
                 &[self.shared.idx_tk_raw.buffer.ptr, tk_w, tk_w, tk_w, tk_w, tk_w, self.shared.idx_tk.buffer.ptr],
                 &s_rows, self.stream.raw,
             )
@@ -1076,15 +1140,15 @@ impl<'a> RankRuntime<'a> {
         let inv_freq = self.weights.inv_freq_dsa.buffer.ptr;
         // SAFETY: arena weight views and scratch live through stream drain.
         unsafe {
-            self.programs.proj_indexer_wq_b.launch(
+            self.live.launch(&self.programs.proj_indexer_wq_b,
                 &[self.shared.q_resid.buffer.ptr, self.weights.weight(&format!("{ip}.query_projection"))?.ptr, self.shared.idx_q_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.proj_indexer_weights.launch(
+            self.live.launch(&self.programs.proj_indexer_weights,
                 &[w.y.buffer.ptr, self.weights.weight(&format!("{ip}.head_weight_projection"))?.ptr, self.shared.idx_w_raw.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.indexer_query_rope.launch(
+            self.live.launch(&self.programs.indexer_query_rope,
                 &[
                     self.shared.idx_q_raw.buffer.ptr,
                     self.shared.idx_w_raw.buffer.ptr,
@@ -1228,7 +1292,7 @@ impl<'a> RankRuntime<'a> {
         let w = &self.waves[wave_slot];
         // SAFETY: cache and scratch live through stream drain.
         unsafe {
-            self.programs.mla_dsa_decode.launch(
+            self.live.launch(&self.programs.mla_dsa_decode,
                 &[
                     self.shared.query.buffer.ptr,
                     kv_cache_buf.ptr,
@@ -1263,7 +1327,7 @@ impl<'a> RankRuntime<'a> {
         };
         // SAFETY: cache and scratch live through stream drain.
         unsafe {
-            swa_prog.launch(
+            self.live.launch(swa_prog,
                 &[
                     self.shared.query.buffer.ptr,
                     kv_cache_buf.ptr,
@@ -1303,7 +1367,7 @@ impl<'a> RankRuntime<'a> {
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            sink_uv.launch(
+            self.live.launch(sink_uv,
                 &[
                     self.shared.attn_out.buffer.ptr,
                     w_uv,
@@ -1338,11 +1402,11 @@ impl<'a> RankRuntime<'a> {
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
             let ppn = self.weights.buf(&format!("{p}.self_attn.post_proj_norm.weight"))?.ptr;
-            self.programs.rms_norm_3072.launch(
+            self.live.launch(&self.programs.rms_norm_3072,
                 &[self.shared.delta.buffer.ptr, ppn, ppn, ppn, ppn, ppn, self.shared.delta_norm.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
-            self.programs.ihc_post_pre.launch(
+            self.live.launch(&self.programs.ihc_post_pre,
                 &[
                     self.shared.delta_norm.buffer.ptr,
                     r_in.ptr,
@@ -1381,7 +1445,7 @@ impl<'a> RankRuntime<'a> {
         )?;
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            self.programs.post_silu_split_dense.launch(
+            self.live.launch(&self.programs.post_silu_split_dense,
                 &[self.shared.ffn_gate.buffer.ptr, self.shared.ffn_up.buffer.ptr, self.shared.ffn_act.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
@@ -1488,7 +1552,7 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.ffn_up.buffer,
             )?;
-            self.programs.post_silu_split_shared.launch(
+            self.live.launch(&self.programs.post_silu_split_shared,
                 &[self.shared.ffn_gate.buffer.ptr, self.shared.ffn_up.buffer.ptr, self.shared.ffn_act.buffer.ptr],
                 &s_rows, self.stream.raw,
             )?;
@@ -1503,6 +1567,11 @@ impl<'a> RankRuntime<'a> {
                 w.shared_f32.buffer,
             )
         }
+    }
+
+    fn target_shared_ffn(&self, p: &str, layer: usize, gpus: usize, batch: &ActiveBatch) -> Result<()> {
+        let key = GraphKey::new(layer, batch.live_bucket.unwrap_or(batch.rows), GraphSection::LiveSharedFfn);
+        self.target_section(batch, key, |width| self.shared_ffn(p, gpus, batch.wave_slot, width))
     }
 
     fn local_exl3(&self, layer: usize, gpus: usize, rows: usize, skip_routed_experts: bool) -> Result<()> {
@@ -1848,6 +1917,7 @@ struct DeferredFfn {
 }
 
 struct ActiveBatch {
+    live_bucket: Option<usize>,
     wave_slot: usize,
     rows: usize,
     max_seq_end: usize,
@@ -1888,6 +1958,7 @@ pub(crate) struct Hy4Engine<'a> {
     max_seq_pages: usize,
     context_split: bool,
     graphs_enabled: Cell<bool>,
+    live_buckets: bool,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
     swa_pt_host: Vec<i32>,
     metadata_uploads: Vec<Vec<MetadataUpload<'a>>>,
@@ -2119,6 +2190,7 @@ impl<'a> Hy4Engine<'a> {
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
             ranks.push(RankRuntime {
                 graphs: Hy4Graphs::new(),
+                live: LivePrograms::default(),
                 device,
                 stream,
                 programs: progs,
@@ -2221,6 +2293,7 @@ impl<'a> Hy4Engine<'a> {
             max_seq_pages: max_seq_pages.max(16),
             context_split,
             graphs_enabled: Cell::new(false),
+            live_buckets: false,
             graph_cycles: RefCell::new(None),
             swa_pt_host,
             metadata_uploads,
@@ -2431,7 +2504,7 @@ impl<'a> Hy4Engine<'a> {
         let embedding = r0.weights.embedding.as_ref().context("DFly2 target embedding missing")?;
         let streams: Vec<&Stream<'a>> = self.ranks.iter().map(|r| r.stream.as_ref()).collect();
         let graphs_vec: Vec<&Hy4Graphs<'a>> = self.ranks.iter().map(|r| &r.graphs).collect();
-        let graphs = self.graphs_active().then_some(graphs_vec.as_slice());
+        let graphs = self.draft_graphs_active().then_some(graphs_vec.as_slice());
         let ropes: Vec<CuteafdDeviceBuffer> = self.ranks.iter().map(|r| r.weights.inv_freq_dsa.buffer).collect();
         if graphs.is_some() {
             self.begin_graph_cycle()?;
@@ -2523,6 +2596,51 @@ impl<'a> Hy4Engine<'a> {
         Ok(())
     }
 
+    pub(crate) fn configure_live_buckets(&mut self, mode: DecodeGraphBuckets,
+        programs: &'a Programs<'a>) -> Result<()> {
+        // Auto stays exact-row until physical model qualification.
+        if mode != DecodeGraphBuckets::On {
+            self.live_buckets = false;
+            return Ok(());
+        }
+        ensure!(self.graphs_active(), "HY4 live buckets require active decode graphs");
+        ensure!(self.decode_rows <= 64, "HY4 MLA decode exports support at most 64 rows");
+        BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("HY4 DFly2", None)?;
+        for r in &mut self.ranks {
+            r.weights.native.check_live_target(self.decode_rows)?;
+            let p = &r.programs;
+            r.live = r.device.run(|| LivePrograms::load(programs, &[
+                    &p.post_silu_split_dense, &p.post_silu_split_shared,
+                    &p.proj_dense_gate_up, &p.proj_dense_down, &p.proj_shared_gate_up, &p.proj_shared_down,
+                    &p.rms_norm_3072,
+                    &p.ihc_pre, &p.ihc_post_pre, &p.proj_q_a,
+                    &p.proj_kv_a, &p.proj_indexer_wk, &p.proj_q_b_dsa,
+                    &p.proj_linear_gate_dsa, &p.proj_o_dsa, &p.mla_q_absorb_dsa,
+                    &p.mla_sink_gate_uv_dsa, &p.mla_dsa_decode, &p.mla_rank_norm_pack_dsa,
+                    &p.mla_rank_norm_pack_swa, &p.proj_q_b_swa, &p.proj_linear_gate_swa,
+                    &p.proj_o_swa, &p.mla_q_absorb_swa, &p.mla_sink_gate_uv_swa,
+                    &p.mla_swa_decode, &p.rms_norm_128, &p.engram_head_norm,
+                    &p.engram_gate_add, &p.proj_engram_value, &p.proj_engram_key,
+                    &p.indexer_query_rope, &p.proj_indexer_wq_b, &p.proj_indexer_weights,
+                    &p.indexer_score_groups, &p.indexer_topk_expand,
+                ], self.decode_rows))?;
+        }
+        self.live_buckets = true;
+        Ok(())
+    }
+
+    pub(super) fn draft_graphs_active(&self) -> bool {
+        self.graphs_active() && !self.live_buckets
+    }
+
+    pub(crate) fn verify_bucket_rows(&self, rows: usize) -> usize {
+        if self.live_buckets && self.graphs_active() && (1..=self.decode_rows).contains(&rows) {
+            zero_waste_row_bucket(rows, self.decode_rows)
+        } else {
+            rows
+        }
+    }
+
     pub(crate) fn graphs_active(&self) -> bool {
         self.graphs_enabled.get() && self.ranks.iter().all(|r| r.graphs.attached())
     }
@@ -2540,7 +2658,7 @@ impl<'a> Hy4Engine<'a> {
     pub(crate) fn retained_graph_rows(&self, rows: usize) -> Vec<(i32, usize)> {
         self.ranks
             .iter()
-            .map(|r| (r.device.id, r.graphs.retained_rows(rows)))
+            .map(|r| (r.device.id, r.graphs.retained_rows(self.verify_bucket_rows(rows))))
             .collect()
     }
 
@@ -3183,6 +3301,10 @@ impl<'a> Hy4Engine<'a> {
             && self.graphs_active()
             && !self.skip_routed_experts
             && self.dump_dir.is_none();
+        let live_bucket = (graphed && self.live_buckets).then(|| self.verify_bucket_rows(rows));
+        let header = live_bucket.map(|bucket| DecodeStepHeader::new(rows, bucket, self.verifying)).transpose()?;
+        let header_bytes: &[u8] = header.as_ref().map_or(&[], |header| header.as_bytes());
+
         let pt_stride = max_seq_end.div_ceil(PAGE_ROWS).max(1);
         let ctx_pt_stride = if self.context_split { pt_stride.div_ceil(2).max(1) } else { pt_stride };
         let swa_pt_stride = if graphed {
@@ -3275,7 +3397,23 @@ impl<'a> Hy4Engine<'a> {
             }
             swa_pt_bytes
         };
-        let cu_singleton: Vec<u8> = (0..=rows).flat_map(|i| (i as i32).to_le_bytes()).collect();
+        if let Some(bucket) = live_bucket {
+            for i in rows..bucket {
+                let pad = crate::shared::decode_graph::masked_row(i);
+                for _ in 0..3 { pos_i64.extend_from_slice(&pad.position.to_le_bytes()); }
+                pos_i32.extend_from_slice(&(pad.position as i32).to_le_bytes());
+                swa_slots_i64.extend_from_slice(&pad.kv_slot.to_le_bytes());
+            }
+            if context_decode {
+                for rank in 0..2 {
+                    pad_dsa_tables(rows, bucket, ctx_pt_stride, &mut dsa_slots_ctx[rank],
+                        &mut limits_ctx[rank], &mut dsa_pt_ctx[rank])?;
+                }
+            } else {
+                pad_dsa_tables(rows, bucket, pt_stride, &mut dsa_slots_i64, &mut limits_bytes, &mut dsa_pt_bytes)?;
+            }
+        }
+        let cu_singleton: Vec<u8> = (0..=live_bucket.unwrap_or(rows)).flat_map(|i| (i as i32).to_le_bytes()).collect();
 
         // Issue background FP8 Engram gather + BF16 decode across all Engram layers in this unit
         // BEFORE launching embed/layer 0 so host I/O overlaps with GPU execution.
@@ -3284,7 +3422,7 @@ impl<'a> Hy4Engine<'a> {
         if context_gathered {
             for rank in 0..2 {
                 self.metadata_uploads[rank][wave_slot].upload(&self.ranks[rank..rank + 1], wave_slot, [
-                    &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
+                    header_bytes, &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
                     &dsa_pt_ctx[rank], &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                     &swa_seqlens_bytes, &limits_bytes, &g_pos_bytes, &g_slots_bytes,
                     &ctx_gather_bytes, &ctx_commit_bytes[rank],
@@ -3293,7 +3431,7 @@ impl<'a> Hy4Engine<'a> {
         } else if context_decode {
             for rank in 0..2 {
                 self.metadata_uploads[rank][wave_slot].upload(&self.ranks[rank..rank + 1], wave_slot, [
-                    &pos_i64, &pos_i32, &dsa_slots_ctx[rank], &swa_slots_i64,
+                    header_bytes, &pos_i64, &pos_i32, &dsa_slots_ctx[rank], &swa_slots_i64,
                     &dsa_pt_ctx[rank], &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                     &swa_seqlens_bytes, &limits_ctx[rank], &g_pos_bytes, &g_slots_ctx[rank],
                     &[], &[],
@@ -3301,11 +3439,21 @@ impl<'a> Hy4Engine<'a> {
             }
         } else {
             self.metadata_uploads[0][wave_slot].upload(&self.ranks, wave_slot, [
-                &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
+                header_bytes, &pos_i64, &pos_i32, &dsa_slots_i64, &swa_slots_i64,
                 &dsa_pt_bytes, &swa_pt_slice_bytes, &cu_singleton, &swa_cu_bytes,
                 &swa_seqlens_bytes, &limits_bytes, &g_pos_bytes, &g_slots_bytes,
                 &[], &[],
             ])?;
+        }
+
+        // The flash indexer updates real candidate lengths at each sparse layer.
+        // Clear only the tail left over from a wider step before its first reader.
+        if let Some(bucket) = live_bucket.filter(|&b| b > rows) {
+            for r in &self.ranks {
+                let tail = slice_buf(r.shared.idx_cand_lens.buffer, rows * 4, (bucket - rows) * 4)?;
+                // SAFETY: tail is a disjoint in-bounds range of the rank's candidate length plane.
+                r.device.run(|| unsafe { r.device.library.cuda_zero_bytes_async(tail, tail.bytes, r.stream.raw) })?;
+            }
         }
 
         // Embed tokens on rank 0 into waves[wave_slot].r_a [rows, 4, H] BF16, replicate GPU-to-GPU to rank 1 if TP2.
@@ -3370,6 +3518,7 @@ impl<'a> Hy4Engine<'a> {
         let can_defer_ffn = single_wave && dump_rows == 0;
 
         Ok(ActiveBatch {
+            live_bucket,
             wave_slot,
             rows,
             max_seq_end,
@@ -3378,7 +3527,7 @@ impl<'a> Hy4Engine<'a> {
             ctx_slot_counter: 0,
             context_gathered,
             swa_pt_stride,
-            graphed,
+            graphed: graphed && live_bucket.is_none(),
             can_defer_ffn,
             ffn_fused_layer: None,
             router_fused_layer: None,
@@ -4597,12 +4746,12 @@ impl<'a> Hy4Engine<'a> {
 
             if batch.max_seq_end > CANDIDATE_TOPK && max_groups > 0 {
                 if !skip_index_q {
-                    r.device.run(|| r.dsa_index_q(&p, wave_slot, rows))?;
+                    r.index_rows(batch, usize::MAX, |width| r.dsa_index_q(&p, wave_slot, width))?;
                 }
-                r.device.run(|| unsafe {
-                    let tile_cap = (r.shared.idx_score_floats / max_groups).max(1);
-                    for row_start in (0..rows).step_by(tile_cap) {
-                        let tile_rows = (rows - row_start).min(tile_cap);
+                let tile_cap = (r.shared.idx_score_floats / max_groups).max(1);
+                r.index_rows(batch, tile_cap, |width| unsafe {
+                    for row_start in (0..width).step_by(tile_cap) {
+                        let tile_rows = (width - row_start).min(tile_cap);
                         let q_rot_ptr = r.shared.idx_q_rot.buffer.ptr.cast::<u8>().wrapping_add(row_start * IDX_HEADS * IDX_DIM * 2).cast();
                         let w_out_ptr = r.shared.idx_w_out.buffer.ptr.cast::<u8>().wrapping_add(row_start * IDX_HEADS * 4).cast();
                         let pt_ptr = w.dsa_page_table.buffer.ptr.cast::<u8>().wrapping_add(row_start * pt_stride * 4).cast();
@@ -4610,7 +4759,7 @@ impl<'a> Hy4Engine<'a> {
                         let pos_ptr = w.positions_i32.buffer.ptr.cast::<u8>().wrapping_add(row_start * 4).cast();
                         let cand_ptr = r.shared.idx_cand_slots.buffer.ptr.cast::<u8>().wrapping_add(row_start * CANDIDATE_TOPK * 4).cast();
                         let len_ptr = r.shared.idx_cand_lens.buffer.ptr.cast::<u8>().wrapping_add(row_start * 4).cast();
-                        r.programs.indexer_score_groups.launch(
+                        r.live.launch(&r.programs.indexer_score_groups,
                             &[
                                 q_rot_ptr,
                                 w_out_ptr,
@@ -4622,7 +4771,7 @@ impl<'a> Hy4Engine<'a> {
                             &[Scalar::I32(tile_rows as i32), Scalar::I32(max_groups as i32), Scalar::I32(pt_stride as i32)],
                             r.stream.raw,
                         )?;
-                        r.programs.indexer_topk_expand.launch(
+                        r.live.launch(&r.programs.indexer_topk_expand,
                             &[
                                 r.shared.idx_scores.buffer.ptr,
                                 pos_ptr,
@@ -4637,8 +4786,8 @@ impl<'a> Hy4Engine<'a> {
                     Ok(())
                 })
             } else {
-                r.device.run(|| unsafe {
-                    r.programs.indexer_topk_expand.launch(
+                r.index_rows(batch, usize::MAX, |width| unsafe {
+                    r.live.launch(&r.programs.indexer_topk_expand,
                         &[
                             r.shared.idx_scores.buffer.ptr,
                             w.positions_i32.buffer.ptr,
@@ -4646,7 +4795,7 @@ impl<'a> Hy4Engine<'a> {
                             r.shared.idx_cand_slots.buffer.ptr,
                             r.shared.idx_cand_lens.buffer.ptr,
                         ],
-                        &[Scalar::I32(rows as i32), Scalar::I32(1), Scalar::I32(pt_stride as i32)],
+                        &[Scalar::I32(width as i32), Scalar::I32(1), Scalar::I32(pt_stride as i32)],
                         r.stream.raw,
                     )
                 })
@@ -4917,7 +5066,7 @@ impl<'a> Hy4Engine<'a> {
             return Ok(());
         }
 
-        // Eager path (prefill, ungraphed decode/scoring, dump_dir, or skip_routed_experts).
+        // These sections also serve bucketed target attention. Joins operate on the real rows.
         let fused_prev_post = if engram_slot.is_some() {
             if let Some(prev) = prev_ffn {
                 for (rank, r) in self.ranks.iter().enumerate() {
@@ -4931,7 +5080,8 @@ impl<'a> Hy4Engine<'a> {
             }
             let slot = engram_slot.unwrap();
             for r in &self.ranks {
-                r.device.run(|| r.engram_compute(&p, slot, wave_slot, rows, use_a))?;
+                let key = GraphKey::new(layer, batch.live_bucket.unwrap_or(rows), GraphSection::LiveEngram { input_a: use_a });
+                r.target_section(batch, key, |width| r.engram_compute(&p, slot, wave_slot, width, use_a))?;
             }
             if batch.dump_rows > 0 && layer <= 3 {
                 let w0 = &self.ranks[0].waves[wave_slot];
@@ -4960,18 +5110,6 @@ impl<'a> Hy4Engine<'a> {
                 })?;
             }
             self.run_dsa_gathered_prefill(layer, dsa_idx, &p, batch)?;
-        } else if is_sparse && self.context_split {
-            let dsa_idx = self.dsa_index_of[&layer];
-            for r in &self.ranks {
-                let kv_cache_buf = r.cache.dsa_kv_layer(dsa_idx)?;
-                r.device.run(|| {
-                    r.attn_pre(
-                        &p, layer, true, local_heads, wave_slot, rows, use_a, fused_prev_post, kv_cache_buf,
-                    )?;
-                    r.dsa_index_wk(&p, wave_slot, rows)
-                })?;
-            }
-            self.run_dsa_context_split_body(layer, dsa_idx, &p, batch)?;
         } else {
             for r in &self.ranks {
                 let kv_cache_buf = if is_sparse {
@@ -4979,20 +5117,37 @@ impl<'a> Hy4Engine<'a> {
                 } else {
                     r.cache.swa_layer_bank(self.swa_index_of[&layer])?
                 };
-                r.device.run(|| {
-                    r.attn_pre(
-                        &p, layer, is_sparse, local_heads, wave_slot, rows, use_a, fused_prev_post, kv_cache_buf,
-                    )
+                let width = batch.live_bucket.unwrap_or(rows);
+                let crop = batch.live_bucket.is_some() && r.weights.native.get(&format!("{p}.self_attn.kv_a_proj_with_mqa")).is_some();
+                if crop {
+                    let key = GraphKey::with_prev_ffn(layer, width, GraphSection::LiveInputs { input_a: use_a }, fused_prev_post.is_some());
+                    r.target_section(batch, key, |width| r.attention_inputs(&p, wave_slot, width, use_a, fused_prev_post))?;
+                    r.device.run(|| crop_kv_a(r, rows, r.shared.kv_a.buffer))?;
+                }
+                let key = GraphKey::with_prev_ffn(layer, width, GraphSection::LivePre { input_a: use_a }, fused_prev_post.is_some());
+                r.target_section(batch, key, |width| {
+                    if !crop { r.attention_inputs(&p, wave_slot, width, use_a, fused_prev_post)?; }
+                    r.attention_projections(&p, layer, is_sparse, local_heads, wave_slot, width, kv_cache_buf)?;
+                    if is_sparse { r.dsa_index_wk(&p, wave_slot, width)?; }
+                    Ok(())
                 })?;
+                if is_sparse && self.context_split { continue; }
                 if is_sparse {
                     let dsa_idx = self.dsa_index_of[&layer];
-                    r.device.run(|| r.dsa_index_wk(&p, wave_slot, rows))?;
                     run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
-                    r.device.run(|| r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention))?;
-                } else {
-                    r.device.run(|| r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention))?;
                 }
-                r.device.run(|| r.attn_out(&p, layer, is_sparse, gpus, local_heads, rows))?;
+                let key = GraphKey::swa(layer, width, if is_sparse { 0 } else { members_len }, GraphSection::LiveAttention, false);
+                r.target_section(batch, key, |width| {
+                    if is_sparse {
+                        r.dsa_attn(kv_cache_buf, wave_slot, width, decode_attention)?;
+                    } else {
+                        r.swa_attn(kv_cache_buf, wave_slot, width, members_len, swa_pt_stride, decode_attention)?;
+                    }
+                    r.attn_out(&p, layer, is_sparse, gpus, local_heads, width)
+                })?;
+            }
+            if is_sparse && self.context_split {
+                self.run_dsa_context_split_body(layer, self.dsa_index_of[&layer], &p, batch)?;
             }
         }
         if gpus == 2 {
@@ -5039,7 +5194,8 @@ impl<'a> Hy4Engine<'a> {
 
         // (C) post_proj_norm + fused attention iHC post + FFN iHC pre
         for r in &self.ranks {
-            r.device.run(|| r.post_attn_ihc(&p, wave_slot, rows, use_a))?;
+            let key = GraphKey::new(layer, batch.live_bucket.unwrap_or(rows), GraphSection::LivePostAttention { input_a: use_a });
+            r.target_section(batch, key, |width| r.post_attn_ihc(&p, wave_slot, width, use_a))?;
         }
         batch.use_a = !batch.use_a;
         Ok(())
@@ -5115,10 +5271,11 @@ impl<'a> Hy4Engine<'a> {
                 if deferred {
                     r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                 }
-                if local_experts {
-                    r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale)?;
-                } else if rank == 0 {
+                if local_experts || rank == 0 {
                     r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                }
+                if local_experts {
+                    r.target_shared_ffn(&p, layer, gpus, batch)?;
                 }
                 Ok(())
             })?;
@@ -5139,13 +5296,12 @@ impl<'a> Hy4Engine<'a> {
     /// into `SparkRouter`, so only rank 0 runs here.
     fn run_spark_shared_ffn(&self, layer: usize, batch: &ActiveBatch) -> Result<()> {
         let p = format!("model.layers.{layer}");
-        let rows = batch.rows;
         let gpus = self.ranks.len();
         for (rank, r) in self.ranks.iter().enumerate() {
             if batch.graphed && rank == 1 {
                 continue;
             }
-            r.device.run(|| r.shared_ffn(&p, gpus, batch.wave_slot, rows))?;
+            r.target_shared_ffn(&p, layer, gpus, batch)?;
         }
         Ok(())
     }
@@ -5281,7 +5437,8 @@ impl<'a> Hy4Engine<'a> {
                         if deferred {
                             r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                         }
-                        r.dense_ffn(&p, gpus, wave_slot, rows)
+                        let key = GraphKey::new(layer, batch.live_bucket.unwrap_or(rows), GraphSection::LiveDenseFfn);
+                        r.target_section(batch, key, |width| r.dense_ffn(&p, gpus, wave_slot, width))
                     })?;
                 }
             }
@@ -6574,7 +6731,8 @@ mod tests {
         let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
         let frontend = prod.split("fn run_moe_frontend(").nth(1).unwrap()
             .split("fn run_spark_shared_ffn(").next().unwrap();
-        assert_eq!(frontend.matches("else if rank == 0 {").count(), 2);
+        assert!(frontend.contains("if local_experts || rank == 0 {"));
+        assert!(frontend.contains("else if rank == 0 {"));
         assert_eq!(frontend.matches("r.moe_router(&p, wave_slot, rows, routed_scale)?;").count(), 2);
     }
     #[test]
@@ -6653,7 +6811,7 @@ mod tests {
             "short ContextSplit DSA hops stay eager between PeerExchange/ContextExchange boundaries");
 
         let tp2_attn = prod.split("// Case 2B: TP2 layer").nth(1).unwrap()
-            .split("// Eager path").next().unwrap();
+            .split("// These sections also serve bucketed target attention.").next().unwrap();
         assert!(tp2_attn.contains("GraphKey::swa(layer, rows, members_len, GraphSection::SwaAttn, has_prev_ffn)"),
             "TP2 SWA decode (single-row and multi-row verify) must capture swa_attn in one SwaAttn section");
     }

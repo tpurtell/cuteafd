@@ -30,6 +30,9 @@ pub(crate) struct ServeArgs {
     /// Bounded rank-local decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Opt in to live-row target attention graphs for qualification.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
@@ -826,6 +829,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.peers.len(),
             );
             engine.configure_graphs(graph_layout, worker_args.decode_graphs)?;
+            engine.configure_live_buckets(worker_args.decode_graph_buckets, &programs)?;
 
             // Register and reconcile every retained target arena, cache, scratch, wave, and head owner.
             let coord_devices = CoordinatorDevices::new(&device_ids)?;
