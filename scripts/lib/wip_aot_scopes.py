@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -458,6 +459,63 @@ def exl3_codebook_suffix(family, values):
     return '-mul1' if mul1_stems else ''
 
 
+def kimi_pmul_scope(values):
+    """Select the routed build input from the MC feature and selected view's bound config."""
+    snapshot = checkpoint_snapshot(values)
+    if snapshot is None:
+        return False
+    def declarations(config):
+        return [parent['quantization_config'] for parent in (config, config.get('text_config') or {})
+                if 'quantization_config' in parent]
+    def marked(q):
+        if not isinstance(q, dict):
+            return False
+        r = q.get('routed_experts')
+        return (q.get('checkpoint_format') == 'exlr8-v4' or q.get('format') == 'exlr8-v4'
+                or isinstance(r, dict) and (r.get('format') == 'exlr8-v4'
+                    or r.get('codebook') == 'pmul1x-f16' or r.get('width') == 'k1p5'))
+    original = checkpoint_config(values) or {}
+    manifest_path = snapshot / 'cuteafd-mc.json'
+    manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
+    feature = 'exlr8-pmul1x-f16-k1p5' in manifest.get('required_features', [])
+    declared = any(marked(q) for q in declarations(original))
+    if not feature and not declared:
+        return False
+    if not feature or not declared or values.get('EXLR8_MANIFEST'):
+        raise ValueError('Kimi PMUL requires its MC feature and typed EXLR8-v4 config without a v2 manifest')
+    from mc_manifest import view_fingerprint
+    if manifest['required_features'] != ['exlr8-pmul1x-f16-k1p5']:
+        raise ValueError('unsupported required feature in Kimi PMUL MC')
+    view = values.get('CORE_VIEW') or 'original'
+    stored = 'original' if view == 'fp8-compact' else view
+    configs = {'original': 'config.json', 'k6-compact': 'config.k6.json', 'k8-compact': 'config.k8.json'}
+    variants = {v['name']: v for v in manifest['variants']}
+    for selected in dict.fromkeys(('original', stored)):
+        if selected not in configs or selected not in variants:
+            raise ValueError('unknown Kimi PMUL core view')
+        name = configs[selected]
+        variant = variants[selected]
+        raw = (snapshot / name).read_bytes()
+        digests = variant.get('metadata_sha256', {})
+        if (variant.get('config') != name or hashlib.sha256(raw).hexdigest() != digests.get(name)
+                or variant.get('fingerprint') != view_fingerprint(selected, manifest['shared_inventory_sha256'], digests)):
+            raise ValueError('Kimi PMUL MC config digest mismatch')
+        qs = declarations(json.loads(raw))
+        if not qs:
+            raise ValueError('missing Kimi PMUL routed codec')
+        for q in qs:
+            routed = q.get('routed_experts', {}) if isinstance(q, dict) else {}
+            if (not isinstance(routed, dict) or not isinstance(q, dict) or
+                    q.get('quant_method') != 'exlr8' or q.get('format') != 'exlr8-v4' or
+                    q.get('checkpoint_format') != 'exlr8-v4' or q.get('bits', 1.5) != 1.5 or
+                    routed.get('format') != 'exlr8-v4' or routed.get('bits') != 1.5 or
+                    routed.get('width') != 'k1p5' or routed.get('codebook') != 'pmul1x-f16' or
+                    routed.get('layout') != 'native-unit' or routed.get('tensor_namespace') !=
+                    'language_model.model.layers.{layer}.block_sparse_moe.experts.exlr8.'):
+                raise ValueError('invalid Kimi PMUL routed codec declaration')
+    return True
+
+
 def config_quant_format(config):
     quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config')
     if not isinstance(quant, dict) or not quant:
@@ -582,9 +640,12 @@ def family_scopes(cards, config_reader):
         if family == 'kimi_k3':
             tp = count
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
-            scopes.add('kimik3:exl3-k23' + exl3_codebook_suffix(family, values))
-            if count:
-                counts.add(f'kimik3={tp}')
+            if kimi_pmul_scope(values):
+                env['CUTEAFD_WIP_REQUIRES_PMUL'] = '1'
+            else:
+                scopes.add('kimik3:exl3-k23' + exl3_codebook_suffix(family, values))
+                if count:
+                    counts.add(f'kimik3={tp}')
         if family == 'muse_spark':
             # EXL3 K4 experts, intermediate-sliced on the Sparks (partial replies) and
             # whole or TP2 on onboarded RTX layers: one package on both roles.

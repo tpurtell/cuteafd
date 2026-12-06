@@ -184,6 +184,10 @@ wip_scopes="$(wip_config_scopes)" || exit
 
 wip_scope_summary=()
 while IFS='=' read -r key value; do
+  if [[ "$key" == CUTEAFD_WIP_REQUIRES_PMUL ]]; then
+    [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]] || release_die "Kimi EXLR8-v4 K1.5 needs CUTEAFD_PMUL_AOT_ROOT for the native role exports"
+    continue
+  fi
   if [[ "$key" == CUTEAFD_WIP_PROGRAM_FAMILY ]]; then
     wip_program_family="$value"
     continue

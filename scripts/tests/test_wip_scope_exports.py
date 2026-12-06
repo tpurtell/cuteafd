@@ -30,6 +30,42 @@ def scopes(family, model, count, **extra):
     return derived
 
 
+def test_kimi_pmul_scope_uses_mc_selected_routed_codec(tmp_path):
+    import hashlib
+    import json
+    from mc_manifest import view_fingerprint
+    # Typed routed fields of the published MC package at 958dfca1.
+    routed = {"bits": 1.5, "codebook": "pmul1x-f16", "format": "exlr8-v4", "layout": "native-unit",
+              "tensor_namespace": "language_model.model.layers.{layer}.block_sparse_moe.experts.exlr8.", "width": "k1p5"}
+    q = {"quant_method": "exlr8", "format": "exlr8-v4", "checkpoint_format": "exlr8-v4", "routed_experts": routed}
+    config = {"quantization_config": q, "text_config": {"quantization_config": q.copy()}}
+    manifest = {"required_features": ["exlr8-pmul1x-f16-k1p5"], "shared_inventory_sha256": "0" * 64, "variants": []}
+    def install(view, name, config):
+        raw = json.dumps(config).encode()
+        (tmp_path / name).write_bytes(raw)
+        hashes = {name: hashlib.sha256(raw).hexdigest()}
+        manifest["variants"] = [v for v in manifest["variants"] if v["name"] != view]
+        manifest["variants"].append({"name": view, "config": name, "metadata_sha256": hashes,
+                                     "fingerprint": view_fingerprint(view, manifest["shared_inventory_sha256"], hashes)})
+        (tmp_path / "cuteafd-mc.json").write_text(json.dumps(manifest))
+    install("original", "config.json", config)
+    install("k8-compact", "config.k8.json", config)
+    values = {"MODEL_ID": str(tmp_path), "CORE_VIEW": "k8-compact", "SPARK_COUNT": "6"}
+    card = {"family": "kimi_k3", "resolved_values": values}
+    derived = aot.family_scopes([card], None)
+    assert derived["CUTEAFD_WIP_KIMIK3_AOT"] == "ON"
+    assert derived["CUTEAFD_WIP_REQUIRES_PMUL"] == "1"
+    assert derived["CUTEAFD_WIP_EXPERT_FAMILIES"] == derived["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == ""
+    assert derived["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+    (tmp_path / "config.k8.json").write_text("{}")
+    with pytest.raises(ValueError, match="config digest mismatch"):
+        aot.family_scopes([card], None)
+    config["text_config"]["quantization_config"]["routed_experts"] = dict(routed, width="k2")
+    install("k8-compact", "config.k8.json", config)
+    with pytest.raises(ValueError, match="invalid Kimi PMUL routed codec"):
+        aot.family_scopes([card], None)
+
+
 def test_kimi_scope_requests_shared_vision_but_no_v41_exports():
     derived = scopes('kimi_k3', 'Kimi-K3-EXL3-K2', 6)
     assert derived['CUTEAFD_WIP_KIMIK3_AOT'] == 'ON'
