@@ -1624,7 +1624,7 @@ set(CUTEAFD_CUDA_ARCHITECTURES 120)
 set(CUTEAFD_ENABLE_GLMF_AOT ON)
 set(CUTEAFD_ENABLE_MIMO_AOT ON)
 set(CUTEAFD_MIMO_GEOMETRIES "mimo")
-set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;mimo")
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;missing_test_namespace")
 set(CUTEAFD_CONTEXT_SPLIT_AOT "OFF")
 set(CUTEAFD_DSV4_DECODE_ROWS 64)
 set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
@@ -1638,4 +1638,4 @@ include("{module}")
         capture_output=True, text=True, timeout=30,
     )
     assert bad.returncode != 0
-    assert "unknown/unregistered namespace 'mimo'" in bad.stderr
+    assert "unknown/unregistered namespace 'missing_test_namespace'" in " ".join(bad.stderr.split())
