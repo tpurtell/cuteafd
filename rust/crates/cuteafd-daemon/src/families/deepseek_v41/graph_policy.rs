@@ -122,6 +122,85 @@ pub(super) fn captures_shape(rows: u32) -> bool {
     large_shape_captured(rows, max_decode_rows(), PREFILL_ROWS.get().copied())
 }
 
+/// Startup decode prewarm rows shared by every V4.1 decode startup owner: the
+/// trace-qualified inventory (`traced`, captured first) and, with buckets
+/// active, every other row up to the decode cap (`extension`). Bucketed owners
+/// key extension rows through [`startup_capture_key`] onto resident rungs, so
+/// only the exact-row owners (compressor, index selection, sparse attention,
+/// target head; `v41_live_rows` module docs) capture them. Without the
+/// extension those owners capture each untraced verify width while serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodePrewarm {
+    pub traced: Vec<usize>,
+    pub extension: Vec<usize>,
+}
+
+/// The trace-qualified decode rows of `rank`, capped at the decode width.
+pub(crate) fn traced_decode_rows(rank: usize) -> Vec<usize> {
+    cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(ranks(), rank, max_decode_rows() as usize)
+        .into_iter().map(|entry| entry.rows).collect()
+}
+
+/// This engine thread's startup decode plan over `traced` rows.
+pub(crate) fn decode_prewarm(traced: Vec<usize>) -> DecodePrewarm {
+    decode_prewarm_plan(buckets_active(), max_decode_rows() as usize, traced)
+}
+
+fn decode_prewarm_plan(active: bool, max_decode: usize, traced: Vec<usize>) -> DecodePrewarm {
+    let extension = if active {
+        (1..=max_decode).filter(|rows| !traced.contains(rows)).collect()
+    } else { Vec::new() };
+    DecodePrewarm { traced, extension }
+}
+
+/// Capture `plan.extension` through `capture` after a reserve-fit check against
+/// each device's admitted graph reserve. The widest extension row is captured
+/// first as the measured probe: its charge growth per device, times the rows
+/// still missing, must fit that device's reserve. A plan that does not fit (or
+/// cannot be measured) keeps the trace-qualified rows only and logs why; it
+/// never refuses startup (measure, don't block).
+pub(crate) fn warm_extension(devices: &[i32], plan: &DecodePrewarm,
+    mut capture: impl FnMut(&[usize]) -> Result<()>) -> Result<()> {
+    let mut extension = plan.extension.clone();
+    let Some(probe) = extension.pop() else { return Ok(()) };
+    let charges = || devices.iter().map(|&device| crate::shared::decode_graph::device::charge(device))
+        .collect::<Option<Vec<_>>>();
+    let Some(before) = charges() else {
+        tracing::warn!(?devices, "V4.1 full exact-row startup warm skipped: no graph cache to measure; \
+            trace-qualified rows only");
+        return Ok(());
+    };
+    capture(&[probe])?;
+    let after = charges().unwrap_or_default();
+    match extension_fit(&before, &after, extension.len()) {
+        Ok(projected) => {
+            tracing::info!(?devices, traced = plan.traced.len(), extension = plan.extension.len(), probe,
+                ?projected, "V4.1 full exact-row startup warm fits the admitted graph reserve");
+            capture(&extension)
+        }
+        Err(reason) => {
+            tracing::warn!(?devices, traced = plan.traced.len(), probe, %reason,
+                "V4.1 full exact-row startup warm skipped; trace-qualified rows only");
+            Ok(())
+        }
+    }
+}
+
+/// Projected charge per device after the remaining extension rows, from the
+/// probe row's measured growth (`after - before`, charged plus pending bytes);
+/// an error names the first device whose admitted reserve it would exceed.
+fn extension_fit(before: &[(u64, u64)], after: &[(u64, u64)], remaining: usize) -> Result<Vec<u64>, String> {
+    if before.len() != after.len() { return Err("graph cache set changed during the probe".to_owned()) }
+    before.iter().zip(after).enumerate().map(|(index, (&(charged, _), &(probed, reserve)))| {
+        let row = probed.saturating_sub(charged);
+        let projected = probed.saturating_add(row.saturating_mul(remaining as u64));
+        if projected <= reserve { Ok(projected) } else {
+            Err(format!("device #{index}: probe row grew {row} B; {remaining} more rows project {projected} B \
+                over the admitted {reserve} B reserve"))
+        }
+    }).collect()
+}
+
 /// Only slot zero serves non-unit prompt, replay and continuation work.
 pub(crate) const PREFILL_PREWARM_SLOTS: [usize; 1] = [0];
 /// The terminal projects the selected last row, not the whole backbone chunk.
@@ -282,7 +361,7 @@ mod tests {
         let lane = include_str!("v41_backbone_lane.rs");
         let at = lane.find("pub(crate) fn capture_startup_prefill").unwrap();
         let end = lane[at..].find("pub(crate) fn startup_prefill_rows").unwrap() + at;
-        assert!(lane[at..end].contains("capture_startup_kind(&[], &[], false, false, local)"));
+        assert!(lane[at..end].contains("capture_startup_kind(&[], &[], false, None, local)"));
     }
 
     #[test]
@@ -350,6 +429,67 @@ mod tests {
             let counters = snapshot.cycles[&Cycle::Decode];
             assert_eq!((counters.misses, counters.eager_runs), (3, 1));
         }).join().unwrap();
+    }
+
+    #[test]
+    fn full_exact_row_startup_warm_covers_every_row_and_falls_back_over_reserve() {
+        let traced = vec![1, 2, 3, 4, 9, 16, 36, 64];
+        // Buckets on: traced first, then every other row up to the decode cap.
+        let plan = decode_prewarm_plan(true, 128, traced.clone());
+        assert_eq!(plan.traced, traced);
+        let mut rows: Vec<_> = plan.traced.iter().chain(&plan.extension).copied().collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (1..=128).collect::<Vec<_>>());
+        assert!(plan.extension.iter().all(|row| !traced.contains(row)));
+        // Buckets off: the trace-qualified list, unchanged.
+        let plan = decode_prewarm_plan(false, 128, traced.clone());
+        assert_eq!(plan, DecodePrewarm { traced: traced.clone(), extension: Vec::new() });
+        // The engine-thread switch selects between the two.
+        std::thread::spawn(move || {
+            assert!(decode_prewarm(traced.clone()).extension.is_empty());
+            let _buckets = buckets_for_test(true);
+            assert!(!decode_prewarm(traced).extension.is_empty());
+        }).join().unwrap();
+
+        // Reserve fit: the probe grew 2 MiB on each device; 100 more rows add 200 MiB.
+        const MIB: u64 = 1 << 20;
+        let before = [(500 * MIB, 3952 * MIB), (520 * MIB, 1444 * MIB)];
+        let after = [(502 * MIB, 3952 * MIB), (522 * MIB, 1444 * MIB)];
+        assert_eq!(extension_fit(&before, &after, 100), Ok(vec![702 * MIB, 722 * MIB]));
+        // A device whose projection exceeds its admitted reserve falls back.
+        let tight = [(502 * MIB, 3952 * MIB), (522 * MIB, 700 * MIB)];
+        let error = extension_fit(&before, &tight, 100).unwrap_err();
+        assert!(error.starts_with("device #1:"), "{error}");
+        assert!(extension_fit(&before, &after[..1], 1).is_err(), "a changed cache set is not measurable");
+        assert_eq!(extension_fit(&[(MIB, 2 * MIB)], &[(2 * MIB, 2 * MIB)], 0), Ok(vec![2 * MIB]));
+
+        // The shared driver: a fitting plan captures the probe, then the rest;
+        // an unmeasurable or over-reserve plan stops after at most the probe.
+        let plan = DecodePrewarm { traced: vec![1], extension: vec![2, 3, 5] };
+        let mut calls = Vec::new();
+        warm_extension(&[-311_383], &plan, |rows| { calls.push(rows.to_vec()); Ok(()) }).unwrap();
+        assert!(calls.is_empty(), "no graph cache on the device: trace-qualified rows only");
+        use crate::shared::decode_graph::{device::{Basis, Cycle, Preference, Site}, GraphBank};
+        let site = Site { name: "deepseek_v41.sparse_attention", cycle: Cycle::Decode,
+            preference: Preference::Capture, bootstrap: 10, basis: Basis::Bytes, spans_devices: false };
+        for (device, reserve, bytes, expected) in [
+            (-311_384, 64 << 20, 1 << 20, vec![vec![5], vec![2, 3]]),
+            (-311_385, 3 << 20, 2 << 20, vec![vec![5]]),
+        ] {
+            let mut bank = GraphBank::<usize, usize>::with_family("deepseek_v41");
+            bank.attach_device_for_test(device, reserve, site).unwrap();
+            let mut calls = Vec::new();
+            warm_extension(&[device], &plan, |rows| {
+                for &row in rows {
+                    let ticket = bank.cache_ticket(&row, false, None).expect("an exact row captures");
+                    bank.cache_commit(row, row, ticket, 3, 1, false);
+                    bank.cache_measured(bytes);
+                }
+                calls.push(rows.to_vec());
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, expected, "reserve {reserve} B, {bytes} B per row");
+        }
     }
 
     #[test]
