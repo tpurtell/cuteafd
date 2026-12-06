@@ -874,12 +874,14 @@ def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes, *, label: str =
     """Non-creating probe: return a protection reason if lock_name in parent_fd is held or unsafe, else ''."""
     shown = label or lock_name
     try:
-        fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+        fd = _open_existing_lock_at(parent_fd, lock_name)
     except FileNotFoundError:
         return ''
     except OSError as error:
         if error.errno == errno.ELOOP:
             return f'refusing symlink lock file: {shown}'
+        if error.errno == errno.EISDIR:
+            return f'non-regular lock file: {shown}'
         return f'unreadable lock file: {shown} ({error})'
     try:
         info = os.fstat(fd)
@@ -891,6 +893,8 @@ def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes, *, label: str =
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return f'locked by active cpu-gate ({shown})'
+        except OSError as error:
+            return f'cannot probe lock file: {shown} ({error})'
         return ''
     finally:
         os.close(fd)
@@ -1128,8 +1132,19 @@ _O_PATH = getattr(os, 'O_PATH', 0)
 _ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 _PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
-_LOCK_OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_LOCK_OPEN_RDONLY_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 _LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+
+
+def _open_existing_lock_at(parent_fd: int, lock_name: str) -> int:
+    """Open an existing lock file for LOCK_EX (O_RDWR for Linux NFS), falling back to O_RDONLY on EACCES/EROFS."""
+    try:
+        return os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EROFS):
+            return os.open(lock_name, _LOCK_OPEN_RDONLY_FLAGS, dir_fd=parent_fd)
+        raise
 
 
 def _open_dir_nofollow(parent_fd: int, name: str, *, context: str, flags: int = _DIR_OPEN_FLAGS) -> int:
@@ -1377,7 +1392,7 @@ def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool
     shown = label or lock_name
     created = False
     try:
-        fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+        fd = _open_existing_lock_at(parent_fd, lock_name)
     except FileNotFoundError:
         if not create_if_missing:
             return None, None, ''
@@ -1386,18 +1401,24 @@ def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool
             created = True
         except FileExistsError:
             try:
-                fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+                fd = _open_existing_lock_at(parent_fd, lock_name)
             except OSError as error:
                 if error.errno == errno.ELOOP:
                     return None, None, f'refusing symlink lock file: {shown}'
+                if error.errno == errno.EISDIR:
+                    return None, None, f'non-regular lock file: {shown}'
                 return None, None, f'cannot open lock file: {shown} ({error})'
         except OSError as error:
             if error.errno == errno.ELOOP:
                 return None, None, f'refusing symlink lock file: {shown}'
+            if error.errno == errno.EISDIR:
+                return None, None, f'non-regular lock file: {shown}'
             return None, None, f'cannot create lock file: {shown} ({error})'
     except OSError as error:
         if error.errno == errno.ELOOP:
             return None, None, f'refusing symlink lock file: {shown}'
+        if error.errno == errno.EISDIR:
+            return None, None, f'non-regular lock file: {shown}'
         return None, None, f'cannot open lock file: {shown} ({error})'
     try:
         info = os.fstat(fd)
@@ -1409,6 +1430,9 @@ def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool
         except BlockingIOError:
             os.close(fd)
             return None, None, f'locked by active cpu-gate ({shown})'
+        except OSError as error:
+            os.close(fd)
+            return None, None, f'cannot lock file: {shown} ({error})'
         return fd, ((info.st_dev, info.st_ino) if created else None), ''
     except BaseException:
         os.close(fd)

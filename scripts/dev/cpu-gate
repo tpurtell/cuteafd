@@ -884,10 +884,6 @@ def acquire_scratch_dir(root, run_id, *, keep=False):
         except BaseException:
             os.close(run_fd)
             run_fd = None
-            try:
-                run_lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
 
         if run_tmp.is_symlink():
@@ -919,7 +915,7 @@ def acquire_scratch_dir(root, run_id, *, keep=False):
             if not keep:
                 try:
                     fcntl.flock(tmp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
+                except OSError:
                     pass
                 else:
                     try:
@@ -977,10 +973,6 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
             os.close(fd)
-            try:
-                overflow_lock.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
         log(f'primary target {primary_name} is locked by another run; using overflow target {target_name}')
     else:
@@ -1016,6 +1008,16 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
             os.close(fd)
 
 
+def _open_existing_lock(lock_path):
+    """Open an existing lock file for LOCK_EX (O_RDWR for Linux NFS), falling back to O_RDONLY on EACCES/EROFS."""
+    try:
+        return os.open(lock_path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EROFS):
+            return os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        raise
+
+
 def _clean_locked_dir_status(path, lock_path):
     """Attempt to remove an unlocked, non-kept dir/entry guarded by sibling lock_path.
 
@@ -1028,7 +1030,7 @@ def _clean_locked_dir_status(path, lock_path):
         remove_tree(path)
         return 'removed'
     try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        fd = _open_existing_lock(lock_path)
     except FileNotFoundError:
         if not path.exists() and not path.is_symlink():
             return 'missing'
@@ -1043,8 +1045,8 @@ def _clean_locked_dir_status(path, lock_path):
             return 'busy'
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 'busy'  # live concurrent run owns this directory
+        except OSError:
+            return 'busy'  # live concurrent run owns this directory, or flock unsupported (fail closed)
         if not path.exists() and not path.is_symlink():
             try:
                 lock_path.unlink(missing_ok=True)
@@ -1108,7 +1110,7 @@ def _clean_tmp_scratch(side_dir, tmp_dir):
     tmp_lock_path = _tmp_root_lock_path(side_dir)
     tmp_fd = None
     try:
-        tmp_fd = os.open(tmp_lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        tmp_fd = _open_existing_lock(tmp_lock_path)
     except FileNotFoundError:
         tmp_fd = None
     except OSError:
@@ -1119,8 +1121,8 @@ def _clean_tmp_scratch(side_dir, tmp_dir):
                 return removed
             try:
                 fcntl.flock(tmp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return removed  # another live invocation holds LOCK_SH on .tmp.lock
+            except OSError:
+                return removed  # another live invocation holds LOCK_SH on .tmp.lock, or flock unsupported
         for entry in legacy:
             if entry.exists() or entry.is_symlink():
                 remove_tree(entry)

@@ -2436,3 +2436,171 @@ def test_ran_after_gc_delete():
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_flock_rdwr_open_ro_fallback_and_fail_closed_on_ebadf_eopnotsupp(tmp_path, monkeypatch, capsys):
+    """cache-gc opens lock files O_RDWR (for Linux NFS LOCK_EX), falls back to O_RDONLY on EACCES/EROFS,
+    preserves EISDIR non-regular detection, and fails closed with a protection reason on EBADF/EOPNOTSUPP/ENOSYS."""
+    import errno as _errno
+
+    assert (gc._LOCK_OPEN_FLAGS & os.O_RDWR) == os.O_RDWR
+    assert (gc._LOCK_OPEN_FLAGS & os.O_NOFOLLOW) == os.O_NOFOLLOW
+
+    old_36h = NOW - 1.5 * 86400
+
+    # 1. Directory planted at a lock path returns 'non-regular lock file' under O_RDWR (EISDIR) in both probe and acquire.
+    dir_root = tmp_path / 'dir_lock'
+    make(dir_root / 'builds/active/STATUS.md', age=NOW)
+    dir_target = dir_root / 'builds/active/head/target-cpu-gate-kache'
+    make(dir_target / 'debug/a.rlib', age=old_36h)
+    backdate(dir_target, age=old_36h)
+    bad_lock_dir = dir_root / 'builds/active/head/.target-cpu-gate-kache.lock'
+    bad_lock_dir.mkdir()
+    backdate(bad_lock_dir, age=old_36h)
+
+    selected_dir, kept_dir = chosen(dir_root, gc.Environment(held_inodes=set()))
+    assert selected_dir == set()
+    assert 'non-regular lock file' in kept_dir['builds/active/head/target-cpu-gate-kache']
+    head_fd = os.open(dir_root / 'builds/active/head', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fd, created, reason = gc._acquire_flock_at(head_fd, '.target-cpu-gate-kache.lock', create_if_missing=True)
+        assert fd is None and created is None and 'non-regular lock file' in reason
+    finally:
+        os.close(head_fd)
+
+    # 2. Simulated EBADF / EOPNOTSUPP / ENOSYS on fcntl.flock fails closed in plan(), --dry-run, and live collect().
+    root = tmp_path / 'nfs_errs'
+    task_whole = root / 'builds/whole-idle'
+    make(task_whole / 'head/target-cpu-gate-kache/debug/a.rlib', age=old_36h)
+    make(task_whole / '.cpu-gate.lock', age=old_36h, size=0)
+    make(task_whole / 'head/.target-cpu-gate-kache.lock', age=old_36h, size=0)
+    backdate(task_whole, age=old_36h)
+
+    task_nested = root / 'builds/active-nested'
+    make(task_nested / 'STATUS.md', age=NOW)
+    nested_target = task_nested / 'head/target-cpu-gate-kache'
+    make(nested_target / 'debug/b.rlib', age=old_36h)
+    make(task_nested / 'head/.target-cpu-gate-kache.lock', age=old_36h, size=0)
+    backdate(nested_target, age=old_36h)
+    nested_tmp = task_nested / 'head/tmp'
+    make(nested_tmp / 'run-old/data', age=old_36h)
+    make(task_nested / 'head/.tmp.lock', age=old_36h, size=0)
+    backdate(nested_tmp, age=old_36h)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    for err_no in (_errno.EBADF, _errno.EOPNOTSUPP, _errno.ENOSYS):
+        def fail_flock(fd, op, _err=err_no):
+            raise OSError(_err, os.strerror(_err))
+
+        # 2a. plan() and collect(--dry-run) fail closed via _probe_flock_at without crashing or leaking fds.
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with monkeypatch.context() as mp:
+            mp.setattr(fcntl, 'flock', fail_flock)
+            selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+            assert selected == set()
+            for rel in (
+                'builds/whole-idle',
+                'builds/active-nested/head/target-cpu-gate-kache',
+                'builds/active-nested/head/tmp',
+            ):
+                assert rel in kept and 'cannot probe lock file' in kept[rel]
+
+            dry_args = type('Args', (), {'days': 1.0, 'dry_run': True, 'no_docker_prune': True})()
+            assert gc.collect(root, dry_args) == 0
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        dry_out = capsys.readouterr().out
+        assert not any(line.startswith('would delete ') for line in dry_out.splitlines())
+        assert 'would delete 0 ' in dry_out
+        assert 'cannot probe lock file' in dry_out
+
+        # 2b. Live collect() when plan() already chose candidates fails closed via _acquire_flock_at:
+        #     zero deletions, zero crashes, zero fd leaks.
+        fds_before = len(os.listdir('/proc/self/fd'))
+        real_flock = fcntl.flock
+        in_live_phase = {'active': False}
+        real_open_cand = gc._open_candidate_fd
+
+        def wrap_open_cand(*a, **k):
+            in_live_phase['active'] = True
+            try:
+                return real_open_cand(*a, **k)
+            finally:
+                in_live_phase['active'] = False
+
+        def fail_live_flock(fd, op, _err=err_no):
+            if in_live_phase['active']:
+                raise OSError(_err, os.strerror(_err))
+            return real_flock(fd, op)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gc, '_open_candidate_fd', wrap_open_cand)
+            mp.setattr(fcntl, 'flock', fail_live_flock)
+            live_args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+            assert gc.collect(root, live_args) == 0
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        live_out = capsys.readouterr().out
+        assert 'deleted 0/' in live_out
+        assert 'cannot lock file' in live_out
+        assert (task_whole / 'head/target-cpu-gate-kache/debug/a.rlib').is_file()
+        assert (nested_target / 'debug/b.rlib').is_file()
+        assert (nested_tmp / 'run-old/data').is_file()
+
+    # 3. EACCES / EROFS fallback from O_RDWR to O_RDONLY:
+    #    - on NFS where O_RDONLY + LOCK_EX raises EBADF -> fails closed cleanly in both probe and acquire;
+    #    - on local FS where O_RDONLY + LOCK_EX works -> probes unlocked cleanly and still detects live locks.
+    real_open = os.open
+    real_flock = fcntl.flock
+    for open_err in (_errno.EACCES, _errno.EROFS):
+        ro_fds = set()
+
+        accmode = os.O_RDONLY | os.O_WRONLY | os.O_RDWR
+
+        def ro_fallback_open(path, flags, *args, **kwargs):
+            if isinstance(path, str) and path.endswith('.lock') and (flags & accmode) == os.O_RDWR and not (flags & os.O_CREAT):
+                raise OSError(open_err, os.strerror(open_err))
+            fd = real_open(path, flags, *args, **kwargs)
+            if isinstance(path, str) and path.endswith('.lock') and (flags & accmode) == os.O_RDONLY:
+                ro_fds.add(fd)
+            return fd
+
+        def nfs_ebadf_on_ro(fd, op):
+            if fd in ro_fds and (op & fcntl.LOCK_EX):
+                raise OSError(_errno.EBADF, os.strerror(_errno.EBADF))
+            return real_flock(fd, op)
+
+        # 3a. NFS-like RO fallback -> EBADF -> fail closed in both _probe_flock_at and _acquire_flock_at.
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'open', ro_fallback_open)
+            mp.setattr(fcntl, 'flock', nfs_ebadf_on_ro)
+            selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+            assert selected == set()
+            assert 'cannot probe lock file' in kept['builds/whole-idle']
+            assert 'cannot probe lock file' in kept['builds/active-nested/head/target-cpu-gate-kache']
+
+            head_fd = real_open(task_nested / 'head', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                fd, created, reason = gc._acquire_flock_at(head_fd, '.target-cpu-gate-kache.lock', create_if_missing=True)
+                assert fd is None and created is None and 'cannot lock file' in reason
+            finally:
+                os.close(head_fd)
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        assert ro_fds  # proved O_RDONLY fallback actually executed
+
+        # 3b. Local-FS RO fallback -> O_RDONLY succeeds and flock(LOCK_EX) works for unlocked files.
+        ro_fds.clear()
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'open', ro_fallback_open)
+            selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+            assert selected == {
+                'builds/whole-idle',
+                'builds/active-nested/head/target-cpu-gate-kache',
+                'builds/active-nested/head/tmp',
+            }
+            assert kept == {}
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        assert ro_fds

@@ -2658,3 +2658,138 @@ def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path)
     assert 'holding cpu-gate that does not hold build' in done.stderr
     assert gate.NESTED_LOCK_GUIDANCE in done.stderr
     assert not (builds_dir / 'nested-subproc').exists()
+
+
+def test_contending_acquire_scratch_and_overflow_target_never_unlink_live_lock(tmp_path):
+    """Failed LOCK_EX acquisition on run-* scratch or overflow target must close fd and re-raise
+    without unlinking the live owner's lock file or disturbing its flock."""
+    import fcntl as _fcntl
+
+    head = tmp_path / 'task/head'
+    head.mkdir(parents=True)
+
+    # 1. acquire_scratch_dir contention with identical run_id preserves the live lock inode and flock.
+    with gate.acquire_scratch_dir(head, 'dup11112222') as run_tmp:
+        marker = run_tmp / 'owner.txt'
+        marker.write_text('alive')
+        run_lock = head / 'tmp/.run-dup11112222.lock'
+        orig_stat = os.lstat(run_lock)
+
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(BlockingIOError):
+            with gate.acquire_scratch_dir(head, 'dup11112222'):
+                pytest.fail('contending acquire_scratch_dir unexpectedly succeeded')
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+
+        after_stat = os.lstat(run_lock)
+        assert (after_stat.st_dev, after_stat.st_ino) == (orig_stat.st_dev, orig_stat.st_ino)
+        assert marker.read_text() == 'alive'
+        probe_fd = os.open(run_lock, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            with pytest.raises(BlockingIOError):
+                _fcntl.flock(probe_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+    assert not (head / 'tmp/run-dup11112222').exists()
+    assert not (head / 'tmp/.run-dup11112222.lock').exists()
+
+    # 2. acquire_target_dir overflow contention with identical run_id preserves the live lock inode and flock.
+    primary_lock = head / '.target-cpu-gate-kache.lock'
+    primary_fd = os.open(primary_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    _fcntl.flock(primary_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    try:
+        with gate.acquire_target_dir(head, 'target-cpu-gate', 'kache', 'dup33334444') as overflow_dir:
+            assert overflow_dir.name == 'target-cpu-gate-kache-dup33334444'
+            obj = overflow_dir / 'owner.o'
+            obj.write_text('owned')
+            overflow_lock = head / '.target-cpu-gate-kache-dup33334444.lock'
+            orig_stat = os.lstat(overflow_lock)
+
+            fds_before = len(os.listdir('/proc/self/fd'))
+            with pytest.raises(BlockingIOError):
+                with gate.acquire_target_dir(head, 'target-cpu-gate', 'kache', 'dup33334444'):
+                    pytest.fail('contending overflow acquire_target_dir unexpectedly succeeded')
+            assert len(os.listdir('/proc/self/fd')) == fds_before
+
+            after_stat = os.lstat(overflow_lock)
+            assert (after_stat.st_dev, after_stat.st_ino) == (orig_stat.st_dev, orig_stat.st_ino)
+            assert obj.read_text() == 'owned'
+            probe_fd = os.open(overflow_lock, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                with pytest.raises(BlockingIOError):
+                    _fcntl.flock(probe_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            finally:
+                os.close(probe_fd)
+        assert not (head / 'target-cpu-gate-kache-dup33334444').exists()
+        assert not (head / '.target-cpu-gate-kache-dup33334444.lock').exists()
+    finally:
+        os.close(primary_fd)
+
+
+def test_clean_scratch_opens_locks_rdwr_with_ro_fallback_and_fails_closed_on_flock_oserror(tmp_path, monkeypatch):
+    """clean_scratch opens lockfiles O_RDWR (for Linux NFS LOCK_EX), falls back to O_RDONLY on EACCES/EROFS,
+    and fails closed without deleting or crashing if flock raises EBADF/EOPNOTSUPP."""
+    import errno as _errno
+    import fcntl as _fcntl
+
+    root = tmp_path / 'task'
+    head = root / 'head'
+    run_dir = head / 'tmp/run-dead11112222'
+    legacy = head / 'tmp/legacy-entry'
+    overflow = head / 'target-cpu-gate-kache-dead33334444'
+    for d in (run_dir, legacy, overflow):
+        d.mkdir(parents=True)
+        (d / 'data').write_text(d.name)
+    run_lock = head / 'tmp/.run-dead11112222.lock'
+    tmp_lock = head / '.tmp.lock'
+    overflow_lock = head / '.target-cpu-gate-kache-dead33334444.lock'
+    for lp in (run_lock, tmp_lock, overflow_lock):
+        lp.write_text('')
+
+    # 1. Simulated EBADF / EOPNOTSUPP on flock fails closed: nothing deleted, no crash, zero fd leaks.
+    for err_no in (_errno.EBADF, _errno.EOPNOTSUPP):
+        open_flags_seen = []
+        real_open = os.open
+
+        def record_open(path, flags, *args, **kwargs):
+            if str(path).endswith('.lock'):
+                open_flags_seen.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        def fail_flock(fd, op):
+            raise OSError(err_no, os.strerror(err_no))
+
+        fds_before = len(os.listdir('/proc/self/fd'))
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'open', record_open)
+            mp.setattr(_fcntl, 'flock', fail_flock)
+            removed = gate.clean_scratch(root)
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+        assert removed == []
+        assert open_flags_seen and all((f & os.O_RDWR) == os.O_RDWR for f in open_flags_seen)
+        assert (run_dir / 'data').read_text() == run_dir.name
+        assert (legacy / 'data').read_text() == legacy.name
+        assert (overflow / 'data').read_text() == overflow.name
+        assert run_lock.is_file() and tmp_lock.is_file() and overflow_lock.is_file()
+
+    # 2. EACCES/EROFS on O_RDWR falls back to O_RDONLY cleanly on local filesystems.
+    real_open = os.open
+    fallback_seen = []
+
+    def eacces_on_rdwr(path, flags, *args, **kwargs):
+        if str(path).endswith('.lock') and (flags & os.O_RDWR) == os.O_RDWR:
+            fallback_seen.append(('rdwr_denied', str(path)))
+            raise PermissionError(_errno.EACCES, 'Permission denied', str(path))
+        if str(path).endswith('.lock'):
+            fallback_seen.append(('rdonly_ok', str(path)))
+        return real_open(path, flags, *args, **kwargs)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'open', eacces_on_rdwr)
+        removed = gate.clean_scratch(root)
+    assert len(os.listdir('/proc/self/fd')) == fds_before
+    assert any(tag == 'rdwr_denied' for tag, _ in fallback_seen)
+    assert any(tag == 'rdonly_ok' for tag, _ in fallback_seen)
+    assert str(overflow) in removed and not overflow.exists() and not overflow_lock.exists()
+    assert not run_dir.exists() and not run_lock.exists() and not (head / 'tmp').exists()
