@@ -50,7 +50,7 @@ impl RtxExpertLayer for Qwen4MoeRank<'_, '_> {
 
     unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: ExpertInput, routes: Routes,
         stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
-        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let geometry = self.resident.geometry();
         let base = self.output;
         let view = |ptr: *mut c_void, row_bytes: usize| -> Result<CuteafdDeviceBuffer> {
             Ok(CuteafdDeviceBuffer { ptr, bytes: rows.checked_mul(row_bytes)

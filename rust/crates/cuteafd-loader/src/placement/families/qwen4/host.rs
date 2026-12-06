@@ -479,6 +479,18 @@ mod tests {
     }
 
     #[test]
+    fn host_budget_shares_one_floor_across_host_and_pinned_backing() {
+        let floor = 8u64 << 30;
+        for (total, reserved) in [(80u64 << 30, floor), ((80u64 << 30) + 10, floor + 1)] {
+            for (available, admitted) in [(reserved + 4096, 4096), (reserved + 4095, 4095)] {
+                let budget = HostMemory { total, available }.budget("test").unwrap();
+                assert_eq!(budget.locations, [Location::HOST, Location::PINNED]);
+                assert_eq!(budget.available().unwrap(), admitted);
+            }
+        }
+    }
+
+    #[test]
     fn ple_host_matches_the_mapped_table_allocation() {
         let mut cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48)).unwrap();
         cfg.ple_layers = vec![1];

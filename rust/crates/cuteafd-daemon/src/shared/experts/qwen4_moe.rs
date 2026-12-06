@@ -91,6 +91,7 @@ pub(crate) fn push_layout(plan: &ExpertArena) -> Result<ArenaLayout> {
 /// Its one weight backing is bound at every capacity an owner of this rank launches at,
 /// so each slot sizes its scratch and routes for its own capacity, never a wider owner's.
 pub(crate) struct ResidentExperts<'a, 'p> {
+    geometry: cuteafd_core::ExpertGeometry,
     device: Device<'a>,
     /// Ascending bound capacities.
     capacities: Vec<usize>,
@@ -106,6 +107,8 @@ fn arch(device: Device<'_>) -> Result<u32> {
 }
 
 impl<'a, 'p> ResidentExperts<'a, 'p> {
+    pub(crate) fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
+
     /// Bind every layer's offline receipt against the linked callable, at each of
     /// `capacities`, before a backing exists.
     fn bind(
@@ -159,6 +162,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         let map = plan.layers[0].map();
         Self {
             device,
+            geometry: plan.geometry(),
             capacities: capacities.to_vec(),
             rank: (map.world, map.rank),
             layers,
@@ -375,6 +379,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         );
         Ok(Self {
             device,
+            geometry: cuteafd_core::ExpertGeometry::QWEN4_MOE,
             capacities: vec![capacity],
             rank: (1, 0),
             layers,
@@ -415,17 +420,17 @@ pub(crate) struct SlotPlanes {
 }
 
 impl SlotPlanes {
-    fn new(scratch: usize, capacity: usize, f32_routes: bool, output: bool) -> Result<Self> {
+    fn new(geometry: cuteafd_core::ExpertGeometry, scratch: usize, capacity: usize, f32_routes: bool, output: bool) -> Result<Self> {
         Ok(Self {
             scratch,
-            output: output.then(|| capacity.checked_mul(cuteafd_core::ExpertGeometry::QWEN4_MOE.row_bytes() as usize).context("expert slot output overflow")).transpose()?,
+            output: output.then(|| capacity.checked_mul(geometry.row_bytes() as usize).context("expert slot output overflow")).transpose()?,
             wire_routes: f32_routes.then(|| wire_route_bytes(capacity)).transpose()?,
         })
     }
 
     /// The planes of a [`ExpertSlot::received`] slot bound at `capacity`.
     pub(crate) fn received(scratch: usize, capacity: usize) -> Result<Self> {
-        Self::new(scratch, capacity, true, false)
+        Self::new(cuteafd_core::ExpertGeometry::QWEN4_MOE, scratch, capacity, true, false)
     }
 
     pub(crate) fn bytes(self) -> Result<usize> {
@@ -465,7 +470,7 @@ impl<'a> ExpertSlot<'a> {
         );
         let scratch = sets.iter().map(|set| set.bound_scratch(capacity)).collect::<Result<Vec<_>>>()?
             .into_iter().max().context("empty expert slot")?;
-        let planes = SlotPlanes::new(scratch, capacity, f32_routes, output)?;
+        let planes = SlotPlanes::new(first.geometry(), scratch, capacity, f32_routes, output)?;
         let scratch = Allocation::new(device, planes.scratch, Tag::workspace("qwen4moe/slot/scratch"))?;
         let output = planes.output
             .map(|bytes| Allocation::new(device, bytes, Tag::workspace("qwen4moe/slot/output")))
@@ -553,14 +558,17 @@ impl<'a> ExpertSlot<'a> {
             .context("rank does not own this target/MTP layer")?;
         let (program, scratch) = layer.programs.get(&self.capacity)
             .context("expert layer is not bound at the slot capacity")?;
-        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
-        let (hidden, routes) = (rows * geometry.hidden as usize, rows * geometry.topk as usize);
+        let geometry = resident.geometry();
+        let hidden_bytes = rows.checked_mul(geometry.row_bytes() as usize).context("expert hidden extent overflow")?;
+        let routes = rows.checked_mul(geometry.topk as usize).context("expert route count overflow")?;
+        let ids_bytes = routes.checked_mul(size_of::<i32>()).context("expert route ID extent overflow")?;
+        let bf16_bytes = routes.checked_mul(size_of::<u16>()).context("expert BF16 route extent overflow")?;
         for (buffer, bytes, align) in [
-            (inputs.x_bf16, 2 * hidden, 16),
-            (inputs.ids_i32, 4 * routes, 4),
-            (inputs.weights_bf16, 2 * routes, 2),
+            (inputs.x_bf16, hidden_bytes, 16),
+            (inputs.ids_i32, ids_bytes, 4),
+            (inputs.weights_bf16, bf16_bytes, 2),
             (self.scratch.buffer, *scratch, 16),
-            (output, 2 * hidden, 16),
+            (output, hidden_bytes, 16),
         ] {
             check(buffer, self.device.id, bytes, align)?;
         }
@@ -580,7 +588,7 @@ impl<'a> ExpertSlot<'a> {
             scratch: self.scratch.buffer.ptr.cast(),
         };
         if let Some(src) = wire_weights {
-            check(src, self.device.id, routes * 4, 4)?;
+            check(src, self.device.id, ids_bytes, 4)?;
         }
         self.device.run(|| {
             if let Some(src) = wire_weights {
@@ -595,7 +603,7 @@ impl<'a> ExpertSlot<'a> {
             unsafe { program.launch(&operands, i32::try_from(rows)?, stream) }
         })?;
         Ok(CuteafdDeviceBuffer {
-            bytes: 2 * hidden,
+            bytes: hidden_bytes,
             ..output
         })
     }
@@ -629,13 +637,13 @@ impl<'a> ExpertSlot<'a> {
         );
         let geometry = cuteafd_core::expert_geometry();
         ensure!(
-            geometry == cuteafd_core::ExpertGeometry::QWEN4_MOE,
+            geometry == resident.geometry(),
             "wire selected different expert geometry"
         );
         let rows = request.rows() as usize;
         ensure!(
             rows > 0 && rows.checked_mul(geometry.row_bytes() as usize) == Some(request.hidden().len()),
-            "wire hidden geometry differs from H2048"
+            "wire hidden byte count differs from admitted geometry"
         );
         // SAFETY: forwarded from caller contract; extents checked inside `launch_received_rows`.
         unsafe {
@@ -671,7 +679,7 @@ impl<'a> ExpertSlot<'a> {
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(rows > 0, "Qwen4 MoE received launch requires nonzero rows");
-        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let geometry = resident.geometry();
         let hidden_row = geometry.row_bytes() as usize;
         let id_row = geometry.topk as usize * size_of::<i32>();
         let weight_row = geometry.topk as usize * size_of::<f32>();

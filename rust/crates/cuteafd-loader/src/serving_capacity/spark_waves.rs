@@ -65,19 +65,19 @@ pub fn qwen4_moe_wave_max_units(extent: OwnerExtent) -> u32 {
 }
 
 /// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
-pub fn qwen4_moe_wave_layout(extent: OwnerExtent)
+pub fn qwen4_moe_wave_layout(extent: OwnerExtent, geometry: ExpertGeometry)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
-    staging_bf16(extent, ExpertGeometry::QWEN4_MOE, qwen4_moe_wave_max_units(extent))
+    staging_bf16(extent, geometry, qwen4_moe_wave_max_units(extent))
 }
 
 /// Contiguous device gather/scatter planes for merged multi-unit Qwen4 MoE waves
 /// (`#844`), allocated only when `qwen4_moe_wave_max_units(extent) > 1`.
-pub fn qwen4_moe_merged_io_bytes(extent: OwnerExtent) -> Result<u64> {
+pub fn qwen4_moe_merged_io_bytes(extent: OwnerExtent, geometry: ExpertGeometry) -> Result<u64> {
     if qwen4_moe_wave_max_units(extent) <= 1 {
         return Ok(0);
     }
     let Some(rows) = extent.segment_rows() else { return Ok(0); };
-    let row_bytes = u64::from(ExpertGeometry::QWEN4_MOE.row_bytes());
+    let row_bytes = u64::from(geometry.hidden) * size_of::<u16>() as u64;
     u64::from(rows)
         .checked_mul(row_bytes)
         .and_then(|plane| plane.checked_mul(2))
@@ -157,11 +157,11 @@ mod tests {
 
         // Single-source-of-truth Qwen4 MoE helper: merges ONLY when 2 * staging_rows <= compiled.min(4096).
         assert_eq!(qwen4_moe_wave_max_units(decode), 1);
-        assert_eq!(qwen4_moe_merged_io_bytes(decode).unwrap(), 0);
+        assert_eq!(qwen4_moe_merged_io_bytes(decode, ExpertGeometry::QWEN4_MOE).unwrap(), 0);
         assert_eq!(qwen4_moe_wave_max_units(wave1), 1);
-        assert_eq!(qwen4_moe_merged_io_bytes(wave1).unwrap(), 0);
+        assert_eq!(qwen4_moe_merged_io_bytes(wave1, ExpertGeometry::QWEN4_MOE).unwrap(), 0);
         assert_eq!(qwen4_moe_wave_max_units(wave2), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
-        assert_eq!(qwen4_moe_merged_io_bytes(wave2).unwrap(), 2 * 4096 * 4096);
+        assert_eq!(qwen4_moe_merged_io_bytes(wave2, ExpertGeometry::QWEN4_MOE).unwrap(), 2 * 4096 * 4096);
         for (unit, waves) in [(2048u32, 4u8), (2752, 3), (4096, 2)] {
             let native = OwnerExtent {
                 owner: cuteafd_core::ExecutionOwner::Prefill,
@@ -171,8 +171,8 @@ mod tests {
                 buffered_units: waves,
             };
             assert_eq!(qwen4_moe_wave_max_units(native), 1, "{waves}x{unit}");
-            assert_eq!(qwen4_moe_merged_io_bytes(native).unwrap(), 0, "{waves}x{unit}");
-            let layout = qwen4_moe_wave_layout(native).unwrap();
+            assert_eq!(qwen4_moe_merged_io_bytes(native, ExpertGeometry::QWEN4_MOE).unwrap(), 0, "{waves}x{unit}");
+            let layout = qwen4_moe_wave_layout(native, ExpertGeometry::QWEN4_MOE).unwrap();
             assert_eq!(layout.rows, unit);
             assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * 4096);
             assert_eq!(layout.pinned_per_unit, u64::from(unit) * 16);

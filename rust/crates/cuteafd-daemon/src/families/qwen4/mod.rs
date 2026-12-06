@@ -1033,9 +1033,9 @@ fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRo
 }
 
 pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
-    cuteafd_core::require_p3d_row_serving("qwen4", args.kv_format, None)?;
-    let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
+    cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)?;
+    let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {

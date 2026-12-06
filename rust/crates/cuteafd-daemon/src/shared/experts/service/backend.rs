@@ -246,7 +246,7 @@ impl<'a> Weights<'a> {
                     cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry,
                         info.input_row_bytes()?.try_into()?)?
                 }
-                Self::Qwen4Moe(_) => super::qwen4_moe::wave_layout(extent)?,
+                Self::Qwen4Moe(weights) => super::qwen4_moe::wave_layout(extent, weights.geometry())?,
                 _ => cuteafd_loader::serving_capacity::spark_waves::staging(extent, geometry)?,
             };
             // `remaining` is device_budget minus resident weight arena (and
@@ -268,7 +268,7 @@ impl<'a> Weights<'a> {
                     cuteafd_loader::serving_capacity::spark_waves::exlr8_scratch(&manifest, extent, geometry, units,
                         config.exlr8_prefill_activations)?
                 }
-                Self::Qwen4Moe(_) => u64::try_from(super::qwen4_moe::merged_io_bytes(extent)?)?,
+                Self::Qwen4Moe(weights) => u64::try_from(super::qwen4_moe::merged_io_bytes(extent, weights.geometry())?)?,
                 _ => 0,
             };
             remaining.checked_sub(usize::try_from(waves.plane_bytes + waves.table_bytes + segments)?)

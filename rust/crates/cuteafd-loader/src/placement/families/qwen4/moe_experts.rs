@@ -163,6 +163,7 @@ impl LayerUnits {
 /// Exactly one backing per physical rank and independently retired expert set.
 #[derive(Debug)]
 pub struct ExpertArena {
+    geometry: cuteafd_core::ExpertGeometry,
     pub layout: WeightArenaLayout,
     pub layers: Vec<LayerUnits>,
     location: Location,
@@ -184,6 +185,8 @@ impl Qwen4MoeFp8 {
 }
 
 impl ExpertArena {
+    pub fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
+
     /// The independently retired sets of one physical rank, from the model geometry alone.
     pub fn assigned(
         geometry: &Qwen4Config,
@@ -206,16 +209,16 @@ impl ExpertArena {
     }
 
     fn build(geometry: &Qwen4Config, home: ExpertHome, set: ExpertSet) -> Result<Self, ArenaError> {
-        if geometry.architecture != Qwen4Architecture::Moe
-            || (
-                geometry.hidden,
-                geometry.moe_intermediate,
-                geometry.experts,
-                geometry.topk,
-                geometry.layers,
-                geometry.mtp_layers,
-            ) != (HIDDEN, GEOMETRY.intermediate as usize, EXPERTS, GEOMETRY.topk as usize, GEOMETRY.layers as usize, 1)
-        {
+        let dim = |value: usize| u32::try_from(value).map_err(|_| ArenaError::Geometry);
+        let routed = cuteafd_core::ExpertGeometry {
+            hidden: dim(geometry.hidden)?,
+            experts: dim(geometry.experts)?,
+            topk: dim(geometry.topk)?,
+            intermediate: dim(geometry.moe_intermediate)?,
+            layers: dim(geometry.layers)?,
+            activation: GEOMETRY.activation,
+        };
+        if geometry.architecture != Qwen4Architecture::Moe || routed != GEOMETRY || geometry.mtp_layers != 1 {
             return Err(ArenaError::Geometry);
         }
         let (world, rank) = home.rank()?;
@@ -248,7 +251,7 @@ impl ExpertArena {
         }
         let layout = WeightArenaLayout::new(format!("{PACKAGE}.{scope}.{device}.tp{world}.rank{rank}"), regions)
             .map_err(ArenaError::Packing)?;
-        Ok(Self { layout, layers, location, kind, lifetime })
+        Ok(Self { geometry: routed, layout, layers, location, kind, lifetime })
     }
 
     /// Extend the caller's prepared recipe before solve_prepared using the same backing
@@ -294,6 +297,19 @@ mod tests {
         Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
             "../../../../tests/fixtures/qwen4_moe_text_config.json"
         ))?)
+    }
+
+    #[test]
+    fn arena_validates_the_wire_and_native_shape_before_packing() -> anyhow::Result<()> {
+        let mut cfg = geometry()?;
+        let home = ExpertHome::Rtx { world: 1, rank: 0 };
+        assert_eq!(ExpertArena::assigned(&cfg, home, 0..1, false)?[0].geometry(), GEOMETRY);
+        cfg.topk += 1;
+        assert!(matches!(ExpertArena::assigned(&cfg, home, 0..1, false), Err(ArenaError::Geometry)));
+        cfg.topk = GEOMETRY.topk as usize;
+        cfg.hidden = usize::MAX;
+        assert!(matches!(ExpertArena::assigned(&cfg, home, 0..1, false), Err(ArenaError::Geometry)));
+        Ok(())
     }
 
     #[test]

@@ -1400,12 +1400,12 @@ impl<'a> QwenMoe<'a> {
                             staging_rows: u32::try_from(rows)?,
                             buffered_units,
                         };
-                        let wave = spark_waves::qwen4_moe_wave_layout(extent)?;
+                        let wave = spark_waves::qwen4_moe_wave_layout(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
                         let wave_staging_io = wave
                             .plane_bytes
                             .checked_add(wave.table_bytes)
                             .context("Spark worker wave staging I/O overflow")?;
-                        let merged_io = spark_waves::qwen4_moe_merged_io_bytes(extent)?;
+                        let merged_io = spark_waves::qwen4_moe_merged_io_bytes(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
                         let route_staging = base_route_staging
                             .checked_add(wave.pinned_per_unit)
                             .and_then(|per_unit| per_unit.checked_mul(u64::from(buffered_units)))
@@ -3099,7 +3099,7 @@ mod tests {
             let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
                 capacity: unit_rows as u32, compiled: unit_rows as u32, staging_rows: unit_rows as u32,
                 buffered_units: waves as u8 };
-            let layout = spark_waves::qwen4_moe_wave_layout(extent)?;
+            let layout = spark_waves::qwen4_moe_wave_layout(extent, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
             assert_eq!(find("qwen4moe.spark.rank0.prefill.io-wave-staging"), Some(layout.plane_bytes + layout.table_bytes));
             assert_eq!(find("qwen4moe.spark.rank0.prefill.route-staging"),
                 Some(((unit_rows as u64 * cfg.topk as u64 * 8) + layout.pinned_per_unit) * waves as u64));

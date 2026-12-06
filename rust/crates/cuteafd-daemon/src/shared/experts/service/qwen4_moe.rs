@@ -17,10 +17,10 @@ use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2Respo
 /// Rows one linked Qwen4 MoE program launch accepts at most.
 pub(super) const LAUNCH_ROWS: usize = cuteafd_loader::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
 // The worker and the arena reject any geometry outside this linked program.
+#[cfg(test)]
 const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+#[cfg(test)]
 const ROW_BYTES: usize = GEOMETRY.row_bytes() as usize;
-const ID_ROW_BYTES: usize = GEOMETRY.topk as usize * size_of::<i32>();
-const WEIGHT_ROW_BYTES: usize = GEOMETRY.topk as usize * size_of::<f32>();
 
 /// Maximum units one staged Qwen4 MoE prefill wave merges: `#844` merged waves
 /// when `buffered_units > 1` and the merged segment fits in the bound program
@@ -30,15 +30,15 @@ pub(super) fn wave_max_units(extent: cuteafd_core::OwnerExtent) -> u32 {
 }
 
 /// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
-pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent)
+pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_core::ExpertGeometry)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
-    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_layout(extent)
+    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_layout(extent, geometry)
 }
 
 /// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`),
 /// allocated only when a merged wave fits inside the bound program launch capacity.
-pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent) -> Result<usize> {
-    Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent)?)?)
+pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_core::ExpertGeometry) -> Result<usize> {
+    Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent, geometry)?)?)
 }
 
 /// The program capacity one execution owner binds: its own compiled export, at most one
@@ -84,28 +84,30 @@ fn rank_plan(sources: &ExpertSources, config: &NativeExpertServiceConfig) -> Res
 /// Device scratch, stream-ordered device I/O and pinned route staging of one owner
 /// without optional prefill wave-staging planes. `scratch` is the bound programs' scratch
 /// at the owner's own `program_rows`.
-fn owner_bytes(capacity: usize, staging_rows: usize, scratch: usize, program_rows: usize)
+fn owner_bytes(geometry: cuteafd_core::ExpertGeometry, capacity: usize, staging_rows: usize, scratch: usize, program_rows: usize)
     -> Result<(usize, usize, usize)> {
     let slot = SlotPlanes::received(scratch, program_rows)?.bytes()?;
-    let hidden = capacity.checked_mul(ROW_BYTES).context("Qwen4 MoE input plane overflow")?;
-    let routes = capacity.checked_mul(ID_ROW_BYTES + WEIGHT_ROW_BYTES).context("Qwen4 MoE route planes overflow")?;
+    let route_row = geometry.topk as usize * (size_of::<i32>() + size_of::<f32>());
+    let hidden = capacity.checked_mul(geometry.row_bytes() as usize).context("Qwen4 MoE input plane overflow")?;
+    let routes = capacity.checked_mul(route_row).context("Qwen4 MoE route planes overflow")?;
     let io = hidden.checked_mul(2).and_then(|planes| planes.checked_add(routes))
         .context("Qwen4 MoE owner I/O overflow")?;
-    let pinned = staging_rows.checked_mul(ID_ROW_BYTES + WEIGHT_ROW_BYTES).context("Qwen4 MoE route staging overflow")?;
+    let pinned = staging_rows.checked_mul(route_row).context("Qwen4 MoE route staging overflow")?;
     Ok((slot, io, pinned))
 }
 
 /// Complete owner accounting including `#844` copy-stream wave staging and merged I/O.
 fn owner_bytes_for_extent(
+    geometry: cuteafd_core::ExpertGeometry,
     capacity: usize,
     staging_rows: usize,
     extent: cuteafd_core::OwnerExtent,
     scratch: usize,
     program_rows: usize,
 ) -> Result<(usize, usize, usize)> {
-    let (slot, base_io, base_pinned) = owner_bytes(capacity, staging_rows, scratch, program_rows)?;
-    let waves = wave_layout(extent)?;
-    let merged = merged_io_bytes(extent)?;
+    let (slot, base_io, base_pinned) = owner_bytes(geometry, capacity, staging_rows, scratch, program_rows)?;
+    let waves = wave_layout(extent, geometry)?;
+    let merged = merged_io_bytes(extent, geometry)?;
     let wave_io = usize::try_from(
         waves.plane_bytes
             .checked_add(waves.table_bytes)
@@ -138,7 +140,7 @@ pub(super) fn load<'a>(
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
         let rows = owner_program_rows(extent);
-        owner_bytes_for_extent(capacity as usize, staging_rows as usize, extent,
+        owner_bytes_for_extent(plan.geometry(), capacity as usize, staging_rows as usize, extent,
             *scratch.get(&rows).context("Qwen4 MoE owner capacity is not bound")?, rows)
     })?;
     let workspace = usize::try_from(workspace.total().context("Qwen4 MoE owner workspace overflow")?)?;
@@ -183,7 +185,7 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
             "Qwen4 MoE push source is not a SparkNest shard");
         let available = library.cuda_allocatable_memory_info()
             .context("query Spark push allocatable memory for admission")?.0;
-        let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), pushed.layout.bytes())?;
+        let headroom = spark_runtime_headroom(config, plan.geometry(), pushed.layout.bytes())?;
         // Delivery validates nothing on the host: the lookups are generated, not received.
         let peak = super::push::admit_peak(pushed.layout.bytes(), 0, 0, headroom, available)?;
         tracing::info!(rank = config.rank, resident_bytes = pushed.layout.bytes(),
@@ -237,6 +239,10 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
 }
 
 impl<'a> Qwen4MoeWeights<'a> {
+    pub(super) fn geometry(&self) -> cuteafd_core::ExpertGeometry {
+        self.plan.geometry()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.plan.layers.len()
     }
@@ -343,8 +349,9 @@ impl<'w, 'a> Worker<'w, 'a> {
     fn with_executor_id(library: &'a NativeLibrary, resident: &'w ResidentExperts<'a, 'a>,
         extent: cuteafd_core::OwnerExtent, remaining: usize, executor_id: u64) -> Result<Self> {
         let capacity = extent.capacity as usize;
+        let geometry = resident.geometry();
         let slot = ExpertSlot::received(&[resident], owner_program_rows(extent))?;
-        let (_, io, _) = owner_bytes(capacity, extent.staging_rows as usize, 0, slot.capacity())?;
+        let (_, io, _) = owner_bytes(resident.geometry(), capacity, extent.staging_rows as usize, 0, slot.capacity())?;
         ensure!(slot.workspace_bytes().checked_add(io).is_some_and(|bytes| bytes <= remaining),
             "Qwen4 MoE owner workspace exceeds the device budget");
         let device = resident.device();
@@ -363,10 +370,10 @@ impl<'w, 'a> Worker<'w, 'a> {
             merged_hidden: None,
             merged_output: None,
             slot,
-            hidden: plane(capacity * ROW_BYTES, "qwen4moe/spark/hidden")?,
-            ids: plane(capacity * ID_ROW_BYTES, "qwen4moe/spark/ids")?,
-            weights: plane(capacity * WEIGHT_ROW_BYTES, "qwen4moe/spark/weights_f32")?,
-            output: plane(capacity * ROW_BYTES, "qwen4moe/spark/output")?,
+            hidden: plane(capacity * geometry.row_bytes() as usize, "qwen4moe/spark/hidden")?,
+            ids: plane(capacity * geometry.topk as usize * size_of::<i32>(), "qwen4moe/spark/ids")?,
+            weights: plane(capacity * geometry.topk as usize * size_of::<f32>(), "qwen4moe/spark/weights_f32")?,
+            output: plane(capacity * geometry.row_bytes() as usize, "qwen4moe/spark/output")?,
             resident,
             layers: resident.layers(),
             library,
@@ -396,7 +403,8 @@ impl<'w, 'a> Worker<'w, 'a> {
     /// Allocate per-slot copy-stream staging (and contiguous gather/scatter planes for
     /// `#844` multi-unit merging when `buffered_units > 1`) after `defer`.
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
-        let layout = wave_layout(extent)?;
+        let row_bytes = self.resident.geometry().row_bytes() as usize;
+        let layout = wave_layout(extent, self.resident.geometry())?;
         if layout.rows == 0 {
             return Ok(());
         }
@@ -410,13 +418,13 @@ impl<'w, 'a> Worker<'w, 'a> {
             self.library,
             extent,
             plane.buffer,
-            ROW_BYTES,
+            row_bytes,
             1,
             wave_max_units(extent),
         )?;
         if wave_max_units(extent) > 1 {
             let bytes = usize::try_from(layout.rows)?
-                .checked_mul(ROW_BYTES)
+                .checked_mul(row_bytes)
                 .context("Qwen4 MoE merged wave plane overflow")?;
             self.merged_hidden = Some(Allocation::new(device, bytes, Tag::workspace("qwen4moe/spark/merged_hidden"))?);
             self.merged_output = Some(Allocation::new(device, bytes, Tag::workspace("qwen4moe/spark/merged_output"))?);
@@ -489,18 +497,20 @@ impl<'w, 'a> Worker<'w, 'a> {
         let can_merge = merged_hidden.is_some() && merged_output.is_some();
         let mut launch = |wave: &Wave<'_>| -> Result<()> {
             let layer_id = *layers.get(wave.layer).context("staged Qwen4 MoE layer missing")?;
-            let routes_bytes = wave.rows.checked_mul(ID_ROW_BYTES).context("Qwen4 MoE wave route bytes overflow")?;
+            let geometry = resident.geometry();
+            let row_bytes = geometry.row_bytes() as usize;
+            let routes_bytes = wave.rows.checked_mul(geometry.topk as usize * size_of::<i32>()).context("Qwen4 MoE wave route bytes overflow")?;
             let ids = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.ids };
             let weights = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.weights };
             if wave.segmented {
                 let hidden_buf = merged_hidden.context("Qwen4 MoE merged input plane missing")?;
                 let output_buf = merged_output.context("Qwen4 MoE merged output plane missing")?;
-                let total_bytes = wave.rows.checked_mul(ROW_BYTES).context("Qwen4 MoE merged rows overflow")?;
+                let total_bytes = wave.rows.checked_mul(row_bytes).context("Qwen4 MoE merged rows overflow")?;
                 ensure!(hidden_buf.bytes >= total_bytes && output_buf.bytes >= total_bytes,
                     "Qwen4 MoE merged wave exceeds admitted plane");
                 let mut offset = 0usize;
                 for unit in wave.members {
-                    let bytes = (unit.identity.2 as usize) * ROW_BYTES;
+                    let bytes = (unit.identity.2 as usize) * row_bytes;
                     let dst = CuteafdDeviceBuffer {
                         ptr: hidden_buf.ptr.cast::<u8>().wrapping_add(offset).cast(),
                         bytes,
@@ -519,7 +529,7 @@ impl<'w, 'a> Worker<'w, 'a> {
                 }
                 let mut offset = 0usize;
                 for unit in wave.members {
-                    let bytes = (unit.identity.2 as usize) * ROW_BYTES;
+                    let bytes = (unit.identity.2 as usize) * row_bytes;
                     let src = CuteafdDeviceBuffer {
                         ptr: output_buf.ptr.cast::<u8>().wrapping_add(offset).cast(),
                         bytes,
@@ -590,7 +600,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         request.require_input_dtype(ExpertV2Dtype::Bf16 as u32)?;
         let hidden_bytes = request.hidden().len();
         let bytes = request.plane_bytes()?;
-        ensure!(rows.checked_mul(ROW_BYTES) == Some(hidden_bytes) && bytes == hidden_bytes, "Qwen4 MoE request planes differ from admitted BF16 hidden extent");
+        ensure!(rows.checked_mul(self.resident.geometry().row_bytes() as usize) == Some(hidden_bytes) && bytes == hidden_bytes, "Qwen4 MoE request planes differ from admitted BF16 hidden extent");
         if self.deferred {
             if let (Some(view), Some(output)) = (hidden_view.filter(|view| view.bytes >= hidden_bytes), destination) {
                 if self.stage(request, CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, output, executor_id)? {
@@ -640,7 +650,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             }
         };
         let output = destination.unwrap_or(self.output.buffer);
-        let routes = rows.checked_mul(GEOMETRY.topk as usize).context("Qwen4 MoE route count overflow")?;
+        let routes = rows.checked_mul(self.resident.geometry().topk as usize).context("Qwen4 MoE route count overflow")?;
         // SAFETY: the packed slot, route planes, inputs and output stay owned through the
         // unit fence; the slot validates every extent before narrowing and launching.
         unsafe {
@@ -694,7 +704,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         let chunk_rows = request.response_chunk_rows(max_frame_bytes)?;
         ensure!(row_indices.len() >= chunk_rows as usize, "response row-index scratch is too short");
         self.execute(request, executor_id, exchange, None, None)?;
-        let stride = cuteafd_core::expert_geometry().row_bytes() as usize;
+        let stride = self.resident.geometry().row_bytes() as usize;
         for start in (0..request.rows()).step_by(chunk_rows as usize) {
             let end = start.saturating_add(chunk_rows).min(request.rows());
             sink(request.response_chunk(executor_id, start,
@@ -722,13 +732,13 @@ mod tests {
 
     #[test]
     fn owner_workspace_charges_slot_planes_and_route_staging_once() -> Result<()> {
-        let (slot, io, pinned) = owner_bytes(8192, 2752, 1 << 20, LAUNCH_ROWS)?;
+        let (slot, io, pinned) = owner_bytes(GEOMETRY, 8192, 2752, 1 << 20, LAUNCH_ROWS)?;
         assert_eq!(slot, (1 << 20) + LAUNCH_ROWS * 8 * 2);
         assert_eq!(io, 2 * 8192 * 2048 * 2 + 2 * 8192 * 8 * 4);
         assert_eq!(pinned, 2752 * 8 * 8);
         // The route destination is bounded by the wire route range, never the owner rows.
-        assert!(owner_bytes(64, 64, 0, 8193).is_err());
-        assert!(owner_bytes(usize::MAX, 1, 0, 64).is_err());
+        assert!(owner_bytes(GEOMETRY, 64, 64, 0, 8193).is_err());
+        assert!(owner_bytes(GEOMETRY, usize::MAX, 1, 0, 64).is_err());
         Ok(())
     }
 
@@ -748,7 +758,7 @@ mod tests {
             assert_eq!(owner_program_rows(prefill), unit as usize);
             let rows = owner_program_rows(decode);
             assert_eq!(rows, 64);
-            let (admitted, _, _) = owner_bytes_for_extent(64, 64, decode, scratch[&rows], rows)?;
+            let (admitted, _, _) = owner_bytes_for_extent(GEOMETRY, 64, 64, decode, scratch[&rows], rows)?;
             // `ExpertSlot::received(&[resident], 64)` allocates exactly these planes.
             let retained = SlotPlanes::received(scratch[&rows], rows)?.bytes()?;
             assert_eq!(admitted, retained);
@@ -770,11 +780,11 @@ mod tests {
             buffered_units: 1,
         };
         assert_eq!(wave_max_units(decode), 1);
-        assert_eq!(wave_layout(decode)?, Default::default());
-        assert_eq!(merged_io_bytes(decode)?, 0);
+        assert_eq!(wave_layout(decode, GEOMETRY)?, Default::default());
+        assert_eq!(merged_io_bytes(decode, GEOMETRY)?, 0);
         assert_eq!(
-            owner_bytes_for_extent(64, 64, decode, 1 << 20, 64)?,
-            owner_bytes(64, 64, 1 << 20, 64)?
+            owner_bytes_for_extent(GEOMETRY, 64, 64, decode, 1 << 20, 64)?,
+            owner_bytes(GEOMETRY, 64, 64, 1 << 20, 64)?
         );
 
         let wave1 = OwnerExtent {
@@ -785,12 +795,12 @@ mod tests {
             buffered_units: 1,
         };
         assert_eq!(wave_max_units(wave1), 1);
-        let l1 = wave_layout(wave1)?;
+        let l1 = wave_layout(wave1, GEOMETRY)?;
         assert_eq!(l1.rows, 4096);
         assert_eq!(l1.plane_bytes, (4096 * ROW_BYTES) as u64);
-        assert_eq!(merged_io_bytes(wave1)?, 0);
-        let (_, base_io1, base_pin1) = owner_bytes(4096, 4096, 1 << 20, LAUNCH_ROWS)?;
-        let (_, full_io1, full_pin1) = owner_bytes_for_extent(4096, 4096, wave1, 1 << 20, LAUNCH_ROWS)?;
+        assert_eq!(merged_io_bytes(wave1, GEOMETRY)?, 0);
+        let (_, base_io1, base_pin1) = owner_bytes(GEOMETRY, 4096, 4096, 1 << 20, LAUNCH_ROWS)?;
+        let (_, full_io1, full_pin1) = owner_bytes_for_extent(GEOMETRY, 4096, 4096, wave1, 1 << 20, LAUNCH_ROWS)?;
         assert_eq!(full_io1 - base_io1, (l1.plane_bytes + l1.table_bytes) as usize);
         assert_eq!(full_pin1 - base_pin1, l1.pinned_per_unit as usize);
 
@@ -802,12 +812,12 @@ mod tests {
             buffered_units: 2,
         };
         assert_eq!(wave_max_units(wave2), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
-        let l2 = wave_layout(wave2)?;
+        let l2 = wave_layout(wave2, GEOMETRY)?;
         assert_eq!(l2.rows, 4096);
         assert_eq!(l2.plane_bytes, (2 * 2048 * ROW_BYTES) as u64);
-        assert_eq!(merged_io_bytes(wave2)?, 2 * 4096 * ROW_BYTES);
-        let (_, base_io2, base_pin2) = owner_bytes(4096, 2048, 1 << 20, LAUNCH_ROWS)?;
-        let (_, full_io2, full_pin2) = owner_bytes_for_extent(4096, 2048, wave2, 1 << 20, LAUNCH_ROWS)?;
+        assert_eq!(merged_io_bytes(wave2, GEOMETRY)?, 2 * 4096 * ROW_BYTES);
+        let (_, base_io2, base_pin2) = owner_bytes(GEOMETRY, 4096, 2048, 1 << 20, LAUNCH_ROWS)?;
+        let (_, full_io2, full_pin2) = owner_bytes_for_extent(GEOMETRY, 4096, 2048, wave2, 1 << 20, LAUNCH_ROWS)?;
         assert_eq!(
             full_io2 - base_io2,
             (l2.plane_bytes + l2.table_bytes) as usize + 2 * 4096 * ROW_BYTES
@@ -825,12 +835,12 @@ mod tests {
                 buffered_units: waves,
             };
             assert_eq!(wave_max_units(native), 1);
-            assert_eq!(merged_io_bytes(native)?, 0);
-            let layout = wave_layout(native)?;
+            assert_eq!(merged_io_bytes(native, GEOMETRY)?, 0);
+            let layout = wave_layout(native, GEOMETRY)?;
             assert_eq!(layout.rows, unit);
             assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * ROW_BYTES as u64);
-            let (_, base_io, base_pin) = owner_bytes(unit as usize, unit as usize, 1 << 20, unit as usize)?;
-            let (_, full_io, full_pin) = owner_bytes_for_extent(unit as usize, unit as usize, native, 1 << 20, unit as usize)?;
+            let (_, base_io, base_pin) = owner_bytes(GEOMETRY, unit as usize, unit as usize, 1 << 20, unit as usize)?;
+            let (_, full_io, full_pin) = owner_bytes_for_extent(GEOMETRY, unit as usize, unit as usize, native, 1 << 20, unit as usize)?;
             assert_eq!(full_io - base_io, (layout.plane_bytes + layout.table_bytes) as usize);
             assert_eq!(full_pin - base_pin, layout.pinned_per_unit as usize);
         }
@@ -1001,7 +1011,7 @@ mod tests {
             // The retained slot is the owner's admitted slot (no result plane on a receiving slot).
             let rows = owner_program_rows(extent);
             assert_eq!(worker.slot.workspace_bytes(),
-                owner_bytes(extent.capacity as usize, extent.staging_rows as usize, resident.bound_scratch(rows)?, rows)?.0);
+                owner_bytes(GEOMETRY, extent.capacity as usize, extent.staging_rows as usize, resident.bound_scratch(rows)?, rows)?.0);
             worker.defer(2, 64, ExecutionOwner::Prefill)?;
             worker.prepare_waves(extent)?;
             worker.bind_layer(0)?;
