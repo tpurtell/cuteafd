@@ -7,15 +7,25 @@ use std::path::Path;
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    // Never let `git status` rewrite `.git/index` (which invalidates the watched index path
+    // right after this build script starts and races on `index.lock` with parallel build scripts).
+    let output = Command::new("git").arg("--no-optional-locks").arg("-C").arg(dir).args(args).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn rerun_if_changed(path: &Path) {
+    // Missing rerun-if-changed paths force Cargo to treat the build script as dirty on every run.
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
     let root = Path::new(&manifest).join("../../..");
+    rerun_if_changed(&Path::new(&manifest).join("build.rs"));
     let identity = root.join("BUILD_IDENTITY.json");
-    println!("cargo:rerun-if-changed={}", identity.display());
+    rerun_if_changed(&identity);
     println!("cargo:rerun-if-env-changed=CUTEAFD_BUILD_COMMIT");
     let (mut remote, mut commit, mut dirty) = (String::new(), String::new(), String::new());
     if let Ok(text) = std::fs::read_to_string(&identity) {
@@ -39,17 +49,23 @@ fn main() {
             remote = git(&root, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
             dirty = git(&root, &["status", "--porcelain", "--untracked-files=no"])
                 .map(|s| (!s.is_empty()).to_string()).unwrap_or_default();
-            for dir in [git(&root, &["rev-parse", "--git-dir"]), git(&root, &["rev-parse", "--git-common-dir"])]
-                .into_iter().flatten() {
-                let dir = if Path::new(&dir).is_absolute() { Path::new(&dir).to_path_buf() } else { root.join(&dir) };
-                println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
-                println!("cargo:rerun-if-changed={}", dir.join("index").display());
+            for rel in ["HEAD", "index", "logs/HEAD"] {
+                if let Some(path) = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", rel]) {
+                    rerun_if_changed(Path::new(&path));
+                }
+            }
+            if let Some(sym) = git(&root, &["rev-parse", "--symbolic-full-name", "HEAD"]) {
+                if !sym.is_empty() && sym != "HEAD" {
+                    if let Some(path) = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", &sym]) {
+                        rerun_if_changed(Path::new(&path));
+                    }
+                }
             }
         }
     }
     // The daemon's stamp (wip.sh) when nothing else named the commit.
     let stamp = root.join(".cuteafd-source-revision");
-    println!("cargo:rerun-if-changed={}", stamp.display());
+    rerun_if_changed(&stamp);
     if commit.is_empty() {
         if let Ok(text) = std::fs::read_to_string(&stamp) {
             let mut words = text.split_whitespace();
@@ -75,7 +91,7 @@ fn main() {
 /// `$OUT_DIR/agentic_repo.rs` lists (relative path, contents).
 fn agentic_repo(manifest: &Path) {
     let root = manifest.join("../../../scripts/fixtures/agentic-repo");
-    println!("cargo:rerun-if-changed={}", root.display());
+    rerun_if_changed(&root);
     let mut files = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
@@ -87,7 +103,7 @@ fn agentic_repo(manifest: &Path) {
                     stack.push(path);
                 }
             } else if path.extension().is_none_or(|e| e != "pyc") {
-                println!("cargo:rerun-if-changed={}", path.display());
+                rerun_if_changed(&path);
                 files.push(path);
             }
         }
@@ -102,5 +118,7 @@ fn agentic_repo(manifest: &Path) {
     }
     out.push_str("];\n");
     let target = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("agentic_repo.rs");
-    std::fs::write(target, out).expect("write agentic_repo.rs");
+    if std::fs::read_to_string(&target).ok().as_deref() != Some(out.as_str()) {
+        std::fs::write(&target, out).expect("write agentic_repo.rs");
+    }
 }

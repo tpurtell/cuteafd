@@ -7,22 +7,38 @@ use std::path::Path;
 use std::process::Command;
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(root).args(args).output().ok()?;
+    // Never let `git status` rewrite `.git/index` (which invalidates the watched index path
+    // right after this build script starts and races on `index.lock` with parallel build scripts).
+    let output = Command::new("git").arg("--no-optional-locks").arg("-C").arg(root).args(args).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn rerun_if_changed(path: &Path) {
+    // Missing rerun-if-changed paths force Cargo to treat the build script as dirty on every run.
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let root = Path::new(&manifest).join("../../..");
     let stamp = root.join(".cuteafd-source-revision");
-    println!("cargo:rerun-if-changed={}", stamp.display());
+    rerun_if_changed(&stamp);
     // Any crate source edit can change the dirty state.
-    println!("cargo:rerun-if-changed={}", Path::new(&manifest).join("..").display());
+    rerun_if_changed(&Path::new(&manifest).join(".."));
     let (commit, dirty) = match git(&root, &["rev-parse", "HEAD"]) {
         Some(commit) => {
-            for path in ["HEAD", "index", "logs/HEAD"] {
-                if let Some(path) = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", path]) {
-                    println!("cargo:rerun-if-changed={path}");
+            for rel in ["HEAD", "index", "logs/HEAD"] {
+                if let Some(path) = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", rel]) {
+                    rerun_if_changed(Path::new(&path));
+                }
+            }
+            if let Some(sym) = git(&root, &["rev-parse", "--symbolic-full-name", "HEAD"]) {
+                if !sym.is_empty() && sym != "HEAD" {
+                    if let Some(path) = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", &sym]) {
+                        rerun_if_changed(Path::new(&path));
+                    }
                 }
             }
             let dirty = git(&root, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());

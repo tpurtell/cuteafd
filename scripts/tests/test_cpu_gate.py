@@ -3766,3 +3766,215 @@ def test_run_build_locked_waits_for_build_slot_beyond_short_command_timeout(tmp_
         assert 'should-not-run' not in wait_log.read_text(errors='replace')
     finally:
         stop_blocker(proc2, release2)
+
+
+def test_workspace_build_scripts_watch_only_existing_paths_in_git_worktree(tmp_path):
+    """On a real Git worktree without generated stamp/identity files, no rust/crates/*/build.rs emits missing rerun-if-changed paths."""
+    path_env, _ = gate.toolchain_path(os.environ)
+    clean_env = {**os.environ, 'PATH': path_env}
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'CARGO_FEATURE_TEST_SUPPORT'):
+        clean_env.pop(key, None)
+
+    build_scripts = sorted((ROOT / 'rust/crates').glob('*/build.rs'))
+    assert build_scripts
+    bins = {}
+    for script in build_scripts:
+        crate = script.parent.name
+        binary = tmp_path / f'{crate}-build'
+        subprocess.run(['rustc', str(script), '--edition=2021', '-o', str(binary)],
+                       env=clean_env, check=True, capture_output=True, text=True)
+        bins[crate] = binary
+
+    def emitted_rerun_paths(binary, manifest, out_dir):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        env = {**clean_env, 'CARGO_MANIFEST_DIR': str(manifest), 'OUT_DIR': str(out_dir), 'CUTEAFD_BUILD_COMMIT': ''}
+        res = subprocess.run([str(binary)], env=env, check=True, capture_output=True, text=True)
+        paths = []
+        for line in res.stdout.splitlines():
+            if line.startswith('cargo:rerun-if-changed='):
+                raw = line.split('=', 1)[1]
+                paths.append((manifest / raw) if not Path(raw).is_absolute() else Path(raw))
+        return paths
+
+    # Check the real checkout itself first.
+    for crate, binary in bins.items():
+        paths = emitted_rerun_paths(binary, ROOT / 'rust/crates' / crate, tmp_path / 'real-out' / crate)
+        assert paths, f'{crate}/build.rs emitted no rerun-if-changed directives'
+        missing = [str(p) for p in paths if not p.exists()]
+        assert not missing, f'{crate}/build.rs emitted non-existent paths on checkout: {missing}'
+
+    # Check a fresh linked Git worktree without .cuteafd-source-revision or BUILD_IDENTITY.json.
+    origin = tmp_path / 'origin'
+    origin.mkdir()
+    _git(origin, 'init', '-q')
+    (origin / 'scripts/fixtures/agentic-repo').mkdir(parents=True)
+    (origin / 'scripts/fixtures/agentic-repo/sample.py').write_text('x = 1\n')
+    for crate in bins:
+        (origin / 'rust/crates' / crate).mkdir(parents=True)
+        (origin / 'rust/crates' / crate / 'build.rs').write_text('// stub\n')
+    _git(origin, 'add', '.')
+    _git(origin, 'commit', '-qm', 'init')
+    wt = tmp_path / 'wt'
+    _git(origin, 'worktree', 'add', '-q', '-b', 'wt-check', str(wt))
+    assert not (wt / '.cuteafd-source-revision').exists()
+    assert not (wt / 'BUILD_IDENTITY.json').exists()
+
+    for crate, binary in bins.items():
+        paths = emitted_rerun_paths(binary, wt / 'rust/crates' / crate, tmp_path / 'wt-out' / crate)
+        assert paths, f'{crate}/build.rs emitted no rerun-if-changed directives on worktree'
+        missing = [str(p) for p in paths if not p.exists()]
+        assert not missing, f'{crate}/build.rs emitted non-existent paths on worktree: {missing}'
+        assert all(p.name not in ('.cuteafd-source-revision', 'BUILD_IDENTITY.json') for p in paths)
+
+
+def test_phase_b_doctests_do_not_recompile_workspace_crates_in_git_worktree(tmp_path, monkeypatch):
+    """Phase B `cargo test --doc` runs doctest snippets without recompiling crates using the real build.rs scripts."""
+    import platform as _platform
+    import pwd as _pwd
+    import re as _re
+
+    nextest_bin = gate.nextest_for(os.environ)
+    if not nextest_bin:
+        real_home = Path(_pwd.getpwuid(os.getuid()).pw_dir)
+        candidate = real_home / 'Developer/cuteafd/peerswarm.state/caches/cargo-home' / _platform.machine() / 'bin/cargo-nextest'
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            nextest_bin = str(candidate)
+    if not nextest_bin:
+        pytest.skip('cargo-nextest not installed on this host')
+
+    path_env, _ = gate.toolchain_path(os.environ)
+    git_env = {**os.environ, 'PATH': path_env, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+        git_env.pop(key, None)
+
+    def run_git(cwd, *git_args):
+        subprocess.run(['git', '-C', str(cwd), *git_args], env=git_env, check=True, capture_output=True, text=True)
+
+    origin = tmp_path / 'origin'
+    rust = origin / 'rust'
+    (rust / '.config').mkdir(parents=True)
+    (rust / '.config/nextest.toml').write_text(
+        '[profile.cpu-gate]\nretries = 0\nfail-fast = false\n'
+        '[profile.cpu-gate.junit]\npath = "junit.xml"\nreport-skipped = "all"\n'
+    )
+    (rust / 'Cargo.toml').write_text(
+        '[workspace]\nresolver = "2"\nmembers = ["crates/cuteafd-bench", "crates/cuteafd-daemon"]\n'
+    )
+    (origin / 'scripts/fixtures/agentic-repo').mkdir(parents=True)
+    (origin / 'scripts/fixtures/agentic-repo/sample.py').write_text('VALUE = 42\n')
+
+    bench_dir = rust / 'crates/cuteafd-bench'
+    (bench_dir / 'src').mkdir(parents=True)
+    (bench_dir / 'Cargo.toml').write_text('[package]\nname = "cuteafd-bench"\nversion = "0.1.0"\nedition = "2021"\n')
+    shutil.copy2(ROOT / 'rust/crates/cuteafd-bench/build.rs', bench_dir / 'build.rs')
+    (bench_dir / 'src/lib.rs').write_text(
+        'include!(concat!(env!("OUT_DIR"), "/agentic_repo.rs"));\n'
+        '/// ```\n'
+        '/// assert_eq!(cuteafd_bench::answer(), 42);\n'
+        '/// ```\n'
+        'pub fn answer() -> i32 { 42 }\n'
+        '#[test]\n'
+        'fn bench_unit_ok() {\n'
+        '    assert!(!AGENTIC_REPO.is_empty());\n'
+        '    assert_ne!(env!("CUTEAFD_BUILD_COMMIT"), "unknown");\n'
+        '}\n'
+    )
+
+    daemon_dir = rust / 'crates/cuteafd-daemon'
+    (daemon_dir / 'src').mkdir(parents=True)
+    (daemon_dir / 'Cargo.toml').write_text(
+        '[package]\nname = "cuteafd-daemon"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\ncuteafd-bench = { path = "../cuteafd-bench" }\n'
+    )
+    shutil.copy2(ROOT / 'rust/crates/cuteafd-daemon/build.rs', daemon_dir / 'build.rs')
+    (daemon_dir / 'src/main.rs').write_text(
+        'fn main() {\n'
+        '    let _ = (env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"));\n'
+        '    assert_eq!(cuteafd_bench::answer(), 42);\n'
+        '}\n'
+        '#[test]\n'
+        'fn daemon_unit_ok() {\n'
+        '    assert_eq!(cuteafd_bench::answer(), 42);\n'
+        '    assert_ne!(env!("CUTEAFD_BUILD_COMMIT"), "unknown");\n'
+        '}\n'
+    )
+    subprocess.run(['cargo', 'generate-lockfile'], cwd=rust, env=git_env, check=True, capture_output=True)
+
+    run_git(origin, 'init', '-q')
+    run_git(origin, 'add', '.')
+    run_git(origin, 'commit', '-qm', 'mini-workspace')
+    wt = tmp_path / 'wt'
+    run_git(origin, 'worktree', 'add', '-q', '-b', 'phase-b-doc', str(wt))
+    assert not (wt / '.cuteafd-source-revision').exists()
+    assert not (wt / 'BUILD_IDENTITY.json').exists()
+
+    task_root = tmp_path / 'builds/doc-phase-b'
+    task_root.mkdir(parents=True)
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: nextest_bin)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'test_policy', lambda source, args: {
+        'FULL_TESTS': (), 'LIVE_PLANNERS': (), 'INSTALLED_PLANNERS': (), 'MERGE_INSTALLED_PLANNERS': ()
+    })
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', lambda locks, command, **k: list(command))
+
+    builds = gate.build_folder(task_root)
+    env = {
+        'PATH': path_env,
+        'HOME': os.environ['HOME'],
+        'CUTEAFD_BUILD_ROOT': str(builds),
+        'CARGO_NET_OFFLINE': 'true',
+    }
+    args = SimpleNamespace(
+        cargo_build_timeout=120, cargo_timeout=60, skip_live_planners=True,
+        cargo_jobs=2, cargo_filter=None, full=False, slow=False, keep=False,
+    )
+    target = task_root / 'target-cpu-gate-plain'
+    target.mkdir()
+
+    def compiled_crates(log_text):
+        return _re.findall(r'^\s*Compiling\s+(\S+)', log_text, _re.M)
+
+    # Phase A builds once, then inventory & nextest metadata must compile zero crates.
+    prepared, failure = gate.build_cargo(wt, task_root, args, env, target, task_root / 'cache-run', [])
+    assert failure is None and prepared is not None
+    logs = gate.private_logs(task_root)
+    assert compiled_crates((logs / 'cargo-test-inventory.log').read_text(errors='replace')) == []
+    assert compiled_crates((logs / 'nextest-binaries-metadata.stderr.log').read_text(errors='replace')) == []
+
+    # An immediate repeat --no-run compiles zero crates.
+    repeat = subprocess.run(
+        ['cargo', 'test', '--workspace', '--locked', '--no-run'],
+        cwd=wt / 'rust', env=prepared['env'], check=True, capture_output=True, text=True,
+    )
+    assert compiled_crates(repeat.stdout + repeat.stderr) == []
+
+    # Phase B runs nextest AND `cargo test --doc`: doctest snippets compile/run, zero workspace crates recompile.
+    result = gate.run_cargo_tests(wt, task_root, args, prepared)
+    assert result['status'] == 'pass' and result['passed'] == 3 and result['failed'] == 0
+    doc_text = (logs / 'cargo-doc.log').read_text(errors='replace')
+    assert 'Doc-tests cuteafd_bench' in doc_text
+    assert '1 passed; 0 failed' in doc_text
+    assert compiled_crates(doc_text) == [], f'Phase B --doc recompiled crates: {doc_text}'
+
+    # Negative control: a missing rerun-if-changed path forces ordinary crate recompilation alongside doctests.
+    bench_build = wt / 'rust/crates/cuteafd-bench/build.rs'
+    bench_build.write_text(
+        bench_build.read_text().replace(
+            'fn main() {',
+            'fn main() {\n    println!("cargo:rerun-if-changed=/nonexistent/missing-sentinel");',
+            1,
+        )
+    )
+    subprocess.run(
+        ['cargo', 'test', '--workspace', '--locked', '--no-run'],
+        cwd=wt / 'rust', env=prepared['env'], check=True, capture_output=True, text=True,
+    )
+    dirty_doc = subprocess.run(
+        ['cargo', 'test', '--workspace', '--locked', '--doc'],
+        cwd=wt / 'rust', env=prepared['env'], check=True, capture_output=True, text=True,
+    )
+    dirty_text = dirty_doc.stdout + dirty_doc.stderr
+    assert 'Doc-tests cuteafd_bench' in dirty_text
+    assert 'cuteafd-bench' in compiled_crates(dirty_text)
