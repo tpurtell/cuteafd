@@ -170,7 +170,7 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
                 name: "mimo-terminal-fixture", cycle: Cycle::Other, preference: Preference::Capture,
                 bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: true,
             })?;
-            let key = GraphKey { layer: 0, rows: lanes, table_stride: 1, previous: Previous::First, head: false };
+            let key = GraphKey { stage: GraphStage::Exact, layer: 0, rows: lanes, table_stride: 1, previous: Previous::First, head: false };
             let ticket = bank.borrow_mut().cache_ticket(&key, false, None).context("fault fixture graph ticket")?;
             let exec = engine.on(rank, || {
                 // SAFETY: capture is confined to this owned stream; every
