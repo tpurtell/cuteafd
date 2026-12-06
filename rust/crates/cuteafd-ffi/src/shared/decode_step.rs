@@ -514,16 +514,22 @@ mod tests {
     fn native_library_probe_checks_every_symbol_against_real_dso() -> anyhow::Result<()> {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        // The CPU lifetime fixture exports none of the CUDA *_live kernels, and an empty
-        // requirement set must never vacuously open a bucketed-graph gate.
+        // The CPU lifetime fixture emulates only the live row copy and zeroing on host
+        // memory and exports none of the other CUDA *_live kernels; an empty requirement
+        // set must never vacuously open a bucketed-graph gate.
+        let emulated = [LiveDecodeAbiSymbol::CopyRows, LiveDecodeAbiSymbol::ZeroRows];
         assert!(!library.has_live_decode_abi(LiveDecodeAbiRequirements::default()));
+        assert!(library.has_live_decode_abi(emulated));
         for sym in LiveDecodeAbiSymbol::ALL {
-            assert!(!library.has_live_decode_symbol(sym), "{sym:?}");
-            assert!(!library.has_live_decode_abi([sym]), "{sym:?}");
-            assert_eq!(library.missing_live_decode_abi([sym]), vec![sym.c_name()], "{sym:?}");
+            let present = emulated.contains(&sym);
+            assert_eq!(library.has_live_decode_symbol(sym), present, "{sym:?}");
+            assert_eq!(library.has_live_decode_abi([sym]), present, "{sym:?}");
+            let missing = if present { Vec::new() } else { vec![sym.c_name()] };
+            assert_eq!(library.missing_live_decode_abi([sym]), missing, "{sym:?}");
         }
         let all_missing = library.missing_live_decode_abi(LiveDecodeAbiRequirements::all());
-        let mut expected: Vec<&str> = LiveDecodeAbiSymbol::ALL.iter().map(|s| s.c_name()).collect();
+        let mut expected: Vec<&str> = LiveDecodeAbiSymbol::ALL.iter().filter(|s| !emulated.contains(s))
+            .map(|s| s.c_name()).collect();
         expected.sort_unstable();
         assert_eq!(all_missing, expected);
         Ok(())
