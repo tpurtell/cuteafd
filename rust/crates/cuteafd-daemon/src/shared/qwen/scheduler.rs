@@ -393,10 +393,14 @@ pub(crate) fn trim_copy_rows(sequences: &mut [Vec<u32>], limit: usize) {
     }
 }
 
+/// Why a prefill member is being retired; selects its cleanup path.
 #[derive(Debug, PartialEq, Eq)]
 enum PrefillFailure {
+    /// An error confined to this member; the shared pass completed.
     Local,
+    /// A client departed after a committed chunk; committed rows may be parked.
     Cancelled,
+    /// The shared pass failed: never park, drain before release, quarantine if draining fails.
     FailedPass,
 }
 
