@@ -38,6 +38,11 @@ int32_t cuteafd_router_select(float* logits,const float* bias,const int32_t* tid
 // return U32 ids and F32 weights rounded to BF16 after the routing gain.
 int32_t cuteafd_ergo_router_select(float* logits,const float* bias,uint32_t* ids,
     float* weights,int32_t rows,void* stream);
+// Zero-waste bucketed-graph variant of `cuteafd_ergo_router_select`: rows at or
+// above `*live_rows_ptr` get ids = UINT32_MAX and weights = 0; a null pointer is
+// the exact-row entry point.
+int32_t cuteafd_ergo_router_select_live(float* logits,const float* bias,uint32_t* ids,
+    float* weights,int32_t rows,const uint32_t* live_rows_ptr,void* stream);
 // Zero-waste bucketed-graph variant of `cuteafd_router_select`: reads `*live_rows_ptr`
 // on device (when non-null) and masks padded rows `row >= *live_rows_ptr` to
 // `ids = UINT32_MAX`, `routing = 0.0f` before touching logits or bias.
