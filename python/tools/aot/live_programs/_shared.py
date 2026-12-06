@@ -26,7 +26,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from functools import partial
+from pathlib import Path
 import re
+import sys
 
 NATIVE_FP8_SUFFIX = re.compile(r"^n(\d+)_k(\d+)_m(64|4096)(_f32)?$")
 DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
@@ -38,28 +40,41 @@ SHARED_LIVE_OPS = frozenset(
 WorkItem = tuple
 
 
+def _bootstrap_pinned_sparkinfer() -> None:
+    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
+    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
+    if tools_lib not in sys.path:
+        sys.path.insert(0, tools_lib)
+    import _pinned_sparkinfer  # noqa: F401
+
+
 def compile_native_fp8_projection_live(n: int, k: int, rows: int, output: str):
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.native_projection import compile_native_fp8_projection_aot
     return compile_native_fp8_projection_aot(
         input_features=k, output_features=n, max_rows=rows, output=output, live_rows=True)
 
 
 def compile_bf16_projection_live(k: int, n: int, output: str):
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.native_projection import compile_bf16_projection_aot
     return compile_bf16_projection_aot(input_features=k, output_features=n, output=output, live_rows=True)
 
 
 def compile_trellis_linear_live(**params):
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
     return compile_trellis_linear_aot(**params)
 
 
 def compile_trellis_input_live(**params):
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
     return compile_trellis_input_aot(**params)
 
 
 def compile_trellis_output_live(**params):
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_aot
     return compile_trellis_output_aot(**params)
 
