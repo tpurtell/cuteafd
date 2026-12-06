@@ -37,10 +37,11 @@ def ergo(monkeypatch):
             setattr(mod, symbol, lambda _symbol=symbol, **kw: (_symbol, kw))
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
     import export_b12x_ergo_aot as exact
+    import live_programs._shared as shared
     import live_programs.ergo as live
     monkeypatch.setattr(exact, "_wire_quantizer", lambda: ("wire", {}))
-    monkeypatch.setattr(live, "_bootstrap_pinned_sparkinfer", lambda: None)
-    return exact, live
+    monkeypatch.setattr(shared, "_bootstrap_pinned_sparkinfer", lambda: None)
+    return exact, live, shared
 
 
 def _worklist(exact, capability):
@@ -65,7 +66,7 @@ def _context(geometries, minor):
 
 
 def test_ergo_twins_cover_every_bucketed_section_program_and_nothing_else(ergo):
-    exact, live = ergo
+    exact, live, shared = ergo
     work = _worklist(exact, 120)
     twins = live.ergo_live_twins(work)
     by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
@@ -96,9 +97,9 @@ def test_ergo_twins_cover_every_bucketed_section_program_and_nothing_else(ergo):
         base_op, base_params, base_factory = exact_by_name[name.removesuffix("_live")]
         assert op == base_op and params == {**base_params, "live_rows": True}, name
         if name.startswith("draft_bf16_"):
-            assert factory.func is live.compile_static_bf16_projection_live
+            assert factory.func is shared.compile_ergo_static_bf16_projection_live
         elif name == "ergo_attention_expert_input_quant_live":
-            assert factory is live.compile_wire_quantizer_live
+            assert factory is shared.compile_ergo_wire_quantizer_live
         else:
             # The exact SparkInfer compile with live_rows=True and nothing else changed.
             symbol, kwargs = factory()
@@ -107,7 +108,7 @@ def test_ergo_twins_cover_every_bucketed_section_program_and_nothing_else(ergo):
 
 
 def test_ergo_twins_are_sm120_only_idempotent_and_scoped_to_the_geometry(ergo):
-    exact, live = ergo
+    exact, live, shared = ergo
     work = _worklist(exact, 120)
     before = list(work)
     live.append_live_work(work, _context(("glmf",), 0))
@@ -125,7 +126,7 @@ def test_ergo_twins_are_sm120_only_idempotent_and_scoped_to_the_geometry(ergo):
 
 
 def test_static_core_twin_is_the_static_schedule_with_a_trailing_live_word(ergo, monkeypatch):
-    _exact, live = ergo
+    _exact, _live, shared = ergo
     calls = {}
 
     class Projection:
@@ -156,7 +157,7 @@ def test_static_core_twin_is_the_static_schedule_with_a_trailing_live_word(ergo,
            compile_program=lambda launch, **kw: (launch, kw))
     module("b12x.integration.cuteafd._live_rows", with_live_rows=lambda ops, live: (*ops, "live_rows_ptr") if live else ops)
     module("b12x.integration.cuteafd.native_projection", _Bf16LaunchLive=LaunchLive)
-    launch, kw = live.compile_static_bf16_projection_live(4096, 8192, "f32")
+    launch, kw = shared.compile_ergo_static_bf16_projection_live(4096, 8192, "f32")
     assert calls["projection"] == (8192, 4096, "f32", ()), "the static schedule: no decode tiles"
     assert isinstance(launch, LaunchLive)
     assert kw["operands"][-1] == "live_rows_ptr" and len(kw["operands"]) == 4
@@ -165,7 +166,7 @@ def test_static_core_twin_is_the_static_schedule_with_a_trailing_live_word(ergo,
                                   reduction="ordered_k16", tiles_by_rows=(), live_rows=True)
     assert kw["name"] == "draft_bf16_projection"
     with pytest.raises(ValueError):
-        live.compile_static_bf16_projection_live(4096, 8192, "fp8")
+        shared.compile_ergo_static_bf16_projection_live(4096, 8192, "fp8")
 
 
 def test_ergo_namespace_is_registered_opt_in_and_hashed_for_placement(ergo):
