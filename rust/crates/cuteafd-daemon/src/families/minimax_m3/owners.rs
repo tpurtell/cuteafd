@@ -281,13 +281,47 @@ impl<'a> Owners<'a> {
             }).collect::<Vec<_>>();
             graphs.push(Graphs::new(Rc::clone(&rank.decode.borrow().stream), Rc::clone(&storage),
                 gpu, inputs.cfg.layers, capacity.decode.rows as usize, &sites, graphs::Config {
-                    reserve: inputs.graph_reserve[gpu], bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: inputs.split() })?);
+                    reserve: inputs.graph_reserve[gpu], bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: inputs.split() },
+                false)?);
         }
         Ok(Self { graphs: RefCell::new(graphs), storage, selector_contract: SelectorContract::from_plan(&admitted.solved)? })
     }
 }
 
 impl Owners<'_> {
+    /// Startup, before prewarm or any decode: resolve `--decode-graph-buckets`
+    /// through the shared resolver (`live_rows::resolve`). When active, arm every
+    /// decode unit with its rank's step header and key every bank on the shared
+    /// ladder. Unqualified `auto` and `off` leave the padded ladder untouched.
+    pub fn configure_buckets(&self, mode: crate::shared::decode_graph::DecodeGraphBuckets,
+        decode_graphs: bool) -> Result<bool> {
+        use super::live_rows::{live_decode_requirements, resolve, LiveRows, QUALIFIED};
+        let ranks = &self.storage.ranks;
+        let library = ranks.first().context("MiniMax ranks missing")?.decode.borrow().stream.device.library;
+        let max_rows = self.storage.requests.borrow().capacity.decode.rows as usize;
+        let router = ranks.iter().any(|rank| rank.kernels.has_router());
+        let whole = self.storage.split.is_none() && self.storage.heads.is_none();
+        let active = resolve(mode, QUALIFIED, decode_graphs, max_rows, || live_decode_requirements(library,
+            router, whole, ranks.iter().flat_map(|rank| rank.kernels.dense.missing_live())))?;
+        if !active { return Ok(false); }
+        let state = self.storage.requests.borrow();
+        ensure!(state.ranks.len() == ranks.len(), "MiniMax step headers differ from ranks");
+        for (rank, request) in ranks.iter().zip(&state.ranks) {
+            rank.decode.borrow_mut().arm_live_rows(LiveRows::new(Rc::clone(&request.step_header)))?;
+        }
+        for graph in self.graphs.borrow_mut().iter_mut() { graph.set_buckets()?; }
+        Ok(true)
+    }
+
+    /// Prewarm bodies run outside any decode step: order a one-row count so an
+    /// armed unit's first-touch launches and captures see a valid header. Steps
+    /// upload their own count before their first section (`upload_step_headers`).
+    fn prewarm_step_headers(&self) -> Result<()> {
+        if !self.graphs.borrow().iter().any(Graphs::buckets) { return Ok(()); }
+        for rank in &self.storage.requests.borrow().ranks { rank.step_header.upload(1, 1, false)?; }
+        Ok(())
+    }
+
     /// Initialize only persistent section scratch. No synthetic KV page or
     /// request enters the logical prefix cache, transport or usage counters.
     pub fn prewarm(&self, cfg: &cuteafd_loader::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
@@ -295,6 +329,7 @@ impl Owners<'_> {
         // are rank-local and capture on first use under `GRAPH_PREWARM=off` (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(
             super::graph_sites::spans("minimax_m3.section", self.storage.split.is_some())) else { return Ok(()) };
+        self.prewarm_step_headers()?;
         if self.storage.heads.is_some() { return self.prewarm_heads(cfg); }
         if self.storage.split.is_some() { return self.prewarm_split(cfg); }
         ensure!(self.storage.ranks.len() == 1, "MiniMax whole graph prewarm requires one rank");

@@ -46,6 +46,13 @@ impl<'a> NativePrograms<'a> {
     }
 }
 
+impl NativePrograms<'_> {
+    /// `*_live` twins the bound projections lack, for the bucket requirements probe.
+    pub fn missing_live(&self) -> Vec<String> {
+        self.linears.values().flat_map(|linear| linear.missing_live().iter().cloned()).collect()
+    }
+}
+
 pub(crate) struct Workspace<'a> {
     pub layout: DenseWorkspace,
     pub inputs: Allocation<'a>,
@@ -80,6 +87,8 @@ pub(crate) struct ExecutionOwner<'a> {
     pub workspace: Workspace<'a>,
     pub input_layout: DenseInput,
     pub activation: Rc<Allocation<'a>>,
+    /// Armed on bucketed decode units only: every projection runs its `*_live` twins.
+    pub live_rows: Option<super::live_rows::LiveRows<'a>>,
 }
 
 impl<'a> ExecutionOwner<'a> {
@@ -93,7 +102,7 @@ impl<'a> ExecutionOwner<'a> {
         // uploads, nor copies from a second producer destination, are required.
         device.run(|| device.library.copy_h2d(workspace.inputs.buffer,
             &(activation.buffer.ptr as u64).to_le_bytes()))?;
-        Ok(Self { workspace, input_layout, activation })
+        Ok(Self { workspace, input_layout, activation, live_rows: None })
     }
 
     pub fn inventory(&self, inventory: &mut Inventory<'_>, prefix: &str) -> Result<()> {
@@ -116,9 +125,14 @@ impl<'a> ExecutionOwner<'a> {
         let linear = programs.linears.get(&projection.program_name())
             .ok_or_else(|| anyhow::anyhow!("MiniMax unbound dense projection"))?;
         ensure!(linear.geometry() == projection.geometry(), "MiniMax prepared projection geometry differs");
-        device.run(|| Ok(linear.quantize(rows, self.workspace.inputs.buffer,
-            self.activation.buffer, self.workspace.records.buffer, stream)?))?;
-        Ok(Prepared { owner: self, programs, width: projection.input, rows, stream })
+        let live = self.live_rows.as_ref().map(|live| live.ptr(rows as usize)).transpose()?;
+        device.run(|| Ok(match live {
+            Some(live) => linear.quantize_live(rows, self.workspace.inputs.buffer,
+                self.activation.buffer, self.workspace.records.buffer, live, stream)?,
+            None => linear.quantize(rows, self.workspace.inputs.buffer,
+                self.activation.buffer, self.workspace.records.buffer, stream)?,
+        }))?;
+        Ok(Prepared { owner: self, programs, width: projection.input, rows, stream, live })
     }
 }
 
@@ -130,6 +144,8 @@ pub(crate) struct Prepared<'o, 'p, 'a> {
     width: usize,
     rows: u32,
     stream: *mut c_void,
+    /// `*d_live_rows` of an armed bucketed decode unit.
+    live: Option<*const u32>,
 }
 
 impl<'o, 'p, 'a> Prepared<'o, 'p, 'a> {
@@ -148,9 +164,13 @@ impl<'o, 'p, 'a> Prepared<'o, 'p, 'a> {
         for operand in [payload, scales] {
             ensure!(std::ptr::eq(device.library, operand.device.library), "MiniMax weight library differs");
         }
-        device.run(|| Ok(linear.project(self.rows, self.owner.workspace.inputs.buffer,
-            payload.buffer, scales.buffer, self.owner.workspace.records.buffer,
-            self.owner.workspace.output.buffer, self.stream)?))?;
+        let (inputs, records, output) = (self.owner.workspace.inputs.buffer,
+            self.owner.workspace.records.buffer, self.owner.workspace.output.buffer);
+        device.run(|| Ok(match self.live {
+            Some(live) => linear.project_live(self.rows, inputs, payload.buffer, scales.buffer,
+                records, output, live, self.stream)?,
+            None => linear.project(self.rows, inputs, payload.buffer, scales.buffer, records, output, self.stream)?,
+        }))?;
         Ok(ProjectionOutput { prepared: self, linear })
     }
 }
@@ -261,7 +281,10 @@ impl ProjectionOutput<'_, '_, '_, '_> {
             // checked disjoint source/slot survive both streams and graph replay.
             unsafe { device.library.cuda_stream_wait_event(destination.consumer.raw, destination.ready.raw)?; }
             match destination.precision {
-                PartialPrecision::Bf16 => self.linear.narrow(prepared.rows, source, target, destination.consumer.raw)?,
+                PartialPrecision::Bf16 => match prepared.live {
+                    Some(live) => self.linear.narrow_live(prepared.rows, source, target, live, destination.consumer.raw)?,
+                    None => self.linear.narrow(prepared.rows, source, target, destination.consumer.raw)?,
+                },
                 PartialPrecision::F32 => {
                     // SAFETY: checked F32 ranges and ordered producer completion.
                     unsafe { device.library.copy_d2d_async(target, source, bytes, destination.consumer.raw)?; }
@@ -289,8 +312,11 @@ impl ProjectionOutput<'_, '_, '_, '_> {
         let device = prepared.programs.device;
         ensure!(std::ptr::eq(device.library, destination.device.library),
             "MiniMax retained destination library differs");
-        device.run(|| Ok(self.linear.narrow(prepared.rows, prepared.owner.workspace.output.buffer,
-            destination.buffer, prepared.stream)?))
+        let source = prepared.owner.workspace.output.buffer;
+        device.run(|| Ok(match prepared.live {
+            Some(live) => self.linear.narrow_live(prepared.rows, source, destination.buffer, live, prepared.stream)?,
+            None => self.linear.narrow(prepared.rows, source, destination.buffer, prepared.stream)?,
+        }))
     }
 }
 
