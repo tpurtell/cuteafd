@@ -122,8 +122,8 @@ int main() {
       if(u==0xa5)u^=0x11;
       h_gate[i]=g;h_up[i]=u;
     }
-    Check(cudaMemcpy(gate,h_gate.data(),h_gate.size(),cudaMemcpyHostToDevice));
-    Check(cudaMemcpy(up,h_up.data(),h_up.size(),cudaMemcpyHostToDevice));
+    UploadSync(gate,h_gate.data(),h_gate.size());
+    UploadSync(up,h_up.data(),h_up.size());
     if(cuteafd_peer_copy_rows_live_async(dst,gate,width,bucket,2*width,width,
            reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(live_rows)+1),stream)!=cudaErrorInvalidValue)
       throw std::runtime_error("unaligned live_rows_ptr accepted");
@@ -133,8 +133,8 @@ int main() {
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_rows_live_async(dst+width,up,width,bucket,2*width,width,live_rows,stream)));
     Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
     for(uint32_t live: {0u,1u,5u,8u,9u}) {
-      Check(cudaMemset(dst,0xa5,guard_rows*2*width));
-      Check(cudaMemcpy(live_rows,&live,sizeof(uint32_t),cudaMemcpyHostToDevice));
+      FillSync(dst,0xa5,guard_rows*2*width);
+      UploadSync(live_rows,&live,sizeof(uint32_t));
       Check(cudaGraphLaunch(executable,stream));Check(cudaStreamSynchronize(stream));
       Check(cudaMemcpy(h_dst.data(),dst,h_dst.size(),cudaMemcpyDeviceToHost));
       const size_t copied=size_t(live)<bucket?size_t(live):bucket;
