@@ -217,6 +217,19 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
     Some(json!({"stage": stage, "devices": rows}))
 }
 
+/// Default Spark cross-process `MemAvailable` / `cuda_allocatable_memory_info()`
+/// qualification sampling tolerance (50 MiB, matching RTX `beyond_half_padding` =
+/// `DEFAULT_MEMORY_PADDING / 2`).
+///
+/// Strictly a qualification-checker tolerance — never an admission or planner margin.
+/// Never fall back to `witness.reserve_bytes` (`reserve::spark()` defaults to 0),
+/// because a 0-byte tolerance turns cross-process OS/allocator samples into brittle
+/// exact-equality checks while an explicit large `SPARK_RESERVE` would silently
+/// relax drift detection.
+#[allow(dead_code)]
+pub(crate) const DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES: u64 =
+    cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING / 2;
+
 /// Qualification expectations for [`qualify_snapshot`], covering both RTX (`ready` and
 /// optional `first_request`) and Spark (`ready`) rows using the shared two-interval
 /// contract for selected `post_media_preweight` Spark ranks (RFC I1 / #335 §11.1).
@@ -230,8 +243,12 @@ pub(crate) struct QualificationExpectation {
     pub expected_spark_sessions: Option<Vec<u64>>,
     /// Require `first_request` stage RTX rows to be present and reconciled alongside `ready`.
     pub require_first_request: bool,
-    /// Optional explicit documented Spark interval bound; `None` uses each rank's
-    /// `witness.reserve_bytes` (`SPARK_RESERVE`) with zero invented margin.
+    /// Optional explicit documented Spark cross-process sampling bound (strictly a
+    /// qualification tolerance, never an admission/planner margin). `None` uses
+    /// [`DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES`] (`DEFAULT_MEMORY_PADDING / 2` = 50 MiB)
+    /// rather than `witness.reserve_bytes` (`reserve::spark()` defaults to 0); `Some(0)`
+    /// fails closed so cross-process `MemAvailable`/CUDA readings are never compared with
+    /// a 0-byte tolerance.
     pub spark_interval_bound_bytes: Option<u64>,
 }
 
@@ -343,6 +360,13 @@ pub(crate) fn qualify_snapshot(
             expected.spark_ranks
         );
     }
+    if let Some(explicit_bound) = expected.spark_interval_bound_bytes {
+        ensure!(
+            explicit_bound > 0,
+            "spark_interval_bound_bytes must be positive (> 0); \
+             never pass a 0-byte tolerance for cross-process Spark MemAvailable/CUDA comparisons"
+        );
+    }
     if let Some(sessions) = &expected.expected_spark_sessions {
         ensure!(
             sessions.len() == expected.spark_ranks,
@@ -429,8 +453,15 @@ pub(crate) fn qualify_snapshot(
         );
     }
 
-    // If provenance names a serving_encoder with Spark ranks, it must agree with expected media ranks.
+    // If provenance names a serving_encoder with Spark ranks, it must carry structured
+    // serde JSON for `kind` and agree with expected media ranks.
     if let Some(enc) = coord_prov.get("serving_encoder").filter(|v| !v.is_null()) {
+        if let Some(kind) = enc.get("kind") {
+            ensure!(
+                kind.is_object(),
+                "provenance serving_encoder.kind must be a structured serde JSON object, got {kind}"
+            );
+        }
         if let Some(ranks) = enc["spark_ranks"].as_array() {
             let declared: BTreeSet<usize> = ranks
                 .iter()
@@ -443,6 +474,15 @@ pub(crate) fn qualify_snapshot(
             );
         }
     }
+
+    let spark_bound_bytes = expected
+        .spark_interval_bound_bytes
+        .unwrap_or(DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES);
+    ensure!(
+        spark_bound_bytes > 0,
+        "effective Spark qualification bound must be positive"
+    );
+    let bound = i128::from(spark_bound_bytes);
 
     let mut qualified_sparks = Vec::with_capacity(expected.spark_ranks);
     for rank in 0..expected.spark_ranks {
@@ -479,7 +519,6 @@ pub(crate) fn qualify_snapshot(
             .as_i64()
             .map(i128::from)
             .with_context(|| format!("{name} stage ready missing delta_vs_measured"))?;
-        let bound = i128::from(expected.spark_interval_bound_bytes.unwrap_or(witness.reserve_bytes));
         let is_media = expected.media_spark_ranks.contains(&rank);
 
         if !is_media {
@@ -1071,7 +1110,7 @@ mod tests {
                 "spark_world": 3,
                 "spark_preweight": witnesses,
                 "serving_encoder": {
-                    "kind": format!("{:?}", placement.kind),
+                    "kind": &placement.kind,
                     "spark_ranks": [2],
                     "weights": weights,
                     "scratch": scratch,
@@ -1137,6 +1176,9 @@ mod tests {
             spark_interval_bound_bytes: None,
         };
 
+        let default_bound = DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES;
+        assert!(default_bound > 0);
+
         // Case 1: Lazy unmaterialized SM121 cuBLAS at pre-weight (drop == native < M_plan): PASSES cleanly!
         let lazy_snap = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         let lazy_report = qualify_snapshot(&lazy_snap, &expect)?;
@@ -1156,17 +1198,81 @@ mod tests {
         let eager_report = qualify_snapshot(&eager_snap, &expect)?;
         assert_eq!(eager_report.spark_ranks[2].interval1_media_consumed_bytes, Some(i128::from(m_plan)));
 
+        // Case 3: Realistic nonzero cross-process MemAvailable/allocator jitter with default
+        // `reserve_bytes: 0` (within `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES`): PASSES cleanly!
+        let jitter_drop = m_plan + (12 << 20);
+        let jitter_post2 = (121u64 << 30) - jitter_drop;
+        let jitter_snap = build_snapshot(
+            jitter_drop,
+            Some(jitter_post2 - (6 << 20)),
+            10 << 20,
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        let jitter_report = qualify_snapshot(&jitter_snap, &expect)?;
+        assert_eq!(jitter_report.spark_ranks[2].interval1_media_consumed_bytes, Some(i128::from(jitter_drop)));
+        assert_eq!(jitter_report.spark_ranks[2].interval2_expert_delta_bytes, 10i128 << 20);
+
+        // Reclaimed page cache during Interval 1 + opposite-sign baseline/delta jitter within bound: PASSES!
+        let reclaim_drop = native - (8 << 20);
+        let reclaim_post2 = (121u64 << 30) - reclaim_drop;
+        let reclaim_snap = build_snapshot(
+            reclaim_drop,
+            Some(reclaim_post2 + (6 << 20)),
+            -(10 << 20),
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        qualify_snapshot(&reclaim_snap, &expect)?;
+
+        // Exact boundary at `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` passes cleanly.
+        let edge_drop = m_plan + default_bound;
+        let edge_post2 = (121u64 << 30) - edge_drop;
+        let edge_snap = build_snapshot(
+            edge_drop,
+            Some(edge_post2 + default_bound),
+            default_bound as i64,
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        qualify_snapshot(&edge_snap, &expect)?;
+
         // Negative 1: Comparing post-media worker baseline against pre-media F_admit (wrong phase!) FAILS CLOSED.
         let wrong_phase_baseline = build_snapshot(native, Some(121u64 << 30), 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&wrong_phase_baseline, &expect).is_err());
 
-        // Negative 2: Interval 1 unexplained drop past M_plan + reserve FAILS CLOSED.
-        let leak_i1 = build_snapshot(m_plan + 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        // Negative 2: Interval 1 unexplained drop past M_plan + bound (+1 byte) or shortfall below
+        // media_reserved_bytes - bound (-1 byte) FAILS CLOSED.
+        let leak_i1 = build_snapshot(m_plan + default_bound + 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&leak_i1, &expect).is_err());
+        let short_i1 = build_snapshot(native - default_bound - 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&short_i1, &expect).is_err());
 
-        // Negative 3: Interval 2 expert delta past reserve FAILS CLOSED.
-        let drift_i2 = build_snapshot(native, None, 1, native, "post_media_preweight", "pre_media_preweight", 0, 0);
-        assert!(qualify_snapshot(&drift_i2, &expect).is_err());
+        // Negative 3: Interval 2 worker post-media baseline drift or expert delta past bound (+1 byte) FAILS CLOSED.
+        let base_drift_i2 = build_snapshot(
+            native,
+            Some(((121u64 << 30) - native) + default_bound + 1),
+            0,
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        assert!(qualify_snapshot(&base_drift_i2, &expect).is_err());
+        let drift_i2_pos = build_snapshot(native, None, (default_bound + 1) as i64, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&drift_i2_pos, &expect).is_err());
+        let drift_i2_neg = build_snapshot(native, None, -((default_bound + 1) as i64), native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&drift_i2_neg, &expect).is_err());
 
         // Negative 4: Under-reported media_reserved_bytes (< native ledger) FAILS CLOSED.
         let under_reserved = build_snapshot(native, None, 0, native - 1, "post_media_preweight", "pre_media_preweight", 0, 0);
@@ -1190,6 +1296,167 @@ mod tests {
         assert!(qualify_snapshot(&rtx_other, &expect).is_err());
         let spark_other = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 1);
         assert!(qualify_snapshot(&spark_other, &expect).is_err());
+
+        // Negative 9: Explicit 0-byte Spark qualification bound FAILS CLOSED.
+        let mut zero_bound = expect.clone();
+        zero_bound.spark_interval_bound_bytes = Some(0);
+        assert!(qualify_snapshot(&lazy_snap, &zero_bound).is_err());
+
+        // Negative 10: Debug-formatted `serving_encoder.kind` string FAILS CLOSED.
+        let mut debug_kind_snap = lazy_snap.clone();
+        for row in debug_kind_snap["ready"]["devices"].as_array_mut().unwrap() {
+            if row["device"] == "spark0" {
+                row["provenance"]["coordinator"]["serving_encoder"]["kind"] = json!("Spark { rank: 2 }");
+            }
+        }
+        assert!(qualify_snapshot(&debug_kind_snap, &expect).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn spark_qualification_bound_isolates_reserve_handles_non_media_jitter_and_keeps_exact_invariants() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        use cuteafd_loader::placement::families::qwen4::encoder;
+
+        let gb10 = 130_594_156_544u64;
+        let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = encoder::qwen_vision_scratch_bytes(
+            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 1 },
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "spark-first".into(),
+            shortfall: 0,
+        };
+        let planned = encoder::spark_planned_vision(&placement, 1)?;
+        let native = planned.native_ledger_bytes();
+        let blas = planned.blas_bytes;
+        let m_plan = planned.total_resident_bytes();
+        let pre = [120u64 << 30, 121 << 30];
+        let post1 = pre[1] - native;
+        let admitted1 = pre[1].min(post1.saturating_add(m_plan));
+
+        let build = |reserve_bytes: u64,
+                     spark0_admitted: u64,
+                     spark0_base_jitter: i64,
+                     spark0_delta_jitter: i64,
+                     spark1_admitted: u64| -> Value {
+            let witnesses = vec![
+                PreweightRankWitness {
+                    rank: 0, session_id: 0x2001, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes,
+                    phase: "pre_media_preweight".into(),
+                    admitted_free_bytes: spark0_admitted, sampled_free_bytes: pre[0],
+                    pre_media_free_bytes: None, media_reserved_bytes: 0,
+                    planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    source: "spark0".into(),
+                },
+                PreweightRankWitness {
+                    rank: 1, session_id: 0x2002, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes,
+                    phase: "post_media_preweight".into(),
+                    admitted_free_bytes: spark1_admitted, sampled_free_bytes: post1,
+                    pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
+                    planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
+                    planned_blas_bytes: Some(blas),
+                    source: "spark1".into(),
+                },
+            ];
+            let provenance = json!({
+                "schema_version": 1,
+                "family": "qwen4_moe",
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                "spark_world": 2,
+                "spark_preweight": witnesses,
+                "serving_encoder": {
+                    "kind": &placement.kind,
+                    "spark_ranks": [1],
+                    "weights": weights,
+                    "scratch": scratch,
+                }
+            });
+            let rtx_owners = DeviceBreakdown {
+                device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+                workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+                reserve_overridden: false,
+                reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+            };
+            let spark_owner = |rank: usize| DeviceBreakdown {
+                device: format!("spark{rank}"), cap_bytes: gb10, weights_bytes: 10 << 30,
+                workspace_bytes: 1 << 30, kv_bytes: 0, other_bytes: 0,
+                reserve_overridden: false, reserve: vec![],
+            };
+            let mut inputs = json!({
+                "memory_reconciliation_provenance": provenance,
+                "device.rtx0": rtx_owners,
+            });
+            let mut worker_samples = BTreeMap::new();
+            for rank in 0..2usize {
+                let owners = spark_owner(rank);
+                inputs[format!("device.spark{rank}")] = json!(owners);
+                let base = if rank == 0 {
+                    (i128::from(pre[0]) + i128::from(spark0_base_jitter)) as u64
+                } else {
+                    post1
+                };
+                let expert_used = (11i128 << 30) + if rank == 0 { i128::from(spark0_delta_jitter) } else { 0 };
+                let ready_free = (i128::from(base) - expert_used) as u64;
+                worker_samples.insert(rank as u32, json!({
+                    "owners": owners,
+                    "owner_ledger": {"mapped_ring_bytes": 0},
+                    "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                    "physical_sample": {
+                        "cuda_used_bytes": gb10 - ready_free,
+                        "baseline_allocatable_free_bytes": base,
+                        "endpoint_rings_allocated": true,
+                    }
+                }));
+            }
+            let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+            let ready = capture_with("ready", &inputs, &worker_samples,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0))).unwrap();
+            json!({"schema_version": 1, "ready": ready, "first_request": null})
+        };
+
+        let expect_default = QualificationExpectation {
+            rtx_ranks: 1,
+            spark_ranks: 2,
+            media_spark_ranks: BTreeSet::from([1]),
+            expected_spark_sessions: Some(vec![0x2001, 0x2002]),
+            require_first_request: false,
+            spark_interval_bound_bytes: None,
+        };
+
+        // Non-media rank realistic MiB jitter with `reserve_bytes: 0` PASSES.
+        let non_media_jitter = build(0, pre[0], 8 << 20, -(12 << 20), admitted1);
+        qualify_snapshot(&non_media_jitter, &expect_default)?;
+
+        // Exceeding `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` by +1 byte on non-media rank FAILS CLOSED,
+        // even when `witness.reserve_bytes` is a large explicit `SPARK_RESERVE` (2 GiB)!
+        let over = (DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES + 1) as i64;
+        assert!(qualify_snapshot(&build(2 << 30, pre[0], over, 0, admitted1), &expect_default).is_err());
+        assert!(qualify_snapshot(&build(2 << 30, pre[0], 0, over, admitted1), &expect_default).is_err());
+
+        // Explicit positive bound override (8 MiB) is enforced strictly (+1 byte fails closed).
+        let expect_8m = QualificationExpectation {
+            spark_interval_bound_bytes: Some(8 << 20),
+            ..expect_default.clone()
+        };
+        qualify_snapshot(&build(0, pre[0], 8 << 20, -(8 << 20), admitted1), &expect_8m)?;
+        assert!(qualify_snapshot(&build(0, pre[0], (8 << 20) + 1, 0, admitted1), &expect_8m).is_err());
+        assert!(qualify_snapshot(&build(0, pre[0], 0, -((8 << 20) + 1), admitted1), &expect_8m).is_err());
+
+        // Exact algebraic pre-media invariants (#335 §11.1 & Interval 1 F_admit) stay exact
+        // even when the cross-process sampling bound is nonzero (1-byte mismatch FAILS CLOSED).
+        assert!(qualify_snapshot(&build(0, pre[0] - 1, 0, 0, admitted1), &expect_default).is_err());
+        assert!(qualify_snapshot(&build(0, pre[0], 0, 0, admitted1 - 1), &expect_default).is_err());
 
         Ok(())
     }

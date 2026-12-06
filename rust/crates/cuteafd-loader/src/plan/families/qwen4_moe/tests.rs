@@ -469,7 +469,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         );
         assert_eq!(spark2_dev.items.iter().filter(|i| i.group == "vision scratch").count(), 1);
 
-        let mut auto_all = make_options(1, false, Some(spark_manifest_path), MediaMode::Auto);
+        let mut auto_all = make_options(1, false, Some(spark_manifest_path.clone()), MediaMode::Auto);
         auto_all.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
         auto_all.layout.as_mut().unwrap().spark_bytes = 128 << 30;
         auto_all.layout.as_mut().unwrap().prefill_rows = 2048;
@@ -478,4 +478,82 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         assert_eq!(auto_report.onboard_layers, Some(40));
         assert_eq!(auto_report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
     });
+
+    // 7. Invalid Spark headroom (`SPARK_RESERVE > spark_bytes`) must fail closed with
+    //    the Spark budget refusal rather than substituting 0 headroom (no silent Auto
+    //    fallback to RTX, no misleading VISION=spark "no headroom" error).
+    let oversized_reserve = cuteafd_core::memory_policy::MemoryPolicy {
+        spark_reserve: Some(200 << 30),
+        ..Default::default()
+    };
+    oversized_reserve.scoped(|| {
+        for vision in [MediaMode::Auto, MediaMode::Spark(Some(2))] {
+            let mut opts = make_options(1, false, Some(spark_manifest_path.clone()), vision);
+            opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+            opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+            opts.layout.as_mut().unwrap().prefill_rows = 2048;
+            let report = input.plan(&opts).unwrap();
+            assert!(!report.fits && !report.placement_supported && !report.native_serving_admitted,
+                "vision={vision:?} must refuse oversized SPARK_RESERVE");
+            assert!(
+                report.encoder.is_none(),
+                "vision={vision:?} must refuse before encoder fallback; got {:?}",
+                report.encoder
+            );
+            assert!(
+                report.hints.iter().any(|h| h.what.contains("Qwen4 MoE placement refused") && h.what.contains("spark0")),
+                "vision={vision:?} must surface spark0 budget refusal, got {:?}",
+                report.hints
+            );
+            assert!(
+                !report.hints.iter().any(|h| h.what.contains("Qwen4 MoE vision:")),
+                "vision={vision:?} must not mask a Spark budget error as a vision error: {:?}",
+                report.hints
+            );
+        }
+    });
+}
+
+#[test]
+fn spark_encoder_layouts_propagate_invalid_baseline_and_headroom_errors() {
+    use crate::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase, Refusal};
+
+    let loc = |rank: u8| vec![Location { device: Device::Spark(rank), domain: Domain::Managed }];
+
+    let valid = Budget {
+        id: "spark0".into(),
+        locations: loc(0),
+        physical_bytes: 128 << 30,
+        logical_bytes: 128 << 30,
+        headroom: 2 << 30,
+        baseline: Baseline::Forecast { occupied: 10 << 30, source: "test".into(), assumed: true },
+    };
+    let ok = placement::spark_encoder_layouts(&[valid.clone()]).expect("valid Spark budget");
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].capacity_bytes, 116 << 30);
+    assert_eq!(ok[0].worker_budget_bytes, 116 << 30);
+
+    // Invalid sampled baseline (`free > physical_bytes`) must return Refusal::InvalidFact, never 0 headroom.
+    let bad_sample = Budget {
+        id: "spark1".into(),
+        locations: loc(1),
+        physical_bytes: 128 << 30,
+        logical_bytes: 128 << 30,
+        headroom: 0,
+        baseline: Baseline::Sampled { free: (128 << 30) + 1, phase: Phase::Load, source: "bad".into() },
+    };
+    let err = placement::spark_encoder_layouts(&[valid.clone(), bad_sample]).unwrap_err();
+    assert!(matches!(err, Refusal::InvalidFact(ref msg) if msg.contains("spark1")), "unexpected err: {err}");
+
+    // Oversized headroom (`occupied + headroom > logical_bytes`) must return Refusal::Capacity, never 0 headroom.
+    let bad_headroom = Budget {
+        id: "spark1".into(),
+        locations: loc(1),
+        physical_bytes: 128 << 30,
+        logical_bytes: 100 << 30,
+        headroom: 101 << 30,
+        baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: true },
+    };
+    let err = placement::spark_encoder_layouts(&[valid, bad_headroom]).unwrap_err();
+    assert!(matches!(err, Refusal::Capacity { ref budget, .. } if budget == "spark1"), "unexpected err: {err}");
 }

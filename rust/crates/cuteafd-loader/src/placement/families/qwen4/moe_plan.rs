@@ -437,6 +437,12 @@ impl Model {
         self.max_context
     }
 
+    /// Exact byte size of the checkpoint's mapped PLE n-gram table.
+    pub fn ple_table_bytes(&self) -> u64 {
+        let cfg = &self.model.geometry;
+        (self.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64
+    }
+
     /// The programs coordinator `rank` loads: the shape's core set (startup loads the same
     /// selected core programs, filtered by KV layout, on every rank), plus the routed program
     /// bound to each layer the rank can hold at its serial slot capacity and actual
@@ -1005,7 +1011,7 @@ impl<'a> QwenMoe<'a> {
                 rank_sets: vec![(0..s.sparks as u8).collect()],
             });
         }
-        let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        let table = self.model.ple_table_bytes();
         ensure!(
             table.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
             "unexpected PLE table scale"
@@ -1441,7 +1447,7 @@ impl<'a> QwenMoe<'a> {
         let s = self.shape;
         let MoeLoadGeometry { placement, owners, onboard_layers: local } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
-        let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        let table = self.model.ple_table_bytes();
         let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
         let memory = HostMemory { total: host_budget.physical_bytes, available: host_budget.available()? };
         let context = match self.context.pin {
