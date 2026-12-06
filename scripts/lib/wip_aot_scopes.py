@@ -505,9 +505,11 @@ def kimi_pmul_scope(values):
             raise ValueError('missing Kimi PMUL routed codec')
         for q in qs:
             routed = q.get('routed_experts', {}) if isinstance(q, dict) else {}
+            # HF expects integer generic bits, so the published hybrid omits that field.
+            # Its required routed_experts.bits owns the width. A supplied generic width must agree.
             if (not isinstance(routed, dict) or not isinstance(q, dict) or
                     q.get('quant_method') != 'exlr8' or q.get('format') != 'exlr8-v4' or
-                    q.get('checkpoint_format') != 'exlr8-v4' or q.get('bits', 1.5) != 1.5 or
+                    q.get('checkpoint_format') != 'exlr8-v4' or ('bits' in q and q['bits'] != 1.5) or
                     routed.get('format') != 'exlr8-v4' or routed.get('bits') != 1.5 or
                     routed.get('width') != 'k1p5' or routed.get('codebook') != 'pmul1x-f16' or
                     routed.get('layout') != 'native-unit' or routed.get('tensor_namespace') !=

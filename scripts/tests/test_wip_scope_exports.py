@@ -60,6 +60,12 @@ def test_kimi_pmul_scope_uses_mc_selected_routed_codec(tmp_path):
     (tmp_path / "config.k8.json").write_text("{}")
     with pytest.raises(ValueError, match="config digest mismatch"):
         aot.family_scopes([card], None)
+    for quant in (dict(q, bits=2), dict(q, bits=1.5, routed_experts={k: v for k, v in routed.items() if k != "bits"})):
+        install("k8-compact", "config.k8.json", dict(config, quantization_config=quant))
+        with pytest.raises(ValueError, match="invalid Kimi PMUL routed codec"):
+            aot.family_scopes([card], None)
+    install("k8-compact", "config.k8.json", dict(config, quantization_config=dict(q, bits=1.5)))
+    assert aot.family_scopes([card], None)["CUTEAFD_WIP_REQUIRES_PMUL"] == "1"
     config["text_config"]["quantization_config"]["routed_experts"] = dict(routed, width="k2")
     install("k8-compact", "config.k8.json", config)
     with pytest.raises(ValueError, match="invalid Kimi PMUL routed codec"):
