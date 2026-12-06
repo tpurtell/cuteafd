@@ -375,6 +375,91 @@ impl DeviceRowCopy<'_> {
 
 }
 
+/// Checks one zero-waste row launch: `rows` contiguous rows of `row_bytes` on one
+/// device, a 4-byte aligned non-null live header, disjoint source and destination.
+fn validate_rows_live(destination: CuteafdDeviceBuffer, source: Option<CuteafdDeviceBuffer>,
+    row_bytes: usize, rows: usize, live_rows_ptr: *const u32) -> Result<u64> {
+    ensure!(!live_rows_ptr.is_null() && (live_rows_ptr as usize) % 4 == 0, "live row launch needs an aligned live header");
+    ensure!((1..=4096).contains(&rows) && row_bytes > 0, "invalid live row shape {rows} x {row_bytes}");
+    let bytes = rows.checked_mul(row_bytes).context("live row extent overflow")?;
+    for buffer in std::iter::once(destination).chain(source) {
+        ensure!(buffer.device_id >= 0 && buffer.device_id == destination.device_id && buffer.flags == 0
+            && !buffer.ptr.is_null() && bytes <= buffer.bytes && (buffer.ptr as usize).checked_add(bytes).is_some(),
+            "live row launch device, flags or extent");
+    }
+    if let Some(source) = source {
+        let (dst, src) = (destination.ptr as usize, source.ptr as usize);
+        ensure!(dst + bytes <= src || src + bytes <= dst, "live row copy source and destination overlap");
+    }
+    u64::try_from(bytes).context("live row extent")
+}
+
+type CopyRowsLiveFn = unsafe extern "C" fn(*mut c_void, *const c_void, u64, u64, u64, u64, *const u32, *mut c_void) -> i32;
+type ZeroRowsLiveFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, *const u32, *mut c_void) -> i32;
+impl NativeLibrary {
+    /// Zero-waste same-device row copy for bucketed decode graphs
+    /// (`cuteafd_peer_copy_rows_live_async`): launched at the bucket's `rows`,
+    /// each replay copies only the first `min(rows, *live_rows_ptr)` contiguous
+    /// rows of `row_bytes`.
+    ///
+    /// # Safety
+    /// Both buffers are live device memory on `stream`'s device with producers
+    /// ordered before this launch; `live_rows_ptr` is a device `u32` that
+    /// outlives every replay of a capture recording this launch.
+    pub unsafe fn copy_rows_live_async(&self, destination: CuteafdDeviceBuffer, source: CuteafdDeviceBuffer,
+        row_bytes: usize, rows: usize, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        validate_rows_live(destination, Some(source), row_bytes, rows, live_rows_ptr)?;
+        let f = *unsafe { self.lib.get::<CopyRowsLiveFn>(b"cuteafd_peer_copy_rows_live_async") }?;
+        let pitch = row_bytes as u64;
+        // SAFETY: extents, device, disjointness and header alignment are checked above; the caller's contract.
+        let status = unsafe { f(destination.ptr, source.ptr.cast_const(), pitch, rows as u64, pitch, pitch,
+            live_rows_ptr, stream) };
+        ensure!(status == 0, "live row copy of {rows} x {row_bytes} bytes failed with CUDA status {status}");
+        Ok(())
+    }
+
+    /// Zero-waste same-device row zeroing (`cuteafd_zero_rows_live_async`), as
+    /// [`Self::copy_rows_live_async`] without a source.
+    ///
+    /// # Safety
+    /// As [`Self::copy_rows_live_async`] for `destination`.
+    pub unsafe fn zero_rows_live_async(&self, destination: CuteafdDeviceBuffer, row_bytes: usize, rows: usize,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        validate_rows_live(destination, None, row_bytes, rows, live_rows_ptr)?;
+        let f = *unsafe { self.lib.get::<ZeroRowsLiveFn>(b"cuteafd_zero_rows_live_async") }?;
+        // SAFETY: extent, device and header alignment are checked above; the caller's contract.
+        let status = unsafe { f(destination.ptr, row_bytes as u64, rows as u64, row_bytes as u64, live_rows_ptr, stream) };
+        ensure!(status == 0, "live row zeroing of {rows} x {row_bytes} bytes failed with CUDA status {status}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rows_live_tests {
+    use super::*;
+
+    #[test]
+    fn live_row_launches_need_a_header_disjoint_planes_and_one_device() {
+        let header = 0u32;
+        let live = &header as *const u32;
+        let at = |ptr: usize, bytes: usize| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id: 0, flags: 0 };
+        let (dst, src) = (at(0x10000, 64 * 32), at(0x20000, 64 * 32));
+        assert_eq!(validate_rows_live(dst, Some(src), 32, 64, live).unwrap(), 64 * 32);
+        assert_eq!(validate_rows_live(dst, None, 32, 64, live).unwrap(), 64 * 32);
+        // No header, an unaligned header, an empty or oversized shape.
+        assert!(validate_rows_live(dst, Some(src), 32, 64, std::ptr::null()).is_err());
+        assert!(validate_rows_live(dst, Some(src), 32, 64, live.cast::<u8>().wrapping_add(2).cast()).is_err());
+        for (row_bytes, rows) in [(0, 4), (32, 0), (32, 4097), (64, 64)] {
+            assert!(validate_rows_live(dst, Some(src), row_bytes, rows, live).is_err(), "{rows} x {row_bytes}");
+        }
+        // Overlap, another device, flags, a null plane.
+        assert!(validate_rows_live(dst, Some(at(0x10000 + 32, 64 * 32)), 32, 64, live).is_err());
+        assert!(validate_rows_live(dst, Some(CuteafdDeviceBuffer { device_id: 1, ..src }), 32, 64, live).is_err());
+        assert!(validate_rows_live(CuteafdDeviceBuffer { flags: 1, ..dst }, None, 32, 64, live).is_err());
+        assert!(validate_rows_live(at(0, 64 * 32), None, 32, 64, live).is_err());
+    }
+}
+
 #[cfg(test)]
 mod draft_failure_tests {
     use super::*;

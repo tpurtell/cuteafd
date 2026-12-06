@@ -1100,6 +1100,30 @@ int cuteafd_sm_copy_regions(void *const *destinations, const void *const *source
     return pack_status;
 }
 
+/* Zero-waste live rows on host memory: only the first min(rows, *live_rows_ptr)
+   rows are copied (or zeroed without a source); the rest stay untouched. */
+static int fixture_rows_live(void *dst, const void *src, uint64_t width, uint64_t rows,
+    uint64_t dst_pitch, uint64_t src_pitch, const uint32_t *live_rows_ptr, void *stream) {
+    if (!immediate_copies || extent_only || !dst || !live_rows_ptr || !stream || !width || !rows) return 1;
+    const uint64_t live = *live_rows_ptr < rows ? *live_rows_ptr : rows;
+    for (uint64_t row = 0; row < live; ++row) {
+        if (src) memcpy((char *)dst + row * dst_pitch, (const char *)src + row * src_pitch, (size_t)width);
+        else memset((char *)dst + row * dst_pitch, 0, (size_t)width);
+    }
+    return pack_status;
+}
+
+int cuteafd_peer_copy_rows_live_async(void *dst, const void *src, uint64_t width, uint64_t rows,
+    uint64_t dst_pitch, uint64_t src_pitch, const uint32_t *live_rows_ptr, void *stream) {
+    if (!src) return 1;
+    return fixture_rows_live(dst, src, width, rows, dst_pitch, src_pitch, live_rows_ptr, stream);
+}
+
+int cuteafd_zero_rows_live_async(void *dst, uint64_t width, uint64_t rows, uint64_t pitch,
+    const uint32_t *live_rows_ptr, void *stream) {
+    return fixture_rows_live(dst, NULL, width, rows, pitch, 0, live_rows_ptr, stream);
+}
+
 int cuteafd_copy_peer_async(struct device_buffer dst, struct device_buffer src,
     size_t bytes, void *stream) {
     if (!peer_model || bytes > dst.bytes || bytes > src.bytes || dst.device_id != current_device) return 1;

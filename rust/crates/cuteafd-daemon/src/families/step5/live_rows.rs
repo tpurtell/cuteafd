@@ -9,8 +9,9 @@
 //! FP8 projections their #309 live routes, and the router its
 //! `cuteafd_router_select_live` form, all at `B` rows with the rank's
 //! `DecodeStepHeader` (uploaded per step on the lane stream, `transaction`) as
-//! `live_rows_ptr`. Copies and memsets in a section run at `B` rows over
-//! admitted planes; nothing outside the section reads a padded row. KV
+//! `live_rows_ptr`. Copies and memsets in a section go through the shared
+//! live row copy and zeroing (`cuteafd_peer_copy_rows_live_async`,
+//! `cuteafd_zero_rows_live_async`), so a replay touches live rows only. KV
 //! commits, TP2 joins and exchanges, the head and MTP stay eager at the host
 //! live count, so the tail follows the shared
 //! [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] rule. Eager section
@@ -124,8 +125,10 @@ pub(super) fn thresholds(native: &[usize], programs: &[usize]) -> Vec<Projection
         .collect()
 }
 
-/// Native C ABI the bucketed sections dispatch: the routed front end's selector.
-pub(super) const LIVE_ABI: [cuteafd_ffi::LiveDecodeAbiSymbol; 1] = [cuteafd_ffi::LiveDecodeAbiSymbol::RouterSelect];
+/// Native C ABI the bucketed sections dispatch: the routed front end's selector,
+/// and the shared live row copy and zeroing every in-section copy and memset uses.
+pub(super) const LIVE_ABI: [cuteafd_ffi::LiveDecodeAbiSymbol; 3] = [cuteafd_ffi::LiveDecodeAbiSymbol::RouterSelect,
+    cuteafd_ffi::LiveDecodeAbiSymbol::CopyRows, cuteafd_ffi::LiveDecodeAbiSymbol::ZeroRows];
 
 /// The shared live ABI symbols this library lacks.
 pub(super) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
@@ -346,7 +349,7 @@ mod tests {
 
     #[test]
     fn live_abi_probe_reports_every_missing_symbol_of_a_real_library() -> Result<()> {
-        // A real native library that exports none of the shared live entry points.
+        // A real native library that exports the shared live row copy and zeroing only.
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let missing = missing_abi(&library);
@@ -355,6 +358,83 @@ mod tests {
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, probe, &[]).unwrap_err().to_string();
         assert!(error.contains("cuteafd_router_select_live"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, probe, &[])?);
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_section_copies_and_memsets_touch_live_rows_only() -> Result<()> {
+        use cuteafd_ffi::CuteafdDeviceBuffer;
+        // The shared ops the sections call, on the CPU fixture's host-memory planes.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let stream = library.cuda_stream_create()?;
+        const ROW: usize = 48;
+        let rung = 8;
+        let source: Vec<u8> = (0..rung * ROW).map(|i| (i % 251) as u8 + 1).collect();
+        let plane = |bytes: &mut Vec<u8>| CuteafdDeviceBuffer { ptr: bytes.as_mut_ptr().cast(), bytes: bytes.len(),
+            device_id: 0, flags: 0 };
+        let mut source_plane = source.clone();
+        let src = plane(&mut source_plane);
+        let copy = |live: u32, scoped: bool| -> Result<Vec<u8>> {
+            let mut out = vec![0xee; rung * ROW];
+            let header = live;
+            let _scope = scoped.then(|| scope(&header));
+            // SAFETY: host-memory fixture planes outlive the synchronous fixture copy.
+            unsafe { crate::shared::memory::device::copy_device_rows_ordered(&library, plane(&mut out), src,
+                ROW, rung, current(), stream) }?;
+            Ok(out)
+        };
+        let zero = |live: u32| -> Result<Vec<u8>> {
+            let mut out = vec![0xee; rung * ROW];
+            let header = live;
+            let _scope = scope(&header);
+            // SAFETY: as above.
+            unsafe { library.zero_rows_live_async(plane(&mut out), ROW, rung, current(), stream) }?;
+            Ok(out)
+        };
+        let touched = |out: &[u8], expected: &dyn Fn(usize) -> u8| (0..out.len()).all(|i| out[i] == expected(i));
+        for live in [1u32, 3, 5, 8] {
+            let rows = live as usize * ROW;
+            // Inside a bucketed capture: the live rows only; the padded rows keep their bytes.
+            assert!(touched(&copy(live, true)?, &|i| if i < rows { source[i] } else { 0xee }), "copy live={live}");
+            assert!(touched(&zero(live)?, &|i| if i < rows { 0 } else { 0xee }), "zero live={live}");
+            // Exact-row execution (no header) copies every row it is given.
+            assert_eq!(copy(live, false)?, source, "exact live={live}");
+        }
+        // A header above the rung never reaches past it.
+        assert_eq!(copy(64, true)?, source);
+
+        // Every copy and memset a captured section records passes the live header.
+        fn body(source: &'static str, start: &str, end: &str) -> &'static str {
+            let at = source.find(start).unwrap_or_else(|| panic!("{start}"));
+            &source[at..at + source[at..].find(end).unwrap_or_else(|| panic!("{end}"))]
+        }
+        let execution = include_str!("execution.rs");
+        for section in [body(execution, "fn copy_post_to_ffn<", "\n}\n"),
+            body(execution, "let pre_project = |rows: usize", "let post_attention =")] {
+            assert!(section.contains("let live_rows = super::live_rows::current();"), "{section}");
+            assert!(section.contains("copy_device_rows_ordered(") && section.contains("H * 4, rows, live_rows,"));
+            assert!(!section.contains("copy_device_ordered("), "{section}");
+        }
+        let routed = include_str!("routed.rs");
+        for (section, exact, live) in [
+            (body(routed, "pub fn frontend_on(", "\n    }\n"), "copy_d2d_async(", "copy_rows_live_async("),
+            (body(routed, "pub fn finish_on(", "\n    }\n"), "cuda_zero_bytes_async(", "zero_rows_live_async("),
+        ] {
+            let at = |text: &str| section.find(text).unwrap_or_else(|| panic!("{text}: {section}"));
+            assert!(at("if live_rows.is_null() {") < at(exact) && at(exact) < at("} else {") && at("} else {") < at(live),
+                "{section}");
+            assert_eq!(section.matches(exact).count(), 1);
+        }
+        // Layer-local dense copies (`dense_on`, `finish_dense_on`) run only on layers
+        // that own their FFN, which the graphed attention path refuses.
+        for source in [include_str!("swa.rs"), include_str!("csa.rs")] {
+            let graphed = body(source, "pub(super) fn enqueue_attention_graphed<", "\n    }\n");
+            assert!(graphed.contains("ensure!(self.ffn.is_none(),"), "{graphed}");
+        }
+        assert!(LIVE_ABI.contains(&cuteafd_ffi::LiveDecodeAbiSymbol::CopyRows)
+            && LIVE_ABI.contains(&cuteafd_ffi::LiveDecodeAbiSymbol::ZeroRows));
         Ok(())
     }
 
