@@ -2058,4 +2058,178 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn context_exchange_backend_forwards_every_method_to_its_exact_twin() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 28)?;
+        fixture.configure_memory(&library, 1, 1 << 28)?;
+        fixture.peer_ordering_model(&library)?;
+
+        let buffers = cuteafd_loader::placement::ContextBuffers {
+            query_row_bytes: 64,
+            partial_row_bytes: 4 * (super::super::context::PARTIAL_DIM as u64 * 2 + 4),
+            candidate_row_bytes: 16,
+            decode_rows: 4,
+            lanes: 2,
+            ..Default::default()
+        };
+        let ranks = [
+            super::super::RankDevice { device: 0, stream: 0x1000usize as *mut c_void },
+            super::super::RankDevice { device: 1, stream: 0x2000usize as *mut c_void },
+        ];
+        let exchange = ContextExchange::new(&library, ranks, &buffers, None)?;
+        let backend: &dyn ContextExchangeBackend = &exchange;
+
+        let src_a = 0x1_0000usize as *const c_void;
+        let src_b = 0x2_0000usize as *const c_void;
+        let live_aligned = 0x3_0000usize as *const u32;
+        let live_unaligned = 0x3_0001usize as *const u32;
+        let bad_slot = exchange.layout().slots as usize;
+
+        for rank in 0..2 {
+            // 1. Wait pass-throughs: each returns the exact distinct receive buffer(s) of its twin,
+            //    proving wait_query / wait_candidates / wait_partial are never swapped and rank/slot
+            //    order is preserved (slot=2 is valid with lanes=2 while rank=2 would fail).
+            for slot in [0usize, 2] {
+                let expected = exchange.buffers(rank, slot)?;
+                let q = backend.wait_query(rank, slot)?;
+                assert_eq!(q, expected.query);
+                assert_eq!(q, exchange.wait_query(rank, slot)?);
+
+                let cand = backend.wait_candidates(rank, slot)?;
+                assert_eq!(cand, (expected.scores, expected.indices));
+                assert_eq!(cand, exchange.wait_candidates(rank, slot)?);
+
+                let part = backend.wait_partial(rank, slot)?;
+                assert_eq!(part, (expected.partial, expected.lse));
+                assert_eq!(part, exchange.wait_partial(rank, slot)?);
+                assert_ne!(cand, part, "wait_candidates and wait_partial must target distinct buffers");
+            }
+            assert_eq!(
+                backend.wait_query(rank, bad_slot).unwrap_err().to_string(),
+                exchange.wait_query(rank, bad_slot).unwrap_err().to_string(),
+            );
+            assert_eq!(
+                backend.wait_candidates(rank, bad_slot).unwrap_err().to_string(),
+                exchange.wait_candidates(rank, bad_slot).unwrap_err().to_string(),
+            );
+            assert_eq!(
+                backend.wait_partial(rank, bad_slot).unwrap_err().to_string(),
+                exchange.wait_partial(rank, bad_slot).unwrap_err().to_string(),
+            );
+
+            // 2. Fixed vs live query push (default width): fixed hits `peer_push_planes` while
+            //    non-null live hits `push_live` (alignment / row_copy guards), and null live falls
+            //    back identically to fixed. Valid slot=2 proves rank/slot are not swapped.
+            let q_fixed = backend.push_query_fixed(rank, 2, src_a, 64, 1).unwrap_err().to_string();
+            assert_eq!(q_fixed, exchange.push_query(rank, 2, src_a, 64, 1).unwrap_err().to_string());
+            assert!(q_fixed.contains("cuteafd_peer_push_planes"), "{q_fixed}");
+
+            // SAFETY: synthetic pointers are never dereferenced before fixture/guard rejection.
+            unsafe {
+                let q_live_null = backend.push_query_live(rank, 2, src_a, 64, 1, std::ptr::null())
+                    .unwrap_err().to_string();
+                assert_eq!(q_live_null, q_fixed);
+                let q_live_unaligned = backend.push_query_live(rank, 2, src_a, 64, 1, live_unaligned)
+                    .unwrap_err().to_string();
+                assert_eq!(q_live_unaligned,
+                    exchange.push_query_live(rank, 2, src_a, 64, 1, live_unaligned).unwrap_err().to_string());
+                assert!(q_live_unaligned.contains("alignment/overflow"), "{q_live_unaligned}");
+                let q_live = backend.push_query_live(rank, 2, src_a, 64, 1, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(q_live,
+                    exchange.push_query_live(rank, 2, src_a, 64, 1, live_aligned).unwrap_err().to_string());
+                assert!(q_live.contains(&format!("rank {rank} device_row_copy")), "{q_live}");
+            }
+
+            // 3. Fixed vs live query push with explicit width: valid `(pitch=64, width=32)` passes
+            //    width validation while `(pitch=16, width=32)` and `(pitch=128, width=128)` fail
+            //    with the exact width diagnostic, proving width and row_pitch are forwarded in order.
+            for (pitch, width) in [(16usize, 32usize), (128, 128)] {
+                let wf_bad = backend.push_query_width_fixed(rank, 2, src_a, pitch, 1, width)
+                    .unwrap_err().to_string();
+                assert_eq!(wf_bad,
+                    exchange.push_query_width(rank, 2, src_a, pitch, 1, width).unwrap_err().to_string());
+                assert!(wf_bad.contains(&format!("query half of {width} B outside")), "{wf_bad}");
+                // SAFETY: fails width check before touching any pointer.
+                let wl_bad = unsafe {
+                    backend.push_query_width_live(rank, 2, src_a, pitch, 1, width, live_aligned)
+                }.unwrap_err().to_string();
+                assert_eq!(wl_bad, wf_bad);
+            }
+            let qw_fixed = backend.push_query_width_fixed(rank, 2, src_a, 64, 1, 32).unwrap_err().to_string();
+            assert_eq!(qw_fixed, exchange.push_query_width(rank, 2, src_a, 64, 1, 32).unwrap_err().to_string());
+            assert!(qw_fixed.contains("cuteafd_peer_push_planes"), "{qw_fixed}");
+            // SAFETY: synthetic pointers are never dereferenced before fixture/guard rejection.
+            unsafe {
+                let qw_live_null = backend.push_query_width_live(rank, 2, src_a, 64, 1, 32, std::ptr::null())
+                    .unwrap_err().to_string();
+                assert_eq!(qw_live_null, qw_fixed);
+                let qw_live = backend.push_query_width_live(rank, 2, src_a, 64, 1, 32, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(qw_live,
+                    exchange.push_query_width_live(rank, 2, src_a, 64, 1, 32, live_aligned).unwrap_err().to_string());
+                assert!(qw_live.contains(&format!("rank {rank} device_row_copy")), "{qw_live}");
+            }
+
+            // 4. Candidates vs partial pushes (same trait signatures): bad_slot distinguishes
+            //    `push_candidates*` (validates `own = buffers(rank, slot)` first -> `on rank {rank}`)
+            //    from `push_partial*` (validates `peer = buffers(1 - rank, slot)` -> `on rank {1 - rank}`),
+            //    while valid slot=2 proves fixed vs live routing for each method independently.
+            let peer = 1 - rank;
+            let cand_slot = backend.push_candidates_fixed(rank, bad_slot, src_a, src_b, 1).unwrap_err().to_string();
+            assert_eq!(cand_slot, exchange.push_candidates(rank, bad_slot, src_a, src_b, 1).unwrap_err().to_string());
+            assert!(cand_slot.contains(&format!("on rank {rank}")), "{cand_slot}");
+
+            let part_slot = backend.push_partial_fixed(rank, bad_slot, src_a, src_b, 1).unwrap_err().to_string();
+            assert_eq!(part_slot, exchange.push_partial(rank, bad_slot, src_a, src_b, 1).unwrap_err().to_string());
+            assert!(part_slot.contains(&format!("on rank {peer}")), "{part_slot}");
+            assert_ne!(cand_slot, part_slot, "push_candidates_fixed and push_partial_fixed must not swap");
+
+            let cand_fixed = backend.push_candidates_fixed(rank, 2, src_a, src_b, 1).unwrap_err().to_string();
+            assert_eq!(cand_fixed, exchange.push_candidates(rank, 2, src_a, src_b, 1).unwrap_err().to_string());
+            assert!(cand_fixed.contains("cuteafd_peer_push_planes"), "{cand_fixed}");
+
+            let part_fixed = backend.push_partial_fixed(rank, 2, src_a, src_b, 1).unwrap_err().to_string();
+            assert_eq!(part_fixed, exchange.push_partial(rank, 2, src_a, src_b, 1).unwrap_err().to_string());
+            assert!(part_fixed.contains("cuteafd_peer_push_planes"), "{part_fixed}");
+
+            // SAFETY: synthetic pointers are never dereferenced before fixture/guard rejection.
+            unsafe {
+                let cand_live_slot = backend.push_candidates_live(rank, bad_slot, src_a, src_b, 1, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(cand_live_slot,
+                    exchange.push_candidates_live(rank, bad_slot, src_a, src_b, 1, live_aligned).unwrap_err().to_string());
+                assert!(cand_live_slot.contains(&format!("on rank {rank}")), "{cand_live_slot}");
+
+                let part_live_slot = backend.push_partial_live(rank, bad_slot, src_a, src_b, 1, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(part_live_slot,
+                    exchange.push_partial_live(rank, bad_slot, src_a, src_b, 1, live_aligned).unwrap_err().to_string());
+                assert!(part_live_slot.contains(&format!("on rank {peer}")), "{part_live_slot}");
+                assert_ne!(cand_live_slot, part_live_slot, "push_candidates_live and push_partial_live must not swap");
+
+                let cand_live_null = backend.push_candidates_live(rank, 2, src_a, src_b, 1, std::ptr::null())
+                    .unwrap_err().to_string();
+                assert_eq!(cand_live_null, cand_fixed);
+                let cand_live = backend.push_candidates_live(rank, 2, src_a, src_b, 1, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(cand_live,
+                    exchange.push_candidates_live(rank, 2, src_a, src_b, 1, live_aligned).unwrap_err().to_string());
+                assert!(cand_live.contains(&format!("rank {rank} device_row_copy")), "{cand_live}");
+
+                let part_live_null = backend.push_partial_live(rank, 2, src_a, src_b, 1, std::ptr::null())
+                    .unwrap_err().to_string();
+                assert_eq!(part_live_null, part_fixed);
+                let part_live = backend.push_partial_live(rank, 2, src_a, src_b, 1, live_aligned)
+                    .unwrap_err().to_string();
+                assert_eq!(part_live,
+                    exchange.push_partial_live(rank, 2, src_a, src_b, 1, live_aligned).unwrap_err().to_string());
+                assert!(part_live.contains(&format!("rank {rank} device_row_copy")), "{part_live}");
+            }
+        }
+        Ok(())
+    }
 }
