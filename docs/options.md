@@ -450,7 +450,7 @@ controls `#2697` soft-cap per-visit exact-row CUDA graphs, and `PREFILL_PACKING=
 ### Hy4-flash Serving
 
 The Hy4 and Hy4-flash serve and golden binaries accept `--decode-graph-buckets on` for qualification.
-The AOT kit must include the `hy4` or `hy4f` live namespace, respectively. Both families keep exact-row
+Build the coordinator AOT kit with `-DCUTEAFD_LIVE_ROW_FAMILIES=hy4,hy4f`; CMake selects the namespace for each enabled family. Both families keep exact-row
 graphs with `auto` and `off`. The qualification path buckets rank-local target attention, iHC, Flash Engram, and dense and shared FFNs.
 DFly2, head projection, expert dispatch and peer exchanges run at the actual step width.
 
