@@ -1214,8 +1214,9 @@ mod tests {
                     reference.recipe.contract.components.retain(|component| !matches!(&component.kind,
                         p::ComponentKind::Allowance(owner) if crate::placement::sampled_baseline::is_source(&owner.source)));
                     for rank in 0..gpus {
-                        reference.budgets[rank].baseline = p::Baseline::Sampled {
-                            free: input.gpus[rank].0 - samples[rank], phase: p::Phase::Load, source: "reference".into() };
+                        // The same sample left budget-side: the reference the named owner must match.
+                        reference.budgets[rank].baseline = p::Baseline::Forecast {
+                            occupied: samples[rank], source: "reference".into(), assumed: false };
                     }
                     let before = reference.admit().unwrap().solved;
                     let plan = prepare(&input, 188, true, measured_process((512 << 30, 512 << 30), 8 << 30))

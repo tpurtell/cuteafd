@@ -41,7 +41,8 @@ fn sampled_preweight_occupancy_is_one_capacity_neutral_named_owner() {
             let live = sampled_budgets((96 << 30) - sampled, 96 << 30, Some(logical),
                 crate::plan::testing::SimulatedHost::raptor().host_ram).unwrap();
             let plan = admit(request(), live.clone(), input.clone()).unwrap();
-            let previous = solve_prepared(request(), live, &input, &plan.pool_policy.unwrap()).unwrap();
+            let previous = solve_prepared(request(), crate::placement::sampled_baseline::testing::budget_side(&live),
+                &input, &plan.pool_policy.unwrap()).unwrap();
             assert_eq!(plan.pool_tokens, previous.pool_tokens);
             assert_eq!(plan.decisions, previous.decisions);
             assert_eq!(plan.budgets[0].logical_bytes, logical);
@@ -83,7 +84,8 @@ fn sampled_preweight_owner_survives_gpu_reserve_override_without_changing_capaci
             let live = sampled_budgets((96 << 30) - occupied, 96 << 30, Some(80 << 30),
                 crate::plan::testing::SimulatedHost::raptor().host_ram).unwrap();
             let plan = admit(request(), live.clone(), facts(&cfg, &weights, &buffers, &arena)).unwrap();
-            let previous = solve_prepared(request(), live, &facts(&cfg, &weights, &buffers, &arena),
+            let previous = solve_prepared(request(), crate::placement::sampled_baseline::testing::budget_side(&live),
+                &facts(&cfg, &weights, &buffers, &arena),
                 &plan.pool_policy.unwrap()).unwrap();
             assert_eq!(plan.pool_tokens, previous.pool_tokens);
             assert_eq!(plan.decisions, previous.decisions);

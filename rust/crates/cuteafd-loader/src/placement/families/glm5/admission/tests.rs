@@ -2480,9 +2480,10 @@ fn sampled_preweight_replaces_census_context_once_and_preserves_capacity() {
                     case.value.retain(|component| !matches!(&component.kind,
                         ComponentKind::Allowance(owner) if owner.source.starts_with("GLM context and selected modules:")));
                 }
+                // The same sample left budget-side: the reference the named owner must match.
                 for (rank, budget) in reference.budgets.iter_mut().take(gpus).enumerate() {
-                    budget.baseline = Baseline::Sampled { free: budget.physical_bytes - samples[rank],
-                        phase: Phase::Load, source: "preweight fixture".into() };
+                    budget.baseline = Baseline::Forecast { occupied: samples[rank],
+                        source: "budget-side preweight fixture".into(), assumed: false };
                 }
                 let mut req = request(); req.pool = Pin::Auto;
                 let pool = crate::placement::prepare_pool(pool_facts(

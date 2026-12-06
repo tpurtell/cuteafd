@@ -73,10 +73,10 @@ fn solved_phase_ledger_preserves_chronology_and_renders_each_physical_peak() {
             baseline: Baseline::Forecast { occupied: 16, source: "maintained baseline".into(), assumed: false } },
         Budget { id: "gpu.1".into(), locations: vec![Location::coordinator(1)],
             physical_bytes: 4096, logical_bytes: 2048, headroom: 32,
-            baseline: Baseline::Sampled { free: 4080, phase: Phase::Load, source: "preload sample".into() } },
+            baseline: Baseline::Forecast { occupied: 16, source: "preload estimate".into(), assumed: true } },
         Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
             physical_bytes: 8192, logical_bytes: 4096, headroom: 64,
-            baseline: Baseline::Forecast { occupied: 128, source: "host baseline".into(), assumed: true } },
+            baseline: Baseline::Sampled { free: 8064, phase: Phase::Load, source: "host sample".into() } },
     ];
     let solved = planner::solve(Request { context: (64).into(), pool: Pin::Exact(64), onboard: Pin::Auto,
         prefill: Pin::Auto, operation: Operation::Serving, resident_weight_limit: None,
@@ -99,8 +99,8 @@ fn solved_phase_ledger_preserves_chronology_and_renders_each_physical_peak() {
         "memory peak gpu.1 [coordinator GPU 1 device]: decode warm-up; 261 bytes (owned 250, opaque 11); available 2000 bytes",
         "memory peak host [host RAM ordinary + host RAM pinned]: checkpoint loading; 1600 bytes (owned 600, opaque 1000); available 3904 bytes",
         "baseline 16 bytes (calibrated: maintained baseline); headroom 32 bytes",
-        "baseline 16 bytes (sampled: preload sample); headroom 32 bytes",
-        "baseline 128 bytes (estimated: host baseline); headroom 64 bytes",
+        "baseline 16 bytes (estimated: preload estimate); headroom 32 bytes",
+        "baseline 128 bytes (sampled: host sample); headroom 64 bytes",
     ] { assert!(text.contains(expected), "missing {expected}: {text}"); }
     assert_eq!(text.matches("memory peak ").count(), 3);
 

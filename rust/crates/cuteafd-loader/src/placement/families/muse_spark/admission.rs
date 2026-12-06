@@ -1401,7 +1401,8 @@ mod contract_tests {
                         physical_bytes: 128 << 30, logical_bytes: 128 << 30, headroom: 0,
                         baseline: Baseline::Sampled { free: 120 << 30, phase: Phase::Load,
                             source: "host sample".into() } }];
-                let previous = solve(request(), budgets.clone(), &recipe).unwrap();
+                let previous = solve(request(), crate::placement::sampled_baseline::testing::budget_side(&budgets),
+                    &recipe).unwrap();
                 let plan = solve_sampled(request(), budgets, &recipe, &pool).unwrap();
                 assert_eq!(plan.pool_tokens, previous.pool_tokens);
                 assert_eq!(plan.decisions, previous.decisions);

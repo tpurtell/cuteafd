@@ -789,6 +789,28 @@ fn installed_minimax_headers_match_native_contract() {
     assert_eq!(report.spark_budget_bytes, 100 << 30);
 }
 
+/// The runtime edge of planned inputs, as `Coordinator::Measured` builds it: each GPU's
+/// planned pre-weight occupancy is the recipe's named measured-context owner and its budget
+/// is sampled before that owner, so the sample is charged once.
+fn measured_edge(planned: &crate::placement::families::minimax_m3::MiniMaxInputs, gpus: usize, source: &str)
+    -> crate::placement::families::minimax_m3::MiniMaxInputs {
+    use crate::placement::planner::{Baseline, Phase};
+    let mut measured = planned.clone();
+    for (gpu, budget) in measured.budgets[..gpus].iter_mut().enumerate() {
+        let Baseline::Forecast { occupied, .. } = budget.baseline else { panic!("forecast baseline") };
+        measured.measured_context[gpu] = occupied;
+        budget.baseline = Baseline::Sampled { free: budget.physical_bytes, phase: Phase::Load, source: source.into() };
+    }
+    measured
+}
+
+/// Admitted facts without the named sampled-baseline owners.
+fn without_sampled_owners(facts: &crate::placement::planner::Facts) -> crate::placement::planner::Facts {
+    let mut facts = facts.clone();
+    facts.allowances.retain(|owner| !crate::placement::sampled_baseline::is_source(&owner.source));
+    facts
+}
+
 fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minimax_m3::MiniMaxInputs {
     use crate::families::minimax_m3::weight_layout::CoordinatorWeights;
     use crate::placement::families::minimax_m3::{self as shared, ExpertBacking, LocalPackage, MiniMaxInputs, SparkCharge};
@@ -937,17 +959,12 @@ fn shared_recipe_supports_layouts_and_measured_baselines_without_replanning() {
         assert_eq!(planned.placement.pool_tokens, 32768);
         assert!(planned.placement.layers.iter().filter(|l| l.experts != ExpertHome::Dense)
             .all(|l| l.experts == ExpertHome::Spark));
-        let mut measured = inputs.clone();
-        for budget in &mut measured.budgets[..gpus] {
-            let Baseline::Forecast { occupied, .. } = budget.baseline else { panic!("forecast") };
-            budget.baseline = Baseline::Sampled { free: budget.physical_bytes - occupied,
-                phase: Phase::Load, source: "same pre-weight sample".into() };
-        }
+        let measured = measured_edge(&inputs, gpus, "same pre-weight sample");
         let runtime = measured.admit(request).unwrap();
         assert_eq!(planned.solved.pool_policy, runtime.solved.pool_policy);
         assert_eq!(planned.solved.pool_tokens, runtime.solved.pool_tokens);
         assert_eq!(planned.solved.decisions, runtime.solved.decisions);
-        assert_eq!(planned.solved.facts, runtime.solved.facts);
+        assert_eq!(planned.solved.facts, without_sampled_owners(&runtime.solved.facts));
         for gpu in 0..gpus {
             if gpus == 2 {
                 let hops = planned.solved.facts.allocations.iter()
@@ -1808,15 +1825,10 @@ fn heads_recipe_matches_native_cache_units_peer_slots_and_one_tail_per_backing()
             assert_eq!(contract.components.iter().filter(|c| matches!(&c.kind,
                 ComponentKind::AllocationGranularity(actual) if actual.id == tail.id)).count(), 1, "{}", tail.id);
         }
-        let mut measured = inputs.clone();
-        for budget in &mut measured.budgets[..2] {
-            let Baseline::Forecast { occupied, .. } = budget.baseline else { panic!("forecast") };
-            budget.baseline = Baseline::Sampled { free: budget.physical_bytes - occupied,
-                phase: Phase::Load, source: "same heads pre-weight sample".into() };
-        }
+        let measured = measured_edge(&inputs, 2, "same heads pre-weight sample");
         let runtime = measured.admit(request.clone()).unwrap();
         let admitted = inputs.admit(request).unwrap();
-        assert_eq!(runtime.solved.facts, admitted.solved.facts);
+        assert_eq!(without_sampled_owners(&runtime.solved.facts), admitted.solved.facts);
         assert_eq!(runtime.solved.decisions, admitted.solved.decisions);
         assert_eq!(runtime.solved.pool_tokens, admitted.solved.pool_tokens);
         assert_eq!(admitted.placement.attention_placement, AttentionPlacement::Heads);
@@ -2024,19 +2036,17 @@ fn heads_gather_uses_sliced_targets_mount_sources_and_replicated_host_prefix_pag
         crate::placement::Onboard::Layers(0), automatic.prefill,
         crate::placement::planner::Operation::Serving, None, Default::default());
     let planned = automatic.admit_serving(solve.clone()).unwrap();
-    let mut measured = automatic.clone();
-    for budget in &mut measured.budgets[..2] {
-        let crate::placement::planner::Baseline::Forecast { occupied, .. } = budget.baseline else { panic!("forecast baseline") };
-        budget.baseline = crate::placement::planner::Baseline::Sampled {
-            free: budget.physical_bytes - occupied, phase: crate::placement::planner::Phase::Load,
-            source: "same automatic Heads baseline".into() };
-    }
+    let measured = measured_edge(&automatic, 2, "same automatic Heads baseline");
     let runtime = measured.admit_serving(solve).unwrap();
     assert_eq!(planned.solved.pool_policy, runtime.solved.pool_policy);
     assert_eq!(planned.solved.pool_tokens, runtime.solved.pool_tokens);
     assert_eq!(planned.solved.decisions, runtime.solved.decisions);
-    assert_eq!(planned.solved.facts, runtime.solved.facts);
-    assert_eq!(planned.placement, runtime.placement);
+    assert_eq!(planned.solved.facts, without_sampled_owners(&runtime.solved.facts));
+    let mut placement = runtime.placement.clone();
+    for rank in &mut placement.items {
+        rank.retain(|item| !crate::placement::sampled_baseline::is_source(&item.group));
+    }
+    assert_eq!(planned.placement, placement);
     request.attention = Some(AttentionPlacement::Layers);
     request.split_wire = Some(crate::families::minimax_m3::execution::WirePrecision::Bf16);
     let layers = gather(&request).unwrap();

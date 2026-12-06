@@ -72,6 +72,22 @@ pub(crate) fn refuse_double_charge(contract: &Contract, budgets: &[Budget]) -> R
     Ok(())
 }
 
+/// A coordinator GPU's live pre-weight sample is one named owner (`charge_once`),
+/// never budget-side occupancy the ledgers cannot name: every family charges it
+/// the same way, once.
+pub(crate) fn refuse_unconverted(budgets: &[Budget]) -> Result<(), Refusal> {
+    for budget in budgets {
+        let coordinator = budget.locations.iter().any(|location|
+            matches!(location.device, Device::Coordinator(_)) && location.domain == Domain::Device);
+        if coordinator && matches!(budget.baseline, Baseline::Sampled { free, .. } if free < budget.physical_bytes) {
+            return Err(Refusal::InvalidFact(format!(
+                "{} pre-weight sample is still Baseline::Sampled; charge it once as a named owner \
+                with sampled_baseline::charge_once", budget.id)));
+        }
+    }
+    Ok(())
+}
+
 /// Family tests: the same facts admitted with each coordinator's pre-weight
 /// occupancy as a budget-side forecast and as a live sample.
 #[cfg(test)]
@@ -95,6 +111,20 @@ pub(crate) mod testing {
         }).collect();
         assert!(!samples.is_empty() && samples.iter().all(|(_, bytes)| *bytes > 0), "{samples:?}");
         (budgets, samples)
+    }
+
+    /// The same budgets with each coordinator's sampled occupancy left budget-side as an
+    /// equal forecast: the reference a once-charged owner must leave capacity-neutral.
+    pub(crate) fn budget_side(budgets: &[Budget]) -> Vec<Budget> {
+        budgets.iter().cloned().map(|mut budget| {
+            if let ([location], Baseline::Sampled { free, source, .. }) = (budget.locations.as_slice(), &budget.baseline) {
+                if matches!(location.device, Device::Coordinator(_)) && location.domain == Domain::Device {
+                    budget.baseline = Baseline::Forecast { occupied: budget.physical_bytes - free,
+                        source: format!("budget-side reference of {source}"), assumed: false };
+                }
+            }
+            budget
+        }).collect()
     }
 
     /// The sample is one named resident owner per coordinator rank, and
@@ -220,5 +250,41 @@ mod tests {
         let shadowed = vec![converted, sampled("rtx0-shadow", vec![Location::coordinator(0)], 1000, 700)];
         assert!(matches!(refuse_double_charge(&contract, &shadowed),
             Err(Refusal::InvalidFact(detail)) if detail.contains("rtx0-shadow") && detail.contains("charged twice")));
+    }
+
+    /// The global guard: no family reaches the planner with a coordinator sample left in its
+    /// budget, so none can charge it twice or leave it unnamed in the ledgers.
+    #[test]
+    fn planner_refuses_an_unconverted_coordinator_sample_and_admits_once_charged() {
+        let host = vec![Location::HOST, Location::PINNED];
+        let budgets = vec![sampled("rtx0", vec![Location::coordinator(0)], 1 << 30, 700 << 20),
+            sampled("host", host.clone(), 4 << 30, 3 << 30),
+            sampled("spark0", vec![Location { device: Device::Spark(0), domain: Domain::Managed }], 1 << 30, 900 << 20)];
+        assert!(matches!(refuse_unconverted(&budgets),
+            Err(Refusal::InvalidFact(detail)) if detail.contains("rtx0") && detail.contains("charge_once")));
+        // Host, pinned and Spark samples stay budget-side; an empty coordinator sample is no charge.
+        refuse_unconverted(&budgets[1..]).unwrap();
+        refuse_unconverted(&[sampled("rtx0", vec![Location::coordinator(0)], 1 << 30, 1 << 30)]).unwrap();
+        // The planner itself refuses the unconverted sample, and passes it once charged.
+        struct Fixed(Contract);
+        impl Recipe for Fixed {
+            fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }
+        }
+        let request = Request { context: (64).into(), pool: Pin::Auto, onboard: Pin::Auto, prefill: Pin::Auto,
+            spark_reply_formats: Default::default(), operation: crate::placement::planner::Operation::Serving,
+            resident_weight_limit: None };
+        let unconverted = |result: &Result<ResolvedPlan, Refusal>|
+            matches!(result, Err(Refusal::InvalidFact(detail)) if detail.contains("charge_once"));
+        let mut contract = Contract::fixed(64, 8, 1, no_facts());
+        contract.variables = vec![crate::placement::planner::Variable::Prefill(vec![
+            crate::placement::planner::PrefillShape { rows: 64, waves: 1 }]),
+            crate::placement::planner::Variable::Lanes(vec![1])];
+        let budgets = budgets[..2].to_vec();
+        let refused = super::super::planner::solve(request.clone(), budgets.clone(), &Fixed(contract.clone()));
+        assert!(unconverted(&refused), "{:?}", refused.err());
+        let (mut charged, mut contract) = (budgets, contract);
+        charge_once(&mut charged, &mut contract, "Fixture").unwrap();
+        let admitted = super::super::planner::solve(request, charged, &Fixed(contract));
+        assert!(!unconverted(&admitted), "{:?}", admitted.err());
     }
 }

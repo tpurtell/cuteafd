@@ -808,8 +808,8 @@ mod tests {
                 ComponentKind::Allowance(owner) if crate::placement::sampled_baseline::is_source(&owner.source)));
             let mut old_budgets = family::budgets(&input)?;
             for (budget, bytes) in old_budgets.iter_mut().take(2).zip(occupied) {
-                budget.baseline = planner::Baseline::Sampled { free: budget.physical_bytes - bytes,
-                    phase: Phase::Load, source: "pre-weight CUDA free memory".into() };
+                budget.baseline = planner::Baseline::Forecast { occupied: bytes,
+                    source: "budget-side pre-weight CUDA free memory".into(), assumed: false };
             }
             let before = solve(request, old_budgets, &Prepared(contract))?;
             let now = run(&input)?.solved;
