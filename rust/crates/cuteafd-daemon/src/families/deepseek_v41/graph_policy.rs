@@ -71,8 +71,19 @@ pub(crate) fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
     Ok(active)
 }
 
+/// Test-only switch for this thread; the previous value comes back when the
+/// guard drops, also on an early return or a failed assertion.
 #[cfg(test)]
-pub(crate) fn set_buckets_for_test(active: bool) { BUCKETS.with(|buckets| buckets.set(active)); }
+#[must_use = "the switch resets when the guard drops"]
+pub(crate) struct BucketsForTest(bool);
+#[cfg(test)]
+pub(crate) fn buckets_for_test(active: bool) -> BucketsForTest {
+    BucketsForTest(BUCKETS.with(|buckets| buckets.replace(active)))
+}
+#[cfg(test)]
+impl Drop for BucketsForTest {
+    fn drop(&mut self) { BUCKETS.with(|buckets| buckets.set(self.0)); }
+}
 
 /// The row count a bucketed bank keys, captures and replays a live count of
 /// `rows` at. Exact rows when buckets are off, for shapes above the decode
@@ -80,6 +91,18 @@ pub(crate) fn set_buckets_for_test(active: bool) { BUCKETS.with(|buckets| bucket
 /// owner's `capacity`; the owner then keeps its exact-row graph.
 pub(crate) fn graph_rows(rows: u32, capacity: u32) -> u32 {
     graph_rows_for(buckets_active(), rows, max_decode_rows(), capacity)
+}
+
+/// Startup prewarm: the key a prewarm width of `rows` captures at, or `None`
+/// when that key is already resident. Several prewarm widths share one bucket
+/// (2, 3 and 4 all key rung 4), so a resident key is skipped whether it is
+/// reached from a narrower width or from the rung width itself; re-entering
+/// the cache on a resident key would count a spurious miss and an eager run.
+/// `resident` must not count a hit or a miss (`GraphBank::contains`/`get`,
+/// `get_shape`).
+pub(crate) fn startup_capture_key(rows: u32, capacity: u32, resident: impl FnOnce(u32) -> bool) -> Option<u32> {
+    let key = graph_rows(rows, capacity);
+    (!resident(key)).then_some(key)
 }
 
 fn graph_rows_for(active: bool, rows: u32, max_decode: u32, capacity: u32) -> u32 {
@@ -283,9 +306,49 @@ mod tests {
         // The engine-thread switch is scoped like RANKS.
         std::thread::spawn(|| {
             assert!(!buckets_active());
-            set_buckets_for_test(true);
-            assert!(buckets_active());
-            std::thread::spawn(|| assert!(!buckets_active())).join().unwrap();
+            {
+                let _buckets = buckets_for_test(true);
+                assert!(buckets_active());
+                std::thread::spawn(|| assert!(!buckets_active())).join().unwrap();
+            }
+            assert!(!buckets_active(), "the guard restores the switch");
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn startup_prewarm_captures_each_bucket_once_without_spurious_misses() {
+        use crate::shared::decode_graph::{device::{snapshots, Basis, Cycle, Preference, Site}, GraphBank};
+        std::thread::spawn(|| {
+            let _buckets = buckets_for_test(true);
+            let device = -311_404;
+            let mut bank = GraphBank::<u32, usize>::with_family("deepseek_v41");
+            bank.attach_device_for_test(device, 64 << 20, Site { name: "v41.backbone.router",
+                cycle: Cycle::Decode, preference: Preference::Capture, bootstrap: 10,
+                basis: Basis::Bytes, spans_devices: false }).unwrap();
+            let mut captured = Vec::new();
+            for rows in [1u32, 2, 3, 4] {
+                let Some(key) = startup_capture_key(rows, 64, |key| bank.contains(&key)) else { continue };
+                let ticket = bank.cache_ticket(&key, false, None).expect("a new bucket captures");
+                bank.cache_commit(key, key as usize, ticket, 3, 1, false);
+                bank.cache_measured(10);
+                captured.push(key);
+            }
+            // 1 keys rung 1; 2, 3 and the rung width 4 itself all key rung 4.
+            assert_eq!(captured, [1, 4], "rung 4 is captured exactly once");
+            // The rung width reaching a resident key is skipped, not re-entered.
+            assert_eq!(startup_capture_key(4, 64, |key| bank.contains(&key)), None);
+            bank.cache_tick();
+            let snapshot = snapshots().into_iter().find(|row| row.device == device).unwrap();
+            let counters = snapshot.cycles[&Cycle::Decode];
+            assert_eq!((counters.captures, counters.misses, counters.eager_runs), (2, 2, 0),
+                "every miss is a capture; no spurious miss or eager run");
+            // The old guard (`key != rows && resident`) let rows 4 re-enter the
+            // cache on resident rung 4: that is a miss and an eager run.
+            assert!(bank.cache_ticket(&4, false, None).is_none());
+            bank.cache_tick();
+            let snapshot = snapshots().into_iter().find(|row| row.device == device).unwrap();
+            let counters = snapshot.cycles[&Cycle::Decode];
+            assert_eq!((counters.misses, counters.eager_runs), (3, 1));
         }).join().unwrap();
     }
 

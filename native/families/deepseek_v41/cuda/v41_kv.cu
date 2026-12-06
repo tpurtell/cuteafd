@@ -91,7 +91,7 @@ static int32_t kv_pack(const uint16_t* input,const float* frequencies,
       !disjoint(input,in,values,out) || !disjoint(input,in,scales,s) || !disjoint(values,out,scales,s) ||
       (frequencies && (!valid(frequencies,f,4) || !disjoint(frequencies,f,values,out) || !disjoint(frequencies,f,scales,s))))
     return cudaErrorInvalidValue;
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{values,out},{scales,s}}))return cudaErrorInvalidValue;
   pack<false,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales,live);
   return cudaGetLastError();
 }
@@ -115,7 +115,7 @@ static int32_t kv_store(const uint8_t* values,const uint8_t* scales,
     if(!valid(p[i],n[i],align[i]))return cudaErrorInvalidValue;
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(p[i],n[i],p[j],n[j]))return cudaErrorInvalidValue;
   }
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{p[3],n[3]},{p[4],n[4]}}))return cudaErrorInvalidValue;
   store<false,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity,live);
   return cudaGetLastError();
 }
@@ -139,7 +139,7 @@ static int32_t compressed_kv_pack(const uint16_t* input,const float* frequencies
       !disjoint(input,in,values,out) || !disjoint(input,in,scales,s) || !disjoint(values,out,scales,s) ||
       (frequencies && (!valid(frequencies,f,4) || !disjoint(frequencies,f,values,out) || !disjoint(frequencies,f,scales,s))))
     return cudaErrorInvalidValue;
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{values,out},{scales,s}}))return cudaErrorInvalidValue;
   pack<true,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales,live);
   return cudaGetLastError();
 }
@@ -163,7 +163,7 @@ static int32_t compressed_kv_store(const uint8_t* values,const uint8_t* scales,
     if(!valid(p[i],n[i],align[i]))return cudaErrorInvalidValue;
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(p[i],n[i],p[j],n[j]))return cudaErrorInvalidValue;
   }
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{p[3],n[3]},{p[4],n[4]}}))return cudaErrorInvalidValue;
   store<true,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity,live);
   return cudaGetLastError();
 }

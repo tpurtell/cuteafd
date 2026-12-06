@@ -91,7 +91,7 @@ static int32_t attention_norm(const uint16_t* input, const uint16_t* weight,
   if (!valid(input,bytes,2) || !valid(weight,w,2) || !valid(output,bytes,2) ||
       !disjoint(input,bytes,output,bytes) || !disjoint(weight,w,output,bytes) ||
       (freq && (!valid(freq,f,4) || !disjoint(freq,f,output,bytes)))) return cudaErrorInvalidValue;
-  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
+  if (Live && !cuteafd_v41_live_ptr_ok(live,{{output,bytes}})) return cudaErrorInvalidValue;
 #define LAUNCH(D) norm_kernel<D,false,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),reinterpret_cast<const __nv_bfloat16*>(weight),freq,reinterpret_cast<__nv_bfloat16*>(output),live)
   if(dim==128) {LAUNCH(128);} else if(dim==512) {LAUNCH(512);} else if(dim==1280) {LAUNCH(1280);} else {LAUNCH(5120);}
 #undef LAUNCH
@@ -113,7 +113,7 @@ static int32_t attention_rope(const uint16_t* input, const float* freq,
   const uint64_t bytes=uint64_t(rows)*heads*1024, f=uint64_t(rows)*256;
   if (!valid(input,bytes,2) || !valid(freq,f,4) || !valid(output,bytes,2) ||
       (input != output && !disjoint(input,bytes,output,bytes)) || !disjoint(freq,f,output,bytes)) return cudaErrorInvalidValue;
-  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
+  if (Live && !cuteafd_v41_live_ptr_ok(live,{{output,bytes}})) return cudaErrorInvalidValue;
   rope_kernel<Live><<<rows*heads,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(input),freq,reinterpret_cast<__nv_bfloat16*>(output),heads,inverse,live);
   return cudaGetLastError();
@@ -207,7 +207,7 @@ static int32_t attention_kv(const uint16_t* input,const uint16_t* weight,
   const uint64_t b=uint64_t(rows)*1024,f=uint64_t(rows)*256;
   if(!valid(input,b,2)||!valid(weight,1024,2)||!valid(freq,f,4)||!valid(output,b,2)||
       !disjoint(input,b,output,b)||!disjoint(weight,1024,output,b)||!disjoint(freq,f,output,b))return cudaErrorInvalidValue;
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{output,b}}))return cudaErrorInvalidValue;
   norm_kernel<512,true,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(input),reinterpret_cast<const __nv_bfloat16*>(weight),freq,reinterpret_cast<__nv_bfloat16*>(output),live);
   return cudaGetLastError();
@@ -334,7 +334,7 @@ static int32_t target_embed(const uint16_t* table, const int32_t* tokens,
       !disjoint(table,w,residual,r)||!disjoint(table,w,pre,p)||
       !disjoint(tokens,t,residual,r)||!disjoint(tokens,t,pre,p)||!disjoint(residual,r,pre,p))
     return cudaErrorInvalidValue;
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{residual,r},{pre,p}}))return cudaErrorInvalidValue;
   embed_kernel<false,5,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(table),tokens,reinterpret_cast<__nv_bfloat16*>(residual),pre,live);
   return cudaGetLastError();
@@ -409,7 +409,7 @@ static int32_t backbone_frequencies(const uint64_t* positions,
   if(rows<1 || rows>4096 || layer<0 || layer>=40)return cudaErrorInvalidValue;
   const uint64_t p=uint64_t(rows)*8,o=uint64_t(rows)*256;
   if(!valid(positions,p,8)||!valid(output,o,4)||!disjoint(positions,p,output,o))return cudaErrorInvalidValue;
-  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  if(Live && !cuteafd_v41_live_ptr_ok(live,{{output,o}}))return cudaErrorInvalidValue;
   backbone_frequencies_kernel<Live><<<rows,32,0,reinterpret_cast<cudaStream_t>(stream)>>>(positions,output,layer>=2,live);
   return cudaGetLastError();
 }

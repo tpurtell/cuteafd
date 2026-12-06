@@ -390,9 +390,8 @@ impl IndexQueryWave<'_, '_> {
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
-        let key = self.graph_rows(rows);
-        // Several prewarm widths share one bucket; capture it once.
-        if key != rows && self.graphs.get_shape(self.weights.layer, self.weights, key).is_some() { return Ok(()); }
+        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
+            |key| self.graphs.get_shape(self.weights.layer, self.weights, key).is_some()) else { return Ok(()) };
         // SAFETY: capture records only owned addresses and the rebound weight
         // owner, without executing or publishing a query/proposal snapshot.
         unsafe { self.capture_ready(key) }
@@ -616,7 +615,7 @@ mod reuse_tests {
         let mut compared = 0;
         for layer in [2, 24] {
             let weight = IndexQueryWeights::load(&library, &catalog, layer, 5_739_520, 1024 * 1024)?;
-            crate::families::deepseek_v41::graph_policy::set_buckets_for_test(true);
+            let _buckets = crate::families::deepseek_v41::graph_policy::buckets_for_test(true);
             let mut bucketed = weight.wave(capacity, IndexQueryWave::device_bytes(&library, capacity)?)?;
             bucketed.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
                 crate::shared::decode_graph::device::Site { name,
@@ -656,7 +655,6 @@ mod reuse_tests {
                     compared += 1;
                 }
             }
-            crate::families::deepseek_v41::graph_policy::set_buckets_for_test(false);
         }
         eprintln!("PASS {compared} bucketed index-query replays bit-identical to exact-row eager output");
         Ok(())

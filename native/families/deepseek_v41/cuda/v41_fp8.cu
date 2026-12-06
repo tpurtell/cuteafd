@@ -34,7 +34,7 @@ static int32_t shared_swiglu_width(const uint16_t* gate, const uint16_t* up,
       u > UINTPTR_MAX - bytes || o > UINTPTR_MAX - bytes ||
       (o < g + bytes && g < o + bytes) || (o < u + bytes && u < o + bytes))
     return cudaErrorInvalidValue;
-  if (Live && reinterpret_cast<uintptr_t>(live) % 4) return cudaErrorInvalidValue;
+  if (Live && !cuteafd_v41_live_ptr_ok(live, {{output, bytes}})) return cudaErrorInvalidValue;
   shared_swiglu<Live><<<(count + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<const __nv_bfloat16*>(up),
       reinterpret_cast<__nv_bfloat16*>(output), count, width, live);

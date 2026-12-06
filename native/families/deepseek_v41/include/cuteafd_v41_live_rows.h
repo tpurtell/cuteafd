@@ -66,6 +66,25 @@ int32_t cuteafd_v41_shared_tp2_swiglu_live(const uint16_t* gate, const uint16_t*
 #ifdef __cplusplus
 }
 #endif
+#ifdef __cplusplus
+#include <initializer_list>
+/* Host check every `cuteafd_v41_*_live` entry point runs on a non-null
+ * `live_rows_ptr` before launch: non-null, 4-byte aligned, the 4 bytes do not
+ * wrap the address space, and they overlap none of the ranges the kernel
+ * writes (a write into `*live` mid-kernel would change the live bound other
+ * blocks read, and break the kernels' `__restrict__` contracts). */
+struct cuteafd_v41_written_range { const void* pointer; uint64_t bytes; };
+static inline bool cuteafd_v41_live_ptr_ok(const uint32_t* live,
+    std::initializer_list<cuteafd_v41_written_range> written) {
+  const uintptr_t l = reinterpret_cast<uintptr_t>(live);
+  if (!l || l % 4 || l > UINTPTR_MAX - 4) return false;
+  for (const cuteafd_v41_written_range& range : written) {
+    const uintptr_t w = reinterpret_cast<uintptr_t>(range.pointer);
+    if (l < w + range.bytes && w < l + 4) return false;
+  }
+  return true;
+}
+#endif
 #ifdef __CUDACC__
 /* Device helper: the live bound for a kernel launched over `rows` rows. */
 __device__ __forceinline__ uint64_t cuteafd_v41_live_bound(const uint32_t* live_rows_ptr, uint64_t rows) {

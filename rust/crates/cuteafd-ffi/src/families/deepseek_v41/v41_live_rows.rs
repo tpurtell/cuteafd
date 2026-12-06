@@ -72,6 +72,13 @@ mod tests {
             assert!(body.contains("if(!live_rows_ptr)") || body.contains("if (!live_rows_ptr)"),
                 "{symbol} lacks the null exact-row fallback");
         }
+        // Every live wrapper validates the pointer with the one shared check
+        // (aligned, no wrap, disjoint from what the kernel writes).
+        assert!(!sources.contains("valid(live"), "a live wrapper bypasses cuteafd_v41_live_ptr_ok");
+        assert!(!sources.contains("reinterpret_cast<uintptr_t>(live)"), "a live wrapper bypasses cuteafd_v41_live_ptr_ok");
+        assert_eq!(sources.matches("cuteafd_v41_live_ptr_ok(live").count(), 12,
+            "one check per live wrapper (fp8 shares one for both widths)");
+        assert!(header.contains("static inline bool cuteafd_v41_live_ptr_ok("));
         let exported = sources.matches("_live(").count();
         assert!(exported >= V41_LIVE_DECODE_SYMBOLS.len());
     }

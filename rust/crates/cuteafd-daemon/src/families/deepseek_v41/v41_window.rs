@@ -732,10 +732,9 @@ impl WindowWave<'_, '_> {
         let _ = keys;
         for &row in rows {
             ensure!(row > 0 && row <= self.capacity, "window startup row exceeds capacity");
-            let key = self.graph_rows(row);
-            // Several prewarm widths share one bucket; capture it once.
-            if key != row && self.graphs.get(&(key, state.owner)).is_some() { continue; }
-            let row = key;
+            let Some(key) = super::graph_policy::startup_capture_key(row as u32, self.capacity as u32,
+                |key| self.graphs.get(&(key as usize, state.owner)).is_some()) else { continue };
+            let row = key as usize;
             let library = self.stream().library;
             let stream = self.stream().raw;
             // SAFETY: capture records the exact proposal operations on owned

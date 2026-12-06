@@ -322,7 +322,7 @@ mod reuse_tests {
         let catalog = read_official_v41_catalog(std::path::Path::new(&model))?;
         let weights = BackboneRouterWeights::load(&library, &catalog, 3, 1 << 30, 16 << 20)?;
         let capacity = super::super::graph_policy::max_decode_rows();
-        super::super::graph_policy::set_buckets_for_test(true);
+        let _buckets = super::super::graph_policy::buckets_for_test(true);
         let mut lane = weights.wave(capacity, BackboneRouterWave::device_bytes(capacity)?)?;
         lane.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
             crate::shared::decode_graph::device::Site { name,
@@ -363,7 +363,6 @@ mod reuse_tests {
                 }
             }
         }
-        super::super::graph_policy::set_buckets_for_test(false);
         assert!(replayed > 0, "no bucketed router graph was retained (tiny-graph policy kept every rung eager)");
         eprintln!("PASS {compared} router runs ({replayed} bucketed replays) bit-identical to exact-row eager output");
         Ok(())
@@ -721,9 +720,8 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         self.stream().require_complete()?;
         // The caller selects this layer's actual placement mode. Warming the
         // opposite bank would pin an executable that live traffic never uses.
-        let key = self.graph_rows(rows);
-        // Several prewarm widths share one bucket; capture it once.
-        if key != rows && self.graphs.get_shape(self.layer, self.weights, key).is_some() { return Ok(()); }
+        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
+            |key| self.graphs.get_shape(self.layer, self.weights, key).is_some()) else { return Ok(()) };
         // SAFETY: capture records stable owned buffers and borrowed weights;
         // no kernel executes and no routes are published during startup.
         unsafe { self.capture_ready(key) }

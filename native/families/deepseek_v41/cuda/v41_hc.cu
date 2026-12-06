@@ -189,7 +189,7 @@ static int32_t hc_pre(const uint16_t* residual, const float* pre,
   const uint64_t r = uint64_t(rows)*40960, p = uint64_t(rows)*16, c = uint64_t(rows)*10240;
   if (!valid(residual,r,2) || !valid(pre,p,4) || !valid(collapsed,c,2) ||
       !disjoint(residual,r,collapsed,c) || !disjoint(pre,p,collapsed,c)) return cudaErrorInvalidValue;
-  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
+  if (Live && !cuteafd_v41_live_ptr_ok(live,{{collapsed,c}})) return cudaErrorInvalidValue;
   pre_kernel<Live><<<(c/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(residual),pre,
       reinterpret_cast<__nv_bfloat16*>(collapsed),c/2,live);
@@ -206,7 +206,7 @@ static int32_t hc_post(const uint16_t* sublayer, const uint16_t* residual,
   if (!valid(output,r,2)) return cudaErrorInvalidValue;
   for (int i=0;i<4;++i)
     if (!valid(inputs[i],sizes[i],i<2?2:4) || !disjoint(inputs[i],sizes[i],output,r)) return cudaErrorInvalidValue;
-  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
+  if (Live && !cuteafd_v41_live_ptr_ok(live,{{output,r}})) return cudaErrorInvalidValue;
   if (rows <= 16) {
     post_kernel<Live><<<(r/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const __nv_bfloat16*>(sublayer),reinterpret_cast<const __nv_bfloat16*>(residual),

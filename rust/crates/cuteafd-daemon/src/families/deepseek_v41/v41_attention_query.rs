@@ -486,11 +486,10 @@ impl AttentionQueryWave<'_, '_> {
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
-        let key = self.graph_rows(rows);
         let prefix = self.weights.split_query_b;
         let graphs = if prefix { &self.tp2_prefix_graphs } else { &self.graphs };
-        // Several prewarm widths share one bucket; capture it once.
-        if key != rows && graphs.get_shape(self.weights.layer, self.weights, key).is_some() { return Ok(()); }
+        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
+            |key| graphs.get_shape(self.weights.layer, self.weights, key).is_some()) else { return Ok(()) };
         // SAFETY: capture records only this owner's stable buffers and bound
         // weights. It does not execute kernels or publish a query binding.
         unsafe { self.capture_ready_kind(key, prefix) }
