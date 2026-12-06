@@ -23,6 +23,208 @@ pub const MAX_TOKENS: u64 = 8192;
 /// server's own output default bounds the request (a KV-reservation admission
 /// probe: the lifetime is the whole server default, not the sweep's width).
 pub const OMIT_TOKENS: u64 = 0;
+/// Default coordinator-host window CPU PSI percent threshold above which a
+/// timed sweep window is marked dirty.
+pub const DEFAULT_WINDOW_CPU_PSI_MAX_PCT: f64 = 5.0;
+/// Default graph-capture count delta threshold above which a timed sweep window
+/// is marked dirty.
+pub const DEFAULT_WINDOW_CAPTURES_MAX: u64 = 20;
+/// Upper bound on additional re-measurements for a dirty timed window.
+pub const MAX_DIRTY_WINDOW_RETRIES: u32 = 10;
+/// Upper bound on timed repeats per concurrency level per pass.
+pub const MAX_LEVEL_REPEATS: u32 = 11;
+
+fn default_cpu_psi_max_pct() -> Option<f64> { Some(DEFAULT_WINDOW_CPU_PSI_MAX_PCT) }
+fn default_captures_max() -> Option<u64> { Some(DEFAULT_WINDOW_CAPTURES_MAX) }
+fn default_level_repeats() -> u32 { 1 }
+
+/// Per-window contamination thresholds, bounded retries, and per-level repeat count.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowPolicy {
+    /// Maximum coordinator-host window CPU PSI percent before a timed window is marked dirty.
+    /// `None` disables the CPU PSI dirty check.
+    #[serde(default = "default_cpu_psi_max_pct")]
+    pub cpu_psi_max_pct: Option<f64>,
+    /// Maximum graph capture count delta before a timed window is marked dirty.
+    /// `None` disables the graph-capture dirty check.
+    #[serde(default = "default_captures_max")]
+    pub captures_max: Option<u64>,
+    /// Maximum additional retries for a dirty timed window (`0..=MAX_DIRTY_WINDOW_RETRIES`).
+    #[serde(default)]
+    pub dirty_retries: u32,
+    /// Timed windows measured per concurrency level per pass (`1..=MAX_LEVEL_REPEATS`, default 1).
+    #[serde(default = "default_level_repeats")]
+    pub level_repeats: u32,
+}
+
+impl Default for WindowPolicy {
+    fn default() -> Self {
+        Self {
+            cpu_psi_max_pct: default_cpu_psi_max_pct(),
+            captures_max: default_captures_max(),
+            dirty_retries: 0,
+            level_repeats: 1,
+        }
+    }
+}
+
+impl WindowPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(psi) = self.cpu_psi_max_pct {
+            anyhow::ensure!(psi.is_finite() && (0.0..=100.0).contains(&psi),
+                "window cpu_psi_max_pct must be finite and within 0..=100, got {psi}");
+        }
+        anyhow::ensure!(self.dirty_retries <= MAX_DIRTY_WINDOW_RETRIES,
+            "dirty_retries must be 0..={MAX_DIRTY_WINDOW_RETRIES}, got {}", self.dirty_retries);
+        anyhow::ensure!((1..=MAX_LEVEL_REPEATS).contains(&self.level_repeats),
+            "level_repeats must be 1..={MAX_LEVEL_REPEATS}, got {}", self.level_repeats);
+        Ok(())
+    }
+}
+
+/// One raw reading of `/proc/pressure/cpu` (`some` line).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuPsiReading {
+    pub total_us: Option<u64>,
+    pub avg10: Option<f64>,
+}
+
+/// Coordinator-host CPU PSI and graph-capture provenance over one timed window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WindowHealth {
+    /// Exact window CPU PSI percent from `/proc/pressure/cpu` `some total=` delta
+    /// divided by window wall duration (`delta_us / (wall_s * 1e6) * 100.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_cpu_psi_pct: Option<f64>,
+    /// Raw `some total=` delta in microseconds across the timed window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_psi_total_delta_us: Option<u64>,
+    /// Wall duration in seconds over which `window_cpu_psi_pct` was computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_wall_s: Option<f64>,
+    /// Peak `some avg10` snapshot observed at the window boundaries (context & fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_psi_avg10: Option<f64>,
+    /// Effective CPU PSI percent judged against `cpu_psi_max_pct`
+    /// (`window_cpu_psi_pct` when available, else `fabric.host_load`, else `cpu_psi_avg10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_cpu_psi_pct: Option<f64>,
+    /// Graph capture count delta over the timed window (`None` when unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_captures_delta: Option<u64>,
+    /// True when any configured contamination threshold was exceeded.
+    #[serde(default)]
+    pub dirty: bool,
+    /// Structured reasons why `dirty` is true (e.g. `["cpu_psi>5.0%", "graph_captures>20"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_reasons: Vec<String>,
+}
+
+/// One timed decode attempt within a window (0 = initial, 1..=N = bounded retries).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WindowAttempt {
+    pub attempt: u32,
+    pub aggregate_tok_s: f64,
+    pub per_request_tok_s: f64,
+    pub ttft_s: f64,
+    pub errors: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<crate::report::StreamTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_counters: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<crate::throttle::Throttle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_tables: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Value>,
+    pub window_health: WindowHealth,
+}
+
+/// One timed window within a `--level-repeats K` concurrency level (`window` is 1-based `1..=K`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelWindow {
+    pub window: u32,
+    pub aggregate_tok_s: f64,
+    pub per_request_tok_s: f64,
+    pub ttft_s: f64,
+    pub errors: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<crate::report::StreamTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<crate::throttle::Throttle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_tables: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Value>,
+    pub window_health: WindowHealth,
+    #[serde(default)]
+    pub contaminated: bool,
+    pub selected_attempt: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<WindowAttempt>,
+}
+
+/// Aggregation provenance across `K > 1` timed windows of one concurrency level.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelWindowSummary {
+    pub total_windows: u32,
+    pub clean_windows: u32,
+    pub dirty_windows: u32,
+    /// 0-based indices into `Point::windows` that entered the median calculation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_windows: Vec<u32>,
+    /// 0-based index into `Point::windows` closest to the median (source of representative provenance).
+    pub selected_window: u32,
+    /// Total timed attempts executed across all `K` windows of this level.
+    pub total_attempts: u32,
+}
+
+/// One timed cold-prefill attempt within a window (0 = initial, 1..=N = bounded retries).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PrefillAttempt {
+    pub attempt: u32,
+    pub prompt_tokens: u64,
+    pub tok_s: f64,
+    pub ttft_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_tables: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Value>,
+    pub window_health: WindowHealth,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Point {
@@ -43,6 +245,10 @@ pub struct Point {
     /// C1: that one request's text), fixed per [`Sweep::decode_prompts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
+    /// SHA-256 of the timed wave's exact generated outputs (`text::outputs_sha256`),
+    /// for like-for-like output-text verification across matched A/B arms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +275,27 @@ pub struct Point {
     pub graph: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sustained: Option<crate::sustained::Window>,
+    /// Host CPU PSI and graph-capture contamination classification for the selected window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_health: Option<WindowHealth>,
+    /// True when every timed attempt (and every level repeat, when `K > 1`) remained dirty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contaminated: bool,
+    /// 0-based selected attempt index for `K == 1` (or for the representative window when `K > 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_attempt: Option<u32>,
+    /// All attempts (initial + retries) for `K == 1`, preserved for full auditability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<WindowAttempt>,
+    /// Configured repeat count `K` when `K > 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_repeats: Option<u32>,
+    /// Clean/dirty window counts and median provenance when `K > 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_summary: Option<LevelWindowSummary>,
+    /// All `K` per-repeat windows (each with its own `attempts`) when `K > 1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<LevelWindow>,
 }
 
 /// One cold prefill at a chosen length (after one untimed warm request there).
@@ -101,6 +328,16 @@ pub struct PrefillPoint {
     /// (`common::graph_interval`; `zero_captures` is the steady-state check).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_health: Option<WindowHealth>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contaminated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<PrefillAttempt>,
 }
 
 /// Explicit cold C1 prose cells; omitted seeds retain the original corpus seed.
@@ -182,6 +419,9 @@ pub struct Sweep {
     /// empty for a single pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<Sweep>,
+    /// Configured window-health / retry / repeat policy, when non-default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_policy: Option<WindowPolicy>,
 }
 
 impl Sweep {
@@ -199,11 +439,27 @@ impl Sweep {
             for band in &mut sweep.graph_bands {
                 band["pass"] = serde_json::json!(pass);
             }
-            let fabric = sweep.points.iter_mut().filter_map(|p| p.fabric.as_mut())
-                .chain(sweep.prefill.iter_mut().filter_map(|p| p.fabric.as_mut()));
-            for phase in fabric {
+            let label_phase = |phase: &mut Value| {
                 if let Some(name) = phase["name"].as_str().map(|name| format!("pass{pass}/{name}")) {
                     phase["name"] = Value::String(name);
+                }
+            };
+            for point in &mut sweep.points {
+                if let Some(phase) = point.fabric.as_mut() { label_phase(phase); }
+                for attempt in &mut point.attempts {
+                    if let Some(phase) = attempt.fabric.as_mut() { label_phase(phase); }
+                }
+                for window in &mut point.windows {
+                    if let Some(phase) = window.fabric.as_mut() { label_phase(phase); }
+                    for attempt in &mut window.attempts {
+                        if let Some(phase) = attempt.fabric.as_mut() { label_phase(phase); }
+                    }
+                }
+            }
+            for prefill in &mut sweep.prefill {
+                if let Some(phase) = prefill.fabric.as_mut() { label_phase(phase); }
+                for attempt in &mut prefill.attempts {
+                    if let Some(phase) = attempt.fabric.as_mut() { label_phase(phase); }
                 }
             }
         }
@@ -218,11 +474,36 @@ impl Sweep {
         if self.passes.is_empty() { vec![self] } else { self.passes.iter().collect() }
     }
 
-    /// Fabric phases of every pass's timed points.
+    /// Fabric phases of every pass's selected timed windows.
     pub fn fabric_phases(&self) -> Vec<crate::fabric::Phase> {
-        self.each_pass().into_iter().flat_map(|sweep| sweep.points.iter().filter_map(|p| p.fabric.as_ref())
-            .chain(sweep.prefill.iter().filter_map(|p| p.fabric.as_ref())))
-            .filter_map(|p| serde_json::from_value::<crate::fabric::Phase>(p.clone()).ok()).collect()
+        let mut out = Vec::new();
+        for sweep in self.each_pass() {
+            for point in &sweep.points {
+                if !point.windows.is_empty() {
+                    let indices: Vec<usize> = match &point.level_summary {
+                        Some(summary) if !summary.used_windows.is_empty() => summary.used_windows.iter()
+                            .map(|&i| i as usize).filter(|&i| i < point.windows.len()).collect(),
+                        _ => (0..point.windows.len()).collect(),
+                    };
+                    for idx in indices {
+                        if let Some(phase) = point.windows[idx].fabric.as_ref()
+                            .and_then(|v| serde_json::from_value::<crate::fabric::Phase>(v.clone()).ok()) {
+                            out.push(phase);
+                        }
+                    }
+                } else if let Some(phase) = point.fabric.as_ref()
+                    .and_then(|v| serde_json::from_value::<crate::fabric::Phase>(v.clone()).ok()) {
+                    out.push(phase);
+                }
+            }
+            for prefill in &sweep.prefill {
+                if let Some(phase) = prefill.fabric.as_ref()
+                    .and_then(|v| serde_json::from_value::<crate::fabric::Phase>(v.clone()).ok()) {
+                    out.push(phase);
+                }
+            }
+        }
+        out
     }
 
     /// Graph bands of every pass (labelled with `pass` when there are several).
@@ -299,6 +580,319 @@ fn scope(pass: u32, phase: &str) -> String {
     format!("sweep/p{pass}/{phase}")
 }
 
+/// Deterministic prompt scope for repeat `repeat_idx` (0-based) within `(pass, phase)`.
+/// Repeat 0 uses the exact existing `sweep/p{pass}/{phase}` scope so single-repeat
+/// runs retain byte-identical prompts and hashes.
+fn repeat_scope(base_scope: &str, repeat_idx: u32) -> String {
+    if repeat_idx == 0 { base_scope.to_string() } else { format!("{base_scope}/r{repeat_idx}") }
+}
+
+/// Whether `url` targets the local host (`127.*`, `localhost`, `::1`), so local
+/// `/proc/pressure/cpu` reflects the coordinator host.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host == "127.0.0.1" || host.starts_with("127.")
+}
+
+/// Read `/proc/pressure/cpu` `some` line (`total=` us and `avg10=`) relative to `root`.
+pub fn read_cpu_psi_from_root(root: &std::path::Path) -> CpuPsiReading {
+    let Ok(text) = std::fs::read_to_string(root.join("proc/pressure/cpu")) else {
+        return CpuPsiReading::default();
+    };
+    CpuPsiReading {
+        total_us: cuteafd_transport::traffic::psi_some_total_us(&text),
+        avg10: cuteafd_transport::traffic::psi_some_avg10(&text),
+    }
+}
+
+/// Compute exact window CPU PSI delta microseconds and percentage from two cumulative readings.
+pub fn compute_window_cpu_psi_pct(before_us: Option<u64>, after_us: Option<u64>, wall_s: f64) -> (Option<u64>, Option<f64>) {
+    let delta_us = after_us.zip(before_us).and_then(|(after, before)| after.checked_sub(before));
+    let pct = delta_us
+        .filter(|_| wall_s.is_finite() && wall_s > 0.0)
+        .map(|delta| (delta as f64) / (wall_s * 1e6) * 100.0);
+    (delta_us, pct)
+}
+
+/// Graph capture delta over one timed window (`None` when graph telemetry is absent/unavailable).
+pub fn graph_captures_delta(graph: Option<&Value>) -> Option<u64> {
+    let graph = graph?;
+    if graph.get("available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let process = graph.get("captures").and_then(Value::as_u64);
+    let device = graph.get("devices").and_then(Value::as_array)
+        .filter(|devices| !devices.is_empty())
+        .and_then(|devices| devices.iter().try_fold(0u64, |sum, d| {
+            sum.checked_add(d.get("totals")?.get("captures")?.as_u64()?)
+        }));
+    match (process, device) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn format_psi_threshold(threshold: f64) -> String {
+    if (threshold * 10.0).fract().abs() < 1e-9 {
+        format!("{threshold:.1}")
+    } else {
+        format!("{threshold}")
+    }
+}
+
+/// Classify a timed window as clean or dirty from its PSI readings, fabric host load, and graph delta.
+pub fn evaluate_window_health(
+    psi_before: CpuPsiReading,
+    psi_after: CpuPsiReading,
+    wall_s: f64,
+    fabric: Option<&Value>,
+    graph: Option<&Value>,
+    policy: &WindowPolicy,
+) -> WindowHealth {
+    let (cpu_psi_total_delta_us, window_cpu_psi_pct) =
+        compute_window_cpu_psi_pct(psi_before.total_us, psi_after.total_us, wall_s);
+    let peak_local_avg10 = match (psi_before.avg10, psi_after.avg10) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let fabric_load = fabric.and_then(|f| f.get("host_load"));
+    let fabric_avg10 = fabric_load.and_then(|l| l.get("cpu_some_avg10")).and_then(Value::as_f64);
+    let fabric_window_pct = fabric_load.and_then(|l| l.get("cpu_some_window_pct")).and_then(Value::as_f64);
+    let cpu_psi_avg10 = peak_local_avg10.or(fabric_avg10);
+    let effective_cpu_psi_pct = window_cpu_psi_pct.or(fabric_window_pct).or(cpu_psi_avg10);
+    let captures = graph_captures_delta(graph);
+    let mut dirty_reasons = Vec::new();
+    if let (Some(psi), Some(max_psi)) = (effective_cpu_psi_pct, policy.cpu_psi_max_pct) {
+        if psi > max_psi {
+            dirty_reasons.push(format!("cpu_psi>{}%", format_psi_threshold(max_psi)));
+        }
+    }
+    if let (Some(delta), Some(max_captures)) = (captures, policy.captures_max) {
+        if delta > max_captures {
+            dirty_reasons.push(format!("graph_captures>{max_captures}"));
+        }
+    }
+    WindowHealth {
+        window_cpu_psi_pct,
+        cpu_psi_total_delta_us,
+        window_wall_s: (wall_s.is_finite() && wall_s > 0.0).then_some(wall_s),
+        cpu_psi_avg10,
+        effective_cpu_psi_pct,
+        graph_captures_delta: captures,
+        dirty: !dirty_reasons.is_empty(),
+        dirty_reasons,
+    }
+}
+
+/// True statistical median (average of middle two for even lengths; middle for odd).
+pub fn statistical_median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+/// Deterministic contamination rank for selecting the least-contaminated attempt when all attempts are dirty.
+fn dirty_rank(health: &WindowHealth, policy: &WindowPolicy) -> (usize, u64, u64) {
+    let reason_count = health.dirty_reasons.len();
+    let capture_excess = match (health.graph_captures_delta, policy.captures_max) {
+        (Some(delta), Some(max_c)) => delta.saturating_sub(max_c),
+        _ => 0,
+    };
+    let psi_key = health.effective_cpu_psi_pct
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(u64::MAX, |v| (v * 1_000_000.0).round() as u64);
+    (reason_count, capture_excess, psi_key)
+}
+
+/// Choose the winning attempt index and whether the window remains contaminated.
+/// Prefers the first clean attempt; if all attempts are dirty, picks the least-contaminated
+/// attempt (breaking ties by latest attempt) and returns `contaminated = true`.
+pub fn select_health_index<'a>(
+    healths: impl Iterator<Item = &'a WindowHealth>,
+    policy: &WindowPolicy,
+) -> (usize, bool) {
+    let items: Vec<&WindowHealth> = healths.collect();
+    if let Some(clean_idx) = items.iter().position(|h| !h.dirty) {
+        return (clean_idx, false);
+    }
+    let mut best_idx = 0usize;
+    let mut best_key = (usize::MAX, u64::MAX, u64::MAX);
+    for (idx, health) in items.iter().enumerate() {
+        let key = dirty_rank(health, policy);
+        if key <= best_key {
+            best_key = key;
+            best_idx = idx;
+        }
+    }
+    (best_idx, true)
+}
+
+fn worst_throttle(windows: &[&LevelWindow], fallback: Option<crate::throttle::Throttle>) -> Option<crate::throttle::Throttle> {
+    let throttled = windows.iter()
+        .filter_map(|w| w.throttle.as_ref())
+        .filter(|t| t.verdict == crate::throttle::Verdict::Throttled)
+        .max_by(|a, b| a.fraction.total_cmp(&b.fraction));
+    if let Some(t) = throttled {
+        return Some(t.clone());
+    }
+    let unknown = windows.iter()
+        .filter_map(|w| w.throttle.as_ref())
+        .find(|t| t.verdict == crate::throttle::Verdict::Unknown);
+    if let Some(t) = unknown {
+        return Some(t.clone());
+    }
+    fallback
+}
+
+/// Aggregate `K` timed windows of one concurrency level into a single `Point`.
+/// When clean windows exist, the median is taken over clean windows only; when all `K`
+/// windows remained contaminated after retries, all `K` windows enter the median and
+/// `Point::contaminated` is set to `true`. All `K` windows remain in `Point::windows` when `K > 1`.
+fn aggregate_level_point(
+    c: usize,
+    phase: &str,
+    c1: Option<(u64, u64)>,
+    mut windows: Vec<LevelWindow>,
+) -> Point {
+    assert!(!windows.is_empty(), "aggregate_level_point requires at least one window");
+    if windows.len() == 1 {
+        let w = windows.remove(0);
+        let selected = w.attempts.get(w.selected_attempt as usize);
+        return Point {
+            c,
+            requests: w.requests,
+            phase: phase.into(),
+            aggregate_tok_s: w.aggregate_tok_s,
+            per_request_tok_s: w.per_request_tok_s,
+            ttft_s: w.ttft_s,
+            errors: w.errors,
+            context: c1.map(|x| x.0),
+            seed: c1.map(|x| x.1),
+            prompt_sha256: w.prompt_sha256,
+            output_sha256: w.output_sha256,
+            prompt_tokens: selected.and_then(|a| a.prompt_tokens),
+            cached_tokens: selected.and_then(|a| a.cached_tokens),
+            draft_counters: selected.and_then(|a| a.draft_counters.clone()),
+            thermal: w.thermal,
+            throttle: w.throttle,
+            fabric: w.fabric,
+            mapped_tables: w.mapped_tables,
+            expert_usage: w.expert_usage,
+            graph: w.graph,
+            sustained: None,
+            window_health: Some(w.window_health),
+            contaminated: w.contaminated,
+            selected_attempt: Some(w.selected_attempt),
+            attempts: w.attempts,
+            level_repeats: None,
+            level_summary: None,
+            windows: Vec::new(),
+        };
+    }
+
+    let clean_indices: Vec<usize> = windows.iter().enumerate()
+        .filter(|(_, w)| !w.contaminated)
+        .map(|(i, _)| i)
+        .collect();
+    let (used_indices, contaminated) = if !clean_indices.is_empty() {
+        (clean_indices, false)
+    } else {
+        ((0..windows.len()).collect(), true)
+    };
+    let used: Vec<&LevelWindow> = used_indices.iter().map(|&i| &windows[i]).collect();
+    let agg_vals: Vec<f64> = used.iter().map(|w| w.aggregate_tok_s).collect();
+    let per_vals: Vec<f64> = used.iter().map(|w| w.per_request_tok_s).collect();
+    let ttft_vals: Vec<f64> = used.iter().map(|w| w.ttft_s).collect();
+    let med_agg = statistical_median(&agg_vals);
+    let med_per = statistical_median(&per_vals);
+    let med_ttft = statistical_median(&ttft_vals);
+
+    let rep_idx = *used_indices.iter().min_by(|&&a, &&b| {
+        let da = (windows[a].aggregate_tok_s - med_agg).abs();
+        let db = (windows[b].aggregate_tok_s - med_agg).abs();
+        da.total_cmp(&db).then_with(|| {
+            let pa = windows[a].window_health.effective_cpu_psi_pct.unwrap_or(f64::INFINITY);
+            let pb = windows[b].window_health.effective_cpu_psi_pct.unwrap_or(f64::INFINITY);
+            pa.total_cmp(&pb)
+        }).then_with(|| a.cmp(&b))
+    }).expect("used_indices is nonempty");
+
+    let rep = &windows[rep_idx];
+    let throttle = worst_throttle(&used, rep.throttle.clone());
+    // Deterministic prompt/output digests across all K ordered windows so two matched
+    // arms compare identical identities regardless of which repeat landed at the median.
+    let prompt_hashes: Option<Vec<String>> = windows.iter().map(|w| w.prompt_sha256.clone()).collect();
+    let prompt_sha256 = prompt_hashes.map(|h| crate::text::prompts_sha256(&h));
+    let output_hashes: Option<Vec<String>> = windows.iter().map(|w| w.output_sha256.clone()).collect();
+    let output_sha256 = output_hashes.map(|h| crate::text::prompts_sha256(&h));
+
+    let total_windows = windows.len() as u32;
+    let clean_windows = windows.iter().filter(|w| !w.contaminated).count() as u32;
+    let dirty_windows = total_windows - clean_windows;
+    let total_attempts = windows.iter().map(|w| w.attempts.len().max(1) as u32).sum();
+    let summary = LevelWindowSummary {
+        total_windows,
+        clean_windows,
+        dirty_windows,
+        used_windows: used_indices.iter().map(|&i| i as u32).collect(),
+        selected_window: rep_idx as u32,
+        total_attempts,
+    };
+    let selected = rep.attempts.get(rep.selected_attempt as usize);
+    Point {
+        c,
+        requests: rep.requests.clone(),
+        phase: phase.into(),
+        aggregate_tok_s: med_agg,
+        per_request_tok_s: med_per,
+        ttft_s: med_ttft,
+        errors: used.iter().map(|w| w.errors).sum(),
+        context: c1.map(|x| x.0),
+        seed: c1.map(|x| x.1),
+        prompt_sha256,
+        output_sha256,
+        prompt_tokens: selected.and_then(|a| a.prompt_tokens),
+        cached_tokens: selected.and_then(|a| a.cached_tokens),
+        draft_counters: selected.and_then(|a| a.draft_counters.clone()),
+        thermal: rep.thermal.clone(),
+        throttle,
+        fabric: rep.fabric.clone(),
+        mapped_tables: rep.mapped_tables.clone(),
+        expert_usage: rep.expert_usage.clone(),
+        graph: rep.graph.clone(),
+        sustained: None,
+        window_health: Some(rep.window_health.clone()),
+        contaminated,
+        selected_attempt: Some(rep.selected_attempt),
+        attempts: Vec::new(),
+        level_repeats: Some(total_windows),
+        level_summary: Some(summary),
+        windows,
+    }
+}
+
+/// Default local `/proc/pressure/cpu` sampler (only when targeting loopback).
+fn default_psi_sampler(url: &str) -> Box<dyn FnMut() -> CpuPsiReading> {
+    let local = is_loopback_url(url);
+    Box::new(move || {
+        if local { read_cpu_psi_from_root(std::path::Path::new("/")) } else { CpuPsiReading::default() }
+    })
+}
+
 /// A sweep's fixed prompts are scoped by its pass and width, so the pass must be
 /// 1-based and no width may repeat (a repeat would re-send the same prompts).
 fn check_scope(pass: u32, levels: &[usize]) -> Result<()> {
@@ -314,39 +908,73 @@ fn check_scope(pass: u32, levels: &[usize]) -> Result<()> {
 /// One sustained point at width `c`. Its throttle verdict covers the
 /// steady-state window its rate is computed over (first completion to last
 /// refill), mapped onto the thermal clock, not the fill and drain around it.
-fn sustained_point(client: &Client, c: usize, concurrency: &crate::sustained::Options, tokens: u64) -> Result<Point> {
+fn sustained_point(client: &Client, c: usize, concurrency: &crate::sustained::Options, tokens: u64,
+    policy: &WindowPolicy, psi_sampler: &mut dyn FnMut() -> CpuPsiReading) -> Result<Point> {
     let thermal_mark = client.thermal_mark();
     let fabric_mark = client.fabric_mark();
     let counters = phase_counters(client);
     // The thermal clock at a local instant: the mark's `now_s` paired with the
     // instant its reply arrived (off by at most that request's latency).
     let clock = client.thermal_mark().map(|now| (now, std::time::Instant::now()));
+    let psi_before = psi_sampler();
+    let wall_start = std::time::Instant::now();
     let (window, origin) = crate::sustained::run_timed(client, c, concurrency, tokens)?;
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    let psi_after = psi_sampler();
     let steady = clock.and_then(|(now, at)| {
         let zero = now + origin.checked_duration_since(at)?.as_secs_f64();
         client.thermal_between(zero + window.start_s, zero + window.end_s)
     });
     let after = phase_counters(client);
     let thermal = client.thermal_since(thermal_mark);
+    let fabric = client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p));
+    let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
+    let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+    let contaminated = window_health.dirty;
     Ok(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
         per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
-        throttle: crate::throttle::of(steady.as_ref()), thermal,
-        fabric: client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p)),
+        throttle: crate::throttle::of(steady.as_ref()), thermal, fabric,
         mapped_tables: mapped_interval(&counters.mapped_tables, &after.mapped_tables),
         expert_usage: expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref()),
-        graph: graph_interval(counters.graph.as_ref(), after.graph.as_ref()),
-        sustained: Some(window), ..Point::default() })
+        graph, sustained: Some(window), window_health: Some(window_health), contaminated, ..Point::default() })
 }
 
-/// Measures concurrency `c` in pass `pass`; `repeat` re-sends those prompts instead of
-/// this phase's own fixed ones. Returns the point and the prompts used.
+/// Measures concurrency `c` in pass `pass` using the default window policy; kept for direct tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Prompts>, tokens: u64, on_timed: &mut OnTimed,
     c1: Option<(u64, u64)>) -> Result<(Point, Prompts)> {
-    let scope = scope(pass, phase);
-    let prompts = c1.map(|(context, seed)| context_prompts(&scope, context, seed))
-        .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fixed(&scope, c));
-    let batch = |texts: &[String]| -> Vec<Result<Timed>> {
+    let mut sampler = default_psi_sampler(&client.base);
+    measure_with_policy(client, pass, c, phase, repeat, tokens, on_timed, c1, &WindowPolicy::default(), &mut *sampler)
+}
+
+/// Measures concurrency `c` in pass `pass` under `policy` (per-window CPU PSI / graph-capture
+/// dirty detection, bounded early-stop retries reusing the exact deterministic prompt set, and
+/// optional `K = policy.level_repeats` per-level repeats aggregated by median).
+#[allow(clippy::too_many_arguments)]
+fn measure_with_policy(
+    client: &Client,
+    pass: u32,
+    c: usize,
+    phase: &str,
+    repeat: Option<&Prompts>,
+    tokens: u64,
+    on_timed: &mut OnTimed,
+    c1: Option<(u64, u64)>,
+    policy: &WindowPolicy,
+    psi_sampler: &mut dyn FnMut() -> CpuPsiReading,
+) -> Result<(Point, Prompts)> {
+    let base_scope = scope(pass, phase);
+    let prompts_r0 = c1.map(|(context, seed)| context_prompts(&base_scope, context, seed))
+        .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fixed(&base_scope, c));
+    let batch = |texts: &[String], cold_single: bool| -> Vec<Result<Timed>> {
+        if cold_single && texts.len() == 1 {
+            let started = std::time::Instant::now();
+            let result = client.chat(plain(client, &texts[0], tokens),
+                Some(cuteafd_api::openai::probe::ProbeSpec { cold: true, ..Default::default() }))
+                .map(|chat| Timed { chat, sent: started.elapsed().as_secs_f64() });
+            return vec![result];
+        }
         wave(client, texts.iter().map(|text| plain(client, text, tokens)).collect())
     };
     // A repeat only means something if nothing came from the prefix cache.
@@ -358,40 +986,130 @@ fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Pr
         }
         Ok(results)
     };
-    // Prime each width first: graphs, workspaces and mapped tables.
-    uncached(batch(&prompts.warm))?.into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
+    // Prime each width once: graphs, workspaces and mapped tables.
+    uncached(batch(&prompts_r0.warm, false))?.into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
     timed(on_timed)?;
-    let mark = client.thermal_mark();
-    let fabric_mark = client.fabric_mark();
-    let counters = phase_counters(client);
-    let before = c1.and_then(|_| client.decode_counters());
-    // The throttle verdict's own bounds hug the timed wave: the broad `thermal`
-    // window above also spans the fabric and counter queries around it.
-    let timed_mark = client.thermal_mark();
-    let timed_results = batch(&prompts.timed);
-    let timed_thermal = client.thermal_since(timed_mark);
-    let results = uncached(timed_results)?;
-    let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
-    let after = phase_counters(client);
-    let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
-    let expert_usage = expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref());
-    let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
-    let fabric = client.fabric_since(fabric_mark, &format!("{phase}/c{c}"), true).map(|p| serde_json::json!(p));
-    let thermal = client.thermal_since(mark);
-    let errors = results.iter().filter(|r| r.is_err()).count();
-    let ok: Vec<Timed> = results.into_iter().filter_map(Result::ok).collect();
-    if ok.is_empty() {
-        bail!("C{c} {phase}: every request failed");
+
+    let repeat_count = if c1.is_some() { 1 } else { policy.level_repeats };
+    let mut windows = Vec::with_capacity(repeat_count as usize);
+    for repeat_idx in 0..repeat_count {
+        let timed_prompts: Vec<String> = if repeat_idx == 0 {
+            prompts_r0.timed.clone()
+        } else if let Some(rep) = repeat {
+            rep.timed.clone()
+        } else {
+            Prompts::fixed(&repeat_scope(&base_scope, repeat_idx), c).timed
+        };
+        let prompt_sha = crate::text::prompts_sha256(&timed_prompts);
+        let fabric_phase_name = if repeat_count > 1 {
+            format!("{phase}/c{c}/r{}", repeat_idx + 1)
+        } else {
+            format!("{phase}/c{c}")
+        };
+
+        let mut attempts = Vec::new();
+        for attempt in 0..=policy.dirty_retries {
+            let mark = client.thermal_mark();
+            let fabric_mark = client.fabric_mark();
+            let counters = phase_counters(client);
+            let before = c1.and_then(|_| client.decode_counters());
+            // The throttle verdict's own bounds hug the timed wave: the broad `thermal`
+            // window above also spans the fabric and counter queries around it.
+            let timed_mark = client.thermal_mark();
+            let psi_before = psi_sampler();
+            let wall_start = std::time::Instant::now();
+            // Retries re-send the exact same deterministic prompts for `(pass, phase, c, repeat_idx)`.
+            let timed_results = batch(&timed_prompts, c1.is_some() && attempt > 0);
+            let wall_s = wall_start.elapsed().as_secs_f64();
+            let psi_after = psi_sampler();
+            let timed_thermal = client.thermal_since(timed_mark);
+            let results = uncached(timed_results)?;
+            let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
+            let after = phase_counters(client);
+            let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
+            let expert_usage = expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref());
+            let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
+            let fabric = client.fabric_since(fabric_mark, &fabric_phase_name, true).map(|p| serde_json::json!(p));
+            let thermal = client.thermal_since(mark);
+            let errors = results.iter().filter(|r| r.is_err()).count();
+            let ok: Vec<Timed> = results.into_iter().filter_map(Result::ok).collect();
+            if ok.is_empty() {
+                bail!("C{c} {phase}: every request failed");
+            }
+            let output_sha = if errors == 0 {
+                let pairs: Vec<(&str, &str)> = ok.iter()
+                    .map(|r| (r.chat.content.as_str(), r.chat.reasoning.as_str()))
+                    .collect();
+                Some(crate::text::outputs_sha256(&pairs))
+            } else {
+                None
+            };
+            let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
+            let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let dirty = window_health.dirty;
+            if dirty && attempt < policy.dirty_retries {
+                eprintln!(
+                    "sweep pass {pass} {phase} C{c} w{}/{} attempt {} dirty ({}; psi={:?}, captures={:?}); retrying ({}/{})",
+                    repeat_idx + 1, repeat_count, attempt,
+                    window_health.dirty_reasons.join(", "),
+                    window_health.effective_cpu_psi_pct,
+                    window_health.graph_captures_delta,
+                    attempt + 1, policy.dirty_retries,
+                );
+            }
+            attempts.push(WindowAttempt {
+                attempt,
+                aggregate_tok_s: aggregate(&ok),
+                per_request_tok_s: median(&mut per),
+                ttft_s: median(&mut ttft),
+                errors,
+                requests: ok.iter().map(|r| r.chat.timing.clone()).collect(),
+                prompt_sha256: Some(prompt_sha.clone()),
+                output_sha256: output_sha,
+                prompt_tokens: c1.map(|_| ok[0].chat.timing.prompt_tokens),
+                cached_tokens: c1.map(|_| ok[0].chat.timing.cached_tokens),
+                draft_counters,
+                thermal,
+                throttle: crate::throttle::of(timed_thermal.as_ref()),
+                fabric,
+                mapped_tables,
+                expert_usage,
+                graph,
+                window_health,
+            });
+            // Stop immediately on the first clean attempt (no sleeps, no idle waits).
+            if !dirty {
+                break;
+            }
+        }
+
+        let (selected_idx, contaminated) = select_health_index(attempts.iter().map(|a| &a.window_health), policy);
+        let selected = &attempts[selected_idx];
+        windows.push(LevelWindow {
+            window: repeat_idx + 1,
+            aggregate_tok_s: selected.aggregate_tok_s,
+            per_request_tok_s: selected.per_request_tok_s,
+            ttft_s: selected.ttft_s,
+            errors: selected.errors,
+            requests: selected.requests.clone(),
+            prompt_sha256: selected.prompt_sha256.clone(),
+            output_sha256: selected.output_sha256.clone(),
+            thermal: selected.thermal.clone(),
+            throttle: selected.throttle.clone(),
+            fabric: selected.fabric.clone(),
+            mapped_tables: selected.mapped_tables.clone(),
+            expert_usage: selected.expert_usage.clone(),
+            graph: selected.graph.clone(),
+            window_health: selected.window_health.clone(),
+            contaminated,
+            selected_attempt: selected.attempt,
+            attempts,
+        });
     }
-    let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
-    let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
-    let point = Point { c, requests: ok.iter().map(|r| r.chat.timing.clone()).collect(), phase: phase.into(), aggregate_tok_s: aggregate(&ok), per_request_tok_s: median(&mut per),
-        ttft_s: median(&mut ttft), errors, throttle: crate::throttle::of(timed_thermal.as_ref()), thermal, fabric, mapped_tables, expert_usage, graph,
-        context: c1.map(|x| x.0), seed: c1.map(|x| x.1),
-        prompt_sha256: Some(crate::text::prompts_sha256(&prompts.timed)),
-        prompt_tokens: c1.map(|_| ok[0].chat.timing.prompt_tokens),
-        cached_tokens: c1.map(|_| ok[0].chat.timing.cached_tokens), draft_counters, sustained: None };
-    Ok((point, prompts))
+
+    let point = aggregate_level_point(c, phase, c1, windows);
+    Ok((point, prompts_r0))
 }
 
 fn context_prompts(scope: &str, context: u64, seed: u64) -> Prompts {
@@ -416,16 +1134,26 @@ fn draft_delta(before: Option<&Value>, after: Option<&Value>) -> Option<Value> {
     Some(counters)
 }
 
-/// Cold prefill at each length: fit tokens per reference token from two short
-/// requests as an initial estimate, then size exactly through the served tokenizer.
-/// Per length one untimed warm request and one measured request
-/// with a fresh prefix (it must reuse no cached tokens). With `options.repeat`
-/// the measured request re-sends the warm-up's corpus behind a fresh nonce;
-/// with `options.purge` the purge runs before the warm-up and again before the
-/// measured request, so both start from the same cold state.
+/// Cold prefill at each length using default window policy; kept for direct tests.
+#[cfg(test)]
 fn prefill(client: &Client, lengths: &[u64], max_context: u64, options: &PrefillOptions, on_timed: &mut OnTimed,
     skipped: &mut Vec<crate::report::SkippedPrefill>)
     -> Result<Vec<PrefillPoint>> {
+    let mut sampler = default_psi_sampler(&client.base);
+    prefill_with_policy(client, lengths, max_context, options, on_timed, skipped, &WindowPolicy::default(), &mut *sampler)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_with_policy(
+    client: &Client,
+    lengths: &[u64],
+    max_context: u64,
+    options: &PrefillOptions,
+    on_timed: &mut OnTimed,
+    skipped: &mut Vec<crate::report::SkippedPrefill>,
+    policy: &WindowPolicy,
+    psi_sampler: &mut dyn FnMut() -> CpuPsiReading,
+) -> Result<Vec<PrefillPoint>> {
     let idle = options.idle_duration()?;
     let ask = |words: usize, seed: u64| -> Result<crate::client::Chat> {
         client.chat(plain(client, &format!("[{}] Summarize in one word.\n\n{}", nonce(), corpus(seed, words)), 1), None)
@@ -461,25 +1189,79 @@ fn prefill(client: &Client, lengths: &[u64], max_context: u64, options: &Prefill
         crate::prefill::validate(warm_text.tokens, warm.timing.prompt_tokens)?;
         if !idle.is_zero() { std::thread::sleep(idle); }
         timed(on_timed)?;
-        purge().with_context(|| format!("{length}-token prefill purge before the timed request"))?;
-        let mark = client.thermal_mark();
-        let fabric_mark = client.fabric_mark();
-        let counters = phase_counters(client);
-        let chat = client.chat(plain(client, &timed_text.text, 1),
-            Some(cuteafd_api::openai::probe::ProbeSpec { cold: true, ..Default::default() }))
-            .with_context(|| format!("{length}-token prefill"))?;
-        let after = phase_counters(client);
-        let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
-        let expert_usage = expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref());
-        let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
-        let thermal = client.thermal_since(mark);
-        let fabric = client.fabric_since(fabric_mark, &format!("prefill/{length}"), true).map(|p| serde_json::json!(p));
-        let t = chat.timing;
-        anyhow::ensure!(t.cached_tokens == 0, "{length}-token cold prefill reused {} cached tokens", t.cached_tokens);
-        crate::prefill::validate(timed_text.tokens, t.prompt_tokens)?;
-        points.push(PrefillPoint { length, label: (length == tail).then(|| "8K w/tail".into()),
-            shape: Some(crate::prefill::shape(t.prompt_tokens, unit)), prompt_tokens: t.prompt_tokens, tok_s: t.prefill_tok_s(), ttft_s: t.ttft_s,
-            idle_seconds: options.idle_seconds, thermal, fabric, mapped_tables, expert_usage, graph });
+        let prompt_sha = crate::text::prompt_sha256(&timed_text.text);
+        let mut attempts = Vec::new();
+        for attempt in 0..=policy.dirty_retries {
+            purge().with_context(|| format!("{length}-token prefill purge before the timed request"))?;
+            let mark = client.thermal_mark();
+            let fabric_mark = client.fabric_mark();
+            let counters = phase_counters(client);
+            let psi_before = psi_sampler();
+            let wall_start = std::time::Instant::now();
+            // Retries re-send the exact same cold prompt without advancing the nonce sequence.
+            let chat = client.chat(plain(client, &timed_text.text, 1),
+                Some(cuteafd_api::openai::probe::ProbeSpec { cold: true, ..Default::default() }))
+                .with_context(|| format!("{length}-token prefill"))?;
+            let wall_s = wall_start.elapsed().as_secs_f64();
+            let psi_after = psi_sampler();
+            let after = phase_counters(client);
+            let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
+            let expert_usage = expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref());
+            let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
+            let thermal = client.thermal_since(mark);
+            let fabric = client.fabric_since(fabric_mark, &format!("prefill/{length}"), true).map(|p| serde_json::json!(p));
+            let t = chat.timing;
+            anyhow::ensure!(t.cached_tokens == 0, "{length}-token cold prefill reused {} cached tokens", t.cached_tokens);
+            crate::prefill::validate(timed_text.tokens, t.prompt_tokens)?;
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let dirty = window_health.dirty;
+            if dirty && attempt < policy.dirty_retries {
+                eprintln!(
+                    "sweep prefill {length} attempt {attempt} dirty ({}; psi={:?}, captures={:?}); retrying ({}/{})",
+                    window_health.dirty_reasons.join(", "),
+                    window_health.effective_cpu_psi_pct,
+                    window_health.graph_captures_delta,
+                    attempt + 1, policy.dirty_retries,
+                );
+            }
+            attempts.push(PrefillAttempt {
+                attempt,
+                prompt_tokens: t.prompt_tokens,
+                tok_s: t.prefill_tok_s(),
+                ttft_s: t.ttft_s,
+                prompt_sha256: Some(prompt_sha.clone()),
+                thermal,
+                fabric,
+                mapped_tables,
+                expert_usage,
+                graph,
+                window_health,
+            });
+            if !dirty {
+                break;
+            }
+        }
+        let (selected_idx, contaminated) = select_health_index(attempts.iter().map(|a| &a.window_health), policy);
+        let selected = &attempts[selected_idx];
+        points.push(PrefillPoint {
+            length,
+            label: (length == tail).then(|| "8K w/tail".into()),
+            shape: Some(crate::prefill::shape(selected.prompt_tokens, unit)),
+            prompt_tokens: selected.prompt_tokens,
+            tok_s: selected.tok_s,
+            ttft_s: selected.ttft_s,
+            idle_seconds: options.idle_seconds,
+            thermal: selected.thermal.clone(),
+            fabric: selected.fabric.clone(),
+            mapped_tables: selected.mapped_tables.clone(),
+            expert_usage: selected.expert_usage.clone(),
+            graph: selected.graph.clone(),
+            prompt_sha256: selected.prompt_sha256.clone(),
+            window_health: Some(selected.window_health.clone()),
+            contaminated,
+            selected_attempt: Some(selected.attempt),
+            attempts,
+        });
     }
     Ok(points)
 }
@@ -520,7 +1302,7 @@ pub fn run_windowed(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     on_timed: OnTimed) -> Result<Sweep> {
     run_configured(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths,
-        prefill_options, fabric, tokens, on_timed, None, &Default::default())
+        prefill_options, fabric, tokens, on_timed, None, &Default::default(), &WindowPolicy::default())
 }
 
 /// Ordinary sweep plus separate sustained points, configured like the server panel.
@@ -529,8 +1311,18 @@ pub fn run_windowed(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize
 pub fn run_concurrency_windowed(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     on_timed: OnTimed, options: &crate::sustained::Options) -> Result<Sweep> {
+    run_concurrency_windowed_with_policy(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths,
+        prefill_options, fabric, tokens, on_timed, options, &WindowPolicy::default())
+}
+
+/// [`run_concurrency_windowed`] with an explicit [`WindowPolicy`] (PSI/capture dirty thresholds,
+/// bounded retries, and per-level repeats).
+#[allow(clippy::too_many_arguments)]
+pub fn run_concurrency_windowed_with_policy(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
+    post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
+    on_timed: OnTimed, options: &crate::sustained::Options, policy: &WindowPolicy) -> Result<Sweep> {
     run_configured(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths,
-        prefill_options, fabric, tokens, on_timed, None, options)
+        prefill_options, fabric, tokens, on_timed, None, options, policy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -555,18 +1347,25 @@ pub fn run_verify_windowed(url: &str, api_key: Option<&str>, options: &crate::sw
 #[allow(clippy::too_many_arguments)]
 pub fn run_c1_windowed(url: &str, api_key: Option<&str>, pass: u32, options: &C1Options,
     fabric: bool, tokens: u64, on_timed: OnTimed) -> Result<Sweep> {
+    run_c1_windowed_with_policy(url, api_key, pass, options, fabric, tokens, on_timed, &WindowPolicy::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_c1_windowed_with_policy(url: &str, api_key: Option<&str>, pass: u32, options: &C1Options,
+    fabric: bool, tokens: u64, on_timed: OnTimed, policy: &WindowPolicy) -> Result<Sweep> {
     options.validate()?;
     run_configured(url, api_key, pass, &[1], false, false, &[], &PrefillOptions::default(),
-        fabric, tokens, on_timed, Some(options), &Default::default())
+        fabric, tokens, on_timed, Some(options), &Default::default(), policy)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
-    mut on_timed: OnTimed, c1: Option<&C1Options>, concurrency: &crate::sustained::Options) -> Result<Sweep> {
+    mut on_timed: OnTimed, c1: Option<&C1Options>, concurrency: &crate::sustained::Options, policy: &WindowPolicy) -> Result<Sweep> {
     if tokens > MAX_TOKENS {
         bail!("sweep tokens must be {OMIT_TOKENS} (omit max_tokens) or 1..={MAX_TOKENS}, got {tokens}");
     }
+    policy.validate()?;
     prefill_options.idle_duration()?;
     check_scope(pass, levels)?;
     if post_load_repeat && !(post_load_c1 && levels.contains(&1)) {
@@ -577,12 +1376,15 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     let _subscription = client.fabric_subscription();
     let record = client.discover().context("sweep: /v1/models")?;
     let prelude = client.warm_prelude(if tokens == 0 { TOKENS } else { tokens })?;
+    let mut psi_sampler = default_psi_sampler(url);
     let mut sweep = Sweep { prompt_content: Some(crate::text::PROMPT_CONTENT.into()),
-        decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), prelude: Some(prelude), ..Sweep::default() };
+        decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), prelude: Some(prelude),
+        window_policy: (*policy != WindowPolicy::default()).then(|| policy.clone()), ..Sweep::default() };
     if !prefill_lengths.is_empty() {
         let max_context = record["max_context_tokens"].as_u64().unwrap_or(8192);
         let mark = client.thermal_mark();
-        sweep.prefill = prefill(&client, prefill_lengths, max_context, prefill_options, &mut on_timed, &mut sweep.skipped_prefill)?;
+        sweep.prefill = prefill_with_policy(&client, prefill_lengths, max_context, prefill_options,
+            &mut on_timed, &mut sweep.skipped_prefill, policy, &mut *psi_sampler)?;
         if let Some(window) = client.thermal_since(mark) { sweep.thermal.insert("prefill".into(), window); }
     }
     let mark = client.thermal_mark();
@@ -590,26 +1392,28 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     if let Some(options) = c1 {
         for &context in &options.contexts {
             for &seed in &options.seeds {
-                sweep.points.push(measure(&client, pass, 1, "c1_context", None, tokens, &mut on_timed,
-                    Some((context, seed)))?.0);
+                sweep.points.push(measure_with_policy(&client, pass, 1, "c1_context", None, tokens, &mut on_timed,
+                    Some((context, seed)), policy, &mut *psi_sampler)?.0);
             }
         }
     }
     for &c in levels.iter().filter(|_| c1.is_none()) {
-        let (point, prompts) = measure(&client, pass, c, "levels", None, tokens, &mut on_timed, None)?;
+        let (point, prompts) = measure_with_policy(&client, pass, c, "levels", None, tokens, &mut on_timed,
+            None, policy, &mut *psi_sampler)?;
         if c == 1 && post_load_repeat { c1_prompts = Some(prompts); }
         sweep.points.push(point);
     }
     if post_load_c1 {
         let (phase, repeat) = if post_load_repeat { ("post_load_repeat", c1_prompts.as_ref()) } else { ("post_load", None) };
-        sweep.points.push(measure(&client, pass, 1, phase, repeat, tokens, &mut on_timed, None)?.0);
+        sweep.points.push(measure_with_policy(&client, pass, 1, phase, repeat, tokens, &mut on_timed,
+            None, policy, &mut *psi_sampler)?.0);
     }
     // Preserve the closed points' nonce sequence and post-load state by running
     // all sustained points afterward, not between existing measurements.
     if concurrency.sustained {
         for &c in levels.iter().filter(|_| c1.is_none()) {
             client.check()?;
-            sweep.points.push(sustained_point(&client, c, concurrency, tokens)?);
+            sweep.points.push(sustained_point(&client, c, concurrency, tokens, policy, &mut *psi_sampler)?);
         }
     }
     // A configured sustained sweep that measured no sustained point must fail
@@ -920,7 +1724,8 @@ mod tests {
         // One worker over a pool of four: fill is request 0 until it completes,
         // steady state runs to request 3's send, drain is request 3 itself.
         let options = crate::sustained::Options { sustained: true, multiplier: 4 };
-        let point = sustained_point(&client, 1, &options, 8).unwrap();
+        let mut psi = || CpuPsiReading::default();
+        let point = sustained_point(&client, 1, &options, 8, &WindowPolicy::default(), &mut psi).unwrap();
         done.store(true, Ordering::Relaxed);
         server.join().unwrap();
         let chats = chats.lock().unwrap().clone();
@@ -1175,5 +1980,506 @@ mod tests {
         let round: Sweep = serde_json::from_value(serde_json::to_value(&sweep).unwrap()).unwrap();
         assert_eq!(round, sweep);
         assert!(serde_json::to_value(&single).unwrap().get("passes").is_none(), "single-pass sweep.json is unchanged");
+    }
+
+    #[test]
+    fn psi_delta_and_dirty_predicate_exact_semantics() {
+        let root = std::env::temp_dir().join(format!("sweep-psi-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("proc/pressure")).unwrap();
+        std::fs::write(root.join("proc/pressure/cpu"),
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=1000000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n").unwrap();
+        let before = read_cpu_psi_from_root(&root);
+        assert_eq!(before, CpuPsiReading { total_us: Some(1_000_000), avg10: Some(1.25) });
+        std::fs::write(root.join("proc/pressure/cpu"),
+            "some avg10=2.50 avg60=0.50 avg300=0.10 total=1100000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n").unwrap();
+        let after_boundary = read_cpu_psi_from_root(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let policy = WindowPolicy::default();
+        let clean_graph = serde_json::json!({"available": true, "captures": 20, "zero_captures": false,
+            "devices": [{"device": 0, "totals": {"captures": 20}}]});
+        // Exactly 100_000 us / 2.0 s = 5.0% and captures == 20: strict `>` means clean.
+        let boundary = evaluate_window_health(before, after_boundary, 2.0, None, Some(&clean_graph), &policy);
+        assert_eq!(boundary.cpu_psi_total_delta_us, Some(100_000));
+        assert!((boundary.window_cpu_psi_pct.unwrap() - 5.0).abs() < 1e-9);
+        assert_eq!(boundary.cpu_psi_avg10, Some(2.50));
+        assert_eq!(boundary.graph_captures_delta, Some(20));
+        assert!(!boundary.dirty && boundary.dirty_reasons.is_empty(), "{boundary:?}");
+
+        // 125_000 us / 2.0 s = 6.25% (> 5.0%) AND captures = 21 (> 20): both reasons recorded.
+        let after_dirty = CpuPsiReading { total_us: Some(1_125_000), avg10: Some(3.0) };
+        let dirty_graph = serde_json::json!({"available": true, "captures": 10,
+            "devices": [{"device": 0, "totals": {"captures": 11}}, {"device": 1, "totals": {"captures": 10}}]});
+        let both = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &policy);
+        assert!((both.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
+        assert_eq!(both.graph_captures_delta, Some(21));
+        assert!(both.dirty);
+        assert_eq!(both.dirty_reasons, vec!["cpu_psi>5.0%", "graph_captures>20"]);
+
+        // Disabled thresholds (`None`) never mark dirty, while raw metrics stay recorded.
+        let disabled = WindowPolicy { cpu_psi_max_pct: None, captures_max: None, dirty_retries: 0, level_repeats: 1 };
+        let off = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &disabled);
+        assert!(!off.dirty && off.dirty_reasons.is_empty());
+        assert!((off.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
+        assert_eq!(off.graph_captures_delta, Some(21));
+
+        // Counter reset (after < before) yields None window_cpu_psi_pct rather than wraparound;
+        // unavailable graph yields None rather than 0.
+        let reset = CpuPsiReading { total_us: Some(500_000), avg10: Some(1.0) };
+        let unavail_graph = serde_json::json!({"available": false, "reason": "no start sample"});
+        let unknown = evaluate_window_health(before, reset, 2.0, None, Some(&unavail_graph), &policy);
+        assert_eq!(unknown.cpu_psi_total_delta_us, None);
+        assert_eq!(unknown.window_cpu_psi_pct, None);
+        assert_eq!(unknown.effective_cpu_psi_pct, Some(1.25)); // falls back to avg10
+        assert_eq!(unknown.graph_captures_delta, None);
+        assert!(!unknown.dirty);
+
+        // Zero-tolerance captures threshold (`Some(0)`): 1 capture is dirty, 0 is clean.
+        let strict_cap = WindowPolicy { captures_max: Some(0), ..WindowPolicy::default() };
+        let one_cap = serde_json::json!({"available": true, "captures": 1, "devices": []});
+        let strict = evaluate_window_health(before, before, 1.0, None, Some(&one_cap), &strict_cap);
+        assert!(strict.dirty && strict.dirty_reasons == vec!["graph_captures>0"]);
+    }
+
+    #[test]
+    fn window_policy_serde_preserves_explicit_null_and_validates() {
+        let disabled = WindowPolicy { cpu_psi_max_pct: None, captures_max: None, dirty_retries: 2, level_repeats: 3 };
+        let encoded = serde_json::to_value(&disabled).unwrap();
+        assert!(encoded.get("cpu_psi_max_pct").unwrap().is_null());
+        assert!(encoded.get("captures_max").unwrap().is_null());
+        let decoded: WindowPolicy = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, disabled);
+        // Empty JSON object deserializes to default policy (5.0%, 20 captures, 0 retries, 1 repeat).
+        let empty: WindowPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, WindowPolicy::default());
+        disabled.validate().unwrap();
+        for bad in [
+            WindowPolicy { cpu_psi_max_pct: Some(-0.1), ..WindowPolicy::default() },
+            WindowPolicy { cpu_psi_max_pct: Some(100.1), ..WindowPolicy::default() },
+            WindowPolicy { cpu_psi_max_pct: Some(f64::NAN), ..WindowPolicy::default() },
+            WindowPolicy { dirty_retries: MAX_DIRTY_WINDOW_RETRIES + 1, ..WindowPolicy::default() },
+            WindowPolicy { level_repeats: 0, ..WindowPolicy::default() },
+            WindowPolicy { level_repeats: MAX_LEVEL_REPEATS + 1, ..WindowPolicy::default() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(is_loopback_url("http://127.0.0.1:8000"));
+        assert!(is_loopback_url("http://localhost:8000/v1"));
+        assert!(is_loopback_url("http://[::1]:8000"));
+        assert!(!is_loopback_url("http://10.55.0.1:8000"));
+    }
+
+    /// Spawn a minimal local mock server that records every `/v1/chat/completions` prompt body,
+    /// varies per-wave sleep duration (to control `aggregate_tok_s`), and increments `/v1/stats`
+    /// `graph_captures` according to a scripted schedule.
+    fn spawn_scripted_sweep_server(
+        chat_delays_ms: Vec<u64>,
+        stats_captures: Vec<u64>,
+    ) -> (std::net::SocketAddr, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use serde_json::json;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stop, seen) = (done.clone(), prompts.clone());
+        let server = std::thread::spawn(move || {
+            let mut chat_idx = 0usize;
+            let mut stats_idx = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                let mut length = 0;
+                loop {
+                    line.clear(); reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
+                let (status, kind, reply) = match path.as_str() {
+                    "/v1/chat/completions" => {
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                        seen.lock().unwrap().push(prompt);
+                        let delay = chat_delays_ms.get(chat_idx).copied().unwrap_or(5);
+                        chat_idx += 1;
+                        let first = json!({"choices":[{"delta":{"content":"hello "}}]});
+                        let second = json!({"choices":[{"delta":{"content":"world"}, "finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":20, "completion_tokens":11}});
+                        // Write SSE chunks with a controlled decode delay so aggregate_tok_s is deterministic.
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        socket.write_all(header.as_bytes()).unwrap();
+                        let c1 = format!("data: {first}\n\n");
+                        write!(socket, "{:x}\r\n{c1}\r\n", c1.len()).unwrap();
+                        socket.flush().unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        let c2 = format!("data: {second}\n\ndata: [DONE]\n\n");
+                        write!(socket, "{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len()).unwrap();
+                        socket.flush().unwrap();
+                        continue;
+                    }
+                    "/v1/stats" => {
+                        let caps = stats_captures.get(stats_idx).copied()
+                            .unwrap_or_else(|| stats_captures.last().copied().unwrap_or(0));
+                        stats_idx += 1;
+                        let body = json!({
+                            "graph_captures": caps,
+                            "graph_capture_sites": [],
+                            "graph_cache": [{"device": 0, "cycles": {"decode": {"captures": caps}},
+                                "update_sites": {}, "epochs": {"completed": [1], "boundary_drains": 0,
+                                "boundary_wait_us": 0, "event_pending_cycles": 0}, "charged": 0}],
+                            "graph_missing_variants": []
+                        });
+                        ("200 OK", "application/json", body.to_string())
+                    }
+                    "/v1/thermal" => ("200 OK", "application/json", json!({"available": false}).to_string()),
+                    _ => ("404 Not Found", "application/json", "{}".into()),
+                };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()).unwrap();
+            }
+        });
+        (address, done, prompts, server)
+    }
+
+    #[test]
+    fn bounded_retry_stops_on_first_clean_and_preserves_identical_prompt_and_output_hashes() {
+        use std::sync::atomic::Ordering;
+        // 1 warm chat + 2 timed chats (attempt 0 dirty by captures=25, attempt 1 clean captures=0).
+        // Retries cap is 3, so attempt 2 must NOT run.
+        let (addr, done, prompts, server) = spawn_scripted_sweep_server(
+            vec![2, 10, 10],
+            vec![0, 25, 25, 25], // attempt 0 delta=25 (>20 dirty), attempt 1 delta=0 (clean)
+        );
+        let client = Client::new(&format!("http://{addr}"), None, Default::default());
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 3, level_repeats: 1 };
+        let mut psi_calls = 0usize;
+        let mut psi = || {
+            psi_calls += 1;
+            CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) } // 0% PSI delta
+        };
+        let mut hook: OnTimed = None;
+        let (point, _) = measure_with_policy(&client, 1, 1, "levels", None, 8, &mut hook, None, &policy, &mut psi).unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3, "1 warm + 2 timed attempts (early stop after clean attempt 1)");
+        assert_ne!(sent[0], sent[1], "warm and timed prompts are distinct");
+        assert_eq!(sent[1], sent[2], "retry attempt 1 re-sent the exact same timed prompt as attempt 0");
+        assert_eq!(point.attempts.len(), 2);
+        assert!(point.attempts[0].window_health.dirty);
+        assert_eq!(point.attempts[0].window_health.dirty_reasons, vec!["graph_captures>20"]);
+        assert!(!point.attempts[1].window_health.dirty);
+        assert_eq!(point.selected_attempt, Some(1));
+        assert!(!point.contaminated);
+        assert_eq!(point.prompt_sha256, point.attempts[0].prompt_sha256);
+        assert_eq!(point.prompt_sha256, point.attempts[1].prompt_sha256);
+        assert_eq!(point.output_sha256, point.attempts[0].output_sha256);
+        assert_eq!(point.output_sha256, point.attempts[1].output_sha256);
+        assert_eq!(psi_calls, 4);
+    }
+
+    #[test]
+    fn bounded_retry_caps_at_n_and_flags_contaminated_picking_least_contaminated() {
+        use std::sync::atomic::Ordering;
+        // 1 warm + 3 timed attempts (dirty_retries = 2 -> 1 + 2 = 3 attempts), ALL dirty by CPU PSI:
+        // attempt 0: 500_000 us delta (huge PSI) + captures=30 (2 reasons)
+        // attempt 1: 150_000 us delta (lower PSI) + captures=0 (1 reason) -> LEAST contaminated!
+        // attempt 2: 400_000 us delta (higher PSI) + captures=0 (1 reason)
+        let (addr, done, prompts, server) = spawn_scripted_sweep_server(
+            vec![2, 10, 10, 10],
+            vec![0, 30, 30, 30, 30, 30],
+        );
+        let client = Client::new(&format!("http://{addr}"), None, Default::default());
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+        let readings = vec![
+            CpuPsiReading { total_us: Some(1_000_000), avg10: Some(15.0) },
+            CpuPsiReading { total_us: Some(1_500_000), avg10: Some(15.0) },
+            CpuPsiReading { total_us: Some(2_000_000), avg10: Some(8.0) },
+            CpuPsiReading { total_us: Some(2_050_000), avg10: Some(8.0) },
+            CpuPsiReading { total_us: Some(3_000_000), avg10: Some(12.0) },
+            CpuPsiReading { total_us: Some(3_400_000), avg10: Some(12.0) },
+        ];
+        let mut idx = 0usize;
+        let mut psi = || { let r = readings[idx]; idx += 1; r };
+        let mut hook: OnTimed = None;
+        let (point, _) = measure_with_policy(&client, 1, 1, "levels", None, 8, &mut hook, None, &policy, &mut psi).unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4, "1 warm + 3 attempts (1 + 2 retries)");
+        assert_eq!(sent[1], sent[2]);
+        assert_eq!(sent[1], sent[3]);
+        assert_eq!(point.attempts.len(), 3);
+        assert!(point.attempts.iter().all(|a| a.window_health.dirty));
+        assert!(point.contaminated, "all attempts dirty must flag contaminated=true");
+        assert_eq!(point.selected_attempt, Some(1), "attempt 1 had 1 dirty reason and lowest PSI");
+        assert_eq!(point.window_health.as_ref().unwrap(), &point.attempts[1].window_health);
+    }
+
+    #[test]
+    fn level_repeats_odd_and_even_median_clean_vs_mixed_and_all_dirty() {
+        let make_win = |idx: u32, tok_s: f64, dirty: bool, psi: f64, prompt: &str, out: &str| LevelWindow {
+            window: idx + 1,
+            aggregate_tok_s: tok_s,
+            per_request_tok_s: tok_s,
+            ttft_s: 0.1 * (idx as f64 + 1.0),
+            prompt_sha256: Some(prompt.into()),
+            output_sha256: Some(out.into()),
+            window_health: WindowHealth {
+                effective_cpu_psi_pct: Some(psi),
+                dirty,
+                dirty_reasons: if dirty { vec!["cpu_psi>5.0%".into()] } else { vec![] },
+                ..WindowHealth::default()
+            },
+            contaminated: dirty,
+            selected_attempt: 0,
+            attempts: vec![WindowAttempt {
+                attempt: 0,
+                aggregate_tok_s: tok_s,
+                prompt_sha256: Some(prompt.into()),
+                output_sha256: Some(out.into()),
+                window_health: WindowHealth { effective_cpu_psi_pct: Some(psi), dirty, ..WindowHealth::default() },
+                ..WindowAttempt::default()
+            }],
+            ..LevelWindow::default()
+        };
+
+        // Odd K=3, all clean: median of [100, 120, 110] == 110.
+        let odd = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 100.0, false, 1.0, "p0", "o0"),
+            make_win(1, 120.0, false, 1.0, "p1", "o1"),
+            make_win(2, 110.0, false, 1.0, "p2", "o2"),
+        ]);
+        assert_eq!(odd.aggregate_tok_s, 110.0);
+        assert!(!odd.contaminated);
+        assert_eq!(odd.level_repeats, Some(3));
+        let s = odd.level_summary.as_ref().unwrap();
+        assert_eq!((s.total_windows, s.clean_windows, s.dirty_windows, s.selected_window), (3, 3, 0, 2));
+        assert_eq!(odd.windows.len(), 3);
+
+        // Even K=4, all clean: median of [100, 140, 110, 130] == (110 + 130) / 2 == 120.
+        let even = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 100.0, false, 1.0, "p0", "o0"),
+            make_win(1, 140.0, false, 1.0, "p1", "o1"),
+            make_win(2, 110.0, false, 1.0, "p2", "o2"),
+            make_win(3, 130.0, false, 1.0, "p3", "o3"),
+        ]);
+        assert_eq!(even.aggregate_tok_s, 120.0);
+        assert!(!even.contaminated);
+        assert_eq!(even.level_summary.as_ref().unwrap().used_windows, vec![0, 1, 2, 3]);
+
+        // Mixed K=3 (1 dirty at 60, 2 clean at 100 and 120): median uses clean only -> (100+120)/2 = 110,
+        // and dirty_windows == 1 is preserved in level_summary + windows (zero silent hiding).
+        let mixed = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 60.0, true, 18.0, "p0", "o0"),
+            make_win(1, 100.0, false, 1.0, "p1", "o1"),
+            make_win(2, 120.0, false, 1.5, "p2", "o2"),
+        ]);
+        assert_eq!(mixed.aggregate_tok_s, 110.0);
+        assert!(!mixed.contaminated);
+        let ms = mixed.level_summary.as_ref().unwrap();
+        assert_eq!((ms.total_windows, ms.clean_windows, ms.dirty_windows), (3, 2, 1));
+        assert_eq!(ms.used_windows, vec![1, 2]);
+        assert!(mixed.windows[0].contaminated);
+
+        // All K=3 dirty: contaminated=true, median across all 3 = 80.
+        let all_dirty = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 70.0, true, 18.0, "p0", "o0"),
+            make_win(1, 90.0, true, 12.0, "p1", "o1"),
+            make_win(2, 80.0, true, 15.0, "p2", "o2"),
+        ]);
+        assert_eq!(all_dirty.aggregate_tok_s, 80.0);
+        assert!(all_dirty.contaminated);
+        assert_eq!(all_dirty.level_summary.as_ref().unwrap().clean_windows, 0);
+        assert_eq!(all_dirty.level_summary.as_ref().unwrap().dirty_windows, 3);
+
+        // Deterministic repeat scopes: r=0 matches legacy scope, r=1,2 are distinct and stable across arms.
+        assert_eq!(repeat_scope("sweep/p1/levels", 0), "sweep/p1/levels");
+        assert_eq!(repeat_scope("sweep/p1/levels", 1), "sweep/p1/levels/r1");
+        assert_eq!(repeat_scope("sweep/p1/levels", 2), "sweep/p1/levels/r2");
+        let p0 = Prompts::fixed(&repeat_scope("sweep/p1/levels", 0), 4);
+        let p1 = Prompts::fixed(&repeat_scope("sweep/p1/levels", 1), 4);
+        assert_eq!(p0, Prompts::fixed("sweep/p1/levels", 4));
+        assert_ne!(p0.timed, p1.timed);
+        // Order-sensitive prompt_sha256 & output_sha256 match across arms even when median picks different repeat.
+        let arm_a = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 100.0, false, 1.0, "p0", "o0"),
+            make_win(1, 110.0, false, 1.0, "p1", "o1"),
+            make_win(2, 120.0, false, 1.0, "p2", "o2"),
+        ]);
+        let arm_b = aggregate_level_point(4, "levels", None, vec![
+            make_win(0, 120.0, false, 1.0, "p0", "o0"),
+            make_win(1, 130.0, false, 1.0, "p1", "o1"),
+            make_win(2, 125.0, false, 1.0, "p2", "o2"),
+        ]);
+        assert_eq!(arm_a.level_summary.as_ref().unwrap().selected_window, 1);
+        assert_eq!(arm_b.level_summary.as_ref().unwrap().selected_window, 2);
+        assert_eq!(arm_a.prompt_sha256, arm_b.prompt_sha256, "K-repeat prompt identity is arm-invariant");
+        assert_eq!(arm_a.output_sha256, arm_b.output_sha256, "K-repeat output identity matches when all K outputs match");
+    }
+
+    #[test]
+    fn measure_k_repeats_with_arm_asymmetric_retry_preserves_matched_identities() {
+        use std::sync::atomic::Ordering;
+        // Arm A: K=3, repeat 0 clean (delta 0), repeat 1 attempt 0 dirty (delta 25) -> retry clean (delta 0), repeat 2 clean (delta 0).
+        // Stats calls: 2 per timed attempt -> 8 stats calls for 4 attempts.
+        let (addr_a, done_a, prompts_a, server_a) = spawn_scripted_sweep_server(
+            vec![2, 10, 20, 15, 12], // warm, r0a0, r1a0(dirty), r1a1(clean), r2a0
+            vec![0, 0, 0, 25, 25, 25, 25, 25],
+        );
+        let client_a = Client::new(&format!("http://{addr_a}"), None, Default::default());
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 3 };
+        let mut psi_clean = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+        let mut hook_a: OnTimed = None;
+        let (pt_a, _) = measure_with_policy(&client_a, 1, 1, "levels", None, 8, &mut hook_a, None, &policy, &mut psi_clean).unwrap();
+        done_a.store(true, Ordering::Relaxed);
+        server_a.join().unwrap();
+
+        // Arm B: K=3, all 3 repeats clean on attempt 0 (0 retries).
+        let (addr_b, done_b, prompts_b, server_b) = spawn_scripted_sweep_server(
+            vec![2, 12, 10, 15], // warm, r0a0, r1a0, r2a0
+            vec![0, 0, 0, 0, 0, 0],
+        );
+        let client_b = Client::new(&format!("http://{addr_b}"), None, Default::default());
+        let mut hook_b: OnTimed = None;
+        let (pt_b, _) = measure_with_policy(&client_b, 1, 1, "levels", None, 8, &mut hook_b, None, &policy, &mut psi_clean).unwrap();
+        done_b.store(true, Ordering::Relaxed);
+        server_b.join().unwrap();
+
+        let sent_a = prompts_a.lock().unwrap().clone();
+        let sent_b = prompts_b.lock().unwrap().clone();
+        assert_eq!(sent_a.len(), 5, "Arm A: 1 warm + r0a0 + r1a0 + r1a1 + r2a0");
+        assert_eq!(sent_b.len(), 4, "Arm B: 1 warm + r0a0 + r1a0 + r2a0");
+        // Arm A's retry on r1 re-sent the exact same prompt as r1a0 and Arm B's r1a0!
+        assert_eq!(sent_a[0], sent_b[0], "same warm prompt");
+        assert_eq!(sent_a[1], sent_b[1], "same r0 prompt");
+        assert_eq!(sent_a[2], sent_a[3], "Arm A r1 retry reused exact r1 prompt");
+        assert_eq!(sent_a[2], sent_b[2], "Arm A r1 matches Arm B r1");
+        assert_eq!(sent_a[4], sent_b[3], "same r2 prompt");
+
+        assert_eq!(pt_a.windows.len(), 3);
+        assert_eq!(pt_a.windows[1].attempts.len(), 2);
+        assert_eq!(pt_a.windows[1].selected_attempt, 1);
+        assert_eq!(pt_a.level_summary.as_ref().unwrap().total_attempts, 4);
+        assert_eq!(pt_b.level_summary.as_ref().unwrap().total_attempts, 3);
+        assert!(!pt_a.contaminated && !pt_b.contaminated);
+        assert_eq!(pt_a.prompt_sha256, pt_b.prompt_sha256, "asymmetric dirty retry preserves matched prompt_sha256");
+        assert_eq!(pt_a.output_sha256, pt_b.output_sha256, "asymmetric dirty retry preserves matched output_sha256");
+        for r in 0..3 {
+            assert_eq!(pt_a.windows[r].prompt_sha256, pt_b.windows[r].prompt_sha256);
+            assert_eq!(pt_a.windows[r].output_sha256, pt_b.windows[r].output_sha256);
+        }
+    }
+
+    #[test]
+    fn prefill_dirty_retry_reuses_same_cold_prompt_and_purges_before_each_attempt() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use serde_json::json;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stop, seen_probes) = (done.clone(), probes.clone());
+        let server = std::thread::spawn(move || {
+            let stats_caps = [0u64, 25, 25, 25];
+            let mut stats_idx = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                let mut length = 0;
+                loop {
+                    line.clear(); reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
+                let body: Value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+                let chat_body = if path == "/v1/bench/probe" { &body["body"] } else { &body };
+                let count = || 17 + chat_body["messages"][0]["content"].as_str().unwrap().chars().count() as u64 / 3;
+                let (kind, reply) = match path.as_str() {
+                    "/v1/bench/count_tokens" => ("application/json", json!({"input_tokens": count(), "exact_token_count": true}).to_string()),
+                    "/v1/bench/status" => ("application/json", json!({"settings":[{"name":"prefill-units", "value":"256", "source":"resolved"}]}).to_string()),
+                    "/v1/chat/completions" => {
+                        let event = json!({"choices":[{"delta":{"content":"OK"}, "finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":count(), "completion_tokens":1}});
+                        ("text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
+                    }
+                    "/v1/bench/probe" => {
+                        assert_eq!(body["spec"]["cold"], true);
+                        seen_probes.lock().unwrap().push(chat_body["messages"][0]["content"].as_str().unwrap().to_string());
+                        let chat = crate::client::Chat { timing: crate::report::StreamTiming {
+                            prompt_tokens: count(), completion_tokens: 1, ttft_s: 0.2, ..Default::default()
+                        }, ..Default::default() };
+                        ("application/json", serde_json::to_string(&chat).unwrap())
+                    }
+                    "/v1/stats" => {
+                        let caps = stats_caps.get(stats_idx).copied().unwrap_or(25);
+                        stats_idx += 1;
+                        ("application/json", json!({"graph_captures": caps, "graph_capture_sites": [], "graph_cache": [], "graph_missing_variants": []}).to_string())
+                    }
+                    "/v1/thermal" => ("application/json", json!({"available": false}).to_string()),
+                    _ => panic!("unexpected {path}"),
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let client = Client::new(&format!("http://{addr}"), None, Default::default());
+        let purges = std::cell::Cell::new(0u32);
+        let purge_fn = || -> Result<()> { purges.set(purges.get() + 1); Ok(()) };
+        let options = PrefillOptions { repeat: false, idle_seconds: 0.0, purge: Some(&purge_fn) };
+        let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+        let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+        let mut hook: OnTimed = None;
+        let mut skipped = Vec::new();
+        let pts = prefill_with_policy(&client, &[512], 4096, &options, &mut hook, &mut skipped, &policy, &mut psi).unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        let sent = probes.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "attempt 0 dirty (captures=25), attempt 1 clean (captures=0)");
+        assert_eq!(sent[0], sent[1], "prefill retry re-sent exact same cold prompt");
+        assert_eq!(purges.get(), 3, "purge before warm-up, before attempt 0, and before attempt 1");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].attempts.len(), 2);
+        assert_eq!(pts[0].selected_attempt, Some(1));
+        assert!(!pts[0].contaminated);
+        assert_eq!(pts[0].prompt_sha256, pts[0].attempts[0].prompt_sha256);
+        assert_eq!(pts[0].prompt_sha256, pts[0].attempts[1].prompt_sha256);
     }
 }

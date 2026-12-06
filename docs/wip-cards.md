@@ -179,6 +179,31 @@ and arms for cleanup. Source worktrees are retained for inspection.
   `run_timeout_s` bounds each pass. A runner that records fewer passes than
   asked fails the row as `measurement`. This is a bench option, not a serving
   key.
+- Per-window contamination detection, bounded retries and per-level repeats
+  (`--window-cpu-psi-max`, `--window-captures-max`, `--dirty-window-retries`,
+  `--level-repeats`): every timed decode and prefill sweep window records exact
+  coordinator-host CPU PSI (`/proc/pressure/cpu` `some total=` microsecond delta
+  over wall duration, plus boundary `avg10` context) and graph-capture count
+  deltas (`graph_captures_delta`). A window is classified `dirty` with explicit
+  structured `dirty_reasons` when its CPU PSI exceeds `--window-cpu-psi-max`
+  (default `5.0`%, `none`/`off` disables) or its graph-capture delta exceeds
+  `--window-captures-max` (default `20`, `0` requires zero captures, `none`/`off`
+  disables). Dirty windows automatically re-measure immediately (never sleeping
+  or waiting for quiet host windows) up to `--dirty-window-retries` additional
+  times (default `2` for `--levels`/`--prefill-lengths`; `0` disables retries
+  and leaves older smoke binaries usable when thresholds and repeats are default),
+  stopping early on the first clean attempt. Every retry re-sends the exact same
+  deterministic prompts (preserving `prompt_sha256`, `output_sha256`, and matched
+  A/B `CUTEAFD_BENCH_NONCE_SEED` prompt-token hash verification across arms even
+  when only one arm retried). If all `1 + N` attempts remain dirty, the
+  least-contaminated attempt is retained and marked `contaminated: true` with
+  every raw attempt preserved in `sweep.json` and `summary.json`. Optional
+  `--level-repeats K` (default `1`, `1..=11`, requires `--levels`) measures `K`
+  deterministic timed windows per concurrency level per pass and aggregates by
+  statistical median across clean windows (or all windows flagged `contaminated`
+  if all `K` remained dirty), reporting clean/dirty counts, retries, and any
+  matched-arm output-text differences in `summary.md`. These are bench options,
+  not serving keys.
 - `--prefill-idle-seconds N` waits after each ordinary prefill warm-up before
   the timed request (default 0). Each prefill point records `idle_seconds` in
   `sweep.json`; the wait is outside TTFT and the timed thermal window.

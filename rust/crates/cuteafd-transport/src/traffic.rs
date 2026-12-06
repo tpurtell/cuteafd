@@ -55,6 +55,9 @@ pub struct EngineSample {
 pub struct HostLoad {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_some_avg10: Option<f64>,
+    /// Cumulative CPU "some" stall microseconds from `/proc/pressure/cpu` (`some ... total=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_some_total_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_some_avg10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,10 +70,17 @@ pub struct HostLoad {
 }
 
 /// Parse the `some avg10=` value out of a PSI file's first matching line.
-fn psi_some_avg10(text: &str) -> Option<f64> {
+pub fn psi_some_avg10(text: &str) -> Option<f64> {
     text.lines().find(|line| line.trim_start().starts_with("some "))?
         .split_whitespace().find_map(|field| field.strip_prefix("avg10="))?
         .parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Parse the cumulative `some total=` microseconds out of a PSI file's first matching line.
+pub fn psi_some_total_us(text: &str) -> Option<u64> {
+    text.lines().find(|line| line.trim_start().starts_with("some "))?
+        .split_whitespace().find_map(|field| field.strip_prefix("total="))?
+        .parse::<u64>().ok()
 }
 
 fn vmstat_pages(text: &str, prefix: &str) -> Option<u64> {
@@ -92,8 +102,10 @@ pub fn read_host_load(root: &Path) -> HostLoad {
     let read = |relative: &str| std::fs::read_to_string(root.join(relative)).ok();
     let load1 = read("proc/loadavg").and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0);
+    let cpu_psi = read("proc/pressure/cpu");
     let mut load = HostLoad {
-        cpu_some_avg10: read("proc/pressure/cpu").as_deref().and_then(psi_some_avg10),
+        cpu_some_avg10: cpu_psi.as_deref().and_then(psi_some_avg10),
+        cpu_some_total_us: cpu_psi.as_deref().and_then(psi_some_total_us),
         memory_some_avg10: read("proc/pressure/memory").as_deref().and_then(psi_some_avg10),
         load1,
         ..Default::default()
@@ -548,6 +560,7 @@ mod tests {
         std::fs::write(root.join("proc/loadavg"), "0.75 0.50 0.25 1/100 1234\n").unwrap();
         let load = read_host_load(&root);
         assert_eq!(load.cpu_some_avg10, Some(12.5));
+        assert_eq!(load.cpu_some_total_us, Some(99));
         assert_eq!(load.memory_some_avg10, Some(6.25));
         // Every zone suffix and direct/kswapd split is cumulative pages scanned.
         assert_eq!(load.pgscan_kswapd, Some(1750));
