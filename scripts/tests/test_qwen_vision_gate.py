@@ -271,8 +271,12 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     assert "moe_measurement" not in startup and "qwen4_moe_preweight_observation" not in startup
     admission = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/qwen_graphs.rs").read_text()
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
-    assert '(Category::Workspace, "prefill MTP step", mtp_workspace)' in admission
-    assert "inputs.prefill_shape.unwrap().unit_rows, false, 1" in admission
+    assert '(Category::Workspace, "prefill MTP step", workspace("prefill MTP step"))' in admission
+    # The separate MTP workspace is one single-wave prefill step at the unit rows
+    # (engine `self.workspace(self.mtp_prefill_rows(), false, 1)`), under unit prefill only.
+    steps = admission.split("pub fn qwen_admission_step_requests(", 1)[1].split("pub fn qwen_admission(", 1)[0]
+    unit = steps.split("Some(shape) =>", 1)[1].split("None =>", 1)[0]
+    assert 'if inputs.mtp {\n                steps.push(("prefill MTP step", step(shape.unit_rows, 1, false, 0)));' in unit
 
 
 def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
