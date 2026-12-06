@@ -1429,6 +1429,77 @@ impl<'a> Qwen4Engine<'a> {
         for bank in self.graphs.borrow_mut().iter_mut() { bank.cache_cycle(cycle); }
     }
 
+    /// Poll event-backed cycle completion and settle pending boundary observations.
+    pub(super) fn poll_graph_cycles(&self) -> Result<()> {
+        let mut cycles = self.graph_cycles.borrow_mut();
+        if let Some(cycles) = cycles.as_mut() {
+            cycles.poll()?;
+        }
+        Ok(())
+    }
+
+    /// Physical CUDA ordinal of rank 0 (sole attention owner for 1-RTX shapes).
+    pub(super) fn primary_device_id(&self) -> Result<i32> {
+        ensure!(
+            self.gdn_banks.len() == 1,
+            "Qwen4 MoE graph census requires a single attention owner (got {})",
+            self.gdn_banks.len()
+        );
+        Ok(self.gdn_banks[0].device.id)
+    }
+
+    pub(super) fn census_state_buffers(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
+        let mut buffers = self.persistent_state_buffers();
+        for [kv, keys, pools] in self.paged_buffers() {
+            buffers.extend([kv, keys, pools]);
+        }
+        buffers
+    }
+
+    pub(super) fn snapshot_device_buffers(&self, buffers: &[cuteafd_ffi::CuteafdDeviceBuffer]) -> Result<Vec<Vec<u8>>> {
+        self.drain_state()?;
+        buffers.iter().map(|&buffer| {
+            let mut bytes = vec![0; buffer.bytes];
+            let stream = self.rank_streams.iter().find(|s| s.device.id == buffer.device_id)
+                .context("Qwen state stream missing for device")?;
+            stream.copy_d2h(&mut bytes, buffer)?;
+            Ok(bytes)
+        }).collect()
+    }
+
+    pub(super) fn restore_device_buffers(
+        &self,
+        buffers: &[cuteafd_ffi::CuteafdDeviceBuffer],
+        saved: &[Vec<u8>],
+    ) -> Result<()> {
+        self.drain_state()?;
+        for (&buffer, bytes) in buffers.iter().zip(saved) {
+            Device { library: self.library, id: buffer.device_id }.run(|| {
+                self.library.copy_h2d(buffer, bytes)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_graphed_greedy(&self, logits: &DeviceLogits, graphed: &[f32], rows: usize) -> Result<()> {
+        let (ids, statuses) = logits.greedy.context("Qwen graphed greedy selection missing")?;
+        let device = self.library.cuda_get_device()?;
+        let mut selected = vec![0u8; rows * 4];
+        let mut status = vec![0u8; rows * 4];
+        for (ptr, bytes) in [(ids, &mut selected), (statuses, &mut status)] {
+            self.rank_streams[self.active_owner.get()].copy_d2h(bytes, cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: ptr.cast_mut(), bytes: rows * 4, device_id: device, ..Default::default()
+            })?;
+        }
+        ensure!(status.iter().all(|&byte| byte == 0), "Qwen graphed greedy selection/status failed");
+        for (row, id) in selected.chunks_exact(4).enumerate() {
+            let values = &graphed[row * self.cfg.vocab_size..][..self.cfg.vocab_size];
+            let expected = (1..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best });
+            ensure!(u32::from_le_bytes(id.try_into()?) as usize == expected, "Qwen graphed greedy id differs");
+        }
+        Ok(())
+    }
+
     pub fn set_experts(&mut self, experts: Experts<'a>) {
         self.experts = Some(experts);
     }
@@ -1632,25 +1703,6 @@ impl<'a> Qwen4Engine<'a> {
             "Qwen exact-row graph check needs all layers and configured graphs");
         ensure!(tokens.len() >= 69 && self.max_context >= 69 && self.slots >= 10 && self.pages >= 40,
             "Qwen exact-row graph check needs 69 tokens, ten slots and forty pages");
-        let snapshot = |buffers: &[cuteafd_ffi::CuteafdDeviceBuffer]| -> Result<Vec<Vec<u8>>> {
-            self.drain_state()?;
-            buffers.iter().map(|&buffer| {
-                let mut bytes = vec![0; buffer.bytes];
-                let stream = self.rank_streams.iter().find(|s| s.device.id == buffer.device_id)
-                    .context("Qwen state stream missing for device")?;
-                stream.copy_d2h(&mut bytes, buffer)?;
-                Ok(bytes)
-            }).collect()
-        };
-        let restore = |buffers: &[cuteafd_ffi::CuteafdDeviceBuffer], saved: &[Vec<u8>]| -> Result<()> {
-            self.drain_state()?;
-            for (&buffer, bytes) in buffers.iter().zip(saved) {
-                Device { library: self.library, id: buffer.device_id }.run(|| {
-                    self.library.copy_h2d(buffer, bytes)
-                })?;
-            }
-            Ok(())
-        };
         let mut cases: Vec<(usize, usize, usize, bool)> = vec![
             (32, 1, 1, false), (32, 5, 1, false), (32, 9, 1, false),
             (32, 1, 3, true), (32, 1, 5, true), (32, 1, 9, true),
@@ -1663,13 +1715,13 @@ impl<'a> Qwen4Engine<'a> {
             let mut allocator = Allocator::new(self.pages, self.slots, &self.cfg);
             let mut placements: Vec<_> = (0..sequences).map(|_| allocator.admit(prefill + width + 1)).collect::<Result<_>>()?;
             for placement in &mut placements {
-                self.prefill_device(placement, &tokens[..prefill], None, None, 1)?;
+                for chunk in tokens[..prefill].chunks(self.prefill_rows) {
+                    self.prefill_device(placement, chunk, None, None, 1)?;
+                }
             }
             let original = placements.clone();
-            let mut buffers = self.persistent_state_buffers();
-            for [kv, keys, pools] in self.paged_buffers() {
-                buffers.extend([kv, keys, pools]);
-            }
+            let buffers = self.census_state_buffers();
+            let snapshot = |buffers: &[cuteafd_ffi::CuteafdDeviceBuffer]| self.snapshot_device_buffers(buffers);
             let before = snapshot(&buffers)?;
             let input = &tokens[prefill..prefill + width];
             let mut groups: Vec<_> = placements.iter_mut().map(|p| (p, input)).collect();
@@ -1682,7 +1734,7 @@ impl<'a> Qwen4Engine<'a> {
                 .flat_map(|snapshot| snapshot.cycles.values()).map(|counters| counters.hits).sum::<u64>();
             let mut pass1_hits = 0u64;
             for pass in 0..2 {
-                restore(&buffers, &before)?;
+                self.restore_device_buffers(&buffers, &before)?;
                 placements = original.clone();
                 if pass == 1 {
                     pass1_hits = graph_hits();
@@ -1691,21 +1743,7 @@ impl<'a> Qwen4Engine<'a> {
                 let logits = self.verify_device(&mut groups, spec)?.context("Qwen graph check logits")?;
                 let graphed = logits.to_host(self.library)?;
                 let rows = sequences * width;
-                let (ids, statuses) = logits.greedy.context("Qwen graphed greedy selection missing")?;
-                let device = self.library.cuda_get_device()?;
-                let mut selected = vec![0u8; rows * 4];
-                let mut status = vec![0u8; rows * 4];
-                for (ptr, bytes) in [(ids, &mut selected), (statuses, &mut status)] {
-                    self.rank_streams[self.active_owner.get()].copy_d2h(bytes, cuteafd_ffi::CuteafdDeviceBuffer {
-                        ptr: ptr.cast_mut(), bytes: rows * 4, device_id: device, ..Default::default()
-                    })?;
-                }
-                ensure!(status.iter().all(|&byte| byte == 0), "Qwen graphed greedy selection/status failed");
-                for (row, id) in selected.chunks_exact(4).enumerate() {
-                    let values = &graphed[row * self.cfg.vocab_size..][..self.cfg.vocab_size];
-                    let expected = (1..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best });
-                    ensure!(u32::from_le_bytes(id.try_into()?) as usize == expected, "Qwen graphed greedy id differs");
-                }
+                self.verify_graphed_greedy(&logits, &graphed, rows)?;
                 ensure!(eager.len() == graphed.len() && eager.iter().zip(&graphed).all(|(a, b)| a.to_bits() == b.to_bits()),
                     "Qwen exact-row graph (prefill={prefill}, rows={rows}, spec={spec}, pass={pass}) changed logits");
                 ensure!(snapshot(&buffers)? == eager_state,
@@ -3506,13 +3544,25 @@ impl<'a> Qwen4Engine<'a> {
         }
         crate::shared::decode_graph::census::capture_key(self.cfg.family_id(), "decode",
             self.graphs.as_ptr() as usize, owner as i32, Some(0), &key, raw);
-        let graph = GraphExec(raw, Device { library: self.library, id: self.library.cuda_get_device()? });
+        let ticket_id = ticket.id();
+        let ticket_updated = ticket.updated();
+        let device_id = self.library.cuda_get_device()?;
+        let graph = GraphExec(raw, Device { library: self.library, id: device_id });
         self.graphs.borrow_mut()[owner].cache_commit(key, graph, ticket, nodes as u64, width, spans_devices);
-        let banks = self.graphs.borrow();
-        let graph = banks[owner].get(&key).context("inserted Qwen graph")?.0;
-        // SAFETY: the new graph reads and writes persistent engine buffers.
-        unsafe { crate::shared::decode_graph::launch(&self.library, graph, self.execution_stream(), banks[owner].launch_tally())?; }
-        self.ple_consumed(&key)
+        {
+            let banks = self.graphs.borrow();
+            let graph = banks[owner].get(&key).context("inserted Qwen graph")?.0;
+            // SAFETY: the new graph reads and writes persistent engine buffers.
+            unsafe { crate::shared::decode_graph::launch(&self.library, graph, self.execution_stream(), banks[owner].launch_tally())?; }
+        }
+        self.ple_consumed(&key)?;
+        // Opt-in diagnostic-only isolated single-capture boundary observation.
+        // Zero lock/sync overhead in normal serving (`DIAGNOSTIC_ISOLATE_OBSERVERS == 0`).
+        if !ticket_updated && crate::shared::decode_graph::device::diagnostic_isolate_captures(device_id) {
+            self.drain_state()?;
+            crate::shared::decode_graph::device::observe_isolated_capture(self.library, device_id, ticket_id)?;
+        }
+        Ok(())
     }
 
     /// The PLE reader of a graphed layer segment has just been launched: its

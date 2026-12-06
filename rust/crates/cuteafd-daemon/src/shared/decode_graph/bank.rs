@@ -107,6 +107,9 @@ fn capture_failed(cache: &super::device::SharedCache, id: u64, error: &anyhow::E
 }
 
 impl CaptureTicket {
+    pub(crate) fn id(&self) -> u64 { self.id }
+    pub(crate) fn updated(&self) -> bool { self.updated }
+
     pub(super) fn require_active(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.committed, "graph capture ticket already settled");
         Ok(())

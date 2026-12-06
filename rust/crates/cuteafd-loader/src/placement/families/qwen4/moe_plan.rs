@@ -790,6 +790,14 @@ impl RankExperts {
 /// Resolves one coordinator rank's decode-graph reserve for a shape key.
 pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph_reserve::Resolved, GraphCensusError>;
 
+#[derive(Clone, Copy)]
+enum GraphReserveSource {
+    Census(GraphCensus),
+    /// Sealed golden-only diagnostic trial cap (`0 < cap_bytes <= 4 GiB`), restricted to
+    /// 1 RTX / 0 Sparks / all-local / no MTP / no vision / 1 wave / FP8 GQA KV.
+    GoldenCensusTrial { cap_bytes: u64 },
+}
+
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
@@ -803,7 +811,7 @@ pub struct QwenMoe<'a> {
     /// Pending loaded-code bytes of each coordinator rank's own selected program set.
     pending_code: Vec<u64>,
     blas_head: BlasHead,
-    graph_census: GraphCensus,
+    graph_census: GraphReserveSource,
     context: Context,
     pool: PoolPolicy,
     /// Legal onboarded prefixes in `Variable::Onboard` choice order.
@@ -889,14 +897,61 @@ impl<'a> QwenMoe<'a> {
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
-            graph_census: crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve,
+            graph_census: GraphReserveSource::Census(
+                crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve,
+            ),
             context, pool, counts, profiles })
     }
 
     /// Resolve decode-graph reserves through `census` instead of the checked-in tables.
     pub fn with_graph_census(mut self, census: GraphCensus) -> Self {
-        self.graph_census = census;
+        self.graph_census = GraphReserveSource::Census(census);
         self
+    }
+
+    /// Enable the sealed golden-only graph-census trial cap (`0 < cap_bytes <= 4 GiB`)
+    /// through the shared pre-KV `Graph` owner (`Warmup -> Growth`). Restricted strictly
+    /// to 1 RTX, 0 Sparks, all-local routed experts, no MTP, no vision, 1 prefill wave,
+    /// 64 decode rows, independent decode/prefill slots, FP8 GQA KV, and live `admit()`.
+    /// Rejected by offline `forecast()` (`cuteafd plan`) and never populates `WorkingSet`.
+    pub fn with_golden_graph_census_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
+        use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
+        let s = self.shape;
+        ensure!(
+            cap_bytes > 0 && cap_bytes <= QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
+            "Qwen4 MoE golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
+        );
+        ensure!(s.graphs, "Qwen4 MoE golden graph-census trial mode requires decode graphs enabled");
+        ensure!(s.rtx == 1, "Qwen4 MoE golden graph-census trial mode requires 1 RTX coordinator (got {})", s.rtx);
+        ensure!(s.sparks == 0, "Qwen4 MoE golden graph-census trial mode forbids Sparks (got {})", s.sparks);
+        let layers = self.model.geometry().layers;
+        ensure!(
+            self.counts == vec![layers],
+            "Qwen4 MoE golden graph-census trial mode requires all {layers} routed layers local on RTX"
+        );
+        ensure!(!s.mtp && !s.mtp_on_sparks, "Qwen4 MoE golden graph-census trial mode requires MTP off");
+        ensure!(!s.vision, "Qwen4 MoE golden graph-census trial mode requires vision off");
+        ensure!(s.prefill_waves == 1, "Qwen4 MoE golden graph-census trial mode requires 1 prefill wave (got {})", s.prefill_waves);
+        ensure!(s.decode_rows == DECODE_ROWS, "Qwen4 MoE golden graph-census trial mode requires {DECODE_ROWS} decode rows");
+        ensure!(s.separate_prefill_slot, "Qwen4 MoE golden graph-census trial mode requires independent decode and prefill slots");
+        ensure!(
+            s.kv_format == GqaRowServingLayout::Fp8,
+            "Qwen4 MoE golden graph-census trial mode requires FP8 GQA KV (got {})",
+            s.kv_format
+        );
+        self.graph_census = GraphReserveSource::GoldenCensusTrial { cap_bytes };
+        Ok(self)
+    }
+
+    fn resolve_graph_reserve(&self, key: QwenGraphShapeKey, rank: usize)
+        -> std::result::Result<graph_reserve::Resolved, GraphCensusError>
+    {
+        match self.graph_census {
+            GraphReserveSource::Census(census) => census(key, rank),
+            GraphReserveSource::GoldenCensusTrial { cap_bytes } => {
+                crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_trial_reserve(key, rank, cap_bytes)
+            }
+        }
     }
 
     /// Runtime admission over live `Phase::Load` samples. Each coordinator's sample is
@@ -912,6 +967,10 @@ impl<'a> QwenMoe<'a> {
 
     /// Offline layout over forecast budgets, through the identical contract and solve.
     pub fn forecast(&self) -> Result<ResolvedPlan> {
+        ensure!(
+            !matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }),
+            "Qwen4 MoE golden graph-census trial cap is forbidden on offline forecast/plan"
+        );
         for budget in &self.budgets {
             ensure!(matches!(budget.baseline, Baseline::Forecast { .. }),
                 "{}: Qwen4 MoE forecast requires forecast budgets", budget.id);
@@ -1112,7 +1171,7 @@ impl<'a> QwenMoe<'a> {
             for rank in 0..s.rtx {
                 // Only a missing calibration is the capability gap; any other census error
                 // keeps its cause.
-                let resolved = (self.graph_census)(key, rank).map_err(|error| match error {
+                let resolved = self.resolve_graph_reserve(key, rank).map_err(|error| match error {
                     GraphCensusError::Uncalibrated { .. } => Refusal::Unqualified {
                         family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" },
                     error @ GraphCensusError::Reserve { .. } => Refusal::InvalidFact(format!("{error}")),
@@ -1557,7 +1616,20 @@ impl<'a> QwenMoe<'a> {
         let host = host_owners(cfg, s, table, memory, context, remote)?;
         let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
         let graph_reserves = (0..s.rtx).map(|rank| if s.graphs {
-            (self.graph_census)(key, rank).map_err(|error| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {error}"))
+            let resolved = self.resolve_graph_reserve(key, rank)
+                .map_err(|error| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {error}"))?;
+            let expected_source = graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"));
+            let expected_loc = Location::coordinator(rank as u8);
+            let expected_life = Lifetime { first: Phase::Warmup, last: Phase::Growth };
+            let owners: Vec<_> = solved.facts.allowances.iter().filter(|owner|
+                owner.source == expected_source && owner.location == expected_loc).collect();
+            ensure!(
+                owners.len() == 1
+                    && owners[0].bytes == resolved.bytes
+                    && owners[0].lifetime == expected_life,
+                "Qwen4 MoE graph reserve rtx{rank} disagrees with admitted solver owner ledger"
+            );
+            Ok(resolved)
         } else {
             Ok(graph_reserve::disabled(rank))
         }).collect::<Result<Vec<_>>>()?;
@@ -3196,6 +3268,142 @@ mod tests {
         expert.offline.remove_capacity_for_test(120, 128);
         let recipe = super::QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code(&s), BlasHead::TensorLt)?;
         assert!(matches!(recipe.admit().unwrap_err().downcast_ref::<Refusal>(), Some(Refusal::MissingExport { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn golden_graph_census_trial_cap_charges_once_pre_kv_and_propagates_exact_reserve() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::{
+            qwen4_moe_resolve_reserve, qwen4_moe_working_set, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
+        };
+        let (_dir, expert, core, model) = fixture()?;
+        let base = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        let budgets = sampled_budgets(&base);
+        let off = recipe(&model, &base, budgets.clone(), &expert, &core)?.admit()?;
+        assert_eq!(recipe(&model, &base, budgets.clone(), &expert, &core)?.execution(&off)?.graph_reserves[0].bytes, 0);
+        assert!(!off.facts.allowances.iter().any(|owner| graph_reserve::is_source(&owner.source)));
+
+        let mut on = base.clone();
+        on.graphs = true;
+        // Ordinary admit and forecast still refuse uncalibrated (T1).
+        for result in [
+            recipe(&model, &on, budgets.clone(), &expert, &core)?.admit(),
+            recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core),
+        ] {
+            let err = result.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<Refusal>(),
+                Some(Refusal::Unqualified { reason, .. }) if reason.contains("uncalibrated (T1)")
+            ), "{err:#}");
+        }
+
+        // Valid <= 4 GiB trial cap charges Graph owner ONCE Warmup->Growth pre-KV and propagates identically.
+        let mut pools = Vec::new();
+        for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+            let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
+                .with_golden_graph_census_trial_cap(cap)?;
+            let solved = trial.admit()?;
+            assert_rank_owners(&on, &budgets, &solved);
+            let graph_owners: Vec<_> = solved.facts.allowances.iter()
+                .filter(|owner| graph_reserve::is_source(&owner.source))
+                .collect();
+            assert_eq!(graph_owners.len(), 1, "Graph owner must be charged exactly once: {graph_owners:?}");
+            assert_eq!(graph_owners[0].source, graph_reserve::source("qwen4moe.graphs.rtx0"));
+            assert_eq!(graph_owners[0].location, Location::coordinator(0));
+            assert_eq!(graph_owners[0].bytes, cap);
+            assert_eq!(graph_owners[0].lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth });
+            let exec = trial.execution(&solved)?;
+            assert_eq!(exec.graph_reserves.len(), 1);
+            assert_eq!(exec.graph_reserves[0].bytes, cap);
+            assert_eq!(exec.graph_reserves[0].source, "golden graph-census trial cap");
+            assert!(solved.pool_tokens < off.pool_tokens, "pre-KV graph charge ({cap} B) must shrink unpinned KV pool");
+            pools.push((cap, solved.pool_tokens));
+            // Production table remains uncalibrated.
+            assert_eq!(qwen4_moe_working_set(QwenGraphShapeKey::Single0Spark, 0), None);
+            assert!(matches!(
+                qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0),
+                Err(GraphCensusError::Uncalibrated { key: QwenGraphShapeKey::Single0Spark, rank: 0 })
+            ));
+        }
+        assert!(pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1, "larger trial cap leaves smaller KV pool: {pools:?}");
+
+        // Offline forecast (`cuteafd plan`) MUST reject the golden-only trial cap.
+        let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
+            .with_golden_graph_census_trial_cap(1 << 30)?;
+        assert!(forecast_trial.forecast().is_err(), "forecast/plan must reject golden trial cap");
+
+        // Tight GPU budget where the 4 GiB trial cap does not fit must fail closed on capacity.
+        let mut tight_shape = on.clone();
+        tight_shape.pool_pin = Some(32_768);
+        let mut tight_budgets = sampled_budgets(&tight_shape);
+        let rtx0 = tight_budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
+        let tight_phys = 42u64 << 30;
+        rtx0.physical_bytes = tight_phys;
+        rtx0.logical_bytes = tight_phys;
+        rtx0.baseline = Baseline::Sampled {
+            free: tight_phys - (1 << 30),
+            phase: Phase::Load,
+            source: "tight rtx0 sample".into(),
+        };
+        let tight_trial = recipe(&model, &tight_shape, tight_budgets, &expert, &core)?
+            .with_golden_graph_census_trial_cap(QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX)?;
+        let err = tight_trial.admit().unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<Refusal>(), Some(refusal) if !matches!(refusal, Refusal::InvalidFact(_))),
+            "unfitting trial envelope must fail closed on capacity: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn golden_graph_census_trial_cap_fails_closed_on_bounds_and_disallowed_shapes() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
+        let (_dir, expert, core, model) = fixture()?;
+        let mut valid = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        valid.graphs = true;
+        // Out-of-bounds caps fail closed.
+        for bad_cap in [0u64, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX + 1, 8 << 30] {
+            assert!(
+                recipe(&model, &valid, sampled_budgets(&valid), &expert, &core)?
+                    .with_golden_graph_census_trial_cap(bad_cap)
+                    .is_err(),
+                "expected refusal for trial cap {bad_cap}"
+            );
+        }
+        // Disallowed shapes fail closed.
+        let disallowed: Vec<(&str, Shape)> = vec![
+            ("graphs_off", Shape { graphs: false, ..valid.clone() }),
+            ("dual_rtx", {
+                let mut s = text(2, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+                s.graphs = true;
+                s
+            }),
+            ("sparks_attached", {
+                let mut s = text(1, 2, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
+                s.graphs = true;
+                s
+            }),
+            ("sparks_multi_wave", {
+                let mut s = text(1, 2, Some(0), false, 2048, 2, GqaRowServingLayout::Fp8);
+                s.graphs = true;
+                s
+            }),
+            ("mtp_on", Shape { mtp: true, ..valid.clone() }),
+            ("vision_on", Shape { vision: true, ..valid.clone() }),
+            ("shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, ..valid.clone() }),
+            ("kv_bf16", Shape { kv_format: GqaRowServingLayout::Bf16, ..valid.clone() }),
+            ("kv_i8", Shape { kv_format: GqaRowServingLayout::I8, ..valid.clone() }),
+            ("kv_i8_i4", Shape { kv_format: GqaRowServingLayout::I8I4, ..valid.clone() }),
+            ("kv_i4", Shape { kv_format: GqaRowServingLayout::I4, ..valid.clone() }),
+        ];
+        for (label, bad_shape) in disallowed {
+            assert!(
+                recipe(&model, &bad_shape, sampled_budgets(&bad_shape), &expert, &core)?
+                    .with_golden_graph_census_trial_cap(1 << 30)
+                    .is_err(),
+                "expected golden trial cap refusal for {label}"
+            );
+        }
         Ok(())
     }
 }

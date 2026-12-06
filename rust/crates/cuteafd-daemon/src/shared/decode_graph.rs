@@ -39,7 +39,7 @@ pub(crate) mod testing {
         PrewarmOverride(PREWARM.with(|prewarm| prewarm.replace(Some(false))))
     }
 }
-fn donor_always() -> bool { OPTIONS.get().copied().unwrap_or_default().donor_always }
+pub(crate) fn donor_always() -> bool { OPTIONS.get().copied().unwrap_or_default().donor_always }
 fn donor_cold_lag() -> u64 { OPTIONS.get().copied().unwrap_or_default().donor_cold_lag }
 
 /// Object-safe control surface for a family's heterogeneous graph owners.
@@ -84,6 +84,7 @@ macro_rules! cache_attached_methods {
 mod bank;
 pub(crate) mod device;
 pub(crate) mod census;
+pub(crate) mod observer;
 pub(crate) mod stats;
 mod owner;
 pub(crate) mod sites;

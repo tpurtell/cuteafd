@@ -2,6 +2,7 @@
 //! n-gram table, the coordinator programs' layer chain, and the golden
 //! comparison command.
 mod media;
+mod graph_census;
 mod graph_spanning;
 pub(crate) mod engine;
 mod admission;
@@ -158,7 +159,7 @@ pub(crate) struct EngineArgs {
     pub token_io: crate::shared::token_io::TokenIoArgs,
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
@@ -252,6 +253,25 @@ pub(crate) struct GoldenArgs {
     /// Multi-sequence 128-row verify + GDN/PLE commit + graphed replay parity oracle (32 x 4 = 128 rows).
     #[arg(long, requires_all = ["nll", "save_logits"])]
     pub wide_batch: bool,
+    /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB`, e.g. `4GiB`) for the
+    /// `qwen4_moe` 1-RTX / 0-Spark / all-local / FP8-GQA-KV / no-MTP / no-vision
+    /// decode-graph census. Charged once pre-KV via the shared `QwenMoe` solver;
+    /// unavailable on `serve-qwen4` and `plan`, with no environment fallback.
+    #[arg(long)]
+    pub graph_census_trial_cap: Option<cuteafd_core::memory_policy::Size>,
+    /// Absolute new path for ordered physical observer JSONL evidence during `--graph-census-trial-cap`.
+    #[arg(long, requires = "graph_census_trial_cap")]
+    pub graph_census_jsonl: Option<PathBuf>,
+    /// Maximum exact decode row count for the ordered graph census (`4..=16`; default `4`).
+    #[arg(long, default_value_t = 4, requires = "graph_census_trial_cap")]
+    pub graph_census_max_rows: usize,
+    /// Optional target-only multi-row verify widths (`1..=16`, comma-separated) to measure after decode rows.
+    #[arg(long, value_delimiter = ',', requires = "graph_census_trial_cap")]
+    pub graph_census_verify_rows: Vec<usize>,
+    /// Drain and sample after each newly captured segment so single-capture deltas are isolated (`true`),
+    /// or settle only at completed cycle boundaries (`false`, refusing single-capture aggregate attribution).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "graph_census_trial_cap")]
+    pub graph_census_isolate_captures: bool,
 }
 
 impl EngineArgs {
@@ -1279,6 +1299,21 @@ impl Opened {
         result
     }
 
+    /// Sealed golden-only entry point for `qwen4_moe` graph-census trial runs.
+    /// Never reachable from `serve-qwen4` or `cuteafd plan`.
+    fn with_golden_graph_census_engine<T>(
+        &self,
+        args: &EngineArgs,
+        trial_cap_bytes: u64,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            self.cfg.architecture == Qwen4Architecture::Moe,
+            "golden graph-census trial engine is restricted to qwen4_moe"
+        );
+        self.with_moe_engine_media_with_trial_cap(args, Default::default(), Some(trial_cap_bytes), body)
+    }
+
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
     /// `ProgramKit`, runs the one shared `QwenMoe` admission over live pre-weight samples
     /// before allocating weights, arenas, KV, PLE or Spark links, and once admitted
@@ -1286,6 +1321,13 @@ impl Opened {
     /// and Spark push-group workers.
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
         media: crate::shared::experts::rtx::dense::Records,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        self.with_moe_engine_media_with_trial_cap(args, media, None, body)
+    }
+
+    fn with_moe_engine_media_with_trial_cap<T>(&self, args: &EngineArgs,
+        media: crate::shared::experts::rtx::dense::Records,
+        graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         use crate::shared::{
             experts::rtx::push::PushPolicy,
@@ -1451,6 +1493,15 @@ impl Opened {
         }
         let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?;
+        let recipe = if let Some(cap) = graph_census_trial_cap {
+            ensure!(
+                args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                "Qwen4 MoE golden graph-census trial mode requires original core view"
+            );
+            recipe.with_golden_graph_census_trial_cap(cap)?
+        } else {
+            recipe
+        };
         let solved = recipe.admit()?;
         let exec = recipe.execution(&solved)?;
 
@@ -1718,6 +1769,36 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
 }
 
 fn golden(mut args: GoldenArgs) -> Result<()> {
+    if args.graph_census_trial_cap.is_some() {
+        use sha2::{Digest, Sha256};
+        let cfg = Qwen4Config::read(&args.engine.snapshot)?;
+        let req = graph_census::validate_moe_graph_census_args(&args, &cfg)?;
+        let token_path = args.golden.join("tokens.bin");
+        let bytes = std::fs::read(&token_path)
+            .with_context(|| format!("read Qwen4 MoE graph census fixture {}", token_path.display()))?;
+        ensure!(
+            !bytes.is_empty() && bytes.len().is_multiple_of(4),
+            "invalid graph-census token payload in {}",
+            token_path.display()
+        );
+        let tokens: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        ensure!(
+            tokens.len() >= graph_census::MIN_CENSUS_TOKENS,
+            "Qwen4 MoE graph census fixture {} has {} tokens, need at least {}",
+            token_path.display(),
+            tokens.len(),
+            graph_census::MIN_CENSUS_TOKENS
+        );
+        let fixture_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let opened = open(&args.engine)?;
+        return opened.with_golden_graph_census_engine(&args.engine, req.trial_cap_bytes, |engine| {
+            crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
+            graph_census::run(engine, &tokens, &fixture_sha256, &req).map(|_| ())
+        });
+    }
     if let Some(members) = args.packed_check {
         ensure!((2..=8).contains(&members), "--packed-check needs 2..=8 members");
         args.engine.slots = args.engine.slots.max(2 * members);

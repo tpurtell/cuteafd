@@ -115,6 +115,11 @@ pub fn qwen4_moe_working_set(_key: QwenGraphShapeKey, _rank: usize)
     None
 }
 
+/// Hard upper bound (4 GiB) on explicit golden-only graph-census trial caps.
+/// This ceiling bounds a diagnostic trial run only; it is never a measured `W1`
+/// working set or a production serving admission proof.
+pub const QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX: u64 = 4 << 30;
+
 /// Fail-closed working-set resolver for `qwen4_moe`. `QwenMoe` refuses decode graphs
 /// with a typed `Refusal::Unqualified` until calibrated working sets are checked into
 /// `qwen4_moe_working_set`.
@@ -123,6 +128,39 @@ pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
     let measured = qwen4_moe_working_set(key, rank).ok_or(GraphCensusError::Uncalibrated { key, rank })?;
     crate::placement::graph_reserve::current_working_set(rank, measured)
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+}
+
+/// Resolve an explicit golden-only graph-census trial cap for `qwen4_moe` through
+/// `graph_reserve::resolve_with_extra`'s explicit-total machinery (zero env reads,
+/// zero default fallback, never populating `qwen4_moe_working_set`). Fails closed
+/// unless `key == Single0Spark`, `rank == 0`, and `0 < cap_bytes <= 4 GiB`.
+pub fn qwen4_moe_resolve_trial_reserve(key: QwenGraphShapeKey, rank: usize, cap_bytes: u64)
+    -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
+    if key != QwenGraphShapeKey::Single0Spark || rank != 0 {
+        return Err(GraphCensusError::Reserve {
+            key,
+            rank,
+            detail: format!(
+                "golden graph-census trial cap is restricted to Single0Spark rank 0 (got {key:?} rank {rank})"
+            ),
+        });
+    }
+    if cap_bytes == 0 || cap_bytes > QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX {
+        return Err(GraphCensusError::Reserve {
+            key,
+            rank,
+            detail: format!(
+                "golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
+            ),
+        });
+    }
+    let text = format!("{cap_bytes}B");
+    let mut resolved = crate::placement::graph_reserve::resolve_with_extra(
+        Some(&text), None, None, rank, false, 0, 0,
+    ).map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })?;
+    resolved.source = "golden graph-census trial cap";
+    resolved.base_source = "golden graph-census trial cap";
+    Ok(resolved)
 }
 
 /// Why a Qwen4 MoE rank's decode-graph reserve did not resolve: no calibrated working set
@@ -272,6 +310,39 @@ mod owner_graph_tests {
                 let err = err.to_string();
                 assert!(err.contains("Qwen4 MoE") && err.contains("uncalibrated"), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_trial_reserve_bounds_cap_and_shape_and_never_populates_working_set() {
+        for cap in [1u64, 512 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+            let resolved = qwen4_moe_resolve_trial_reserve(QwenGraphShapeKey::Single0Spark, 0, cap).unwrap();
+            assert_eq!(resolved.bytes, cap);
+            assert_eq!(resolved.base_bytes, cap);
+            assert_eq!(resolved.effective_extra_bytes, 0);
+            assert_eq!(resolved.growth_headroom, None);
+            assert_eq!(resolved.source, "golden graph-census trial cap");
+            // Never populates the production working-set table or lifts uncalibrated refusal.
+            assert_eq!(qwen4_moe_working_set(QwenGraphShapeKey::Single0Spark, 0), None);
+            assert_eq!(
+                qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0),
+                Err(super::GraphCensusError::Uncalibrated { key: QwenGraphShapeKey::Single0Spark, rank: 0 }),
+            );
+        }
+        // Fail closed on 0, > 4 GiB, non-Single0Spark, or nonzero rank.
+        for bad_cap in [0u64, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX + 1, 8 << 30] {
+            let err = qwen4_moe_resolve_trial_reserve(QwenGraphShapeKey::Single0Spark, 0, bad_cap).unwrap_err();
+            assert!(matches!(err, super::GraphCensusError::Reserve { .. }), "{err}");
+        }
+        for (key, rank) in [
+            (QwenGraphShapeKey::Single0Spark, 1),
+            (QwenGraphShapeKey::SingleSparks, 0),
+            (QwenGraphShapeKey::Dual0Spark, 0),
+            (QwenGraphShapeKey::Dual0Spark, 1),
+            (QwenGraphShapeKey::DualSparks, 0),
+        ] {
+            let err = qwen4_moe_resolve_trial_reserve(key, rank, 1 << 30).unwrap_err();
+            assert!(matches!(err, super::GraphCensusError::Reserve { .. }), "{key:?} rank {rank}: {err}");
         }
     }
 }

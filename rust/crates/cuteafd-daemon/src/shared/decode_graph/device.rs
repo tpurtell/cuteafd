@@ -735,18 +735,38 @@ struct GrowthObserver {
     baseline: Option<u64>,
     high_water: Option<u64>,
     level: Option<u64>,
+    last_sample: Option<super::observer::PhysicalSample>,
 }
 impl GrowthObserver {
     /// Returns `(high-water growth, current level)`; the first sample seeds
     /// both from the attach residual and reports no growth.
     fn observe(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64) -> (u64, u64) {
-        let residual = untracked(free, total, tracked, rounding, unclaimed);
+        let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+        let residual = sample.untracked;
         let baseline = *self.baseline.get_or_insert(residual);
         let level = residual.saturating_sub(baseline);
         let growth = self.high_water.map_or(0, |before| residual.saturating_sub(before));
         self.high_water = Some(self.high_water.unwrap_or(residual).max(residual));
         self.level = Some(level);
+        self.last_sample = Some(sample);
         (growth, level)
+    }
+
+    /// Re-seed the baseline and high-water at a quiet post-drain diagnostic seed
+    /// boundary before any graph capture has occurred.
+    fn reseed(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64)
+        -> super::observer::PhysicalSample
+    {
+        let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+        self.baseline = Some(sample.untracked);
+        self.high_water = Some(sample.untracked);
+        self.level = Some(0);
+        self.last_sample = Some(sample);
+        sample
+    }
+
+    fn last_sample(&self) -> Option<super::observer::PhysicalSample> {
+        self.last_sample
     }
 
     /// The seed-relative residual at a settled sample without touching the
@@ -796,6 +816,339 @@ pub(crate) fn monitor_physical(device: i32, sampled_at: Instant, free: u64, trac
     }
 }
 
+/// Number of active `DeviceCache` instances with opt-in diagnostic capture isolation.
+/// Zero in normal serving, so `diagnostic_isolate_captures` is one relaxed atomic load.
+static DIAGNOSTIC_ISOLATE_OBSERVERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast-path check: true only when an opt-in diagnostic observer on `device`
+/// explicitly requested isolated single-capture physical observation.
+pub(crate) fn diagnostic_isolate_captures(device: i32) -> bool {
+    if DIAGNOSTIC_ISOLATE_OBSERVERS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    existing_cache(device).is_some_and(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .diagnostic_observer
+            .as_ref()
+            .is_some_and(super::observer::DiagnosticObserver::isolate_captures)
+    })
+}
+
+/// Attach an opt-in diagnostic physical observer to `device`'s shared `DeviceCache`.
+pub(crate) fn attach_diagnostic_observer(
+    device: i32,
+    observer: super::observer::DiagnosticObserver,
+) -> anyhow::Result<()> {
+    let cache = existing_cache(device)
+        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device} for diagnostic observer"))?;
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    anyhow::ensure!(
+        cache.diagnostic_observer.is_none(),
+        "diagnostic observer already attached on device {device}"
+    );
+    if observer.isolate_captures() {
+        DIAGNOSTIC_ISOLATE_OBSERVERS.fetch_add(1, Ordering::AcqRel);
+    }
+    cache.diagnostic_observer = Some(observer);
+    Ok(())
+}
+
+/// Detach and return the diagnostic physical observer on `device`, if attached.
+pub(crate) fn detach_diagnostic_observer(device: i32) -> Option<super::observer::DiagnosticObserver> {
+    let cache = existing_cache(device)?;
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let observer = cache.diagnostic_observer.take()?;
+    if observer.isolate_captures() {
+        DIAGNOSTIC_ISOLATE_OBSERVERS.fetch_sub(1, Ordering::AcqRel);
+    }
+    Some(observer)
+}
+
+/// Re-seed the device observer at a quiet post-workspace/post-drain boundary
+/// before any capture has occurred, and emit the `"seed"` JSONL record.
+pub(crate) fn observe_seed_diagnostic(
+    library: &cuteafd_ffi::NativeLibrary,
+    device: i32,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    observe_seed_sampled(device, || memory_sample(library, device))
+}
+
+#[cfg(test)]
+pub(super) fn observe_seed_sampled_for_test(
+    device: i32,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    observe_seed_sampled(device, sample)
+}
+
+fn observe_seed_sampled(
+    device: i32,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    let cache = existing_cache(device)
+        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device} for diagnostic seed"))?;
+    let (free, total, tracked, rounding, unclaimed) = sample()?;
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    anyhow::ensure!(
+        cache.charged == 0 && !cache.unmeasured && cache.records.is_empty(),
+        "diagnostic seed requires an empty uncaptured graph cache on device {device}"
+    );
+    let seed_sample = cache.observer.reseed(free, total, tracked, rounding, unclaimed);
+    cache.level = Some(0);
+    cache.sample_physical(free, tracked);
+    cache.captured_since_observation = false;
+    let (cycles, _) = cache.launch_counts();
+    let counters = super::observer::CountersSnapshot::from_cycles(&cycles);
+    let epochs = cache.epoch_snapshot();
+    let reserve = cache.reserve;
+    let soft = cache.soft;
+    let measurement_failed = cache.measurement_failed;
+    let hard_stopped = cache.hard_stopped();
+    let obs = cache
+        .diagnostic_observer
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("no diagnostic observer attached on device {device}"))?;
+    obs.set_phase("seed".to_owned());
+    let completed = obs.record_completed_cycle(
+        "seed",
+        epochs.cycles[0],
+        epochs.completed[0],
+        epochs.event_pending_cycles,
+        Some(seed_sample),
+        seed_sample,
+        0,
+        0,
+        Some(0),
+        Some(0),
+        reserve,
+        soft.limit,
+        soft.margin,
+        0,
+        0,
+        0,
+        false,
+        measurement_failed,
+        hard_stopped,
+        Vec::new(),
+        counters,
+        None,
+    );
+    obs.check_health()?;
+    Ok(completed)
+}
+
+/// Mark the start of one ordered diagnostic census step on `device`, taking a
+/// live physical memory sample without mutating the shared `GrowthObserver`.
+pub(crate) fn diagnostic_step_begin(
+    library: &cuteafd_ffi::NativeLibrary,
+    device: i32,
+    phase: impl Into<String>,
+) -> anyhow::Result<super::observer::StepStartSnapshot> {
+    let (free, total, tracked, rounding, unclaimed) = memory_sample(library, device)?;
+    let live_before = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+    diagnostic_step_begin_inner(device, phase.into(), Some(live_before))
+}
+
+#[cfg(test)]
+pub(super) fn diagnostic_step_begin_for_test(
+    device: i32,
+    phase: impl Into<String>,
+) -> anyhow::Result<super::observer::StepStartSnapshot> {
+    diagnostic_step_begin_inner(device, phase.into(), None)
+}
+
+fn diagnostic_step_begin_inner(
+    device: i32,
+    phase: String,
+    live_before: Option<super::observer::PhysicalSample>,
+) -> anyhow::Result<super::observer::StepStartSnapshot> {
+    let cache = existing_cache(device)
+        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let before_sample = live_before.or_else(|| cache.observer.last_sample());
+    let charged_before = cache.charged;
+    let raw_level_before = cache.level;
+    let pending_count_before = cache.pending_capture_count();
+    let (cycles, _) = cache.launch_counts();
+    let counters_before = super::observer::CountersSnapshot::from_cycles(&cycles);
+    let obs = cache
+        .diagnostic_observer
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("no diagnostic observer attached on device {device}"))?;
+    obs.set_phase(phase);
+    Ok(super::observer::StepStartSnapshot {
+        before_sample,
+        charged_before,
+        raw_level_before,
+        pending_count_before,
+        counters_before,
+    })
+}
+
+/// Observe and settle a single newly captured graph (`id`) after the diagnostic
+/// stream has drained. Strictly attributes single-capture delta ONLY when `id`
+/// is the sole pending capture on `device`; refuses aggregate attribution if
+/// multiple captures are pending.
+pub(crate) fn observe_isolated_capture(
+    library: &cuteafd_ffi::NativeLibrary,
+    device: i32,
+    id: u64,
+) -> anyhow::Result<()> {
+    observe_isolated_capture_sampled(device, id, || memory_sample(library, device))
+}
+
+#[cfg(test)]
+pub(super) fn observe_isolated_capture_sampled_for_test(
+    device: i32,
+    id: u64,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<()> {
+    observe_isolated_capture_sampled(device, id, sample)
+}
+
+fn observe_isolated_capture_sampled(
+    device: i32,
+    id: u64,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<()> {
+    let cache = existing_cache(device)
+        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
+    let (free, total, tracked, rounding, unclaimed) = match sample() {
+        Ok(sample) => sample,
+        Err(error) => {
+            cache.lock().unwrap_or_else(|p| p.into_inner()).measurement_failed = true;
+            return Err(error);
+        }
+    };
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let pending_ids: Vec<u64> = cache
+        .records
+        .iter()
+        .filter(|(_, r)| r.pending_capture)
+        .map(|(&record_id, _)| record_id)
+        .collect();
+    if pending_ids.is_empty() {
+        return Ok(());
+    }
+    let before_sample = cache.observer.last_sample();
+    let charged_before = cache.charged;
+    let raw_level_before = cache.level;
+    let pending_count_before = pending_ids.len();
+    let (growth, level) = cache.observer.observe(free, total, tracked, rounding, unclaimed);
+    let after_sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+    cache.level = Some(level);
+    cache.sample_physical(free, tracked);
+    // Settle solely `id` only when it is provably the single pending capture;
+    // otherwise settle the batch and let `record_settlement` refuse single-capture attribution.
+    let target = (pending_ids.len() == 1 && pending_ids[0] == id).then_some(id);
+    let settled = cache.settle_captures(growth, target);
+    cache.emit_diagnostic_settlement(
+        "isolated_capture",
+        before_sample,
+        after_sample,
+        growth,
+        charged_before,
+        raw_level_before,
+        pending_count_before,
+        settled,
+    )?;
+    Ok(())
+}
+
+/// Emit a completed-cycle JSONL record after stream drain and `EventCycles::poll()`
+/// and return the typed observation for fail-closed validation.
+pub(crate) fn observe_completed_cycle_diagnostic(
+    library: &cuteafd_ffi::NativeLibrary,
+    device: i32,
+    record_kind: &'static str,
+    step_before: &super::observer::StepStartSnapshot,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    observe_completed_cycle_sampled(device, record_kind, step_before, || memory_sample(library, device))
+}
+
+#[cfg(test)]
+pub(super) fn observe_completed_cycle_sampled_for_test(
+    device: i32,
+    record_kind: &'static str,
+    step_before: &super::observer::StepStartSnapshot,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    observe_completed_cycle_sampled(device, record_kind, step_before, sample)
+}
+
+fn observe_completed_cycle_sampled(
+    device: i32,
+    record_kind: &'static str,
+    step_before: &super::observer::StepStartSnapshot,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<super::observer::CompletedCycleObservation> {
+    let cache = existing_cache(device)
+        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
+    let (free, total, tracked, rounding, unclaimed) = match sample() {
+        Ok(sample) => sample,
+        Err(error) => {
+            cache.lock().unwrap_or_else(|p| p.into_inner()).measurement_failed = true;
+            return Err(error);
+        }
+    };
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    let after_sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+    let raw_level_after = Some(cache.observer.current(free, total, tracked, rounding, unclaimed));
+    let charged_after = cache.charged;
+    let pending_count_after = cache.pending_capture_count();
+    let pending_bytes_after = cache.pending_bytes;
+    let unmeasured_after = cache.unmeasured;
+    let measurement_failed = cache.measurement_failed;
+    let hard_stopped = cache.hard_stopped();
+    let reserve = cache.reserve;
+    let soft = cache.soft;
+    let epochs = cache.epoch_snapshot();
+    let (cycles, _) = cache.launch_counts();
+    let counters_total = super::observer::CountersSnapshot::from_cycles(&cycles);
+    let counters_delta = counters_total.delta_since(&step_before.counters_before);
+    let obs = cache
+        .diagnostic_observer
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("no diagnostic observer attached on device {device}"))?;
+    let settled = obs.take_step_settled();
+    let completed = obs.record_completed_cycle(
+        record_kind,
+        epochs.cycles[0],
+        epochs.completed[0],
+        epochs.event_pending_cycles,
+        step_before.before_sample,
+        after_sample,
+        step_before.charged_before,
+        charged_after,
+        step_before.raw_level_before,
+        raw_level_after,
+        reserve,
+        soft.limit,
+        soft.margin,
+        step_before.pending_count_before,
+        pending_count_after,
+        pending_bytes_after,
+        unmeasured_after,
+        measurement_failed,
+        hard_stopped,
+        settled,
+        counters_total,
+        Some(counters_delta),
+    );
+    obs.check_health()?;
+    Ok(completed)
+}
+
+#[cfg(test)]
+pub(super) fn observe_device_sampled_for_test(
+    device: i32,
+    sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
+) -> anyhow::Result<()> {
+    observe_device_sampled(device, sample)
+}
+
 /// Observe once per physical device, even when several banks or lanes completed.
 /// Call only at a completed submission boundary, never within a peer segment.
 pub(crate) fn observe_device(library: &cuteafd_ffi::NativeLibrary, device: i32) -> anyhow::Result<()> {
@@ -825,10 +1178,30 @@ fn observe_device_sampled(device: i32,
                 return Ok(());
             }
         };
+        let has_diag = cache.diagnostic_observer.is_some();
+        let before_sample = if has_diag { cache.observer.last_sample() } else { None };
+        let charged_before = cache.charged;
+        let raw_level_before = cache.level;
+        let pending_count_before = if has_diag { cache.pending_capture_count() } else { 0 };
         let (growth, level) = cache.observer.observe(free, total, tracked, rounding, unclaimed);
         cache.level = Some(level);
         cache.sample_physical(free, tracked);
-        if cache.unmeasured || cache.failed_measurement_credit > 0 { cache.measured_capture(growth); }
+        if cache.unmeasured || cache.failed_measurement_credit > 0 {
+            let settled = cache.settle_captures(growth, None);
+            if has_diag && !settled.is_empty() {
+                let after_sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
+                let _ = cache.emit_diagnostic_settlement(
+                    "cycle_settlement",
+                    before_sample,
+                    after_sample,
+                    growth,
+                    charged_before,
+                    raw_level_before,
+                    pending_count_before,
+                    settled,
+                );
+            }
+        }
     }
     cache.boundary();
     Ok(())
@@ -1468,6 +1841,7 @@ pub(crate) struct DeviceCache {
     donor_candidates: HashMap<Vec<u64>, [DonorQueue; 2]>,
     update_requests: HashMap<u64, UpdateRequest>,
     observer: GrowthObserver,
+    diagnostic_observer: Option<super::observer::DiagnosticObserver>,
     memory_query: Option<cuteafd_ffi::PhysicalMemoryQuery>,
     captured_since_observation: bool,
     counters: HashMap<Cycle, Counters>,
@@ -1520,7 +1894,7 @@ impl DeviceCache {
             chain_only: true, unmeasured: false, pending_destroy: 0, cycle_demand_nodes: 0,
             bank_lanes: HashMap::new(), lanes: std::array::from_fn(|_| LaneEpoch::default()), clocks: Arc::new(std::array::from_fn(|_| EpochClock::default())),
             lagged: Vec::new(), epochs: EpochStats::default(), reuse_captures: HashSet::new(), selected_epochs: HashMap::new(), pending_lanes: [0; 2], donor_always: super::donor_always(), donor_cold_lag: super::donor_cold_lag(), lane_max_cycles: [1; 2], site_lanes: HashMap::new(), update_sites: Default::default(), native_graphs: HashMap::new(), bank_launches: HashMap::new(), donor_candidates: HashMap::new(), update_requests: HashMap::new(),
-            observer: GrowthObserver::default(), memory_query: None, captured_since_observation: false,
+            observer: GrowthObserver::default(), diagnostic_observer: None, memory_query: None, captured_since_observation: false,
             counters: HashMap::new(), started: Instant::now(), clock_ms: 0, last_report: Instant::now(),
             interval_evictions: 0, trace: std::env::var_os("CUTEAFD_GRAPH_TRACE").and_then(|path| {
                 TraceWriter::new(std::path::PathBuf::from(path).with_extension(format!("device-{device}.json")))
@@ -2700,7 +3074,7 @@ impl DeviceCache {
                 let (growth, level) = self.observer.observe(free as u64, total as u64, tracked, rounding, unclaimed);
                 self.level = Some(level);
                 self.sample_physical(free as u64, tracked);
-                self.settle_captures(growth, Some(id));
+                let _ = self.settle_captures(growth, Some(id));
                 true
             }
             Err(error) => {
@@ -2812,14 +3186,82 @@ impl DeviceCache {
         }
     }
 
+    fn pending_capture_count(&self) -> usize {
+        self.records.values().filter(|r| r.pending_capture).count()
+    }
+
+    fn hard_stopped(&self) -> bool {
+        self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_diagnostic_settlement(
+        &mut self,
+        record_kind: &'static str,
+        before: Option<super::observer::PhysicalSample>,
+        after: super::observer::PhysicalSample,
+        observed_growth: u64,
+        charged_before: u64,
+        raw_level_before: Option<u64>,
+        pending_count_before: usize,
+        settled: Vec<super::observer::SettledCaptureInfo>,
+    ) -> anyhow::Result<()> {
+        if self.diagnostic_observer.is_none() {
+            return Ok(());
+        }
+        let charged_after = self.charged;
+        let raw_level_after = self.level;
+        let pending_count_after = self.pending_capture_count();
+        let pending_bytes_after = self.pending_bytes;
+        let unmeasured_after = self.unmeasured;
+        let measurement_failed = self.measurement_failed;
+        let hard_stopped = self.hard_stopped();
+        let reserve = self.reserve;
+        let soft = self.soft;
+        let epochs = self.epoch_snapshot();
+        let (cycles, _) = self.launch_counts();
+        let counters = super::observer::CountersSnapshot::from_cycles(&cycles);
+        if let Some(obs) = self.diagnostic_observer.as_mut() {
+            obs.record_settlement(
+                record_kind,
+                epochs.cycles[0],
+                epochs.completed[0],
+                epochs.event_pending_cycles,
+                before,
+                after,
+                observed_growth,
+                charged_before,
+                charged_after,
+                raw_level_before,
+                raw_level_after,
+                reserve,
+                soft.limit,
+                soft.margin,
+                pending_count_before,
+                pending_count_after,
+                pending_bytes_after,
+                unmeasured_after,
+                measurement_failed,
+                hard_stopped,
+                settled,
+                counters,
+            );
+            obs.check_health()?;
+        }
+        Ok(())
+    }
+
     /// Called once per device after the complete multi-rank step has drained.
     /// `bytes` is the measured net graph allocation, not a sum of estimates.
-    pub fn measured_capture(&mut self, bytes: u64) { self.settle_captures(bytes, None); }
+    pub fn measured_capture(&mut self, bytes: u64) { let _ = self.settle_captures(bytes, None); }
 
-    fn settle_captures(&mut self, bytes: u64, completed: Option<u64>) {
-        let pending: Vec<_> = self.records.iter().filter(|(&id, r)| r.pending_capture && completed.is_none_or(|done| id == done))
+    fn settle_captures(&mut self, bytes: u64, completed: Option<u64>) -> Vec<super::observer::SettledCaptureInfo> {
+        let mut pending: Vec<_> = self.records.iter().filter(|(&id, r)| r.pending_capture && completed.is_none_or(|done| id == done))
             .map(|(&id, r)| (id, r.estimate)).collect();
-        if pending.is_empty() && !self.unmeasured && bytes == 0 { return }
+        pending.sort_by_key(|&(id, _)| id);
+        if pending.is_empty() && !self.unmeasured && bytes == 0 { return Vec::new() }
+        let record_diag = self.diagnostic_observer.is_some();
+        let mut settled_info = if record_diag { Vec::with_capacity(pending.len()) } else { Vec::new() };
         // Only successful owners surviving this completed boundary prove reuse.
         let outstanding: Vec<_> = self.records.iter().filter(|(&id, r)| r.pending_capture && completed.is_some_and(|done| id != done)).collect();
         let outstanding_nodes = outstanding.iter().map(|(_, r)| r.nodes).sum::<u64>();
@@ -2853,6 +3295,23 @@ impl DeviceCache {
             if share > 0 { class.total = class.total.saturating_add(share); class.largest = class.largest.max(share); }
             self.counters.entry(record.cycle).or_default().captures += 1;
             self.update_sites.entry(record.identity.site).or_default().entry(record.cycle).or_default().captures += 1;
+            if record_diag {
+                let sig = record.signature.as_deref();
+                settled_info.push(super::observer::SettledCaptureInfo {
+                    owner_id: id,
+                    bank_id: record.identity.bank,
+                    key_id: record.identity.key,
+                    site: record.identity.site.to_owned(),
+                    key_shape: record.identity.shape.to_string(),
+                    native_nodes: record.stats.native_nodes,
+                    parallel_width: record.parallel_width,
+                    spans_devices: record.spans_devices,
+                    native_topology_id: super::observer::native_topology_id(sig),
+                    native_signature_len: sig.map(|s| s.len()),
+                    estimate_bytes: estimated,
+                    distributed_share_bytes: share,
+                });
+            }
             if let Some(list) = list { self.push(id, list); }
             self.sync_inventory(id);
             self.insert_donor_candidate(id);
@@ -2864,7 +3323,7 @@ impl DeviceCache {
         self.failed_measurement_credit -= credited;
         self.charged = self.charged.saturating_add(bytes - credited);
         self.apply_soft_pressure(bytes, completed);
-
+        settled_info
     }
 
     pub fn destroyed(&mut self, ids: &[u64], measurement: ReleaseMeasurement) {
@@ -3110,7 +3569,16 @@ fn raw_row(device: i32, basis: Basis, record: &RawRecord, now: u64) -> TraceRow 
  }
 
 impl Drop for DeviceCache {
-    fn drop(&mut self) { drop(self.finish_trace()); }
+    fn drop(&mut self) {
+        if self
+            .diagnostic_observer
+            .take()
+            .is_some_and(|obs| obs.isolate_captures())
+        {
+            DIAGNOSTIC_ISOLATE_OBSERVERS.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(self.finish_trace());
+    }
 }
 
 pub(crate) fn shutdown_traces() {
