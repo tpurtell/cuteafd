@@ -1968,7 +1968,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     args = jobs[0][2]
     geometry = set(args[args.index('--geometry') + 1].split(','))
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
-            'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f'} <= geometry
+            'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
     assert set(('hy4f', 'hy4', 'ernie55f')) <= set(dense_fams)
     assert args[args.index('--exlr8-role') + 1] == 'coordinator'

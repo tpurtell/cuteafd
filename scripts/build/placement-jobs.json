@@ -5,7 +5,7 @@
    "export_b12x_dsv4_aot.py",
    [
     "--geometry",
-    "flash,pro,flash2,pro2,glm,glm2,glmf,glmf2,mimo,mimo2,mimop,mimop2,mimof,mimof2,qwen4,qwen35,qwen38,step5,step52,kimik3,kimik31,muse,muse2,ml4,hy4f,hy4f2,hy4,hy42,dense_trellis_k6,kimi_split,expert_partial,expert_reply,glm_stage,glm2_stage,glmf_stage,glmf2_stage,exlr8,exlr8_dense,minimax,inkling2,inkling2_mini,native_experts,ernie55f",
+    "flash,pro,flash2,pro2,glm,glm2,glmf,glmf2,mimo,mimo2,mimop,mimop2,mimof,mimof2,qwen4,qwen35,qwen38,step5,step52,kimik3,kimik31,muse,muse2,ml4,hy4f,hy4f2,hy4,hy42,dense_trellis_k6,kimi_split,expert_partial,expert_reply,glm_stage,glm2_stage,glmf_stage,glmf2_stage,exlr8,exlr8_dense,minimax,inkling2,inkling2_mini,native_experts,ernie55f,lfm3",
     "--max-context",
     "1048576",
     "--decode-rows",
