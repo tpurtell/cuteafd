@@ -536,6 +536,13 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             ok = run_bash(f'release_check_decode_graph_buckets {qualified_family} on "{value}"')
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
+    # Ergo is wired but not yet qualified: `on` passes the launcher, auto keeps its padded ladder.
+    assert run_bash("family_supports_decode_graph_buckets ergo").returncode != 0
+    assert run_bash("family_wires_decode_graph_buckets ergo").returncode == 0
+    for value in ("", "auto", "off", "on"):
+        wired = run_bash(f'release_check_decode_graph_buckets ergo on "{value}"')
+        assert wired.returncode == 0, (value, wired.stderr)
+    assert run_bash("release_check_decode_graph_buckets ergo off on").returncode == 2
     for family in ("mimo_v2", "glm5", "kimi_k3", "qwen4"):
         unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
         assert unqualified.returncode != 0, family
