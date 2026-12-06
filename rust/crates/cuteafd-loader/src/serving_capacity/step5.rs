@@ -45,7 +45,9 @@ impl Step5KvFormats {
 
     /// Candidate programs needed by the selected cache owners. CSA runs on a
     /// whole owner; target SWA can split its heads and MTP uses whole heads.
+    /// A `*_live` decode twin follows its base program's cache record.
     pub fn program_enabled(self, name: &str) -> bool {
+        let name = name.strip_suffix("_live").unwrap_or(name);
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
         let Some((namespace, stem)) = name.split_once('_') else { return false };
         let csa = namespace == "step5";
@@ -665,7 +667,12 @@ mod format_selection_tests {
         for name in ["step5_pack_int_kv_plane_i8", "step5_pack_int_kv_plane_i4",
             "step52_pack_int_kv_plane_i8", "step5_csa_attention_kv_i8_i4", "step52_swa_attention_kv_i8"] {
             assert!(!default.program_enabled(name), "default must not load {name}");
+            assert!(!default.program_enabled(&format!("{name}_live")), "default must not load {name}_live");
         }
+        // Live decode twins follow their base cache record.
+        assert!(formats.program_enabled("step5_csa_attention_kv_i8_i4_live"));
+        assert!(!formats.program_enabled("step5_csa_attention_kv_i4_live"));
+        assert!(default.program_enabled("step5_csa_attention_fp8_live"));
         // Windowed SWA i4 remains strictly refused.
         assert!(matches!(
             Step5KvFormats::resolve(GqaPlaneKvLayout::Fp8.into(), None, Some(cuteafd_core::KvPrecision::I4)),
