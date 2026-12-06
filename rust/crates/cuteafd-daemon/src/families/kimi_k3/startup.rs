@@ -11,6 +11,60 @@ use cuteafd_loader::{families::kimi_k3::config::KimiK3Config, placement::{Demand
 use std::{net::SocketAddr, path::Path, rc::Rc, sync::Arc};
 const HIDDEN: usize = 7168;
 
+/// Whether Kimi K3 / K3.1 bucketed decode graphs have cleared bitwise
+/// `spec == decode`, fidelity, graph VRAM and ABBA qualification (#316).
+/// Until then the shared default `auto` keeps Kimi K3 on exact-row graphs and
+/// only an explicit `on` captures buckets (failing closed when anything is
+/// missing).
+pub(crate) const QUALIFIED: bool = false;
+
+/// The mode Kimi K3 resolves: `auto` on an unqualified family stays exact-row.
+pub(crate) fn effective_mode(
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    qualified: bool,
+) -> crate::shared::decode_graph::DecodeGraphBuckets {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    match requested {
+        DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
+        mode => mode,
+    }
+}
+
+/// Resolves `--decode-graph-buckets` for Kimi K3 / K3.1 through the shared
+/// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
+/// programs/ABI, or a straddled projection threshold; `auto` stays exact-row
+/// until [`QUALIFIED`].
+pub(crate) fn resolve_decode_graph_buckets_mode(
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    qualified: bool,
+    decode_graphs: bool,
+    buckets: &[usize],
+    requirements: impl FnOnce() -> crate::shared::decode_graph::LiveDecodeRequirements,
+    check_thresholds: impl FnOnce(&[usize]) -> Result<()>,
+) -> Result<bool> {
+    let mode = effective_mode(requested, qualified);
+    if mode != requested {
+        tracing::info!(
+            family = "kimi_k3",
+            ?requested,
+            "decode graph buckets: auto keeps exact-row graphs until Kimi K3 qualifies"
+        );
+    }
+    let active = crate::shared::decode_graph::resolve_decode_graph_buckets(
+        "kimi_k3",
+        mode,
+        decode_graphs,
+        buckets,
+        requirements,
+        check_thresholds,
+    )?;
+    if active {
+        crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
+            .validate("kimi_k3 tail", None)?;
+    }
+    Ok(active)
+}
+
 const MEMORY_PHASE_DIAGNOSTIC: &str = "CUTEAFD_DIAG_KIMI_STARTUP_MEMORY";
 
 fn memory_phase_mode(value: Option<&str>) -> Result<bool> {
@@ -319,9 +373,10 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     memory.sample("modules-context-attention")?;
     let active_decode_rows = decode_rows.min(unit);
     let decode_buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(active_decode_rows);
-    let decode_buckets_active = crate::shared::decode_graph::resolve_decode_graph_buckets(
-        "kimi_k3",
+    let effective_bucket_mode = effective_mode(options.decode_graph_buckets, QUALIFIED);
+    let decode_buckets_active = resolve_decode_graph_buckets_mode(
         options.decode_graph_buckets,
+        QUALIFIED,
         options.graphs && options.decode_graphs,
         &decode_buckets,
         || combine_rank_live_requirements(&native, &context_programs, active_decode_rows),
@@ -333,10 +388,6 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             crate::shared::decode_graph::check_bucket_thresholds(buckets, &thresholds)
         },
     )?;
-    if decode_buckets_active {
-        crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
-            .validate("kimi_k3 tail", None)?;
-    }
     let diagnostics = cuteafd_loader::serving_capacity::peer_wait_diagnostics();
     let inventory = RuntimeInventory::measure(library, &options.devices, InventoryPhase::PreWeight, |_| {
         if RANKS == 2 {
@@ -562,7 +613,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, &mut memory)?
         .with_served_context(options.max_context)?;
     let decode_buckets_active = resolve_context_live_buckets(
-        options.decode_graph_buckets,
+        effective_bucket_mode,
         decode_buckets_active,
         engine.check_context_live_ready(),
     )?;
@@ -1258,6 +1309,99 @@ mod decode_extent_tests {
             ).unwrap_err()
         );
         assert!(err.contains("rank 1") && err.contains("cudaErrorNoDevice"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn unqualified_kimi_keeps_auto_exact_row_and_admits_explicit_on() -> Result<()> {
+        use crate::shared::decode_graph::{
+            DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
+        };
+        assert!(!QUALIFIED);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+
+        let buckets_64 = effective_zero_waste_row_buckets(64);
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        let ok = |_: &[usize]| Ok(());
+
+        let probed = std::cell::Cell::new(false);
+        let watch = || {
+            probed.set(true);
+            ready()
+        };
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Auto,
+            QUALIFIED,
+            true,
+            &buckets_64,
+            watch,
+            ok,
+        )?);
+        assert!(!probed.get(), "unqualified auto must not probe or capture buckets");
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Off,
+            true,
+            true,
+            &buckets_64,
+            ready,
+            ok,
+        )?);
+
+        for max_rows in [64usize, 128] {
+            let buckets = effective_zero_waste_row_buckets(max_rows);
+            assert!(resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::On,
+                QUALIFIED,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?);
+            assert!(resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::Auto,
+                true,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?);
+        }
+
+        let err = resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::On,
+            QUALIFIED,
+            false,
+            &buckets_64,
+            ready,
+            ok,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--decode-graphs true"), "{err}");
+
+        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["kimik3_kda_m64_live".into()]);
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Auto,
+            true,
+            true,
+            &buckets_64,
+            missing,
+            ok,
+        )?);
+        let err = resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::On,
+            QUALIFIED,
+            true,
+            &buckets_64,
+            missing,
+            ok,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("kimik3_kda_m64_live"), "{err}");
         Ok(())
     }
 }

@@ -529,14 +529,15 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     qualified = run_bash("family_supports_decode_graph_buckets glm5_flash")
     assert qualified.returncode == 0, qualified.stderr
     assert run_bash("family_wires_decode_graph_buckets glm5_flash").returncode == 0
-    # V4.1 is wired but not yet qualified: `on` passes the launcher, auto stays exact-row in serve.
-    assert run_bash("family_supports_decode_graph_buckets deepseek_v41").returncode != 0
-    assert run_bash("family_wires_decode_graph_buckets deepseek_v41").returncode == 0
-    for value in ("", "auto", "off", "on"):
-        wired = run_bash(f'release_check_decode_graph_buckets deepseek_v41 on "{value}"')
-        assert wired.returncode == 0, (value, wired.stderr)
-    assert run_bash("release_check_decode_graph_buckets deepseek_v41 off on").returncode == 2
-    for family in ("mimo_v2", "glm5", "kimi_k3", "qwen4"):
+    # V4.1 and Kimi K3 are wired but not yet qualified: `on` passes the launcher, auto stays exact-row in serve.
+    for family in ("deepseek_v41", "kimi_k3"):
+        assert run_bash(f"family_supports_decode_graph_buckets {family}").returncode != 0, family
+        assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode == 0, family
+        for value in ("", "auto", "off", "on"):
+            wired = run_bash(f'release_check_decode_graph_buckets {family} on "{value}"')
+            assert wired.returncode == 0, (family, value, wired.stderr)
+        assert run_bash(f"release_check_decode_graph_buckets {family} off on").returncode == 2, family
+    for family in ("mimo_v2", "glm5", "qwen4"):
         unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
         assert unqualified.returncode != 0, family
         assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode != 0, family
