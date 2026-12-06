@@ -49,6 +49,9 @@ AOT exports come from each host's export cache (<cache root>/export-cache,
 keyed by what each export read); CUTEAFD_WIP_EXPORT_CACHE=off exports everything.
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
+CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
+namespaces that export zero-waste *_live decode programs for bucketed decode
+graphs; unset keeps the default (glmf) and empty exports none.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
 
@@ -207,6 +210,15 @@ if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
   wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
 fi
+# Live-row namespaces (*_live decode programs, #300): forwarded to the coordinator
+# leg only when set, so an unset build's environment, slot key and native key
+# are unchanged (the build then passes CMake its default, glmf).
+wip_live_row_env=()
+if [[ -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]]; then
+  [[ "$CUTEAFD_WIP_LIVE_ROW_FAMILIES" =~ ^([a-z][a-z0-9_]*([,;][a-z][a-z0-9_]*)*)?$ ]] ||
+    release_die "CUTEAFD_WIP_LIVE_ROW_FAMILIES must be a comma-separated list of live-row namespaces, got: $CUTEAFD_WIP_LIVE_ROW_FAMILIES"
+  wip_live_row_env=(-e "CUTEAFD_WIP_LIVE_ROW_FAMILIES=$CUTEAFD_WIP_LIVE_ROW_FAMILIES")
+fi
 echo "WIP AOT scopes ($wip_program_family): ${wip_scope_summary[*]}"
 case "${CUTEAFD_RELEASE_DEV_IMAGE_SOURCE:-registry}" in registry|build) ;; *) release_die "CUTEAFD_RELEASE_DEV_IMAGE_SOURCE must be registry or build" ;; esac
 release_validate_wip_instance
@@ -261,6 +273,7 @@ if ((dry_run)); then
   echo "  Audio AOT: $audio_aot"
   echo "  FP8 BF16-input siblings: ${bf16_families:-<none>}"
   echo "  EXLR8 AOT: ${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
+  echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf>}"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry >/dev/null
   echo "  Spark cache plan (host HOME template; states/admission and uid rechecked on each Spark, no SSH):"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry aarch64 >/dev/null
@@ -1153,6 +1166,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
       done
       # Keyed only when on, so every existing slot keeps its build key.
       [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
+      [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
     } | sha256sum | awk '{print $1}'
   )"
   # Each role's key adds the dev image that builds it.
@@ -1520,6 +1534,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}" \
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
+    ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \
     -e "CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES:-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}" \
     -e "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
     -e "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families" \
