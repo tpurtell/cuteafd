@@ -192,6 +192,8 @@ pub(crate) struct EngineArgs {
     /// clean adaptive mixed-content qualification; explicit false disables it.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Expert input rows sent to the Spark ranks: FP8 K32 wire rows, BF16
     /// (the ranks load the `fp8-mimo-bf16` package too), or BF16 for decode
     /// steps only.
@@ -1391,10 +1393,6 @@ impl Opened {
                 engine.attach_peer(device, std::rc::Rc::clone(peer_owner), shares.pop().context("head-split shares")?,
                     usize::try_from(preflight.working_set.prefill_lanes)?)?;
             }
-            if preflight.graph_layout.enabled {
-                engine.configure_graph_cache(&preflight.graph_layout.reserves,
-                    &preflight.graph_layout.bootstraps, &preflight.graph_layout.policies)?;
-            }
             engine.mtp = mtp;
             if let Some(dir) = &draft_dir {
                 let started = Instant::now();
@@ -1477,6 +1475,11 @@ impl Opened {
             }
                 if let Some(budget) = args.l2.budget(&self.library, crate::shared::l2_prefetch::OTHER_DEFAULT)? {
                 engine.l2 = Some(crate::shared::l2_prefetch::L2Prefetch::new(&self.library, budget, &engine.decode_read_order())?);
+            }
+            engine.configure_buckets(args.decode_graph_buckets)?;
+            if preflight.graph_layout.enabled {
+                engine.configure_graph_cache(&preflight.graph_layout.reserves,
+                    &preflight.graph_layout.bootstraps, &preflight.graph_layout.policies)?;
             }
             engine.configure_packing(args.prefill_packing.unwrap_or_default())?;
             if let Some(drafter) = &engine.drafter { drafter.prepare_workspace()?; }
