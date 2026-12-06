@@ -53,24 +53,20 @@ thread_local! {
 /// Whether this engine thread captures bucketed (`*d_live_rows`) decode graphs.
 pub(crate) fn buckets_active() -> bool { BUCKETS.with(std::cell::Cell::get) }
 
-/// Startup: resolve `--decode-graph-buckets` for this engine thread. Call
-/// before [`attach`] and before any startup capture; `On` fails closed.
+/// Startup: resolve `--decode-graph-buckets` for this engine thread through
+/// the shared resolver. Call before [`attach`] and before any startup capture;
+/// `on` fails closed, unqualified `auto` stays exact-row.
 pub(crate) fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
-    mode: super::v41_live_rows::DecodeGraphBuckets, decode_graphs: bool) -> Result<bool> {
-    use super::v41_live_rows::{resolve, BucketEligibility, LiveDecodeRequirements};
+    mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool) -> Result<bool> {
+    use super::v41_live_rows::{live_decode_requirements, resolve, QUALIFIED};
     // Correctness needs no `*_live` kernel: every captured V4.1 kernel is
     // per-row, persistent writes (KV/index/pool commits, route counts, expert
     // dispatch, D2H) run outside capture at the host live count, and every
     // consumer reads the host count. Banks that would need sentinel metadata
-    // stay exact-row (see `v41_live_rows` module docs). The zero-waste
-    // entry points only skip padded work, so their absence is reported, not fatal.
-    let active = resolve(mode, BucketEligibility { use_graphs: decode_graphs, max_rows: max_decode_rows() as usize },
-        LiveDecodeRequirements::default)?;
-    if active {
-        let missing = library.v41_missing_live_symbols();
-        tracing::info!(zero_waste = missing.is_empty(), ?missing,
-            "V4.1 bucketed decode graphs compute padded rows in kernels without a *_live entry point");
-    }
+    // stay exact-row (see `v41_live_rows` module docs). The shared contract
+    // still requires every V4.1 `*_live` entry point in the loaded library.
+    let active = resolve(mode, QUALIFIED, decode_graphs, max_decode_rows() as usize,
+        || live_decode_requirements(library))?;
     BUCKETS.with(|buckets| buckets.set(active));
     Ok(active)
 }
@@ -88,10 +84,8 @@ pub(crate) fn graph_rows(rows: u32, capacity: u32) -> u32 {
 
 fn graph_rows_for(active: bool, rows: u32, max_decode: u32, capacity: u32) -> u32 {
     if !active || rows == 0 || rows > max_decode { return rows; }
-    match super::v41_live_rows::bucket_rows(rows as usize, max_decode as usize) {
-        Ok(bucket) if bucket as u32 <= capacity => bucket as u32,
-        _ => rows,
-    }
+    let bucket = crate::shared::decode_graph::zero_waste_row_bucket(rows as usize, max_decode as usize) as u32;
+    if bucket <= capacity { bucket } else { rows }
 }
 
 pub(crate) fn pinned_shape(device: i32, rows: u32) -> bool {

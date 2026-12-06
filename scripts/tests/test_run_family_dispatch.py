@@ -9038,11 +9038,11 @@ def test_glm_flash_decode_graph_buckets_dispatch_and_fail_closed(tmp_path, graph
     ("on", "off", None),
     ("off", "auto", None),
     ("off", "off", None),
-    ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for deepseek_v41"),
+    ("on", "on", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_v41_decode_graph_buckets_generalized_fail_closed_until_qualified(tmp_path, graphs, buckets, expect_err):
+def test_v41_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
     keys = (
         "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nRTX_GPUS=1\nRTX_EXPERT_LAYERS=0\n"
         f"DECODE_GRAPHS={graphs}\n"
@@ -9060,7 +9060,10 @@ def test_v41_decode_graph_buckets_generalized_fail_closed_until_qualified(tmp_pa
         return
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-native" in line and "docker run -d" in line)
-    assert "--decode-graph-buckets" not in serve
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
 @pytest.mark.parametrize("graphs,buckets,expect_err", [

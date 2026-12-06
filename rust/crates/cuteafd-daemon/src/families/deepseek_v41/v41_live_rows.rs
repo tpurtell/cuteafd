@@ -1,5 +1,6 @@
-//! V4.1 zero-waste `*d_live_rows` bucketed decode graphs: bucket ladder,
-//! route-threshold registry and mode resolution.
+//! V4.1 zero-waste `*d_live_rows` bucketed decode graphs: the V4.1 route
+//! threshold registry, live ABI requirements and the family's use of the
+//! shared `--decode-graph-buckets` switch (`shared::decode_graph`).
 //!
 //! Bucketed banks (startup-resolved, `graph_policy::graph_rows`): attention
 //! query (and its TP2 prefix), attention output, index query, window, backbone
@@ -14,15 +15,12 @@
 //! a valid view copy; the AOT kernel's invalid-row path is unverified),
 //! `Tp2FfnGraphs` (block phase machine checks `rows == count`), target head
 //! (exact cuBLAS mode picks its algorithm per N) and the dSpark chain/terminal
-//! (request-stride layouts and per-N cuBLAS Markov/head GEMMs).
+//! (request-stride layouts and per-N cuBLAS Markov/head GEMMs). The head,
+//! greedy and drafter therefore follow the shared
+//! [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] rule.
 //!
-//! SEAM: this module is the V4.1-local stand-in for the shared helper that
-//! #308 hoists into `shared/decode_graph.rs` (`DecodeGraphBuckets`,
-//! `resolve_decode_graph_buckets`, `LiveDecodeRequirements`, `padded_to`, the
-//! zero-waste ladders). When #308 lands, replace the items marked `SEAM` with
-//! re-exports of the shared ones; the V4.1-specific threshold registry
-//! ([`route_thresholds`]) and ABI list stay here. Keep the signatures aligned
-//! with the GLM 5.3 Flash pilot so the swap is mechanical.
+//! Ladder, bucket choice, mode, requirements type and resolver are the shared
+//! ones; only the V4.1 thresholds, ABI list and qualification state live here.
 //!
 //! Contract (shared with the pilot, sparkinfer `b12x/_lib/live_rows.py`):
 //! a graph captured at bucket `B` replays for any live count `1..=B`. The live
@@ -30,153 +28,110 @@
 //! exit, whole-row skips and masked stores; it never changes K-reduction order
 //! or the arithmetic route, which the host still selects from `B`. Every route
 //! threshold therefore sits on a ladder rung, checked by [`check_ladder`].
-use anyhow::{ensure, Result};
-use crate::shared::decode_graph::{check_bucket_thresholds, ProjectionThreshold};
+use anyhow::Result;
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+    zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
+    ProjectionThreshold};
 
-/// SEAM(#308): zero-waste bucketed decode/verify graph mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum DecodeGraphBuckets {
-    /// Exact-row decode graphs (one graph per live count), the current path.
-    #[default]
-    Off,
-    /// Bucketed graphs when every route threshold sits on a rung and graphs
-    /// are on; otherwise exact-row graphs.
-    Auto,
-    /// Require bucketed graphs; fail closed at startup when anything is missing.
-    On,
+/// Family name the shared resolver logs and errors with.
+pub(crate) const FAMILY: &str = "deepseek_v41";
+
+/// Whether V4.1 bucketed decode graphs have cleared bitwise `spec == decode`,
+/// fidelity, graph VRAM and ABBA qualification. Until then the shared
+/// default `auto` keeps V4.1 on exact-row graphs and only an explicit `on`
+/// captures buckets (failing closed when anything is missing).
+pub(crate) const QUALIFIED: bool = false;
+
+/// Head, greedy and drafter stay outside the bucketed graphs at exact rows.
+pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
+    BucketedTailCapturePolicy::ExactRowOutsideGraph;
+
+/// The mode V4.1 resolves: `auto` on an unqualified family stays exact-row.
+pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
+    match requested {
+        DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
+        mode => mode,
+    }
 }
 
-/// The serving request. `NativeServeArgs` (cli.rs, outside this family) does
-/// not carry `--decode-graph-buckets` yet; once it does, both serve startups
-/// pass `args.decode_graph_buckets` instead and this goes away.
-pub(crate) fn requested_mode() -> DecodeGraphBuckets { DecodeGraphBuckets::Off }
-
-/// SEAM(#308): the pilot ladder for `decode_rows <= 64`.
-pub(crate) const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
-/// SEAM(#308): the pilot ladder for wide decode (`decode_rows` up to 128).
-pub(crate) const WIDE_ZERO_WASTE_ROW_BUCKETS: [usize; 9] = [1, 4, 8, 16, 32, 48, 64, 96, 128];
-
-/// The rungs one V4.1 lane admitted to `max_rows` captures: the pilot rungs
-/// below `max_rows`, then `max_rows` itself (a workspace narrower or between
-/// rungs clamps to its own width, as the pilot does).
+/// The rungs one V4.1 lane admitted to `max_rows` captures: the shared rungs
+/// below `max_rows`, then `max_rows` itself, which is where the shared
+/// `zero_waste_row_bucket` clamps a workspace narrower than, between or above
+/// the shared rungs. The threshold check runs on this effective set.
 pub(crate) fn ladder(max_rows: usize) -> Vec<usize> {
     debug_assert!(max_rows > 0);
-    let base: &[usize] = if max_rows > 64 { &WIDE_ZERO_WASTE_ROW_BUCKETS } else { &ZERO_WASTE_ROW_BUCKETS };
-    let mut rungs: Vec<usize> = base.iter().copied().filter(|&rung| rung < max_rows).collect();
+    let mut rungs: Vec<usize> = zero_waste_row_buckets(max_rows).iter().copied()
+        .filter(|&rung| rung < max_rows).collect();
     rungs.push(max_rows);
     rungs
-}
-
-/// SEAM(#308, pilot `padded_to`): the bucket a live count of `rows` replays in.
-pub(crate) fn bucket_rows(rows: usize, max_rows: usize) -> Result<usize> {
-    ensure!(rows > 0 && rows <= max_rows, "V4.1 live rows {rows} outside 1..={max_rows}");
-    let base: &[usize] = if max_rows > 64 { &WIDE_ZERO_WASTE_ROW_BUCKETS } else { &ZERO_WASTE_ROW_BUCKETS };
-    Ok(base.iter().copied().find(|&rung| rung >= rows).unwrap_or(max_rows).min(max_rows))
-}
-
-/// One arithmetic or compiled-capacity route edge in a V4.1 decode kernel.
-/// `rows <= skinny_rows` takes one route, `rows > skinny_rows` another.
-/// `source` cites the code that makes the choice so drift is reviewable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RouteThreshold {
-    pub name: &'static str,
-    pub skinny_rows: usize,
-    pub source: &'static str,
 }
 
 /// Every row-count route edge reached inside a V4.1 decode/verify graph that a
 /// bucket could straddle. A bucket replay picks the route of `B`, an exact
 /// replay the route of the live count; they agree only when no edge lies
-/// strictly between two adjacent rungs.
+/// strictly between two adjacent rungs. Each edge cites the choosing code in
+/// a comment so drift is reviewable.
 ///
 /// Edges above every admitted width (FP8 1024/4096 covers, the hc_mixes
 /// `sm_count * 8` pipe route, the post L2 budget) are listed when they are a
 /// fixed constant and omitted when they depend on the device, which is fine
 /// while `max_decode_rows <= 256`.
-pub(crate) fn route_thresholds() -> Vec<RouteThreshold> {
+pub(crate) fn route_thresholds() -> Vec<ProjectionThreshold> {
     let mut edges = Vec::new();
-    // FP8 decode/target covers: `V41Fp8Plan::select` takes the first compiled
-    // capacity >= rows (`cuteafd-ffi/.../v41_fp8_plan.rs` `capacities`/`select`).
+    // FP8 target covers: `V41Fp8Plan::select` takes the first compiled
+    // capacity >= rows (cuteafd-ffi v41_fp8_plan.rs `capacities`/`select`).
     for cover in cuteafd_core::V41_TARGET_CAPACITIES {
-        edges.push(RouteThreshold { name: "fp8.target_cover", skinny_rows: cover as usize,
-            source: "cuteafd-ffi/src/families/deepseek_v41/v41_fp8_plan.rs capacities()" });
+        edges.push(ProjectionThreshold { name: "fp8.target_cover", skinny_rows: cover as usize });
     }
+    // FP8 decode covers (cuteafd-core dspark_verify.rs V41_DECODE_CAPACITIES).
     for cover in cuteafd_core::V41_DECODE_CAPACITIES {
-        edges.push(RouteThreshold { name: "fp8.decode_cover", skinny_rows: cover,
-            source: "cuteafd-core/src/dspark_verify.rs V41_DECODE_CAPACITIES" });
+        edges.push(ProjectionThreshold { name: "fp8.decode_cover", skinny_rows: cover });
     }
     edges.extend([
-        // `cuteafd_v41_hc_mixes`: project_kernel (<=16), mixes_small_2d<2> (<=32),
-        // mixes_small_2d<8> (<=160); `_workspace` uses the AOT split-K at <=16.
-        RouteThreshold { name: "hc_mixes.split_k", skinny_rows: 16,
-            source: "native/families/deepseek_v41/cuda/v41_hc.cu cuteafd_v41_hc_mixes(_workspace)" },
-        RouteThreshold { name: "hc_mixes.small_2d_2", skinny_rows: 32,
-            source: "native/families/deepseek_v41/cuda/v41_hc.cu cuteafd_v41_hc_mixes" },
-        RouteThreshold { name: "hc_mixes.small_2d_8", skinny_rows: 160,
-            source: "native/families/deepseek_v41/cuda/v41_hc.cu cuteafd_v41_hc_mixes" },
-        // `cuteafd_v41_hc_post`: scalar kernel at <=16, vec4 above.
-        RouteThreshold { name: "hc_post.vec4", skinny_rows: 16,
-            source: "native/families/deepseek_v41/cuda/v41_hc.cu cuteafd_v41_hc_post" },
-        // `V41Hc::try_begin`: the lagged AOT begin runs up to 256 rows.
-        RouteThreshold { name: "hc_begin.lagged", skinny_rows: 256,
-            source: "cuteafd-ffi/src/families/deepseek_v41/v41_hc.rs try_begin" },
-        // `cuteafd_v41_router`: skinny activated-score select at <=256.
-        RouteThreshold { name: "router.skinny", skinny_rows: 256,
-            source: "native/shared/cuda/expert_router.cu cuteafd_v41_router" },
+        // v41_hc.cu `cuteafd_v41_hc_mixes(_workspace)`: project_kernel (<=16),
+        // mixes_small_2d<2> (<=32), mixes_small_2d<8> (<=160); `_workspace`
+        // uses the AOT split-K at <=16.
+        ProjectionThreshold { name: "hc_mixes.split_k", skinny_rows: 16 },
+        ProjectionThreshold { name: "hc_mixes.small_2d_2", skinny_rows: 32 },
+        ProjectionThreshold { name: "hc_mixes.small_2d_8", skinny_rows: 160 },
+        // v41_hc.cu `cuteafd_v41_hc_post`: scalar kernel at <=16, vec4 above.
+        ProjectionThreshold { name: "hc_post.vec4", skinny_rows: 16 },
+        // cuteafd-ffi v41_hc.rs `V41Hc::try_begin`: the lagged AOT begin runs up to 256 rows.
+        ProjectionThreshold { name: "hc_begin.lagged", skinny_rows: 256 },
+        // expert_router.cu `cuteafd_v41_router`: skinny activated-score select at <=256.
+        ProjectionThreshold { name: "router.skinny", skinny_rows: 256 },
     ]);
     edges
 }
 
-/// The registered edges in the shape the shared checker takes.
-fn projection_thresholds(edges: &[RouteThreshold]) -> Vec<ProjectionThreshold> {
-    edges.iter().map(|edge| ProjectionThreshold { name: edge.name, skinny_rows: edge.skinny_rows }).collect()
-}
-
-/// Proves no rung of `ladder(max_rows)` straddles a registered V4.1 route.
+/// V4.1's `check_bucket_thresholds` registration: proves no rung of the
+/// effective ladder straddles a registered V4.1 route.
 pub(crate) fn check_ladder(max_rows: usize) -> Result<()> {
-    check_bucket_thresholds(&ladder(max_rows), &projection_thresholds(&route_thresholds()))
+    check_bucket_thresholds(&ladder(max_rows), &route_thresholds())
 }
 
-/// SEAM(#308, pilot `LiveDecodeRequirements`): why bucketed graphs are off.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct LiveDecodeRequirements {
-    /// Layout features without a zero-waste dispatcher on this path.
-    pub ineligible: Vec<String>,
-    /// Required `*_live` native symbols the loaded library does not export.
-    pub missing: Vec<String>,
+/// The probe the shared resolver runs: V4.1 has no ineligible layout today
+/// (every bank that cannot pad stays exact-row), and every V4.1-native
+/// `*_live` entry point must be exported. The required list is never empty.
+pub(crate) fn live_decode_requirements(library: &cuteafd_ffi::NativeLibrary) -> LiveDecodeRequirements {
+    LiveDecodeRequirements::checked(Vec::new(), library.v41_missing_live_symbols())
 }
 
-/// What the startup resolver needs to know about this serving instance.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BucketEligibility {
-    pub use_graphs: bool,
-    pub max_rows: usize,
-}
-
-/// SEAM(#308, pilot `resolve_decode_graph_buckets`): `true` when this instance
-/// captures bucketed decode graphs. `On` fails closed; `Auto` logs and keeps
-/// exact-row graphs.
-pub(crate) fn resolve(mode: DecodeGraphBuckets, eligibility: BucketEligibility,
+/// Resolves `--decode-graph-buckets` for this V4.1 instance through the shared
+/// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
+/// symbols or a straddled V4.1 route threshold; `auto` stays exact-row until
+/// [`QUALIFIED`].
+pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
-    let refuse = |reason: String| -> Result<bool> {
-        ensure!(mode != DecodeGraphBuckets::On, "--decode-graph-buckets on: {reason}");
-        tracing::info!(?mode, active = false, %reason, "V4.1 decode graph buckets");
-        Ok(false)
-    };
-    if mode == DecodeGraphBuckets::Off {
-        tracing::info!(?mode, active = false, "V4.1 decode graph buckets");
-        return Ok(false);
+    let mode = effective_mode(requested, qualified);
+    if mode != requested {
+        tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until V4.1 qualifies");
     }
-    if !eligibility.use_graphs { return refuse("requires --decode-graphs true".into()); }
-    let req = requirements();
-    if !req.ineligible.is_empty() { return refuse(format!("unsupported: {}", req.ineligible.join("; "))); }
-    if !req.missing.is_empty() {
-        return refuse(format!("missing zero-waste *_live symbols: {}", req.missing.join(", ")));
-    }
-    if let Err(error) = check_ladder(eligibility.max_rows) { return refuse(format!("{error:#}")); }
-    tracing::info!(?mode, active = true, buckets = ?ladder(eligibility.max_rows),
-        "V4.1 zero-waste *d_live_rows decode graph buckets active");
-    Ok(true)
+    let rungs = ladder(max_rows);
+    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &rungs, requirements,
+        |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
+    if active { TAIL_CAPTURE_POLICY.validate("deepseek_v41 head/greedy/dSpark", None)?; }
+    Ok(active)
 }
 
 #[cfg(test)]
@@ -184,34 +139,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bucket_choice_rounds_up_to_the_next_rung_and_clamps_at_the_workspace() {
-        for (rows, bucket) in [(1, 1), (2, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16),
-            (17, 32), (32, 32), (33, 48), (48, 48), (49, 64), (64, 64)] {
-            assert_eq!(bucket_rows(rows, 64).unwrap(), bucket, "rows={rows}");
-        }
-        for (rows, bucket) in [(64, 64), (65, 96), (96, 96), (97, 128), (128, 128)] {
-            assert_eq!(bucket_rows(rows, 128).unwrap(), bucket, "rows={rows}");
-        }
-        // Non-rung workspaces clamp to their own width.
-        assert_eq!(bucket_rows(20, 24).unwrap(), 24);
-        assert_eq!(bucket_rows(70, 80).unwrap(), 80);
-        assert!(bucket_rows(0, 64).is_err());
-        assert!(bucket_rows(65, 64).is_err());
-        // Every live count lands in a captured rung.
-        for max_rows in [1, 4, 16, 24, 64, 80, 96, 128] {
+    fn every_live_count_replays_in_a_captured_rung_of_the_shared_ladder() {
+        use crate::shared::decode_graph::zero_waste_row_bucket;
+        for max_rows in [1, 4, 16, 24, 64, 80, 96, 128, 256] {
             let rungs = ladder(max_rows);
             for rows in 1..=max_rows {
-                let bucket = bucket_rows(rows, max_rows).unwrap();
+                let bucket = zero_waste_row_bucket(rows, max_rows);
                 assert!(rungs.contains(&bucket) && bucket >= rows, "rows={rows} max={max_rows}");
             }
         }
     }
 
     #[test]
-    fn ladders_match_the_pilot_and_shrink_graph_counts() {
+    fn ladders_are_the_shared_rungs_clamped_at_the_workspace() {
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::{
+            WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS};
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(128), WIDE_ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
+        assert_eq!(ladder(80), [1, 4, 8, 16, 32, 48, 64, 80]);
+        assert_eq!(ladder(256), [1, 4, 8, 16, 32, 48, 64, 96, 128, 256]);
         assert_eq!(ladder(1), [1]);
         // An exact-row bank holds up to one graph per width; a bucketed bank
         // one per rung: 64 -> 7 and 128 -> 9 per layer and site.
@@ -328,12 +275,12 @@ mod tests {
             check_ladder(max_rows).unwrap_or_else(|error| panic!("max_rows={max_rows}: {error:#}"));
         }
         // A 256-row lane would jump 128 -> 256 across the hc_mixes 160 route:
-        // the resolver keeps such a lane on exact-row graphs.
+        // the resolver keeps such a lane on exact-row graphs, and `on` refuses it.
         let error = check_ladder(256).unwrap_err().to_string();
         assert!(error.contains("hc_mixes.small_2d_8"), "{error}");
-        let wide = BucketEligibility { use_graphs: true, max_rows: 256 };
-        assert!(!resolve(DecodeGraphBuckets::Auto, wide, LiveDecodeRequirements::default).unwrap());
-        assert!(resolve(DecodeGraphBuckets::On, wide, LiveDecodeRequirements::default).is_err());
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 256, ready).unwrap());
+        let error = resolve(DecodeGraphBuckets::On, false, true, 256, ready).unwrap_err().to_string();
+        assert!(error.contains("hc_mixes.small_2d_8") && error.contains(FAMILY), "{error}");
         let edges = route_thresholds();
         // FP8 cover edges named in the audit, and the hc/router edges.
         for edge in [1, 16, 64, 256] {
@@ -351,27 +298,61 @@ mod tests {
 
     #[test]
     fn a_straddled_threshold_fails_closed_with_its_name() {
-        let error = check_bucket_thresholds(&[1, 4, 8, 32],
-            &projection_thresholds(&route_thresholds())).unwrap_err();
+        let error = check_bucket_thresholds(&[1, 4, 8, 32], &route_thresholds()).unwrap_err();
         assert!(error.to_string().contains("16"), "{error:#}");
     }
 
+    fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }
+
     #[test]
-    fn resolution_is_off_by_default_and_on_fails_closed() {
-        let eligible = BucketEligibility { use_graphs: true, max_rows: 64 };
-        let ready = LiveDecodeRequirements::default;
-        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Off);
-        assert!(!resolve(DecodeGraphBuckets::Off, eligible, ready).unwrap());
-        assert!(resolve(DecodeGraphBuckets::Auto, eligible, ready).unwrap());
-        assert!(resolve(DecodeGraphBuckets::On, eligible, ready).unwrap());
-        let missing = || LiveDecodeRequirements { missing: vec!["cuteafd_v41_hc_pre_live".into()], ..Default::default() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, eligible, missing).unwrap());
-        let error = resolve(DecodeGraphBuckets::On, eligible, missing).unwrap_err();
-        assert!(error.to_string().contains("cuteafd_v41_hc_pre_live"));
-        let eager = BucketEligibility { use_graphs: false, max_rows: 64 };
-        assert!(!resolve(DecodeGraphBuckets::Auto, eager, ready).unwrap());
-        assert!(resolve(DecodeGraphBuckets::On, eager, ready).is_err());
-        let ineligible = || LiveDecodeRequirements { ineligible: vec!["windowed rows".into()], ..Default::default() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, eligible, ineligible).unwrap());
+    fn v41_is_admitted_under_the_shared_switch_and_keeps_its_default() {
+        // The shared CLI default is `auto`; unqualified V4.1 keeps exact-row
+        // graphs on it, so default serving is unchanged until qualification.
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
+        assert!(!QUALIFIED);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+        let probed = std::cell::Cell::new(false);
+        let watch = || { probed.set(true); ready() };
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, watch).unwrap());
+        assert!(!probed.get(), "unqualified auto never probes or captures buckets");
+        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready).unwrap());
+        // An explicit `on` admits V4.1 buckets at both shipped decode widths.
+        for max_rows in [64, 128] {
+            assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
+            assert!(resolve(DecodeGraphBuckets::Auto, true, true, max_rows, ready).unwrap(), "{max_rows}");
+        }
+        // `on` fails closed on eager decode, missing symbols and ineligible launches.
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
+        assert!(error.contains("--decode-graphs true"), "{error}");
+        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["cuteafd_v41_hc_pre_live".into()]);
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing).unwrap());
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
+        assert!(error.contains("cuteafd_v41_hc_pre_live"), "{error}");
+        let ineligible = || LiveDecodeRequirements::ineligible("windowed rows");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, ineligible).unwrap());
+        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible).is_err());
+        assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
+    }
+
+    #[test]
+    fn live_requirements_are_non_vacuous_against_a_library_without_v41_symbols() -> anyhow::Result<()> {
+        use cuteafd_ffi::V41_LIVE_DECODE_SYMBOLS;
+        assert!(!V41_LIVE_DECODE_SYMBOLS.is_empty());
+        // A real native library that exports none of the V4.1 entry points.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let requirements = live_decode_requirements(&library);
+        assert!(requirements.ineligible.is_empty());
+        assert_eq!(requirements.missing, V41_LIVE_DECODE_SYMBOLS);
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, || live_decode_requirements(&library))
+            .unwrap_err().to_string();
+        for symbol in V41_LIVE_DECODE_SYMBOLS {
+            assert!(error.contains(symbol), "{symbol} not reported: {error}");
+        }
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, || live_decode_requirements(&library))?);
+        Ok(())
     }
 }

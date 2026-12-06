@@ -159,10 +159,6 @@ pub(crate) fn start_worker(args: crate::cli::NativeServeArgs)
 
 fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
     args.expert_usage_enabled()?;
-    ensure!(
-        args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
-        "deepseek_v41: --decode-graph-buckets=on is not yet qualified for serve-native; use auto or off"
-    );
     cuteafd_core::concurrency::validate("deepseek_v41", u64::from(args.concurrency))?;
     ensure!(args.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
         "V4.1 uses built-in bounded replay for partial matches; --prefix-partial is MiMo-only");
@@ -777,10 +773,9 @@ fn worker(
         if let Some(draft) = &mut draft { draft.visit_graph_banks(f)?; }
         Ok(())
     };
-    // Resolve bucketed decode graphs on this engine thread before any bank
-    // attaches or captures. NativeServeArgs has no --decode-graph-buckets
-    // flag yet (cli.rs), so serving stays on exact-row graphs (Off).
-    super::graph_policy::configure_buckets(&lib, super::v41_live_rows::requested_mode(), args.decode_graphs)?;
+    // Resolve --decode-graph-buckets on this engine thread before any bank
+    // attaches or captures (shared switch; V4.1 thresholds and ABI probe).
+    super::graph_policy::configure_buckets(&lib, args.decode_graph_buckets, args.decode_graphs)?;
     super::graph_policy::attach(&lib, 1, lanes, args.decode_graphs, &mut visit)?;
     unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
         crate::shared::decode_graph::device::observe_completed(&lib, &mut visit) }?;
@@ -1425,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_serving_fails_closed_on_unqualified_decode_graph_buckets_on() {
+    fn normalize_serving_admits_every_decode_graph_buckets_mode() {
         use clap::Parser;
         use crate::shared::decode_graph::DecodeGraphBuckets;
 
@@ -1434,15 +1429,11 @@ mod tests {
             #[command(flatten)]
             args: crate::cli::NativeServeArgs,
         }
-        let mut on = Wrap::parse_from([
-            "cuteafd", "--snapshot", "/tmp/unused", "--native-lib", "/tmp/unused.so",
-            "--decode-graph-buckets", "on",
-        ]).args;
-        assert_eq!(on.decode_graph_buckets, DecodeGraphBuckets::On);
-        let err = super::normalize_serving(&mut on).unwrap_err();
-        assert!(format!("{err:#}").contains("--decode-graph-buckets=on is not yet qualified"), "{err:#}");
-
-        for value in ["auto", "off"] {
+        let default = Wrap::parse_from(["cuteafd", "--snapshot", "/tmp/unused", "--native-lib", "/tmp/unused.so"]).args;
+        assert_eq!(default.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        // Startup resolves the mode on the engine thread (graph_policy::configure_buckets);
+        // argument normalization accepts every mode.
+        for value in ["auto", "on", "off"] {
             let mut ok = Wrap::parse_from([
                 "cuteafd", "--snapshot", "/tmp/unused", "--native-lib", "/tmp/unused.so",
                 "--decode-graph-buckets", value,

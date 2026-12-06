@@ -1199,7 +1199,7 @@ done
 [[ -z "${PREFILL_PACKING:-}" ]] || args+=(--prefill-packing "$PREFILL_PACKING")
 [[ -z "$v41_decode_lanes" ]] || args+=(--decode-lanes "$resolved_decode_lanes")
 if [[ ${v41_decode_graphs:-on} == on ]]; then args+=(--decode-graphs true); else args+=(--decode-graphs false); fi
-if [[ -n "${v41_decode_graph_buckets:-}" ]] && family_supports_decode_graph_buckets deepseek_v41; then
+if [[ -n "${v41_decode_graph_buckets:-}" ]] && family_wires_decode_graph_buckets deepseek_v41; then
   args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
 fi
 [[ ( -z "$v41_decode_rows" || "$v41_decode_rows" == auto ) && "$resolved_decode_rows" == 64 ]] || args+=(--decode-rows "$resolved_decode_rows")
@@ -2162,7 +2162,7 @@ case $family in
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
-if [[ -n "$decode_graph_buckets" ]] && family_supports_decode_graph_buckets "$family"; then
+if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
 if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then

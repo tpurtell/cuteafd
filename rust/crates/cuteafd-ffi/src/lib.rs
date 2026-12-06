@@ -23,6 +23,7 @@ pub use families::deepseek_v41::v41_index_topk::V41IndexTopK;
 pub use families::deepseek_v41::v41_sparse_attention::{V41SparseAttention, V41SparseBatch, V41SparseBatchRecipe, V41SparseSource, V41SparseWindow};
 pub use families::deepseek_v41::v41_index_scores::V41IndexScores;
 pub use families::deepseek_v41::v41_kv::{V41Kv, V41KvStoreLayer, V41KvStoreLayers};
+pub use families::deepseek_v41::v41_live_rows::V41_LIVE_DECODE_SYMBOLS;
 pub use families::deepseek_v41::v41_vision::V41VisionOps;
 pub use families::deepseek_v41::v41_compressor::V41Compressor;
 pub use families::deepseek_v41::v41_dspark_attention::{V41DsparkAttention,V41AttentionWindow};

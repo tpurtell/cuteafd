@@ -522,14 +522,23 @@ family_prefill_mode() {
   esac
 }
 # Families that have cleared bitwise spec==decode + ABBA qualification for
-# zero-waste `*d_live_rows` bucketed decode/verify graphs (#300). Qualified
-# families forward explicit DECODE_GRAPH_BUCKETS values to their serve CLI
-# (unset/auto defaults to ON when *_live programs/ABI and thresholds align).
-# Unqualified families accept unset/auto/off (staying on exact-row graphs) and
-# fail closed on `on`.
+# zero-waste `*d_live_rows` bucketed decode/verify graphs (#300): unset/auto
+# defaults to ON when *_live programs/ABI and thresholds align.
 family_supports_decode_graph_buckets() {
   case "$1" in
     glm5_flash) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Families whose serve CLI resolves DECODE_GRAPH_BUCKETS: qualified families
+# plus wired families under qualification (deepseek_v41: `on` captures
+# buckets, auto stays exact-row until qualified). Explicit values are
+# forwarded. Every other family accepts unset/auto/off (staying on exact-row
+# graphs) and fails closed on `on`.
+family_wires_decode_graph_buckets() {
+  family_supports_decode_graph_buckets "$1" && return 0
+  case "$1" in
+    deepseek_v41) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -539,8 +548,8 @@ release_check_decode_graph_buckets() {
   case "$value" in
     on)
       [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
-      family_supports_decode_graph_buckets "$family" ||
-        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash); use auto or off"
+      family_wires_decode_graph_buckets "$family" ||
+        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash; wired: deepseek_v41); use auto or off"
       ;;
     auto|off) ;;
     *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
