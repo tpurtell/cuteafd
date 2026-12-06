@@ -320,7 +320,7 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
         let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested());
-        let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy)?;
+        let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
         cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
         let library = std::sync::Arc::new(base.load()?);

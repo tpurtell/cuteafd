@@ -150,7 +150,14 @@ pub(crate) struct Mounted<'r, 'a> {
     physical_pages: usize,
     peer: Option<PeerExchange<'a>>,
     link: Option<SparkLink<'a>>,
+    /// The Spark home: the rank that routes, sends and lands Spark waves and
+    /// whose one combine launch reads every intake plane of the link.
+    spark: usize,
+    /// Spark wave tables on the Spark home; also the local combine tables
+    /// when the Spark home is rank 0.
     exchange: Exchange<'a>,
+    /// Rank 0's local combine tables when the Spark home is rank 1.
+    local_exchange: Option<Exchange<'a>>,
     prefill_combine: Option<CoordinatorCombine<'a>>,
     decode_combine: Option<CoordinatorCombine<'a>>,
     quant: Option<Quantizer<'a>>,
@@ -177,7 +184,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
     /// are wired. Every rank must already hold the admitted core and metadata.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mount(
-        programs: &'a Programs<'a>,
+        programs: &'a [Programs<'a>],
         cfg: &'r ErgoConfig,
         ranks: Vec<Rank<'a>>,
         caches: &'r [RankCache<'a>],
@@ -185,6 +192,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         step: StepTables,
         physical_pages: usize,
         link: Option<SparkLink<'a>>,
+        spark: usize,
         local: Vec<super::local::LocalRank<'a>>,
         policy: ErgoPartialPolicy,
         placement_version: u64,
@@ -195,6 +203,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
         ensure!(
             matches!(ranks.len(), 1 | 2)
                 && ranks.len() == caches.len()
+                && programs.len() == ranks.len()
+                && spark < ranks.len()
                 && cfg.vocab_size == 262144
                 && step.rows == shape.unit_rows
                 && step.decode_rows == shape.decode_rows
@@ -203,7 +213,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 && ranks.iter().all(|rank| rank.step.layout() == step)
                 && link
                     .as_ref()
-                    .is_none_or(|link| link.device() == ranks[0].stream.device.id
+                    .is_none_or(|link| link.device() == ranks[spark].stream.device.id
                         && link.capacity() as usize >= shape.unit_rows
                         && link.waves() == shape.waves),
             "Ergo mounted rank/transport extent"
@@ -216,7 +226,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 && (onboarded < cfg.routed_layers() || link.is_none()),
             "Ergo local and remote owner coverage"
         );
-        let library = programs.library();
+        let library = programs[0].library();
         {
             let rank = &ranks[0];
             let ids = rank.p("token_ids", 0)?;
@@ -246,20 +256,24 @@ impl<'r, 'a> Mounted<'r, 'a> {
         } else {
             None
         };
-        let r = &ranks[0];
-        let mut exchange = Exchange::allocate(
-            r.stream.device,
-            shape.unit_rows,
-            shape.decode_rows,
-            shape.waves,
-            policy,
-            placement_version,
-            r.raw(),
-        )?;
+        let allocate = |r: &Rank<'a>| {
+            Exchange::allocate(
+                r.stream.device,
+                shape.unit_rows,
+                shape.decode_rows,
+                shape.waves,
+                policy,
+                placement_version,
+                r.raw(),
+            )
+        };
+        let mut exchange = allocate(&ranks[spark])?;
+        let mut local_exchange = (spark != 0).then(|| allocate(&ranks[0])).transpose()?;
         if onboarded > 0 {
+            let tables = local_exchange.as_mut().unwrap_or(&mut exchange);
             if let Some(peer) = &peer {
                 let p_base = channel_slot_base(Channel::Partials);
-                exchange.bind_local(&[
+                tables.bind_local(&[
                     vec![
                         local[0].output().ptr as u64,
                         peer.recv_buffer(0, p_base)?.ptr as u64,
@@ -270,15 +284,18 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     ],
                 ])?;
             } else {
-                exchange.bind_local(&[vec![local[0].output().ptr as u64]])?;
+                tables.bind_local(&[vec![local[0].output().ptr as u64]])?;
             }
         }
+        let r = &ranks[0];
+        let s = &ranks[spark];
         let (prefill_combine, decode_combine, quant) = if link.is_some() {
-            let (prefill, decode, quant) = r.device().run(|| {
+            let programs = &programs[spark];
+            let (prefill, decode, quant) = s.device().run(|| {
                 Ok((
                     CoordinatorCombine::load(programs, Reply::spark(policy, true))?,
                     CoordinatorCombine::load(programs, Reply::spark(policy, false))?,
-                    Quantizer::load(programs, r.stream.device)?,
+                    Quantizer::load(programs, s.stream.device)?,
                 ))
             })?;
             (Some(prefill), Some(decode), Some(quant))
@@ -288,7 +305,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let local_combine = if onboarded > 0 {
             Some(
                 r.device()
-                    .run(|| CoordinatorCombine::load(programs, Reply::LOCAL))?,
+                    .run(|| CoordinatorCombine::load(&programs[0], Reply::LOCAL))?,
             )
         } else {
             None
@@ -325,7 +342,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
             physical_pages,
             peer,
             link,
+            spark,
             exchange,
+            local_exchange,
             prefill_combine,
             decode_combine,
             quant,
@@ -485,6 +504,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
             // planes; all peer waits, transport and host uploads stay outside.
             unsafe { graphs.run(rank, key, owner.raw(), &mut run) }
         })
+    }
+    /// Rank 0's local combine tables: its own exchange when the Spark home is rank 1.
+    fn local_tables(&self) -> &Exchange<'a> {
+        self.local_exchange.as_ref().unwrap_or(&self.exchange)
     }
     fn work(&self, wave: usize) -> Result<&Work> {
         self.works
@@ -943,12 +966,13 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let work = self.work(wave)?;
         // Route and quantize the whole bucket inside the graph segment, but
         // ship only the leading live rows (row-major planes, rows `0..live`).
+        // Router inputs are replicated on both ranks; the Spark home routes.
         let (rows, kind, origins) = (work.rows, work.kind, work.origins.clone());
-        let r = &self.ranks[0];
+        let r = &self.ranks[self.spark];
         let normed = r.p("normed", wave)?;
         let ids = r.p("route_ids", wave)?;
         let weights = r.p("route_weights", wave)?;
-        self.segment(0, layer, wave, Section::RouteQuant, || {
+        self.segment(self.spark, layer, wave, Section::RouteQuant, || {
             r.core.pre_norm(
                 &r.weights,
                 layer,
@@ -1086,7 +1110,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 })?;
             }
         }
-        let r = &self.ranks[0];
+        let r = &self.ranks[self.spark];
         let landed = self.exchange.land(
             self.link
                 .as_mut()
@@ -1157,7 +1181,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let rows = self.work(wave)?.rows;
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
-            let (rank_regions, row_map) = self.exchange.local_tables(rows, 1, 0)?;
+            let (rank_regions, row_map) = self.local_tables().local_tables(rows, 1, 0)?;
             let scale = r
                 .weights
                 .layers
@@ -1313,7 +1337,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         peer.wait(0, p_slot)?;
 
         let r0 = &self.ranks[0];
-        let (rank_regions, row_map) = self.exchange.local_tables(rows, 2, p_parity)?;
+        let (rank_regions, row_map) = self.local_tables().local_tables(rows, 2, p_parity)?;
         let scale = r0
             .weights
             .layers
@@ -1382,25 +1406,27 @@ impl<'r, 'a> Mounted<'r, 'a> {
             .routed_ordinal
             .checked_add(1)
             .context("Ergo routed output ordinal overflow")?;
+        // The Spark home combined `routed_out`; the other rank receives it.
+        let (home, other) = (self.spark, 1 - self.spark);
         let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
         peer.push(
-            0,
+            home,
             ro_slot,
-            self.ranks[0].p("routed_out", wave)?.ptr,
+            self.ranks[home].p("routed_out", wave)?.ptr,
             rows * self.cfg.hidden * 2,
         )?;
-        peer.wait(1, ro_slot)?;
+        peer.wait(other, ro_slot)?;
         for (i, r) in self.ranks.iter().enumerate() {
-            let routed = if i == 0 {
+            let routed = if i == home {
                 r.p("routed_out", wave)?
             } else {
-                peer.recv_buffer(1, ro_slot)?
+                peer.recv_buffer(other, ro_slot)?
             };
             self.segment(
                 i,
                 layer,
                 wave,
-                Section::Residual(i == 1 && ro_parity == 1),
+                Section::Residual(i == other && ro_parity == 1),
                 || self.enqueue_shared_and_combine_finish(r, layer, wave, rows, routed),
             )?;
         }

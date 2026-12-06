@@ -2,9 +2,10 @@
 //!
 //! Head-split TP2 splits attention queries (32 Q / 4 KV per GPU), dense layer 0
 //! up/down, and MoE shared experts (`shared_up_proj` Output, `shared_down_proj` Input).
-//! Embeddings stay whole on GPU 0 (or on `Location::PINNED` under `HostPinned`), and
-//! routed per-expert output norm scales (`[256, 8192]` F32) reside once on GPU 0
-//! where Spark/TP partial combine runs.
+//! Embeddings stay whole on GPU 0 (or on `Location::PINNED` under `HostPinned`).
+//! Routed per-expert output norm scales (`[256, 8192]` F32) reside on each rank
+//! that combines routed partials: GPU 0 (onboarded TP partials) and the Spark
+//! home, the rank whose intake the Spark replies land in.
 use super::{
     core::{CoreInventory, CoreSplit, NativeLayout, PREFIX},
     ErgoConfig,
@@ -101,9 +102,17 @@ impl LayerLayout {
             .try_fold(0usize, |n, b| n.checked_add(b).context("Ergo layer weight extent overflow"))
     }
 
+    /// Layouts with the Spark home on GPU 0.
     pub fn ranks(cfg: &ErgoConfig, layer: usize, ranks: usize, core: &CoreInventory) -> Result<Vec<Self>> {
+        Self::ranks_with_spark_home(cfg, layer, ranks, core, 0)
+    }
+
+    /// Layouts whose Spark replies land and combine on rank `spark_home`.
+    pub fn ranks_with_spark_home(cfg: &ErgoConfig, layer: usize, ranks: usize, core: &CoreInventory,
+        spark_home: usize) -> Result<Vec<Self>> {
         ensure!(
             layer < cfg.layers
+                && spark_home < ranks
                 && matches!(ranks, 1 | 2)
                 && cfg.heads % ranks == 0
                 && cfg.kv_heads % ranks == 0,
@@ -203,7 +212,7 @@ impl LayerLayout {
                     operands.insert("moe.router", cfg.hidden * cfg.experts * 2);
                     operands.insert("moe.router_bias", cfg.experts * 4);
                     operands.insert("moe.shared_expert_output_norm", h * 4);
-                    if rank == 0 {
+                    if rank == 0 || rank == spark_home {
                         operands.insert("moe.expert_output_norm", cfg.experts * h * 4);
                     }
                 }
@@ -814,6 +823,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn expert_output_norms_follow_every_combining_rank() -> Result<()> {
+        // GPU 0 combines onboarded TP partials; the Spark home combines Spark
+        // replies. A GPU 1 home adds the norms there and moves nothing else.
+        let cfg = crate::families::ergo::ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
+        let core = CoreInventory::default();
+        let routed = cfg.dense.iter().position(|dense| !dense).context("routed layer")?;
+        let norm = |layouts: &[LayerLayout]| layouts.iter()
+            .map(|rank| rank.operands.contains_key("moe.expert_output_norm")).collect::<Vec<_>>();
+        let home0 = LayerLayout::ranks_with_spark_home(&cfg, routed, 2, &core, 0)?;
+        let home1 = LayerLayout::ranks_with_spark_home(&cfg, routed, 2, &core, 1)?;
+        assert_eq!(home0, LayerLayout::ranks(&cfg, routed, 2, &core)?);
+        assert_eq!((norm(&home0), norm(&home1)), (vec![true, false], vec![true, true]));
+        assert_eq!(home1[1].bytes()? - home0[1].bytes()?, cfg.experts * cfg.hidden * 4);
+        assert_eq!(home1[0], home0[0]);
+        assert!(LayerLayout::ranks_with_spark_home(&cfg, routed, 1, &core, 1).is_err());
         Ok(())
     }
 }

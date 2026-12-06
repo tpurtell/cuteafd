@@ -199,7 +199,9 @@ impl ServeArgs {
 /// Header-derived Spark admission of an admitted Ergo fit, up to the workers'
 /// validated reports and before any transport: every worker receives its
 /// selection, loads, builds its owners and reports. serve-ergo and the CPU
-/// dry-run (`dry_run_tests`) share it.
+/// dry-run (`dry_run_tests`) share it. The link's intake planes land on the
+/// admitted Spark home `intake_home`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn admit_spark(
     input: &PlanInput,
     spark: &placement::SparkWorkingSet,
@@ -208,10 +210,11 @@ pub(super) fn admit_spark(
     decode: usize,
     peers: &[SocketAddr],
     policy: ErgoPartialPolicy,
+    intake_home: u8,
 ) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
     let geometry = ExpertGeometry::ERGO;
-    let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len())?;
+    let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len(), intake_home)?;
     let spec = prepared.geometry();
     let endpoint = spec.endpoints.endpoint;
     let executions = fit::spark_executions_for_rows(
@@ -264,7 +267,7 @@ fn open_spark<'a>(
     peers: &[SocketAddr],
     policy: ErgoPartialPolicy,
 ) -> Result<SparkLink<'a>> {
-    let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy)?;
+    let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy, fit.intake_home)?;
     device.run(|| link_spark(library, prepared, peers))
 }
 
@@ -581,7 +584,9 @@ pub(super) fn with_runtime<T>(
                 kv.full,
                 kv.sliding,
             )?;
-            if !req.peers.is_empty() && rank == 0 {
+            // Admission picks the Spark home after this sample, so every rank
+            // that could combine Spark replies holds the combine and wire modules.
+            if !req.peers.is_empty() {
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, true))?;
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, false))?;
                 super::execution::preload_wire(&programs[rank], devices[rank])?;
@@ -860,7 +865,7 @@ pub(super) fn with_runtime<T>(
     let link = if active_sparks > 0 {
         Some(open_spark(
             &library,
-            devices[0],
+            devices[usize::from(admitted.intake_home)],
             input,
             &admitted,
             &cfg,
@@ -881,7 +886,7 @@ pub(super) fn with_runtime<T>(
         .cloned()
         .collect::<Vec<_>>();
     let mut executor = Mounted::mount(
-        &programs[0],
+        &programs,
         &cfg,
         ranks,
         &caches,
@@ -889,6 +894,7 @@ pub(super) fn with_runtime<T>(
         step,
         pages,
         link,
+        usize::from(admitted.intake_home),
         local,
         policy,
         0,
