@@ -710,32 +710,6 @@ impl CompletionValidator {
         out.push(chunk);
         Ok(out)
     }
-
-    pub fn observe(&mut self, chunk: &Value) -> Result<()> {
-        for choice in chunk["choices"].as_array().into_iter().flatten() {
-            if self.response.is_some() {
-                if let Some(text) = choice["delta"]["content"].as_str() { self.content.push_str(text); }
-            }
-            if let Some(tools) = &self.tools {
-                for delta in choice["delta"]["tool_calls"].as_array().into_iter().flatten() {
-                    let index = delta["index"].as_u64().context("native tool delta has no index")?;
-                    let call = self.calls.entry(index).or_default();
-                    if let Some(name) = delta["function"]["name"].as_str() { call.name.push_str(name); }
-                    if let Some(arguments) = delta["function"]["arguments"].as_str() { call.arguments.push_str(arguments); }
-                    if !self.streaming || tools.is_atomic(&call.name) { tools.validate_call(call)?; }
-                }
-            }
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                if let Some(tools) = &self.tools { tools.validate(&self.calls, reason)?; }
-                if reason == "stop" {
-                    if let Some(validator) = &self.response {
-                        super::constraints::validate_complete(validator, &self.content)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 // serde_json::Value normally keeps the last duplicate property. Reject duplicates

@@ -53,15 +53,23 @@ async fn run(
     let mut output = built.processor.process(futures::stream::iter(events));
     let mut chunks = Vec::new();
     while let Some(next) = output.next().await {
-        let chunk = match next {
-            Ok(value) => serde_json::to_value(value).unwrap(),
+        let value = match next {
+            Ok(value) => value,
             Err(e) => return (chunks, Some(e.to_string())),
         };
-        if let Err(e) = built.validator.observe(&chunk) {
-            return (chunks, Some(e.to_string()));
-        }
-        if let Some(choice) = chunk["choices"].as_array().and_then(|v| v.first()) {
-            chunks.push(choice.clone());
+        let ready = if built.validator.enabled() {
+            match built.validator.step(value) {
+                Ok(ready) => ready,
+                Err(e) => return (chunks, Some(e.to_string())),
+            }
+        } else {
+            vec![value]
+        };
+        for value in ready {
+            let chunk = serde_json::to_value(value).unwrap();
+            if let Some(choice) = chunk["choices"].as_array().and_then(|v| v.first()) {
+                chunks.push(choice.clone());
+            }
         }
     }
     (chunks, None)
@@ -188,7 +196,7 @@ async fn original_ids_and_request_tool_policy() {
     let mut single = request();
     single["parallel_tool_calls"] = json!(false);
     let (chunks, error) = run(&p, single, ids, InferenceFinishReason::Stop).await;
-    assert_eq!(count(&chunks), 1);
+    assert_eq!(count(&chunks), 0);
     assert!(error.unwrap().contains("parallel_tool_calls=false"));
     let mut none = request();
     none["tool_choice"] = json!("none");

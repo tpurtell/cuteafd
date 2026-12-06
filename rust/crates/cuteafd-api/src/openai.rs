@@ -2723,6 +2723,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_tool_validation_failure_meters_tokens_stop_reason_and_error_class() {
+        let invalid_call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"n\" string=\"true\">not-an-int</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        for (streaming, include_usage) in [(false, false), (true, false), (true, true)] {
+            let sink = Arc::new(crate::usage::tests::Sink::default());
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                for event in [
+                    InferenceChunk::Ready {
+                        system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 18, prompt_cache_hit_tokens: 5 },
+                    },
+                    InferenceChunk::Text { content: invalid_call.into(), content_tokens: 12 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ] {
+                    let _ = job.events.send(Ok(event));
+                }
+            });
+            let app = router(tx).layer(axum::middleware::from_fn_with_state(
+                crate::usage::Middleware::new(sink.clone()),
+                crate::usage::track,
+            ));
+            let mut body = json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Use lookup."}],
+                "thinking": {"type": "disabled"},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"n": {"type": "integer"}},
+                            "required": ["n"],
+                            "additionalProperties": false
+                        }
+                    }
+                }],
+                "stream": streaming,
+            });
+            if include_usage {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            worker.await.unwrap();
+            if streaming {
+                assert_eq!(status, StatusCode::OK, "streaming={streaming} include_usage={include_usage}");
+                terminal_sse_error(&bytes);
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "buffered validation failure must return 500");
+            }
+            let rows = sink.0.lock().unwrap();
+            assert_eq!(rows.len(), 1, "streaming={streaming} include_usage={include_usage}");
+            let record = &rows[0];
+            assert_eq!(record.tokens_in, Some(18));
+            assert_eq!(record.tokens_cached, Some(5));
+            assert_eq!(record.tokens_out, Some(12));
+            assert_eq!(record.tokens_reasoning, Some(0));
+            assert_eq!(record.stop_reason.as_deref(), Some("tool_calls"));
+            assert_eq!(record.error_class.as_deref(), Some("output_validation"));
+            assert_eq!(record.outcome, "engine_error");
+        }
+    }
+
+    #[tokio::test]
     async fn streaming_include_usage_emits_spec_shaped_usage_chunk() {
         let profiles = [ModelProfile::default(),
             ModelProfile::new("test-dsv4", ModelEncoding::DeepseekV4),

@@ -656,12 +656,17 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                     search: None, gate: None, origins: Default::default(),
                 }));
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
+                // Hold generation behind a gate after Ready so `/v1/messages`
+                // deterministically opens HTTP 200 SSE before chunks stream,
+                // rather than racing `stream.next().now_or_never()`.
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
                 let wire = wire.clone();
                 let worker = tokio::spawn(async move {
                     let job = rx.recv().await.unwrap();
                     let _ = job.events.send(Ok(InferenceChunk::Ready {
                         system_fingerprint: None, prompt_usage: PromptUsage::default(),
                     }));
+                    let _ = release_rx.await;
                     let parts = if characterwise { wire.chars().map(|ch| ch.to_string()).collect() } else { vec![wire] };
                     for content in parts {
                         if job.events.send(Ok(InferenceChunk::Text { content, content_tokens: 1 })).is_err() { return; }
@@ -684,17 +689,9 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                 let response = app.oneshot(Request::post(path).header("content-type", "application/json")
                     .body(Body::from(body.to_string())).unwrap()).await.unwrap();
                 let status = response.status();
+                let _ = release_tx.send(());
                 let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
                 let text = std::str::from_utf8(&bytes).unwrap();
-                if !valid && path == "/v1/messages" && status == StatusCode::INTERNAL_SERVER_ERROR {
-                    // With atomic unconstrained emission, zero premature tool_use
-                    // deltas leak before failure, so `/v1/messages` may catch an
-                    // immediately available error before opening HTTP 200 SSE.
-                    let payload: Value = serde_json::from_str(text).unwrap();
-                    assert_eq!(payload["type"], "error", "{path}/{characterwise}/{suffix}: {text}");
-                    worker.await.unwrap();
-                    continue;
-                }
                 assert_eq!(status, StatusCode::OK, "{path}/{characterwise}/{suffix}: {text}");
                 let events: Vec<Value> = text.split("\n\n").filter_map(|frame| frame.lines()
                     .find_map(|line| line.strip_prefix("data: ")))
@@ -729,6 +726,62 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                 worker.await.unwrap();
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn malformed_object_envelopes_immediately_available_fail_messages_with_500() {
+    use crate::openai::*;
+    use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    let head = open("call", &[("tool", "lookup".into()), ("index", "1".into())]);
+    let object = format!("{}{{\"q\":{{\"s\":\"brace }}\"}}}} \n{}",
+        open("json", &[("type", "object".into())]), close("json"));
+    for suffix in [String::new(), close("argument"),
+        format!("{}cats{}{}", open("argument", &[("key", "q".into()), ("type", "string".into())]),
+            close("argument"), close("call"))] {
+        let wire = format!("{}{}{head}{object}{suffix}{}{}", close("response"), open("tools", &[]),
+            close("tools"), close("message"));
+        let mut profile = ModelProfile::new("kimi-fixture",
+            ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586] })));
+        profile.gateway = Some(Arc::new(GatewayMount {
+            models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
+            search: None, gate: None, origins: Default::default(),
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
+        let worker = tokio::spawn(async move {
+            let job = rx.recv().await.unwrap();
+            // Queue Ready, the single whole-body chunk, and Finish synchronously
+            // before yielding so `/v1/messages` catches the atomic rejection in
+            // `stream.next().now_or_never()` without opening SSE or leaking tool_use.
+            let _ = job.events.send(Ok(InferenceChunk::Ready {
+                system_fingerprint: None, prompt_usage: PromptUsage::default(),
+            }));
+            let _ = job.events.send(Ok(InferenceChunk::Text { content: wire, content_tokens: 1 }));
+            let _ = job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop }));
+        });
+        let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+            std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+        let body = json!({
+            "model": "kimi-fixture",
+            "stream": true,
+            "messages": [{"role": "user", "content": "lookup"}],
+            "max_tokens": 128,
+            "thinking": {"type": "disabled"},
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        });
+        let response = app.oneshot(Request::post("/v1/messages").header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{suffix}: {text}");
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["type"], "error", "{suffix}: {text}");
+        assert!(!text.contains("tool_use") && !text.contains("input_json_delta"), "{suffix}: {text}");
+        worker.await.unwrap();
     }
 }
 
