@@ -107,10 +107,76 @@ struct FusedProgram<'a> {
     raw_f32: bool,
 }
 
+/// Rows the non-fused live trellis core supports (`trellis_linear._native.LIVE_DECODE_MAX_ROWS`).
+pub const TRELLIS_LIVE_MAX_ROWS: usize = 64;
+
+/// Zero-waste `*_live` twins of the non-fused chain (#309). `core` (input + core twins, the core
+/// compiled at the 64-row live limit with the exact core's route edges) is the non-fused live
+/// core; `output` alone is the live egress of a caller-owned F32 accumulator, also after a
+/// fused K8 core or a K-split meet.
+struct UnfusedLive<'a> {
+    core: Option<LiveCore<'a>>,
+    output: Option<Program<'a>>,
+}
+struct LiveCore<'a> { input: Program<'a>, core: Program<'a>, max_rows: usize }
+
+fn with_live_pointer(pointers: &[&'static str]) -> Vec<&'static str> {
+    pointers.iter().copied().chain([crate::LIVE_ROWS_POINTER]).collect()
+}
+
+/// Resolves the non-fused `_live` twins the package exports. A core twin requires its input
+/// twin (fails closed otherwise); an input twin without a core twin belongs to another shape
+/// sharing the input width and is not bound; an output twin binds on its own.
+fn load_unfused_live<'a>(programs: &'a Programs<'a>, names: [&str; 3]) -> Result<UnfusedLive<'a>> {
+    let live_names = names.map(crate::live_program_name);
+    let core = match (programs.spec_optional(&live_names[0])?, programs.spec_optional(&live_names[1])?) {
+        (_, None) => None,
+        (None, Some(_)) => return Err(DenseTrellisError::Invalid("non-fused live trellis core without its input twin")),
+        (Some(input), Some(core)) => {
+            validate_live_core([programs.spec(names[0])?, programs.spec(names[1])?], [input, core])?;
+            Some(LiveCore {
+                input: programs.program(&live_names[0], &with_live_pointer(INPUT))?,
+                core: programs.program(&live_names[1], &with_live_pointer(CORE))?,
+                max_rows: core.capacity_rows as usize,
+            })
+        }
+    };
+    let output = match programs.spec_optional(&live_names[2])? {
+        None => None,
+        Some(live) => {
+            crate::validate_live_twin(programs.spec(names[2])?, live, &[])?;
+            Some(programs.program(&live_names[2], &with_live_pointer(OUTPUT))?)
+        }
+    };
+    Ok(UnfusedLive { core, output })
+}
+
+/// Twins keep the exact chain's ABI and geometry; only the core's `max_rows` narrows to at
+/// most [`TRELLIS_LIVE_MAX_ROWS`], and its decode route edges must be the exact core's.
+#[cfg(test)]
+fn validate_unfused_live(base: [&ProgramSpec; 3], live: [&ProgramSpec; 3]) -> Result<()> {
+    crate::validate_live_twin(base[2], live[2], &[])?;
+    validate_live_core([base[0], base[1]], [live[0], live[1]])
+}
+
+fn validate_live_core(base: [&ProgramSpec; 2], live: [&ProgramSpec; 2]) -> Result<()> {
+    crate::validate_live_twin(base[0], live[0], &[])?;
+    crate::validate_live_twin(base[1], live[1], &["max_rows"])?;
+    let rows = live[1].capacity_rows as usize;
+    if rows == 0 || rows > TRELLIS_LIVE_MAX_ROWS || live[1].geometry["max_rows"].as_u64() != Some(rows as u64) {
+        return Err(DenseTrellisError::Invalid("non-fused live trellis core capacity"));
+    }
+    if parse_decode_route_thresholds(live[1])? != parse_decode_route_thresholds(base[1])? {
+        return Err(DenseTrellisError::Invalid("non-fused live trellis core decode_route_thresholds differ"));
+    }
+    Ok(())
+}
+
 pub struct DenseTrellis<'a> {
     input: Program<'a>, core: Program<'a>, output: Program<'a>,
     fused: Option<FusedProgram<'a>>,
     fused_live: Option<FusedProgram<'a>>,
+    unfused_live: UnfusedLive<'a>,
     geometry: DenseTrellisGeometry, workspace: DenseTrellisWorkspace, ctas: i32,
     static_prefill: bool,
 }
@@ -161,10 +227,11 @@ impl<'a> DenseTrellis<'a> {
         let input = programs.program(names[0], INPUT)?;
         let core = programs.program(names[1], CORE)?;
         let output = programs.program(names[2], OUTPUT)?;
+        let unfused_live = load_unfused_live(programs, names)?;
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self { input, core, output, fused, fused_live, geometry, workspace, ctas, static_prefill: false })
+        Ok(Self { input, core, output, fused, fused_live, unfused_live, geometry, workspace, ctas, static_prefill: false })
     }
 
     /// Explicit static schedule: no decode fallback and no split scratch.
@@ -180,11 +247,24 @@ impl<'a> DenseTrellis<'a> {
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self { input, core, output, fused: None, fused_live: None, geometry, workspace, ctas, static_prefill: true })
+        Ok(Self { input, core, output, fused: None, fused_live: None,
+            unfused_live: UnfusedLive { core: None, output: None }, geometry, workspace, ctas,
+            static_prefill: true })
     }
 
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
     pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
+    /// Whether the non-fused live core (input + core `_live` twins, #309) is bound.
+    pub fn has_unfused_live(&self) -> bool { self.unfused_live.core.is_some() }
+    /// Whether the `trellis_output` `_live` twin ([`Self::output_live`]) is bound.
+    pub fn has_output_live(&self) -> bool { self.unfused_live.output.is_some() }
+
+    /// The non-fused live core serves `rows` only where no fused program owns the exact
+    /// route at `rows`: a fused shape keeps fused arithmetic (live or exact), never non-fused.
+    fn can_unfused_live(&self, raw: bool, rows: usize) -> bool {
+        let fused_route = if raw { self.can_fused_raw(rows) } else { self.can_fused_local(rows) };
+        !fused_route && self.unfused_live.core.as_ref().is_some_and(|live| rows <= live.max_rows)
+    }
 
     /// Sorted unique row edges below `max_rows` where compiled decode kernels
     /// switch internal variants for `route`. Matches `can_fused_local` / `can_fused_raw`
@@ -336,6 +416,61 @@ impl<'a> DenseTrellis<'a> {
                 stream,
             )?;
         }
+        Ok(())
+    }
+
+    /// Live twins of [`Self::input`] then [`Self::core`] at bucket `rows`, bounded by `*live_rows_ptr`.
+    #[allow(clippy::too_many_arguments)]
+    fn unfused_core_live(&self, rows: usize, input: Buffer, suh: Buffer, rotated: Buffer, pointer_table: Buffer,
+        payload: Buffer, scales: Buffer, partial: Buffer, accumulator: Buffer, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        self.rows(rows)?;
+        let live = self.unfused_live.core.as_ref().filter(|live| rows <= live.max_rows)
+            .ok_or(DenseTrellisError::Invalid("non-fused live trellis core unavailable for bucket rows"))?;
+        if live_rows_ptr.is_null() || live_rows_ptr as usize % 4 != 0 {
+            return Err(DenseTrellisError::Invalid("null or unaligned live_rows_ptr"));
+        }
+        let g = self.geometry;
+        let k = g.input;
+        buffers("input_live", &[("input", input, rows*k*g.input_dtype.bytes()), ("suh", suh, k*2),
+            ("rotated", rotated, rows*k*2), ("scales", scales, self.workspace.block_scales)])?;
+        disjoint(&[input, suh, rotated, scales])?;
+        buffers("core_live", &[("pointer_table", pointer_table, 8), ("payload", payload, g.input*g.output*g.bits/8),
+            ("scales", scales, self.workspace.block_scales),
+            ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
+            ("accumulator", accumulator, rows*g.output*4)])?;
+        disjoint(&[pointer_table, payload, scales, partial, accumulator])?;
+        let live_ptr: *mut c_void = live_rows_ptr.cast_mut().cast();
+        // SAFETY: as `input`/`core`; the caller keeps `live_rows_ptr` valid through every replay.
+        unsafe {
+            live.input.launch(&[input.ptr, suh.ptr, rotated.ptr, scales.ptr, live_ptr],
+                &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)], stream)?;
+            live.core.launch(&[pointer_table.ptr, payload.ptr, scales.ptr, partial.ptr, accumulator.ptr, live_ptr],
+                &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste [`Self::output`] (#309): the `trellis_output` `_live` twin at bucket `rows`,
+    /// bounded by `*live_rows_ptr`, reading a caller-owned F32 `accumulator` (a reduced K-split
+    /// sum or a core result). A null `live_rows_ptr` is [`Self::output`]; a non-null one requires
+    /// the non-fused live chain and never falls back to the exact-row program.
+    pub fn output_live(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.output(rows, accumulator, svh, output, stream);
+        }
+        self.rows(rows)?;
+        let program = self.unfused_live.output.as_ref()
+            .ok_or(DenseTrellisError::Invalid("trellis output _live twin unavailable"))?;
+        if live_rows_ptr as usize % 4 != 0 {
+            return Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"));
+        }
+        validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
+        disjoint(&[accumulator, svh, output])?;
+        // SAFETY: as `output`; the caller keeps `live_rows_ptr` valid through every replay.
+        unsafe { program.launch(&[accumulator.ptr, svh.ptr, output.ptr, live_rows_ptr.cast_mut().cast()],
+            &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)], stream)?; }
         Ok(())
     }
 
@@ -730,6 +865,62 @@ mod tests {
         let output = spec(OUTPUT, b"ii", json!({"features":g.output,"output_dtype":"f32","max_rows":g.rows}));
         [input, core, output]
     }
+
+    /// `{exact}_live` twins of `base`: trailing `live_rows_ptr`, `live_rows: true`, core at `core_rows`.
+    fn live_specs(base: &[ProgramSpec; 3], core_rows: usize) -> [ProgramSpec; 3] {
+        std::array::from_fn(|i| {
+            let mut live = base[i].clone();
+            live.name = format!("{}_live", base[i].name);
+            live.pointers.push("live_rows_ptr".into());
+            live.geometry["live_rows"] = json!(true);
+            if i == 1 {
+                live.capacity_rows = core_rows as u32;
+                live.geometry["max_rows"] = json!(core_rows);
+                live.scratch.insert("partial".into(), (core_rows*7*6144*4) as u64);
+            }
+            live
+        })
+    }
+
+    #[test]
+    fn unfused_live_twins_keep_the_exact_chain_abi_and_route_edges() {
+        let mut base = specs(DenseTrellisGeometry { rows: 4096, ..geometry() });
+        for (spec, name) in base.iter_mut().zip(["trellis_input_k7168_bf16", "trellis_x_mcg", "trellis_output_n6144_f32"]) {
+            spec.name = name.into();
+        }
+        base[1].geometry["decode_route_thresholds"] = json!([8, 16, 32]);
+        fn refs(specs: &[ProgramSpec; 3]) -> [&ProgramSpec; 3] { [&specs[0], &specs[1], &specs[2]] }
+        let live = live_specs(&base, 64);
+        validate_unfused_live(refs(&base), refs(&live)).unwrap();
+        // A narrower live core (still within the live limit) is accepted.
+        validate_unfused_live(refs(&base), refs(&live_specs(&base, 32))).unwrap();
+
+        let reject = |live: [ProgramSpec; 3], needle: &str| {
+            let err = validate_unfused_live(refs(&base), refs(&live)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        };
+        // Above the 64-row live decode limit.
+        reject(live_specs(&base, 128), "capacity");
+        // Live core declares a different route edge than the exact core.
+        let mut moved = live_specs(&base, 64);
+        moved[1].geometry["decode_route_thresholds"] = json!([8, 16, 48]);
+        reject(moved, "decode_route_thresholds");
+        // Any geometry change beyond max_rows (codebook, splits) fails closed.
+        let mut book = live_specs(&base, 64);
+        book[1].geometry["codebook"] = json!("mul1");
+        reject(book, "codebook");
+        // Missing trailing pointer on the input or output twin.
+        let mut input = live_specs(&base, 64);
+        input[0].pointers.pop();
+        reject(input, "live_rows_ptr");
+        let mut output = live_specs(&base, 64);
+        output[2].capacity_rows = 64;
+        reject(output, "capacity");
+        // Max-rows geometry must equal the live core's capacity.
+        let mut stale = live_specs(&base, 64);
+        stale[1].geometry["max_rows"] = json!(4096);
+        reject(stale, "capacity");
+    }
     #[test]
     fn scratch_and_manifest_contract_preserve_f32_logits() {
         let g = geometry();
@@ -834,6 +1025,91 @@ mod tests {
         let mut bad_k6 = entry.clone();
         bad_k6["bits"] = json!(6);
         assert!(DenseTrellisPolicy::parse(&bad_k6).is_err());
+    }
+
+    #[test]
+    fn fused_k8_k_split_binds_output_only_live_egress_and_never_substitutes_non_fused() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let (k, n, side, cap) = (128usize, 256usize, 2usize, 64usize);
+        let g = DenseTrellisGeometry { input: k, output: n, bits: 8, side, rows: 64,
+            input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::F32 };
+        let ptrs = |names: &[&str], live: bool| names.iter().copied().chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| { if live { g["live_rows"] = json!(true); } g };
+        let input = |live: bool| json!({"name": if live {"in_live"} else {"in"}, "capacity_rows": 4096,
+            "pointers": ptrs(INPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {}, "geometry": geom(json!({"features": k, "input_dtype": "bf16",
+                "output_dtype": "bf16", "max_rows": 4096}), live)});
+        let core = |live: bool| { let rows = if live { 64 } else { 4096 };
+            json!({"name": if live {"core_live"} else {"core"}, "capacity_rows": rows,
+            "pointers": ptrs(CORE, live), "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"partial": rows * n * 4},
+            "geometry": geom(json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                "codebook": "mul1", "sharded_side": side, "rotation_count": 1, "max_rows": rows,
+                "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}), live)}) };
+        let output = |live: bool| json!({"name": if live {"out_live"} else {"out"}, "capacity_rows": 4096,
+            "pointers": ptrs(OUTPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {}, "geometry": geom(json!({"features": n, "output_dtype": "f32",
+                "max_rows": 4096}), live)});
+        let fused = |live: bool| json!({"name": if live {"fused_live"} else {"fused"}, "capacity_rows": cap,
+            "pointers": ptrs(FUSED_RAW, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": fused_scratch_bytes(cap, k, n).unwrap()},
+            "geometry": geom(json!({"abi_version": 1, "fused_transform": true, "input_features": k,
+                "output_features": n, "bits": 8, "codebook": "mul1", "sharded_side": side, "max_rows": cap,
+                "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "output_dtype": "raw_f32",
+                "ctas_per_sm": 4, "exact_row_cap": cap, "decode_route_thresholds": []}), live)});
+        let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side, bits: 8,
+            codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
+            fused_program: Some("fused".into()), fused_f32_program: None };
+        let load = |entries: Vec<serde_json::Value>, test: &dyn Fn(Result<DenseTrellisDispatch<'_>>)| {
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+            test(DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1")
+                .map(|native| DenseTrellisDispatch { native, policy: policy.clone() }));
+        };
+        let base = || vec![input(false), core(false), output(false), fused(false)];
+
+        // Exactly what the exporter emits for a fused K8 K-split shape: fused + fused_live + out_live,
+        // with an in_live owned by another shape of the same input width and no core_live.
+        let mut entries = base();
+        entries.extend([fused(true), input(true), output(true)]);
+        load(entries, &|d| {
+            let d = d.unwrap();
+            assert!(d.has_fused_live() && d.has_output_live() && !d.has_unfused_live());
+            for rows in [1, 8, 64] {
+                assert!(d.live_covers(TrellisRoute::Core, rows), "{rows}");
+                assert!(d.missing_live(TrellisRoute::Core, rows).is_empty());
+            }
+            assert!(!d.live_covers(TrellisRoute::Local, 8));
+            assert!(d.missing_live(TrellisRoute::Local, 8)[0].contains("no local route"));
+            assert!(d.missing_output_live().is_empty());
+        });
+
+        // Fused exact route without fused_live: never covered by the non-fused live core.
+        let mut entries = base();
+        entries.extend([input(true), core(true), output(true)]);
+        load(entries, &|d| {
+            let d = d.unwrap();
+            assert!(d.has_unfused_live() && d.has_output_live() && !d.has_fused_live());
+            assert!(!d.live_covers(TrellisRoute::Core, 8));
+            assert_eq!(d.missing_live(TrellisRoute::Core, 8), vec!["fused_live".to_string()]);
+        });
+
+        // No output twin: the egress probe names it.
+        let mut entries = base();
+        entries.push(fused(true));
+        load(entries, &|d| {
+            assert_eq!(d.unwrap().missing_output_live(), vec!["out_live".to_string()]);
+        });
+
+        // A core twin without its input twin fails closed at load.
+        let mut entries = base();
+        entries.extend([fused(true), core(true)]);
+        load(entries, &|d| {
+            let err = d.err().unwrap();
+            assert!(err.to_string().contains("without its input twin"), "{err}");
+        });
     }
 
     #[test]
@@ -1184,6 +1460,56 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
     pub fn has_fused_live(&self) -> bool { self.native.has_fused_live() }
+    pub fn has_unfused_live(&self) -> bool { self.native.has_unfused_live() }
+    pub fn has_output_live(&self) -> bool { self.native.has_output_live() }
+    /// Whether the exact route of `route` at `rows` is a fused K8 program (so its live form
+    /// must be the fused K8 `_live` program, never the non-fused chain).
+    fn fused_route(&self, route: TrellisRoute, rows: usize) -> bool {
+        match route {
+            TrellisRoute::Core => self.native.can_fused_raw(rows),
+            TrellisRoute::Local => self.native.can_fused_local(rows),
+        }
+    }
+    /// Exact coverage probe: whether a bucketed decode graph at `rows` launches `route` with
+    /// zero waste and the exact route's arithmetic. A fused exact route needs its fused K8 live
+    /// program; any other needs the non-fused live core (plus the output twin for `Local`).
+    /// K-split (`side == 2`) projections have no `Local` route.
+    pub fn live_covers(&self, route: TrellisRoute, rows: usize) -> bool {
+        if route == TrellisRoute::Local && self.policy.side == 2 { return false; }
+        if self.fused_route(route, rows) {
+            return match route {
+                TrellisRoute::Core => self.native.can_fused_raw_live(rows),
+                TrellisRoute::Local => self.native.can_fused_local_live(rows),
+            };
+        }
+        let raw = route == TrellisRoute::Core;
+        self.native.can_unfused_live(raw, rows) && (raw || self.native.has_output_live())
+    }
+    /// `*_live` programs a bucketed graph launching `route` at up to `rows` needs and lacks.
+    pub fn missing_live(&self, route: TrellisRoute, rows: usize) -> Vec<String> {
+        if self.live_covers(route, rows) { return Vec::new(); }
+        let p = &self.policy;
+        if route == TrellisRoute::Local && p.side == 2 {
+            return vec![format!("{}: K-split projections have no local route", p.native)];
+        }
+        if self.fused_route(route, rows) {
+            let fused = p.fused_program_for(self.native.geometry.output_dtype).unwrap_or(&p.native);
+            return vec![crate::live_program_name(fused)];
+        }
+        let mut names = Vec::new();
+        if !self.native.can_unfused_live(route == TrellisRoute::Core, rows) {
+            names.extend([crate::live_program_name(&p.native_input), crate::live_program_name(&p.native)]);
+        }
+        if route == TrellisRoute::Local && !self.native.has_output_live() {
+            names.push(crate::live_program_name(&p.output_program));
+        }
+        names
+    }
+    /// Egress probe for [`Self::output_live`]: the output `_live` twin, or empty when bound.
+    pub fn missing_output_live(&self) -> Vec<String> {
+        if self.native.has_output_live() { Vec::new() }
+        else { vec![crate::live_program_name(&self.policy.output_program)] }
+    }
     pub fn decode_route_thresholds(&self, route: TrellisRoute, max_rows: usize) -> Result<Vec<usize>> {
         self.native.decode_route_thresholds(route, max_rows)
     }
@@ -1212,12 +1538,18 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.native.input(rows,b.input,b.suh,b.rotated,b.scales,stream)?;
         self.native.core(rows,b.pointer_table,b.payload,b.scales,b.partial,b.accumulator,stream)
     }
-    /// Zero-waste `*live_rows_ptr` variant of [`Self::core`] when fused K8 `_live` is available.
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::core`]: the fused K8 `_live` program when it
+    /// covers `rows`, else the non-fused live chain (#309), else the exact chain at bucket rows.
+    /// Bucketed callers gate admission on [`Self::live_covers`] so the last case never captures.
     pub fn core_live(&self, rows: usize, b: DenseTrellisBuffers, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if !live_rows_ptr.is_null() && self.native.can_fused_raw_live(rows) {
             return self.native.fused_raw_live(rows, b.input, b.payload, b.suh, b.fused, b.accumulator,
                 live_rows_ptr, stream);
+        }
+        if !live_rows_ptr.is_null() && self.native.can_unfused_live(true, rows) {
+            return self.native.unfused_core_live(rows, b.input, b.suh, b.rotated, b.pointer_table, b.payload,
+                b.scales, b.partial, b.accumulator, live_rows_ptr, stream);
         }
         self.core(rows, b, stream)
     }
@@ -1240,10 +1572,21 @@ impl<'a> DenseTrellisDispatch<'a> {
             return self.native.fused_local_live(rows, b.input, b.payload, b.suh, b.svh, b.fused, output,
                 live_rows_ptr, stream);
         }
+        if !live_rows_ptr.is_null() && self.native.can_unfused_live(false, rows) && self.native.has_output_live() {
+            self.native.rows(rows)?;
+            self.native.unfused_core_live(rows, b.input, b.suh, b.rotated, b.pointer_table, b.payload,
+                b.scales, b.partial, b.accumulator, live_rows_ptr, stream)?;
+            return self.native.output_live(rows, b.accumulator, b.svh, output, live_rows_ptr, stream);
+        }
         self.local(rows, b, output, stream)
     }
     pub fn output(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         stream: *mut c_void) -> Result<()> { self.native.output(rows,accumulator,svh,output,stream) }
+    /// [`DenseTrellis::output_live`]: live H128/svh egress of a caller-owned F32 accumulator.
+    pub fn output_live(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        self.native.output_live(rows, accumulator, svh, output, live_rows_ptr, stream)
+    }
 }
 
 #[cfg(test)]

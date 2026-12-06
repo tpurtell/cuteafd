@@ -177,7 +177,7 @@ def compile_native_attention_projection(n, k, max_rows, output="bf16", static=Fa
     import cutlass.cute as cute
     import cuda.bindings.driver as cuda
     from cutlass import Int32, Int64
-    from b12x.integration.cuteafd._fp8_weights import Fp8Projection
+    from b12x.integration.cuteafd._fp8_weights import Fp8Projection, fp8_scale_shape
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
     if output not in ("bf16", "f32") or max_rows not in (64, 4096):
         raise ValueError("native attention requires BF16/F32 output and capacity 64/4096")
@@ -197,10 +197,12 @@ def compile_native_attention_projection(n, k, max_rows, output="bf16", static=Fa
             self.projection(x, weight, scales, out, rows, Int32(64), Int64(scratch.toint()), stream)
 
     launch = Projection()
+    # The GEMV and W8A16 kernels read ceil(N/128) x ceil(K/128) block scales.
+    scale_rows, scale_cols = fp8_scale_shape(n, k)
     return compile_program(launch, name="native_attention_projection", operands=(
         Operand("x", torch.bfloat16, f"[rows,{k}]"),
         Operand("weight", torch.uint8, f"[{n},{k}]"),
-        Operand("scales", torch.float32, f"[{n//128},{k//128}]"),
+        Operand("scales", torch.float32, f"[{scale_rows},{scale_cols}]"),
         Operand("out", dtype, f"[rows,{n}]", "out"),
         Operand("scratch", torch.uint8, "[projection_scratch]", "scratch")),
         scalars=(Scalar("rows"),), key=(n, k, max_rows, output, launch.projection.key()),

@@ -28,8 +28,13 @@ fn require(condition: bool, reason: impl Into<String>) -> Result<()> {
 
 pub struct Fp8Projections<'a> {
     programs: BTreeMap<(usize, usize), Program<'a>>,
+    /// Zero-waste `{name}_live` twins (#309), present only when the package exports them.
+    live: BTreeMap<(usize, usize), Program<'a>>,
     output: ProjectionOutput,
 }
+
+const POINTERS: [&str; 5] = ["x", "weight", "scales", "out", "scratch"];
+const LIVE_POINTERS: [&str; 6] = ["x", "weight", "scales", "out", "scratch", crate::LIVE_ROWS_POINTER];
 
 fn name(k: usize, n: usize, capacity: usize, output: ProjectionOutput) -> String {
     name_scheduled(k, n, capacity, output, ProjectionSchedule::RowTiled)
@@ -103,13 +108,36 @@ impl<'a> Fp8Projections<'a> {
             validate_spec_scheduled(programs.spec(&name_scheduled(k,n,capacity,output,schedule))?, k, n, max_rows, output, schedule)?;
         }
         let mut loaded = BTreeMap::new();
+        let mut live = BTreeMap::new();
         for &(k,n) in shapes {
             if loaded.contains_key(&(k,n)) { continue; }
-            let program = programs.program(&name_scheduled(k,n,capacity,output,schedule),
-                &["x", "weight", "scales", "out", "scratch"])?;
+            let name = name_scheduled(k,n,capacity,output,schedule);
+            let program = programs.program(&name, &POINTERS)?;
+            // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
+            let live_name = crate::live_program_name(&name);
+            let live_spec = if schedule == ProjectionSchedule::RowTiled {
+                programs.spec_optional(&live_name)?
+            } else {
+                None
+            };
+            if let Some(live_spec) = live_spec {
+                crate::validate_live_twin(program.spec(), live_spec, &[])?;
+                live.insert((k,n), programs.program(&live_name, &LIVE_POINTERS)?);
+            }
             loaded.insert((k,n),program);
         }
-        Ok(Self { programs: loaded, output })
+        Ok(Self { programs: loaded, live, output })
+    }
+
+    /// Whether every admitted shape has its zero-waste `*_live` twin.
+    pub fn has_live(&self) -> bool {
+        !self.programs.is_empty() && self.programs.keys().all(|shape| self.live.contains_key(shape))
+    }
+
+    /// `*_live` program names a bucketed decode graph needs but the package lacks (sorted).
+    pub fn missing_live(&self) -> Vec<String> {
+        self.programs.iter().filter(|(shape, _)| !self.live.contains_key(shape))
+            .map(|(_, program)| crate::live_program_name(&program.spec().name)).collect()
     }
 
     /// Loaded programs participating in the family's packing exactness proof.
@@ -142,6 +170,36 @@ impl<'a> Fp8Projections<'a> {
         // SAFETY: caller retains the documented owners and stream; dtype/extent/capacity checked above.
         unsafe { program.launch(&[x.cast_mut(),weight.cast_mut(),scales.cast_mut(),out.ptr,scratch.ptr],
             &[Scalar::I32(rows as i32)],stream)?; }
+        Ok(())
+    }
+
+    /// Zero-waste variant of [`Self::launch`] for bucketed decode graphs: `rows` is the bucket,
+    /// `*live_rows_ptr` bounds the rows computed and stored. A null `live_rows_ptr` is
+    /// [`Self::launch`]; a non-null one requires the shape's `_live` twin (never falls back).
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` points to a live 4-byte aligned
+    /// `u32` on `stream`'s device holding at most `rows`, kept alive through graph replays.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, x: *const c_void, weight: *const c_void, scales: *const c_void,
+        out: CuteafdDeviceBuffer, scratch: CuteafdDeviceBuffer, rows: usize, k: usize, n: usize,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            // SAFETY: forwarded caller contract.
+            return unsafe { self.launch(x, weight, scales, out, scratch, rows, k, n, stream) };
+        }
+        let program = self.live.get(&(k,n)).ok_or_else(|| NativeProjectionError::Invalid(format!(
+            "native FP8 K={k} N={n}: bucketed decode requires its _live twin")))?;
+        self.output.require_output(out,rows,n)?;
+        require(rows <= program.spec().capacity_rows as usize && rows <= i32::MAX as usize
+            && scratch.bytes >= self.scratch_bytes(k,n)? && out.device_id == scratch.device_id
+            && live_rows_ptr as usize % 4 == 0
+            && [x,weight,scales,scratch.ptr.cast_const()].iter()
+                .all(|p| !p.is_null() && *p as usize % 16 == 0),
+            "native FP8 live projection buffers, rows or live_rows_ptr invalid")?;
+        // SAFETY: as `launch`, plus the caller keeps `live_rows_ptr` valid through every replay.
+        unsafe { program.launch(&[x.cast_mut(),weight.cast_mut(),scales.cast_mut(),out.ptr,scratch.ptr,
+            live_rows_ptr.cast_mut().cast()], &[Scalar::I32(rows as i32)],stream)?; }
         Ok(())
     }
 }
@@ -184,7 +242,8 @@ mod tests {
     #[test]
     fn program_names_reports_only_loaded_programs() {
         for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
-            let registry = Fp8Projections { programs: BTreeMap::new(), output };
+            let registry = Fp8Projections { programs: BTreeMap::new(), live: BTreeMap::new(), output };
+            assert!(!registry.has_live() && registry.missing_live().is_empty());
             assert_eq!(registry.program_names().collect::<Vec<&str>>(), Vec::<&str>::new());
         }
     }

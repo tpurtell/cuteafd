@@ -129,6 +129,43 @@ impl<'a> FusedCombine<'a> {
                 .sum(rank0, rank1, out, rows * hidden, self.exchange, stream)
         }
     }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::sum`] (#309): `rows` is the bucket,
+    /// `*live_rows_ptr` bounds the rows read and stored. Each live row's rank-order sum is
+    /// the exact-row sum. A null `live_rows_ptr` is [`Self::sum`].
+    ///
+    /// # Safety
+    /// As [`Self::sum`], plus `live_rows_ptr` (when non-null) points to a live 4-byte aligned `u32`
+    /// on the current device, kept alive through every graph replay.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // Bound by the family bucket rollouts (#300 W1/W2).
+    pub(crate) unsafe fn sum_live(
+        &self,
+        rank0: *const c_void,
+        rank1: *const c_void,
+        out: *mut u16,
+        rows: usize,
+        hidden: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return unsafe { self.sum(rank0, rank1, out, rows, hidden, stream) };
+        }
+        ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for TP2 combine sum");
+        unsafe {
+            self.kernels.sum_live(
+                rank0,
+                rank1,
+                out,
+                rows,
+                hidden,
+                self.exchange,
+                live_rows_ptr,
+                stream,
+            )
+        }
+    }
 }
 
 /// One-way FP32 token-partial reduction into an existing owner's BF16 plane.
@@ -812,6 +849,72 @@ mod owner_tests {
         }
         assert!(OwnerReduce::workspace_bytes(0, geometry).is_err());
         assert!(OwnerReduce::workspace_bytes(4097, geometry).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fused_sum_live_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// (kernel, rank0, rank1, out, first extent, hidden, dtype, live_rows_ptr) per host "launch".
+    type Call = (&'static str, usize, usize, usize, u64, u32, u32, usize);
+    static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn partial(_: *const f32, _: *const u16, _: *mut c_void, _: u64, _: u32, _: *mut c_void) -> i32 {
+        CALLS.lock().unwrap().push(("partial", 0, 0, 0, 0, 0, 0, 0));
+        0
+    }
+    unsafe extern "C" fn sum(a: *const c_void, b: *const c_void, out: *mut u16, count: u64, dtype: u32,
+        _: *mut c_void) -> i32 {
+        CALLS.lock().unwrap().push(("sum", a as usize, b as usize, out as usize, count, 0, dtype, 0));
+        0
+    }
+    unsafe extern "C" fn sum_live(a: *const c_void, b: *const c_void, out: *mut u16, rows: u32, hidden: u32,
+        dtype: u32, live: *const u32, _: *mut c_void) -> i32 {
+        CALLS.lock().unwrap().push(("sum_live", a as usize, b as usize, out as usize, u64::from(rows), hidden,
+            dtype, live as usize));
+        0
+    }
+
+    #[test]
+    fn sum_live_forwards_bucket_rows_and_live_pointer_and_never_falls_back() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (rank0, rank1, out) = (0x1000usize as *const c_void, 0x2000usize as *const c_void, 0x3000usize as *mut u16);
+        let live_word = 5u32;
+        let live: *const u32 = &live_word;
+        for exchange in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
+            CALLS.lock().unwrap().clear();
+            let combine = FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(
+                &library, partial, sum, None, Some(sum_live)), exchange };
+            // SAFETY: host functions only record their arguments; no pointer is dereferenced.
+            unsafe {
+                combine.sum_live(rank0, rank1, out, 8, 6144, std::ptr::null(), std::ptr::null_mut())?;
+                combine.sum_live(rank0, rank1, out, 8, 6144, live, std::ptr::null_mut())?;
+            }
+            let calls = CALLS.lock().unwrap().clone();
+            // Null live pointer: the exact-row sum over rows * hidden elements.
+            assert_eq!(calls[0], ("sum", 0x1000, 0x2000, 0x3000, 8 * 6144, 0, exchange as u32, 0));
+            // Live pointer: bucket rows and hidden forwarded separately with the device bound.
+            assert_eq!(calls[1], ("sum_live", 0x1000, 0x2000, 0x3000, 8, 6144, exchange as u32, live as usize));
+            assert_eq!(calls.len(), 2);
+
+            let unaligned = (live as usize + 1) as *const u32;
+            // SAFETY: rejected before any host function runs.
+            let err = unsafe { combine.sum_live(rank0, rank1, out, 8, 6144, unaligned, std::ptr::null_mut()) }
+                .unwrap_err();
+            assert!(err.to_string().contains("unaligned"), "{err:#}");
+
+            let without_live = FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(
+                &library, partial, sum, None, None), exchange };
+            // SAFETY: rejected before any host function runs.
+            let err = unsafe { without_live.sum_live(rank0, rank1, out, 8, 6144, live, std::ptr::null_mut()) }
+                .unwrap_err();
+            assert!(err.to_string().contains("cuteafd_rtx_tp2_sum_live_async"), "{err:#}");
+            assert_eq!(CALLS.lock().unwrap().len(), 2, "a bucketed sum must never fall back to the exact-row sum");
+        }
         Ok(())
     }
 }

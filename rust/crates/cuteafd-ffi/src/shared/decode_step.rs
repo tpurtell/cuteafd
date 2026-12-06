@@ -220,6 +220,73 @@ impl crate::NativeLibrary {
     }
 }
 
+/// Trailing pointer every zero-waste `*_live` AOT program appends to its exact-row ABI.
+pub const LIVE_ROWS_POINTER: &str = "live_rows_ptr";
+
+/// The `*_live` twin of exact-row program `base` (the name `resolve_live_program` resolves).
+pub fn live_program_name(base: &str) -> String {
+    format!("{base}_live")
+}
+
+/// Checks that `live` is the zero-waste twin of exact-row `base` (#309 shared programs).
+///
+/// The twin keeps the exact program's pointers in order plus a trailing `live_rows_ptr`,
+/// the same scalars and scratch operands, and the same geometry plus `live_rows: true`.
+/// `exempt` names geometry keys the twin may change (a trellis core twin is compiled at the
+/// 64-row live limit, so its `max_rows` and `exact_row_cap` differ); capacity and scratch
+/// bytes may then differ too. Without exemptions both must match exactly.
+pub fn validate_live_twin(
+    base: &crate::programs::ProgramSpec,
+    live: &crate::programs::ProgramSpec,
+    exempt: &[&str],
+) -> anyhow::Result<()> {
+    let name = &live.name;
+    anyhow::ensure!(*name == live_program_name(&base.name), "{name}: not the live twin of {}", base.name);
+    anyhow::ensure!(
+        live.pointers.len() == base.pointers.len() + 1
+            && live.pointers[..base.pointers.len()] == base.pointers[..]
+            && live.pointers.last().map(String::as_str) == Some(LIVE_ROWS_POINTER),
+        "{name}: pointers must be {}'s plus a trailing {LIVE_ROWS_POINTER}",
+        base.name
+    );
+    anyhow::ensure!(live.scalar_kinds == base.scalar_kinds, "{name}: scalar ABI differs from {}", base.name);
+    anyhow::ensure!(
+        live.scratch.len() == base.scratch.len() && live.scratch.keys().all(|k| base.scratch.contains_key(k)),
+        "{name}: scratch operands differ from {}",
+        base.name
+    );
+    if exempt.is_empty() {
+        anyhow::ensure!(
+            live.capacity_rows == base.capacity_rows && live.scratch == base.scratch,
+            "{name}: capacity or scratch bytes differ from {}",
+            base.name
+        );
+    } else {
+        anyhow::ensure!(
+            live.capacity_rows > 0 && live.capacity_rows <= base.capacity_rows,
+            "{name}: capacity {} exceeds {}'s {}",
+            live.capacity_rows,
+            base.name,
+            base.capacity_rows
+        );
+    }
+    anyhow::ensure!(live.geometry["live_rows"] == true, "{name}: geometry lacks live_rows: true");
+    let (Some(live_geometry), Some(base_geometry)) = (live.geometry.as_object(), base.geometry.as_object()) else {
+        anyhow::bail!("{name}: geometry must be an object");
+    };
+    anyhow::ensure!(base_geometry.get("live_rows").is_none_or(|v| v == false), "{}: exact-row program is live", base.name);
+    let keys: BTreeSet<&str> = live_geometry.keys().chain(base_geometry.keys()).map(String::as_str)
+        .filter(|key| *key != "live_rows" && !exempt.contains(key)).collect();
+    for key in keys {
+        anyhow::ensure!(
+            live_geometry.get(key) == base_geometry.get(key),
+            "{name}: geometry {key} differs from {}",
+            base.name
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +434,55 @@ mod tests {
                 "cuteafd_vocab_head_rows_live",
             ]
         );
+    }
+
+    fn spec(name: &str, pointers: &[&str], capacity: u32, scratch: u64, geometry: serde_json::Value)
+        -> crate::programs::ProgramSpec {
+        crate::programs::ProgramSpec {
+            name: name.into(),
+            pointers: pointers.iter().map(|p| p.to_string()).collect(),
+            scalar_kinds: b"i".to_vec(),
+            scratch: [("scratch".to_string(), scratch)].into_iter().collect(),
+            capacity_rows: capacity,
+            geometry,
+        }
+    }
+
+    #[test]
+    fn live_twin_validation_requires_trailing_pointer_and_unchanged_geometry() {
+        use serde_json::json;
+        let base = spec("p", &["x", "out", "scratch"], 64, 256, json!({"n": 8, "max_rows": 64}));
+        let live = spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256,
+            json!({"n": 8, "max_rows": 64, "live_rows": true}));
+        assert_eq!(live_program_name("p"), "p_live");
+        validate_live_twin(&base, &live, &[]).unwrap();
+
+        let reject = |live: crate::programs::ProgramSpec, exempt: &[&str], needle: &str| {
+            let err = validate_live_twin(&base, &live, exempt).unwrap_err().to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        };
+        reject(crate::programs::ProgramSpec { name: "q_live".into(), ..live.clone() }, &[], "not the live twin");
+        reject(spec("p_live", &["x", "out", "scratch"], 64, 256, live.geometry.clone()), &[], "trailing");
+        reject(spec("p_live", &["out", "x", "scratch", "live_rows_ptr"], 64, 256, live.geometry.clone()), &[], "trailing");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows"], 64, 256, live.geometry.clone()), &[], "trailing");
+        reject(crate::programs::ProgramSpec { scalar_kinds: b"ii".to_vec(), ..live.clone() }, &[], "scalar ABI");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 512, live.geometry.clone()), &[], "scratch bytes");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 4096, 256, live.geometry.clone()), &[], "capacity");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256, json!({"n": 8, "max_rows": 64})), &[], "live_rows: true");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256,
+            json!({"n": 16, "max_rows": 64, "live_rows": true})), &[], "geometry n");
+        reject(spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256,
+            json!({"n": 8, "max_rows": 64, "route": "w8a8", "live_rows": true})), &[], "geometry route");
+
+        // A 64-row trellis core twin of a 4096-row base: only exempt keys, capacity and scratch bytes move.
+        let wide = spec("p", &["x", "out", "scratch"], 4096, 9999, json!({"n": 8, "max_rows": 4096}));
+        let narrow = spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 64, 256,
+            json!({"n": 8, "max_rows": 64, "live_rows": true}));
+        validate_live_twin(&wide, &narrow, &["max_rows"]).unwrap();
+        assert!(validate_live_twin(&wide, &narrow, &[]).is_err());
+        let over = spec("p_live", &["x", "out", "scratch", "live_rows_ptr"], 8192, 256,
+            json!({"n": 8, "max_rows": 8192, "live_rows": true}));
+        assert!(validate_live_twin(&wide, &over, &["max_rows"]).unwrap_err().to_string().contains("exceeds"));
     }
 
     #[cfg(feature = "test-support")]
