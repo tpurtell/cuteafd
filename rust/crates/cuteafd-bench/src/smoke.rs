@@ -188,6 +188,10 @@ pub struct Entry {
     /// under `passes`; its top level is the final pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep_passes: Option<u32>,
+    /// Per-window contamination thresholds (CPU PSI, graph captures), bounded
+    /// dirty-window retries, and per-level repeats for decode/prefill sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_window: Option<crate::sweep::WindowPolicy>,
 }
 
 /// Most same-server passes an entry may ask for (the server caps panel passes at 20).
@@ -559,6 +563,7 @@ impl Entry {
             panel_config: defaults.panel_config.iter().chain(self.panel_config.iter())
                 .map(|(k, v)| (k.clone(), v.clone())).collect(),
             sweep_passes: self.sweep_passes.or(defaults.sweep_passes),
+            sweep_window: self.sweep_window.clone().or_else(|| defaults.sweep_window.clone()),
         }
     }
 
@@ -1255,6 +1260,22 @@ fn check_sweep_passes(entry: &Entry, profile: &str) -> Result<()> {
     Ok(())
 }
 
+/// `sweep_window` applies to decode/prefill client sweeps (`levels`, `prefill_lengths`, `sweep_c1`).
+fn check_sweep_window(entry: &Entry) -> Result<()> {
+    let Some(policy) = &entry.sweep_window else { return Ok(()) };
+    policy.validate().with_context(|| format!("{}: sweep_window", entry.name))?;
+    if entry.sweep_verify.is_some() {
+        bail!("{}: sweep_window applies to decode/prefill sweeps, not sweep_verify", entry.name);
+    }
+    if entry.levels.is_none() && entry.prefill_lengths.is_none() && entry.sweep_c1.is_none() {
+        bail!("{}: sweep_window needs levels, prefill_lengths or sweep_c1", entry.name);
+    }
+    if policy.level_repeats > 1 && entry.levels.is_none() {
+        bail!("{}: sweep_window.level_repeats > 1 needs levels", entry.name);
+    }
+    Ok(())
+}
+
 /// Whether a profile (a built-in name or `panels:a,b`) includes `context_load`.
 fn runs_context_load(profile: &str) -> bool {
     match profile.strip_prefix("panels:") {
@@ -1300,6 +1321,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
         }
         check_post_load(&entry)?;
         check_sweep_passes(&entry, entry.profile.as_deref().or(matrix.profile.as_deref()).unwrap_or("smoke"))?;
+        check_sweep_window(&entry)?;
         if entry.window.is_some() && !entry.sweeps() {
             bail!("{}: window needs levels, prefill_lengths or sweep_verify (it frames the sweep's timed requests)", entry.name);
         }
@@ -1347,14 +1369,15 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     check_nested_holds(&pending)?;
     if args.dry_run {
         for e in &pending {
-            eprintln!("  {} api_key_file={} family={} gpus={:?} sparks={:?} locks={:?} levels={:?} post_load_c1={} post_load_repeat={} prefill_lengths={:?} prefill_repeat={} prefill_idle_seconds={} prefill_purge={} sweep_tokens={} baseline={} window={} lossless_set={} lossless_dump={:?} lossless_concurrency={} context_lengths={:?} context_levels={:?} context_suffix={} panel_config={} fabric={} worker_stop={} warm_prelude=server-v1 matched_panel_window={} sweep_verify={} sweep_passes={} set={:?}",
+            eprintln!("  {} api_key_file={} family={} gpus={:?} sparks={:?} locks={:?} levels={:?} post_load_c1={} post_load_repeat={} prefill_lengths={:?} prefill_repeat={} prefill_idle_seconds={} prefill_purge={} sweep_tokens={} baseline={} window={} lossless_set={} lossless_dump={:?} lossless_concurrency={} context_lengths={:?} context_levels={:?} context_suffix={} panel_config={} fabric={} worker_stop={} warm_prelude=server-v1 matched_panel_window={} sweep_verify={} sweep_passes={} sweep_window={} set={:?}",
                 e.name, e.set.get("API_KEY_FILE").map_or("-", String::as_str), e.family.as_deref().unwrap_or("?"), e.gpus, e.sparks, locks_for(e), e.levels,
                 e.post_load_c1.unwrap_or(false), e.post_load_repeat.unwrap_or(false), e.prefill_lengths,
                 e.prefill_repeat.unwrap_or(false), e.prefill_idle_seconds.unwrap_or(0.0), e.prefill_purge.is_some(),
                 e.sweep_tokens.unwrap_or(crate::sweep::TOKENS), e.baseline.unwrap_or(true), e.window.is_some(),
                 e.lossless_set.as_deref().unwrap_or("default"), e.lossless_dump, e.lossless_concurrency.unwrap_or(1), e.context_lengths, e.context_levels, e.context_suffix.unwrap_or(0), serde_json::json!(e.panel_config), e.fabric.unwrap_or(true),
                 WORKER_STOP, e.matched_panel_window.unwrap_or(false),
-                e.sweep_verify.as_ref().map_or("-".into(), |v| serde_json::json!(v).to_string()), e.passes(), e.set);
+                e.sweep_verify.as_ref().map_or("-".into(), |v| serde_json::json!(v).to_string()), e.passes(),
+                e.sweep_window.as_ref().map_or("-".into(), |w| serde_json::json!(w).to_string()), e.set);
         }
         return Ok(());
     }
@@ -1931,16 +1954,17 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
             let prefill = crate::sweep::PrefillOptions { repeat: entry.prefill_repeat.unwrap_or(false),
                 idle_seconds: entry.prefill_idle_seconds.unwrap_or(0.0),
                 purge: purge.as_ref().map(|purge| purge as &dyn Fn() -> Result<()>) };
+            let window_policy = entry.sweep_window.clone().unwrap_or_default();
             let sweep = if let Some(options) = &entry.sweep_verify {
                 crate::sweep::run_verify_windowed(&url, api_key.as_deref(), options, entry.fabric.unwrap_or(true), open)
             } else if let Some(options) = &entry.sweep_c1 {
-                crate::sweep::run_c1_windowed(&url, api_key.as_deref(), pass, options,
-                    entry.fabric.unwrap_or(true), entry.sweep_tokens.unwrap_or(crate::sweep::TOKENS), open)
+                crate::sweep::run_c1_windowed_with_policy(&url, api_key.as_deref(), pass, options,
+                    entry.fabric.unwrap_or(true), entry.sweep_tokens.unwrap_or(crate::sweep::TOKENS), open, &window_policy)
             } else {
                 let concurrency = entry.panel_config.get("concurrency").map(crate::sustained::Options::parse).transpose()?.unwrap_or_default();
-                crate::sweep::run_concurrency_windowed(&url, api_key.as_deref(), pass, entry.levels.as_deref().unwrap_or(&[]),
+                crate::sweep::run_concurrency_windowed_with_policy(&url, api_key.as_deref(), pass, entry.levels.as_deref().unwrap_or(&[]),
                     entry.post_load_c1.unwrap_or(false), entry.post_load_repeat.unwrap_or(false), entry.prefill_lengths.as_deref().unwrap_or(&[]),
-                    &prefill, entry.fabric.unwrap_or(true), entry.sweep_tokens.unwrap_or(crate::sweep::TOKENS), open, &concurrency)
+                    &prefill, entry.fabric.unwrap_or(true), entry.sweep_tokens.unwrap_or(crate::sweep::TOKENS), open, &concurrency, &window_policy)
             };
             if !last && sweep.is_ok() {
                 return sweep;
@@ -2187,6 +2211,32 @@ mod tests {
         let clean = json!({"band": "levels C1", "pass": 2, "available": true, "captures": 0, "device_captures": 0, "zero_captures": true});
         assert_eq!(super::graph_band_line(&[band, clean]).unwrap(),
             "1 of 2 timed bands not capture-free: pass 1 levels C1 4 process / 2 device-cache captures");
+    }
+
+    #[test]
+    fn sweep_window_merges_validates_and_changes_resume_key() {
+        let policy = crate::sweep::WindowPolicy {
+            cpu_psi_max_pct: Some(5.0),
+            captures_max: None,
+            dirty_retries: 2,
+            level_repeats: 3,
+        };
+        let defaults = Entry { sweep_window: Some(policy.clone()), ..Entry::default() };
+        let sweep = Entry { name: "s".into(), levels: Some(vec![1, 16]), ..Entry::default() }.merged(&defaults);
+        assert_eq!(sweep.sweep_window.as_ref(), Some(&policy));
+        check_sweep_window(&sweep).unwrap();
+        assert_ne!(sweep.key(), Entry { sweep_window: None, ..sweep.clone() }.key(), "window policy changes resume key");
+        let encoded = serde_json::to_value(&sweep).unwrap();
+        assert!(encoded["sweep_window"]["captures_max"].is_null());
+        assert_eq!(serde_json::from_value::<Entry>(encoded).unwrap(), sweep);
+        assert!(serde_json::to_value(Entry::default()).unwrap().get("sweep_window").is_none());
+        // Needs a decode/prefill sweep, and level_repeats > 1 needs levels.
+        assert!(check_sweep_window(&Entry { name: "x".into(), sweep_window: Some(policy.clone()), ..Entry::default() }).is_err());
+        assert!(check_sweep_window(&Entry { name: "p".into(), prefill_lengths: Some(vec![8192]),
+            sweep_window: Some(policy), ..Entry::default() }).is_err());
+        let prefill_ok = crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 1, ..Default::default() };
+        check_sweep_window(&Entry { name: "p".into(), prefill_lengths: Some(vec![8192]),
+            sweep_window: Some(prefill_ok), ..Entry::default() }).unwrap();
     }
 
     #[test]

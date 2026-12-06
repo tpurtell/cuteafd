@@ -40,6 +40,10 @@ pub struct Phase {
 pub struct HostLoad {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_some_avg10: Option<f64>,
+    /// Exact coordinator CPU "some" stall percent across the phase window
+    /// (`(total_after_us - total_before_us) / (seconds * 1e6) * 100.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_some_window_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_some_avg10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,15 +297,19 @@ fn host_load(before: &Snapshot, after: &Snapshot) -> Option<HostLoad> {
         .map(|(kswapd, direct)| kswapd.saturating_add(direct));
     let pages_per_s = scanned(a).zip(scanned(b)).and_then(|(now, then)| now.checked_sub(then))
         .map(|pages| pages as f64 / seconds);
+    let cpu_some_window_pct = a.cpu_some_total_us.zip(b.cpu_some_total_us)
+        .and_then(|(now, then)| now.checked_sub(then))
+        .map(|delta_us| (delta_us as f64) / (seconds * 1e6) * 100.0);
     let load = HostLoad {
         cpu_some_avg10: peak(b.cpu_some_avg10, a.cpu_some_avg10),
+        cpu_some_window_pct,
         memory_some_avg10: peak(b.memory_some_avg10, a.memory_some_avg10),
         pgscan_pages_per_s: pages_per_s,
         load1: peak(b.load1, a.load1),
         seconds,
     };
     // An older coordinator reports no counters; keep the phase silent then.
-    (load.cpu_some_avg10.is_some() || load.memory_some_avg10.is_some() || load.pgscan_pages_per_s.is_some())
+    (load.cpu_some_avg10.is_some() || load.cpu_some_window_pct.is_some() || load.memory_some_avg10.is_some() || load.pgscan_pages_per_s.is_some())
         .then_some(load)
 }
 
@@ -694,7 +702,7 @@ mod tests {
                 incarnation: "one".into(), sampled_s: time, host_load: Some(load), ..Default::default() })]) }
         }
         let sample = |cpu, memory, kswapd, direct, load1| Sample {
-            cpu_some_avg10: Some(cpu), memory_some_avg10: Some(memory),
+            cpu_some_avg10: Some(cpu), cpu_some_total_us: None, memory_some_avg10: Some(memory),
             pgscan_kswapd: Some(kswapd), pgscan_direct: Some(direct), load1: Some(load1) };
         let caveat = |before: Sample, after: Sample, timed| {
             caveats(&[interval("decode", timed, &snapshot(10.0, before), &snapshot(20.0, after))])
@@ -733,6 +741,16 @@ mod tests {
         // Warm-up and other untimed phases never gate.
         let untimed = caveat(sample(2.0, 0.5, 0, 0, 0.4), sample(90.0, 90.0, 900_000, 900_000, 9.0), false);
         assert!(untimed.is_empty(), "{untimed:?}");
+
+        // Exact window CPU PSI percent from cumulative `some total=` microseconds.
+        let before = Sample { cpu_some_total_us: Some(1_000_000), ..sample(1.0, 0.5, 0, 0, 0.4) };
+        let after = Sample { cpu_some_total_us: Some(1_750_000), ..sample(2.0, 0.5, 0, 0, 0.4) };
+        let phase = interval("decode", true, &snapshot(10.0, before.clone()), &snapshot(20.0, after));
+        assert_eq!(phase.host_load.as_ref().unwrap().cpu_some_window_pct, Some(7.5));
+        // Backwards counter stays unknown, never wraps.
+        let reset = Sample { cpu_some_total_us: Some(500_000), ..sample(2.0, 0.5, 0, 0, 0.4) };
+        let phase = interval("decode", true, &snapshot(10.0, before), &snapshot(20.0, reset));
+        assert_eq!(phase.host_load.as_ref().unwrap().cpu_some_window_pct, None);
     }
 
     #[test]

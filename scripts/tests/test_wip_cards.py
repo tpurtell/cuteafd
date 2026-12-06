@@ -5668,3 +5668,342 @@ def test_summary_flags_only_differing_resolved_drafters(tmp_path):
     assert summary['drafter_differences'][0]['arms'] == dict(base=whole, candidate=split)
     text = (tmp_path / 'summary.md').read_text()
     assert 'Resolved Drafter Differences' in text and 'base: not reported' in text
+
+
+def test_window_psi_delta_and_dirty_predicate():
+    before_text = 'some avg10=1.25 avg60=0.50 avg300=0.10 total=1000000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+    after_boundary = 'some avg10=2.50 avg60=0.50 avg300=0.10 total=1100000\n'
+    after_dirty = 'some avg10=3.00 avg60=0.50 avg300=0.10 total=1125000\n'
+    b_us, b_avg = cards.parse_cpu_psi_some(before_text)
+    a_us, a_avg = cards.parse_cpu_psi_some(after_boundary)
+    d_us, d_avg = cards.parse_cpu_psi_some(after_dirty)
+    assert (b_us, b_avg) == (1_000_000, 1.25)
+    assert cards.parse_cpu_psi_some('malformed\n') == (None, None)
+
+    delta_us, pct = cards.compute_window_cpu_psi_pct(b_us, a_us, 2.0)
+    assert delta_us == 100_000 and pct == pytest.approx(5.0)
+    # Counter reset returns (None, None); zero wall_s returns (delta, None).
+    assert cards.compute_window_cpu_psi_pct(1_000_000, 999_999, 2.0) == (None, None)
+    assert cards.compute_window_cpu_psi_pct(1_000_000, 1_100_000, 0.0) == (100_000, None)
+
+    clean_graph = {'available': True, 'captures': 20, 'devices': [{'totals': {'captures': 20}}]}
+    dirty_graph = {'available': True, 'captures': 10, 'devices': [{'totals': {'captures': 12}}, {'totals': {'captures': 9}}]}
+    unavail_graph = {'available': False, 'reason': 'no start sample'}
+    assert cards.graph_captures_delta(clean_graph) == 20
+    assert cards.graph_captures_delta(dirty_graph) == 21
+    assert cards.graph_captures_delta(unavail_graph) is None
+
+    # Exact boundary (5.0% PSI and 20 captures) is clean (strict >).
+    clean = cards.classify_window_health(pct, max(b_avg, a_avg), cards.graph_captures_delta(clean_graph),
+                                         cpu_psi_total_delta_us=delta_us, window_wall_s=2.0)
+    assert not clean['dirty'] and clean['dirty_reasons'] == []
+
+    # Exceeding both thresholds produces both structured dirty reasons.
+    dd_us, d_pct = cards.compute_window_cpu_psi_pct(b_us, d_us, 2.0)
+    assert d_pct == pytest.approx(6.25)
+    both = cards.classify_window_health(d_pct, max(b_avg, d_avg), cards.graph_captures_delta(dirty_graph),
+                                        cpu_psi_total_delta_us=dd_us, window_wall_s=2.0)
+    assert both['dirty'] is True and both['dirty_reasons'] == ['cpu_psi>5.0%', 'graph_captures>20']
+
+    # Disabling thresholds (`None`) retains raw metrics without marking dirty.
+    disabled = cards.classify_window_health(d_pct, d_avg, 21, cpu_psi_max_pct=None, captures_max=None)
+    assert disabled['dirty'] is False and disabled['window_cpu_psi_pct'] == pytest.approx(6.25)
+    assert disabled['graph_captures_delta'] == 21
+
+    # Zero-tolerance captures (`captures_max=0`) flags 1 capture as dirty.
+    strict = cards.classify_window_health(0.5, 0.5, 1, captures_max=0)
+    assert strict['dirty'] is True and strict['dirty_reasons'] == ['graph_captures>0']
+
+    # Missing local PSI falls back to fabric host_load.
+    fallback = cards.classify_window_health(None, None, 0, fabric={'host_load': {'cpu_some_window_pct': 8.2, 'cpu_some_avg10': 6.0}})
+    assert fallback['effective_cpu_psi_pct'] == 8.2 and fallback['dirty'] is True
+
+
+def test_window_attempt_selection_prefers_clean_and_flags_all_dirty():
+    def att(idx, dirty, reasons=(), psi=1.0, caps=0):
+        return {'attempt': idx, 'aggregate_tok_s': 100.0 + idx,
+                'window_health': {'dirty': dirty, 'dirty_reasons': list(reasons),
+                                  'effective_cpu_psi_pct': psi, 'graph_captures_delta': caps}}
+
+    # Attempt 0 dirty, attempt 1 clean -> picks attempt 1, not contaminated.
+    assert cards.select_window_attempt([att(0, True, ['cpu_psi>5.0%'], psi=12.0), att(1, False, psi=1.5)]) == (1, False)
+    # All 3 dirty -> contaminated=True, picks least-contaminated (1 reason + lowest PSI = attempt 1).
+    all_dirty = [
+        att(0, True, ['cpu_psi>5.0%', 'graph_captures>20'], psi=10.0, caps=35),
+        att(1, True, ['cpu_psi>5.0%'], psi=7.5, caps=0),
+        att(2, True, ['cpu_psi>5.0%'], psi=14.0, caps=0),
+    ]
+    assert cards.select_window_attempt(all_dirty) == (1, True)
+
+
+def test_level_repeats_median_odd_even_mixed_and_all_dirty():
+    def win(idx, tok_s, contaminated, psi=1.0, attempts=1):
+        return {'window': idx + 1, 'aggregate_tok_s': tok_s, 'per_request_tok_s': tok_s / 4.0, 'ttft_s': 0.2,
+                'contaminated': contaminated, 'window_health': {'effective_cpu_psi_pct': psi, 'dirty': contaminated},
+                'attempts': [{}] * attempts}
+
+    # Odd K=3 clean -> middle value 110.
+    odd = cards.aggregate_level_windows([win(0, 100.0, False), win(1, 120.0, False), win(2, 110.0, False)])
+    assert odd['aggregate_tok_s'] == 110.0 and odd['contaminated'] is False
+    assert (odd['clean_windows'], odd['dirty_windows'], odd['selected_window']) == (3, 0, 2)
+
+    # Even K=4 clean -> average of middle two (110 + 130) / 2 = 120.
+    even = cards.aggregate_level_windows([win(0, 100.0, False), win(1, 140.0, False), win(2, 110.0, False), win(3, 130.0, False)])
+    assert even['aggregate_tok_s'] == 120.0 and even['contaminated'] is False
+    assert even['used_windows'] == [0, 1, 2, 3]
+
+    # Mixed K=3 (1 dirty at 60, 2 clean at 100, 120) -> median of clean only (110), dirty count preserved.
+    mixed = cards.aggregate_level_windows([win(0, 60.0, True, psi=18.0, attempts=3), win(1, 100.0, False), win(2, 120.0, False)])
+    assert mixed['aggregate_tok_s'] == 110.0 and mixed['contaminated'] is False
+    assert (mixed['clean_windows'], mixed['dirty_windows'], mixed['used_windows'], mixed['total_attempts']) == (2, 1, [1, 2], 5)
+
+    # All K=3 dirty -> contaminated=True, median across all 3.
+    dirty = cards.aggregate_level_windows([win(0, 70.0, True, psi=18.0), win(1, 90.0, True, psi=11.0), win(2, 80.0, True, psi=14.0)])
+    assert dirty['aggregate_tok_s'] == 80.0 and dirty['contaminated'] is True
+    assert (dirty['clean_windows'], dirty['dirty_windows']) == (0, 3)
+
+
+def test_sweep_window_cli_defaults_overrides_validation_and_opt_out(entry, tmp_path, monkeypatch, capsys):
+    kit = _kit(tmp_path, entry)
+    # Default --levels enables sweep_window with 5.0% PSI, 20 captures, 2 retries, K=1.
+    state = tmp_path / 'defaults'
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(state), '--panels', 'none', '--levels', '1,4', '--dry-run'])
+    assert cards.main() == 0
+    out = capsys.readouterr().out
+    matrix = json.loads((Path(json.loads((state / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
+    assert matrix['sweep_window'] == {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 1}
+    assert '# sweep_window=' in out
+
+    # Explicit overrides including `none` disable, zero-tolerance captures, and K=3 repeats.
+    state2 = tmp_path / 'custom'
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(state2), '--panels', 'none', '--levels', '1,4',
+        '--window-cpu-psi-max', 'none', '--window-captures-max', '0',
+        '--dirty-window-retries', '4', '--level-repeats', '3', '--dry-run'])
+    assert cards.main() == 0
+    capsys.readouterr()
+    m2 = json.loads((Path(json.loads((state2 / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
+    assert m2['sweep_window'] == {'cpu_psi_max_pct': None, 'captures_max': 0, 'dirty_retries': 4, 'level_repeats': 3}
+    assert cards.job_max_run({'entry': m2}) > cards.job_max_run({'entry': matrix})
+
+    # Explicit --dirty-window-retries 0 with untouched thresholds and K=1 omits sweep_window (old-binary opt-out).
+    state3 = tmp_path / 'optout'
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(state3), '--panels', 'none', '--levels', '1,4',
+        '--dirty-window-retries', '0', '--dry-run'])
+    assert cards.main() == 0
+    capsys.readouterr()
+    m3 = json.loads((Path(json.loads((state3 / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
+    assert 'sweep_window' not in m3
+
+    # Explicit threshold with --dirty-window-retries 0 retains sweep_window.
+    state4 = tmp_path / 'thresh-only'
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+        '--arm', 'a=b:s', '--state', str(state4), '--panels', 'none', '--levels', '1,4',
+        '--window-cpu-psi-max', '3.5', '--dirty-window-retries', '0', '--dry-run'])
+    assert cards.main() == 0
+    capsys.readouterr()
+    m4 = json.loads((Path(json.loads((state4 / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
+    assert m4['sweep_window'] == {'cpu_psi_max_pct': 3.5, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 1}
+
+    # Invalid flag combinations and out-of-range values fail argument parsing.
+    for extra in [
+        ['--levels', '1', '--window-cpu-psi-max', '-1'],
+        ['--levels', '1', '--window-cpu-psi-max', '101'],
+        ['--levels', '1', '--window-cpu-psi-max', 'bogus'],
+        ['--levels', '1', '--window-captures-max', '-1'],
+        ['--levels', '1', '--window-captures-max', 'bogus'],
+        ['--levels', '1', '--dirty-window-retries', '-1'],
+        ['--levels', '1', '--dirty-window-retries', '11'],
+        ['--levels', '1', '--level-repeats', '0'],
+        ['--levels', '1', '--level-repeats', '12'],
+        ['--panels', 'baseline', '--dirty-window-retries', '2'],
+        ['--panels', 'baseline', '--window-cpu-psi-max', '5'],
+        ['--prefill-lengths', '8192', '--level-repeats', '3'],
+    ]:
+        monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+            '--arm', 'a=b:s', '--state', str(tmp_path / 'bad'), *extra, '--dry-run'])
+        with pytest.raises(SystemExit):
+            cards.main()
+
+
+def test_matched_pair_preserves_equality_under_asymmetric_dirty_retry_and_rejects_drift(entry, tmp_path):
+    """Arm A retries a dirty C4 window (logging 4 extra duplicate prompt hashes) while Arm B
+    is clean on attempt 0: matched-pair validation passes because every retry re-sent identical
+    prompts, and fails loudly if a retry drifted prompts or changed prompt_sha256."""
+    def make_arm(arm_name, c4_attempts, log_hashes, c4_out_sha='out-c4'):
+        job = make({**entry, 'profile': 'panels:', 'levels': [1, 4],
+                    'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 1}},
+                   tmp_path, arm=arm_name)
+        job['nonce_seed'] = 'shared-seed-1'
+        dest = Path(job['state'])
+        (dest / 'smoke' / 'logs').mkdir(parents=True)
+        log_lines = [f'2026-12-06T15:00:0{i}Z INFO cuteafd::shared::probe: matched benchmark prompt '
+                     f'engine="deepseek_v41" prompt_tokens=48 prompt_token_hash="{h}"'
+                     for i, h in enumerate(log_hashes)]
+        (dest / 'smoke' / 'logs' / f"{job['entry']['name']}.coordinator.log").write_text('\n'.join(log_lines) + '\n')
+        selected = c4_attempts[-1]
+        c1_health = {'window_cpu_psi_pct': 0.8, 'cpu_psi_avg10': 1.0, 'effective_cpu_psi_pct': 0.8,
+                     'graph_captures_delta': 0, 'dirty': False, 'dirty_reasons': []}
+        sweep = {
+            'decode_prompts': 'decode-fixed-v1',
+            'points': [
+                {'c': 1, 'phase': 'levels', 'aggregate_tok_s': 60.0, 'prompt_sha256': 'sha-c1', 'output_sha256': 'out-c1',
+                 'window_health': c1_health, 'contaminated': False, 'selected_attempt': 0,
+                 'attempts': [{'attempt': 0, 'aggregate_tok_s': 60.0, 'prompt_sha256': 'sha-c1',
+                               'output_sha256': 'out-c1', 'window_health': c1_health}]},
+                {'c': 4, 'phase': 'levels', 'aggregate_tok_s': selected['aggregate_tok_s'],
+                 'prompt_sha256': selected['prompt_sha256'], 'output_sha256': c4_out_sha,
+                 'window_health': selected['window_health'], 'contaminated': False,
+                 'selected_attempt': selected['attempt'], 'attempts': c4_attempts},
+            ],
+            'prefill': [],
+        }
+        sweep_dir = dest / 'reports' / 'sweep-only' / job['entry']['name']
+        sweep_dir.mkdir(parents=True)
+        (sweep_dir / 'sweep.json').write_text(json.dumps(sweep))
+        row = cards.summarize_job(job, 0)
+        row['simulated'] = False
+        return row
+
+    dirty_h = {'window_cpu_psi_pct': 14.2, 'cpu_psi_avg10': 9.0, 'effective_cpu_psi_pct': 14.2,
+               'graph_captures_delta': 0, 'dirty': True, 'dirty_reasons': ['cpu_psi>5.0%']}
+    clean_h = {'window_cpu_psi_pct': 1.1, 'cpu_psi_avg10': 2.0, 'effective_cpu_psi_pct': 1.1,
+               'graph_captures_delta': 0, 'dirty': False, 'dirty_reasons': []}
+    c4_hashes = ['aaaa000000000001', 'aaaa000000000002', 'aaaa000000000003', 'aaaa000000000004']
+    base_hashes = ['0000000000000001', '0000000000000002', *c4_hashes]
+
+    row_a = make_arm('base', [
+        {'attempt': 0, 'aggregate_tok_s': 150.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': dirty_h},
+        {'attempt': 1, 'aggregate_tok_s': 195.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': clean_h},
+    ], [*base_hashes, *c4_hashes])
+    row_b = make_arm('cand', [
+        {'attempt': 0, 'aggregate_tok_s': 200.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': clean_h},
+    ], base_hashes)
+
+    assert row_a['status'] == 'pass' and row_b['status'] == 'pass'
+    assert row_a['retry_prompt_admissions'] == 4 and 'retry_prompt_admissions' not in row_b
+    out_dir = tmp_path / 'summary-ok'
+    out_dir.mkdir()
+    cards.write_summary(out_dir, [row_a, row_b], {'base': {}, 'cand': {}})
+    assert row_a['status'] == 'pass' and row_b['status'] == 'pass'
+    summary = json.loads((out_dir / 'summary.json').read_text())
+    c4_pair = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C4')
+    assert c4_pair['pairs'] == 1 and 'output_differs_repeats' not in c4_pair
+    assert summary['window_health_summary']['retries_used'] == 1
+    assert summary['window_health_summary']['contaminated_bands'] == 0
+    md = (out_dir / 'summary.md').read_text()
+    assert '## Timed Sweep Window Health' in md and 'clean (retried x1)' in md
+    assert 'Output text differs' not in md
+
+    # Negative 1: If retry drifted to different prompt hashes in coordinator.log -> exit 81 failure!
+    drift_hashes = ['bbbb000000000001', 'bbbb000000000002', 'bbbb000000000003', 'bbbb000000000004']
+    row_drift = make_arm('base2', [
+        {'attempt': 0, 'aggregate_tok_s': 150.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': dirty_h},
+        {'attempt': 1, 'aggregate_tok_s': 195.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': clean_h},
+    ], [*base_hashes, *drift_hashes])
+    row_clean = make_arm('cand2', [
+        {'attempt': 0, 'aggregate_tok_s': 200.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': clean_h},
+    ], base_hashes)
+    cards.validate_matched_pairs([row_drift, row_clean], ['base2', 'cand2'])
+    assert row_drift['status'] == 'failed' and row_clean['status'] == 'failed'
+    assert row_drift['exit_code'] == 81 and row_clean['exit_code'] == 81
+
+    # Negative 2: If retry attempt recorded a different prompt_sha256 -> summarize_job fails measurement!
+    row_bad_sha = make_arm('base3', [
+        {'attempt': 0, 'aggregate_tok_s': 150.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4', 'window_health': dirty_h},
+        {'attempt': 1, 'aggregate_tok_s': 195.0, 'prompt_sha256': 'sha-c4-DIFFERENT', 'output_sha256': 'out-c4', 'window_health': clean_h},
+    ], [*base_hashes, *c4_hashes])
+    assert row_bad_sha['status'] == 'failed' and 'changed prompt_sha256' in row_bad_sha['error']
+
+    # Output text difference across matched arms is explicitly reported (not silently ignored).
+    row_out_a = make_arm('base4', [
+        {'attempt': 0, 'aggregate_tok_s': 195.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4-A', 'window_health': clean_h},
+    ], base_hashes, c4_out_sha='out-c4-A')
+    row_out_b = make_arm('cand4', [
+        {'attempt': 0, 'aggregate_tok_s': 200.0, 'prompt_sha256': 'sha-c4', 'output_sha256': 'out-c4-B', 'window_health': clean_h},
+    ], base_hashes, c4_out_sha='out-c4-B')
+    out_diff_dir = tmp_path / 'summary-out-diff'
+    out_diff_dir.mkdir()
+    cards.write_summary(out_diff_dir, [row_out_a, row_out_b], {'base4': {}, 'cand4': {}})
+    diff_summary = json.loads((out_diff_dir / 'summary.json').read_text())
+    diff_c4 = next(p for p in diff_summary['paired_deltas'] if p['metric'] == 'sweep C4')
+    assert diff_c4['output_differs_repeats'] == [1]
+    assert 'Output text differs across matched arms' in (out_diff_dir / 'summary.md').read_text()
+
+
+def test_summary_reports_contaminated_windows_k_repeats_and_backward_compat(entry, tmp_path):
+    # Arm A: K=3 with 2 clean + 1 dirty window; Arm B: K=3 with all 3 windows contaminated.
+    dirty_h = {'window_cpu_psi_pct': 16.5, 'cpu_psi_avg10': 12.0, 'effective_cpu_psi_pct': 16.5,
+               'graph_captures_delta': 24, 'dirty': True, 'dirty_reasons': ['cpu_psi>5.0%', 'graph_captures>20']}
+    clean_h = {'window_cpu_psi_pct': 1.2, 'cpu_psi_avg10': 1.5, 'effective_cpu_psi_pct': 1.2,
+               'graph_captures_delta': 0, 'dirty': False, 'dirty_reasons': []}
+
+    def build_k3(arm_name, contaminated, clean_n, dirty_n, tok_s, health):
+        job = make({**entry, 'profile': 'panels:', 'levels': [1],
+                    'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 3}},
+                   tmp_path, arm=arm_name)
+        sweep_dir = Path(job['state']) / 'reports' / 'sweep-only' / job['entry']['name']
+        sweep_dir.mkdir(parents=True)
+        windows = [
+            {'window': i + 1, 'aggregate_tok_s': tok_s + i, 'contaminated': i >= clean_n,
+             'selected_attempt': 0, 'window_health': clean_h if i < clean_n else dirty_h,
+             'prompt_sha256': f'p{i}', 'output_sha256': f'o{i}',
+             'attempts': [{'attempt': 0, 'aggregate_tok_s': tok_s + i, 'prompt_sha256': f'p{i}',
+                           'output_sha256': f'o{i}', 'window_health': clean_h if i < clean_n else dirty_h}]}
+            for i in range(3)
+        ]
+        sweep = {'decode_prompts': 'decode-fixed-v1', 'points': [{
+            'c': 1, 'phase': 'levels', 'aggregate_tok_s': tok_s, 'prompt_sha256': 'sha-k3', 'output_sha256': 'out-k3',
+            'window_health': health, 'contaminated': contaminated, 'selected_attempt': 0,
+            'level_repeats': 3,
+            'level_summary': {'total_windows': 3, 'clean_windows': clean_n, 'dirty_windows': dirty_n,
+                              'used_windows': [0, 1] if clean_n == 2 else [0, 1, 2], 'selected_window': 0, 'total_attempts': 3 + dirty_n},
+            'windows': windows,
+        }], 'prefill': []}
+        (sweep_dir / 'sweep.json').write_text(json.dumps(sweep))
+        row = cards.summarize_job(job, 0)
+        row['simulated'] = False
+        return row
+
+    row_a = build_k3('base', False, 2, 1, 55.0, clean_h)
+    row_b = build_k3('cand', True, 0, 3, 45.0, dirty_h)
+    assert row_a['status'] == 'pass' and row_b['status'] == 'pass'
+    out = tmp_path / 'k3-summary'
+    out.mkdir()
+    cards.write_summary(out, [row_a, row_b], {'base': {}, 'cand': {}})
+    summary = json.loads((out / 'summary.json').read_text())
+    whs = summary['window_health_summary']
+    assert whs['total_windows'] == 6 and whs['clean_windows'] == 2 and whs['dirty_windows'] == 4
+    assert whs['contaminated_bands'] == 1 and len(whs['contaminated']) == 1
+    assert whs['contaminated'][0]['arm'] == 'cand'
+    pair = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C1')
+    assert pair['contaminated_repeats'] == [1]
+    md = (out / 'summary.md').read_text()
+    assert 'mixed (2/3 clean)' in md and 'CONTAMINATED' in md and 'Contaminated bands' in md
+    assert len(row_a['sweep_windows'][0]['windows']) == 3
+
+    # Older smoke binary recording 1 repeat when level_repeats=3 was requested fails measurement.
+    stale_job = make({**entry, 'profile': 'panels:', 'levels': [1],
+                      'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 3}},
+                     tmp_path, arm='stale')
+    stale_dir = Path(stale_job['state']) / 'reports' / 'sweep-only' / stale_job['entry']['name']
+    stale_dir.mkdir(parents=True)
+    (stale_dir / 'sweep.json').write_text(json.dumps({'points': [{'c': 1, 'phase': 'levels', 'aggregate_tok_s': 50.0}], 'prefill': []}))
+    stale_row = cards.summarize_job(stale_job, 0)
+    assert stale_row['status'] == 'failed' and stale_row['failure_kind'] == 'measurement'
+    assert 'level_repeats=3' in stale_row['error']
+
+    # Legacy sweep.json without window_health produces no window_health_summary (backward compat).
+    legacy_job = make({**entry, 'profile': 'panels:', 'levels': [1]}, tmp_path, arm='legacy')
+    legacy_dir = Path(legacy_job['state']) / 'reports' / 'sweep-only' / legacy_job['entry']['name']
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / 'sweep.json').write_text(json.dumps({'points': [{'c': 1, 'phase': 'levels', 'aggregate_tok_s': 50.0}], 'prefill': []}))
+    legacy_row = cards.summarize_job(legacy_job, 0)
+    assert legacy_row['status'] == 'pass' and 'sweep_windows' not in legacy_row
+    legacy_out = tmp_path / 'legacy-summary'
+    legacy_out.mkdir()
+    cards.write_summary(legacy_out, [legacy_row], {'legacy': {}})
+    assert 'window_health_summary' not in json.loads((legacy_out / 'summary.json').read_text())
+    assert 'Timed Sweep Window Health' not in (legacy_out / 'summary.md').read_text()

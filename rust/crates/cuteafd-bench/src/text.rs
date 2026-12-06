@@ -58,6 +58,21 @@ pub fn prompts_sha256(texts: &[String]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// SHA-256 over a wave's exact generated outputs `(content, reasoning)`, in
+/// stream order, length-prefixed so boundary shifts cannot collide.
+pub fn outputs_sha256(outputs: &[(&str, &str)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((outputs.len() as u64).to_le_bytes());
+    for (content, reasoning) in outputs {
+        hash.update((content.len() as u64).to_le_bytes());
+        hash.update(content.as_bytes());
+        hash.update((reasoning.len() as u64).to_le_bytes());
+        hash.update(reasoning.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 struct Bank {
     text: &'static str,
     offsets: Vec<usize>,
@@ -133,6 +148,9 @@ mod tests {
         // Length-prefixed: moving a boundary between streams changes the wave digest.
         assert_ne!(prompts_sha256(&["ab".into(), "c".into()]), prompts_sha256(&["a".into(), "bc".into()]));
         assert_eq!(prompts_sha256(&["a".into()]), prompt_sha256("a"));
+        assert_eq!(outputs_sha256(&[("hi", "")]), outputs_sha256(&[("hi", "")]));
+        assert_ne!(outputs_sha256(&[("ab", "c")]), outputs_sha256(&[("a", "bc")]));
+        assert_ne!(outputs_sha256(&[("a", ""), ("b", "")]), outputs_sha256(&[("ab", "")]));
     }
 
     #[test]

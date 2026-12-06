@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+from collections import Counter
 import concurrent.futures
 import contextlib
 import datetime
@@ -108,6 +109,409 @@ def record_prompt_identity(row, metric, sha, prompts):
         row.setdefault('prompt_identity', {})[metric] = sha
     if prompts:
         row['decode_prompts'] = prompts
+
+
+def output_identity(row, metric):
+    """The exact-output text hash behind a row's decode metric (`output_identity`),
+    or None when absent."""
+    return (row.get('output_identity') or {}).get(metric)
+
+
+def record_output_identity(row, metric, sha):
+    """Keeps a decode metric's exact generated-output hash (`text::outputs_sha256`)."""
+    if sha:
+        row.setdefault('output_identity', {})[metric] = sha
+
+
+DEFAULT_WINDOW_CPU_PSI_MAX = 5.0
+DEFAULT_WINDOW_CAPTURES_MAX = 20
+DEFAULT_DIRTY_WINDOW_RETRIES = 2
+MAX_DIRTY_WINDOW_RETRIES = 10
+MAX_LEVEL_REPEATS = 11
+
+
+def parse_window_cpu_psi_max(value):
+    """Parse --window-cpu-psi-max: finite float in 0..=100, or 'none'/'off' to disable."""
+    text = str(value).strip().lower()
+    if text in ('none', 'off'):
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        raise ValueError(f'--window-cpu-psi-max must be a number in 0..100 or "none", got {value!r}') from None
+    if not (math.isfinite(number) and 0.0 <= number <= 100.0):
+        raise ValueError(f'--window-cpu-psi-max must be finite in 0..100 or "none", got {value!r}')
+    return number
+
+
+def parse_window_captures_max(value):
+    """Parse --window-captures-max: non-negative integer, or 'none'/'off' to disable."""
+    text = str(value).strip().lower()
+    if text in ('none', 'off'):
+        return None
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(f'--window-captures-max must be a non-negative integer or "none", got {value!r}')
+    return int(text)
+
+
+def parse_cpu_psi_some(text):
+    """Parse `/proc/pressure/cpu` `some` line -> `(total_us, avg10)`."""
+    if not isinstance(text, str):
+        return None, None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith('some '):
+            continue
+        total_us = None
+        avg10 = None
+        for token in stripped.split():
+            if token.startswith('total='):
+                raw = token[6:]
+                if raw.isascii() and raw.isdigit():
+                    total_us = int(raw)
+            elif token.startswith('avg10='):
+                try:
+                    val = float(token[6:])
+                    if math.isfinite(val) and val >= 0.0:
+                        avg10 = val
+                except ValueError:
+                    pass
+        return total_us, avg10
+    return None, None
+
+
+def compute_window_cpu_psi_pct(before_us, after_us, wall_s):
+    """Exact `(delta_us, pct)` from two cumulative `/proc/pressure/cpu` `some total=` readings."""
+    if before_us is None or after_us is None or after_us < before_us:
+        return None, None
+    delta_us = after_us - before_us
+    if not isinstance(wall_s, (int, float)) or not math.isfinite(wall_s) or wall_s <= 0.0:
+        return delta_us, None
+    return delta_us, (delta_us / (wall_s * 1e6)) * 100.0
+
+
+def graph_captures_delta(graph):
+    """Graph capture count delta for one timed window, or None when unavailable."""
+    if not isinstance(graph, dict) or graph.get('available') is False:
+        return None
+    process = graph.get('captures')
+    process = process if type(process) is int and process >= 0 else None
+    devices = graph.get('devices')
+    device = None
+    if isinstance(devices, list) and devices:
+        totals = [((d.get('totals') or {}).get('captures')) for d in devices if isinstance(d, dict)]
+        if len(totals) == len(devices) and all(type(v) is int and v >= 0 for v in totals):
+            device = sum(totals)
+    if process is not None and device is not None:
+        return max(process, device)
+    return process if process is not None else device
+
+
+def _format_psi_threshold(threshold):
+    return f'{threshold:.1f}' if abs((threshold * 10.0) - round(threshold * 10.0)) < 1e-9 else f'{threshold}'
+
+
+def classify_window_health(window_cpu_psi_pct, cpu_psi_avg10, captures_delta, *,
+                           cpu_psi_max_pct=DEFAULT_WINDOW_CPU_PSI_MAX,
+                           captures_max=DEFAULT_WINDOW_CAPTURES_MAX,
+                           cpu_psi_total_delta_us=None, window_wall_s=None, fabric=None):
+    """Classify one timed sweep window as clean or dirty with explicit structured reasons."""
+    fabric_load = (fabric or {}).get('host_load') or {} if isinstance(fabric, dict) else {}
+    avg10 = cpu_psi_avg10 if cpu_psi_avg10 is not None else fabric_load.get('cpu_some_avg10')
+    effective = window_cpu_psi_pct
+    if effective is None:
+        effective = fabric_load.get('cpu_some_window_pct')
+    if effective is None:
+        effective = avg10
+    reasons = []
+    if effective is not None and cpu_psi_max_pct is not None and effective > cpu_psi_max_pct:
+        reasons.append(f'cpu_psi>{_format_psi_threshold(cpu_psi_max_pct)}%')
+    if captures_delta is not None and captures_max is not None and captures_delta > captures_max:
+        reasons.append(f'graph_captures>{captures_max}')
+    return dict(
+        window_cpu_psi_pct=window_cpu_psi_pct,
+        cpu_psi_total_delta_us=cpu_psi_total_delta_us,
+        window_wall_s=window_wall_s if isinstance(window_wall_s, (int, float)) and math.isfinite(window_wall_s) and window_wall_s > 0.0 else None,
+        cpu_psi_avg10=avg10,
+        effective_cpu_psi_pct=effective,
+        graph_captures_delta=captures_delta,
+        dirty=bool(reasons),
+        dirty_reasons=reasons,
+    )
+
+
+def select_window_attempt(attempts, *, captures_max=DEFAULT_WINDOW_CAPTURES_MAX):
+    """Pick `(selected_index, contaminated)` across a window's attempts.
+    Prefers the first clean attempt; if all attempts are dirty, picks the least-contaminated
+    attempt (fewer dirty reasons, lower capture excess, lower PSI, latest tie-break) with `contaminated=True`."""
+    if not attempts:
+        raise ValueError('attempts must be non-empty')
+    for idx, attempt in enumerate(attempts):
+        health = attempt.get('window_health') or {}
+        if not health.get('dirty'):
+            return idx, False
+    best_idx = 0
+    best_key = (float('inf'), float('inf'), float('inf'))
+    for idx, attempt in enumerate(attempts):
+        health = attempt.get('window_health') or {}
+        reasons = health.get('dirty_reasons') or []
+        caps = health.get('graph_captures_delta')
+        cap_excess = max(0, caps - captures_max) if (caps is not None and captures_max is not None) else 0
+        psi = health.get('effective_cpu_psi_pct')
+        psi_key = psi if isinstance(psi, (int, float)) and math.isfinite(psi) and psi >= 0.0 else float('inf')
+        key = (len(reasons), cap_excess, psi_key)
+        if key <= best_key:
+            best_key = key
+            best_idx = idx
+    return best_idx, True
+
+
+def aggregate_level_windows(windows):
+    """Aggregate K repeat windows for one concurrency level via statistical median.
+    Uses clean windows when any exist; uses all windows and flags `contaminated=True` when all are dirty."""
+    if not windows:
+        raise ValueError('windows must be non-empty')
+    clean_indices = [i for i, w in enumerate(windows) if not w.get('contaminated')]
+    if clean_indices:
+        used_indices = clean_indices
+        contaminated = False
+    else:
+        used_indices = list(range(len(windows)))
+        contaminated = True
+    used = [windows[i] for i in used_indices]
+    med_agg = statistics.median([w['aggregate_tok_s'] for w in used])
+    per_vals = [w['per_request_tok_s'] for w in used if isinstance(w.get('per_request_tok_s'), (int, float))]
+    ttft_vals = [w['ttft_s'] for w in used if isinstance(w.get('ttft_s'), (int, float))]
+    med_per = statistics.median(per_vals) if per_vals else None
+    med_ttft = statistics.median(ttft_vals) if ttft_vals else None
+
+    def rep_key(idx):
+        w = windows[idx]
+        psi = (w.get('window_health') or {}).get('effective_cpu_psi_pct')
+        psi_val = psi if isinstance(psi, (int, float)) and math.isfinite(psi) else float('inf')
+        return (abs(w['aggregate_tok_s'] - med_agg), psi_val, idx)
+
+    selected_window = min(used_indices, key=rep_key)
+    total_windows = len(windows)
+    clean_windows = len(clean_indices)
+    total_attempts = sum(max(1, len(w.get('attempts') or [])) for w in windows)
+    return dict(
+        aggregate_tok_s=med_agg,
+        per_request_tok_s=med_per,
+        ttft_s=med_ttft,
+        total_windows=total_windows,
+        clean_windows=clean_windows,
+        dirty_windows=total_windows - clean_windows,
+        used_windows=used_indices,
+        selected_window=selected_window,
+        contaminated=contaminated,
+        total_attempts=total_attempts,
+    )
+
+
+def _compact_attempt(attempt, value_key='aggregate_tok_s'):
+    health = attempt.get('window_health') or {}
+    return dict(
+        attempt=attempt.get('attempt', 0),
+        value=attempt.get(value_key),
+        window_cpu_psi_pct=health.get('window_cpu_psi_pct'),
+        cpu_psi_avg10=health.get('cpu_psi_avg10'),
+        effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
+        graph_captures_delta=health.get('graph_captures_delta'),
+        dirty=bool(health.get('dirty')),
+        dirty_reasons=list(health.get('dirty_reasons') or []),
+        prompt_sha256=attempt.get('prompt_sha256'),
+        output_sha256=attempt.get('output_sha256'),
+    )
+
+
+def record_window_health(row, metric, point):
+    """Store per-metric timed-window health, retry, and repeat provenance on a summary row."""
+    if not isinstance(point, dict):
+        return
+    if not any(k in point for k in ('window_health', 'attempts', 'windows', 'level_summary', 'contaminated')):
+        return
+    health = point.get('window_health') or {}
+    windows = point.get('windows') or []
+    summary = point.get('level_summary') or {}
+    attempts = point.get('attempts') or []
+    total_windows = summary.get('total_windows', len(windows) if windows else 1)
+    contaminated = bool(point.get('contaminated'))
+    if summary:
+        clean_windows = summary.get('clean_windows', 0)
+        dirty_windows = summary.get('dirty_windows', total_windows - clean_windows)
+        attempts_total = summary.get('total_attempts', sum(max(1, len(w.get('attempts') or [])) for w in windows))
+    else:
+        clean_windows = 0 if contaminated else 1
+        dirty_windows = 1 if contaminated else 0
+        attempts_total = max(1, len(attempts))
+    entry = dict(
+        window_cpu_psi_pct=health.get('window_cpu_psi_pct'),
+        cpu_psi_avg10=health.get('cpu_psi_avg10'),
+        effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
+        graph_captures_delta=health.get('graph_captures_delta'),
+        dirty=bool(health.get('dirty')),
+        dirty_reasons=list(health.get('dirty_reasons') or []),
+        contaminated=contaminated,
+        selected_attempt=point.get('selected_attempt', 0),
+        attempts_total=attempts_total,
+        retries_used=max(0, attempts_total - total_windows),
+        total_windows=total_windows,
+        clean_windows=clean_windows,
+        dirty_windows=dirty_windows,
+    )
+    if point.get('level_repeats'):
+        entry['level_repeats'] = point['level_repeats']
+    row.setdefault('window_health', {})[metric] = entry
+
+
+def sweep_window_rows(sweep):
+    """Extract per-timed-window audit rows across all passes of a sweep.json."""
+    rows = []
+    if not isinstance(sweep, dict):
+        return rows
+    passes = sweep.get('passes') or [sweep]
+    for index, one in enumerate(passes):
+        pass_num = one.get('pass') or (index + 1)
+        for point in one.get('points', []):
+            if not any(k in point for k in ('window_health', 'attempts', 'windows', 'level_summary', 'contaminated')):
+                continue
+            phase = point.get('phase', 'levels')
+            c = point.get('c')
+            metric = (f'sustained C{c}' if phase == 'sustained' else
+                      'post-load C1' if phase == 'post_load' else f'sweep C{c}')
+            band = f'{phase} C{c}'
+            health = point.get('window_health') or {}
+            windows = point.get('windows') or []
+            summary = point.get('level_summary') or {}
+            attempts = point.get('attempts') or []
+            total_windows = summary.get('total_windows', len(windows) if windows else 1)
+            contaminated = bool(point.get('contaminated'))
+            if summary:
+                clean_windows = summary.get('clean_windows', 0)
+                dirty_windows = summary.get('dirty_windows', total_windows - clean_windows)
+                attempts_total = summary.get('total_attempts', sum(max(1, len(w.get('attempts') or [])) for w in windows))
+            else:
+                clean_windows = 0 if contaminated else 1
+                dirty_windows = 1 if contaminated else 0
+                attempts_total = max(1, len(attempts))
+            item = {
+                'pass': pass_num,
+                'band': band,
+                'metric': metric,
+                'value': point.get('aggregate_tok_s'),
+                'level_repeats': point.get('level_repeats') or 1,
+                'total_windows': total_windows,
+                'clean_windows': clean_windows,
+                'dirty_windows': dirty_windows,
+                'attempts_total': attempts_total,
+                'retries_used': max(0, attempts_total - total_windows),
+                'selected_attempt': point.get('selected_attempt', 0),
+                'window_cpu_psi_pct': health.get('window_cpu_psi_pct'),
+                'cpu_psi_avg10': health.get('cpu_psi_avg10'),
+                'effective_cpu_psi_pct': health.get('effective_cpu_psi_pct'),
+                'graph_captures_delta': health.get('graph_captures_delta'),
+                'dirty': bool(health.get('dirty')),
+                'contaminated': contaminated,
+                'dirty_reasons': list(health.get('dirty_reasons') or []),
+                'prompt_sha256': point.get('prompt_sha256'),
+                'output_sha256': point.get('output_sha256'),
+            }
+            if attempts:
+                item['attempts'] = [_compact_attempt(a, 'aggregate_tok_s') for a in attempts]
+            if windows:
+                item['windows'] = [dict(
+                    window=w.get('window', wi + 1),
+                    value=w.get('aggregate_tok_s'),
+                    contaminated=bool(w.get('contaminated')),
+                    selected_attempt=w.get('selected_attempt', 0),
+                    window_health=w.get('window_health') or {},
+                    prompt_sha256=w.get('prompt_sha256'),
+                    output_sha256=w.get('output_sha256'),
+                    attempts=[_compact_attempt(a, 'aggregate_tok_s') for a in (w.get('attempts') or [])],
+                ) for wi, w in enumerate(windows)]
+            rows.append(item)
+        for point in one.get('prefill', []):
+            if not any(k in point for k in ('window_health', 'attempts', 'contaminated')):
+                continue
+            length = point.get('length')
+            metric = f'prefill {length}'
+            health = point.get('window_health') or {}
+            attempts = point.get('attempts') or []
+            contaminated = bool(point.get('contaminated'))
+            attempts_total = max(1, len(attempts))
+            item = {
+                'pass': pass_num,
+                'band': metric,
+                'metric': metric,
+                'value': point.get('tok_s'),
+                'level_repeats': 1,
+                'total_windows': 1,
+                'clean_windows': 0 if contaminated else 1,
+                'dirty_windows': 1 if contaminated else 0,
+                'attempts_total': attempts_total,
+                'retries_used': max(0, attempts_total - 1),
+                'selected_attempt': point.get('selected_attempt', 0),
+                'window_cpu_psi_pct': health.get('window_cpu_psi_pct'),
+                'cpu_psi_avg10': health.get('cpu_psi_avg10'),
+                'effective_cpu_psi_pct': health.get('effective_cpu_psi_pct'),
+                'graph_captures_delta': health.get('graph_captures_delta'),
+                'dirty': bool(health.get('dirty')),
+                'contaminated': contaminated,
+                'dirty_reasons': list(health.get('dirty_reasons') or []),
+                'prompt_sha256': point.get('prompt_sha256'),
+                'output_sha256': None,
+            }
+            if attempts:
+                item['attempts'] = [_compact_attempt(a, 'tok_s') for a in attempts]
+            rows.append(item)
+    return rows
+
+
+def sweep_retry_extra_requests(sweep):
+    """Total extra request admissions caused by dirty-window retries across all passes.
+    Verifies every retry attempt kept the exact same `prompt_sha256` as attempt 0."""
+    if not isinstance(sweep, dict):
+        return 0
+    extra = 0
+    for one in (sweep.get('passes') or [sweep]):
+        for point in one.get('points', []):
+            c = point.get('c') or 1
+            windows = point.get('windows') or [point]
+            for window in windows:
+                attempts = window.get('attempts') or []
+                if len(attempts) <= 1:
+                    continue
+                base_sha = attempts[0].get('prompt_sha256')
+                if not base_sha or any(a.get('prompt_sha256') != base_sha for a in attempts[1:]):
+                    raise ValueError(f"dirty window retry changed prompt_sha256 for {point.get('phase', 'levels')} C{c}")
+                extra += (len(attempts) - 1) * int(c)
+        for point in one.get('prefill', []):
+            attempts = point.get('attempts') or []
+            if len(attempts) <= 1:
+                continue
+            base_sha = attempts[0].get('prompt_sha256')
+            if not base_sha or any(a.get('prompt_sha256') != base_sha for a in attempts[1:]):
+                raise ValueError(f"dirty window retry changed prompt_sha256 for prefill {point.get('length')}")
+            extra += len(attempts) - 1
+    return extra
+
+
+def _matched_hashes_equal(hashes_a, extra_a, hashes_b, extra_b):
+    """Exact matched-prompt multiset check accounting for identical-prompt dirty-window retries.
+    When neither arm retried (`extra_a == extra_b == 0`), reduces to exact `hashes_a == hashes_b`.
+    When retries occurred, requires identical distinct-hash sets, exact retry-adjusted total
+    counts, and per-hash excess bounded by each arm's verified retry admissions."""
+    if not extra_a and not extra_b:
+        return hashes_a == hashes_b
+    if set(hashes_a) != set(hashes_b):
+        return False
+    if len(hashes_a) - extra_a != len(hashes_b) - extra_b:
+        return False
+    ca, cb = Counter(hashes_a), Counter(hashes_b)
+    excess_a = sum(max(0, ca[h] - cb[h]) for h in ca)
+    excess_b = sum(max(0, cb[h] - ca[h]) for h in cb)
+    return excess_a <= extra_a and excess_b <= extra_b
 
 
 def decode_metric(metric):
@@ -762,17 +1166,20 @@ def job_max_run(job):
     (timeout_s + run_timeout_s + 120 s, the observer's bound), every hook's own
     timeout, smoke's teardown and the driver's checks around it."""
     entry = job['entry']
+    window = entry.get('sweep_window') or {}
+    level_repeats = int(window.get('level_repeats') or 1)
+    dirty_retries = int(window.get('dirty_retries') or 0)
     # run_timeout_s bounds each same-server pass (smoke scales the panel deadline).
-    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry)
+    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * level_repeats
     bound = int(entry.get('timeout_s', 900)) + run + 120
     if sweeping(entry) and entry.get('profile') != 'panels:':
         bound += run  # panels and a sweep: smoke bounds only the panels by run_timeout_s
     hooks = [entry.get('prelaunch'), entry.get('precheck'), *(entry.get('window') or {}).values()]
     bound += sum(int(hook['timeout_s']) for hook in hooks if hook)
     if entry.get('prefill_purge'):
-        # Before each prefill point's warm-up and again before its timed request.
+        # Before each prefill point's warm-up and again before each timed attempt.
         points = len(entry.get('prefill_lengths') or []) * (2 if entry.get('prefill_repeat') else 1) * entry_passes(entry)
-        bound += 2 * points * int(entry['prefill_purge']['timeout_s'])
+        bound += (1 + (1 + dirty_retries)) * points * int(entry['prefill_purge']['timeout_s'])
     return bound + SMOKE_STOP_GRACE_S + JOB_DRIVER_SLACK_S
 
 
@@ -2688,10 +3095,12 @@ def summarize_job(job, exit_code):
                 row[key] = point['aggregate_tok_s']
                 if point['phase'] != 'sustained':
                     record_prompt_identity(row, key, point.get('prompt_sha256'), sweep.get('decode_prompts'))
+                    record_output_identity(row, key, point.get('output_sha256'))
                 if point['phase'] == 'sustained':
                     # The sustained pool is fixed per seed; its digest is the prompt identity.
                     record_prompt_identity(row, key, (point.get('sustained') or {}).get('pool_sha256'), None)
                 record_throttle(row, key, point.get('throttle'))
+                record_window_health(row, key, point)
             verify = sweep.get('verify')
             if verify:
                 row['verify_shapes'] = verify_rows(verify)
@@ -2700,13 +3109,33 @@ def summarize_job(job, exit_code):
             for point in sweep.get('prefill', []):
                 row[f"prefill {point['length']}"] = point['tok_s']
                 row[f"prefill {point['length']} TTFT s"] = point['ttft_s']
+                record_window_health(row, f"prefill {point['length']}", point)
                 if point.get('label') == '8K w/tail':
                     row['8K w/tail'] = point['tok_s']
+                    record_window_health(row, '8K w/tail', point)
             row['mapped_tables'] = {**{f"prefill {p['length']}": p['mapped_tables'] for p in sweep.get('prefill', [])
                                        if p.get('mapped_tables')},
                                     **{f"{p['phase']} C{p['c']}": p['mapped_tables'] for p in sweep.get('points', [])
                                        if p.get('mapped_tables')}}
             row['graph_bands'] = sweep.get('graph_bands', [])
+            windows_audit = sweep_window_rows(sweep)
+            if windows_audit:
+                row['sweep_windows'] = windows_audit
+            try:
+                extra_retries = sweep_retry_extra_requests(sweep)
+            except ValueError as error:
+                fail(row, str(error), 'measurement')
+                extra_retries = 0
+            if extra_retries:
+                row['retry_prompt_admissions'] = extra_retries
+            expected_repeats = int((job['entry'].get('sweep_window') or {}).get('level_repeats') or 1)
+            if expected_repeats > 1 and job['entry'].get('levels'):
+                for one in (sweep.get('passes') or [sweep]):
+                    for point in one.get('points', []):
+                        if point.get('phase') == 'levels' and point.get('level_repeats') != expected_repeats:
+                            fail(row, f"level_repeats={expected_repeats} but sweep C{point.get('c')} recorded "
+                                 f"{point.get('level_repeats') or 1} repeat(s) (build the smoke binary from a checkout with --level-repeats)",
+                                 'measurement')
     # context_load's timed points join the sweep's bands in one per-band table.
     row['graph_bands'] = [*row.get('graph_bands', []), *row.pop('context_graph_bands', [])]
     # Same-server passes: every pass's snapshot, and every pass's bands in the
@@ -2926,7 +3355,10 @@ def validate_matched_pairs(rows, arm_names):
     """Fails every row of a pair whose arms' prompt token hashes differ. An arm that
     produced no hashes (it crashed, or failed preflight) has already failed on its
     own; the pair is then unverifiable, not a mismatch, so the arms that did produce
-    hashes keep their own results and are marked `matched_pair: unverifiable`."""
+    hashes keep their own results and are marked `matched_pair: unverifiable`.
+    When an arm retried a dirty sweep window using the exact same deterministic prompts,
+    those verified duplicate admissions (`retry_prompt_admissions`) are accounted for
+    without weakening distinct-hash or count equality."""
     for card, repeat in {(r['card'], r['repeat']) for r in rows if r.get('nonce_seed')}:
         pair = [r for r in rows if r['card'] == card and r['repeat'] == repeat]
         if {r['arm'] for r in pair} != set(arm_names):
@@ -2934,7 +3366,29 @@ def validate_matched_pairs(rows, arm_names):
         hashes = [r.get('measured_prompt_waves', r.get('prompt_token_hashes')) for r in pair]
         missing = sorted(r['arm'] for r, h in zip(pair, hashes) if not h)
         present = [(row, h) for row, h in zip(pair, hashes) if h]
-        if any(h != present[0][1] for _row, h in present[1:]):
+        use_waves = any('measured_prompt_waves' in row for row, _h in present)
+        mismatch = False
+        if present:
+            row0, h0 = present[0]
+            extra0 = 0 if use_waves else int(row0.get('retry_prompt_admissions') or 0)
+            id0 = row0.get('prompt_identity') or {}
+            for row, h in present[1:]:
+                if use_waves:
+                    if h != h0:
+                        mismatch = True
+                        break
+                    continue
+                extra = int(row.get('retry_prompt_admissions') or 0)
+                if not _matched_hashes_equal(h0, extra0, h, extra):
+                    mismatch = True
+                    break
+                if extra0 or extra:
+                    id_other = row.get('prompt_identity') or {}
+                    shared = set(id0) & set(id_other)
+                    if any(id0[k] != id_other[k] for k in shared):
+                        mismatch = True
+                        break
+        if mismatch:
             for row, _h in present:
                 fail(row, 'matched pair mismatched prompt token hashes', 'measurement')
                 row['exit_code'] = row.get('exit_code') or 81
@@ -2998,6 +3452,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
             for m in metrics:
                 decode = decode_metric(m)
                 deltas, percentages, unmatched, unverifiable, throttled_pairs = [], [], [], [], []
+                output_differs, contaminated_pairs = [], []
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
@@ -3022,6 +3477,12 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             if ia != ib:
                                 unmatched.append(repeat)
                                 continue
+                            oa, ob = output_identity(pair[baseline], m), output_identity(pair[candidate], m)
+                            if oa is not None and ob is not None and oa != ob:
+                                output_differs.append(repeat)
+                        if ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated') \
+                                or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated'):
+                            contaminated_pairs.append(repeat)
                         deltas.append(b - a)
                         if a:
                             percentages.append(100 * (b - a) / a)
@@ -3049,6 +3510,8 @@ def summary_math(rows, arm_names, metrics=METRICS):
                 paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
                                    **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
                                    **({'unverifiable_prompt_repeats': unverifiable} if unverifiable else {}),
+                                   **({'output_differs_repeats': output_differs} if output_differs else {}),
+                                   **({'contaminated_repeats': contaminated_pairs} if contaminated_pairs else {}),
                                    **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {}), **extra))
     return medians, paired
 
@@ -3107,9 +3570,30 @@ def write_summary(state, rows, arms):
               for r in rows for p in r.get('passes', [])]
     unverifiable = [dict(card=r['card'], arm=r['arm'], repeat=r['repeat'], reason=r['matched_pair']['reason'])
                     for r in rows if (r.get('matched_pair') or {}).get('status') == 'unverifiable']
+    all_windows = [(r, w) for r in rows for w in r.get('sweep_windows', [])]
+    window_health_summary = None
+    if all_windows:
+        contaminated_entries = [dict(
+            card=r['card'], arm=r['arm'], repeat=r['repeat'], **{'pass': w.get('pass', 1)},
+            band=w.get('band'), metric=w.get('metric'),
+            effective_cpu_psi_pct=w.get('effective_cpu_psi_pct'),
+            graph_captures_delta=w.get('graph_captures_delta'),
+            dirty_reasons=w.get('dirty_reasons') or [],
+            attempts_total=w.get('attempts_total', 1),
+            selected_attempt=w.get('selected_attempt', 0),
+        ) for r, w in all_windows if w.get('contaminated')]
+        window_health_summary = dict(
+            total_windows=sum(w.get('total_windows', 1) for _r, w in all_windows),
+            clean_windows=sum(w.get('clean_windows', 0) for _r, w in all_windows),
+            dirty_windows=sum(w.get('dirty_windows', 0) for _r, w in all_windows),
+            contaminated_bands=len(contaminated_entries),
+            retries_used=sum(w.get('retries_used', 0) for _r, w in all_windows),
+            contaminated=contaminated_entries,
+        )
     save(state / 'summary.json', dict(rows=rows, medians=medians, paired_deltas=paired,
                                     ab_verdict='rerun' if rerun else 'eligible', caveats=caveats, drafter_differences=drafter_changes,
                                     **({'passes': passes} if passes else {}),
+                                    **({'window_health_summary': window_health_summary} if window_health_summary else {}),
                                     **({'unverifiable_pairs': unverifiable} if unverifiable else {})))
     def cell(value):
         if isinstance(value, float):
@@ -3149,6 +3633,12 @@ def write_summary(state, rows, arms):
             f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}" for p in unverifiable_decode)
             + '. Neither arm records a fixed prompt identity (builds that drew a random nonce per launch), '
             'so even two such rows need not have decoded the same text; their Ratio shows "unverifiable".\n\n')
+    output_diff = [p for p in paired if p.get('output_differs_repeats')]
+    if output_diff:
+        text += ('Output text differs across matched arms (decode speed and drafter acceptance are not like for like): '
+                 + ', '.join(f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(map(str, p['output_differs_repeats']))}"
+                             for p in output_diff)
+                 + ' (per-metric output digests are in summary.json `rows[].output_identity`).\n\n')
     throttled_cells = [(r, m, (r.get('throttle') or {}).get(m) or {}) for r in rows for m in sorted(r.get('throttle') or {})
                        if throttled(r, m) and r['status'] == 'pass' and not r['simulated']]
     if throttled_cells:
@@ -3270,6 +3760,38 @@ def write_summary(state, rows, arms):
                                                    thermal.get('power_cap_s'), thermal.get('thermal_slowdown_s'),
                                                    thermal.get('busy_sm_clock_mhz'), thermal.get('max_temperature_c'),
                                                    thermal.get('min_tlimit_headroom_c'), sites])) + ' |\n'
+        text += '\n'
+    if all_windows:
+        text += ('## Timed Sweep Window Health\n\nPer-window coordinator CPU PSI (`/proc/pressure/cpu` `some total` delta over wall duration, '
+                 'plus `avg10` context) and graph-capture deltas. Dirty windows re-measure automatically up to `--dirty-window-retries` '
+                 'with the identical deterministic prompts (no quiet-window sleeps); `--level-repeats K` aggregates via median across clean '
+                 'windows (all raw attempts and windows remain in `sweep.json` and `summary.json`).\n\n')
+        text += (f"Summary: {window_health_summary['clean_windows']}/{window_health_summary['total_windows']} clean windows, "
+                 f"{window_health_summary['dirty_windows']} contaminated windows, {window_health_summary['retries_used']} retry attempt(s).\n\n")
+        if window_health_summary['contaminated']:
+            text += ('**Contaminated bands (all attempts dirty; least-contaminated attempt retained, never hidden):** '
+                     + ', '.join(f"{c['card']}/{c['arm']}/r{c['repeat']} p{c['pass']} {c['band']} "
+                                 f"({', '.join(c['dirty_reasons']) or 'dirty'})"
+                                 for c in window_health_summary['contaminated']) + '.\n\n')
+        text += ('| Card | Arm | Repeat | Pass | Band | Value | Clean/Total | Attempts | Selected | Window PSI % | avg10 % | Graph captures | Status | Reasons |\n'
+                 '| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n')
+        for r, w in all_windows:
+            if w.get('contaminated'):
+                status = 'CONTAMINATED'
+            elif w.get('dirty_windows', 0) > 0:
+                status = f"mixed ({w['clean_windows']}/{w['total_windows']} clean)"
+            elif w.get('retries_used', 0) > 0:
+                status = f"clean (retried x{w['retries_used']})"
+            else:
+                status = 'clean'
+            reasons = ', '.join(w.get('dirty_reasons') or [])
+            clean_total = f"{w.get('clean_windows', 0)}/{w.get('total_windows', 1)}"
+            text += '| ' + ' | '.join(map(cell, [
+                r['card'], r['arm'], r['repeat'], w.get('pass', 1), w.get('band'), w.get('value'),
+                clean_total, w.get('attempts_total', 1), w.get('selected_attempt', 0),
+                w.get('window_cpu_psi_pct'), w.get('cpu_psi_avg10'), w.get('graph_captures_delta'),
+                status, reasons,
+            ])) + ' |\n'
         text += '\n'
     if any(r.get('spark_memory') for r in rows):
         text += '## Spark Host Memory\n\nHost /proc/meminfo; no Spark CUDA context. Sampled phase labels, not exact wave boundaries. Minima are bytes.\n\n'
@@ -4145,6 +4667,18 @@ def main():
     parser.add_argument('--sweep-tokens', type=int, metavar='N', help='output tokens per --levels decode request '
                         '(default 192); longer runs give profiled waves more decode steps at every width, and 0 omits '
                         'max_tokens so the server output default bounds each request (KV-reservation admission probes)')
+    parser.add_argument('--window-cpu-psi-max', metavar='PCT|none',
+                        help=f'per-window coordinator CPU PSI threshold in percent (0..100, default {DEFAULT_WINDOW_CPU_PSI_MAX}, '
+                        'or "none" to disable); timed windows above this are marked dirty and retried')
+    parser.add_argument('--window-captures-max', metavar='N|none',
+                        help=f'per-window graph-capture delta threshold (integer >= 0, default {DEFAULT_WINDOW_CAPTURES_MAX}, '
+                        'or "none" to disable); timed windows above this are marked dirty and retried')
+    parser.add_argument('--dirty-window-retries', type=int, metavar='N',
+                        help=f'bounded automatic re-measurements per dirty timed window (0..{MAX_DIRTY_WINDOW_RETRIES}, '
+                        f'default {DEFAULT_DIRTY_WINDOW_RETRIES} for --levels/--prefill-lengths; 0 disables retries)')
+    parser.add_argument('--level-repeats', type=int, metavar='K',
+                        help=f'timed windows per concurrency level per pass aggregated by median (1..{MAX_LEVEL_REPEATS}, '
+                        'default 1; needs --levels)')
     parser.add_argument('--post-load-repeat', action='store_true', help='make that post-load C1 re-send the levels C1 prompts '
                         '(needs PREFIX_CACHE_ENTRIES=0; the sweep fails if a repeat hits the cache)')
     parser.add_argument('--context-lengths', metavar='N,N', help='shared base contexts for context_load (256..1048576; default 32768,131072)')
@@ -4297,6 +4831,22 @@ def main():
         parser.error('--sweep-tokens needs --levels and 0 (omit max_tokens) or 1..8192 tokens')
     if not 1 <= args.sweep_passes <= MAX_SWEEP_PASSES:
         parser.error(f'--sweep-passes takes 1..{MAX_SWEEP_PASSES} same-server passes')
+    try:
+        window_cpu_psi_max = parse_window_cpu_psi_max(args.window_cpu_psi_max) if args.window_cpu_psi_max is not None else DEFAULT_WINDOW_CPU_PSI_MAX
+        window_captures_max = parse_window_captures_max(args.window_captures_max) if args.window_captures_max is not None else DEFAULT_WINDOW_CAPTURES_MAX
+    except ValueError as error:
+        parser.error(str(error))
+    if args.dirty_window_retries is not None and not 0 <= args.dirty_window_retries <= MAX_DIRTY_WINDOW_RETRIES:
+        parser.error(f'--dirty-window-retries must be 0..{MAX_DIRTY_WINDOW_RETRIES}')
+    if args.level_repeats is not None and not 1 <= args.level_repeats <= MAX_LEVEL_REPEATS:
+        parser.error(f'--level-repeats must be 1..{MAX_LEVEL_REPEATS}')
+    if any(x is not None for x in (args.window_cpu_psi_max, args.window_captures_max, args.dirty_window_retries)) \
+            and not (args.levels or args.prefill_lengths):
+        parser.error('--window-cpu-psi-max, --window-captures-max and --dirty-window-retries need --levels or --prefill-lengths')
+    if args.level_repeats is not None and not args.levels:
+        parser.error('--level-repeats needs --levels')
+    dirty_window_retries = args.dirty_window_retries if args.dirty_window_retries is not None else DEFAULT_DIRTY_WINDOW_RETRIES
+    level_repeats = args.level_repeats if args.level_repeats is not None else 1
     levels = None
     if args.levels:
         levels = [int(x) for x in args.levels.split(',') if x.strip()]
@@ -4401,6 +4951,17 @@ def main():
                 card['post_load_c1'] = True
                 if args.post_load_repeat:
                     card['post_load_repeat'] = True
+        if levels or prefill_lengths:
+            # Explicit --dirty-window-retries 0 with untouched thresholds and K=1 leaves
+            # sweep_window omitted so older smoke binaries remain usable as an opt-out.
+            explicit_thresholds = args.window_cpu_psi_max is not None or args.window_captures_max is not None
+            if dirty_window_retries > 0 or level_repeats > 1 or explicit_thresholds:
+                card['sweep_window'] = dict(
+                    cpu_psi_max_pct=window_cpu_psi_max,
+                    captures_max=window_captures_max,
+                    dirty_retries=dirty_window_retries,
+                    level_repeats=level_repeats,
+                )
     if args.sweep_passes > 1:
         for card in cards:
             if not (sweeping(card) or runs_context_load(card.get('profile', 'smoke'))):
@@ -4541,6 +5102,8 @@ def main():
                 print('# context_suffix=' + str(job['entry']['context_suffix']))
             if args.sweep_passes > 1:
                 print(f"# sweep_passes={args.sweep_passes}: one server launch, {args.sweep_passes} passes of the sweep and context_load")
+            if job['entry'].get('sweep_window'):
+                print('# sweep_window=' + json.dumps(job['entry']['sweep_window'], sort_keys=True))
             print(prefix + 'setsid ' + shlex.join(cmd) + ' # numeric exit -> ' + job['state'] + '/exit')
             if job.get('client'):
                 print('# smoke client (after readiness, in the card\'s turn): ' + shlex.join(job['client']))
@@ -4586,7 +5149,8 @@ def main():
         (['context_suffix'] if args.context_suffix is not None else []) + \
         (['panel_config'] if panel_config else []) + (['sweep_verify'] if verify else []) + \
         (['worker_stop'] if any(job['entry']['set'].get('PROFILE_SPARK') for job in jobs) else []) + \
-        (['sweep_passes'] if args.sweep_passes > 1 else [])
+        (['sweep_passes'] if args.sweep_passes > 1 else []) + \
+        (['sweep_window'] if any(job['entry'].get('sweep_window') for job in jobs) else [])
     for job in {(j['launcher']['repo'], bool(j['entry'].get('matched_panel_window'))): j for j in reversed(jobs)}.values():
         requested_panels(job['entry'].get('profile', 'smoke'), binary=job['binary'])
         binary_supports(job['binary'], job['launcher']['repo'], job,
