@@ -2887,7 +2887,7 @@ impl DeviceCache {
         }
         // The measured hard stop admits no new tickets, even nominal reuse.
         // Destruction cannot return driver arena bytes or clear this stop.
-        if self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0 {
+        if self.hard_stopped() {
             if let Some(record) = old.and_then(|id| self.records.get_mut(&id)) {
                 record.stats.event(site.cycle, 1);
                 record.stats.misses += 1;
@@ -3298,7 +3298,9 @@ impl DeviceCache {
         self.records.values().filter(|r| r.pending_capture).count()
     }
 
-    fn hard_stopped(&self) -> bool {
+    /// Whether the device cache has hit its measured hard stop (reserve exhausted,
+    /// measurement failed, or zero soft limit). Destruction cannot clear this stop.
+    pub(super) fn hard_stopped(&self) -> bool {
         self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0
     }
 
@@ -3586,7 +3588,7 @@ impl DeviceCache {
         let per_cycle = self.per_cycle(&update_sites);
         let records = self.records.values().map(RawRecord::copy).collect();
         TraceSnapshot { cache: Snapshot { device: self.device, reserve: self.reserve, physical_floor: self.physical_floor,
-            reserve_policy: self.reserve_policy, charged: self.charged, live_bytes: self.reported_live_bytes(), resident_estimated_bytes: self.resident_bytes(), hard_stopped: self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0, native_pools: self.native_pools(), soft: self.soft, level: self.level,
+            reserve_policy: self.reserve_policy, charged: self.charged, live_bytes: self.reported_live_bytes(), resident_estimated_bytes: self.resident_bytes(), hard_stopped: self.hard_stopped(), native_pools: self.native_pools(), soft: self.soft, level: self.level,
             pinned: self.inventory.pinned, spanning_bytes: self.inventory.spanning_bytes, spanning_nodes: self.inventory.spanning_nodes, spanning_execs: self.inventory.spanning_execs,
             pending_capture: self.pending_bytes, cycles, pools: self.pools.clone(),
             basis: self.basis, sampled_at_ms: self.started.elapsed().as_millis() as u64,
@@ -3639,7 +3641,7 @@ impl DeviceCache {
         let (cycles, update_sites) = self.launch_counts();
         let per_cycle = self.per_cycle(&update_sites);
         let now = self.started.elapsed().as_millis() as u64;
-        Snapshot { device: self.device, reserve: self.reserve, physical_floor: self.physical_floor, reserve_policy: self.reserve_policy, charged: self.charged, live_bytes: self.reported_live_bytes(), resident_estimated_bytes: self.resident_bytes(), hard_stopped: self.charged >= self.reserve || self.measurement_failed || self.soft.limit == 0, native_pools: self.native_pools(), soft: self.soft,
+        Snapshot { device: self.device, reserve: self.reserve, physical_floor: self.physical_floor, reserve_policy: self.reserve_policy, charged: self.charged, live_bytes: self.reported_live_bytes(), resident_estimated_bytes: self.resident_bytes(), hard_stopped: self.hard_stopped(), native_pools: self.native_pools(), soft: self.soft,
             level: self.level,
             pinned: self.inventory.pinned, spanning_bytes: self.inventory.spanning_bytes, spanning_nodes: self.inventory.spanning_nodes, spanning_execs: self.inventory.spanning_execs,
             pending_capture: self.pending_bytes, cycles, pools: self.pools.clone(), basis: self.basis,

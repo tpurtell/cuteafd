@@ -244,6 +244,49 @@ impl ContextProtocol for ContextExchange<'_> {
     }
 }
 
+struct LiveContextExchange<'a, 'b> {
+    exchange: &'a ContextExchange<'b>,
+    live_rows_ptr: *const u32,
+}
+
+impl ContextProtocol for LiveContextExchange<'_, '_> {
+    fn push_query(&self, rank: usize, slot: usize, query: Query, rows: usize) -> Result<()> {
+        // SAFETY: `context_decode_live` requires `live_rows_ptr` to be initialized, 4-byte
+        // aligned, disjoint from exchange destinations, ordered before the step, and live
+        // with no concurrent writes through completion and every CUDA graph replay.
+        unsafe {
+            match query.width {
+                Some(width) => self.exchange.push_query_width_live(
+                    rank, slot, query.values, query.row_pitch, rows, width, self.live_rows_ptr),
+                None => self.exchange.push_query_live(
+                    rank, slot, query.values, query.row_pitch, rows, self.live_rows_ptr),
+            }
+        }
+    }
+    fn push_candidates(&self, rank: usize, slot: usize, candidates: Candidates, rows: usize) -> Result<()> {
+        // SAFETY: see `push_query`.
+        unsafe {
+            self.exchange.push_candidates_live(rank, slot, candidates.scores, candidates.indices, rows, self.live_rows_ptr)
+        }
+    }
+    fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
+        self.exchange.wait_candidates(rank, slot)
+    }
+    fn wait_query(&self, rank: usize, slot: usize) -> Result<*mut c_void> {
+        self.exchange.wait_query(rank, slot)
+    }
+    fn push_partial(&self, rank: usize, slot: usize, partial: Partial, rows: usize) -> Result<()> {
+        // SAFETY: see `push_query`.
+        unsafe {
+            self.exchange.push_partial_live(rank, slot, partial.values, partial.lse, rows, self.live_rows_ptr)
+        }
+    }
+    fn wait_partial(&self, rank: usize, slot: usize) -> Result<Partial> {
+        let (values, lse) = self.exchange.wait_partial(rank, slot)?;
+        Ok(Partial { values, lse })
+    }
+}
+
 /// Decode and speculative verify use this same sequence; prefill gathers and
 /// commits owned rows through the shared paging tables, without an exchange.
 /// `context_index` is the ordinal among context layers, not the physical layer
@@ -251,6 +294,25 @@ impl ContextProtocol for ContextExchange<'_> {
 pub(crate) fn context_decode(exchange: &ContextExchange<'_>, rank: usize, context_index: usize,
     lane: usize, rows: usize, kernels: &mut impl ContextKernels) -> Result<()> {
     context_decode_with(exchange, rank, context_index, lane, rows, kernels)
+}
+
+/// Zero-waste `*live_rows_ptr` variant of [`context_decode`]: when `live_rows_ptr` is
+/// `Some(ptr)` (non-null), query, candidate, and partial pushes copy only rows
+/// `0..min(rows, *ptr)` via row-wise live copies while preserving the exact publication/wait
+/// ordering of [`context_decode`]. `None` or a null pointer delegates to [`context_decode`].
+///
+/// # Safety
+/// When `live_rows_ptr` is `Some(ptr)` and non-null, `ptr` must point to an initialized
+/// 4-byte aligned device `u32` on `rank`'s device whose producer is ordered before the step,
+/// disjoint from exchange destinations, with no concurrent writes through completion and
+/// every CUDA graph replay.
+pub(crate) unsafe fn context_decode_live(exchange: &ContextExchange<'_>, rank: usize, context_index: usize,
+    lane: usize, rows: usize, live_rows_ptr: Option<*const u32>, kernels: &mut impl ContextKernels) -> Result<()> {
+    match live_rows_ptr.filter(|ptr| !ptr.is_null()) {
+        Some(live_rows_ptr) => context_decode_with(
+            &LiveContextExchange { exchange, live_rows_ptr }, rank, context_index, lane, rows, kernels),
+        None => context_decode(exchange, rank, context_index, lane, rows, kernels),
+    }
 }
 
 fn context_decode_with(exchange: &impl ContextProtocol, rank: usize, context_index: usize,
@@ -1172,6 +1234,35 @@ pub(crate) mod tests {
             movables: vec![], expert_ranges: vec![], residual: vec![], tp2: None, items: vec![],
             hops: plan_hops(modes, &HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows: 6, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader::placement::TerminalHome::Replicated } }).unwrap(),
         }
+    }
+
+    #[test]
+    fn context_decode_live_preserves_order_and_routes_to_live_pushes() {
+        let mut calls = Vec::new();
+        for (rank, expected) in [(0, "combine1,4"), (1, "combine3,2")] {
+            let rec = Recorder { calls: RefCell::new(Vec::new()), indexer: true };
+            context_decode_with(&rec, rank, 0, 0, 8, &mut &rec).unwrap();
+            let got = rec.calls.into_inner();
+            assert_eq!(got.last().map(String::as_str), Some(expected));
+            calls.push(got);
+        }
+        assert_eq!(calls[0][..9], [
+            "produce", "push-q", "score", "push-candidates", "wait-candidates",
+            "merge", "wait-q", "partial1", "push-partial",
+        ]);
+        // LiveContextExchange wraps ContextExchange with the exact same `context_decode_with`
+        // sequence, forwarding every push to its `*_live` variant and waits unchanged.
+        let src = include_str!("attention.rs").split("#[cfg(test)]\npub(crate) mod tests").next().unwrap();
+        let live_impl = src.split("impl ContextProtocol for LiveContextExchange").nth(1).unwrap()
+            .split("pub(crate) fn context_decode(").next().unwrap();
+        assert!(live_impl.contains("push_query_width_live"));
+        assert!(live_impl.contains("push_query_live"));
+        assert!(live_impl.contains("push_candidates_live"));
+        assert!(live_impl.contains("push_partial_live"));
+        let live_fn = src.split("pub(crate) unsafe fn context_decode_live(").nth(1).unwrap()
+            .split("fn context_decode_with(").next().unwrap();
+        assert!(live_fn.contains("LiveContextExchange"));
+        assert!(live_fn.contains("context_decode_with("));
     }
 
     #[test]
