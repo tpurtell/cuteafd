@@ -652,7 +652,10 @@ mod tests {
                     let slices = working.spark_layers.iter().map(|&layer|
                         crate::shared::memory::push_fp8::slice(tensors, layer, world, rank, Slicing::Blocks(32)))
                         .collect::<Result<Vec<_>>>()?;
-                    assert_eq!(assignment.slices, slices, "TP{world} rank {rank} onboard {onboard}");
+                    let admitted = assignment.slices.iter().map(|slice|
+                        slice.legacy().context("Ergo MXFP4 requires a legacy Spark slice"))
+                        .collect::<Result<Vec<_>>>()?;
+                    assert!(admitted.iter().copied().eq(slices.iter()), "TP{world} rank {rank} onboard {onboard}: {admitted:?} != {slices:?}");
                     assert!(slices.iter().all(|slice| slice.width == slice.stored_width
                         && packaged.contains(&slice.width)), "TP{world} rank {rank}: {slices:?}");
                     let regions = cuteafd_loader::serving_capacity::fp8_expert_regions(tensors,
@@ -668,7 +671,7 @@ mod tests {
                         let worker = RankPlan::new(&catalog, &working.spark_layers.iter()
                             .map(|&layer| (layer, Slicing::Blocks(32))).collect::<Vec<_>>(),
                             world, rank, worker_layout.bytes())?;
-                        let selected = assignment.slices.iter().map(|expected| {
+                        let selected = admitted.into_iter().map(|expected| {
                             let layer = expected.layer as usize;
                             let layer_tensors = tensors.for_layer_metadata(layer)?;
                             [Slicing::Padded, layer_tensors.exact_slicing(world)].into_iter()
