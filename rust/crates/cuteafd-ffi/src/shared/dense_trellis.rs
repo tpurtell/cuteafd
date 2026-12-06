@@ -159,17 +159,21 @@ fn validate_unfused_live(base: [&ProgramSpec; 3], live: [&ProgramSpec; 3]) -> Re
     validate_live_core([base[0], base[1]], [live[0], live[1]])
 }
 
-fn validate_live_core(base: [&ProgramSpec; 2], live: [&ProgramSpec; 2]) -> Result<()> {
-    crate::validate_live_twin(base[0], live[0], &[])?;
-    crate::validate_live_twin(base[1], live[1], &["max_rows"])?;
-    let rows = live[1].capacity_rows as usize;
-    if rows == 0 || rows > TRELLIS_LIVE_MAX_ROWS || live[1].geometry["max_rows"].as_u64() != Some(rows as u64) {
+fn validate_live_core_spec(base: &ProgramSpec, live: &ProgramSpec) -> Result<()> {
+    crate::validate_live_twin(base, live, &["max_rows"])?;
+    let rows = live.capacity_rows as usize;
+    if rows == 0 || rows > TRELLIS_LIVE_MAX_ROWS || live.geometry["max_rows"].as_u64() != Some(rows as u64) {
         return Err(DenseTrellisError::Invalid("non-fused live trellis core capacity"));
     }
-    if parse_decode_route_thresholds(live[1])? != parse_decode_route_thresholds(base[1])? {
+    if parse_decode_route_thresholds(live)? != parse_decode_route_thresholds(base)? {
         return Err(DenseTrellisError::Invalid("non-fused live trellis core decode_route_thresholds differ"));
     }
     Ok(())
+}
+
+fn validate_live_core(base: [&ProgramSpec; 2], live: [&ProgramSpec; 2]) -> Result<()> {
+    crate::validate_live_twin(base[0], live[0], &[])?;
+    validate_live_core_spec(base[1], live[1])
 }
 
 pub struct DenseTrellis<'a> {
@@ -189,14 +193,14 @@ impl<'a> DenseTrellis<'a> {
         Self::load_with_fused(programs, names, None, geometry, codebook)
     }
 
-    /// Resolve the unfused 3-program chain and, when advertised for a K8 decode
-    /// geometry, the single fused K8 decode program.
-    pub fn load_with_fused(programs: &'a Programs<'a>, names: [&str; 3], fused_name: Option<&str>,
+    /// Resolve only the exact-row unfused 3-program chain (and base fused K8 decode program
+    /// when advertised), without probing, validating, or loading optional `*_live` twins.
+    pub fn load_with_fused_base_only(programs: &'a Programs<'a>, names: [&str; 3], fused_name: Option<&str>,
         geometry: DenseTrellisGeometry, codebook: &str) -> Result<Self> {
         let mut workspace = geometry.workspace()?;
         validate_manifest([programs.spec(names[0])?, programs.spec(names[1])?, programs.spec(names[2])?],
             geometry, codebook, workspace)?;
-        let (fused, fused_live) = match fused_name {
+        let fused = match fused_name {
             Some(name) => {
                 let spec = programs.spec(name)?;
                 let max_rows = validate_fused_manifest(spec, geometry, codebook)?;
@@ -205,33 +209,47 @@ impl<'a> DenseTrellis<'a> {
                 workspace.fused = Some(fused_scratch_bytes(
                     geometry.rows.min(max_rows), geometry.input, geometry.output,
                 )?);
-                let base = FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 };
-                let live_name = format!("{name}_live");
-                let live = match programs.spec_optional(&live_name)? {
-                    Some(live_spec) => {
-                        let live_max_rows = validate_fused_live_manifest(live_spec, spec, geometry, codebook, max_rows)?;
-                        let mut live_ptrs: Vec<&str> = pointers.to_vec();
-                        live_ptrs.push("live_rows_ptr");
-                        Some(FusedProgram {
-                            program: programs.program(&live_name, &live_ptrs)?,
-                            max_rows: live_max_rows,
-                            raw_f32,
-                        })
-                    }
-                    None => None,
-                };
-                (Some(base), live)
+                Some(FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 })
             }
-            None => (None, None),
+            None => None,
         };
         let input = programs.program(names[0], INPUT)?;
         let core = programs.program(names[1], CORE)?;
         let output = programs.program(names[2], OUTPUT)?;
-        let unfused_live = load_unfused_live(programs, names)?;
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self { input, core, output, fused, fused_live, unfused_live, geometry, workspace, ctas, static_prefill: false })
+        Ok(Self {
+            input, core, output, fused,
+            fused_live: None,
+            unfused_live: UnfusedLive { core: None, output: None },
+            geometry, workspace, ctas, static_prefill: false,
+        })
+    }
+
+    /// Resolve the unfused 3-program chain and, when advertised for a K8 decode
+    /// geometry, the single fused K8 decode program, plus any present `*_live` twins.
+    pub fn load_with_fused(programs: &'a Programs<'a>, names: [&str; 3], fused_name: Option<&str>,
+        geometry: DenseTrellisGeometry, codebook: &str) -> Result<Self> {
+        let mut trellis = Self::load_with_fused_base_only(programs, names, fused_name, geometry, codebook)?;
+        if let Some(base) = &trellis.fused {
+            let name = &base.program.spec().name;
+            let live_name = crate::live_program_name(name);
+            if let Some(live_spec) = programs.spec_optional(&live_name)? {
+                let live_max_rows = validate_fused_live_manifest(
+                    live_spec, base.program.spec(), geometry, codebook, base.max_rows,
+                )?;
+                let pointers = if base.raw_f32 { FUSED_RAW } else { FUSED_EGRESS };
+                let live_ptrs = with_live_pointer(pointers);
+                trellis.fused_live = Some(FusedProgram {
+                    program: programs.program(&live_name, &live_ptrs)?,
+                    max_rows: live_max_rows,
+                    raw_f32: base.raw_f32,
+                });
+            }
+        }
+        trellis.unfused_live = load_unfused_live(programs, names)?;
+        Ok(trellis)
     }
 
     /// Explicit static schedule: no decode fallback and no split scratch.
@@ -1442,6 +1460,185 @@ impl<'a> DenseTrellisDispatch<'a> {
             DenseTrellisGeometry{input:policy.input,output:policy.output,bits:policy.bits,side:policy.side,rows,
                 input_dtype:TrellisDType::Bf16,output_dtype},&policy.codebook)?;
         Ok(Self {native,policy})
+    }
+    /// Resolve only exact-row base programs without probing, validating, or loading optional
+    /// `*_live` twins. Call [`Self::bind_live`] during bucket admission when live graphs activate.
+    pub fn load_base_only(programs: &'a Programs<'a>, policy: DenseTrellisPolicy, rows: usize,
+        output_dtype: TrellisDType) -> Result<Self> {
+        policy.validate()?;
+        policy.validate_rows(rows)?;
+        let fused_name = policy.fused_program_for(output_dtype);
+        let native = DenseTrellis::load_with_fused_base_only(
+            programs,
+            [&policy.native_input, &policy.native, &policy.output_program],
+            fused_name,
+            DenseTrellisGeometry {
+                input: policy.input,
+                output: policy.output,
+                bits: policy.bits,
+                side: policy.side,
+                rows,
+                input_dtype: TrellisDType::Bf16,
+                output_dtype,
+            },
+            &policy.codebook,
+        )?;
+        Ok(Self { native, policy })
+    }
+    /// Validate and load only the `*_live` twins required to serve `route` across `buckets`
+    /// (plus `output_live` when `require_output_live` is true) on the caller's current CUDA
+    /// device. Returns one entry per missing, malformed, or unloadable required twin (bare
+    /// `*_live` name when absent, or `{name} (<reason>)` on spec/ABI/capacity/load failure).
+    /// Failed twins remain unbound so live launch stays fail-closed.
+    pub fn bind_live(
+        &mut self,
+        programs: &'a Programs<'a>,
+        route: TrellisRoute,
+        buckets: &[usize],
+        require_output_live: bool,
+    ) -> Vec<String> {
+        if route == TrellisRoute::Local && self.policy.side == 2 {
+            return vec![format!("{}: K-split projections have no local route", self.policy.native)];
+        }
+        if self.native.static_prefill {
+            return vec![format!("{}: static trellis dispatch has no live route", self.policy.native)];
+        }
+        let mut issues = Vec::new();
+        let max_fused_bucket = buckets.iter().copied().filter(|&b| self.fused_route(route, b)).max();
+        let max_unfused_bucket = buckets.iter().copied().filter(|&b| !self.fused_route(route, b)).max();
+        let need_fused = max_fused_bucket.is_some();
+        let need_unfused_core = max_unfused_bucket.is_some();
+        let need_output = require_output_live || (route == TrellisRoute::Local && need_unfused_core);
+
+        if need_fused {
+            if let Some(base) = &self.native.fused {
+                let live_name = crate::live_program_name(&base.program.spec().name);
+                if let Some(live) = &self.native.fused_live {
+                    if let Some(max_b) = max_fused_bucket.filter(|&b| b > live.max_rows) {
+                        issues.push(format!("{live_name} (capacity {} below required bucket {max_b})", live.max_rows));
+                    }
+                } else {
+                    let pointers = if base.raw_f32 { FUSED_RAW } else { FUSED_EGRESS };
+                    match programs.spec_optional(&live_name) {
+                        Ok(None) => issues.push(live_name),
+                        Err(err) => issues.push(format!("{live_name} (spec error: {err:#})")),
+                        Ok(Some(live_spec)) => match validate_fused_live_manifest(
+                            live_spec,
+                            base.program.spec(),
+                            self.native.geometry,
+                            &self.policy.codebook,
+                            base.max_rows,
+                        ) {
+                            Err(err) => issues.push(format!("{live_name} (ABI mismatch: {err})")),
+                            Ok(live_max_rows) => {
+                                if let Some(max_b) = max_fused_bucket.filter(|&b| b > live_max_rows) {
+                                    issues.push(format!("{live_name} (capacity {live_max_rows} below required bucket {max_b})"));
+                                } else {
+                                    let live_ptrs = with_live_pointer(pointers);
+                                    match programs.program(&live_name, &live_ptrs) {
+                                        Ok(program) => {
+                                            self.native.fused_live = Some(FusedProgram {
+                                                program,
+                                                max_rows: live_max_rows,
+                                                raw_f32: base.raw_f32,
+                                            });
+                                        }
+                                        Err(err) => issues.push(format!("{live_name} (load failed: {err:#})")),
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+
+        if need_unfused_core {
+            let input_live_name = crate::live_program_name(&self.policy.native_input);
+            let core_live_name = crate::live_program_name(&self.policy.native);
+            if let Some(live) = &self.native.unfused_live.core {
+                if let Some(max_b) = max_unfused_bucket.filter(|&b| b > live.max_rows) {
+                    issues.push(format!("{core_live_name} (capacity {} below required bucket {max_b})", live.max_rows));
+                }
+            } else {
+                let in_spec = match programs.spec_optional(&input_live_name) {
+                    Ok(Some(spec)) => Some(spec),
+                    Ok(None) => {
+                        issues.push(input_live_name.clone());
+                        None
+                    }
+                    Err(err) => {
+                        issues.push(format!("{input_live_name} (spec error: {err:#})"));
+                        None
+                    }
+                };
+                let core_spec = match programs.spec_optional(&core_live_name) {
+                    Ok(Some(spec)) => Some(spec),
+                    Ok(None) => {
+                        issues.push(core_live_name.clone());
+                        None
+                    }
+                    Err(err) => {
+                        issues.push(format!("{core_live_name} (spec error: {err:#})"));
+                        None
+                    }
+                };
+                if let (Some(in_spec), Some(core_spec)) = (in_spec, core_spec) {
+                    let mut valid = true;
+                    if let Err(err) = crate::validate_live_twin(self.native.input.spec(), in_spec, &[]) {
+                        issues.push(format!("{input_live_name} (ABI mismatch: {err:#})"));
+                        valid = false;
+                    }
+                    if let Err(err) = validate_live_core_spec(self.native.core.spec(), core_spec) {
+                        issues.push(format!("{core_live_name} (ABI mismatch: {err})"));
+                        valid = false;
+                    }
+                    if valid {
+                        let live_max_rows = core_spec.capacity_rows as usize;
+                        if let Some(max_b) = max_unfused_bucket.filter(|&b| b > live_max_rows) {
+                            issues.push(format!("{core_live_name} (capacity {live_max_rows} below required bucket {max_b})"));
+                        } else {
+                            let in_prog = programs.program(&input_live_name, &with_live_pointer(INPUT));
+                            let core_prog = programs.program(&core_live_name, &with_live_pointer(CORE));
+                            match (in_prog, core_prog) {
+                                (Ok(input), Ok(core)) => {
+                                    self.native.unfused_live.core = Some(LiveCore {
+                                        input,
+                                        core,
+                                        max_rows: live_max_rows,
+                                    });
+                                }
+                                (in_r, core_r) => {
+                                    if let Err(err) = in_r {
+                                        issues.push(format!("{input_live_name} (load failed: {err:#})"));
+                                    }
+                                    if let Err(err) = core_r {
+                                        issues.push(format!("{core_live_name} (load failed: {err:#})"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_output && self.native.unfused_live.output.is_none() {
+            let out_live_name = crate::live_program_name(&self.policy.output_program);
+            match programs.spec_optional(&out_live_name) {
+                Ok(None) => issues.push(out_live_name),
+                Err(err) => issues.push(format!("{out_live_name} (spec error: {err:#})")),
+                Ok(Some(live_spec)) => match crate::validate_live_twin(self.native.output.spec(), live_spec, &[]) {
+                    Err(err) => issues.push(format!("{out_live_name} (ABI mismatch: {err:#})")),
+                    Ok(()) => match programs.program(&out_live_name, &with_live_pointer(OUTPUT)) {
+                        Ok(output) => self.native.unfused_live.output = Some(output),
+                        Err(err) => issues.push(format!("{out_live_name} (load failed: {err:#})")),
+                    },
+                },
+            }
+        }
+
+        issues
     }
     pub fn load_static(programs: &'a Programs<'a>, policy: DenseTrellisPolicy, rows: usize,
         output_dtype: TrellisDType) -> Result<Self> {

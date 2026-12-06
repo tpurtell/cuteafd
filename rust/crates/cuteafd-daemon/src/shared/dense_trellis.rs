@@ -531,6 +531,18 @@ impl<'a> Projection<'a> {
         let policy=DenseTrellisPolicy::from_package_geometry_bits(programs,input,output,side,bits,book)?;
         Ok(Self{program:DenseTrellisDispatch::load(programs,policy,rows,dtype)?})
     }
+    /// Base-only form: loads only exact-row base programs without touching `*_live` twins.
+    /// Call [`Self::bind_live`] during bucket admission when live decode graphs activate.
+    pub(crate) fn load_geometry_bits_base_only(programs:&'a Programs<'a>,input:usize,output:usize,side:usize,bits:usize,
+        book:&str,rows:usize,dtype:TrellisDType)->Result<Self> {
+        let policy=DenseTrellisPolicy::from_package_geometry_bits(programs,input,output,side,bits,book)?;
+        Ok(Self{program:DenseTrellisDispatch::load_base_only(programs,policy,rows,dtype)?})
+    }
+    /// Deferred bucket-admission binding of the required `*_live` twins on the current device.
+    pub(crate) fn bind_live(&mut self,programs:&'a Programs<'a>,route:cuteafd_ffi::dense_trellis::TrellisRoute,
+        buckets:&[usize],require_output_live:bool)->Vec<String> {
+        self.program.bind_live(programs,route,buckets,require_output_live)
+    }
     pub(crate) fn load_geometry_bits_static(programs:&'a Programs<'a>,input:usize,output:usize,
         side:usize,bits:usize,book:&str,rows:usize,dtype:TrellisDType)->Result<Self> {
         let policy=DenseTrellisPolicy::from_static_package_geometry_bits(programs,input,output,side,bits,book)?;
@@ -672,7 +684,7 @@ impl<'a> CoreHead<'a> {
         admitted: &cuteafd_loader::formats::trellis_core::ProjectionScratchLayout, tag: Tag) -> Result<Self> {
         ensure!(weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Output,
             "GLM K6 head must be whole on rank 0");
-        let projection = device.run(|| Projection::load_geometry_bits(programs, weights.shape[1], weights.shape[0],
+        let projection = device.run(|| Projection::load_geometry_bits_base_only(programs, weights.shape[1], weights.shape[0],
             1, weights.bits, codebook(weights), rows, TrellisDType::F32))?;
         let layout = ProjectionLayout::new(&projection.program, rows)?;
         ensure!(admitted.rows == layout.rows && admitted.extents == layout.extents,

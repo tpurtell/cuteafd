@@ -962,6 +962,35 @@ impl<'a> PeerExchange<'a> {
         self.narrow_partial_on(rank, src_f32, dst_bf16, count, self.stream(rank))
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::narrow_partial_on`]: narrows only
+    /// `min(rows, *live_rows_ptr) * width` F32 values into `dst_bf16` on `rank` and `stream`
+    /// so inactive padded suffix rows are neither read nor converted. A null `live_rows_ptr`
+    /// delegates to [`Self::narrow_partial_on`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn narrow_partial_on_live(
+        &self,
+        rank: usize,
+        src_f32: cuteafd_ffi::CuteafdDeviceBuffer,
+        dst_bf16: cuteafd_ffi::CuteafdDeviceBuffer,
+        rows: usize,
+        width: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let count = rows.checked_mul(width).context("live F32 narrowing extent overflow")?;
+        if live_rows_ptr.is_null() {
+            return self.narrow_partial_on(rank, src_f32, dst_bf16, count, stream);
+        }
+        ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for partial narrow");
+        let ops = self.partial_ops(rank)?;
+        validate_narrow_partial(self.device(rank), src_f32, dst_bf16, count)?;
+        // SAFETY: validated distinct same-device buffers with live extents ordered on `stream`;
+        // caller keeps `live_rows_ptr` valid through every graph replay.
+        self.on(rank, || unsafe {
+            ops.narrow.launch_live(src_f32.ptr.cast_const(), dst_bf16.ptr, rows, width, live_rows_ptr, stream)
+        })
+    }
+
     /// Push `count` partial-sum elements on `from`'s exchange stream into the peer's `slot`.
     /// Always narrows `src_f32` once into `narrow_bf16` and sends `count * 2` bytes on the wire.
     pub fn push_partial(
@@ -987,6 +1016,36 @@ impl<'a> PeerExchange<'a> {
         count: usize,
     ) -> Result<()> {
         self.narrow_partial(from, src_f32, narrow_bf16, count)?;
+        self.push_to(
+            from,
+            slot,
+            narrow_bf16.ptr,
+            destination,
+            count.checked_mul(2).context("BF16 partial bytes overflow")?,
+        )
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push_partial_to`]: runs live-aware
+    /// F32->BF16 narrowing bounded by `*live_rows_ptr` (skipping padded F32 rows), then
+    /// issues the capture-safe fixed-size peer transfer of `rows * width * 2` bytes to
+    /// `destination`. A null `live_rows_ptr` delegates to [`Self::push_partial_to`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_partial_to_live(
+        &self,
+        from: usize,
+        slot: usize,
+        src_f32: cuteafd_ffi::CuteafdDeviceBuffer,
+        narrow_bf16: cuteafd_ffi::CuteafdDeviceBuffer,
+        destination: *mut c_void,
+        rows: usize,
+        width: usize,
+        live_rows_ptr: *const u32,
+    ) -> Result<()> {
+        let count = rows.checked_mul(width).context("live BF16 partial extent overflow")?;
+        if live_rows_ptr.is_null() {
+            return self.push_partial_to(from, slot, src_f32, narrow_bf16, destination, count);
+        }
+        self.narrow_partial_on_live(from, src_f32, narrow_bf16, rows, width, live_rows_ptr, self.stream(from))?;
         self.push_to(
             from,
             slot,
@@ -1262,6 +1321,56 @@ mod tests {
         assert!(!push.contains("copy_peer_async"));
         assert!(push.contains("buffer(source.cast_mut(), self.device(from)), bytes, self.stream(from))?"));
         assert!(push.find("copy_d2d_async").unwrap() < push.find("peer_push_signal(").unwrap());
+    }
+
+    #[test]
+    fn push_partial_to_live_validates_live_ptr_and_fails_closed_without_live_narrow_abi() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let ranks = [
+            RankDevice { device: 0, stream: std::ptr::null_mut() },
+            RankDevice { device: 1, stream: std::ptr::null_mut() },
+        ];
+        let exchange = PeerExchange::new_sized(&library, ranks, &[256], 256)?;
+        let src_f32 = DeviceAllocation::new(&library, 4 * 8 * 4, crate::shared::memory::TEST)?;
+        let narrow_bf16 = DeviceAllocation::new(&library, 4 * 8 * 2, crate::shared::memory::TEST)?;
+        let dst = exchange.recv(1, 0)?;
+
+        // Unaligned live_rows_ptr is rejected before touching any device op.
+        let unaligned = 1usize as *const u32;
+        let err = exchange
+            .push_partial_to_live(0, 0, src_f32.buffer, narrow_bf16.buffer, dst, 4, 8, unaligned)
+            .unwrap_err();
+        assert!(err.to_string().contains("unaligned live_rows_ptr"), "{err:#}");
+
+        // Extent overflow is rejected before launching.
+        let live_word = 2u32;
+        assert!(exchange
+            .push_partial_to_live(0, 0, src_f32.buffer, narrow_bf16.buffer, dst, usize::MAX, 8, &live_word)
+            .is_err());
+
+        // Non-null live_rows_ptr requires cuteafd_load_narrow_f32_bf16_live (never falls back to
+        // full-bucket narrowing when the live ABI symbol is missing).
+        let err = exchange
+            .push_partial_to_live(0, 0, src_f32.buffer, narrow_bf16.buffer, dst, 4, 8, &live_word)
+            .unwrap_err();
+        assert!(err.to_string().contains("cuteafd_load_narrow_f32_bf16_live"), "{err:#}");
+
+        // Null live_rows_ptr delegates to exact-row push_partial_to cleanly.
+        exchange.push_partial_to_live(0, 0, src_f32.buffer, narrow_bf16.buffer, dst, 4, 8, std::ptr::null())?;
+
+        // Structural contract: live narrow precedes the fixed-size peer transfer.
+        let source = include_str!("peer_split.rs");
+        let body = source
+            .split("    pub fn push_partial_to_live(")
+            .nth(1)
+            .unwrap()
+            .split("    /// Accumulate BF16 wire partials")
+            .next()
+            .unwrap();
+        assert!(body.find("self.narrow_partial_on_live(").unwrap() < body.find("self.push_to(").unwrap());
+        Ok(())
     }
 
     #[test]

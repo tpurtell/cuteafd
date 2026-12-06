@@ -31,6 +31,7 @@ pub struct Fp8Projections<'a> {
     /// Zero-waste `{name}_live` twins (#309), present only when the package exports them.
     live: BTreeMap<(usize, usize), Program<'a>>,
     output: ProjectionOutput,
+    schedule: ProjectionSchedule,
 }
 
 const POINTERS: [&str; 5] = ["x", "weight", "scales", "out", "scratch"];
@@ -101,32 +102,83 @@ impl<'a> Fp8Projections<'a> {
         Self::load_scheduled(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
     }
 
-    pub fn load_scheduled(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+    /// Resolve only exact-row base programs without probing, validating, or loading optional
+    /// `*_live` twins. Call [`Self::bind_live`] during bucket admission when live graphs activate.
+    pub fn load_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput) -> Result<Self> {
+        Self::load_scheduled_base_only(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
+    }
+
+    pub fn load_scheduled_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<Self> {
         let capacity = capacity(max_rows)?;
         for &(k, n) in shapes {
             validate_spec_scheduled(programs.spec(&name_scheduled(k,n,capacity,output,schedule))?, k, n, max_rows, output, schedule)?;
         }
         let mut loaded = BTreeMap::new();
-        let mut live = BTreeMap::new();
-        for &(k,n) in shapes {
-            if loaded.contains_key(&(k,n)) { continue; }
-            let name = name_scheduled(k,n,capacity,output,schedule);
+        for &(k, n) in shapes {
+            if loaded.contains_key(&(k, n)) { continue; }
+            let name = name_scheduled(k, n, capacity, output, schedule);
             let program = programs.program(&name, &POINTERS)?;
-            // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
-            let live_name = crate::live_program_name(&name);
-            let live_spec = if schedule == ProjectionSchedule::RowTiled {
-                programs.spec_optional(&live_name)?
-            } else {
-                None
-            };
-            if let Some(live_spec) = live_spec {
-                crate::validate_live_twin(program.spec(), live_spec, &[])?;
-                live.insert((k,n), programs.program(&live_name, &LIVE_POINTERS)?);
-            }
-            loaded.insert((k,n),program);
+            loaded.insert((k, n), program);
         }
-        Ok(Self { programs: loaded, live, output })
+        Ok(Self { programs: loaded, live: BTreeMap::new(), output, schedule })
+    }
+
+    pub fn load_scheduled(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<Self> {
+        let mut registry = Self::load_scheduled_base_only(programs, shapes, max_rows, output, schedule)?;
+        // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
+        if schedule == ProjectionSchedule::RowTiled {
+            for (&(k, n), program) in &registry.programs {
+                let live_name = crate::live_program_name(&program.spec().name);
+                if let Some(live_spec) = programs.spec_optional(&live_name)? {
+                    crate::validate_live_twin(program.spec(), live_spec, &[])?;
+                    registry.live.insert((k, n), programs.program(&live_name, &LIVE_POINTERS)?);
+                }
+            }
+        }
+        Ok(registry)
+    }
+
+    /// Validate and load every admitted shape's zero-waste `*_live` twin on the caller's
+    /// current CUDA device (deferred bucket admission). Returns one entry per missing,
+    /// malformed, or unloadable twin (bare `*_live` name when absent, or `{name} (<reason>)`
+    /// on spec lookup, ABI mismatch, or CUDA load error). Failed twins stay unbound so
+    /// [`Self::launch_live`] stays fail-closed.
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>) -> Vec<String> {
+        if self.schedule != ProjectionSchedule::RowTiled {
+            return self.missing_live();
+        }
+        let mut issues = Vec::new();
+        for (&shape, program) in &self.programs {
+            if self.live.contains_key(&shape) { continue; }
+            let live_name = crate::live_program_name(&program.spec().name);
+            let live_spec = match programs.spec_optional(&live_name) {
+                Ok(Some(spec)) => spec,
+                Ok(None) => {
+                    issues.push(live_name);
+                    continue;
+                }
+                Err(err) => {
+                    issues.push(format!("{live_name} (spec error: {err:#})"));
+                    continue;
+                }
+            };
+            if let Err(err) = crate::validate_live_twin(program.spec(), live_spec, &[]) {
+                issues.push(format!("{live_name} (ABI mismatch: {err:#})"));
+                continue;
+            }
+            match programs.program(&live_name, &LIVE_POINTERS) {
+                Ok(live_program) => {
+                    self.live.insert(shape, live_program);
+                }
+                Err(err) => {
+                    issues.push(format!("{live_name} (load failed: {err:#})"));
+                }
+            }
+        }
+        issues
     }
 
     /// Whether every admitted shape has its zero-waste `*_live` twin.
@@ -242,7 +294,8 @@ mod tests {
     #[test]
     fn program_names_reports_only_loaded_programs() {
         for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
-            let registry = Fp8Projections { programs: BTreeMap::new(), live: BTreeMap::new(), output };
+            let registry = Fp8Projections { programs: BTreeMap::new(), live: BTreeMap::new(), output,
+                schedule: ProjectionSchedule::RowTiled };
             assert!(!registry.has_live() && registry.missing_live().is_empty());
             assert_eq!(registry.program_names().collect::<Vec<&str>>(), Vec::<&str>::new());
         }
