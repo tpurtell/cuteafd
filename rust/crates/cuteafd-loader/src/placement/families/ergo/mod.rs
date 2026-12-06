@@ -187,15 +187,9 @@ pub fn step_tables(
     crate::families::ergo::lane::StepTables::new(unit_rows, decode_rows, context, waves)
 }
 
-pub fn rope_tables(cfg: &ErgoConfig, context: u64) -> Result<crate::plan::rope::Tables> {
-    crate::plan::rope::Tables::new(
-        usize::try_from(context)?,
-        [crate::plan::rope::Recipe::new(
-            cfg.head_dim,
-            cfg.rope_theta,
-            None,
-        )?],
-    )
+/// The F32 cos/sin planes `ergo_qkv_post` reads, one row per context position.
+pub fn rope_tables(cfg: &ErgoConfig, context: u64) -> Result<crate::families::ergo::rope::RopeTables> {
+    crate::families::ergo::rope::RopeTables::new(cfg.head_dim, cfg.rope_theta, usize::try_from(context)?)
 }
 
 pub fn tp2_exchange_bytes(cfg: &ErgoConfig, unit_rows: usize) -> Result<usize> {

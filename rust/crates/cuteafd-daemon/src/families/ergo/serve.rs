@@ -15,12 +15,13 @@ use crate::shared::{
     experts::rtx::dense::DenseLoad,
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{
-        device::{Device, Stream},
+        Tag,
+        device::{Allocation, Device, Stream},
         weight_arena::DeviceWeightArena,
     },
     placement::SparkAdmission,
     prefix::{HostBudget, PrefixArgs, Reader, Toggle},
-    rope::RotaryTables,
+    rope::Table,
     spark_intake::SparkLink,
     token_io::{EmbedPlacement, SelectPlacement},
 };
@@ -580,8 +581,6 @@ pub(super) fn with_runtime<T>(
                 kv.full,
                 kv.sliding,
             )?;
-            let rope = programs[rank].program("ergo_attention_rope_s128_plain", &["cos", "sin"])?;
-            drop(rope);
             if !req.peers.is_empty() && rank == 0 {
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, true))?;
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, false))?;
@@ -751,7 +750,7 @@ pub(super) fn with_runtime<T>(
         )?);
     }
     let mut ranks = Vec::new();
-    let recipe = cuteafd_loader::plan::rope::Recipe::new(cfg.head_dim, cfg.rope_theta, None)?;
+    let (rope_cos, rope_sin) = fit::rope_tables(&cfg, context as u64)?.planes()?;
     for (i, &device) in devices.iter().enumerate() {
         let layouts = admitted
             .layouts
@@ -810,15 +809,7 @@ pub(super) fn with_runtime<T>(
             LanePlanes::with_sliding_format(&cfg, gpus, unit, waves, kv.sliding)?,
         )?;
         let step_storage = StepStorage::allocate(device, step, stream.raw)?;
-        let rope = RotaryTables::load(
-            device,
-            &programs[i],
-            fit::rope_tables(&cfg, context as u64)?,
-            "ergo_attention_",
-            fit::rope_tables(&cfg, context as u64)?.allocation_bytes,
-            &[],
-        )?
-        .get(recipe)?;
+        let rope = std::rc::Rc::new(upload_rope(device, &rope_cos, &rope_sin)?);
         ranks.push(Rank {
             stream,
             core: rank_core,
@@ -1284,3 +1275,18 @@ mod tests {
 #[cfg(test)]
 #[path = "dry_run_tests.rs"]
 mod dry_run_tests;
+
+/// Uploads the host-built F32 RoPE planes (`cuteafd_loader::families::ergo::rope`)
+/// as the rank's resident cos and sin owners, admitted as `ergo.rope.{gpu}`.
+fn upload_rope<'a>(device: Device<'a>, cos: &[u8], sin: &[u8]) -> Result<Table<'a>> {
+    let _scope = cuteafd_ffi::memory_ledger::scope("rotary_tables");
+    let table = Table {
+        cos: Allocation::new(device, cos.len(), Tag::weights("ergo/rotary"))?,
+        sin: Allocation::new(device, sin.len(), Tag::weights("ergo/rotary"))?,
+    };
+    device.run(|| {
+        device.library.copy_h2d(table.cos.buffer, cos)?;
+        device.library.copy_h2d(table.sin.buffer, sin)
+    })?;
+    Ok(table)
+}

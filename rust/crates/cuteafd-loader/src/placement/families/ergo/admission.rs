@@ -992,17 +992,15 @@ impl<'a> ProductionInput<'a> {
             components.extend(buffer(
                 format!("ergo.rope.{gpu}"),
                 location,
-                rope.allocation_bytes,
+                rope.allocation_bytes().map_err(anyhow_refusal)?,
                 Lifetime::RESIDENT,
                 Category::Workspace,
                 "Ergo RoPE tables",
                 maximum_pages,
             ));
-            // Separate cos and sin planes per recipe (`shared/rope.rs`).
-            let rope_requests = rope.recipes.iter()
-                .map(|recipe| recipe.allocation_bytes(rope.extent).map(|bytes| bytes / 2))
-                .collect::<anyhow::Result<Vec<_>>>().map_err(anyhow_refusal)?
-                .into_iter().flat_map(|plane| [plane, plane]).collect();
+            // Separate F32 cos and sin planes (`families/ergo/serve.rs` RoPE upload).
+            let plane = rope.plane_bytes().map_err(anyhow_refusal)?;
+            let rope_requests = vec![plane, plane];
             components.extend(request_list_tail(&format!("ergo.rope.{gpu}"), location,
                 Lifetime::RESIDENT, rope_requests, maximum_pages)?);
             // One packed record pool per rank holds every full layer
@@ -2156,8 +2154,10 @@ mod tests {
         assert!(allocate.contains("ergo/kv-records") && allocate.contains("ergo/kv-rings"));
         let storage = include_str!("../../../../../cuteafd-daemon/src/families/ergo/storage.rs");
         assert_eq!(storage.matches("Tag::workspace(\"ergo/lane\")").count(), 1);
-        let rope = include_str!("../../../../../cuteafd-daemon/src/shared/rope.rs");
-        assert!(rope.contains("for name in [\"cos\", \"sin\"]"));
+        let serve = include_str!("../../../../../cuteafd-daemon/src/families/ergo/serve.rs");
+        let upload = serve.split("fn upload_rope<").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!(upload.matches("Allocation::new(").count(), 2);
+        assert!(upload.contains("Tag::weights(\"ergo/rotary\")"));
     }
 
     #[test]
