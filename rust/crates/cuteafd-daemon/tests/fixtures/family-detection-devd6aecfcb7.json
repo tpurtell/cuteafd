@@ -212,6 +212,12 @@
       "family": "ernie55_flash"
     },
     {
+      "model": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+      "revision": "main",
+      "verified_revision": "6e3bb570c8b09c54077ebc34bf1661b2cd6f3608",
+      "family": "ergo"
+    },
+    {
       "model": "Amazon-FMR/Ergo",
       "revision": "746d7568105afa62f08e88f7632cef007897e1be",
       "family": "ergo"
