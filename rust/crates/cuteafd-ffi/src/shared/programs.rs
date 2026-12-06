@@ -208,6 +208,33 @@ pub struct ProgramSpec {
     pub geometry: serde_json::Value,
 }
 
+/// The exact-row form of a zero-waste `*_live` twin entry: the name without
+/// `_live`, the trailing `live_rows_ptr` dropped and `live_rows` removed from the
+/// geometry. `None` for an exact-row entry.
+fn live_twin_exact_form(spec: &ProgramSpec, entry: &serde_json::Value)
+    -> Result<Option<(ProgramSpec, serde_json::Value)>> {
+    if entry["geometry"].get("live_rows").is_none_or(|live| live == false) {
+        ensure!(!spec.name.ends_with("_live"), "{}: a _live program must declare live_rows: true", spec.name);
+        return Ok(None);
+    }
+    let base = spec.name.strip_suffix("_live")
+        .with_context(|| format!("{}: a live_rows program must be named *_live", spec.name))?;
+    ensure!(entry["geometry"]["live_rows"] == true
+        && spec.pointers.last().map(String::as_str) == Some(crate::LIVE_ROWS_POINTER)
+        && entry["pointers"].as_array().and_then(|p| p.last()).is_some_and(|p| p["name"] == crate::LIVE_ROWS_POINTER),
+        "{}: a live twin keeps its exact operands plus a trailing {}", spec.name, crate::LIVE_ROWS_POINTER);
+    let mut exact_spec = spec.clone();
+    exact_spec.name = base.to_owned();
+    exact_spec.pointers.pop();
+    let mut exact_entry = entry.clone();
+    exact_entry["name"] = serde_json::Value::String(base.to_owned());
+    exact_entry["pointers"].as_array_mut().context("live twin pointers")?.pop();
+    for geometry in [&mut exact_spec.geometry, &mut exact_entry["geometry"]] {
+        if let Some(object) = geometry.as_object_mut() { object.remove("live_rows"); }
+    }
+    Ok(Some((exact_spec, exact_entry)))
+}
+
 pub(crate) fn validate_integer_record_operands(name: &str, entry: &serde_json::Value,
     pointers: &[(&str, &str, &str, &str)], scalars: &[&str]) -> Result<()> {
     ensure!(entry["pointers"].as_array().is_some_and(|values| values.len() == pointers.len()
@@ -461,6 +488,10 @@ impl<'a> Programs<'a> {
                 ensure!(entry["op"] == "attention_stage", "{name}: expected attention_stage");
                 super::glm_stage::validate_entry(spec, entry)?;
             } else if name.starts_with("exlr8_dense_") {
+                // A zero-waste `*_live` twin (#321) validates as its exact form; its
+                // binding re-checks it against the exact program (`validate_live_twin`).
+                let exact = live_twin_exact_form(spec, entry)?;
+                let (spec, entry) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
                 // Companions (transforms, unpack, prefill GEMM, glue) by their op; the
                 // ABI-v1 linears and the embedding gather by name.
                 if super::native_dense_glue::op_of(entry)?.is_some() {

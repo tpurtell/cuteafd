@@ -431,6 +431,53 @@ pub struct Mxfp8A8<'a> {
     narrow: super::device_ops::F32Bf16Narrow<'a>,
     library: &'a crate::NativeLibrary,
     device: i32,
+    /// Zero-waste `{name}_live` twins of the linear and its quantizer, bound
+    /// only as a validated pair (#321); a bucketed launch never falls back.
+    live: Option<Mxfp8Live<'a>>,
+    missing_live: Vec<String>,
+}
+
+struct Mxfp8Live<'a> { linear: Program<'a>, quantizer: Program<'a> }
+
+/// Binds both `*_live` twins or reports the absent names. A present twin that is
+/// not the exact ABI plus a trailing `live_rows_ptr` fails the bind.
+fn bind_mxfp8_live<'a>(programs: &'a Programs<'a>, linear: &str, quantizer: &str)
+    -> Result<(Option<Mxfp8Live<'a>>, Vec<String>)> {
+    let mut missing = Vec::new();
+    let mut names = Vec::new();
+    for base in [linear, quantizer] {
+        let name = crate::live_program_name(base);
+        match programs.spec_optional(&name).map_err(|e| invalid(e.to_string()))? {
+            Some(twin) => {
+                let exact = programs.spec(base).map_err(|e| invalid(e.to_string()))?;
+                crate::validate_live_twin(exact, twin, &[]).map_err(|e| invalid(format!("{e:#}")))?;
+                names.push(name);
+            }
+            None => missing.push(name),
+        }
+    }
+    if !missing.is_empty() { return Ok((None, missing)); }
+    let bind = |name: &str| -> Result<Program<'a>> {
+        let spec = programs.spec(name).map_err(|e| invalid(e.to_string()))?;
+        let pointers = spec.pointers.iter().map(String::as_str).collect::<Vec<_>>();
+        programs.program(name, &pointers).map_err(|e| invalid(e.to_string()))
+    };
+    Ok((Some(Mxfp8Live { linear: bind(&names[0])?, quantizer: bind(&names[1])? }), missing))
+}
+
+/// A non-null, 4-byte aligned `*d_live_rows` outside every range the launch writes.
+fn validate_live_rows_ptr(live_rows_ptr: *const u32, writes: &[crate::CuteafdDeviceBuffer]) -> Result<()> {
+    let at = live_rows_ptr as usize;
+    if live_rows_ptr.is_null() || at % 4 != 0 || at.checked_add(4).is_none() {
+        return Err(invalid("MXFP8 live_rows_ptr must be a non-null 4-byte aligned device word"));
+    }
+    for write in writes {
+        let start = write.ptr as usize;
+        if start.checked_add(write.bytes).is_some_and(|end| at < end && start < at + 4) {
+            return Err(invalid("MXFP8 live_rows_ptr overlaps a written operand"));
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Mxfp8A8<'a> {
@@ -450,10 +497,70 @@ impl<'a> Mxfp8A8<'a> {
         }
         let library = programs.library();
         let device = library.cuda_get_device().map_err(|e| invalid(e.to_string()))?;
+        let (live, missing_live) = bind_mxfp8_live(programs, linear, quantizer)?;
         let linear = DenseLinear::bind(programs, linear)?;
         let quantizer = Companion::bind(programs, quantizer, expected).map_err(|e| invalid(e.to_string()))?;
         let narrow = library.f32_bf16_narrow().map_err(|e| invalid(e.to_string()))?;
-        Ok(Self { linear, quantizer, narrow, library, device })
+        Ok(Self { linear, quantizer, narrow, library, device, live, missing_live })
+    }
+
+    /// Whether both zero-waste twins (linear and quantizer) are bound.
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+
+    /// `*_live` program names a bucketed decode graph needs but the package lacks.
+    pub fn missing_live(&self) -> &[String] { &self.missing_live }
+
+    fn live(&self) -> Result<&Mxfp8Live<'a>> {
+        self.live.as_ref().ok_or_else(|| invalid(format!(
+            "bucketed MXFP8 decode requires the _live twins {:?}", self.missing_live)))
+    }
+
+    /// Zero-waste [`Self::quantize`]: `rows` is the graph bucket and selects the
+    /// record layout; `*live_rows_ptr` bounds the rows quantized on device.
+    pub fn quantize_live(&self, rows: u32, inputs: crate::CuteafdDeviceBuffer,
+        activation: crate::CuteafdDeviceBuffer, records: crate::CuteafdDeviceBuffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        let live = self.live()?;
+        validate_mxfp8_quantize(self.geometry(), rows, [inputs, activation, records], self.device)?;
+        validate_live_rows_ptr(live_rows_ptr, &[records])?;
+        if rows == 0 || rows > 4096 { return Err(invalid("MXFP8 live quantizer rows outside compiled capacity")); }
+        self.current_device()?;
+        // SAFETY: as `quantize`, plus a checked live word disjoint from the records
+        // it bounds; the owner keeps it valid through every graph replay.
+        unsafe { live.quantizer.launch(&[inputs.ptr, records.ptr, live_rows_ptr.cast_mut().cast()],
+            &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.linear.cta_limit)], stream) }
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Zero-waste [`Self::project`]: same bucket route and K order, padded rows skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_live(&self, rows: u32, inputs: crate::CuteafdDeviceBuffer,
+        payload: crate::CuteafdDeviceBuffer, scales: crate::CuteafdDeviceBuffer,
+        records: crate::CuteafdDeviceBuffer, output: crate::CuteafdDeviceBuffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        let live = self.live()?;
+        validate_mxfp8_project(self.geometry(), rows, [inputs, payload, scales, records, output], self.device)?;
+        validate_linear_launch(self.geometry(), [inputs.ptr, payload.ptr, scales.ptr, records.ptr, output.ptr],
+            records.bytes as u64, rows, 0)?;
+        validate_live_rows_ptr(live_rows_ptr, &[output])?;
+        self.current_device()?;
+        // SAFETY: as `project`, plus the checked live word the owner retains.
+        unsafe { live.linear.launch(&[inputs.ptr, payload.ptr, scales.ptr, records.ptr, output.ptr,
+            live_rows_ptr.cast_mut().cast()],
+            &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.linear.cta_limit)], stream) }
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Zero-waste [`Self::narrow`] (`cuteafd_load_narrow_f32_bf16_live`).
+    pub fn narrow_live(&self, rows: u32, source: crate::CuteafdDeviceBuffer,
+        destination: crate::CuteafdDeviceBuffer, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        validate_mxfp8_narrow(self.geometry(), rows, [source, destination], self.device)?;
+        validate_live_rows_ptr(live_rows_ptr, &[destination])?;
+        self.current_device()?;
+        let width = usize::try_from(self.geometry().output_features).map_err(|_| invalid("MXFP8 narrow width"))?;
+        // SAFETY: as `narrow`, plus the checked live word the owner retains.
+        unsafe { self.narrow.launch_live(source.ptr, destination.ptr, rows as usize, width, live_rows_ptr, stream) }
+            .map_err(|e| invalid(e.to_string()))
     }
 
     pub fn geometry(&self) -> DenseGeometry { self.linear.geometry() }
@@ -946,6 +1053,133 @@ mod tests {
         assert_eq!(fixture.events()?.matches('P').count(), 2);
         unsafe { library.cuda_stream_destroy(stream)?; }
         for buffer in &mut buffers { library.free_device_buffer(buffer)?; }
+        Ok(())
+    }
+
+    fn mxfp8_live_manifest(twins: &[&str]) -> serde_json::Value {
+        let scalars = json!([{"name":"rows","type":"int32"},
+            {"name":"rotation_id","type":"int32"},{"name":"cta_limit","type":"int32"}]);
+        let linear = json!({"name":"exlr8_dense_mxfp8_k128_n32_s1_a8","op":"dense_mxfp8",
+            "capacity_rows":4096,"scratch_bytes_at_capacity":{},"scalars":scalars,
+            "geometry":{"input_features":128,"output_features":32,"sharded_side":1,"encoding":"mxfp8",
+                "input_dtype":"bf16","rotation_count":1,"max_rows":4096,"abi_version":2},
+            "pointers":[{"name":"rotated_inputs","dtype":"int64","shape":"[1]","role":"in"},
+                {"name":"payload","dtype":"uint8","shape":"[4096]","role":"in"},
+                {"name":"scales","dtype":"uint8","shape":"[128]","role":"in"},
+                {"name":"records","dtype":"uint8","shape":"[record_bytes]","role":"in"},
+                {"name":"output","dtype":"float32","shape":"[rows,32]","role":"out"}]});
+        let quant = json!({"name":"exlr8_dense_quant_k128_bf16_a8","op":"dense_mxfp8_quant",
+            "capacity_rows":4096,"scratch_bytes_at_capacity":{},"scalars":scalars,
+            "geometry":{"input_features":128,"input_dtype":"bf16","rotation_count":1,"max_rows":4096,"abi_version":2},
+            "pointers":[{"name":"rotated_inputs","dtype":"int64","shape":"[1]","role":"in"},
+                {"name":"records","dtype":"uint8","shape":"[record_bytes]","role":"out"}]});
+        let mut programs = vec![linear.clone(), quant.clone()];
+        for base in [linear, quant] {
+            let name = format!("{}_live", base["name"].as_str().unwrap());
+            if !twins.contains(&name.as_str()) { continue; }
+            let mut twin = base.clone();
+            twin["name"] = json!(name);
+            twin["geometry"]["live_rows"] = json!(true);
+            twin["pointers"].as_array_mut().unwrap().push(
+                json!({"name":"live_rows_ptr","dtype":"int32","shape":"[1]","role":"in"}));
+            programs.push(twin);
+        }
+        json!({"programs": programs})
+    }
+
+    #[test]
+    fn mxfp8_binds_live_twins_as_a_validated_pair_and_never_falls_back() -> anyhow::Result<()> {
+        use crate::native_library_lifetime_fixture::Fixture;
+        const LINEAR: &str = "exlr8_dense_mxfp8_k128_n32_s1_a8";
+        const QUANT: &str = "exlr8_dense_quant_k128_bf16_a8";
+        const LINEAR_LIVE: &str = "exlr8_dense_mxfp8_k128_n32_s1_a8_live";
+        const QUANT_LIVE: &str = "exlr8_dense_quant_k128_bf16_a8_live";
+        let bind = |twins: &[&str], corrupt: Option<&str>, test: &dyn Fn(&Fixture, &crate::NativeLibrary,
+            anyhow::Result<Mxfp8A8<'_>>) -> anyhow::Result<()>| -> anyhow::Result<()> {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.immediate_copies(&library)?;
+            let mut manifest = mxfp8_live_manifest(twins);
+            if let Some(field) = corrupt {
+                let twin = manifest["programs"].as_array_mut().unwrap().iter_mut()
+                    .find(|p| p["name"] == LINEAR_LIVE).unwrap();
+                match field {
+                    "pointer" => { twin["pointers"].as_array_mut().unwrap().pop(); }
+                    _ => { twin["geometry"][field] = json!("prefill"); }
+                }
+            }
+            fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+            let path = fixture.directory().join("PROGRAMS.json");
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let programs = match library.programs()?.with_manifest(&path) {
+                Ok(programs) => programs,
+                Err(error) => return test(&fixture, &library, Err(error)),
+            };
+            test(&fixture, &library, Mxfp8A8::bind(&programs, LINEAR, QUANT).map_err(anyhow::Error::from))
+        };
+        // No twins, or only one: loads exact, reports both/the absent name, refuses live launches.
+        for (twins, missing) in [(&[][..], vec![LINEAR_LIVE, QUANT_LIVE]), (&[LINEAR_LIVE][..], vec![QUANT_LIVE]),
+            (&[QUANT_LIVE][..], vec![LINEAR_LIVE])] {
+            bind(twins, None, &|fixture, library, op| {
+                let op = op?;
+                assert!(!op.has_live());
+                assert_eq!(op.missing_live(), missing.as_slice());
+                let mut buffers = Vec::new();
+                for bytes in [8, 17 * 128 * 2, 2 * 4 * 528, 4096, 128, 17 * 32 * 4, 17 * 32 * 2, 16] {
+                    buffers.push(library.alloc_device_buffer(bytes, crate::memory_ledger::Tag::workspace("fixture/mxfp8"))?);
+                }
+                let views = buffers.iter().map(|b| crate::CuteafdDeviceBuffer { flags: 0, ..*b }).collect::<Vec<_>>();
+                let live = views[7].ptr.cast_const().cast::<u32>();
+                let stream = library.cuda_stream_create()?;
+                let err = op.quantize_live(17, views[0], views[1], views[2], live, stream).unwrap_err();
+                assert!(err.to_string().contains("_live twins"), "{err}");
+                let err = op.project_live(17, views[0], views[3], views[4], views[2], views[5], live, stream).unwrap_err();
+                assert!(err.to_string().contains("_live twins"), "{err}");
+                assert_eq!(fixture.events()?.matches('Q').count() + fixture.events()?.matches('P').count(), 0);
+                unsafe { library.cuda_stream_destroy(stream)?; }
+                for buffer in &mut buffers { library.free_device_buffer(buffer)?; }
+                Ok(())
+            })?;
+        }
+        // Both twins: bound, and the bucket launches dispatch the twins, not the exact programs.
+        bind(&[LINEAR_LIVE, QUANT_LIVE], None, &|fixture, library, op| {
+            let op = op?;
+            assert!(op.has_live() && op.missing_live().is_empty());
+            let mut buffers = Vec::new();
+            for bytes in [8, 17 * 128 * 2, 2 * 4 * 528, 4096, 128, 17 * 32 * 4, 17 * 32 * 2, 16] {
+                buffers.push(library.alloc_device_buffer(bytes, crate::memory_ledger::Tag::workspace("fixture/mxfp8"))?);
+            }
+            library.copy_h2d(buffers[0], &(buffers[1].ptr as u64).to_le_bytes())?;
+            let views = buffers.iter().map(|b| crate::CuteafdDeviceBuffer { flags: 0, ..*b }).collect::<Vec<_>>();
+            let ready = buffers[1].ptr as usize as u32;
+            for (index, event) in [(0, b'P'), (1, b'Q'), (2, b'p'), (3, b'q')] {
+                fixture.register_reply(library, index, ready, event)?;
+            }
+            let live = views[7].ptr.cast_const().cast::<u32>();
+            let stream = library.cuda_stream_create()?;
+            op.quantize_live(17, views[0], views[1], views[2], live, stream)?;
+            op.project_live(17, views[0], views[3], views[4], views[2], views[5], live, stream)?;
+            let events = fixture.events()?;
+            assert_eq!((events.matches('q').count(), events.matches('p').count()), (1, 1), "{events}");
+            assert_eq!((events.matches('Q').count(), events.matches('P').count()), (0, 0), "{events}");
+            // The live word must be aligned and outside every written operand.
+            let misaligned = live.cast::<u8>().wrapping_add(2).cast::<u32>();
+            assert!(op.quantize_live(17, views[0], views[1], views[2], misaligned, stream).is_err());
+            assert!(op.quantize_live(17, views[0], views[1], views[2], std::ptr::null(), stream).is_err());
+            let inside = views[5].ptr.cast_const().cast::<u32>();
+            assert!(op.project_live(17, views[0], views[3], views[4], views[2], views[5], inside, stream).is_err());
+            unsafe { library.cuda_stream_destroy(stream)?; }
+            for buffer in &mut buffers { library.free_device_buffer(buffer)?; }
+            Ok(())
+        })?;
+        // A twin that is not the exact ABI plus a trailing live_rows_ptr fails the bind.
+        for (field, needle) in [("pointer", "live_rows_ptr"), ("route", "geometry route")] {
+            bind(&[LINEAR_LIVE, QUANT_LIVE], Some(field), &|_, _, op| {
+                let err = op.err().expect("a malformed twin fails closed");
+                assert!(format!("{err:#}").contains(needle), "{field}: {err:#}");
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
