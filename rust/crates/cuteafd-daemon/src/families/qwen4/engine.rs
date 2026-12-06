@@ -757,12 +757,6 @@ struct Workspace<'a> {
 #[derive(Clone, Copy)]
 struct WorkspacePle { fp8: bool, row_bytes: usize }
 
-struct WorkspaceLimits {
-    device: Cell<u64>,
-    device_reserve: u64,
-    pinned: u64,
-}
-
 struct WorkspaceFactory<'a, 'b> {
     library: &'a NativeLibrary,
     programs: &'b Programs<'a>,
@@ -778,7 +772,6 @@ struct WorkspaceFactory<'a, 'b> {
     mtp: bool,
     single_owner: bool,
     bf16_lead_head: bool,
-    limits: Option<&'b WorkspaceLimits>,
 }
 
 impl<'a> WorkspaceFactory<'a, '_> {
@@ -792,13 +785,6 @@ impl<'a> WorkspaceFactory<'a, '_> {
 
     fn alloc_tagged(&self, bytes: usize, tag: Tag) -> Result<Dev<'a>> {
         let bytes = bytes.max(256);
-        if let Some(limit) = self.limits {
-            let (free, _) = self.library.cuda_memory_info()?;
-            ensure!((free as u64).saturating_sub(limit.device_reserve) >= bytes as u64,
-                "workspace diagnostic would cross the admitted device reserve");
-            limit.device.set(limit.device.get().checked_sub(bytes as u64)
-                .context("workspace diagnostic exceeds its exact device budget")?);
-        }
         Ok(Rc::new(Allocation::new(Device { library: self.library, id: self.library.cuda_get_device()? }, bytes, tag)?))
     }
 
@@ -846,21 +832,6 @@ impl<'a> WorkspaceFactory<'a, '_> {
                 units, self.has_sparks, self.mtp,
                 self.ple.is_none(), logit_rows, self.single_owner)?
         };
-        if let Some(limit) = self.limits {
-            // Identity-id upload uses the actual reusable sync-H2D window.
-            // Include a potential new window in the bound; its allocated bytes
-            // and lifetime are measured from the ledger, not this expression.
-            let copy = if self.ple.is_some() {
-                t.checked_mul(self.cfg.ple_rows()).and_then(|n| n.checked_mul(8))
-                    .context("Qwen PLE identity-id upload overflow")?
-                    .min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES)
-            } else { 0 };
-            let window = self.library.sync_h2d_staging_buffer()?.map_or(0, |b| b.bytes);
-            let new_window = if copy > window { copy as u64 } else { 0 };
-            ensure!(host.staging.checked_add(host.logits).and_then(|n| n.checked_add(new_window))
-                .context("Qwen workspace pinned size overflow")? <= limit.pinned,
-                "workspace diagnostic exceeds its pinned budget");
-        }
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
         Ok(Workspace {
@@ -938,225 +909,6 @@ impl<'a> WorkspaceFactory<'a, '_> {
             _head_workspace: head_workspace,
         })
     }
-}
-
-/// Byte census from the actual retained device buffers, not a planner formula.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-pub(super) struct WorkspacePlanes {
-    router_topk_and_sampler: u64,
-    activation_and_auxiliary: u64,
-    program_scratch: u64,
-    index_topk_scratch: u64,
-    record_page_map: u64,
-    pool_page_map: u64,
-}
-
-impl WorkspacePlanes {
-    /// Names and bytes from the exact solved allocation ledger, not a formula
-    /// or a numeric witness. The probe compares each actual owner separately.
-    pub(super) fn from_plan(plan: &cuteafd_loader::placement::planner::ResolvedPlan, slot: &str) -> Result<Self> {
-        use cuteafd_loader::placement::planner::Location;
-        let owner = |name: &str| -> Result<u64> {
-            let id = format!("qwen4moe.rtx0.{slot}.{name}");
-            let mut matching = plan.facts.allocations.iter().filter(|a| a.id == id
-                && a.location == Location::coordinator(0) && a.view.is_none()
-                && a.category == cuteafd_core::memory_layout::Category::Workspace);
-            let allocation = matching.next().with_context(|| format!("missing diagnostic owner {id}"))?;
-            ensure!(matching.next().is_none() && allocation.bytes > 0, "invalid diagnostic owner {id}");
-            Ok(allocation.bytes)
-        };
-        let planes = Self {
-            router_topk_and_sampler: owner("router-topk-and-sampler")?,
-            activation_and_auxiliary: owner("activation-and-auxiliary-planes")?,
-            program_scratch: owner("program-scratch")?,
-            index_topk_scratch: owner("index-topk-scratch")?,
-            record_page_map: owner("record-page-map")?,
-            pool_page_map: owner("pool-page-map")?,
-        };
-        planes.checked_total()?;
-        Ok(planes)
-    }
-    fn checked_total(&self) -> Result<u64> {
-        [self.router_topk_and_sampler, self.activation_and_auxiliary, self.program_scratch,
-            self.index_topk_scratch, self.record_page_map, self.pool_page_map].into_iter()
-            .try_fold(0u64, |sum, bytes| sum.checked_add(bytes).context("workspace plane overflow"))
-    }
-
-}
-
-impl Workspace<'_> {
-    fn measured_planes(&self) -> WorkspacePlanes {
-        let sum = |planes: &[&Dev<'_>]| planes.iter().map(|p| p.buffer.bytes as u64).sum::<u64>();
-        WorkspacePlanes {
-            router_topk_and_sampler: sum(&[&self.logits, &self.router_logits, &self.route_ids,
-                &self.route_weights, &self.wire, &self.hidden_rows, &self.argmax, &self.ids,
-                &self.select, &self._head_workspace]),
-            activation_and_auxiliary: sum(&[&self.streams[0], &self.streams[1], &self.inject, &self.x,
-                &self.delta, &self.shared, &self.routed, &self.positions, &self.rope_positions,
-                &self.block_rope_positions, &self.kv_slots, &self.slots, &self.seq_first,
-                &self.pool_slots, &self.cache_lengths, &self.ple_ids, &self.query, &self.gate,
-                &self.index_q, &self.attn, &self.blocks, &self.indices, &self.lengths])
-                + self.local_seq_first.as_ref().map_or(0, |p| sum(&[p]))
-                + self.ple_rows.as_ref().map_or(0, |(rows, ids)| sum(&[rows, ids]))
-                + self.terminal_streams.as_ref().map_or(0, |p| sum(&[p])),
-            program_scratch: sum(&[&self.scratch]),
-            index_topk_scratch: sum(&[&self.topk_scratch]),
-            record_page_map: sum(&[&self.page_table]),
-            pool_page_map: sum(&[&self.pool_table]),
-        }
-    }
-}
-
-pub(super) struct WorkspaceProbeBounds {
-    prefill: WorkspacePlanes,
-    decode: WorkspacePlanes,
-    device_reserve: u64,
-    host_reserve: u64,
-}
-impl WorkspaceProbeBounds {
-    pub(super) fn from_plan(plan: &cuteafd_loader::placement::planner::ResolvedPlan,
-        device_reserve: u64, host_reserve: u64) -> Result<Self> {
-        use cuteafd_loader::placement::planner::Location;
-        let prefill = WorkspacePlanes::from_plan(plan, "prefill")?;
-        let decode = WorkspacePlanes::from_plan(plan, "decode")?;
-        let planned = plan.facts.allocations.iter().filter(|a|
-            a.location == Location::coordinator(0) && a.view.is_none()
-            && a.category == cuteafd_core::memory_layout::Category::Workspace
-            && a.id.starts_with("qwen4moe.rtx0."))
-            .try_fold(0u64, |sum, a| sum.checked_add(a.bytes).context("workspace rank bound overflow"))?;
-        ensure!(prefill.checked_total()?.checked_add(decode.checked_total()?) == Some(planned),
-            "unprobed rank workspace owners remain in the diagnostic plan");
-        Ok(Self { prefill, decode, device_reserve, host_reserve })
-    }
-}
-
-/// A candidate can only originate from an actual isolated probe that reconciles
-/// all retained planes, observed memory boundaries and tracked cleanup.
-pub(super) struct WorkspaceProbeObservation {
-    report: serde_json::Value,
-    slot_peak: Option<u64>,
-    final_probe_sample: super::moe_measurement::DeviceObservation,
-}
-impl WorkspaceProbeObservation {
-    pub(super) fn report(&self) -> &serde_json::Value { &self.report }
-    pub(super) fn slot_peak_for(&self, sample: &super::moe_measurement::DeviceObservation) -> Option<u64> {
-        if self.final_probe_sample.cleanup_reconciles(sample) { self.slot_peak } else { None }
-    }
-}
-
-/// This diagnostic constructs precisely the first supported serving geometry,
-/// without allocating weights, KV, PLE's mapped pipeline or any model state.
-/// Retain both slots simultaneously; no request, no graph capture, no Ready.
-pub(super) fn probe_local_moe_workspaces<'a>(
-    device: Device<'a>, programs: &Programs<'a>, cfg: &Qwen4Config,
-    pool_tokens: usize, bounds: WorkspaceProbeBounds,
-) -> Result<WorkspaceProbeObservation> {
-    use cuteafd_ffi::memory_ledger::AllocationAudit;
-    ensure!(cfg.architecture == Qwen4Architecture::Moe && pool_tokens > 0
-        && pool_tokens % UNIT_ROWS == 0 && cfg.ple_layers.len() == 1
-        && cfg.ple_rows() > 0 && cfg.ple_dim % cfg.ple_rows() == 0,
-        "unsupported diagnostic workspace geometry");
-    let pages = pool_tokens / PAGE_ROWS;
-    device.run(|| {
-        let library = device.library;
-        let _scope = cuteafd_ffi::memory_ledger::owner("qwen4/moe-workspace-observation");
-        library.cuda_device_synchronize()?;
-        // Preweight diagnostics must not grow/replace/free an existing owner's
-        // H2D backing. On any early return, release only the window created
-        // within this probe (the upload itself is blocking).
-        ensure!(library.sync_h2d_staging_buffer()?.is_none(),
-            "workspace diagnostic requires no pre-existing synchronous H2D staging window");
-        struct ProbeWindow<'a>(&'a NativeLibrary);
-        impl Drop for ProbeWindow<'_> {
-            fn drop(&mut self) {
-                if let Err(error) = self.0.release_sync_h2d_staging() {
-                    tracing::error!(%error, "workspace diagnostic synchronous H2D cleanup failed");
-                }
-            }
-        }
-        let cleanup = ProbeWindow(library);
-        let before = super::moe_measurement::sample_device(device)?;
-        let physical_trace = cuteafd_ffi::memory_ledger::physical_observation::Scope::begin("workspace")?;
-        let audit = AllocationAudit::begin();
-        let create = |decode: bool, device_limit| {
-            let rows = if decode { 64 } else { 128 };
-            let (free, _) = library.cuda_memory_info()?;
-            ensure!((free as u64).saturating_sub(bounds.device_reserve) >= device_limit,
-                "workspace diagnostic would cross the admitted device reserve");
-            let (_, host_free) = cuteafd_ffi::host_memory()?;
-            let limits = WorkspaceLimits {
-                device: Cell::new(device_limit),
-                device_reserve: bounds.device_reserve,
-                pinned: host_free.saturating_sub(bounds.host_reserve),
-            };
-            // The original MoE checkpoint source checker requires a BF16 head
-            // and E4M3 PLE. These are the same views used in model startup.
-            WorkspaceFactory {
-                library, programs, cfg, pages, pool_pages: pages / UNIT_PAGES,
-                prefill_rows: 128, decode_rows: 64,
-                kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
-                ple: Some(WorkspacePle { fp8: true, row_bytes: cfg.ple_dim / cfg.ple_rows() }),
-                unit_prefill: false, has_sparks: false, mtp: false, single_owner: true,
-                bf16_lead_head: true, limits: Some(&limits),
-            }.create(rows, decode, if decode { rows } else { 1 }, rows, 0, 0)
-        };
-        let prefill = create(false, bounds.prefill.checked_total()?)?;
-        library.cuda_device_synchronize()?;
-        let (prefill_event, prefill_live) = audit.checkpoint_allocations();
-        let prefill_sample = super::moe_measurement::sample_device(device)?;
-        let prefill_physical_position = physical_trace.position()?;
-        let prefill_planes = prefill.measured_planes();
-        let decode = create(true, bounds.decode.checked_total()?)?;
-        library.cuda_device_synchronize()?;
-        let (both_event, both_live) = audit.checkpoint_allocations();
-        let both_sample = super::moe_measurement::sample_device(device)?;
-        let both_physical_position = physical_trace.position()?;
-        let decode_planes = decode.measured_planes();
-        // Same retained lifetimes as startup. The shared destructors release
-        // the streams/events, native head, pinned storage and device planes.
-        drop(decode);
-        drop(prefill);
-        library.cuda_device_synchronize()?;
-        let released_sync_staging_bytes = library.release_sync_h2d_staging()?;
-        drop(cleanup);
-        let physical_trace = physical_trace.finish()?;
-        let history = audit.finish();
-        let after = super::moe_measurement::sample_device(device)?;
-        let ledger = super::moe_measurement::workspace_history(
-            history, (prefill_event, &prefill_live), (both_event, &both_live),
-            device.id, prefill_planes.checked_total()?, decode_planes.checked_total()?)?;
-        let (free, _) = library.cuda_memory_info()?;
-        ensure!(free as u64 >= bounds.device_reserve,
-            "workspace diagnostic crossed the admitted device reserve");
-        let per_plane_exact = prefill_planes == bounds.prefill && decode_planes == bounds.decode;
-        let retained_bytes = prefill_planes.checked_total()?.checked_add(decode_planes.checked_total()?)
-            .context("workspace combined owner overflow")?;
-        let sampled_exact = before.reconciles_retained(&prefill_sample, prefill_planes.checked_total()?)
-            && before.reconciles_retained(&both_sample, retained_bytes)
-            && before.cleanup_reconciles(&after);
-        // A driver residual at any sampled boundary is not attributable to
-        // these named buffers. A tracked temporary peak above the admitted
-        // planes also cannot be represented by the current slot contract.
-        let tracked_exact = ledger.device_peak == retained_bytes && retained_bytes > 0 && ledger.expected_spaces_only;
-        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact && physical_trace.complete_samples()).then_some(ledger.device_peak);
-        let report = serde_json::json!({
-            "namespace": "actual shared step workspace owner allocations only",
-            "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,
-            "before": before, "prefill_retained": prefill_sample,
-            "prefill_planes": prefill_planes, "both_retained": both_sample,
-            "decode_planes": decode_planes,
-            "planned_device_planes": {"prefill": bounds.prefill, "decode": bounds.decode},
-            "raw_free_restored": before.raw_free_bytes == after.raw_free_bytes,
-            "after": after, "tracked_ledger": ledger.report,
-            "physical_interval_positions": {"prefill_retained":prefill_physical_position,"both_retained":both_physical_position},
-            "physical_intervals": physical_trace,
-            "physical_transient_peak_bytes": null,
-            "released_sync_staging_bytes": released_sync_staging_bytes,
-            "per_plane_exact": per_plane_exact, "sampled_device_boundaries_exact": sampled_exact,
-            "tracked_peak_exact": tracked_exact, "slot_schedule_candidate_peak_bytes": slot_peak,
-        });
-        Ok(WorkspaceProbeObservation { report, slot_peak, final_probe_sample: after })
-    })
 }
 
 /// Address pair for a sequence's contiguous metadata. The caller borrows its
@@ -2350,7 +2102,6 @@ impl<'a> Qwen4Engine<'a> {
             unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
             mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
             bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
-            limits: None,
         }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
 
@@ -5205,8 +4956,8 @@ mod owner_state_tests {
             .split_once("    pub(crate) fn has_sparks(").unwrap().0;
         assert!(install.contains("matches!(mtp, MtpExperts::Tp2(_))"));
         assert!(install.contains("layers == [self.cfg.layers]"));
-        // Serving dispatches through QwenMoe before allocation: shared local
-        // sampled-budget solve or strict full receipt gate outside that scope.
+        // Serving dispatches through one shared QwenMoe admission over live samples before
+        // allocation, after per-rank code checks; no receipt or diagnostic path remains.
         let mod_src = include_str!("mod.rs");
         let media = mod_src.split_once("    pub(super) fn with_engine_media<T>").unwrap().1
             .split_once("let requested =").unwrap().0;
@@ -5214,27 +4965,22 @@ mod owner_state_tests {
         assert!(media.contains("self.with_moe_engine_media("));
         let moe_start = mod_src.split_once("    fn with_moe_engine_media<T>").unwrap().1
             .split_once("    fn local_mtp_experts<").unwrap().0;
-        assert!(moe_start.contains("QwenMoe::with_receipts("));
-        assert!(moe_start.contains("PhysicalReceipts::unmeasured()"));
-        assert!(moe_start.contains("load_moe_physical_receipts("));
-        assert!(moe_start.contains("SparkPreweight::probe("));
-        let admit = moe_start.find(".admit()?.into_admission()").expect("nonlocal/optional MoE startup must enforce complete physical admission");
-        let shared = moe_start.find("QwenMoe::shared_local_admission(").expect("local MoE must use shared sampled-budget solve");
-        assert!(moe_start.find("if shared_local {").unwrap() < shared && shared < admit);
-        assert!(moe_start.find("validate_binding(&plan.shape").unwrap() < shared);
-        let diagnostic = moe_start.split_once("if let Some(path) = args.qwen4_moe_preweight_observation.as_deref()")
-            .expect("explicit observation path must guard diagnostic startup").1
-            .split_once("let receipts = match").expect("normal receipt admission must follow diagnostic").0;
-        let exit = "return Err(moe_measurement::diagnostic_completed());";
-        let diagnostic_exit = diagnostic.find(exit).expect("explicit diagnostic must exit before normal startup");
-        assert!(diagnostic.find("write_preweight_observation(").expect("missing diagnostic observation producer") < diagnostic_exit);
-        let terminal = format!("{exit}\n        }}");
-        assert!(diagnostic.trim_end().ends_with(terminal.as_str()),
-            "diagnostic's last statement must return, never fall through to normal allocation");
-        assert!(moe_start.find("validate_external_receipt(").expect("external receipt must validate session") < shared);
+        let preweight = moe_start.find("SparkPreweight::probe(").expect("Spark budgets come from live samples");
+        let per_rank = moe_start.find("for (rank, device) in devices.iter().enumerate() {")
+            .expect("every RTX rank checks its own code");
+        let rank_code = &moe_start[per_rank..];
+        assert!(rank_code.contains("model.selected_programs(&plan.shape, &expert_programs, &core_programs, rank)"));
+        assert!(rank_code.contains("programs[rank].contains(name)"));
+        assert!(rank_code.contains("pending_code(&self.library, device.id, rank,"));
+        assert_eq!(moe_start.matches("QwenMoe::new(").count(), 1);
+        let admit = moe_start.find("recipe.admit()?").expect("one shared live-sample admission");
+        assert!(preweight < admit && per_rank < admit);
+        for retired in ["with_receipts", "PhysicalReceipts", "shared_local", "qwen4_moe_preweight_observation",
+            "moe_measurement", "load_observation", "into_admission"] {
+            assert!(!mod_src.contains(retired), "retired Qwen4 MoE receipt path {retired} is back");
+        }
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
             < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));
-        assert!(moe_start.contains(".admit()?.into_admission()"));
     }
 }

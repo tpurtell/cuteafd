@@ -115,13 +115,13 @@ pub fn qwen4_moe_working_set(_key: QwenGraphShapeKey, _rank: usize)
     None
 }
 
-/// Fail-closed working-set resolver for `qwen4_moe`. Live `qwen4_moe` decode graphs
-/// must supply admitted `GraphWorkingSetReceipt` reserves from `QwenMoe` until
-/// calibrated working sets are checked into `qwen4_moe_working_set`.
+/// Fail-closed working-set resolver for `qwen4_moe`. `QwenMoe` refuses decode graphs
+/// with a typed `Refusal::Unqualified` until calibrated working sets are checked into
+/// `qwen4_moe_working_set`.
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
     -> Result<crate::placement::graph_reserve::Resolved, String> {
     let measured = qwen4_moe_working_set(key, rank).ok_or_else(|| {
-        format!("Qwen4 MoE {key:?} rank {rank} graph working set is uncalibrated; requires admitted QwenMoe GraphWorkingSetReceipt")
+        format!("Qwen4 MoE {key:?} rank {rank} graph working set is uncalibrated (GRAPH_TRACE census pending)")
     })?;
     crate::placement::graph_reserve::current_working_set(rank, measured)
         .map_err(|error| error.to_string())
@@ -376,6 +376,36 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
     };
     qwen_workspace_bytes(cfg, unit, false, logit_rows, 0, mapped, scratch, topk)
         - slot_bytes(unit) + slot_bytes(shape.slot_rows()) + terminal_rows * 4 * h * 2
+}
+
+/// Each physical request of the step workspace one Qwen4 MoE slot allocates
+/// (`engine.rs` `WorkspaceFactory::create`), summing exactly to the planes
+/// `qwen_workspace_bytes` (single-wave decode or prefill) or
+/// `qwen_unit_workspace_bytes` (multi-wave or terminal-retaining unit prefill) prices.
+/// A unit slot sizes its slot-owned planes (the two hyper-connection streams, the
+/// injection row, `x`, `delta`, `shared` and the per-slot PLE gather ring) at
+/// `unit_rows * waves`; `terminal_rows` adds the retained MTP terminal streams.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen_step_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64,
+    decode: bool, terminal_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> QwenWorkspaceRequests {
+    let a = |bytes: u64| bytes.max(256);
+    let h = cfg.hidden as u64;
+    let mut requests = qwen_workspace_requests(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped,
+        scratch, topk);
+    if !decode && (waves > 1 || terminal_rows > 0) {
+        let span = super::PrefillShape { unit_rows: rows, waves }.slot_rows();
+        for (index, bytes) in [(0, span * 4 * h * 2), (1, span * 4 * h * 2), (2, span * 4 * 2),
+            (3, span * h * 2), (4, span * h * 2), (5, span * h * 2)] {
+            requests.activation[index] = a(bytes);
+        }
+        if let Some(width) = mapped {
+            *requests.activation.last_mut().expect("mapped PLE ring request") = a(span * cfg.ple_rows() as u64 * width);
+        }
+    }
+    if terminal_rows > 0 {
+        requests.activation.push(terminal_rows * 4 * h * 2);
+    }
+    requests
 }
 
 /// The largest scratch among the programs one Qwen step launches at `cap`

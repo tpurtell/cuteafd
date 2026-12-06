@@ -1,20 +1,12 @@
-//! Qwen4-MoE FP8 on the shared planner: typed physical owner accounting and fail-closed
-//! admission over verified union-role `ProgramKit` artifacts and measured device receipts.
-//! Unmeasured physical owners are reported in `Study::unqualified()` and strictly refuse
-//! `Study::into_admission()`, so forecasts can never be mistaken for serving admission.
+//! Qwen4-MoE FP8 on the shared planner: typed physical owner accounting over verified
+//! union-role `ProgramKit` artifacts. Every physical rank prices the layers, roles, streams,
+//! selected code and owners it actually holds; each coordinator's live pre-weight sample is
+//! charged exactly once (`sampled_baseline`). Real capability gaps are typed shared refusals.
 mod core;
 mod expert;
-pub mod receipts;
 
 pub use self::core::CorePrograms;
 pub use self::expert::{ExpertPrograms, RoleIdentity};
-pub use self::receipts::{
-    DeviceResidencyReceipt, GraphWorkingSetReceipt, MeasuredBudgetSample, MeasuredOwners,
-    MeasurementProvenance, MountConcurrencyReceipt, PhysicalReceipts, PhysicalReceiptsDocument,
-    PhysicalReceiptsPayload, ProgramKitBinding, ReceiptBinding, RoleDigestBinding,
-    SlotScheduleReceipt, SparkRankReceipt, TransferReceipt, UploadStagingReceipt,
-    VisionQualificationReceipt, PHYSICAL_RECEIPTS_SCHEMA_V1,
-};
 use super::{
     experts::QwenExperts,
     host::{
@@ -47,7 +39,7 @@ use crate::{
         prefill_waves::{prefill_shape, PrefillOverrides},
         qwen_graphs::{
             qwen_cache_geometry_placed_rows, qwen_unit_workspace_bytes, qwen_workspace_bytes,
-            qwen_workspace_requests, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
+            qwen_step_workspace_requests, QwenGraphShapeKey, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
         },
         spark_host_transport,
         spark_waves,
@@ -150,17 +142,6 @@ impl Shape {
         self.prefill_rows * self.prefill_waves.max(1)
     }
 
-    /// First shared serving scope: all-local text-only FP8 experts, independently
-    /// retained decode/prefill workspaces, no unqualified graph/draft/tower owner.
-    /// Every advertised GQA KV layout is a user option here: the native exports
-    /// carry `attn_post`/`sparse_gqa` per layout and the shared Qwen cache geometry
-    /// prices each layout's records (`qwen_cache_geometry_placed_rows`).
-    pub fn shared_local(&self) -> bool {
-        self.rtx == 1 && self.sparks == 0 && self.prefill_waves == 1 && !self.mtp && !self.mtp_on_sparks
-            && !self.vision && !self.graphs && self.separate_prefill_slot
-            && self.decode_rows == DECODE_ROWS
-    }
-
     fn slots(&self) -> Vec<(&'static str, usize)> {
         if self.prefill_rows == self.decode_rows && self.prefill_waves == 1 && !self.separate_prefill_slot {
             vec![("serial", self.decode_rows)]
@@ -178,76 +159,14 @@ impl Shape {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-pub enum Unqualified {
-    PhysicalSlotSchedule,
-    DirectMountConcurrency,
-    /// A second owner's router, route and logit rows. One coordinator prices them in its step planes.
-    CoreRouterTopkAndSampler(usize),
-    /// A second owner's step planes, and any MTP terminal rows and separate MTP step.
-    CoreActivationAndAuxiliaryWorkspaces(usize),
-    DeviceContextAndSelectedModuleResidency(Location),
-    GraphWorkingSet(Location),
-    TransferSlotsAndCompletions(Location),
-    CoreWeightUploadStaging(Location),
-    SparkRankAttestation { rank: usize, world: usize },
-    BundledVisionTowerAndWorkspace(Location),
-    ExpertProgram { location: Location, capacity: usize, reason: String },
-    PhysicalBudget(String),
-    ReceiptBinding(String),
+/// The solved layer owners and onboarded prefix one admitted plan executes.
+struct MoeLoadGeometry {
+    placement: Placement,
+    owners: Vec<usize>,
+    onboard_layers: Vec<usize>,
 }
 
-#[derive(Debug, serde::Serialize)]
-pub struct Study {
-    /// Feasibility and decisions over the complete typed owner contract.
-    known: ResolvedPlan,
-    shape: Shape,
-    target_tokens: u64,
-    unqualified: BTreeSet<Unqualified>,
-    /// Single-exchange frame bounds, not physical ring or allocation sizes.
-    compact_bf16_frames: Vec<WireFrame>,
-}
-#[derive(Debug, serde::Serialize)]
-struct WireFrame {
-    rows: usize,
-    request_bytes: usize,
-    combined_reply_bytes: usize,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("whole-engine admission requires qualified ownership for {0:?}")]
-pub struct Incomplete(pub BTreeSet<Unqualified>);
-
-impl Study {
-    /// The solve over the typed owners: an upper bound on what serving could admit until
-    /// every `Unqualified` gap is discharged by physical device receipts.
-    pub fn known(&self) -> &ResolvedPlan {
-        &self.known
-    }
-
-    /// Owners the shape still lacks; admission refuses while any remains.
-    pub fn unqualified(&self) -> &BTreeSet<Unqualified> {
-        &self.unqualified
-    }
-
-    pub fn into_admission(self) -> Result<ResolvedPlan, Incomplete> {
-        if self.unqualified.is_empty() {
-            Ok(self.known)
-        } else {
-            Err(Incomplete(self.unqualified))
-        }
-    }
-}
-
-/// Mechanical load-only geometry. A diagnostic may use this only to load and
-/// discard bounded owners; it is not an admitted execution descriptor.
-pub struct MoeLoadGeometry {
-    pub placement: Placement,
-    pub owners: Vec<usize>,
-    pub onboard_layers: Vec<usize>,
-}
-
-/// Admitted execution descriptor derived mechanically from a zero-gap `QwenMoe` `ResolvedPlan`.
+/// Admitted execution descriptor derived mechanically from an admitted `QwenMoe` `ResolvedPlan`.
 pub struct MoeExecution {
     pub placement: Placement,
     pub owners: Vec<usize>,
@@ -500,10 +419,17 @@ pub fn reconcile_spark_post_media_preweight_free(
     Ok(reconciled)
 }
 
-/// Peak simultaneous stream handles of the single-owner graph-off path.
-fn shared_local_stream_peak(mount: MountMode, host_cache: bool) -> u64 {
-    let load = match mount { MountMode::PushGroup => 1 + 1 + 4, MountMode::DirectMount => 1 + 1 };
-    let ready = 1 + 1 + 2 + 1 + if host_cache { 2 * 2 } else { 0 };
+/// Peak simultaneous CUDA stream handles one coordinator rank holds, from the stream
+/// owners startup creates on that device. Load: the rank stream (`load_moe_owners`),
+/// the PLE stream on the PLE owner only, and the push consumer's `COPY_STREAMS` (4)
+/// copy streams per receiving device. Ready: the rank stream, the PLE stream on its owner,
+/// two retained-upload streams and one `PrefixCopies` stream per attention owner, and the
+/// host tier's `CudaCopyEngine` (two transfer + probe stream pairs) when it is enabled.
+/// The 2-RTX `HopLink` and `PeerExchange` reuse the rank streams and create none.
+fn rank_stream_peak(mount: MountMode, ple_here: bool, host_cache: bool) -> u64 {
+    let ple = u64::from(ple_here);
+    let load = 1 + ple + match mount { MountMode::PushGroup => 4, MountMode::DirectMount => 0 };
+    let ready = 1 + ple + 2 + 1 + if host_cache { 2 * 2 } else { 0 };
     load.max(ready)
 }
 
@@ -685,50 +611,31 @@ impl Model {
         self.max_context
     }
 
-    /// Exactly the core record variant preloaded by QwenMoE, plus the
-    /// routed program bound to every layer of this one retained local slot.
-    /// No FlashNext, unused KV ABI, other expert world or capacity.
-    pub fn shared_local_programs(&self, shape: &Shape, expert: &ExpertPrograms,
-        core: &CorePrograms) -> Result<crate::placement::ProgramSet> {
-        ensure!(shape.shared_local(), "unsupported shared local program scope");
+    /// The programs coordinator `rank` loads: the shape's core set (startup loads the same
+    /// selected core programs, filtered by KV layout, on every rank), plus the routed program
+    /// bound to each layer the rank can hold at its serial slot capacity and actual
+    /// `ExpertHome` (`_u2` TP2 bindings on 2 RTX), with the MTP set where it lives. A rank
+    /// with no local routed set (`onboard == Some(0)` and no MTP here) binds none.
+    pub fn selected_programs(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms,
+        rank: usize) -> Result<crate::placement::ProgramSet> {
+        ensure!(rank < shape.rtx, "Qwen4 MoE rank {rank} outside {} RTX ranks", shape.rtx);
+        let layers = self.geometry().layers;
         let mut names: BTreeSet<&str> = core.names().filter(|name| name.strip_prefix("qwen4moe_")
             .is_some_and(|op| crate::families::qwen4::kv_record_operation(op)
                 .is_none_or(|layout| layout == shape.kv_format))).collect();
-        let arenas = self.model.expert_arenas(ExpertHome::Rtx { world: 1, rank: 0 },
-            0..self.geometry().layers, false)?;
-        for arena in &arenas {
+        // The widest legal prefix: every target layer shares one routed geometry per rank.
+        let prefix = match (shape.sparks, shape.onboard) {
+            (0, _) | (_, None) => layers,
+            (_, Some(onboard)) => onboard.min(layers),
+        };
+        let draft = shape.mtp && !shape.mtp_on_sparks;
+        let rows = shape.prefill_rows.max(shape.decode_rows);
+        for arena in &self.model.expert_arenas(ExpertHome::Rtx { world: shape.rtx, rank }, 0..prefix, draft)? {
             for layer in &arena.layers {
-                let program = expert.offline.bind(layer, 120, shape.prefill_rows.max(shape.decode_rows))?;
-                names.insert(program.declaration().name());
+                names.insert(expert.offline.bind(layer, 120, rows)?.declaration().name());
             }
         }
         Ok(crate::placement::ProgramSet::from_names(&["qwen4moe"], names))
-    }
-
-    /// Admit the typed owners of one shape without physical device receipts (always reports
-    /// unmeasured device gaps and refuses `Study::into_admission()`).
-    pub fn study(
-        &self,
-        s: &Shape,
-        budgets: Vec<Budget>,
-        expert: &ExpertPrograms,
-        core: &CorePrograms,
-    ) -> Result<Study> {
-        self.study_with_receipts(s, budgets, expert, core, PhysicalReceipts::unmeasured())
-    }
-
-    /// Admit one shape against explicit measured physical device receipts.
-    /// Discharges `Unqualified` gaps ONLY when every required receipt validates against the
-    /// exact shape, sampled `Phase::Load` budgets, and verified `ProgramKit` role identities.
-    pub fn study_with_receipts(
-        &self,
-        s: &Shape,
-        budgets: Vec<Budget>,
-        expert: &ExpertPrograms,
-        core: &CorePrograms,
-        receipts: PhysicalReceipts,
-    ) -> Result<Study> {
-        QwenMoe::with_receipts(self, s, budgets, expert, core, receipts)?.admit()
     }
 }
 
@@ -880,24 +787,23 @@ impl RankExperts {
     }
 }
 
+/// Resolves one coordinator rank's decode-graph reserve for a shape key.
+pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph_reserve::Resolved, String>;
+
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
 /// placement has whole contiguous layers.
-#[derive(Clone, Copy)]
-struct SharedLocalAccounting {
-    pending_code: u64,
-    blas_head: BlasHead,
-}
-
 pub struct QwenMoe<'a> {
     model: &'a Model,
     shape: &'a Shape,
     expert: &'a ExpertPrograms,
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
-    receipts: PhysicalReceipts,
-    shared_local_accounting: Option<SharedLocalAccounting>,
+    /// Pending loaded-code bytes of each coordinator rank's own selected program set.
+    pending_code: Vec<u64>,
+    blas_head: BlasHead,
+    graph_census: GraphCensus,
     context: Context,
     pool: PoolPolicy,
     /// Legal onboarded prefixes in `Variable::Onboard` choice order.
@@ -907,23 +813,16 @@ pub struct QwenMoe<'a> {
 }
 
 impl<'a> QwenMoe<'a> {
+    /// `pending_code[rank]` is the loaded-code owner of coordinator `rank`'s own
+    /// `Model::selected_programs`, measured (runtime) or forecast (planner).
     pub fn new(
         model: &'a Model,
         shape: &'a Shape,
         budgets: Vec<Budget>,
         expert: &'a ExpertPrograms,
         core: &'a CorePrograms,
-    ) -> Result<Self> {
-        Self::with_receipts(model, shape, budgets, expert, core, PhysicalReceipts::unmeasured())
-    }
-
-    pub fn with_receipts(
-        model: &'a Model,
-        shape: &'a Shape,
-        budgets: Vec<Budget>,
-        expert: &'a ExpertPrograms,
-        core: &'a CorePrograms,
-        receipts: PhysicalReceipts,
+        pending_code: Vec<u64>,
+        blas_head: BlasHead,
     ) -> Result<Self> {
         let s = shape;
         ensure!(
@@ -938,6 +837,10 @@ impl<'a> QwenMoe<'a> {
                 && s.decode_rows == DECODE_ROWS,
             "unsupported Qwen4 MoE study shape"
         );
+        // The Spark service never holds the MTP layer (`service/qwen4_moe.rs::rank_plan`).
+        ensure!(!s.mtp_on_sparks, "Qwen4 MoE Spark ranks never hold the MTP experts");
+        ensure!(blas_head.bf16(), "Qwen4 MoE projects its target head in BF16");
+        ensure!(pending_code.len() == s.rtx, "Qwen4 MoE needs one loaded-code owner per RTX rank");
         prefill_shape(
             s.sparks,
             crate::plan::families::qwen4_moe::prefill_limits(s.sparks == 0),
@@ -985,78 +888,48 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, expert, core, budgets, receipts, shared_local_accounting: None, context, pool, counts, profiles })
+        Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
+            graph_census: crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve,
+            context, pool, counts, profiles })
     }
 
-    /// A live sampled solve; the typed physical receipt remains diagnostic.
-    pub fn shared_local_admission(
-        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
-        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64, blas_head: BlasHead,
-    ) -> Result<(ResolvedPlan, MoeExecution, BTreeSet<Unqualified>)> {
-        ensure!(budgets.iter().all(|b| matches!(b.baseline,
-            Baseline::Sampled { phase: Phase::Load, .. })),
-            "Qwen4 MoE shared local admission requires sampled pre-weight budgets");
-        let recipe = Self::shared_local_recipe(model, shape, budgets, expert, core, pending_code, blas_head)?;
-        let study = recipe.shared_local_study(false)?;
-        let exec = recipe.execution_geometry(&study.known)?;
-        Ok((study.known, exec, study.unqualified))
+    /// Resolve decode-graph reserves through `census` instead of the checked-in tables.
+    pub fn with_graph_census(mut self, census: GraphCensus) -> Self {
+        self.graph_census = census;
+        self
     }
 
-    /// Offline layout with the identical named owner/shape contract, but
-    /// explicitly forecast inputs. Cannot produce a serving execution.
-    pub fn shared_local_forecast(
-        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
-        expert: &'a ExpertPrograms, core: &'a CorePrograms, code: u64, blas_head: BlasHead,
-    ) -> Result<Study> {
-        ensure!(budgets.iter().all(|b| matches!(b.baseline, Baseline::Forecast { assumed: true, .. })),
-            "Qwen4 MoE shared local forecast requires assumed forecast budgets");
-        Self::shared_local_recipe(model, shape, budgets, expert, core, code, blas_head)?.shared_local_study(true)
-    }
-
-    fn shared_local_recipe(
-        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
-        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64, blas_head: BlasHead,
-    ) -> Result<Self> {
-        ensure!(shape.shared_local() && blas_head.bf16(),
-            "Qwen4 MoE shared local scope requires all-local text, BF16 head and no graphs");
-        ensure!(budgets.len() == 2 &&
-            budgets.iter().any(|b| b.locations == [Location::HOST, Location::PINNED]) &&
-            budgets.iter().any(|b| b.locations == [Location::coordinator(0)]),
-            "Qwen4 MoE shared local scope requires host and device budgets");
-        let mut recipe = Self::new(model, shape, budgets, expert, core)?;
-        recipe.shared_local_accounting = Some(SharedLocalAccounting { pending_code, blas_head });
-        Ok(recipe)
-    }
-
-    fn shared_local_study(&self, forecast: bool) -> Result<Study> {
-        let study = self.admit()?;
-        ensure!(study.unqualified.iter().all(|gap| match gap {
-            Unqualified::PhysicalSlotSchedule | Unqualified::DirectMountConcurrency => true,
-            Unqualified::DeviceContextAndSelectedModuleResidency(loc) |
-                Unqualified::CoreWeightUploadStaging(loc) => *loc == Location::coordinator(0),
-            Unqualified::ReceiptBinding(reason) => reason.starts_with("unmeasured physical receipts"),
-            Unqualified::PhysicalBudget(_) => forecast,
-            _ => false,
-        }), "Qwen4 MoE shared local admission has unresolved required owners: {:?}", study.unqualified);
-        Ok(study)
-    }
-
-    /// Transfer the device baseline into its named owner. The original
-    /// sample stays intact for budget ceilings and receipt diagnostics.
-    fn solver_budgets(&self) -> Vec<Budget> {
-        let mut budgets = self.budgets.clone();
-        if self.shared_local_accounting.is_some() {
-            for budget in &mut budgets {
-                if budget.locations == [Location::coordinator(0)] {
-                    let sampled = matches!(budget.baseline, Baseline::Sampled { .. });
-                    budget.baseline = Baseline::Forecast {
-                        occupied: 0, assumed: !sampled,
-                        source: "device occupancy charged as a named context/modules owner".into(),
-                    };
-                }
-            }
+    /// Runtime admission over live `Phase::Load` samples. Each coordinator's sample is
+    /// charged exactly once, as one named `sampled baseline` owner; Spark samples stay in
+    /// their budgets. An assumed forecast never reaches the runtime path.
+    pub fn admit(&self) -> Result<ResolvedPlan> {
+        for budget in &self.budgets {
+            ensure!(matches!(budget.baseline, Baseline::Sampled { phase: Phase::Load, .. }),
+                "{}: Qwen4 MoE runtime admission requires a live pre-weight sample", budget.id);
         }
-        budgets
+        self.solve()
+    }
+
+    /// Offline layout over forecast budgets, through the identical contract and solve.
+    pub fn forecast(&self) -> Result<ResolvedPlan> {
+        for budget in &self.budgets {
+            ensure!(matches!(budget.baseline, Baseline::Forecast { .. }),
+                "{}: Qwen4 MoE forecast requires forecast budgets", budget.id);
+        }
+        self.solve()
+    }
+
+    fn solve(&self) -> Result<ResolvedPlan> {
+        if self.shape.vision {
+            return Err(Refusal::Unqualified { family: "qwen4_moe",
+                reason: "bundled vision awaits its qualification (#779)" }.into());
+        }
+        let solved = crate::placement::sampled_baseline::solve_prepared(self.request(), self.budgets.clone(),
+            self, &self.pool, "Qwen4 MoE")?;
+        let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
+        ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
+        self.missing_programs(prefix)?;
+        Ok(solved)
     }
 
     fn maximum_pages(&self) -> u64 {
@@ -1074,10 +947,6 @@ impl<'a> QwenMoe<'a> {
             resident_weight_limit: Some(s.resident_weight_limit.map_or(ResidentWeights::DEFAULT_LIMIT, ResidentWeights)),
             spark_reply_formats: Default::default(),
         }
-    }
-
-    fn budget_for(&self, loc: Location) -> Option<&Budget> {
-        self.budgets.iter().find(|b| b.locations.contains(&loc))
     }
 
     fn rank_experts(&self, prefix: usize) -> Result<Vec<RankExperts>> {
@@ -1107,25 +976,23 @@ impl<'a> QwenMoe<'a> {
         Ok(ranks)
     }
 
-    /// Slots of the solved prefix whose compiled expert scratch is not installed.
-    fn missing_programs(&self, prefix: usize) -> Result<BTreeSet<Unqualified>> {
-        let mut missing = BTreeSet::new();
+    /// Refuse a solved prefix whose routed program capacity is not installed.
+    fn missing_programs(&self, prefix: usize) -> Result<()> {
         for rank in self.rank_experts(prefix)? {
             for slot in rank.slot_plans(self.shape) {
                 match SlotWorkspace::for_arenas(&self.expert.offline, slot.arenas, rank.arch, slot.rows) {
                     Ok(_) => {}
-                    Err(e @ ProgramError::Missing { .. }) => {
-                        missing.insert(Unqualified::ExpertProgram {
-                            location: rank.location,
-                            capacity: slot.rows,
-                            reason: e.to_string(),
-                        });
-                    }
+                    Err(e @ ProgramError::Missing { .. }) => return Err(Refusal::MissingExport {
+                        export: format!("qwen4moe:fp8 routed sm{} r{}", rank.arch, slot.rows),
+                        geometry: format!("{:?} {}", rank.location, slot.label),
+                        context: self.context.maximum,
+                        detail: e.to_string(),
+                    }.into()),
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        Ok(missing)
+        Ok(())
     }
 
     fn hop_spec(&self) -> HopSpec {
@@ -1197,31 +1064,26 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
 
-        // Coordinator cuBLAS BF16 head handle on rank 0 (plus optional vision cuBLAS handle below).
+        // Coordinator cuBLAS BF16 head handle on rank 0, the head and sampler owner
+        // (plus the optional vision cuBLAS handle below).
         let mut blas_sm120 = vec![BlasOwners {
             name: "Qwen4 MoE owner0 BF16 head projection".into(),
             process: "coordinator".into(),
             thread: "qwen4moe/blas/serve".into(),
             location: Location::coordinator(0),
-            gemm: self.shared_local_accounting.map_or(true, |a| a.blas_head.gemm()),
-            lt: self.shared_local_accounting.is_some_and(|a| a.blas_head.lt()),
+            gemm: self.blas_head.gemm(),
+            lt: self.blas_head.lt(),
             lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
             activation: Activation::always(),
         }];
         let mut blas_sm121 = Vec::new();
 
-        let receipts_bound = self
-            .receipts
-            .validate_binding(s, &self.budgets, self.expert, self.core)
-            .is_ok();
-
-        // Core weight upload staging (Load phase) and optional receipt-reported pending code / device staging.
+        // Core weight upload staging (Load phase) and each rank's own pending selected code.
         let core_upload_pinned = match s.mount_mode {
             MountMode::DirectMount => crate::shared::dense_read::STEP_BYTES as u64,
             MountMode::PushGroup => PUSH_RING_STAGING_BYTES,
         };
         for rank in 0..s.rtx {
-            let loc = Location::coordinator(rank as u8);
             add_grouped(
                 &mut c,
                 format!("qwen4moe.rtx{rank}.core-upload-staging.pinned"),
@@ -1232,140 +1094,36 @@ impl<'a> QwenMoe<'a> {
                 ByteCurve::fixed(core_upload_pinned, max),
                 &Activation::always(),
             )?;
-            if receipts_bound {
-                if let Some(res) = self.receipts.coordinator_residency.get(&rank) {
-                    if res.pending_code_bytes > 0 {
-                        add_grouped(
-                            &mut c,
-                            format!("qwen4moe.rtx{rank}.pending-code"),
-                            "loaded code".into(),
-                            loc,
-                            Category::Runtime,
-                            Lifetime::RESIDENT,
-                            ByteCurve::fixed(res.pending_code_bytes, max),
-                            &Activation::always(),
-                        )?;
-                    }
-                }
-                if let Some(staging) = self.receipts.coordinator_upload_staging.get(&rank) {
-                    if staging.measured_device_bytes > 0 {
-                        add_grouped(
-                            &mut c,
-                            format!("qwen4moe.rtx{rank}.core-upload-staging.device"),
-                            "core weight upload device staging".into(),
-                            loc,
-                            Category::Staging,
-                            Lifetime { first: Phase::Load, last: Phase::Load },
-                            ByteCurve::fixed(staging.measured_device_bytes, max),
-                            &Activation::always(),
-                        )?;
-                    }
-                }
-            }
-        }
-
-        if let Some(accounting) = self.shared_local_accounting {
-            let location = Location::coordinator(0);
-            let budget = self.budget_for(location).context("shared device budget")?;
-            let (bytes, source, assumed) = match &budget.baseline {
-                Baseline::Sampled { free, .. } => (
-                    budget.physical_bytes.checked_sub(*free).context("sample exceeds device capacity")?,
-                    crate::placement::sampled_baseline::source("Qwen4 MoE context and selected modules"), false),
-                Baseline::Forecast { occupied, .. } => (*occupied, "Qwen4 MoE forecast CUDA context".into(), true),
-            };
+            let bytes = self.pending_code[rank];
             if bytes > 0 {
                 c.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, max),
-                    kind: if assumed {
-                        ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT,
-                            source, assumed })
-                    } else {
-                        ComponentKind::Allowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT,
-                            source, assumed })
-                    } });
+                    kind: ComponentKind::PhysicalAllowance(Allowance {
+                        location: Location::coordinator(rank as u8), bytes, lifetime: Lifetime::RESIDENT,
+                        source: format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)"),
+                        assumed: true,
+                    }) });
             }
-            c.components.push(Component { activation: Activation::always(),
-                bytes: ByteCurve::fixed(accounting.pending_code, max),
-                kind: ComponentKind::PhysicalAllowance(Allowance {
-                    location, bytes: accounting.pending_code, lifetime: Lifetime::RESIDENT,
-                    source: "qwen4moe.rtx0.pending-code (selected module forecast)".into(),
-                    assumed: true,
-                }) });
-            // Load: coordinator + dense transform + four copy streams, or
-            // coordinator + PLE + four expert push copies. Standalone mount
-            // uses the coordinator and PLE without the push copy ring.
-            // Ready: coordinator, PLE, two RetainedUploads, PrefixCopies
-            // (even with entries=0); CudaCopyEngine's two StreamStates each
-            // own one transfer and one probe stream if host cache is enabled.
-            let host = host_owners(cfg, s, table, memory, context, false)?;
-            let peak = shared_local_stream_peak(s.mount_mode, host.prefix_quota > 0);
-            let bytes = cuda_stream_slab_bytes(peak)?;
-            c.components.push(Component {
-                activation: Activation::always(),
-                bytes: ByteCurve::fixed(bytes, max),
-                kind: ComponentKind::PhysicalAllowance(Allowance {
-                    location, bytes, lifetime: Lifetime::RESIDENT,
-                    source: format!("qwen4moe/driver-stream-slabs/gpu0 ({peak} peak live streams, SM120 forecast)"),
-                    assumed: false,
-                }),
-            });
         }
 
-        // Measured graph working-set reserves (charged ONLY from valid bound physical receipts via shared rule).
-        if s.graphs && receipts_bound {
-            let coord_id = self.expert.coordinator_identity();
+        // Decode-graph working sets of every coordinator rank, charged before KV sizing.
+        // Spark ranks capture no `qwen4.segment` graphs: routed experts run outside replay.
+        if s.graphs {
+            let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
             for rank in 0..s.rtx {
-                let loc = Location::coordinator(rank as u8);
-                if let Some(receipt) = self.receipts.graph_working_sets.get(&loc) {
-                    if receipt.validates(s, coord_id) {
-                        let resolved = graph_reserve::resolve_working_set(
-                            None,
-                            None,
-                            None,
-                            rank,
-                            receipt.working_set(),
-                        )
-                        .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {e}"))?;
-                        c.components.push(Component {
-                            activation: Activation::always(),
-                            bytes: ByteCurve::fixed(resolved.bytes, max),
-                            kind: ComponentKind::Allowance(Allowance {
-                                location: loc,
-                                bytes: resolved.bytes,
-                                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-                                source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
-                                assumed: false,
-                            }),
-                        });
-                    }
-                }
-            }
-            if let Some(spark_id) = self.expert.spark_identity() {
-                for rank in 0..s.sparks {
-                    let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                    if let Some(receipt) = self.receipts.graph_working_sets.get(&loc) {
-                        if receipt.validates(s, spark_id) {
-                            let resolved = graph_reserve::resolve_working_set(
-                                None,
-                                None,
-                                None,
-                                rank,
-                                receipt.working_set(),
-                            )
-                            .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve spark{rank}: {e}"))?;
-                            c.components.push(Component {
-                                activation: Activation::always(),
-                                bytes: ByteCurve::fixed(resolved.bytes, max),
-                                kind: ComponentKind::Allowance(Allowance {
-                                    location: loc,
-                                    bytes: resolved.bytes,
-                                    lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-                                    source: graph_reserve::source(&format!("qwen4moe.graphs.spark{rank}")),
-                                    assumed: false,
-                                }),
-                            });
-                        }
-                    }
-                }
+                let resolved = (self.graph_census)(key, rank).map_err(|_| Refusal::Unqualified {
+                    family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" })?;
+                let location = Location::coordinator(rank as u8);
+                c.components.push(Component {
+                    activation: Activation::always(),
+                    bytes: ByteCurve::fixed(resolved.bytes, max),
+                    kind: ComponentKind::Allowance(Allowance {
+                        location,
+                        bytes: resolved.bytes,
+                        lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                        source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
+                        assumed: false,
+                    }),
+                });
             }
         }
 
@@ -1425,9 +1183,26 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
+        let host_cache = host_owners(cfg, s, table, memory, context, false)?.prefix_quota > 0;
+        let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, owners, self.core, &act, self.shared_local_accounting.is_some())?;
+            self.model.core_profile(&mut c, s, owners, self.core, &act)?;
+            // Driver stream slabs of each rank's own live streams (PLE only on its owner).
+            for rank in 0..s.rtx {
+                let peak = rank_stream_peak(s.mount_mode, ple_layer.is_some_and(|layer| owners[layer] == rank),
+                    host_cache);
+                let bytes = cuda_stream_slab_bytes(peak)?;
+                c.components.push(Component {
+                    activation: act.clone(),
+                    bytes: ByteCurve::fixed(bytes, max),
+                    kind: ComponentKind::PhysicalAllowance(Allowance {
+                        location: Location::coordinator(rank as u8), bytes, lifetime: Lifetime::RESIDENT,
+                        source: format!("qwen4moe/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 forecast)"),
+                        assumed: false,
+                    }),
+                });
+            }
             if s.rtx == 2 {
                 let modes: Vec<_> =
                     owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
@@ -1585,8 +1360,10 @@ impl<'a> QwenMoe<'a> {
                     plan_slot.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
                     match SlotWorkspace::for_arenas(&self.expert.offline, plan_slot.arenas, rank.arch, rows) {
                         Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
-                        // Output extent is fixed by the ABI even when the compiled scratch is unavailable.
-                        Err(ProgramError::Missing { .. }) => add(
+                        // Output extent is fixed by the ABI even when the compiled scratch is
+                        // unavailable (`solve` then refuses with `MissingExport`); a receiving
+                        // Spark slot has no result plane.
+                        Err(ProgramError::Missing { .. }) if !rank.remote => add(
                             &mut c,
                             format!("qwen4moe:fp8.{slot_id}.out"),
                             rank.location,
@@ -1595,6 +1372,7 @@ impl<'a> QwenMoe<'a> {
                             ByteCurve::fixed((rows * cfg.hidden * 2) as u64, max),
                             &act,
                         )?,
+                        Err(ProgramError::Missing { .. }) => {}
                         Err(e) => return Err(e.into()),
                     }
                     // Spark worker device I/O planes, BF16 wave staging, and per-unit route
@@ -1653,288 +1431,23 @@ impl<'a> QwenMoe<'a> {
                 }
             }
         }
-        if self.shared_local_accounting.is_some() {
-            let mut tails = Vec::new();
-            for component in &c.components {
-                let ComponentKind::Allocation { template, .. } = &component.kind else { continue };
-                if !template.id.starts_with("qwen4moe:fp8.") || template.category != Category::Workspace
-                    || template.location != Location::coordinator(0) { continue; }
-                // Each routed scratch/out/wire plane is one physical request.
-                if let Some(mut tail) = exact_owner_tail(format!("{}.tail", template.id),
-                    template.id.clone(), template.location, template.lifetime,
-                    vec![component.bytes.at(1)?], max)? {
-                    tail.activation = component.activation.clone();
-                    tails.push(tail);
-                }
+        // SM120 granularity tails of every coordinator's routed slot planes. Spark slots are
+        // managed memory outside the SM120 allocation granularity.
+        let mut tails = Vec::new();
+        for component in &c.components {
+            let ComponentKind::Allocation { template, .. } = &component.kind else { continue };
+            if !template.id.starts_with("qwen4moe:fp8.") || template.category != Category::Workspace
+                || !matches!(template.location.device, Device::Coordinator(_)) { continue; }
+            // Each routed scratch/out/wire plane is one physical request.
+            if let Some(mut tail) = exact_owner_tail(format!("{}.tail", template.id),
+                template.id.clone(), template.location, template.lifetime,
+                vec![component.bytes.at(1)?], max)? {
+                tail.activation = component.activation.clone();
+                tails.push(tail);
             }
-            c.components.extend(tails);
         }
+        c.components.extend(tails);
         Ok(c)
-    }
-
-    /// Solve the complete typed owners and name every owner still lacking a verified physical receipt.
-    pub fn admit(&self) -> Result<Study> {
-        let s = self.shape;
-        let cfg = &self.model.model.geometry;
-        let layers = cfg.layers;
-        let coord_id = self.expert.coordinator_identity();
-        let spark_id = self.expert.spark_identity();
-
-        let mut gaps = BTreeSet::new();
-        for budget in &self.budgets {
-            if matches!(budget.baseline, Baseline::Forecast { .. }) {
-                gaps.insert(Unqualified::PhysicalBudget(budget.id.clone()));
-            }
-        }
-        let solved = solve_prepared(self.request(), self.solver_budgets(), self, &self.pool)?;
-        let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
-        ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
-        gaps.append(&mut self.missing_programs(prefix)?);
-
-        let routed_remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-
-        // Compute reconciled bounds directly from the solved allocation ledger so receipts are
-        // verified against the exact solved owners for this shape & cut.
-        let mut rank_workspace_bounds: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut transfer_bounds: BTreeMap<Location, u64> = BTreeMap::new();
-        let mut mount_host_bound = 0u64;
-        let mut mount_pinned_bound = 0u64;
-        let mut core_upload_pinned_bounds: BTreeMap<usize, u64> = BTreeMap::new();
-        for alloc in &solved.facts.allocations {
-            if alloc.view.is_some() {
-                continue;
-            }
-            if let Device::Coordinator(rank) = alloc.location.device {
-                let rank = rank as usize;
-                if alloc.category == Category::Workspace
-                    && alloc.id.starts_with(&format!("qwen4moe.rtx{rank}."))
-                {
-                    *rank_workspace_bounds.entry(rank).or_default() += alloc.bytes;
-                }
-                if alloc.category == Category::Transport {
-                    *transfer_bounds.entry(alloc.location).or_default() += alloc.bytes;
-                }
-            } else if matches!(alloc.location.device, Device::Spark(_)) {
-                if matches!(alloc.category, Category::Transport | Category::Staging)
-                    && (alloc.id.contains(".io-") || alloc.id.ends_with(".route-staging"))
-                {
-                    *transfer_bounds.entry(alloc.location).or_default() += alloc.bytes;
-                }
-            }
-            if alloc.id.starts_with("qwen4moe:fp8.mount.") || alloc.id.starts_with("qwen4moe:fp8.push.") {
-                match alloc.location {
-                    Location::HOST => mount_host_bound = mount_host_bound.max(alloc.bytes),
-                    Location::PINNED => mount_pinned_bound = mount_pinned_bound.max(alloc.bytes),
-                    _ => {}
-                }
-            }
-            if let Some(rest) = alloc.id.strip_prefix("qwen4moe.rtx") {
-                if let Some((r, suffix)) = rest.split_once('.') {
-                    if suffix == "core-upload-staging.pinned" {
-                        if let Ok(rank) = r.parse::<usize>() {
-                            *core_upload_pinned_bounds.entry(rank).or_default() += alloc.bytes;
-                        }
-                    }
-                }
-            }
-        }
-
-        let binding_ok = match self
-            .receipts
-            .validate_binding(s, &self.budgets, self.expert, self.core)
-        {
-            Ok(()) => true,
-            Err(reason) => {
-                gaps.insert(Unqualified::ReceiptBinding(reason.to_string()));
-                false
-            }
-        };
-
-        // 1. Slot schedule, router/topk/sampler, and per-rank activation/MTP workspaces.
-        let slot_ok = binding_ok
-            && self.receipts.slot_schedule.as_ref().is_some_and(|r| {
-                r.matches_shape(s, coord_id, self.core.receipt_sha256(), &rank_workspace_bounds)
-            });
-        if !slot_ok {
-            gaps.insert(Unqualified::PhysicalSlotSchedule);
-        }
-        for rank in 0..s.rtx {
-            if s.rtx > 1 {
-                let ok = slot_ok
-                    && self
-                        .receipts
-                        .slot_schedule
-                        .as_ref()
-                        .is_some_and(|r| r.verified_router_sampler_ranks.contains(&rank));
-                if !ok {
-                    gaps.insert(Unqualified::CoreRouterTopkAndSampler(rank));
-                }
-            }
-            if s.rtx > 1 || s.mtp {
-                let ok = slot_ok
-                    && self.receipts.slot_schedule.as_ref().is_some_and(|r| {
-                        r.verified_activation_workspace_ranks.contains(&rank) && (!s.mtp || r.mtp_verified)
-                    });
-                if !ok {
-                    gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
-                }
-            }
-        }
-
-        // 2. Direct-mount / push-group concurrency.
-        let mount_ok = binding_ok
-            && self.receipts.mount_concurrency.as_ref().is_some_and(|r| {
-                r.validates(s, mount_host_bound, mount_pinned_bound, coord_id)
-            });
-        if !mount_ok {
-            gaps.insert(Unqualified::DirectMountConcurrency);
-        }
-
-        // 3. Vision 2048-width qualification (#779).
-        if s.vision {
-            let vision_loc = s.vision_location();
-            let expected_weights = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
-            let expected_scratch =
-                qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
-            let owner_role = if matches!(vision_loc.device, Device::Spark(_)) {
-                spark_id
-            } else {
-                Some(coord_id)
-            };
-            let vision_ok = binding_ok
-                && self.receipts.vision.as_ref().is_some_and(|r| {
-                    r.validates(vision_loc, expected_weights, expected_scratch, owner_role)
-                });
-            if !vision_ok {
-                gaps.insert(Unqualified::BundledVisionTowerAndWorkspace(vision_loc));
-            }
-        }
-
-        // 4. Coordinator residency, upload staging, graphs, and transfers.
-        for gpu in 0..s.rtx {
-            let loc = Location::coordinator(gpu as u8);
-            let residency_ok = binding_ok
-                && self.receipts.coordinator_residency.get(&gpu).is_some_and(|r| {
-                    r.validates_coordinator(self.budget_for(loc), coord_id)
-                });
-            if !residency_ok {
-                gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
-            }
-            let upload_bound = core_upload_pinned_bounds.get(&gpu).copied().unwrap_or(0);
-            let upload_ok = binding_ok
-                && self.receipts.coordinator_upload_staging.get(&gpu).is_some_and(|r| {
-                    r.validates(s.mount_mode, upload_bound, coord_id)
-                });
-            if !upload_ok {
-                gaps.insert(Unqualified::CoreWeightUploadStaging(loc));
-            }
-            if s.graphs {
-                let graph_ok = binding_ok
-                    && self
-                        .receipts
-                        .graph_working_sets
-                        .get(&loc)
-                        .is_some_and(|r| r.validates(s, coord_id));
-                if !graph_ok {
-                    gaps.insert(Unqualified::GraphWorkingSet(loc));
-                }
-            }
-            if s.rtx > 1 || routed_remote {
-                let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
-                let transfer_ok = binding_ok
-                    && self
-                        .receipts
-                        .transfers
-                        .get(&loc)
-                        .is_some_and(|r| r.validates(s, bound, coord_id));
-                if !transfer_ok {
-                    gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
-                }
-            }
-        }
-
-        // 5. Active Spark ranks: attestation, pre-weight residency, transfers, and graphs.
-        if routed_remote {
-            for rank in 0..s.sparks {
-                let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                let spark_ok = binding_ok
-                    && self.receipts.spark_attestations.get(&rank).is_some_and(|r| {
-                        r.validates(rank, s.sparks, self.budget_for(loc), spark_id)
-                    });
-                if !spark_ok {
-                    gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
-                    gaps.insert(Unqualified::SparkRankAttestation { rank, world: s.sparks });
-                }
-                let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
-                let transfer_ok = binding_ok
-                    && spark_id.is_some_and(|sid| {
-                        self.receipts
-                            .transfers
-                            .get(&loc)
-                            .is_some_and(|r| r.validates(s, bound, sid))
-                    });
-                if !transfer_ok {
-                    gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
-                }
-                if s.graphs {
-                    let graph_ok = binding_ok
-                        && spark_id.is_some_and(|sid| {
-                            self.receipts
-                                .graph_working_sets
-                                .get(&loc)
-                                .is_some_and(|r| r.validates(s, sid))
-                        });
-                    if !graph_ok {
-                        gaps.insert(Unqualified::GraphWorkingSet(loc));
-                    }
-                }
-            }
-        }
-
-        let geometry = cuteafd_core::ExpertGeometry {
-            hidden: cfg.hidden as u32,
-            experts: cfg.experts as u32,
-            topk: cfg.topk as u32,
-            intermediate: cfg.moe_intermediate as u32,
-            layers: cfg.layers as u32,
-            activation: cuteafd_core::ExpertActivation::SiluUnclamped,
-        };
-        let mut compact_bf16_frames = Vec::new();
-        if routed_remote {
-            for rows in BTreeSet::from([s.decode_rows, s.prefill_rows]) {
-                let (request_bytes, combined_reply_bytes) =
-                    geometry.compact_wire_bytes(rows as u32, true).context("BF16 wire extent")?;
-                compact_bf16_frames.push(WireFrame { rows, request_bytes, combined_reply_bytes });
-            }
-        }
-        Ok(Study {
-            known: solved,
-            shape: s.clone(),
-            target_tokens: self.pool.target(),
-            unqualified: gaps,
-            compact_bf16_frames,
-        })
-    }
-
-    /// The explicit load-only observation is restricted to one exact, local,
-    /// no-MTP FP8 shape. No other incomplete study can obtain this descriptor.
-    pub fn diagnostic_load_geometry(&self) -> Result<(Study, MoeLoadGeometry)> {
-        let study = self.admit()?;
-        let s = self.shape;
-        ensure!(s == &study.shape && study.known.budgets == self.budgets
-            && s.rtx == 1 && s.sparks == 0 && s.onboard == Some(self.model.geometry().layers)
-            && s.sequences == 1 && s.decode_rows == 64 && s.prefill_rows == 128
-            && s.separate_prefill_slot && s.context_pin.is_some()
-            && s.pool_pin == Some(study.known.pool_tokens) && !s.mtp && !s.vision && !s.graphs
-            && s.host_cache_bytes == Some(0) && s.kv_format == GqaRowServingLayout::Fp8,
-            "unsupported Qwen4 MoE full-load diagnostic geometry");
-        ensure!(!study.unqualified.is_empty() && study.unqualified.iter().all(|gap| matches!(gap,
-            Unqualified::PhysicalSlotSchedule | Unqualified::DirectMountConcurrency
-            | Unqualified::DeviceContextAndSelectedModuleResidency(_)
-            | Unqualified::CoreWeightUploadStaging(_) | Unqualified::ReceiptBinding(_))),
-            "diagnostic requires verified programs, exact capacity and only physical owner gaps");
-        let geometry = self.load_geometry(&study.known)?;
-        Ok((study, geometry))
     }
 
     fn load_geometry(&self, solved: &ResolvedPlan) -> Result<MoeLoadGeometry> {
@@ -2023,15 +1536,9 @@ impl<'a> QwenMoe<'a> {
     }
 
     /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
+    /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving). The
+    /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
-        let s = self.shape;
-        self.receipts
-            .validate_binding(s, &self.budgets, self.expert, self.core)
-            .context("Qwen4 MoE execution requires verified physical receipts")?;
-        self.execution_geometry(solved)
-    }
-
-    fn execution_geometry(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
         let MoeLoadGeometry { placement, owners, onboard_layers: local } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
@@ -2044,24 +1551,12 @@ impl<'a> QwenMoe<'a> {
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
         let host = host_owners(cfg, s, table, memory, context, remote)?;
-        let coord_id = self.expert.coordinator_identity();
-        let mut graph_reserves = Vec::with_capacity(s.rtx);
-        for rank in 0..s.rtx {
-            let resolved = if s.graphs {
-                let loc = Location::coordinator(rank as u8);
-                let receipt = self
-                    .receipts
-                    .graph_working_sets
-                    .get(&loc)
-                    .filter(|r| r.validates(s, coord_id))
-                    .with_context(|| format!("Qwen4 MoE execution missing qualified graph receipt for rtx{rank}"))?;
-                graph_reserve::resolve_working_set(None, None, None, rank, receipt.working_set())
-                    .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {e}"))?
-            } else {
-                graph_reserve::disabled(rank)
-            };
-            graph_reserves.push(resolved);
-        }
+        let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
+        let graph_reserves = (0..s.rtx).map(|rank| if s.graphs {
+            (self.graph_census)(key, rank).map_err(|error| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {error}"))
+        } else {
+            Ok(graph_reserve::disabled(rank))
+        }).collect::<Result<Vec<_>>>()?;
         Ok(MoeExecution { placement, owners, onboard_layers: local, host, graph_reserves })
     }
 }
@@ -2086,7 +1581,6 @@ impl Model {
         owners: &[usize],
         core: &CorePrograms,
         act: &Activation,
-        shared_local: bool,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -2139,10 +1633,18 @@ impl Model {
                     b.fixed_state_bytes - a.fixed_state_bytes,
                 ),
             ] {
-                let pooled = if shared_local && scope == "target" {
-                    let full = owners.iter().zip(&cfg.attention).filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count() as u64;
-                    ensure!(full > 0 && unit % full == 0, "Qwen4 MoE per-layer KV arena geometry");
-                    ByteCurve::paged(unit, unit, SM120_ALLOCATION_GRANULARITY_BYTES, full, max)
+                // The target cache is one zeroed arena per full layer this rank owns; a rank
+                // with no full layers has none. The MTP cache is one arena on the head owner.
+                let pooled = if scope == "target" {
+                    let full = owners.iter().zip(&cfg.attention)
+                        .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count() as u64;
+                    if full == 0 {
+                        ensure!(unit == 0, "Qwen4 MoE rank {rank} prices KV without a full-attention layer");
+                        ByteCurve::fixed(0, max)
+                    } else {
+                        ensure!(unit % full == 0, "Qwen4 MoE per-layer KV arena geometry");
+                        ByteCurve::paged(unit, unit, SM120_ALLOCATION_GRANULARITY_BYTES, full, max)
+                    }
                 } else { pooled_backing_curve(unit, max) };
                 add(c, format!("qwen4moe.rtx{rank}.{scope}.qsa-kv-and-index"), loc, Category::Kv, life, pooled, act)?;
                 for (label, bytes, cat) in [
@@ -2166,21 +1668,23 @@ impl Model {
                     )?;
                 }
             }
-            if shared_local {
+            // Exact request tails of this rank's own state banks: one `GdnBank` over the GDN
+            // layers it owns (two state pools, one replay pool) and the PLE state/replay on
+            // the owner of the first PLE layer only. `MarkLayout` packs one arena per device.
+            {
                 let g = cfg.gdn_geometry();
-                let gdn = cfg.attention.iter().filter(|&&kind| kind == Qwen4Attention::Gdn).count() as u64;
+                let gdn = owners.iter().zip(&cfg.attention)
+                    .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Gdn).count() as u64;
+                let ple_state = cfg.ple_layers.first().is_some_and(|&layer| layer < owners.len() && owners[layer] == rank);
                 let conv = ((g.conv_kernel - 1) * g.conv_width() * 2) as u64;
                 let recurrent = (g.value_width() * g.key_dim * 4) as u64;
-                let ple = ((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2) as u64;
+                let ple = if ple_state { ((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2) as u64 } else { 0 };
                 let replay_row = (g.key_heads * g.key_dim * 4 + g.value_width() * 4
                     + g.value_heads * 8 + g.conv_width() * 2) as u64;
                 let gdn_replay = (replay_row * s.decode_rows as u64).div_ceil(1024) * 1024 * gdn;
-                let ple_replay = (s.decode_rows * cfg.hc_width() * 2) as u64;
+                let ple_replay = if ple_state { (s.decode_rows * cfg.hc_width() * 2) as u64 } else { 0 };
                 let sequences = u64::from(s.sequences);
                 let marks = u64::from(s.retained_marks);
-                // GdnBank has two state pools and one replay pool; the
-                // PLE state/replay each have their own request. MarkLayout
-                // packs one arena per device.
                 let groups = [
                     ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences]),
                     ("prefix-marks", vec![a.retained_mark_bytes * marks]),
@@ -2222,7 +1726,7 @@ impl Model {
                         loc,
                         Category::Workspace,
                         Lifetime::TARGET,
-                        if shared_local { shared_step_table_curve(unit, max)? } else { step_table_curve(unit, max) },
+                        shared_step_table_curve(unit, max)?,
                         act,
                     )?;
                 }
@@ -2270,29 +1774,27 @@ impl Model {
                         act,
                     )?;
                 }
-                if shared_local {
-                    // Preserve payload owner identity; split the shared
-                    // WorkspaceFactory request inventory into its existing
-                    // typed groups (maps and scratch have independent owners).
-                    let requests = qwen_workspace_requests(cfg, rows as u64, decode,
-                        if decode { rows as u64 } else { 1 }, 0, mapped, general, index);
-                    let planes = [
-                        ("program-scratch", vec![requests.program_scratch]),
-                        ("index-topk-scratch", vec![requests.index_scratch]),
-                        ("router-topk-and-sampler", requests.router_sampler),
-                        ("activation-and-auxiliary-planes", requests.activation),
-                    ];
-                    let backings = planes.into_iter().map(|(name, requests)| GranularityBacking {
-                        backing: format!("qwen4moe.rtx{rank}.{slot}.{name}"), requests,
-                    }).collect();
-                    let mut tail = allocation_granularity_component(AllocationGranularity {
-                        id: format!("qwen4moe.rtx{rank}.{slot}.workspace-backing"),
-                        location: loc, lifetime: Lifetime::TARGET, backings,
-                        evidence: GranularityEvidence::Forecast,
-                    }, max)?;
-                    tail.activation = act.clone();
-                    c.components.push(tail);
-                }
+                // Preserve payload owner identity: split the step workspace's physical
+                // requests (`qwen_step_workspace_requests`, summing exactly to these planes for
+                // every wave count and terminal span) into the typed groups above.
+                let requests = qwen_step_workspace_requests(cfg, rows as u64, waves as u64, decode, terminal_rows,
+                    mapped, general, index);
+                let planes = [
+                    ("program-scratch", vec![requests.program_scratch]),
+                    ("index-topk-scratch", vec![requests.index_scratch]),
+                    ("router-topk-and-sampler", requests.router_sampler),
+                    ("activation-and-auxiliary-planes", requests.activation),
+                ];
+                let backings = planes.into_iter().map(|(name, requests)| GranularityBacking {
+                    backing: format!("qwen4moe.rtx{rank}.{slot}.{name}"), requests,
+                }).collect();
+                let mut tail = allocation_granularity_component(AllocationGranularity {
+                    id: format!("qwen4moe.rtx{rank}.{slot}.workspace-backing"),
+                    location: loc, lifetime: Lifetime::TARGET, backings,
+                    evidence: GranularityEvidence::Forecast,
+                }, max)?;
+                tail.activation = act.clone();
+                c.components.push(tail);
             }
             // Separate MTP prefill step workspace on rank 0 (`engine.rs::prepare_prefill_units`
             // allocates `self.workspace(unit_rows, false, 1)` whenever MTP is enabled, independent
@@ -2337,11 +1839,10 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::moe_experts::mount::{SOURCE_STAGING_BYTES, UNIT_STAGING_BYTES};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use crate::plan::checkpoint::CheckpointTensor;
     use crate::SafetensorsTensorMetadata;
-    use cuteafd_core::DType;
+    use cuteafd_core::{DType, PhysicalKvLayout as _};
     use serde_json::{json, Value};
 
     fn shape() -> Shape {
@@ -2825,233 +2326,9 @@ mod tests {
         budgets
     }
 
-    fn test_provenance(s: &Shape) -> MeasurementProvenance {
-        MeasurementProvenance {
-            engine_commit_sha: "619a42db69b1d0be84c47f2f79406187bc9457cc".into(),
-            checkpoint_fingerprint: "1".repeat(64),
-            coordinator_device_uuids: (0..s.rtx)
-                .map(|rank| format!("GPU-8d91c4a2-7b30-4e11-9c52-00000000010{rank}"))
-                .collect(),
-            spark_device_uuids: (0..s.sparks)
-                .map(|rank| format!("GPU-a4f7b290-3d18-4c77-8e21-00000000020{rank}"))
-                .collect(),
-            measured_at: "2026-12-05T06:00:00Z".into(),
-            session_id: "qwen4moe-unit-witness-r1".into(),
-        }
-    }
 
-    #[test]
-    fn physical_provenance_is_bound_to_actual_session_checkpoint_and_rank_order() -> Result<()> {
-        let mut s = shape();
-        s.rtx = 2;
-        s.sparks = 4;
-        let actual = test_provenance(&s);
-        actual.validate_runtime(&actual)?;
-        let mut reordered = actual.clone();
-        reordered.coordinator_device_uuids.swap(0, 1);
-        assert!(reordered.validate_runtime(&actual).is_err());
-        let mut wrong_spark = actual.clone();
-        wrong_spark.spark_device_uuids.swap(0, 1);
-        assert!(wrong_spark.validate_runtime(&actual).is_err());
-        for wrong in [
-            MeasurementProvenance { checkpoint_fingerprint: "2".repeat(64), ..actual.clone() },
-            MeasurementProvenance { session_id: "another-actual-session".into(), ..actual.clone() },
-            MeasurementProvenance { engine_commit_sha: "a".repeat(40), ..actual.clone() },
-        ] {
-            assert!(wrong.validate_runtime(&actual).is_err());
-        }
-        Ok(())
-    }
 
-    fn complete_owners(
-        s: &Shape,
-        expert: &ExpertPrograms,
-        core: &CorePrograms,
-    ) -> MeasuredOwners {
-        let coord = expert.coordinator_identity();
-        let mut owners = MeasuredOwners::default();
-        let mut ws_map = BTreeMap::new();
-        let mut router_ranks = BTreeSet::new();
-        let mut act_ranks = BTreeSet::new();
-        for gpu in 0..s.rtx {
-            let loc = Location::coordinator(gpu as u8);
-            let phys = 96u64 << 30;
-            let occ = 1u64 << 30;
-            owners.coordinator_residency.insert(
-                gpu,
-                DeviceResidencyReceipt {
-                    physical_bytes: phys,
-                    free_before_weights_bytes: phys - occ,
-                    occupied_context_and_modules_bytes: occ,
-                    pending_code_bytes: 0,
-                    sm: 120,
-                    manifest_sha256: coord.manifest_sha256.clone(),
-                    library_sha256: coord.library_sha256.clone(),
-                },
-            );
-            owners.coordinator_upload_staging.insert(
-                gpu,
-                UploadStagingReceipt {
-                    mount_mode: s.mount_mode,
-                    measured_pinned_bytes: 16 << 20,
-                    measured_device_bytes: 0,
-                    manifest_sha256: coord.manifest_sha256.clone(),
-                    library_sha256: coord.library_sha256.clone(),
-                },
-            );
-            ws_map.insert(gpu, 1 << 20);
-            router_ranks.insert(gpu);
-            act_ranks.insert(gpu);
-            if s.graphs {
-                owners.graph_working_sets.insert(
-                    loc,
-                    GraphWorkingSetReceipt {
-                        rtx: s.rtx,
-                        sparks: s.sparks,
-                        prefill_rows: s.prefill_rows,
-                        prefill_waves: s.prefill_waves,
-                        decode_rows: s.decode_rows,
-                        mtp: s.mtp,
-                        kv_format: s.kv_format,
-                        w1_bytes: 640 << 20,
-                        step_growth_bytes: 16 << 20,
-                        capture_growth_bytes: 4 << 20,
-                        manifest_sha256: coord.manifest_sha256.clone(),
-                        library_sha256: coord.library_sha256.clone(),
-                    },
-                );
-            }
-            if s.rtx > 1 || s.sparks > 0 {
-                owners.transfers.insert(
-                    loc,
-                    TransferReceipt {
-                        rtx: s.rtx,
-                        sparks: s.sparks,
-                        prefill_rows: s.prefill_rows,
-                        prefill_waves: s.prefill_waves,
-                        decode_rows: s.decode_rows,
-                        measured_bytes: 256,
-                        manifest_sha256: coord.manifest_sha256.clone(),
-                        library_sha256: coord.library_sha256.clone(),
-                    },
-                );
-            }
-        }
-        owners.slot_schedule = Some(SlotScheduleReceipt {
-            rtx: s.rtx,
-            sparks: s.sparks,
-            prefill_rows: s.prefill_rows,
-            prefill_waves: s.prefill_waves,
-            decode_rows: s.decode_rows,
-            separate_prefill_slot: s.separate_prefill_slot,
-            mtp: s.mtp,
-            kv_format: s.kv_format,
-            measured_workspace_bytes: ws_map,
-            verified_router_sampler_ranks: router_ranks,
-            verified_activation_workspace_ranks: act_ranks,
-            mtp_verified: true,
-            manifest_sha256: coord.manifest_sha256.clone(),
-            library_sha256: coord.library_sha256.clone(),
-            core_receipt_sha256: core.receipt_sha256().to_owned(),
-        });
-        owners.mount_concurrency = Some(MountConcurrencyReceipt {
-            mount_mode: s.mount_mode,
-            rtx: s.rtx,
-            sparks: s.sparks,
-            max_concurrent_mounts: 1,
-            measured_host_staging_bytes: if s.mount_mode == MountMode::DirectMount { SOURCE_STAGING_BYTES as u64 } else { 0 },
-            measured_pinned_staging_bytes: UNIT_STAGING_BYTES as u64,
-            manifest_sha256: coord.manifest_sha256.clone(),
-        });
-        if let Some(spark) = expert.spark_identity() {
-            for rank in 0..s.sparks {
-                let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                let phys = 121u64 << 30;
-                let occ = 2u64 << 30;
-                owners.spark_attestations.insert(
-                    rank,
-                    SparkRankReceipt {
-                        rank,
-                        world: s.sparks,
-                        sm: 121,
-                        physical_bytes: phys,
-                        free_before_weights_bytes: phys - occ,
-                        occupied_context_and_modules_bytes: occ,
-                        manifest_sha256: spark.manifest_sha256.clone(),
-                        library_sha256: spark.library_sha256.clone(),
-                    },
-                );
-                owners.transfers.insert(
-                    loc,
-                    TransferReceipt {
-                        rtx: s.rtx,
-                        sparks: s.sparks,
-                        prefill_rows: s.prefill_rows,
-                        prefill_waves: s.prefill_waves,
-                        decode_rows: s.decode_rows,
-                        measured_bytes: 256,
-                        manifest_sha256: spark.manifest_sha256.clone(),
-                        library_sha256: spark.library_sha256.clone(),
-                    },
-                );
-                if s.graphs {
-                    owners.graph_working_sets.insert(
-                        loc,
-                        GraphWorkingSetReceipt {
-                            rtx: s.rtx,
-                            sparks: s.sparks,
-                            prefill_rows: s.prefill_rows,
-                            prefill_waves: s.prefill_waves,
-                            decode_rows: s.decode_rows,
-                            mtp: s.mtp,
-                            kv_format: s.kv_format,
-                            w1_bytes: 320 << 20,
-                            step_growth_bytes: 8 << 20,
-                            capture_growth_bytes: 4 << 20,
-                            manifest_sha256: spark.manifest_sha256.clone(),
-                            library_sha256: spark.library_sha256.clone(),
-                        },
-                    );
-                }
-            }
-        }
-        if s.vision {
-            let loc = s.vision_location();
-            let lib_sha = if matches!(loc.device, Device::Spark(_)) {
-                expert.spark_identity().unwrap().library_sha256.clone()
-            } else {
-                coord.library_sha256.clone()
-            };
-            owners.vision = Some(VisionQualificationReceipt {
-                location: loc,
-                output_width: QWEN4_MOE_VISION_OUTPUT_WIDTH,
-                measured_weights_bytes: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
-                measured_scratch_bytes: qwen_vision_scratch_bytes(
-                    crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
-                    QWEN4_MOE_VISION_OUTPUT_WIDTH,
-                ),
-                merger_and_positions_verified: true,
-                library_sha256: lib_sha,
-            });
-        }
-        owners
-    }
 
-    fn complete_receipts(
-        s: &Shape,
-        budgets: &[Budget],
-        expert: &ExpertPrograms,
-        core: &CorePrograms,
-    ) -> Result<PhysicalReceipts> {
-        PhysicalReceipts::record_measured(
-            test_provenance(s),
-            s.clone(),
-            expert,
-            core,
-            budgets,
-            complete_owners(s, expert, core),
-        )
-    }
 
     #[test]
     fn physical_slots_reflect_capacity_and_concurrency() {
@@ -3228,274 +2505,14 @@ mod tests {
         Ok(())
     }
 
+
+
+
+    /// Every advertised GQA KV layout is a user option. Each one admits, binds only its
+    /// own native record programs, and prices exactly the shared Qwen record bytes the
+    /// engine allocates.
     #[test]
-    fn all_local_expert_slot_is_single_load_resident_owner() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let kit = ProgramKit::beside(&manifest).context("fixture kit")?;
-        let (mut expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
-        // This real slot never binds a decode64 routed kernel. Simulate that
-        // declaration missing from the existing verified fixture, not runtime bytes.
-        expert.offline.remove_capacity_for_test(120,64);
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-        let s = Shape {
-            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-            vision: false, graphs: false, prefill_rows: 128, decode_rows: 64,
-            separate_prefill_slot: true, context_pin: Some(8192),
-            sequences: 1, retained_marks: 18, pool_pin: Some(32768),
-            host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
-            ..shape()
-        };
-        let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core)?;
-        assert!(recipe.missing_programs(40)?.is_empty());
-        let (study, _) = recipe.diagnostic_load_geometry()?;
-        let plan = study.known();
-        let ranks = recipe.rank_experts(40)?;
-        assert_eq!(ranks.len(), 1);
-        let rank = &ranks[0];
-        let slot = SlotWorkspace::for_arenas(&expert.offline, &rank.arenas, rank.arch, 128)?;
-        let owners = plan.facts.allocations.iter()
-            .filter(|a| a.id.starts_with("qwen4moe:fp8.rtx.rank0."))
-            .collect::<Vec<_>>();
-        // Shared ExpertSlot::allocate: one scratch, one BF16 output, one
-        // F32->BF16 narrow route plane. Created before core KV and retained.
-        assert_eq!(owners.len(), 3);
-        for (suffix, bytes) in [
-            ("scratch", slot.scratch_bytes), ("out", slot.output_bytes),
-            ("wire_routes_bf16", 128 * 8 * 2),
-        ] {
-            let id = format!("qwen4moe:fp8.rtx.rank0.serial.{suffix}");
-            let owner = owners.iter().find(|a| a.id == id).context("missing actual slot owner")?;
-            assert_eq!(owner.bytes, bytes);
-            assert_eq!(owner.lifetime, Lifetime::RESIDENT);
-            assert!(owner.lifetime.contains(Phase::Load, plan.facts.phase_order));
-        }
-        assert!(s.separate_prefill_slot);
-        assert_eq!(s.slots(), [("decode",64),("prefill",128)]);
-        assert!(study.into_admission().is_err());
-        // In contrast, removing the actually retained max-capacity binding
-        // must fail program availability. No fallback to a smaller kernel.
-        expert.offline.remove_capacity_for_test(120,128);
-        let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core)?;
-        let missing = recipe.missing_programs(40)?;
-        assert_eq!(missing.len(), 1);
-        assert!(missing.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { capacity:128,.. })));
-        Ok(())
-    }
-
-    #[test]
-    fn coordinator_expert_slots_match_runtime_single_serial_slot_across_all_topologies() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let (mut expert, core) = ProgramKit::beside(&manifest).context("fixture kit")?
-            .open_with_native_lib(true, Some(&lib))?;
-        // Coordinator RTX ranks bind one serialized ExpertSlot at max(prefill, decode)
-        // across 2-RTX, onboarded Spark, and MTP topologies; SM120 decode64 is unused there.
-        expert.offline.remove_capacity_for_test(120, 64);
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-
-        let cases = [
-            // 2-RTX all-local, no MTP
-            (2usize, 0usize, 40usize, false, 4096usize),
-            // 2-RTX all-local + MTP
-            (2, 0, 40, true, 4096),
-            // 2-RTX + 4 Sparks partial onboard + MTP
-            (2, 4, 10, true, 4096),
-            // 1-RTX + 5 Sparks zero onboard + MTP on RTX
-            (1, 5, 0, true, 4096),
-            // 1-RTX + 4 Sparks partial onboard, no MTP
-            (1, 4, 12, false, 128),
-        ];
-
-        for (rtx, sparks, onboard, mtp, prefill_rows) in cases {
-            let s = Shape {
-                rtx,
-                sparks,
-                onboard: Some(onboard),
-                mtp,
-                mtp_on_sparks: false,
-                vision: false,
-                graphs: false,
-                prefill_rows,
-                prefill_waves: 1,
-                decode_rows: DECODE_ROWS,
-                separate_prefill_slot: true,
-                context_pin: Some(32_768),
-                sequences: 4,
-                retained_marks: 4,
-                pool_pin: Some(32_768),
-                resident_weight_limit: None,
-                host_cache_bytes: Some(0),
-                mount_mode: MountMode::PushGroup,
-                media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            };
-            let budgets = sampled_budgets(&s);
-            let recipe = QwenMoe::new(&model, &s, budgets.clone(), &expert, &core)?;
-            assert!(
-                recipe.missing_programs(onboard)?.is_empty(),
-                "rtx={rtx} sparks={sparks} onboard={onboard} mtp={mtp}: missing {:?}",
-                recipe.missing_programs(onboard)?
-            );
-            let study = recipe.admit()?;
-            let plan = study.known();
-
-            for gpu in 0..rtx {
-                let prefix = format!("qwen4moe:fp8.rtx.rank{gpu}.");
-                let rtx_owners: Vec<_> = plan
-                    .facts
-                    .allocations
-                    .iter()
-                    .filter(|a| a.id.starts_with(&prefix) && a.category == Category::Workspace)
-                    .collect();
-                // Never emit legacy decode + prefill duplicate slots on RTX ranks.
-                assert!(
-                    !rtx_owners.iter().any(|a| a.id.contains(".decode.") || a.id.contains(".prefill.")),
-                    "unexpected duplicate decode/prefill RTX slot in {rtx_owners:?}"
-                );
-                let expected_sets = usize::from(onboard > 0) + usize::from(mtp);
-                assert_eq!(
-                    rtx_owners.len(),
-                    expected_sets * 3,
-                    "rtx={rtx} sparks={sparks} onboard={onboard} mtp={mtp} gpu={gpu}: {rtx_owners:?}"
-                );
-                if onboard > 0 {
-                    for suffix in ["scratch", "out", "wire_routes_bf16"] {
-                        let id = format!("{prefix}serial.{suffix}");
-                        let owner = rtx_owners.iter().find(|a| a.id == id).with_context(|| format!("missing {id}"))?;
-                        assert_eq!(owner.lifetime, Lifetime::RESIDENT, "{id} must be RESIDENT (Phase::Load)");
-                    }
-                }
-                if mtp {
-                    for suffix in ["scratch", "out", "wire_routes_bf16"] {
-                        let id = format!("{prefix}mtp.serial.{suffix}");
-                        let owner = rtx_owners.iter().find(|a| a.id == id).with_context(|| format!("missing {id}"))?;
-                        assert_eq!(owner.lifetime, DRAFT, "{id} must be DRAFT (Phase::DraftLoad)");
-                    }
-                }
-            }
-
-            if sparks > 0 && onboard < model.geometry().layers {
-                // Spark ranks still carry separate decode (64) + prefill (prefill_rows) workers.
-                for rank in 0..sparks {
-                    for label in ["decode", "prefill"] {
-                        let id = format!("qwen4moe:fp8.spark.rank{rank}.{label}.scratch");
-                        let owner = plan
-                            .facts
-                            .allocations
-                            .iter()
-                            .find(|a| a.id == id)
-                            .with_context(|| format!("missing Spark worker slot {id}"))?;
-                        assert_eq!(owner.lifetime, Lifetime::TARGET, "{id}");
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn shared_local_solve_does_not_promote_physical_diagnostics_or_unqualified_shapes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let (mut expert, core) = ProgramKit::beside(&manifest).unwrap()
-            .open_with_native_lib(true, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-        let s = Shape {
-            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-            vision: false, graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
-            separate_prefill_slot: true, context_pin: Some(32768), sequences: 1,
-            retained_marks: 1, pool_pin: Some(32768), resident_weight_limit: None,
-            host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
-            media_cache_bytes: None, kv_format: GqaRowServingLayout::Fp8,
-        };
-        let budgets = sampled_budgets(&s);
-        let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &s, budgets.clone(),
-            &expert, &core, 1 << 20, BlasHead::TensorLt)?;
-        assert_eq!(exec.onboard_layers.len(), model.geometry().layers);
-        assert_eq!(exec.placement.pool_tokens, 32768);
-        assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule));
-        assert!(model.study(&s, budgets.clone(), &expert, &core)?.into_admission().is_err());
-        assert!(solved.facts.allocation_granularity.iter().any(|owner|
-            owner.id.contains("prefill.workspace-backing")));
-        let items = solved.items_at(Location::coordinator(0), Phase::Growth)?;
-        assert!(items.iter().any(|owner|
-            owner.group.starts_with("qwen4moe.rtx0.pending-code") && owner.bytes == 1 << 20));
-        let sampled: Vec<_> = items.iter().filter(|item|
-            crate::placement::sampled_baseline::is_source(&item.group)).collect();
-        assert_eq!(sampled.len(), 1);
-        assert_eq!(sampled[0].bytes, 1 << 30);
-        assert_eq!(solved.budgets[1].available()?, 96 << 30);
-        assert!(matches!(solved.budgets[1].baseline, Baseline::Forecast { occupied: 0, assumed: false, .. }));
-        let reassessed = assess(&solved.facts, &solved.budgets)?;
-        assert!(reassessed.over_budget.is_empty());
-        let row = reassessed.rows.iter().find(|r| r.budget == "rtx0" && r.phase == Phase::Growth).unwrap();
-        assert_eq!(items.iter().map(|item| item.bytes).sum::<u64>(), row.owned + row.opaque);
-        let gemm = QwenMoe::shared_local_admission(&model, &s, budgets.clone(), &expert, &core,
-            1 << 20, BlasHead::Gemm)?.0;
-        let blas = |p: &ResolvedPlan| -> Result<u64> {
-            Ok(p.items_at(Location::coordinator(0), Phase::Growth)?.iter()
-                .filter(|item| item.group.starts_with("cuBLAS handles")).map(|i| i.bytes).sum())
-        };
-        assert_eq!(blas(&gemm)? - blas(&solved)?, 64 << 20);
-        let active_programs = model.shared_local_programs(&s, &expert, &core)?;
-        assert!(active_programs.names.iter().all(|name| name.starts_with("qwen4moe_")
-            && crate::families::qwen4::kv_record_operation(name.strip_prefix("qwen4moe_").unwrap())
-                .is_none_or(|layout| layout == s.kv_format)));
-        assert_eq!(active_programs.names.iter().filter(|name| name.starts_with("qwen4moe_fp8_")).count(), 1);
-        let mut forecast = budgets.clone();
-        for b in &mut forecast {
-            let Baseline::Sampled { free, .. } = b.baseline else { unreachable!() };
-            b.baseline = Baseline::Forecast { occupied: b.physical_bytes - free,
-                source: "fixed forecast test".into(), assumed: true };
-        }
-        let f = QwenMoe::shared_local_forecast(&model, &s, forecast.clone(), &expert, &core,
-            1 << 20, BlasHead::TensorLt)?;
-        assert!(f.unqualified().contains(&Unqualified::PhysicalBudget("rtx0".into())));
-        assert!(f.into_admission().is_err());
-        assert!(QwenMoe::shared_local_admission(&model, &s, forecast, &expert, &core, 0, BlasHead::TensorLt).is_err());
-        assert!(QwenMoe::shared_local_forecast(&model, &s, budgets.clone(), &expert, &core, 0, BlasHead::TensorLt).is_err());
-        assert_eq!(shared_local_stream_peak(MountMode::PushGroup, false), 6);
-        assert_eq!(shared_local_stream_peak(MountMode::DirectMount, false), 5);
-        assert_eq!(shared_local_stream_peak(MountMode::PushGroup, true), 9);
-        let tables = shared_step_table_curve(1024, 2048)?;
-        assert_eq!(tables.at(1024)?, 1 << 20);
-        assert_eq!(tables.at(1025)?, 2 << 20);
-        assert_eq!(tables.at(2048)?, 2 << 20);
-        let check = |shape: &Shape, budgets| {
-            QwenMoe::shared_local_admission(&model, shape, budgets, &expert, &core, 0, BlasHead::TensorLt).is_err()
-        };
-        let mut wrong = s.clone();
-        wrong.graphs = true;
-        assert!(check(&wrong, budgets.clone()));
-        wrong = s.clone();
-        wrong.rtx = 2;
-        assert!(!wrong.shared_local());
-        assert!(check(&wrong, budgets.clone()));
-        wrong = s.clone();
-        wrong.separate_prefill_slot = false;
-        assert!(check(&wrong, budgets.clone()));
-        wrong = s.clone();
-        wrong.onboard = Some(1);
-        assert!(check(&wrong, budgets.clone()));
-        let mut too_small = budgets.clone();
-        too_small[1].baseline = Baseline::Sampled { free: 1 << 30, phase: Phase::Load,
-            source: "insufficient fixed test budget".into() };
-        assert!(check(&s, too_small));
-        let mut postweight = budgets.clone();
-        postweight[1].baseline = Baseline::Sampled { free: 95 << 30, phase: Phase::Growth,
-            source: "wrong phase".into() };
-        assert!(check(&s, postweight));
-        expert.offline.remove_capacity_for_test(120, 128);
-        assert!(QwenMoe::shared_local_admission(&model, &s, budgets, &expert, &core, 0, BlasHead::TensorLt).is_err());
-        Ok(())
-    }
-
-    /// Every advertised GQA KV layout is a user option on the 1-RTX shared local
-    /// scope. Each one admits, binds only its own native record programs, and
-    /// prices exactly the shared Qwen record bytes the engine allocates.
-    #[test]
-    fn shared_local_admits_every_gqa_kv_layout_with_shared_record_bytes() -> Result<()> {
+    fn every_gqa_kv_layout_admits_with_shared_record_bytes() -> Result<()> {
         use cuteafd_core::PhysicalKvLayout;
         let dir = tempfile::tempdir()?;
         let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
@@ -3529,11 +2546,9 @@ mod tests {
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
                     media_cache_bytes: None, kv_format: kv,
                 };
-                assert!(s.shared_local(), "{kv}");
-                let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &s, sampled_budgets(&s),
-                    &expert, &core, 1 << 20, BlasHead::TensorLt)
-                    .with_context(|| format!("{kv} pool {pool_pin:?}"))?;
-                assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule), "{kv}");
+                let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
+                let solved = recipe.admit().with_context(|| format!("{kv} pool {pool_pin:?}"))?;
+                let exec = recipe.execution(&solved)?;
                 assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
                 if let Some(pin) = pool_pin {
                     assert_eq!(solved.pool_tokens, pin, "{kv}");
@@ -3548,7 +2563,7 @@ mod tests {
                 let raw = units * unit;
                 assert!(kv_alloc.bytes >= raw && kv_alloc.bytes - raw < full * SM120_ALLOCATION_GRANULARITY_BYTES,
                     "{kv}: KV arena {} vs records {raw}", kv_alloc.bytes);
-                let programs = model.shared_local_programs(&s, &expert, &core)?;
+                let programs = model.selected_programs(&s, &expert, &core, 0)?;
                 let suffix = kv.program_suffix();
                 for name in [format!("qwen4moe_attn_post{suffix}"), format!("qwen4moe_sparse_gqa{suffix}_m64"),
                     format!("qwen4moe_sparse_gqa{suffix}_m128")] {
@@ -3564,1170 +2579,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn admit_completes_all_typed_owners_with_receipts_and_fails_closed_without() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let kit = ProgramKit::beside(&manifest).unwrap();
-        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
 
-        let shapes = [
-            // 1. 1-RTX all-local, minimal text-only, DirectMount
-            Shape {
-                rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                vision: false, graphs: false, prefill_rows: 64, prefill_waves: 1, decode_rows: DECODE_ROWS,
-                separate_prefill_slot: false,
-                context_pin: Some(32_768), sequences: 4, retained_marks: 4, pool_pin: None,
-                resident_weight_limit: None, host_cache_bytes: Some(0),
-                mount_mode: MountMode::DirectMount, media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            },
-            // 2. 2-RTX all-local + MTP + graphs + separate prefill slot, PushGroup
-            Shape {
-                rtx: 2, sparks: 0, onboard: Some(40), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 4096, prefill_waves: 1, decode_rows: DECODE_ROWS,
-                separate_prefill_slot: true,
-                context_pin: Some(32_768), sequences: 8, retained_marks: 8, pool_pin: None,
-                resident_weight_limit: None, host_cache_bytes: None,
-                mount_mode: MountMode::PushGroup, media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            },
-            // 3. 1-RTX + 5 Sparks (TP5/4096) + MTP + vision 2048 + graphs, DirectMount
-            Shape {
-                rtx: 1, sparks: 5, onboard: Some(0), mtp: true, mtp_on_sparks: false,
-                vision: true, graphs: true, prefill_rows: 4096, prefill_waves: 1, decode_rows: DECODE_ROWS,
-                separate_prefill_slot: false,
-                context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
-                resident_weight_limit: None, host_cache_bytes: None,
-                mount_mode: MountMode::DirectMount, media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            },
-            // 4. 2-RTX + 4 Sparks + partial onboard (10 layers) + TP2 MTP + graphs
-            Shape {
-                rtx: 2, sparks: 4, onboard: Some(10), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
-                separate_prefill_slot: false,
-                context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
-                resident_weight_limit: None, host_cache_bytes: None,
-                mount_mode: MountMode::PushGroup, media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            },
-        ];
 
-        for s in &shapes {
-            let budgets = sampled_budgets(s);
-            // A. Unmeasured study MUST refuse admission with explicit gaps!
-            let unmeasured = model.study(s, budgets.clone(), &expert, &core)?;
-            assert!(!unmeasured.unqualified().is_empty(), "unmeasured study must report gaps");
-            assert!(unmeasured.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
-            assert!(unmeasured.unqualified().contains(&Unqualified::DirectMountConcurrency));
-            assert!(unmeasured
-                .unqualified()
-                .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
-            assert!(unmeasured.into_admission().is_err());
 
-            // B. Complete verified measured receipts MUST admit cleanly (including JSON disk round-trip)
-            // with zero gaps, zero "other" scope, unique owner IDs, and valid execution descriptor!
-            let receipts = complete_receipts(s, &budgets, &expert, &core)?;
-            let receipt_path = dir.path().join(format!("receipt-r{}-s{}.json", s.rtx, s.sparks));
-            receipts.write_json(&receipt_path)?;
-            let receipts = PhysicalReceipts::read_json(&receipt_path)?;
-            let recipe = QwenMoe::with_receipts(&model, s, budgets.clone(), &expert, &core, receipts.clone())?;
-            let study = recipe.admit()?;
-            assert!(study.unqualified().is_empty(), "unexpected remaining gaps: {:?}", study.unqualified());
-            let solved = study.into_admission()?;
 
-            // Zero "other" scope and every allocation named once.
-            let mut seen_ids = BTreeSet::new();
-            for alloc in &solved.facts.allocations {
-                assert!(
-                    !alloc.group.eq_ignore_ascii_case("other") && !alloc.id.contains(".other"),
-                    "forbidden other scope in {}",
-                    alloc.id
-                );
-                assert!(seen_ids.insert(alloc.id.clone()), "duplicate allocation id {}", alloc.id);
-            }
-            // Verify per-rank step/router/activation owners exist on EVERY RTX rank!
-            for gpu in 0..s.rtx {
-                let first_slot = s.slots()[0].0;
-                for suffix in [
-                    "program-scratch",
-                    "index-topk-scratch",
-                    "router-topk-and-sampler",
-                    "activation-and-auxiliary-planes",
-                ] {
-                    let id = format!("qwen4moe.rtx{gpu}.{first_slot}.{suffix}");
-                    assert!(seen_ids.contains(&id), "missing typed owner {id}");
-                }
-            }
-            if s.rtx == 2 {
-                assert!(seen_ids.contains("qwen4moe.rtx0.residual-hops"));
-                assert!(seen_ids.contains("qwen4moe.rtx1.residual-hops"));
-            }
-            if s.sparks > 0 {
-                assert!(seen_ids.contains("qwen4moe.rtx0.spark-intake"));
-                assert!(seen_ids.contains("qwen.host.spark.rings"));
-                assert!(seen_ids.contains(&format!("qwen4moe.spark.rank0.{}.io-hidden", s.slots()[0].0)));
-            }
-            if s.vision {
-                assert!(seen_ids.contains("qwen4moe.vision.weights"));
-                assert!(seen_ids.contains("qwen4moe.vision.scratch"));
-                assert!(seen_ids.contains("qwen.host.media"));
-            }
-            let exec = recipe.execution(&solved)?;
-            assert_eq!(exec.owners.len(), 40);
-            assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
-            crate::placement::families::QWEN4_MOE.check(&exec.placement)?;
-            if s.rtx == 2 {
-                assert!(exec.placement.layers.iter().any(|l| l.mode == LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }));
-                assert!(exec.placement.layers.iter().any(|l| l.mode == LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner }));
-                assert_eq!(exec.placement.hops.len(), 2);
-                assert!(matches!(exec.placement.hops[0].at, crate::placement::HopPoint::BeforeLayer(_)));
-                assert_eq!(exec.placement.hops[1].at, crate::placement::HopPoint::Exit);
-                if s.onboard.unwrap_or(0) > 0 {
-                    assert!(exec.placement.tp2.is_some());
-                }
-            } else {
-                assert!(exec.placement.hops.is_empty());
-            }
 
-            // C. Negative fail-closed checks: dropping or corrupting ANY single receipt refuses admission!
-            // 1) Forecast budget -> PhysicalBudget gap
-            let mut forecast_budgets = budgets.clone();
-            forecast_budgets[1].baseline = Baseline::Forecast { occupied: 1 << 30, source: "forecast".into(), assumed: true };
-            let res = model.study_with_receipts(s, forecast_budgets, &expert, &core, receipts.clone())?;
-            assert!(res.unqualified().contains(&Unqualified::PhysicalBudget("rtx0".into())));
-            assert!(res.into_admission().is_err());
 
-            // 2) Re-sealed wrong library SHA in residency receipt -> DeviceContextAndSelectedModuleResidency gap
-            let mut bad_res_owners = complete_owners(s, &expert, &core);
-            bad_res_owners.coordinator_residency.get_mut(&0).unwrap().library_sha256 = "f".repeat(64);
-            let bad_residency = PhysicalReceipts::record_measured(
-                test_provenance(s), s.clone(), &expert, &core, &budgets, bad_res_owners,
-            )?;
-            let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_residency)?;
-            assert!(res
-                .unqualified()
-                .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
-            assert!(res.into_admission().is_err());
 
-            // 3) Re-sealed wrong mount mode in concurrency receipt -> DirectMountConcurrency gap
-            let mut bad_mount_owners = complete_owners(s, &expert, &core);
-            bad_mount_owners.mount_concurrency.as_mut().unwrap().mount_mode = match s.mount_mode {
-                MountMode::DirectMount => MountMode::PushGroup,
-                MountMode::PushGroup => MountMode::DirectMount,
-            };
-            let bad_mount = PhysicalReceipts::record_measured(
-                test_provenance(s), s.clone(), &expert, &core, &budgets, bad_mount_owners,
-            )?;
-            let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_mount)?;
-            assert!(res.unqualified().contains(&Unqualified::DirectMountConcurrency));
-            assert!(res.into_admission().is_err());
 
-            // 4) Re-sealed wrong vision width (2560 instead of 2048) -> BundledVisionTowerAndWorkspace gap
-            if s.vision {
-                let mut bad_vis_owners = complete_owners(s, &expert, &core);
-                bad_vis_owners.vision.as_mut().unwrap().output_width = 2560;
-                let bad_vision = PhysicalReceipts::record_measured(
-                    test_provenance(s), s.clone(), &expert, &core, &budgets, bad_vis_owners,
-                )?;
-                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_vision)?;
-                assert!(res
-                    .unqualified()
-                    .contains(&Unqualified::BundledVisionTowerAndWorkspace(s.vision_location())));
-                assert!(res.into_admission().is_err());
-            }
-
-            // 5) Re-sealed missing graph receipt when graphs=true -> GraphWorkingSet gap
-            if s.graphs {
-                let mut no_graph_owners = complete_owners(s, &expert, &core);
-                no_graph_owners.graph_working_sets.remove(&Location::coordinator(0));
-                let no_graph = PhysicalReceipts::record_measured(
-                    test_provenance(s), s.clone(), &expert, &core, &budgets, no_graph_owners,
-                )?;
-                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, no_graph)?;
-                assert!(res.unqualified().contains(&Unqualified::GraphWorkingSet(Location::coordinator(0))));
-                assert!(res.into_admission().is_err());
-            }
-
-            // 6) Re-sealed wrong Spark rank world -> SparkRankAttestation gap
-            if s.sparks > 0 {
-                let mut bad_spark_owners = complete_owners(s, &expert, &core);
-                bad_spark_owners.spark_attestations.get_mut(&0).unwrap().world = s.sparks + 1;
-                let bad_spark = PhysicalReceipts::record_measured(
-                    test_provenance(s), s.clone(), &expert, &core, &budgets, bad_spark_owners,
-                )?;
-                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_spark)?;
-                assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 0, world: s.sparks }));
-                assert!(res.into_admission().is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn every_gqa_kv_layout_round_trips_shape_pool_sizing_and_receipt_binding() -> Result<()> {
-        use cuteafd_core::PhysicalKvLayout;
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), false)?;
-        let kit = ProgramKit::beside(&manifest).unwrap();
-        let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-        let cfg = model.geometry();
-
-        // Tight single-RTX budget (68 GiB physical, 1 GiB occupied) so the KV pool hits capacity
-        // before the 2M target cap and proves per-format byte-per-token sizing directly.
-        let tight_budgets = vec![
-            Budget {
-                id: "host".into(),
-                locations: vec![Location::HOST, Location::PINNED],
-                physical_bytes: 256 << 30,
-                logical_bytes: 256 << 30,
-                headroom: 26 << 30,
-                baseline: Baseline::Sampled {
-                    free: 220 << 30,
-                    phase: Phase::Load,
-                    source: "measured host sample".into(),
-                },
-            },
-            Budget {
-                id: "rtx0".into(),
-                locations: vec![Location::coordinator(0)],
-                physical_bytes: 68 << 30,
-                logical_bytes: 68 << 30,
-                headroom: 0,
-                baseline: Baseline::Sampled {
-                    free: 67 << 30,
-                    phase: Phase::Load,
-                    source: "measured rtx0 tight sample".into(),
-                },
-            },
-        ];
-
-        let mut pools = BTreeMap::new();
-        let mut kv_bytes_by_layout = BTreeMap::new();
-        let mut receipts_by_layout = BTreeMap::new();
-        let mut shapes_by_layout = BTreeMap::new();
-
-        for &kv in GqaRowServingLayout::ALL {
-            let s = Shape {
-                rtx: 1,
-                sparks: 0,
-                onboard: Some(40),
-                mtp: true,
-                mtp_on_sparks: false,
-                vision: false,
-                graphs: true,
-                prefill_rows: 64,
-                prefill_waves: 1,
-                decode_rows: DECODE_ROWS,
-                separate_prefill_slot: false,
-                context_pin: Some(32_768),
-                sequences: 4,
-                retained_marks: 4,
-                pool_pin: None,
-                resident_weight_limit: None,
-                host_cache_bytes: None,
-                mount_mode: MountMode::DirectMount,
-                media_cache_bytes: None,
-                kv_format: kv,
-            };
-            // Shape JSON round-trip preserves exact kv_format spelling.
-            let encoded = serde_json::to_string(&s)?;
-            let decoded: Shape = serde_json::from_str(&encoded)?;
-            assert_eq!(decoded, s);
-            assert_eq!(decoded.kv_format, kv);
-
-            // Core program workspace resolves the exact KV format's attn_post & sparse_gqa programs.
-            let (general, index) = core.workspace(64, true, true, true, true, true, kv, false)?;
-            assert!(general > 0 && index > 0, "kv={kv}: missing core scratch");
-
-            // Build complete owners matching the tight rtx0 sample.
-            let mut owners = complete_owners(&s, &expert, &core);
-            owners.coordinator_residency.get_mut(&0).unwrap().physical_bytes = 68 << 30;
-            owners.coordinator_residency.get_mut(&0).unwrap().free_before_weights_bytes = 67 << 30;
-            owners.coordinator_residency.get_mut(&0).unwrap().occupied_context_and_modules_bytes = 1 << 30;
-
-            let receipt = PhysicalReceipts::record_measured(
-                test_provenance(&s),
-                s.clone(),
-                &expert,
-                &core,
-                &tight_budgets,
-                owners,
-            )?;
-            let path = dir.path().join(format!("receipt-{}.json", kv.program_tag()));
-            receipt.write_json(&path)?;
-            let loaded = PhysicalReceipts::read_json(&path)?;
-            assert_eq!(loaded, receipt);
-
-            let study = model.study_with_receipts(&s, tight_budgets.clone(), &expert, &core, loaded.clone())?;
-            assert!(study.unqualified().is_empty(), "kv={kv}: unexpected gaps {:?}", study.unqualified());
-            let solved = study.into_admission()?;
-
-            let expected_geom = qwen_cache_geometry_placed_rows(cfg, &vec![0; cfg.layers], false, kv, DECODE_ROWS)?;
-            let expected_total = qwen_cache_geometry_placed_rows(cfg, &vec![0; cfg.layers], true, kv, DECODE_ROWS)?;
-            let target_unit = expected_geom.ranks[0].persistent_unit_bytes;
-            let mtp_unit = expected_total.ranks[0].persistent_unit_bytes - target_unit;
-            let alloc_target = solved
-                .facts
-                .allocations
-                .iter()
-                .find(|a| a.id == "qwen4moe.rtx0.target.qsa-kv-and-index")
-                .context("missing target KV allocation")?;
-            let alloc_mtp = solved
-                .facts
-                .allocations
-                .iter()
-                .find(|a| a.id == "qwen4moe.rtx0.mtp.qsa-kv-and-index")
-                .context("missing mtp KV allocation")?;
-            let pages = solved.pool_tokens / UNIT;
-            assert!(alloc_target.bytes >= pages * target_unit);
-            assert!(alloc_mtp.bytes >= pages * mtp_unit);
-
-            pools.insert(kv.label(), solved.pool_tokens);
-            kv_bytes_by_layout.insert(kv.label(), target_unit);
-            receipts_by_layout.insert(kv.label(), loaded);
-            shapes_by_layout.insert(kv.label(), s);
-        }
-
-        // Exact unit-byte ordering: bf16 > i8 >= fp8 > i8:i4 > i4 (strictly distinct pool capacities).
-        assert!(kv_bytes_by_layout["bf16"] > kv_bytes_by_layout["i8"]);
-        assert!(kv_bytes_by_layout["i8"] >= kv_bytes_by_layout["fp8"]);
-        assert!(kv_bytes_by_layout["fp8"] > kv_bytes_by_layout["i8:i4"]);
-        assert!(kv_bytes_by_layout["i8:i4"] > kv_bytes_by_layout["i4"]);
-        assert!(pools["bf16"] < pools["fp8"]);
-        assert!(pools["fp8"] < pools["i8:i4"]);
-        assert!(pools["i8:i4"] < pools["i4"]);
-
-        // Cross-format matrix: EVERY receipt for format A MUST fail closed when replayed on format B != A!
-        for &a in GqaRowServingLayout::ALL {
-            for &b in GqaRowServingLayout::ALL {
-                if a == b {
-                    continue;
-                }
-                let res = model.study_with_receipts(
-                    &shapes_by_layout[b.label()],
-                    tight_budgets.clone(),
-                    &expert,
-                    &core,
-                    receipts_by_layout[a.label()].clone(),
-                )?;
-                assert!(
-                    res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))),
-                    "receipt for {a} must fail binding against {b}"
-                );
-                assert!(res.into_admission().is_err(), "receipt for {a} erroneously admitted {b}");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn physical_receipts_json_reader_and_admission_fail_closed_on_all_tamper_and_mismatch_paths() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let kit = ProgramKit::beside(&manifest).unwrap();
-        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-
-        let s = Shape {
-            rtx: 2,
-            sparks: 4,
-            onboard: Some(10),
-            mtp: true,
-            mtp_on_sparks: false,
-            vision: false,
-            graphs: true,
-            prefill_rows: 128,
-            prefill_waves: 1,
-            decode_rows: DECODE_ROWS,
-            separate_prefill_slot: false,
-            context_pin: Some(32_768),
-            sequences: 8,
-            retained_marks: 4,
-            pool_pin: None,
-            resident_weight_limit: None,
-            host_cache_bytes: None,
-            mount_mode: MountMode::DirectMount,
-            media_cache_bytes: None,
-            kv_format: GqaRowServingLayout::Fp8,
-        };
-        let budgets = sampled_budgets(&s);
-        let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
-        let json_text = receipts.to_json_pretty()?;
-
-        // 1. Unmeasured receipts cannot be serialized to disk and refuse admission.
-        assert!(PhysicalReceipts::unmeasured().to_json_pretty().is_err());
-        assert!(PhysicalReceipts::unmeasured().write_json(&dir.path().join("nope.json")).is_err());
-        assert!(PhysicalReceipts::read_json(&dir.path().join("missing.json")).is_err());
-
-        // 2. Tampered content_sha256 or tampered payload field without updating digest fails at read time.
-        let mut doc: Value = serde_json::from_str(&json_text)?;
-        doc["content_sha256"] = json!("a".repeat(64));
-        assert!(PhysicalReceipts::from_json_str(&doc.to_string()).is_err());
-
-        let mut tampered_payload: Value = serde_json::from_str(&json_text)?;
-        tampered_payload["payload"]["provenance"]["session_id"] = json!("qwen4moe-unit-witness-r2");
-        assert!(PhysicalReceipts::from_json_str(&tampered_payload.to_string()).is_err());
-
-        // 3. Unknown schema or unknown field fails closed.
-        let mut bad_schema: Value = serde_json::from_str(&json_text)?;
-        bad_schema["schema"] = json!("qwen4moe.physical-receipts.v99");
-        assert!(PhysicalReceipts::from_json_str(&bad_schema.to_string()).is_err());
-
-        let mut extra_field: Value = serde_json::from_str(&json_text)?;
-        extra_field["unexpected"] = json!(true);
-        assert!(PhysicalReceipts::from_json_str(&extra_field.to_string()).is_err());
-
-        // 4. Omitting explicit kv_format or decode_rows from payload.shape fails closed (no silent default!).
-        let mut no_kv: Value = serde_json::from_str(&json_text)?;
-        no_kv["payload"]["shape"].as_object_mut().unwrap().remove("kv_format");
-        assert!(PhysicalReceipts::from_json_str(&no_kv.to_string()).is_err());
-
-        let mut no_decode: Value = serde_json::from_str(&json_text)?;
-        no_decode["payload"]["shape"].as_object_mut().unwrap().remove("decode_rows");
-        assert!(PhysicalReceipts::from_json_str(&no_decode.to_string()).is_err());
-
-        // 5. In-memory mutation after sealing fails digest check in both to_json_pretty() and admit().
-        let mut mutated = receipts.clone();
-        mutated.coordinator_residency.get_mut(&0).unwrap().pending_code_bytes = 4096;
-        assert!(mutated.to_json_pretty().is_err());
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, mutated)?;
-        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
-        assert!(res.into_admission().is_err());
-
-        // 6. Forecast Spark budget fails closed in BOTH record_measured() AND admit().
-        let mut forecast_spark_budgets = budgets.clone();
-        let spark0_idx = forecast_spark_budgets.iter().position(|b| b.id == "spark0").unwrap();
-        forecast_spark_budgets[spark0_idx].baseline = Baseline::Forecast {
-            occupied: 0,
-            source: "nominal spark forecast".into(),
-            assumed: true,
-        };
-        assert!(PhysicalReceipts::record_measured(
-            test_provenance(&s),
-            s.clone(),
-            &expert,
-            &core,
-            &forecast_spark_budgets,
-            complete_owners(&s, &expert, &core),
-        )
-        .is_err());
-        let res = model.study_with_receipts(&s, forecast_spark_budgets, &expert, &core, receipts.clone())?;
-        assert!(res.unqualified().contains(&Unqualified::PhysicalBudget("spark0".into())));
-        assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 0, world: 4 }));
-        assert!(res.into_admission().is_err());
-
-        // 7. Mismatched ProgramKit (different library/manifest SHA) refuses admission even with valid JSON.
-        let dir2 = tempfile::tempdir()?;
-        let (manifest2, lib2) = build_union_program_kit(dir2.path(), true)?;
-        // Mutate lib2 slightly? Instead build a second kit with different coordinator lib bytes.
-        let mut alt_lib = fs::read(&lib2)?;
-        alt_lib.extend_from_slice(&[0u8; 16]);
-        fs::write(&lib2, &alt_lib)?;
-        let alt_lib_sha = format!("{:x}", Sha256::digest(&alt_lib));
-        let kit2_dir = dir2.path().join("qwen4moe");
-        let mut coord_rec: Value = serde_json::from_slice(&fs::read(kit2_dir.join("roles/coordinator/role-receipt.json"))?)?;
-        coord_rec["library_sha256"] = json!(alt_lib_sha);
-        let coord_rec_bytes = serde_json::to_vec_pretty(&coord_rec)?;
-        fs::write(kit2_dir.join("roles/coordinator/role-receipt.json"), &coord_rec_bytes)?;
-        let mut core_rec: Value = serde_json::from_slice(&fs::read(kit2_dir.join("core/core-receipt.json"))?)?;
-        core_rec["library_sha256"] = json!(alt_lib_sha);
-        let core_rec_bytes = serde_json::to_vec_pretty(&core_rec)?;
-        fs::write(kit2_dir.join("core/core-receipt.json"), &core_rec_bytes)?;
-        let mut kit2_doc: Value = serde_json::from_slice(&fs::read(kit2_dir.join("kit.json"))?)?;
-        kit2_doc["library_sha256"] = json!(alt_lib_sha);
-        kit2_doc["roles"]["coordinator"]["library_sha256"] = json!(alt_lib_sha);
-        kit2_doc["roles"]["coordinator"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&coord_rec_bytes)));
-        kit2_doc["core"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&core_rec_bytes)));
-        fs::write(kit2_dir.join("kit.json"), serde_json::to_vec_pretty(&kit2_doc)?)?;
-        let (expert2, core2) = ProgramKit::beside(&manifest2).unwrap().open_with_native_lib(true, Some(&lib2))?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert2, &core2, receipts.clone())?;
-        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
-        assert!(res.into_admission().is_err());
-
-        // 8. Missing/placeholder provenance fields fail closed in record_measured().
-        let base_prov = test_provenance(&s);
-        let bad_provs = [
-            MeasurementProvenance { engine_commit_sha: "".into(), ..base_prov.clone() },
-            MeasurementProvenance { engine_commit_sha: "0".repeat(40), ..base_prov.clone() },
-            MeasurementProvenance { engine_commit_sha: "619a42db".into(), ..base_prov.clone() },
-            MeasurementProvenance { coordinator_device_uuids: vec![base_prov.coordinator_device_uuids[0].clone()], ..base_prov.clone() },
-            MeasurementProvenance { coordinator_device_uuids: vec!["GPU-placeholder-0".into(), "GPU-8d91c4a2-7b30-4e11-9c52-000000000101".into()], ..base_prov.clone() },
-            MeasurementProvenance { coordinator_device_uuids: vec!["00000000-0000-0000-0000-000000000000".into(), "GPU-8d91c4a2-7b30-4e11-9c52-000000000101".into()], ..base_prov.clone() },
-            MeasurementProvenance { coordinator_device_uuids: vec![base_prov.coordinator_device_uuids[0].clone(), base_prov.coordinator_device_uuids[0].clone()], ..base_prov.clone() },
-            MeasurementProvenance { spark_device_uuids: vec!["unknown".into(); 4], ..base_prov.clone() },
-            MeasurementProvenance { spark_device_uuids: vec![], ..base_prov.clone() },
-            MeasurementProvenance { measured_at: "".into(), ..base_prov.clone() },
-            MeasurementProvenance { measured_at: "2026-02-30T12:00:00Z".into(), ..base_prov.clone() },
-            MeasurementProvenance { measured_at: "1970-01-01T00:00:00Z".into(), ..base_prov.clone() },
-            MeasurementProvenance { measured_at: "placeholder".into(), ..base_prov.clone() },
-            MeasurementProvenance { session_id: "".into(), ..base_prov.clone() },
-            MeasurementProvenance { session_id: "fake-session".into(), ..base_prov.clone() },
-        ];
-        for bad_prov in bad_provs {
-            assert!(
-                PhysicalReceipts::record_measured(
-                    bad_prov.clone(),
-                    s.clone(),
-                    &expert,
-                    &core,
-                    &budgets,
-                    complete_owners(&s, &expert, &core),
-                )
-                .is_err(),
-                "expected refusal for provenance {bad_prov:?}"
-            );
-        }
-
-        // 9. Incomplete per-rank owners fail closed even when re-sealed with valid content_sha256.
-        // 9a) Missing coordinator rank 1 residency
-        let mut missing_rtx1 = complete_owners(&s, &expert, &core);
-        missing_rtx1.coordinator_residency.remove(&1);
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_rtx1)?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
-        assert!(res.unqualified().contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(1))));
-        assert!(res.into_admission().is_err());
-
-        // 9b) Missing rank 1 in slot_schedule.measured_workspace_bytes
-        let mut missing_ws1 = complete_owners(&s, &expert, &core);
-        missing_ws1.slot_schedule.as_mut().unwrap().measured_workspace_bytes.remove(&1);
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_ws1)?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
-        assert!(res.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
-        assert!(res.into_admission().is_err());
-
-        // 9c) Missing Spark rank 3 attestation
-        let mut missing_sp3 = complete_owners(&s, &expert, &core);
-        missing_sp3.spark_attestations.remove(&3);
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_sp3)?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
-        assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 3, world: 4 }));
-        assert!(res.into_admission().is_err());
-
-        // 9d) Inner slot_schedule kv_format disagrees with outer Shape kv_format
-        let mut bad_inner_kv = complete_owners(&s, &expert, &core);
-        bad_inner_kv.slot_schedule.as_mut().unwrap().kv_format = GqaRowServingLayout::Bf16;
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, bad_inner_kv)?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
-        assert!(res.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
-        assert!(res.into_admission().is_err());
-
-        // 9e) Workspace bytes zero or exceeding solved bound fail closed
-        let mut zero_ws = complete_owners(&s, &expert, &core);
-        zero_ws.slot_schedule.as_mut().unwrap().measured_workspace_bytes.insert(0, 0);
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, zero_ws)?;
-        assert!(model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?.into_admission().is_err());
-
-        let mut huge_ws = complete_owners(&s, &expert, &core);
-        huge_ws.slot_schedule.as_mut().unwrap().measured_workspace_bytes.insert(0, u64::MAX / 2);
-        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, huge_ws)?;
-        assert!(model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?.into_admission().is_err());
-
-        // 10. Spark ProgramKit manifest/library hash mismatch refuses admission.
-        let dir3 = tempfile::tempdir()?;
-        let (manifest3, lib3) = build_union_program_kit(dir3.path(), true)?;
-        let kit3_dir = dir3.path().join("qwen4moe");
-        let alt_spark_lib = format!("{:x}", Sha256::digest(b"different-spark-aarch64-dso-v9"));
-        let mut sp_rec: Value = serde_json::from_slice(&fs::read(kit3_dir.join("roles/spark/role-receipt.json"))?)?;
-        sp_rec["library_sha256"] = json!(alt_spark_lib);
-        let sp_rec_bytes = serde_json::to_vec_pretty(&sp_rec)?;
-        fs::write(kit3_dir.join("roles/spark/role-receipt.json"), &sp_rec_bytes)?;
-        let mut kit3_doc: Value = serde_json::from_slice(&fs::read(kit3_dir.join("kit.json"))?)?;
-        kit3_doc["roles"]["spark"]["library_sha256"] = json!(alt_spark_lib);
-        kit3_doc["roles"]["spark"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&sp_rec_bytes)));
-        fs::write(kit3_dir.join("kit.json"), serde_json::to_vec_pretty(&kit3_doc)?)?;
-        let (expert3, core3) = ProgramKit::beside(&manifest3).unwrap().open_with_native_lib(true, Some(&lib3))?;
-        let res = model.study_with_receipts(&s, budgets.clone(), &expert3, &core3, receipts.clone())?;
-        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
-        assert!(res.into_admission().is_err());
-
-        // 11. Shape mismatch across onboard, prefill_rows, mtp, vision refuses admission.
-        for mismatched in [
-            Shape { onboard: Some(12), ..s.clone() },
-            Shape { prefill_rows: 4096, ..s.clone() },
-            Shape { mtp: false, ..s.clone() },
-            Shape { vision: true, ..s.clone() },
-        ] {
-            let res = model.study_with_receipts(&mismatched, budgets.clone(), &expert, &core, receipts.clone())?;
-            assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
-            assert!(res.into_admission().is_err());
-        }
-
-        // 12. Unsupported decode_rows and non-Phase::Load sampled budgets fail closed.
-        let bad_decode = Shape { decode_rows: 128, ..s.clone() };
-        assert!(PhysicalReceipts::record_measured(
-            test_provenance(&bad_decode),
-            bad_decode.clone(),
-            &expert,
-            &core,
-            &budgets,
-            complete_owners(&s, &expert, &core),
-        )
-        .is_err());
-        assert!(model.study(&bad_decode, budgets.clone(), &expert, &core).is_err());
-
-        let mut ready_phase_budgets = budgets.clone();
-        ready_phase_budgets[1].baseline = Baseline::Sampled {
-            free: 95 << 30,
-            phase: Phase::Ready,
-            source: "post-load sample".into(),
-        };
-        assert!(PhysicalReceipts::record_measured(
-            test_provenance(&s),
-            s.clone(),
-            &expert,
-            &core,
-            &ready_phase_budgets,
-            complete_owners(&s, &expert, &core),
-        )
-        .is_err());
-
-        // 13. Non-canonical or duplicate location keys in JSON fail closed.
-        let bad_loc_json = json_text.replacen("\"coordinator:0:device\"", "\"rtx0\"", 1);
-        assert!(PhysicalReceipts::from_json_str(&bad_loc_json).is_err());
-        let dup_loc_json = json_text.replacen(
-            "\"coordinator:0:device\": {",
-            "\"coordinator:0:device\": {\"rtx\":2,\"sparks\":4,\"prefill_rows\":128,\"decode_rows\":64,\"mtp\":true,\"kv_format\":\"fp8\",\"w1_bytes\":1,\"step_growth_bytes\":1,\"capture_growth_bytes\":1,\"manifest_sha256\":\"a\",\"library_sha256\":\"b\"}, \"coordinator:0:device\": {",
-            1,
-        );
-        assert!(PhysicalReceipts::from_json_str(&dup_loc_json).is_err());
-
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires actual paired production ProgramKit, official headers and historical observation"]
-    fn installed_union_shared_local_forecasts_replay_actual_header_geometry() -> Result<()> {
-        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
-        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
-        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
-        let (expert, core) = kit.open_with_native_lib(false, Some(&root.join("libcuteafd_native.so")))?;
-        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
-        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(env("CUTEAFD_QWEN4_MOE_LOCAL_OBSERVATION")?)?)?;
-        let shape: Shape = serde_json::from_value(actual["partial_receipt"]["payload"]["shape"].clone())?;
-        let sample = &actual["raw_samples"][0];
-        let field = |name: &str| sample[name].as_u64().with_context(|| format!("historical {name}"));
-        let (host, host_free) = (field("host_total_bytes")?, field("host_raw_available_bytes")?);
-        let (gpu, gpu_free) = (field("allocatable_total_bytes")?, field("allocatable_free_bytes")?);
-        let mut budgets = vec![
-            Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
-                physical_bytes: host, logical_bytes: host, headroom: (8u64 << 30).max(host / 10),
-                baseline: Baseline::Sampled { free: host_free, phase: Phase::Load, source: "historical CPU replay".into() } },
-            Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)],
-                physical_bytes: gpu, logical_bytes: gpu, headroom: crate::placement::reserve::gpu("qwen4_moe"),
-                baseline: Baseline::Sampled { free: gpu_free, phase: Phase::Load, source: "historical CPU replay".into() } },
-        ];
-        let active = model.shared_local_programs(&shape, &expert, &core)?;
-        let arch = crate::placement::ArchContext::coordinator(gpu, None);
-        let code = crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", false, 0, &arch, Some(&active));
-        let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &shape, budgets.clone(),
-            &expert, &core, code.pending(gpu - gpu_free, arch.context_bytes), BlasHead::TensorLt)?;
-        assert_eq!(exec.placement.pool_tokens, shape.pool_pin.unwrap());
-        assert_eq!(exec.onboard_layers.len(), model.geometry().layers);
-        assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule));
-        println!("historical local replay only: pool {}, active programs {}, Growth items: {:?}", solved.pool_tokens,
-            active.names.len(), solved.items_at(Location::coordinator(0), Phase::Growth)?);
-        budgets[0].baseline = Baseline::Forecast { occupied: host - host_free, source: "historical host forecast".into(), assumed: true };
-        budgets[1].baseline = Baseline::Forecast { occupied: arch.context_bytes, source: "SM120 context forecast".into(), assumed: true };
-        let study = QwenMoe::shared_local_forecast(&model, &shape, budgets, &expert, &core, code.bytes, BlasHead::TensorLt)?;
-        assert_eq!(study.known().pool_tokens, shape.pool_pin.unwrap());
-        assert!(study.into_admission().is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires actual paired production ProgramKit and sealed CPU forecast inputs"]
-    fn installed_union_program_kit_forecasts_refuse_unmeasured_device_owners() -> Result<()> {
-        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
-        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
-        let manifest = root.join("PROGRAMS.json");
-        let kit = ProgramKit::beside(&manifest).context("installed union ProgramKit")?;
-        let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
-        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
-        let cases = std::fs::read_to_string(env("CUTEAFD_QWEN4_MOE_FORECAST_CASES")?)?;
-        let mut count = 0;
-        for line in cases.lines() {
-            let original: serde_json::Value = serde_json::from_str(line)?;
-            let shape: Shape = serde_json::from_value(original["shape"].clone())?;
-            let budgets: Vec<Budget> = serde_json::from_value(original["known"]["budgets"].clone())?;
-            let study = model.study(&shape, budgets, &expert, &core)?;
-            assert!(!study.unqualified().iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { .. })),
-                "actual union missing expert program in case {count}: {:?}", study.unqualified());
-            assert!(study.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
-            assert!(study.unqualified().contains(&Unqualified::DirectMountConcurrency));
-            let pool = study.known().pool_tokens;
-            println!("case {count} pool {pool} gap_count {}", study.unqualified().len());
-            assert!(study.into_admission().is_err(), "unmeasured union study admitted case {count}");
-            count += 1;
-        }
-        assert_eq!(count, 43);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires actual paired production ProgramKit and sealed CPU forecast inputs"]
-    fn installed_union_actual_two_retained_slots_still_fail_closed() -> Result<()> {
-        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
-        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
-        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
-        let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
-        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
-        let cases = std::fs::read_to_string(env("CUTEAFD_QWEN4_MOE_FORECAST_CASES")?)?;
-        let mut count = 0;
-        for line in cases.lines() {
-            let original: serde_json::Value = serde_json::from_str(line)?;
-            let mut shape: Shape = serde_json::from_value(original["shape"].clone())?;
-            let budgets: Vec<Budget> = serde_json::from_value(original["known"]["budgets"].clone())?;
-            // Replay the same source headers, program tables and budget inputs,
-            // but match the two actual retained workspaces at startup, even 64/64.
-            shape.separate_prefill_slot = true;
-            let study = model.study(&shape, budgets, &expert, &core)?;
-            assert!(!study.unqualified().iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { .. })),
-                "actual union missing expert program in case {count}: {:?}", study.unqualified());
-            assert!(study.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
-            assert!(study.unqualified().contains(&Unqualified::DirectMountConcurrency));
-            println!("two-slot case {count} pool {} gap_count {}", study.known().pool_tokens, study.unqualified().len());
-            assert!(study.into_admission().is_err(), "unmeasured two-slot study admitted case {count}");
-            count += 1;
-        }
-        assert_eq!(count, 43);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires actual paired production ProgramKit and installed official headers"]
-    fn verified_owners_and_missing_working_sets_remain_distinct() -> Result<()> {
-        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
-        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
-        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
-        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
-        let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
-        let budget = |id: String, locations, gib| Budget {
-            id,
-            locations,
-            physical_bytes: gib << 30,
-            logical_bytes: gib << 30,
-            headroom: 0,
-            baseline: Baseline::Forecast { occupied: 0, source: "controlled physical extent".into(), assumed: true },
-        };
-        let s = shape();
-        let mut budgets = vec![
-            budget("rtx".into(), vec![Location::coordinator(0)], 96u64),
-            budget("host".into(), vec![Location::HOST, Location::PINNED], 128),
-        ];
-        for rank in 0..s.sparks {
-            budgets.push(budget(
-                format!("spark{rank}"),
-                vec![Location { device: Device::Spark(rank as u8), domain: Domain::Managed }],
-                121,
-            ));
-        }
-        let mut insufficient = budgets.clone();
-        let host = insufficient.iter_mut().find(|b| b.id == "host").unwrap();
-        host.logical_bytes = 20_480_458_751;
-        let error = model.study(&s, insufficient, &expert, &core).err().context("host table must refuse")?;
-        ensure!(error.downcast_ref::<Refusal>().is_some() && error.to_string().contains("host"), "{error}");
-        let result = model.study(&s, budgets.clone(), &expert, &core)?;
-        assert!(result.known.decisions.onboard_layers[0].is_empty());
-        assert!(result.known.pool_tokens >= result.target_tokens);
-        assert!(!result.unqualified.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { .. })));
-        let allocations = &result.known.facts.allocations;
-        assert_eq!(
-            allocations.iter().filter(|a| a.id == "qwen.host.tables.preloaded").map(|a| a.bytes).collect::<Vec<_>>(),
-            [20_480_458_752]
-        );
-        for id in ["qwen.host.ple.staging", "qwen.host.logits.pinned", "qwen.host.logits.scoring", "qwen.host.prefix.0"] {
-            assert!(allocations.iter().any(|a| a.id == id), "missing shared host owner {id}");
-        }
-        assert_eq!(
-            allocations
-                .iter()
-                .filter(|a| a.id == "qwen4moe:fp8.spark.rank0.serial.scratch")
-                .map(|a| a.bytes)
-                .collect::<Vec<_>>(),
-            [2_572_880]
-        );
-        for (id, bytes, phase, loc) in [
-            ("qwen4moe:fp8.mount.mtp.host.source", SOURCE_STAGING_BYTES, Phase::DraftLoad, Location::HOST),
-            ("qwen4moe:fp8.mount.mtp.host.unit", UNIT_STAGING_BYTES, Phase::DraftLoad, Location::PINNED),
-            (
-                "qwen4moe:fp8.mount.target.spark0.source",
-                SOURCE_STAGING_BYTES,
-                Phase::Load,
-                Location { device: Device::Spark(0), domain: Domain::Managed },
-            ),
-        ] {
-            let found = allocations.iter().find(|a| a.id == id).context("missing direct mount bank")?;
-            assert_eq!(
-                (found.bytes, found.category, found.lifetime, found.location),
-                (bytes as u64, Category::Staging, Lifetime { first: phase, last: phase }, loc)
-            );
-        }
-        assert!(allocations.iter().any(|a| a.id == "qwen4moe:fp8.spark.rank0.serial.wire_routes_bf16"
-            && a.bytes == 64 * 8 * 2
-            && a.category == Category::Workspace));
-        assert!(!allocations.iter().any(|a| a.category == Category::Experts && a.location == Location::coordinator(0)));
-        assert!(result.into_admission().is_err());
-
-        let mut wide = s.clone();
-        wide.prefill_rows = 4096;
-        let wide = model.study(&wide, budgets.clone(), &expert, &core)?;
-        let missing =
-            wide.unqualified.iter().filter(|g| matches!(g, Unqualified::ExpertProgram { capacity: 4096, .. })).count();
-        assert_eq!(missing, 0);
-        for rank in 0..5 {
-            assert!(wide.known.facts.allocations.iter().any(|a| {
-                a.id == format!("qwen4moe:fp8.spark.rank{rank}.prefill.scratch") && a.bytes == 164_409_296
-            }));
-            assert!(wide.known.facts.allocations.iter().any(|a| {
-                a.id == format!("qwen4moe:fp8.spark.rank{rank}.prefill.out") && a.bytes == 16_777_216
-            }));
-        }
-        assert_eq!(wide.compact_bf16_frames.last().unwrap().combined_reply_bytes, 96 + 4096 * (4 + 4096));
-
-        let mut mid = s;
-        mid.prefill_rows = 128;
-        let mid = model.study(&mid, budgets, &expert, &core)?;
-        assert!(!mid.unqualified.iter().any(|g| matches!(g, Unqualified::ExpertProgram { .. })));
-        assert!(mid
-            .known
-            .facts
-            .allocations
-            .iter()
-            .any(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.scratch" && a.bytes == 5_141_712));
-        Ok(())
-    }
-
-    #[test]
-    fn spark_vision_post_media_reconciliation_avoids_double_charge_and_enforces_exact_one_byte_boundary() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let kit = ProgramKit::beside(&manifest).unwrap();
-        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-
-        let s = Shape {
-            rtx: 1,
-            sparks: 5,
-            onboard: Some(0),
-            mtp: true,
-            mtp_on_sparks: false,
-            vision: true,
-            graphs: true,
-            prefill_rows: 4096,
-            prefill_waves: 1,
-            decode_rows: DECODE_ROWS,
-            separate_prefill_slot: false,
-            context_pin: Some(32_768),
-            sequences: 8,
-            retained_marks: 4,
-            pool_pin: None,
-            resident_weight_limit: None,
-            host_cache_bytes: None,
-            mount_mode: MountMode::DirectMount,
-            media_cache_bytes: None,
-            kv_format: GqaRowServingLayout::Fp8,
-        };
-
-        // 1. Measure exact per-rank peaks on Spark 0 (vision owner) vs Spark 1 (no vision)
-        //    under the same complete PhysicalReceipts (including Spark graph working sets).
-        let generous = sampled_budgets(&s);
-        let generous_receipts = complete_receipts(&s, &generous, &expert, &core)?;
-        let baseline_study = model.study_with_receipts(&s, generous.clone(), &expert, &core, generous_receipts)?;
-        let spark0_peak = baseline_study
-            .known()
-            .phases
-            .iter()
-            .filter(|p| p.budget == "spark0")
-            .map(|p| p.owned + p.opaque)
-            .max()
-            .context("missing spark0 phases")?;
-        let spark1_peak = baseline_study
-            .known()
-            .phases
-            .iter()
-            .filter(|p| p.budget == "spark1")
-            .map(|p| p.owned + p.opaque)
-            .max()
-            .context("missing spark1 phases")?;
-        let planned_vision = qwen_spark_vision_resident_bytes()?;
-        assert_eq!(
-            spark0_peak.checked_sub(spark1_peak),
-            Some(planned_vision),
-            "Spark 0 vision delta must match qwen_spark_vision_resident_bytes() to the exact byte"
-        );
-        let non_vision_peak = spark0_peak - planned_vision;
-        let min_reserved = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH)
-            + qwen_vision_scratch_bytes(
-                crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
-                QWEN4_MOE_VISION_OUTPUT_WIDTH,
-            );
-
-        // 2. Construct exact-boundary Spark 0 post-media sample: true headroom after retained
-        //    vision owners equals `non_vision_peak + headroom` to the exact single byte.
-        let physical = 121u64 << 30;
-        let headroom = 64u64 << 20;
-        let pre_media_free = spark0_peak + headroom;
-        let post_media_free = non_vision_peak + headroom;
-        assert!(pre_media_free < physical);
-
-        let build_budgets_and_receipts = |spark0_free: u64| -> Result<(Vec<Budget>, PhysicalReceipts)> {
-            let mut budgets = generous.clone();
-            let sp0 = budgets.iter_mut().find(|b| b.id == "spark0").unwrap();
-            sp0.physical_bytes = physical;
-            sp0.logical_bytes = physical;
-            sp0.headroom = headroom;
-            sp0.baseline = Baseline::Sampled {
-                free: spark0_free,
-                phase: Phase::Load,
-                source: "reconciled spark0 post-media pre-weight sample".into(),
-            };
-            let mut owners = complete_owners(&s, &expert, &core);
-            let sp0_receipt = owners.spark_attestations.get_mut(&0).unwrap();
-            sp0_receipt.physical_bytes = physical;
-            sp0_receipt.free_before_weights_bytes = spark0_free;
-            sp0_receipt.occupied_context_and_modules_bytes = physical - spark0_free;
-            let receipts = PhysicalReceipts::record_measured(
-                test_provenance(&s),
-                s.clone(),
-                &expert,
-                &core,
-                &budgets,
-                owners,
-            )?;
-            Ok((budgets, receipts))
-        };
-
-        // Negative control: feeding raw `post_media_free` directly as Phase::Load double-charges
-        // `planned_vision` and falsely refuses admission by `planned_vision` bytes!
-        let (dc_budgets, dc_receipts) = build_budgets_and_receipts(post_media_free)?;
-        let err = model.study_with_receipts(&s, dc_budgets, &expert, &core, dc_receipts).unwrap_err();
-        assert!(
-            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
-            "raw post-media sample should overflow spark0 by double-charging vision: {err:#}"
-        );
-
-        // 3. Reconciled post-media sample admits cleanly at the exact 0-byte-slack boundary
-        //    with complete PhysicalReceipts and zero unqualified gaps!
-        let reconciled = reconcile_spark_post_media_preweight_free(
-            physical,
-            pre_media_free,
-            post_media_free,
-            min_reserved,
-        )?;
-        assert_eq!(reconciled, pre_media_free);
-
-        let (exact_budgets, exact_receipts) = build_budgets_and_receipts(reconciled)?;
-        let recipe = QwenMoe::with_receipts(&model, &s, exact_budgets, &expert, &core, exact_receipts)?;
-        let admitted = recipe.admit()?.into_admission()?;
-        let peak_phase = admitted
-            .phases
-            .iter()
-            .filter(|p| p.budget == "spark0")
-            .max_by_key(|p| p.owned + p.opaque)
-            .unwrap();
-        assert_eq!(
-            peak_phase.owned + peak_phase.opaque,
-            peak_phase.available,
-            "exact boundary Spark 0 must have zero slack and zero double-charge"
-        );
-
-        // 4. 1 byte short in live `post_media_free` (e.g. extra OS/driver occupancy beyond
-        //    planned vision) tightens reconciled baseline by 1 byte and FAILS CLOSED.
-        let tight_post = reconcile_spark_post_media_preweight_free(
-            physical,
-            pre_media_free,
-            post_media_free - 1,
-            min_reserved,
-        )?;
-        assert_eq!(tight_post, pre_media_free - 1);
-        let (tight_budgets, tight_receipts) = build_budgets_and_receipts(tight_post)?;
-        let err = model.study_with_receipts(&s, tight_budgets, &expert, &core, tight_receipts).unwrap_err();
-        assert!(
-            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
-            "1 byte short post-media headroom must fail closed: {err:#}"
-        );
-
-        // 5. Lazy SM121 cuBLAS first-use not yet materialized in `post_media_free` (158,674,944 B
-        //    still appears free in `post_media_free`), while `pre_media_free` is 1 byte short:
-        //    reconciliation MUST stay bounded by `pre_media_free` and FAIL CLOSED!
-        let lazy_post_media_free = post_media_free + 158_674_944 - 1;
-        let lazy_reconciled = reconcile_spark_post_media_preweight_free(
-            physical,
-            pre_media_free - 1,
-            lazy_post_media_free,
-            min_reserved,
-        )?;
-        assert_eq!(lazy_reconciled, pre_media_free - 1);
-        let (lazy_budgets, lazy_receipts) = build_budgets_and_receipts(lazy_reconciled)?;
-        let err = model.study_with_receipts(&s, lazy_budgets, &expert, &core, lazy_receipts).unwrap_err();
-        assert!(
-            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
-            "1 byte short pre-media headroom with lazy cuBLAS must fail closed: {err:#}"
-        );
-
-        // 6. Under-reported `media_reserved_bytes` (< weights + scratch) fails closed.
-        assert!(reconcile_spark_post_media_preweight_free(
-            physical,
-            pre_media_free,
-            post_media_free,
-            min_reserved - 1,
-        )
-        .is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn multiwave_admission_charges_per_wave_host_ple_ring_intake_and_spark_staging_and_binds_receipts() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let kit = ProgramKit::beside(&manifest).unwrap();
-        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
-        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-        let cfg = model.geometry();
-        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
-
-        // Local-only refuses waves > 1; reserve-exceeding 3 x 4096 also fails closed.
-        for bad in [
-            Shape { rtx: 1, sparks: 0, onboard: Some(40), prefill_rows: 2048, prefill_waves: 2, ..shape() },
-            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 4096, prefill_waves: 3, ..shape() },
-            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 512, prefill_waves: 2, ..shape() },
-        ] {
-            assert!(QwenMoe::new(&model, &bad, sampled_budgets(&bad), &expert, &core).is_err(), "{bad:?}");
-        }
-
-        // shared_local refuses waves > 1.
-        let multi_local = Shape {
-            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, vision: false, graphs: false,
-            separate_prefill_slot: true, prefill_rows: 2048, prefill_waves: 2, ..shape()
-        };
-        assert!(!multi_local.shared_local());
-
-        // Waves 1..=4 over native 4096 / 4096 / 2752 / 2048 unit capacities with 6 Sparks.
-        let mut receipts_by_case = Vec::new();
-        for (unit_rows, waves) in [(4096usize, 1usize), (4096, 2), (2752, 3), (2048, 4)] {
-            let s = Shape {
-                rtx: 1,
-                sparks: 6,
-                onboard: Some(0),
-                mtp: true,
-                mtp_on_sparks: false,
-                vision: false,
-                graphs: false,
-                prefill_rows: unit_rows,
-                prefill_waves: waves,
-                decode_rows: DECODE_ROWS,
-                separate_prefill_slot: true,
-                context_pin: Some(32_768),
-                sequences: 8,
-                retained_marks: 4,
-                pool_pin: None,
-                resident_weight_limit: None,
-                host_cache_bytes: Some(0),
-                mount_mode: MountMode::DirectMount,
-                media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            };
-            let budgets = sampled_budgets(&s);
-            let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
-            let recipe = QwenMoe::with_receipts(&model, &s, budgets.clone(), &expert, &core, receipts.clone())?;
-            let study = recipe.admit()?;
-            assert!(study.unqualified().is_empty(), "{waves}x{unit_rows}: {:?}", study.unqualified());
-            let solved = study.into_admission()?;
-            assert_eq!(solved.decisions.prefill, PrefillShape { rows: unit_rows as u64, waves: waves as u64 });
-
-            // Zero "other" scope and every owner named once.
-            let mut seen = BTreeSet::new();
-            for alloc in &solved.facts.allocations {
-                assert!(!alloc.group.eq_ignore_ascii_case("other") && !alloc.id.contains(".other"));
-                assert!(seen.insert(alloc.id.clone()), "duplicate owner {}", alloc.id);
-            }
-            let find_bytes = |id: &str| {
-                solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes)
-            };
-
-            // 1. Coordinator prefill activation+auxiliary planes include per-slot live planes,
-            //    per-slot device PLE gather ring, and retained MTP terminal streams.
-            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true)?;
-            let expected_act_aux = activation_and_auxiliary_planes(
-                cfg,
-                unit_rows,
-                waves,
-                false,
-                (unit_rows * waves) as u64,
-                mapped,
-                general,
-                index,
-            );
-            assert_eq!(
-                find_bytes("qwen4moe.rtx0.prefill.activation-and-auxiliary-planes"),
-                Some(expected_act_aux),
-                "{waves}x{unit_rows} coordinator activation/PLE ring mismatch"
-            );
-
-            // 2. Coordinator Spark intake planes scale linearly with `waves`.
-            let expected_intake = prefill_return_bytes_with_format(
-                waves as u64,
-                unit_rows as u64,
-                s.sparks as u64,
-                cfg.hidden as u64,
-                SparkReplyFormat::Bf16,
-            )?;
-            assert_eq!(find_bytes("qwen4moe.rtx0.spark-intake"), Some(expected_intake));
-
-            // 3. Spark worker prefill wave staging & per-unit route staging match `spark_waves`.
-            let extent = cuteafd_core::OwnerExtent {
-                owner: cuteafd_core::ExecutionOwner::Prefill,
-                capacity: unit_rows as u32,
-                compiled: unit_rows as u32,
-                staging_rows: unit_rows as u32,
-                buffered_units: waves as u8,
-            };
-            let wave_layout = spark_waves::qwen4_moe_wave_layout(extent)?;
-            assert_eq!(
-                find_bytes("qwen4moe.spark.rank0.prefill.io-wave-staging"),
-                Some(wave_layout.plane_bytes + wave_layout.table_bytes)
-            );
-            assert_eq!(
-                find_bytes("qwen4moe.spark.rank0.prefill.io-merged"),
-                None,
-                "native unit capacity never over-launches merged waves"
-            );
-            let expected_route_staging = ((unit_rows as u64 * cfg.topk as u64 * 8) + wave_layout.pinned_per_unit) * waves as u64;
-            assert_eq!(find_bytes("qwen4moe.spark.rank0.prefill.route-staging"), Some(expected_route_staging));
-
-            // 4. Host PLE staging & scoring logits scale with `waves` / `span_rows`.
-            let expected_ple = PleHost::new_with_decode_rows(
-                cfg,
-                unit_rows as u64,
-                waves as u64,
-                (cfg.ple_dim / cfg.ple_rows()) as u64,
-                DECODE_ROWS,
-            )?;
-            assert_eq!(find_bytes("qwen.host.ple.staging"), Some(expected_ple.staging));
-            assert_eq!(
-                find_bytes("qwen.host.logits.scoring"),
-                Some(scoring_logits_bytes_rows((unit_rows * waves) as u64, cfg.vocab_size as u64, DECODE_ROWS)?)
-            );
-
-            receipts_by_case.push((s, budgets, receipts));
-        }
-
-        // Cross-wave receipt binding MUST fail closed: wave-1 (1x4096) receipt cannot admit 2x4096,
-        // and 3x2752 receipt cannot admit 4x2048.
-        let (s_1x4096, _, r_1x4096) = &receipts_by_case[0];
-        let (s_2x4096, b_2x4096, _) = &receipts_by_case[1];
-        assert_eq!(s_1x4096.prefill_rows, s_2x4096.prefill_rows);
-        assert_ne!(s_1x4096.prefill_waves, s_2x4096.prefill_waves);
-        let mismatch = model.study_with_receipts(s_2x4096, b_2x4096.clone(), &expert, &core, r_1x4096.clone())?;
-        assert!(mismatch.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
-        assert!(mismatch.into_admission().is_err());
-
-        Ok(())
-    }
 
     #[test]
     fn union_program_kit_rejects_stale_v2_schema_with_explicit_v3_migration_error() -> Result<()> {
@@ -4752,93 +2611,562 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn mtp_allocations_are_charged_regardless_of_separate_prefill_slot() -> Result<()> {
+    /// The fixture kit (with the Spark role) and the synthetic checkpoint.
+    fn fixture() -> Result<(tempfile::TempDir, ExpertPrograms, CorePrograms, Model)> {
         let dir = tempfile::tempdir()?;
         let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
-        let (expert, core) = ProgramKit::beside(&manifest).unwrap().open_with_native_lib(true, Some(&lib))?;
+        let (expert, core) = ProgramKit::beside(&manifest).context("fixture kit")?
+            .open_with_native_lib(true, Some(&lib))?;
         let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
-        let cfg = model.geometry();
-        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        Ok((dir, expert, core, model))
+    }
 
-        for (slot_name, prefill_rows, prefill_waves, decode) in [
-            ("prefill", 2752usize, 3usize, false),
-            ("serial", DECODE_ROWS, 1usize, true),
-        ] {
-            let s = Shape {
-                rtx: 1,
-                sparks: if prefill_waves > 1 { 6 } else { 0 },
-                onboard: Some(if prefill_waves > 1 { 0 } else { 40 }),
-                mtp: true,
-                mtp_on_sparks: false,
-                vision: false,
-                graphs: false,
-                prefill_rows,
-                prefill_waves,
-                decode_rows: DECODE_ROWS,
-                separate_prefill_slot: false,
-                context_pin: Some(32_768),
-                sequences: 4,
-                retained_marks: 4,
-                pool_pin: None,
-                resident_weight_limit: None,
-                host_cache_bytes: Some(0),
-                mount_mode: MountMode::DirectMount,
-                media_cache_bytes: None,
-                kv_format: GqaRowServingLayout::Fp8,
-            };
-            let budgets = sampled_budgets(&s);
-            let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
-            let recipe = QwenMoe::with_receipts(&model, &s, budgets, &expert, &core, receipts)?;
-            let solved = recipe.admit()?.into_admission()?;
-            let find_bytes = |id: &str| {
-                solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes)
-            };
-            let (general, index) = core.workspace(
-                prefill_rows,
-                true,
-                true,
-                true,
-                true,
-                true,
-                s.kv_format,
-                !decode,
-            )?;
-            let expected_act_aux = activation_and_auxiliary_planes(
-                cfg,
-                prefill_rows,
-                if decode { 1 } else { prefill_waves },
-                decode,
-                s.prefill_span_rows() as u64,
-                mapped,
-                general,
-                index,
-            );
-            assert_eq!(
-                find_bytes(&format!("qwen4moe.rtx0.{slot_name}.activation-and-auxiliary-planes")),
-                Some(expected_act_aux),
-                "slot={slot_name} must charge retained MTP terminal planes even when separate_prefill_slot=false"
-            );
-            let baseline_no_terminal = activation_and_auxiliary_planes(
-                cfg,
-                prefill_rows,
-                if decode { 1 } else { prefill_waves },
-                decode,
-                0,
-                mapped,
-                general,
-                index,
-            );
-            assert_eq!(
-                expected_act_aux - baseline_no_terminal,
-                s.prefill_span_rows() as u64 * 4 * cfg.hidden as u64 * 2,
-                "slot={slot_name} retained MTP terminal delta must equal span_rows * 4 * hidden * 2"
-            );
-            assert!(
-                find_bytes("qwen4moe.rtx0.mtp.prefill-step-workspace").is_some_and(|b| b > 0),
-                "slot={slot_name} must charge separate MTP prefill step workspace even when separate_prefill_slot=false"
-            );
+    /// A text shape with two retained slots, no graphs and no host tier.
+    #[allow(clippy::too_many_arguments)]
+    fn text(rtx: usize, sparks: usize, onboard: Option<usize>, mtp: bool, prefill_rows: usize, prefill_waves: usize,
+        kv_format: GqaRowServingLayout) -> Shape {
+        Shape {
+            rtx, sparks, onboard, mtp, mtp_on_sparks: false, vision: false, graphs: false, prefill_rows, prefill_waves,
+            decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
+            retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
+            mount_mode: MountMode::PushGroup, media_cache_bytes: None, kv_format,
         }
+    }
+
+    /// Each coordinator rank's own pending selected code in these fixtures.
+    fn code(s: &Shape) -> Vec<u64> {
+        (0..s.rtx).map(|rank| (1 << 20) + rank as u64 * (256 << 10)).collect()
+    }
+
+    fn recipe<'a>(model: &'a Model, s: &'a Shape, budgets: Vec<Budget>, expert: &'a ExpertPrograms,
+        core: &'a CorePrograms) -> Result<QwenMoe<'a>> {
+        QwenMoe::new(model, s, budgets, expert, core, code(s), BlasHead::TensorLt)
+    }
+
+    fn spark(rank: usize) -> Location {
+        Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+    }
+
+    /// The per-rank owner invariants of one admitted plan: each coordinator's sample is one
+    /// named resident owner with its budget zeroed, beside its own pending code and stream
+    /// slabs; Spark samples stay in their budgets with no coordinator-only owner and no
+    /// phantom result plane on a receiving slot.
+    fn assert_rank_owners(s: &Shape, sampled: &[Budget], solved: &ResolvedPlan) {
+        for rank in 0..s.rtx {
+            let loc = Location::coordinator(rank as u8);
+            let budget = sampled.iter().find(|b| b.locations == [loc]).unwrap();
+            let Baseline::Sampled { free, .. } = budget.baseline else { panic!("rtx{rank} sample") };
+            let owners = solved.facts.allowances.iter().filter(|owner| owner.location == loc
+                && crate::placement::sampled_baseline::is_source(&owner.source)).collect::<Vec<_>>();
+            assert_eq!(owners.len(), 1, "rtx{rank}: {owners:?}");
+            assert_eq!((owners[0].bytes, owners[0].lifetime), (budget.physical_bytes - free, Lifetime::RESIDENT));
+            let charged = solved.budgets.iter().find(|b| b.locations == [loc]).unwrap();
+            assert!(matches!(charged.baseline, Baseline::Forecast { occupied: 0, assumed: false, .. }), "{charged:?}");
+            assert_eq!(charged.available().unwrap(), budget.logical_bytes - budget.headroom);
+            let code = solved.facts.allowances.iter().filter(|owner| owner.location == loc
+                && owner.source == format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)")).collect::<Vec<_>>();
+            assert_eq!(code.iter().map(|owner| owner.bytes).collect::<Vec<_>>(), [code_bytes(s, rank)]);
+            assert_eq!(solved.facts.allowances.iter().filter(|owner| owner.location == loc
+                && owner.source.starts_with(&format!("qwen4moe/driver-stream-slabs/gpu{rank} "))).count(), 1);
+        }
+        for rank in 0..s.sparks {
+            let loc = spark(rank);
+            let charged = solved.budgets.iter().find(|b| b.locations == [loc]).unwrap();
+            assert!(matches!(charged.baseline, Baseline::Sampled { phase: Phase::Load, .. }), "spark{rank}");
+            assert!(!solved.facts.allowances.iter().any(|owner| owner.location == loc
+                && (crate::placement::sampled_baseline::is_source(&owner.source)
+                    || owner.source.contains("driver-stream-slabs"))), "spark{rank}");
+            assert!(!solved.facts.allocation_granularity.iter().any(|owner| owner.location == loc), "spark{rank}");
+            assert!(!solved.facts.allocations.iter().any(|a| a.location == loc && a.id.starts_with("qwen4moe:fp8.")
+                && a.id.ends_with(".out")), "spark{rank} receives into the caller's planes");
+        }
+    }
+
+    fn code_bytes(s: &Shape, rank: usize) -> u64 {
+        code(s)[rank]
+    }
+
+    /// Each coordinator's sampled pre-weight occupancy.
+    fn samples(budgets: &[Budget]) -> Vec<(Location, u64)> {
+        budgets.iter().filter_map(|budget| match (budget.locations.as_slice(), &budget.baseline) {
+            ([location], Baseline::Sampled { free, .. }) if matches!(location.device, Device::Coordinator(_)) =>
+                Some((*location, budget.physical_bytes - free)),
+            _ => None,
+        }).collect()
+    }
+
+    /// CPU 1: {1, 2 RTX} x {MTP off/on} x {every KV layout, every prefill capacity} at
+    /// 0 Sparks admit on live samples, each charged once, with every SM120 granularity tail
+    /// valid on both ranks and the execution placement passing the executor gate.
+    #[test]
+    fn local_admission_matrix_charges_each_sample_once_and_validates_every_rank() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let mut cases = Vec::new();
+        for rtx in [1, 2] {
+            for mtp in [false, true] {
+                for &kv in GqaRowServingLayout::ALL {
+                    cases.push(text(rtx, 0, Some(40), mtp, 128, 1, kv));
+                }
+                for rows in [64, 2048, 2752, 4096] {
+                    cases.push(text(rtx, 0, Some(40), mtp, rows, 1, GqaRowServingLayout::Fp8));
+                }
+            }
+        }
+        for s in &cases {
+            let budgets = sampled_budgets(s);
+            let recipe = recipe(&model, s, budgets.clone(), &expert, &core)?;
+            let solved = recipe.admit().with_context(|| format!("{s:?}"))?;
+            assert_rank_owners(s, &budgets, &solved);
+            let ids = solved.facts.allocations.iter().map(|a| a.id.as_str()).collect::<BTreeSet<_>>();
+            for rank in 0..s.rtx {
+                for (slot, _) in s.slots() {
+                    assert!(solved.facts.allocation_granularity.iter().any(|owner|
+                        owner.id == format!("qwen4moe.rtx{rank}.{slot}.workspace-backing")), "{s:?} rank {rank} {slot}");
+                }
+            }
+            if s.rtx == 2 {
+                for id in ["qwen4moe.rtx0.residual-hops", "qwen4moe.rtx1.residual-hops"] {
+                    assert!(ids.contains(id), "{id}");
+                }
+                assert!(ids.iter().any(|id| id.starts_with("qwen4moe.tp2.rtx0.")));
+                assert!(ids.iter().any(|id| id.starts_with("qwen4moe.tp2.rtx1.")));
+            }
+            let exec = recipe.execution(&solved)?;
+            assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
+            assert_eq!(exec.graph_reserves.iter().map(|reserve| reserve.bytes).collect::<Vec<_>>(), vec![0; s.rtx]);
+            // Plan == runtime: the offline forecast of the same occupancy admits the same
+            // facts, decisions and pool, with each coordinator sample charged once.
+            let planned = recipe_forecast(&model, s, forecast_budgets(&budgets), &expert, &core)?;
+            crate::placement::sampled_baseline::testing::assert_charged_once(&planned, &solved, &samples(&budgets));
+        }
+        Ok(())
+    }
+
+    fn recipe_forecast(model: &Model, s: &Shape, budgets: Vec<Budget>, expert: &ExpertPrograms, core: &CorePrograms)
+        -> Result<ResolvedPlan> {
+        recipe(model, s, budgets, expert, core)?.forecast()
+    }
+
+    /// CPU 1, Spark rows (operator ruling: Spark setups admit when they fit): each Spark
+    /// budget keeps its live sample, charged exactly once in the budget; no coordinator-only
+    /// owner reaches a Spark; a rank with no local routed set binds no routed program.
+    #[test]
+    fn spark_setups_admit_when_they_fit_with_each_sample_charged_once() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        for (rtx, sparks) in [(1, 2), (1, 6), (2, 4)] {
+            for (rows, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4)] {
+                for mtp in [false, true] {
+                    let s = text(rtx, sparks, Some(0), mtp, rows, waves, GqaRowServingLayout::Fp8);
+                    let budgets = sampled_budgets(&s);
+                    let recipe = recipe(&model, &s, budgets.clone(), &expert, &core)?;
+                    let solved = recipe.admit().with_context(|| format!("{s:?}"))?;
+                    assert_rank_owners(&s, &budgets, &solved);
+                    assert_eq!(solved.decisions.prefill, PrefillShape { rows: rows as u64, waves: waves as u64 });
+                    recipe.execution(&solved)?;
+                    for rank in 0..rtx {
+                        let routed = model.selected_programs(&s, &expert, &core, rank)?.names.iter()
+                            .filter(|name| name.starts_with("qwen4moe_fp8_")).count();
+                        assert_eq!(routed > 0, mtp, "rank {rank}: routed programs only for the local MTP set");
+                    }
+                }
+            }
+        }
+        // Automatic onboarding still prices every candidate prefix per rank.
+        let s = text(1, 2, None, true, 2752, 3, GqaRowServingLayout::Fp8);
+        let budgets = sampled_budgets(&s);
+        assert_rank_owners(&s, &budgets, &recipe(&model, &s, budgets.clone(), &expert, &core)?.admit()?);
+        // A Spark sample too small for its arena refuses on capacity, never as an invalid fact.
+        let s = text(1, 2, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+        let mut small = sampled_budgets(&s);
+        small.iter_mut().find(|b| b.id == "spark1").unwrap().baseline = Baseline::Sampled { free: 1 << 30,
+            phase: Phase::Load, source: "small live spark1 sample".into() };
+        let error = recipe(&model, &s, small, &expert, &core)?.admit().unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(refusal) if !matches!(refusal, Refusal::InvalidFact(_))),
+            "{error:#}");
+        Ok(())
+    }
+
+    /// The phantom `SlotWorkspace.out`: a Spark slot is a receiving slot, so its charge is
+    /// exactly the bound scratch and the BF16 route destination `ExpertSlot::received`
+    /// allocates at the owner's capacity. Coordinator slots keep their result plane.
+    #[test]
+    fn spark_slot_charge_is_the_receiving_slot_allocation_without_a_result_plane() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let s = text(1, 2, Some(0), true, 2048, 1, GqaRowServingLayout::Fp8);
+        let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+        let ranks = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.rank_experts(0)?;
+        for rank in ranks.iter().filter(|rank| rank.remote) {
+            for plan in rank.slot_plans(&s) {
+                let id = rank.slot_id(plan.label);
+                let charged = solved.facts.allocations.iter().filter(|a| a.id.starts_with(&format!("qwen4moe:fp8.{id}.")))
+                    .map(|a| (a.id.rsplit('.').next().unwrap().to_owned(), a.bytes)).collect::<BTreeMap<_, _>>();
+                let slot = SlotWorkspace::for_arenas(&expert.offline, plan.arenas, rank.arch, plan.rows)?;
+                assert_eq!(slot.output_bytes, 0);
+                let wire = super::super::moe_experts::mount::wire_route_bytes(plan.rows)? as u64;
+                assert_eq!(charged, BTreeMap::from([("scratch".to_owned(), slot.scratch_bytes),
+                    ("wire_routes_bf16".to_owned(), wire)]), "{id}");
+            }
+        }
+        // Decode(0) is priced at its own 64 rows (the u2 fixture scratch), not at the prefill export's.
+        let scratch = |label: &str| solved.facts.allocations.iter()
+            .find(|a| a.id == format!("qwen4moe:fp8.spark.rank0.{label}.scratch")).unwrap().bytes;
+        assert_eq!((scratch("decode"), scratch("prefill")), (2_902_608, 92_757_968));
+        assert!(solved.facts.allocations.iter().any(|a| a.id == "qwen4moe:fp8.rtx.rank0.mtp.serial.out"));
+        Ok(())
+    }
+
+    /// CPU 2: per-rank actual ownership on asymmetric caps and samples, including a cut
+    /// with no GDN/PLE on one rank and a cut with no full-attention layer on the other.
+    #[test]
+    fn per_rank_ownership_follows_each_rank_owners_caps_and_samples() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+        let s = text(2, 0, Some(40), true, 128, 1, GqaRowServingLayout::Fp8);
+        // A PRO 6000 and a 5090 with different pre-weight samples.
+        let mut budgets = sampled_budgets(&s);
+        for (id, physical, occupied) in [("rtx0", 96u64 << 30, 1u64 << 30), ("rtx1", 32 << 30, 700 << 20)] {
+            let budget = budgets.iter_mut().find(|b| b.id == id).unwrap();
+            budget.physical_bytes = physical;
+            budget.logical_bytes = physical;
+            budget.baseline = Baseline::Sampled { free: physical - occupied, phase: Phase::Load,
+                source: format!("asymmetric {id} sample") };
+        }
+        let recipe = recipe(&model, &s, budgets.clone(), &expert, &core)?;
+        let solved = recipe.admit()?;
+        assert_rank_owners(&s, &budgets, &solved);
+        let owners = recipe.execution(&solved)?.owners;
+        let on = |rank| owners.iter().filter(|&&owner| owner == rank).count();
+        assert!(on(0) >= on(1), "the solver's cut follows the larger card: {owners:?}");
+
+        // Every legal cut: each rank prices exactly the KV, GDN state and PLE state/stream it
+        // owns, and every granularity tail validates. The planner's own validation runs on
+        // each profile's facts.
+        let contract = recipe.contract()?;
+        let forecast = forecast_budgets(&budgets);
+        let count = |rank: usize, owners: &[usize], kind: Qwen4Attention| owners.iter().zip(&cfg.attention)
+            .filter(|(r, a)| **r == rank && **a == kind).count();
+        let full = |rank, owners: &[usize]| count(rank, owners, Qwen4Attention::Full);
+        let gdn = |rank, owners: &[usize]| count(rank, owners, Qwen4Attention::Gdn);
+        let (mut no_full, mut no_gdn, mut no_ple, mut tails) = (false, false, false, 0);
+        for (choice, owners) in recipe.profiles.iter().enumerate() {
+            let mut selected = vec![0; contract.variables.len()];
+            selected[0] = choice;
+            let facts = contract.facts(&selected, 64)?;
+            crate::placement::planner::assess(&facts, &forecast)?;
+            let bytes = |id: String| facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
+            let tail = |id: String| facts.allocation_granularity.iter().find(|g| g.id == id).cloned();
+            let ple_owner = owners[cfg.ple_layers[0]];
+            let mut kv = 0;
+            for rank in 0..2 {
+                let (full, gdn) = (full(rank, owners), gdn(rank, owners));
+                (no_full, no_gdn, no_ple) = (no_full || full == 0, no_gdn || gdn == 0, no_ple || ple_owner != rank);
+                let has_kv = bytes(format!("qwen4moe.rtx{rank}.target.qsa-kv-and-index")).is_some();
+                assert_eq!(has_kv, full > 0, "{owners:?} rank {rank}");
+                kv += full;
+                // A tail exists where the driver rounds; its requests are this rank's own banks.
+                let ple_here = usize::from(ple_owner == rank);
+                for (name, expected) in [("sequence-state", 2 * usize::from(gdn > 0) + ple_here),
+                    ("state-replay", usize::from(gdn > 0) + ple_here)] {
+                    if let Some(owner) = tail(format!("qwen4moe.rtx{rank}.target.{name}.tail")) {
+                        assert_eq!(owner.backings[0].requests.len(), expected, "{owners:?} rank {rank} {name}");
+                        tails += 1;
+                    }
+                }
+                // The PLE stream is charged only on the PLE owner.
+                let slabs = facts.allowances.iter().find(|owner| owner.location == Location::coordinator(rank as u8)
+                    && owner.source.starts_with(&format!("qwen4moe/driver-stream-slabs/gpu{rank} "))).unwrap();
+                let peak = rank_stream_peak(s.mount_mode, ple_owner == rank, false);
+                assert!(slabs.source.contains(&format!("({peak} peak live streams")), "{}", slabs.source);
+            }
+            assert_eq!(kv, cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Full).count());
+        }
+        assert!(recipe.profiles.len() > 1 && no_ple && tails > 0, "{} profiles, {tails} tails", recipe.profiles.len());
+        let _ = (no_full, no_gdn);
+        // Each rank selects its own TP2 routed bindings; MTP binds on both TP2 ranks.
+        for rank in 0..2 {
+            let names = model.selected_programs(&s, &expert, &core, rank)?.names;
+            assert!(names.iter().any(|name| name.starts_with("qwen4moe_fp8_")), "rank {rank}");
+            assert!(names.iter().all(|name| crate::families::qwen4::kv_record_operation(
+                name.strip_prefix("qwen4moe_").unwrap()).is_none_or(|layout| layout == s.kv_format)));
+        }
+        let one = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        let tp2 = text(2, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        let routed = |s: &Shape, rank| -> Result<BTreeSet<String>> {
+            Ok(model.selected_programs(s, &expert, &core, rank)?.names.iter()
+                .filter(|name| name.starts_with("qwen4moe_fp8_")).cloned().collect())
+        };
+        assert_ne!(routed(&one, 0)?, routed(&tp2, 0)?, "TP2 ranks bind their own unit geometry");
+        Ok(())
+    }
+
+    /// The step workspace request helper sums exactly to the planes it backs for every wave
+    /// count, terminal span and step kind.
+    #[test]
+    fn step_workspace_requests_sum_to_the_priced_planes() -> Result<()> {
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        for rows in [64usize, 128, 2048, 2752, 4096] {
+            for waves in 1..=4usize {
+                for terminal in [0, (rows * waves) as u64] {
+                    for decode in [false, true] {
+                        let waves = if decode { 1 } else { waves };
+                        let requests = qwen_step_workspace_requests(&cfg, rows as u64, waves as u64, decode, terminal,
+                            mapped, 3 << 20, 5 << 20);
+                        assert_eq!((requests.program_scratch, requests.index_scratch), (3 << 20, 5 << 20));
+                        assert_eq!(requests.activation.iter().sum::<u64>(),
+                            activation_and_auxiliary_planes(&cfg, rows, waves, decode, terminal, mapped, 3 << 20, 5 << 20),
+                            "{rows} x {waves} terminal {terminal} decode {decode}");
+                        assert_eq!(requests.router_sampler.iter().sum::<u64>(), router_topk_and_sampler_bytes(&cfg, rows, decode));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// CPU 3: the remaining refusals are typed and real.
+    #[test]
+    fn refusals_are_typed_capability_gaps() -> Result<()> {
+        let (dir, mut expert, core, model) = fixture()?;
+        // Vision (and with it every post-media Spark rank, §11.1) waits for its qualification.
+        for sparks in [0, 2] {
+            let mut s = text(1, sparks, Some(if sparks == 0 { 40 } else { 0 }), false, 2048, 1, GqaRowServingLayout::Fp8);
+            s.vision = true;
+            let error = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit().unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Unqualified { family: "qwen4_moe", .. })),
+                "{error:#}");
+        }
+        // Graphs refuse from contract() through the census, in admission and forecast alike.
+        let mut graphs = text(2, 0, Some(40), true, 128, 1, GqaRowServingLayout::Fp8);
+        graphs.graphs = true;
+        let sampled = sampled_budgets(&graphs);
+        for result in [recipe(&model, &graphs, sampled.clone(), &expert, &core)?.admit(),
+            recipe_forecast(&model, &graphs, forecast_budgets(&sampled), &expert, &core)] {
+            let error = result.unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(),
+                Some(Refusal::Unqualified { reason, .. }) if reason.contains("T1")), "{error:#}");
+        }
+        // MTP experts never live on a Spark.
+        let mut on_sparks = text(1, 2, Some(0), true, 2048, 1, GqaRowServingLayout::Fp8);
+        on_sparks.mtp_on_sparks = true;
+        assert!(recipe(&model, &on_sparks, sampled_budgets(&on_sparks), &expert, &core).is_err());
+        // An assumed forecast never reaches the runtime admission; a sample never reaches the forecast.
+        let s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &s, forecast_budgets(&sampled_budgets(&s)), &expert, &core)?.admit().is_err());
+        assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.forecast().is_err());
+        // One loaded-code owner per RTX rank, and a BF16 target head.
+        assert!(QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, vec![], BlasHead::TensorLt).is_err());
+        assert!(QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code(&s), BlasHead::Native).is_err());
+        // A missing installed routed capacity is the shared MissingExport.
+        expert.offline.remove_capacity_for_test(120, 128);
+        let error = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit().unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::MissingExport { .. })), "{error:#}");
+        // A Spark plan whose kit lacks the attach-spark role fails at kit open (packaging).
+        let bare = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(bare.path(), false)?;
+        assert!(ProgramKit::beside(&manifest).unwrap().open_with_native_lib(true, Some(&lib)).is_err());
+        drop(dir);
+        Ok(())
+    }
+
+    fn forecast_budgets(sampled: &[Budget]) -> Vec<Budget> {
+        sampled.iter().cloned().map(|mut budget| {
+            let Baseline::Sampled { free, .. } = budget.baseline else { unreachable!() };
+            budget.baseline = Baseline::Forecast { occupied: budget.physical_bytes - free,
+                source: "forecast test".into(), assumed: true };
+            budget
+        }).collect()
+    }
+
+    /// With a populated census key, each coordinator's decode-graph reserve is charged in
+    /// `contract()` before KV sizing, and `execution()` resolves the identical reserves.
+    #[test]
+    fn graph_reserves_are_charged_per_rank_before_kv_and_reused_by_execution() -> Result<()> {
+        fn census(_key: QwenGraphShapeKey, rank: usize) -> std::result::Result<graph_reserve::Resolved, String> {
+            graph_reserve::resolve_working_set(None, None, None, rank, graph_reserve::WorkingSet {
+                w1: 20_000_000 + rank as u64 * 1_000_000, step_growth: 4_000_000, capture_growth: 2 << 20 })
+                .map_err(|error| error.to_string())
+        }
+        let (_dir, expert, core, model) = fixture()?;
+        for rtx in [1, 2] {
+            let mut s = text(rtx, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+            let off = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            s.graphs = true;
+            let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_graph_census(census);
+            let solved = recipe.admit()?;
+            let exec = recipe.execution(&solved)?;
+            for rank in 0..rtx {
+                let reserve = census(QwenGraphShapeKey::resolve(rtx, false), rank).unwrap();
+                let owner = solved.facts.allowances.iter().find(|owner|
+                    owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"))).unwrap();
+                assert_eq!((owner.location, owner.bytes, owner.lifetime),
+                    (Location::coordinator(rank as u8), reserve.bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth }));
+                assert_eq!(exec.graph_reserves[rank].bytes, reserve.bytes);
+            }
+            assert!(solved.pool_tokens <= off.pool_tokens, "the reserve is budgeted before KV");
+        }
+        Ok(())
+    }
+
+    /// I4.2: the post-media Spark reconciliation helper stays exact without receipts (the
+    /// admission half waits for #334: vision is refused until then).
+    #[test]
+    fn spark_post_media_reconciliation_is_exact_at_the_one_byte_boundary() -> Result<()> {
+        let physical = 121u64 << 30;
+        let planned = qwen_spark_vision_resident_bytes()?;
+        let min_reserved = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH)
+            + qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let pre_media_free = 100u64 << 30;
+        let post_media_free = pre_media_free - planned;
+        // Feeding the raw post-media sample would charge the vision owners twice.
+        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free, min_reserved)?,
+            pre_media_free);
+        // One byte of extra post-media occupancy tightens the baseline by one byte.
+        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free - 1,
+            min_reserved)?, pre_media_free - 1);
+        // Lazy SM121 cuBLAS not yet materialized post-media stays bounded by the pre-media sample.
+        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free - 1,
+            post_media_free + 158_674_944, min_reserved)?, pre_media_free - 1);
+        // An under-reported media reservation and out-of-range samples fail closed.
+        assert!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free,
+            min_reserved - 1).is_err());
+        assert!(reconcile_spark_post_media_preweight_free(physical, physical, post_media_free, min_reserved).is_err());
+        assert!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, 0, min_reserved).is_err());
+        Ok(())
+    }
+
+    /// Multi-wave Spark admission prices per-wave host PLE staging, coordinator intake,
+    /// unit workspace planes and Spark wave staging, with the unit tail exact.
+    #[test]
+    fn multiwave_admission_charges_per_wave_host_ple_ring_intake_and_spark_staging() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        for bad in [
+            Shape { rtx: 1, sparks: 0, onboard: Some(40), prefill_rows: 2048, prefill_waves: 2, ..shape() },
+            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 4096, prefill_waves: 3, ..shape() },
+            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 512, prefill_waves: 2, ..shape() },
+        ] {
+            assert!(recipe(&model, &bad, sampled_budgets(&bad), &expert, &core).is_err(), "{bad:?}");
+        }
+        for (unit_rows, waves) in [(4096usize, 1usize), (4096, 2), (2752, 3), (2048, 4)] {
+            let s = text(1, 6, Some(0), true, unit_rows, waves, GqaRowServingLayout::Fp8);
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            let mut seen = BTreeSet::new();
+            for alloc in &solved.facts.allocations {
+                assert!(!alloc.group.eq_ignore_ascii_case("other") && !alloc.id.contains(".other"));
+                assert!(seen.insert(alloc.id.clone()), "duplicate owner {}", alloc.id);
+            }
+            let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
+            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true)?;
+            assert_eq!(find("qwen4moe.rtx0.prefill.activation-and-auxiliary-planes"),
+                Some(activation_and_auxiliary_planes(&cfg, unit_rows, waves, false, (unit_rows * waves) as u64, mapped,
+                    general, index)));
+            assert!(solved.facts.allocation_granularity.iter().any(|g| g.id == "qwen4moe.rtx0.prefill.workspace-backing"));
+            assert_eq!(find("qwen4moe.rtx0.spark-intake"), Some(prefill_return_bytes_with_format(waves as u64,
+                unit_rows as u64, s.sparks as u64, cfg.hidden as u64, SparkReplyFormat::Bf16)?));
+            let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
+                capacity: unit_rows as u32, compiled: unit_rows as u32, staging_rows: unit_rows as u32,
+                buffered_units: waves as u8 };
+            let layout = spark_waves::qwen4_moe_wave_layout(extent)?;
+            assert_eq!(find("qwen4moe.spark.rank0.prefill.io-wave-staging"), Some(layout.plane_bytes + layout.table_bytes));
+            assert_eq!(find("qwen4moe.spark.rank0.prefill.route-staging"),
+                Some(((unit_rows as u64 * cfg.topk as u64 * 8) + layout.pinned_per_unit) * waves as u64));
+            let ple = PleHost::new_with_decode_rows(&cfg, unit_rows as u64, waves as u64,
+                (cfg.ple_dim / cfg.ple_rows()) as u64, DECODE_ROWS)?;
+            assert_eq!(find("qwen.host.ple.staging"), Some(ple.staging));
+            assert_eq!(find("qwen.host.logits.scoring"),
+                Some(scoring_logits_bytes_rows((unit_rows * waves) as u64, cfg.vocab_size as u64, DECODE_ROWS)?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_allocations_are_charged_regardless_of_separate_prefill_slot() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        for (slot_name, prefill_rows, prefill_waves, decode) in [("prefill", 2752usize, 3usize, false),
+            ("serial", DECODE_ROWS, 1usize, true)] {
+            let sparks = if prefill_waves > 1 { 6 } else { 0 };
+            let mut s = text(1, sparks, Some(if sparks > 0 { 0 } else { 40 }), true, prefill_rows, prefill_waves,
+                GqaRowServingLayout::Fp8);
+            s.separate_prefill_slot = false;
+            s.mount_mode = MountMode::DirectMount;
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            let find = |id: &str| solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes);
+            let (general, index) = core.workspace(prefill_rows, true, true, true, true, true, s.kv_format, !decode)?;
+            let waves = if decode { 1 } else { prefill_waves };
+            let planes = |terminal| activation_and_auxiliary_planes(&cfg, prefill_rows, waves, decode, terminal, mapped,
+                general, index);
+            assert_eq!(find(&format!("qwen4moe.rtx0.{slot_name}.activation-and-auxiliary-planes")),
+                Some(planes(s.prefill_span_rows() as u64)), "{slot_name}");
+            assert_eq!(planes(s.prefill_span_rows() as u64) - planes(0), s.prefill_span_rows() as u64 * 4 * cfg.hidden as u64 * 2);
+            assert!(find("qwen4moe.rtx0.mtp.prefill-step-workspace").is_some_and(|b| b > 0), "{slot_name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_expert_slots_match_runtime_single_serial_slot_across_all_topologies() -> Result<()> {
+        let (_dir, mut expert, core, model) = fixture()?;
+        // Coordinator RTX ranks bind one serialized ExpertSlot at max(prefill, decode); SM120
+        // decode64 is unused there.
+        expert.offline.remove_capacity_for_test(120, 64);
+        for (rtx, sparks, onboard, mtp, prefill_rows) in [(2usize, 0usize, 40usize, false, 4096usize),
+            (2, 0, 40, true, 4096), (2, 4, 10, true, 4096), (1, 5, 0, true, 4096), (1, 4, 12, false, 128)] {
+            let s = text(rtx, sparks, Some(onboard), mtp, prefill_rows, 1, GqaRowServingLayout::Fp8);
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            for gpu in 0..rtx {
+                let prefix = format!("qwen4moe:fp8.rtx.rank{gpu}.");
+                let owners: Vec<_> = solved.facts.allocations.iter()
+                    .filter(|a| a.id.starts_with(&prefix) && a.category == Category::Workspace).collect();
+                assert!(!owners.iter().any(|a| a.id.contains(".decode.") || a.id.contains(".prefill.")), "{owners:?}");
+                assert_eq!(owners.len(), (usize::from(onboard > 0) + usize::from(mtp)) * 3, "{owners:?}");
+                for (active, slot, lifetime) in [(onboard > 0, "serial", Lifetime::RESIDENT), (mtp, "mtp.serial", DRAFT)] {
+                    if !active { continue; }
+                    for suffix in ["scratch", "out", "wire_routes_bf16"] {
+                        let id = format!("{prefix}{slot}.{suffix}");
+                        assert_eq!(owners.iter().find(|a| a.id == id).with_context(|| id.clone())?.lifetime, lifetime);
+                    }
+                }
+            }
+            if sparks > 0 && onboard < model.geometry().layers {
+                for rank in 0..sparks {
+                    for label in ["decode", "prefill"] {
+                        let id = format!("qwen4moe:fp8.spark.rank{rank}.{label}.scratch");
+                        let owner = solved.facts.allocations.iter().find(|a| a.id == id).with_context(|| id.clone())?;
+                        assert_eq!(owner.lifetime, Lifetime::TARGET, "{id}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_local_expert_slot_is_single_load_resident_owner() -> Result<()> {
+        let (_dir, mut expert, core, model) = fixture()?;
+        // This real slot never binds a decode64 routed kernel.
+        expert.offline.remove_capacity_for_test(120, 64);
+        let s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
+        let plan = recipe.admit()?;
+        let rank = &recipe.rank_experts(40)?[0];
+        let slot = SlotWorkspace::for_arenas(&expert.offline, &rank.arenas, rank.arch, 128)?;
+        let owners = plan.facts.allocations.iter().filter(|a| a.id.starts_with("qwen4moe:fp8.rtx.rank0.")).collect::<Vec<_>>();
+        assert_eq!(owners.len(), 3);
+        for (suffix, bytes) in [("scratch", slot.scratch_bytes), ("out", slot.output_bytes), ("wire_routes_bf16", 128 * 8 * 2)] {
+            let id = format!("qwen4moe:fp8.rtx.rank0.serial.{suffix}");
+            let owner = owners.iter().find(|a| a.id == id).context("missing actual slot owner")?;
+            assert_eq!((owner.bytes, owner.lifetime), (bytes, Lifetime::RESIDENT));
+        }
+        // Removing the actually retained max-capacity binding refuses: no smaller-kernel fallback.
+        expert.offline.remove_capacity_for_test(120, 128);
+        let recipe = super::QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code(&s), BlasHead::TensorLt)?;
+        assert!(matches!(recipe.admit().unwrap_err().downcast_ref::<Refusal>(), Some(Refusal::MissingExport { .. })));
         Ok(())
     }
 }

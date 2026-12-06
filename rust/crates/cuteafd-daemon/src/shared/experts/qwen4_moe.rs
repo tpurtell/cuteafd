@@ -56,11 +56,15 @@ impl Planes<'_> {
     }
 }
 
+/// One resident layer and its program bound at each owner capacity of this rank.
 struct Layer<'a, 'p> {
-    program: ExpertProgram<'p>,
+    /// Bound capacity -> (program, scratch bytes).
+    programs: BTreeMap<usize, (ExpertProgram<'p>, usize)>,
     weights: Planes<'a>,
-    scratch: usize,
 }
+
+/// Each layer's programs, bound at every requested capacity.
+type Bound<'p> = BTreeMap<usize, BTreeMap<usize, (ExpertProgram<'p>, usize)>>;
 
 /// Arena byte ranges of the per-layer first_unit lookups, which each rank generates
 /// from its verified unit map instead of receiving.
@@ -84,9 +88,12 @@ pub(crate) fn push_layout(plan: &ExpertArena) -> Result<ArenaLayout> {
 }
 
 /// One independently retired target or MTP set. A serialized slot can serve either set.
+/// Its one weight backing is bound at every capacity an owner of this rank launches at,
+/// so each slot sizes its scratch and routes for its own capacity, never a wider owner's.
 pub(crate) struct ResidentExperts<'a, 'p> {
     device: Device<'a>,
-    capacity: usize,
+    /// Ascending bound capacities.
+    capacities: Vec<usize>,
     rank: (usize, usize),
     layers: BTreeMap<usize, Layer<'a, 'p>>,
 }
@@ -99,41 +106,46 @@ fn arch(device: Device<'_>) -> Result<u32> {
 }
 
 impl<'a, 'p> ResidentExperts<'a, 'p> {
-    /// Bind every layer's offline receipt against the linked callable before a backing exists.
+    /// Bind every layer's offline receipt against the linked callable, at each of
+    /// `capacities`, before a backing exists.
     fn bind(
         device: Device<'a>,
         plan: &ExpertArena,
         registry: Registry<'_>,
         linked: &'p Programs<'a>,
-        capacity: usize,
-    ) -> Result<BTreeMap<usize, (ExpertProgram<'p>, usize)>> {
+        capacities: &[usize],
+    ) -> Result<Bound<'p>> {
         ensure!(
             std::ptr::eq(device.library, linked.library()),
             "expert programs and buffers use different libraries"
         );
+        ensure!(!capacities.is_empty() && capacities.windows(2).all(|pair| pair[0] < pair[1]),
+            "expert capacities must be nonempty, ascending and unique");
         plan.validate_mount()?;
         let sm = arch(device)?;
-        if let Registry::Offline(offline) = registry {
-            SlotWorkspace::for_arenas(offline, std::slice::from_ref(plan), sm, capacity)?;
-        }
-        let mut bound = BTreeMap::new();
-        for layer in &plan.layers {
-            let map = layer.map();
-            let (program, scratch) = match registry {
-                Registry::Offline(offline) => {
-                    let receipt = offline.bind(layer, sm, capacity)?;
-                    (device.run(|| receipt.declaration().bind(linked))?, receipt.scratch_bytes())
-                }
-                Registry::Linked => {
-                    let units = map.experts.iter().map(Vec::len).max().unwrap_or_default();
-                    let owned = map.resident_units();
-                    device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?
-                }
-            };
-            ensure!(
-                bound.insert(map.layer, (program, usize::try_from(scratch)?)).is_none(),
-                "repeated expert layer"
-            );
+        let mut bound = Bound::new();
+        for &capacity in capacities {
+            if let Registry::Offline(offline) = registry {
+                SlotWorkspace::for_arenas(offline, std::slice::from_ref(plan), sm, capacity)?;
+            }
+            for layer in &plan.layers {
+                let map = layer.map();
+                let (program, scratch) = match registry {
+                    Registry::Offline(offline) => {
+                        let receipt = offline.bind(layer, sm, capacity)?;
+                        (device.run(|| receipt.declaration().bind(linked))?, receipt.scratch_bytes())
+                    }
+                    Registry::Linked => {
+                        let units = map.experts.iter().map(Vec::len).max().unwrap_or_default();
+                        let owned = map.resident_units();
+                        device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?
+                    }
+                };
+                ensure!(
+                    bound.entry(map.layer).or_default().insert(capacity, (program, usize::try_from(scratch)?)).is_none(),
+                    "repeated expert layer"
+                );
+            }
         }
         Ok(bound)
     }
@@ -141,13 +153,13 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
     fn resident(
         device: Device<'a>,
         plan: &ExpertArena,
-        capacity: usize,
+        capacities: &[usize],
         layers: BTreeMap<usize, Layer<'a, 'p>>,
     ) -> Self {
         let map = plan.layers[0].map();
         Self {
             device,
-            capacity,
+            capacities: capacities.to_vec(),
             rank: (map.world, map.rank),
             layers,
         }
@@ -162,11 +174,11 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         plan: &ExpertArena,
         registry: Registry<'_>,
         linked: &'p Programs<'a>,
-        capacity: usize,
+        capacities: &[usize],
     ) -> Result<Self> {
         let device = delivered.device();
         ensure!(std::ptr::eq(window.library, device.library), "foreign upload window");
-        let bound = Self::bind(device, plan, registry, linked, capacity)?;
+        let bound = Self::bind(device, plan, registry, linked, capacities)?;
         let pinned = window.buffer;
         let ready = delivered.initialize(|arena| {
             device.run(|| {
@@ -186,7 +198,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         })?;
         let rank = Rc::new(ready);
         let mut layers = BTreeMap::new();
-        for (layer, (program, scratch)) in bound {
+        for (layer, programs) in bound {
             let whole = rank.region(0)?;
             let mut buffers = [whole.buffer(); 7];
             for (buffer, label) in buffers.iter_mut().zip(PLANES) {
@@ -199,16 +211,15 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
             layers.insert(
                 layer,
                 Layer {
-                    program,
+                    programs,
                     weights: Planes::Pushed {
                         buffers,
                         rank: rank.clone(),
                     },
-                    scratch,
                 },
             );
         }
-        Ok(Self::resident(device, plan, capacity, layers))
+        Ok(Self::resident(device, plan, capacities, layers))
     }
 
     pub(crate) fn mount(
@@ -217,10 +228,10 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         plan: &ExpertArena,
         registry: Registry<'_>,
         linked: &'p Programs<'a>,
-        capacity: usize,
+        capacities: &[usize],
     ) -> Result<Self> {
         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("expert-direct-mount");
-        let bound = Self::bind(device, plan, registry, linked, capacity)?;
+        let bound = Self::bind(device, plan, registry, linked, capacities)?;
         let mtp = bound.contains_key(&sources.inventory().geometry.layers);
         ensure!(
             !mtp || bound.len() == 1,
@@ -243,7 +254,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
             arena.populate(&mut unit, |bytes, write| sources.materialize(plan, bytes, write))?;
         }
         let mut layers = BTreeMap::new();
-        for (layer, (program, scratch)) in bound {
+        for (layer, programs) in bound {
             let view = |label| {
                 let key = format!("{layer}.{label}");
                 let bytes = arena
@@ -265,13 +276,12 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
             layers.insert(
                 layer,
                 Layer {
-                    program,
+                    programs,
                     weights: Planes::Mounted(weights),
-                    scratch,
                 },
             );
         }
-        Ok(Self::resident(device, plan, capacity, layers))
+        Ok(Self::resident(device, plan, capacities, layers))
     }
 
     /// The scratch a slot needs for `plan` at `capacity`: binding alone, before any backing.
@@ -282,8 +292,9 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         linked: &'p Programs<'a>,
         capacity: usize,
     ) -> Result<usize> {
-        Self::bind(device, plan, registry, linked, capacity)?
+        Self::bind(device, plan, registry, linked, &[capacity])?
             .into_values()
+            .flat_map(BTreeMap::into_values)
             .map(|(_, scratch)| scratch)
             .max()
             .context("expert set has no layers")
@@ -291,6 +302,16 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
 
     pub(crate) fn device(&self) -> Device<'a> {
         self.device
+    }
+
+    /// The largest scratch any layer's program bound at `capacity` launches with: the
+    /// scratch one slot at that capacity allocates.
+    pub(crate) fn bound_scratch(&self, capacity: usize) -> Result<usize> {
+        self.layers.values()
+            .map(|layer| layer.programs.get(&capacity).map(|(_, scratch)| *scratch)
+                .with_context(|| format!("expert layer is not bound at capacity {capacity}")))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter().max().context("expert set has no bound layers")
     }
 
     /// The most resident weight bytes one layer's launch reads.
@@ -348,14 +369,13 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         layers.insert(
             layer_id,
             Layer {
-                program,
+                programs: BTreeMap::from([(capacity, (program, usize::try_from(scratch)?))]),
                 weights: Planes::Mounted(weights),
-                scratch: usize::try_from(scratch)?,
             },
         );
         Ok(Self {
             device,
-            capacity,
+            capacities: vec![capacity],
             rank: (1, 0),
             layers,
         })
@@ -385,49 +405,74 @@ fn check(buffer: CuteafdDeviceBuffer, device: i32, bytes: usize, align: usize) -
     Ok(())
 }
 
+/// The device planes one [`ExpertSlot`] allocates: the bound programs' scratch, the BF16
+/// result plane (absent on a receiving slot) and the BF16 route destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotPlanes {
+    pub scratch: usize,
+    pub output: Option<usize>,
+    pub wire_routes: Option<usize>,
+}
+
+impl SlotPlanes {
+    fn new(scratch: usize, capacity: usize, f32_routes: bool, output: bool) -> Result<Self> {
+        Ok(Self {
+            scratch,
+            output: output.then(|| capacity.checked_mul(2048 * 2).context("expert slot output overflow")).transpose()?,
+            wire_routes: f32_routes.then(|| wire_route_bytes(capacity)).transpose()?,
+        })
+    }
+
+    /// The planes of a [`ExpertSlot::received`] slot bound at `capacity`.
+    pub(crate) fn received(scratch: usize, capacity: usize) -> Result<Self> {
+        Self::new(scratch, capacity, true, false)
+    }
+
+    pub(crate) fn bytes(self) -> Result<usize> {
+        self.scratch.checked_add(self.output.unwrap_or(0))
+            .and_then(|bytes| bytes.checked_add(self.wire_routes.unwrap_or(0)))
+            .context("expert slot extent overflow")
+    }
+}
+
 impl<'a> ExpertSlot<'a> {
-    /// One slot for the resident sets a serialized stream alternates between (target and MTP).
-    /// `f32_routes` adds the BF16 destination of selected weights that arrive as F32: the
-    /// shared router's on an RTX rank, the shared exchange's on a Spark.
+    /// One slot for the resident sets a serialized stream alternates between (target and MTP),
+    /// at their widest bound capacity. `f32_routes` adds the BF16 destination of selected
+    /// weights that arrive as F32: the shared router's on an RTX rank, the shared exchange's
+    /// on a Spark.
     pub(crate) fn allocate(sets: &[&ResidentExperts<'a, '_>], f32_routes: bool) -> Result<Self> {
-        Self::new(sets, f32_routes, true)
+        let capacity = *sets.first().context("empty expert slot")?.capacities.last()
+            .context("expert set has no bound capacity")?;
+        Self::new(sets, capacity, f32_routes, true)
     }
 
-    /// A Spark worker slot: F32 wire routes in, each launch's rank-combined BF16 rows
-    /// written into the caller's destination (a reply slot or the worker's own plane).
-    pub(crate) fn received(sets: &[&ResidentExperts<'a, '_>]) -> Result<Self> {
-        Self::new(sets, true, false)
+    /// A Spark worker slot bound at its owner's `capacity`: F32 wire routes in, each launch's
+    /// rank-combined BF16 rows written into the caller's destination (a reply slot or the
+    /// worker's own plane).
+    pub(crate) fn received(sets: &[&ResidentExperts<'a, '_>], capacity: usize) -> Result<Self> {
+        Self::new(sets, capacity, true, false)
     }
 
-    fn new(sets: &[&ResidentExperts<'a, '_>], f32_routes: bool, output: bool) -> Result<Self> {
+    fn new(sets: &[&ResidentExperts<'a, '_>], capacity: usize, f32_routes: bool, output: bool) -> Result<Self> {
         let first = sets.first().context("empty expert slot")?;
-        let (device, capacity, rank) = (first.device, first.capacity, first.rank);
+        let (device, rank) = (first.device, first.rank);
         ensure!(
             sets.iter().all(|set| set.device.id == device.id
                 && std::ptr::eq(set.device.library, device.library)
-                && set.capacity == capacity
+                && set.capacities.contains(&capacity)
                 && set.rank == rank),
-            "mixed device, capacity or tensor-parallel rank in expert slot"
+            "mixed device, unbound capacity {capacity} or tensor-parallel rank in expert slot"
         );
-        let scratch = sets
-            .iter()
-            .flat_map(|set| set.layers.values())
-            .map(|layer| layer.scratch)
-            .max()
-            .context("expert slot has no bound layers")?;
-        let scratch = Allocation::new(device, scratch, Tag::workspace("qwen4moe/slot/scratch"))?;
-        let output = output
-            .then(|| Allocation::new(device, capacity * 2048 * 2, Tag::workspace("qwen4moe/slot/output")))
+        let scratch = sets.iter().map(|set| set.bound_scratch(capacity)).collect::<Result<Vec<_>>>()?
+            .into_iter().max().context("empty expert slot")?;
+        let planes = SlotPlanes::new(scratch, capacity, f32_routes, output)?;
+        let scratch = Allocation::new(device, planes.scratch, Tag::workspace("qwen4moe/slot/scratch"))?;
+        let output = planes.output
+            .map(|bytes| Allocation::new(device, bytes, Tag::workspace("qwen4moe/slot/output")))
             .transpose()?;
-        let wire_routes = if f32_routes {
-            Some(Allocation::new(
-                device,
-                wire_route_bytes(capacity)?,
-                Tag::workspace("qwen4moe/slot/wire_routes_bf16"),
-            )?)
-        } else {
-            None
-        };
+        let wire_routes = planes.wire_routes
+            .map(|bytes| Allocation::new(device, bytes, Tag::workspace("qwen4moe/slot/wire_routes_bf16")))
+            .transpose()?;
         Ok(Self {
             device,
             capacity,
@@ -436,12 +481,6 @@ impl<'a> ExpertSlot<'a> {
             output,
             wire_routes,
         })
-    }
-
-    /// Device bytes of a [`Self::received`] slot before it exists: the bound programs'
-    /// scratch ([`ResidentExperts::scratch_bytes`]) and the BF16 route destination.
-    pub(crate) fn received_bytes(scratch: usize, capacity: usize) -> Result<usize> {
-        scratch.checked_add(wire_route_bytes(capacity)?).context("expert slot extent overflow")
     }
 
     /// Rows one launch accepts: the capacity every resident program was bound at.
@@ -505,7 +544,6 @@ impl<'a> ExpertSlot<'a> {
             self.device.id == resident.device.id
                 && std::ptr::eq(self.device.library, resident.device.library)
                 && self.rank == resident.rank
-                && self.capacity == resident.capacity
                 && (1..=self.capacity).contains(&rows),
             "expert set or rows outside slot"
         );
@@ -513,12 +551,14 @@ impl<'a> ExpertSlot<'a> {
             .layers
             .get(&layer)
             .context("rank does not own this target/MTP layer")?;
+        let (program, scratch) = layer.programs.get(&self.capacity)
+            .context("expert layer is not bound at the slot capacity")?;
         let (hidden, routes) = (rows * 2048, rows * 8);
         for (buffer, bytes, align) in [
             (inputs.x_bf16, 2 * hidden, 16),
             (inputs.ids_i32, 4 * routes, 4),
             (inputs.weights_bf16, 2 * routes, 2),
-            (self.scratch.buffer, layer.scratch, 16),
+            (self.scratch.buffer, *scratch, 16),
             (output, 2 * hidden, 16),
         ] {
             check(buffer, self.device.id, bytes, align)?;
@@ -551,7 +591,7 @@ impl<'a> ExpertSlot<'a> {
                 }?;
             }
             // SAFETY: binding fixes the seven resident extents; input and slot extents are checked above.
-            unsafe { layer.program.launch(&operands, i32::try_from(rows)?, stream) }
+            unsafe { program.launch(&operands, i32::try_from(rows)?, stream) }
         })?;
         Ok(CuteafdDeviceBuffer {
             bytes: 2 * hidden,

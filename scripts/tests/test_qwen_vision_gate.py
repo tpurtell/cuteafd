@@ -256,23 +256,19 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     assert allocate.index("self.allow_workspace_creation()?") < allocate.index("WorkspaceFactory {")
     assert allocate.index("WorkspaceFactory {") < allocate.index("}.create(")
     assert "Allocation::new" not in allocate and "HostAllocation::new" not in allocate
-    factory = engine.split("impl<'a> WorkspaceFactory", 1)[1].split("/// Byte census", 1)[0]
+    factory = engine.split("impl<'a> WorkspaceFactory", 1)[1].split("/// Address pair", 1)[0]
     alloc_tagged = factory.split("fn alloc_tagged(", 1)[1].split("fn create(", 1)[0]
     assert "Allocation::new(" in alloc_tagged
     assert "self.alloc_tagged(bytes, Tag::workspace(" in factory
     create = factory.split("fn create(", 1)[1]
     assert create.index("self.alloc(VOCABULARY_HEAD_WORKSPACE)?") < create.index("self.library.vocabulary_head_rows(")
     assert create.index("self.alloc(") < create.index("HostAllocation::new(")
-    # The only other construction site is the pre-admission diagnostic.
-    assert engine.count("WorkspaceFactory {") == 2
-    probe = engine.split("fn probe_local_moe_workspaces", 1)[1].split("/// Address pair", 1)[0]
-    assert "WorkspaceFactory {" in probe and "limits: Some(&limits)" in probe
+    # Serving workspaces are the only construction site; no pre-admission probe remains.
+    assert engine.count("WorkspaceFactory {") == 1
+    assert "probe_local_moe_workspaces" not in engine and "WorkspaceLimits" not in engine
     startup = (root / "mod.rs").read_text().split("fn with_moe_engine_media<T>", 1)[1]
-    diagnostic = startup.split("if let Some(path) = args.qwen4_moe_preweight_observation.as_deref()", 1)[1].split("let receipts = match", 1)[0]
-    exit = "return Err(moe_measurement::diagnostic_completed());"
-    assert diagnostic.index("probe_local_moe_workspaces(") < diagnostic.index(exit)
-    assert diagnostic.rstrip().endswith(exit + "\n        }")
-    assert startup.index(exit) < startup.index("into_admission()")
+    assert startup.index("recipe.admit()?") < startup.index("self.load_moe_owners(")
+    assert "moe_measurement" not in startup and "qwen4_moe_preweight_observation" not in startup
     admission = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/qwen_graphs.rs").read_text()
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
     assert '(Category::Workspace, "prefill MTP step", mtp_workspace)' in admission

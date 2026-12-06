@@ -24,8 +24,8 @@ qualification evidence; compact core views are not a serving commitment.
   decode and prefill workspaces. Compiled capacities are 64, 128 and 4096
   rows; available capacity is not a qualified configuration.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4` (default `fp8`), forwarded
-  as `--gqa-kv-cache`. Every layout admits on the 1× RTX local scope with its
-  own native record programs and record bytes; only FP8 has fidelity evidence.
+  as `--gqa-kv-cache`. Every layout admits with its own native record programs
+  and record bytes; only FP8 has fidelity evidence.
 - Native Qwen4 MoE chat/tokenizer protocol accepts thinking off, low, high
   and xhigh, with the matching output parser. Bench/probe family metadata
   is distinct from Flash Next.

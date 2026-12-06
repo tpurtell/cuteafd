@@ -4,7 +4,7 @@
 use super::*;
 use crate::shared::experts::execution::timing::{PaceClock, PendingUnits, UnitPace};
 use crate::shared::experts::execution::waves::{Arrival, Bypass, Wave, WaveStaging};
-use crate::shared::experts::qwen4_moe::{ExpertSlot, Registry, ResidentExperts};
+use crate::shared::experts::qwen4_moe::{ExpertSlot, Registry, ResidentExperts, SlotPlanes};
 use crate::shared::memory::{device::{Allocation, Device, Event}, receipts::Inventory, LoadStream, Tag};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer};
 use cuteafd_loader::placement::families::qwen4::moe_experts::{
@@ -38,10 +38,22 @@ pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent) -> Result<usize
     Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent)?)?)
 }
 
-/// The program capacity every owner of this worker binds: one static capacity, so no live
-/// row count enters program selection (decode and verify rows stay bitwise invariant).
-fn program_rows(config: &NativeExpertServiceConfig) -> Result<usize> {
-    Ok(usize::try_from(config.compiled_capacity()?)?.min(LAUNCH_ROWS))
+/// The program capacity one execution owner binds: its own compiled export, at most one
+/// launch. Each owner's capacity is static, so no live row count enters program selection
+/// (decode and verify rows stay bitwise invariant), and `Decode(0)` sizes its scratch and
+/// routes at its own 64 rows rather than at the prefill owner's capacity.
+pub(super) fn owner_program_rows(extent: cuteafd_core::OwnerExtent) -> usize {
+    (extent.compiled as usize).min(LAUNCH_ROWS)
+}
+
+/// Every owner capacity of this worker, ascending: the capacities its one resident set binds.
+fn owner_capacities(config: &NativeExpertServiceConfig) -> Result<Vec<usize>> {
+    let executions = &config.model_admission.as_ref()
+        .context("Spark capacities require typed execution admission")?.executions;
+    executions.validate()?;
+    let capacities = executions.owners().map(owner_program_rows).collect::<std::collections::BTreeSet<_>>();
+    ensure!(!capacities.is_empty(), "Qwen4 MoE Spark rank admits no execution owner");
+    Ok(capacities.into_iter().collect())
 }
 
 /// The one target set of this Spark rank and the plan it was loaded from.
@@ -67,10 +79,11 @@ fn rank_plan(sources: &ExpertSources, config: &NativeExpertServiceConfig) -> Res
 }
 
 /// Device scratch, stream-ordered device I/O and pinned route staging of one owner
-/// without optional prefill wave-staging planes.
+/// without optional prefill wave-staging planes. `scratch` is the bound programs' scratch
+/// at the owner's own `program_rows`.
 fn owner_bytes(capacity: usize, staging_rows: usize, scratch: usize, program_rows: usize)
     -> Result<(usize, usize, usize)> {
-    let slot = ExpertSlot::received_bytes(scratch, program_rows)?;
+    let slot = SlotPlanes::received(scratch, program_rows)?.bytes()?;
     let hidden = capacity.checked_mul(ROW_BYTES).context("Qwen4 MoE input plane overflow")?;
     let routes = capacity.checked_mul(8 * 4 * 2).context("Qwen4 MoE route planes overflow")?;
     let io = hidden.checked_mul(2).and_then(|planes| planes.checked_add(routes))
@@ -116,10 +129,14 @@ pub(super) fn load<'a>(
         "Qwen4 MoE Spark rank needs the process Qwen4 MoE expert geometry");
     let plan = rank_plan(sources, config)?;
     let device = Device { library, id: library.cuda_get_device()? };
-    let rows = program_rows(config)?;
-    let scratch = ResidentExperts::scratch_bytes(device, &plan, Registry::Linked, linked, rows)?;
+    let capacities = owner_capacities(config)?;
+    let scratch = capacities.iter().map(|&rows| Ok((rows,
+        ResidentExperts::scratch_bytes(device, &plan, Registry::Linked, linked, rows)?)))
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        owner_bytes_for_extent(capacity as usize, staging_rows as usize, extent, scratch, rows)
+        let rows = owner_program_rows(extent);
+        owner_bytes_for_extent(capacity as usize, staging_rows as usize, extent,
+            *scratch.get(&rows).context("Qwen4 MoE owner capacity is not bound")?, rows)
     })?;
     let workspace = usize::try_from(workspace.total().context("Qwen4 MoE owner workspace overflow")?)?;
     let resident = plan.layout.bytes();
@@ -129,14 +146,14 @@ pub(super) fn load<'a>(
         peak.load_peak, peak.serve_peak, config.device_budget);
     let remaining = config.device_budget.checked_sub(resident).context("Qwen4 MoE arena exceeds the device budget")?;
     if let Some(stream) = push {
-        if let Some(resident) = load_push(library, sources, config, &plan, linked, rows, stream)? {
+        if let Some(resident) = load_push(library, sources, config, &plan, linked, &capacities, stream)? {
             return Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident, plan, pushed: true }), remaining));
         }
     }
     admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
     tracing::info!(rank = config.rank, world = config.world, layers = plan.layers.len(), resident_bytes = resident,
-        workspace_bytes = workspace, program_rows = rows, "Qwen4 MoE Spark rank admitted before mount");
-    let resident_set = ResidentExperts::mount(device, sources, &plan, Registry::Linked, linked, rows)?;
+        workspace_bytes = workspace, program_rows = ?capacities, "Qwen4 MoE Spark rank admitted before mount");
+    let resident_set = ResidentExperts::mount(device, sources, &plan, Registry::Linked, linked, &capacities)?;
     Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident: resident_set, plan, pushed: false }), remaining))
 }
 
@@ -147,7 +164,7 @@ const LOOKUP_BYTES: usize = 256 * std::mem::size_of::<i16>();
 /// the group (`push_qwen4moe::RankPlan`). `None` when the snapshot is outside a SparkNest
 /// namespace, or when the whole group drained before startup fails.
 fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &NativeExpertServiceConfig,
-    plan: &ExpertArena, linked: &'a Programs<'a>, rows: usize, stream: &mut std::net::TcpStream)
+    plan: &ExpertArena, linked: &'a Programs<'a>, rows: &[usize], stream: &mut std::net::TcpStream)
     -> Result<Option<ResidentExperts<'a, 'a>>> {
     use crate::shared::memory::push_qwen4moe::RankPlan;
     use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
@@ -175,7 +192,7 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
 
 #[allow(clippy::too_many_arguments)]
 fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qwen4moe::RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: usize,
+    checked: &cuteafd_loader::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: &[usize],
     rank_id: usize, stream: &mut std::net::TcpStream, group: u64, token: u64) -> Result<Option<ResidentExperts<'a, 'a>>> {
     use crate::shared::memory::{push_consumer, weight_arena::{ExpectedCoverage, LoadingArena}, HostAllocation};
     use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
@@ -320,7 +337,7 @@ impl<'w, 'a> Worker<'w, 'a> {
     fn with_executor_id(library: &'a NativeLibrary, resident: &'w ResidentExperts<'a, 'a>,
         extent: cuteafd_core::OwnerExtent, remaining: usize, executor_id: u64) -> Result<Self> {
         let capacity = extent.capacity as usize;
-        let slot = ExpertSlot::received(&[resident])?;
+        let slot = ExpertSlot::received(&[resident], owner_program_rows(extent))?;
         let (_, io, _) = owner_bytes(capacity, extent.staging_rows as usize, 0, slot.capacity())?;
         ensure!(slot.workspace_bytes().checked_add(io).is_some_and(|bytes| bytes <= remaining),
             "Qwen4 MoE owner workspace exceeds the device budget");
@@ -709,6 +726,33 @@ mod tests {
         Ok(())
     }
 
+    /// The Decode(0) leak: every owner binds its own compiled capacity, so the decode
+    /// worker's retained slot is the 64-row scratch and routes the planner admitted, not the
+    /// prefill export's (2048 rows: about 78 MiB more per rank).
+    #[test]
+    fn decode_owner_admits_exactly_the_slot_it_retains_on_a_spark_rank() -> Result<()> {
+        use cuteafd_core::{ExecutionOwner, OwnerExtent};
+        // SM121 u1 fixture scratch of the bound programs at each capacity.
+        let scratch = std::collections::BTreeMap::from([(64usize, 2_572_880usize), (2048, 82_206_672), (4096, 164_409_296)]);
+        let decode = OwnerExtent { owner: ExecutionOwner::Decode(0), capacity: 64, compiled: 64, staging_rows: 64,
+            buffered_units: 1 };
+        for (unit, waves) in [(2048u32, 1u8), (4096, 1), (2048, 4)] {
+            let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: unit * u32::from(waves),
+                compiled: unit, staging_rows: unit, buffered_units: waves };
+            assert_eq!(owner_program_rows(prefill), unit as usize);
+            let rows = owner_program_rows(decode);
+            assert_eq!(rows, 64);
+            let (admitted, _, _) = owner_bytes_for_extent(64, 64, decode, scratch[&rows], rows)?;
+            // `ExpertSlot::received(&[resident], 64)` allocates exactly these planes.
+            let retained = SlotPlanes::received(scratch[&rows], rows)?.bytes()?;
+            assert_eq!(admitted, retained);
+            assert_eq!(retained, 2_572_880 + cuteafd_loader::placement::families::qwen4::moe_experts::mount::wire_route_bytes(64)?);
+            let leaked = SlotPlanes::received(scratch[&(unit as usize)], unit as usize)?.bytes()? - retained;
+            assert!(leaked > 70 << 20, "the prior binding retained {leaked} more bytes");
+        }
+        Ok(())
+    }
+
     #[test]
     fn wave_staging_and_merged_io_accounting_cover_decode_wave1_and_multiwave() -> Result<()> {
         use cuteafd_core::{ExecutionOwner, OwnerExtent};
@@ -948,6 +992,10 @@ mod tests {
         //    preserving strict `OwnerQueues` FIFO completion order [101, 102].
         {
             let mut worker = Worker::with_executor_id(&library, &resident, extent, 1 << 28, executor_id)?;
+            // The retained slot is the owner's admitted slot (no result plane on a receiving slot).
+            let rows = owner_program_rows(extent);
+            assert_eq!(worker.slot.workspace_bytes(),
+                owner_bytes(extent.capacity as usize, extent.staging_rows as usize, resident.bound_scratch(rows)?, rows)?.0);
             worker.defer(2, 64, ExecutionOwner::Prefill)?;
             worker.prepare_waves(extent)?;
             worker.bind_layer(0)?;

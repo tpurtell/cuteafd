@@ -33,7 +33,7 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     let flash = checkpoint(crate::plan::testing::qwen4_config(48));
     assert_eq!(crate::plan::family::detect(&flash).map(|f| f.id()), Some("qwen4"));
     assert!(!family.detect(&flash));
-    // Serving stays refused until the recipe's device-measured owners qualify.
+    // Serving stays Planned until the shared admission is qualified on hardware.
     assert_eq!(family.runtime(), RuntimeStatus::Planned);
     assert!(matches!(family.decode_lanes(), crate::plan::decode_lanes::LaneSupport::One { reason } if reason.contains("#744")));
     assert_eq!(family.decode_rows().max_for_gpus(1), 64);

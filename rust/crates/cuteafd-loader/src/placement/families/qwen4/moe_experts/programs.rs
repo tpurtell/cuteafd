@@ -383,7 +383,9 @@ impl Receipt {
 }
 
 /// One serialized execution slot owns one maximum scratch and one BF16 rank reply across its layers.
-/// Concurrent lanes or prefill units require distinct slots.
+/// Concurrent lanes or prefill units require distinct slots. A Spark slot is a receiving slot
+/// (`ExpertSlot::received`): each launch writes into the caller's reply slot or the worker's own
+/// output plane, so it owns no result plane and `output_bytes` is zero.
 #[derive(Debug)]
 pub struct SlotWorkspace {
     pub scratch_bytes: u64,
@@ -416,13 +418,19 @@ impl SlotWorkspace {
         if scratch_bytes == 0 {
             return Err(ProgramError::Geometry("expert slot has no bound layers".into()));
         }
-        let output_bytes = capacity as u64 * HIDDEN as u64 * 2;
+        let output_bytes = match location.device {
+            Device::Coordinator(_) => capacity as u64 * HIDDEN as u64 * 2,
+            Device::Spark(_) | Device::Host => 0,
+        };
         Ok(Self { scratch_bytes, output_bytes, location })
     }
 
     /// The caller supplies a unique physical slot ID and its scheduling lifetime.
     pub fn add_to_contract(&self, contract: &mut Contract, slot: &str, lifetime: Lifetime, activation: Activation) {
         for (suffix, bytes) in [("scratch", self.scratch_bytes), ("out", self.output_bytes)] {
+            if bytes == 0 {
+                continue;
+            }
             let owner = Allocation::buffer(
                 format!("{PACKAGE}.{slot}.{suffix}"),
                 self.location,
@@ -522,8 +530,12 @@ mod tests {
             };
             let activation = Activation::choice(1, 2);
             slot.add_to_contract(&mut contract, "decode0", Lifetime::TARGET, activation.clone());
-            assert_eq!(contract.components.len(), 2);
-            for (c, (suffix, size)) in contract.components.iter().zip([("scratch", scratch), ("out", 262_144)]) {
+            // A Spark slot receives into the caller's planes: scratch only, no phantom result plane.
+            let owners: &[(&str, u64)] = if arch == 120 { &[("scratch", scratch), ("out", 262_144)] }
+                else { &[("scratch", scratch)] };
+            assert_eq!(slot.output_bytes, owners.get(1).map_or(0, |owner| owner.1));
+            assert_eq!(contract.components.len(), owners.len());
+            for (c, &(suffix, size)) in contract.components.iter().zip(owners) {
                 let ComponentKind::Allocation { template, deferred, .. } = &c.kind else {
                     panic!("expected allocation")
                 };

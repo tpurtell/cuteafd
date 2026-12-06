@@ -2,8 +2,6 @@
 //! n-gram table, the coordinator programs' layer chain, and the golden
 //! comparison command.
 mod media;
-mod moe_measurement;
-mod load_observation;
 mod graph_spanning;
 pub(crate) mod engine;
 mod admission;
@@ -158,23 +156,6 @@ pub(crate) struct EngineArgs {
     pub mtp_fp8_head: bool,
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
-    /// Path to a verified `qwen4moe.physical-receipts.v1` JSON witness for Qwen4 MoE
-    /// diagnostic audit. Shared all-local FP8 text admission does not require
-    /// exact physical receipts; other topologies retain the strict receipt gate.
-    #[arg(long = "qwen4-moe-receipts")]
-    pub qwen4_moe_receipts: Option<PathBuf>,
-    /// Write an actual all-local MoE pre-weight observation and intentionally
-    /// stop before any model owner allocation. Does not produce admission.
-    #[arg(long = "qwen4-moe-preweight-observation", conflicts_with = "qwen4_moe_receipts")]
-    pub qwen4_moe_preweight_observation: Option<PathBuf>,
-    /// Also construct, measure and release the two exact serving step workspaces.
-    /// Requires the pre-weight diagnostic; never qualifies serving.
-    #[arg(long = "qwen4-moe-probe-workspaces", requires = "qwen4_moe_preweight_observation")]
-    pub qwen4_moe_probe_workspaces: bool,
-    /// Explicitly load and discard every real all-local weight/PLE/expert
-    /// owner under the diagnostic budget. No engine/API/Ready is constructed.
-    #[arg(long = "qwen4-moe-probe-full-loader", requires = "qwen4_moe_probe_workspaces")]
-    pub qwen4_moe_probe_full_loader: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -480,21 +461,6 @@ pub(super) fn validate_moe_startup_args(
         kv_format: args.kv_format,
     };
     Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
-}
-
-/// Load a source-bound `qwen4moe.physical-receipts.v1` witness when an explicit path is
-/// configured; default (`None`) returns `PhysicalReceipts::unmeasured()` so unmeasured
-/// startup strictly fails closed.
-pub(super) fn load_moe_physical_receipts(
-    path: Option<&std::path::Path>,
-) -> Result<cuteafd_loader::placement::families::qwen4::moe_plan::PhysicalReceipts> {
-    use cuteafd_loader::placement::families::qwen4::moe_plan::PhysicalReceipts;
-    match path {
-        None => Ok(PhysicalReceipts::unmeasured()),
-        Some(path) => PhysicalReceipts::read_json(path).with_context(|| {
-            format!("load Qwen4 MoE physical receipts from {}", path.display())
-        }),
-    }
 }
 
 /// The checkpoint and native library, opened on the calling thread.
@@ -917,12 +883,11 @@ mod weight_representation_tests {
         assert_eq!(plan2.shape.mount_mode, MountMode::PushGroup);
         assert_eq!(plan2.devices, vec![0, 1]);
 
-        // Positive 3: 2-RTX local with explicit ATTENTION_PLACEMENT=layers passes startup validation
-        // while staying outside shared_local() so receipt admission remains fail-closed.
+        // Positive 3: 2-RTX local with explicit ATTENTION_PLACEMENT=layers passes startup
+        // validation and reaches the one shared admission (2 RTX / 0 Sparks admits).
         let dual_local = args(&["--split-device", "1", "--local-experts", "--attention-placement", "layers", "--prefill-rows", "128"])?;
         let dual_plan = validate_moe_startup_args(&dual_local, &cfg, false, MountMode::DirectMount)?;
         assert_eq!((dual_plan.shape.rtx, dual_plan.shape.sparks), (2, 0));
-        assert!(!dual_plan.shape.shared_local());
 
         // Positive 4: Spark multi-wave default (3 x 2752) and explicit waves 1..=4 (4096 / 4096 / 2752 / 2048)
         let spark_default = args(&["--peers", peers4])?;
@@ -967,15 +932,13 @@ mod weight_representation_tests {
             );
         }
         assert!(args(&["--peers", peers4, "--prefill-waves", "5"]).is_err());
-        // Vision records wire `shape.vision = true` and `media_cache_bytes`, disabling
-        // `shared_local` so `QwenMoe::admit()` strictly fails closed on
-        // `Unqualified::BundledVisionTowerAndWorkspace` until device receipts qualify (#779).
+        // Vision records wire `shape.vision = true` and `media_cache_bytes`; `QwenMoe`
+        // refuses the shape with the typed `Refusal::Unqualified` until #779 qualifies it.
         let mut with_media_args = local1.clone();
         with_media_args.planner_media_cache_bytes = 512 << 20;
         let vision_plan = validate_moe_startup_args(&with_media_args, &cfg, true, MountMode::DirectMount)?;
         assert!(vision_plan.shape.vision);
         assert_eq!(vision_plan.shape.media_cache_bytes, Some(512 << 20));
-        assert!(!vision_plan.shape.shared_local());
 
         // Vision 2048 vs text-only boundary: Off / Auto (no remote) -> text-only Ok(false); explicit RTX/Spark/remote -> Err
         assert!(!media::resolve_moe_vision_boundary(MediaMode::Off, false)?);
@@ -1013,7 +976,7 @@ mod weight_representation_tests {
     }
 
     #[test]
-    fn moe_startup_threads_all_five_kv_formats_and_receipt_path_defaults_unmeasured() -> Result<()> {
+    fn moe_startup_threads_all_five_kv_formats_and_retired_receipt_flags_are_gone() -> Result<()> {
         use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
         use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
         let hf: serde_json::Value = serde_json::from_str(include_str!(
@@ -1022,54 +985,16 @@ mod weight_representation_tests {
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
         for &kv in GqaRowServingLayout::ALL {
             let parsed = args(&["--local-experts", "--prefill-rows", "64", "--gqa-kv-cache", kv.label()])?;
-            assert!(parsed.qwen4_moe_receipts.is_none());
             let plan = validate_moe_startup_args(&parsed, &cfg, false, MountMode::DirectMount)?;
             assert_eq!(plan.shape.kv_format, kv);
             assert_eq!(plan.shape.decode_rows, 64);
             assert_eq!(plan.decode_rows, 64);
         }
-        // Default (None) yields strictly unmeasured receipts; missing path fails closed.
-        let unmeasured = load_moe_physical_receipts(None)?;
-        assert!(!unmeasured.is_measured());
-        let missing = std::path::PathBuf::from("/nonexistent/qwen4moe-receipts-267.json");
-        assert!(load_moe_physical_receipts(Some(&missing)).is_err());
-        let with_path = args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json"])?;
-        assert_eq!(with_path.qwen4_moe_receipts.as_deref(), Some(std::path::Path::new("/tmp/witness.json")));
-        let observation = args(&["--local-experts", "--qwen4-moe-preweight-observation", "/tmp/observation.json"])?;
-        assert!(observation.qwen4_moe_receipts.is_none());
-        assert!(!observation.qwen4_moe_probe_workspaces);
-        assert!(args(&["--local-experts", "--qwen4-moe-probe-workspaces"]).is_err());
-        let workspace_observation = args(&["--local-experts", "--qwen4-moe-preweight-observation",
-            "/tmp/observation.json", "--qwen4-moe-probe-workspaces"])?;
-        assert!(workspace_observation.qwen4_moe_probe_workspaces);
-        assert!(!workspace_observation.qwen4_moe_probe_full_loader);
-        assert!(args(&["--local-experts", "--qwen4-moe-preweight-observation",
-            "/tmp/observation.json", "--qwen4-moe-probe-full-loader"]).is_err());
-        let full_observation = args(&["--local-experts", "--qwen4-moe-preweight-observation",
-            "/tmp/observation.json", "--qwen4-moe-probe-workspaces", "--qwen4-moe-probe-full-loader"])?;
-        assert!(full_observation.qwen4_moe_probe_full_loader);
-        assert_eq!(observation.qwen4_moe_preweight_observation.as_deref(), Some(std::path::Path::new("/tmp/observation.json")));
-        assert!(args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json",
-            "--qwen4-moe-preweight-observation", "/tmp/observation.json"]).is_err());
-
-        let first = args(&["--local-experts", "--rtx-expert-layers", "all",
-            "--prefill-rows", "128", "--prefill-waves", "1", "--slots", "1",
-            "--decode-graphs", "false", "--mtp", "0", "--max-context-tokens", "8192",
-            "--pool-tokens", "32768", "--qwen4-moe-preweight-observation", "/tmp/observation.json"])?;
-        let shape = validate_moe_startup_args(&first, &cfg, false, MountMode::PushGroup)?.shape;
-        moe_measurement::check_observation_shape(&shape, cfg.layers)?;
-        let mut wrong = shape.clone();
-        wrong.separate_prefill_slot = false;
-        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
-        let mut wrong = shape.clone();
-        wrong.sparks = 1;
-        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
-        let mut wrong = shape.clone();
-        wrong.graphs = true;
-        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
-        let mut wrong = shape.clone();
-        wrong.kv_format = GqaRowServingLayout::Bf16;
-        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
+        for retired in [&["--qwen4-moe-receipts", "/tmp/witness.json"][..],
+            &["--qwen4-moe-preweight-observation", "/tmp/observation.json"][..],
+            &["--qwen4-moe-probe-workspaces"][..], &["--qwen4-moe-probe-full-loader"][..]] {
+            assert!(args(&[&["--local-experts"][..], retired].concat()).is_err(), "{retired:?}");
+        }
         Ok(())
     }
 
@@ -1161,11 +1086,6 @@ impl Opened {
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
-        ensure!(
-            args.qwen4_moe_receipts.is_none() && args.qwen4_moe_preweight_observation.is_none() && !args.qwen4_moe_probe_workspaces
-                && !args.qwen4_moe_probe_full_loader,
-            "Qwen4 MoE physical receipt/observation flags apply only to Qwen4 MoE checkpoints"
-        );
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
@@ -1360,8 +1280,8 @@ impl Opened {
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
-    /// `ProgramKit`, runs the shared local placement solve (or strict receipt
-    /// gate outside its scope) before allocating weights, arenas, KV, PLE or Spark links, and once admitted
+    /// `ProgramKit`, runs the one shared `QwenMoe` admission over live pre-weight samples
+    /// before allocating weights, arenas, KV, PLE or Spark links, and once admitted
     /// builds the 1- or 2-RTX engine with local Whole/TP2 experts, `MtpExperts::{Whole,Tp2}`,
     /// and Spark push-group workers.
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
@@ -1372,7 +1292,7 @@ impl Opened {
             memory::device::Device,
         };
         use cuteafd_loader::placement::{
-            families::qwen4::moe_plan::{self, MountMode, PhysicalReceipts, ProgramKit, QwenMoe},
+            families::qwen4::moe_plan::{self, MountMode, ProgramKit, QwenMoe},
             planner::{Baseline as PlanBaseline, Budget as PlanBudget, Location, Phase as PlanPhase},
         };
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
@@ -1382,15 +1302,6 @@ impl Opened {
         };
         let has_media = !media.operands.is_empty() || !media.steps.is_empty();
         let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
-        if args.qwen4_moe_preweight_observation.is_some() {
-            ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
-                && args.experts_snapshot.is_none(), "pre-weight observation requires the official original checkpoint and no separate expert source");
-            moe_measurement::check_observation_shape(&plan.shape, self.cfg.layers)?;
-            if args.qwen4_moe_probe_workspaces {
-                ensure!(args.prefill_units.is_none() && plan.prefill.waves == 1,
-                    "workspace observation requires ordinary single-wave prefill (no explicit unit prefill)");
-            }
-        }
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
@@ -1523,101 +1434,25 @@ impl Opened {
         } else {
             None
         };
-        if let Some(path) = args.qwen4_moe_preweight_observation.as_deref() {
-            let routed_code = args.qwen4_moe_probe_full_loader.then(|| || {
-                load_observation::observe_routed_bind(devices[0],
-                    budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
-                    || self.bind_diagnostic_routed(devices[0], &programs[0], &plan.shape))
-            });
-            let probe = args.qwen4_moe_probe_workspaces.then(|| || {
-                // Solve only the known geometry. This is a diagnostic allocation
-                // bound, never a conversion of an incomplete study to admission.
-                let live_budgets = moe_measurement::refresh_diagnostic_budgets(&devices, &budgets)?;
-                let study = model.study(&plan.shape, live_budgets, &expert_programs, &core_programs)?;
-                let known = study.known();
-                ensure!(Some(known.pool_tokens) == plan.shape.pool_pin,
-                    "workspace diagnostic requires exactly the pinned pool extent");
-                engine::probe_local_moe_workspaces(devices[0], &programs[0], model.geometry(),
-                    usize::try_from(known.pool_tokens)?, engine::WorkspaceProbeBounds::from_plan(known,
-                        budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
-                        budgets.iter().find(|b| b.id == "host").context("host budget")?.headroom)?)
-            });
-            let full_loader = args.qwen4_moe_probe_full_loader.then(|| || {
-                // Separate load-only descriptor: not MoeExecution and never
-                // an admitted engine. All real constructors are shared.
-                let live_budgets = moe_measurement::refresh_diagnostic_budgets(&devices, &budgets)?;
-                let recipe = QwenMoe::new(&model, &plan.shape, live_budgets, &expert_programs, &core_programs)?;
-                let (study, geometry) = recipe.diagnostic_load_geometry()?;
-                load_observation::observe_full_loader(devices[0], study.known(), plan.shape.mount_mode, |observe| {
-                    let loaded = self.load_moe_owners(args, &plan, push_policy, Default::default(), &devices, &programs,
-                        &geometry.owners, &geometry.placement, &geometry.onboard_layers, None, |phase, ple|
-                            observe(phase, ple.map(|ple| ple.mapped().diagnostic_host_backing())))?;
-                    ensure!(loaded.hybrid.local_layers == geometry.onboard_layers
-                        && loaded.hybrid.transport.is_empty() && loaded.hybrid.mtp.is_none()
-                        && loaded.hybrid.local.is_some() && loaded.ple.is_some(),
-                        "full-loader diagnostic did not retain every exact local owner");
-                    for stream in &loaded.streams { stream.drain()?; }
-                    if let Some(ple) = &loaded.ple { ple.mapped().drain()?; }
-                    self.library.cuda_device_synchronize()?;
-                    let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } = loaded;
-                    drop(hybrid);
-                    drop(ple);
-                    drop(model_weights);
-                    drop(embedding);
-                    drop(_loader);
-                    for stream in streams {
-                        std::rc::Rc::into_inner(stream).context("diagnostic load stream still referenced")?.destroy()?;
-                    }
-                    Ok(())
-                })
-            });
-            moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &model, &devices,
-                &inventory, &budgets, &expert_programs, &core_programs, routed_code, probe, full_loader)?;
-            return Err(moe_measurement::diagnostic_completed());
-        }
-        let receipts = match args.qwen4_moe_receipts.as_deref() {
-            Some(path) => {
-                let receipts = load_moe_physical_receipts(Some(path))?;
-                moe_measurement::validate_external_receipt(&receipts, &plan.shape, &devices, &args.snapshot, args.core_view)?;
-                receipts
-            },
-            None => PhysicalReceipts::unmeasured(),
-        };
-        let shared_local = plan.shape.shared_local()
-            && args.prefill_units.is_none()
-            && plan.prefill.waves == 1;
-        let (solved, exec) = if shared_local {
-            let info = self.library.cuda_device_info(devices[0].id)?;
+        // Each RTX rank's own code: SM120, its loaded core set equal to its selected set,
+        // and its pending modules as one loaded-code owner (as `dual.rs` charges them).
+        let mut pending_code = Vec::with_capacity(devices.len());
+        for (rank, device) in devices.iter().enumerate() {
+            let info = self.library.cuda_device_info(device.id)?;
             ensure!(info.compute_capability_major == 12 && info.compute_capability_minor == 0,
-                "Qwen4 MoE shared local backing forecast requires SM120");
-            if args.qwen4_moe_receipts.is_some() {
-                receipts.validate_binding(&plan.shape, &budgets, &expert_programs, &core_programs)?;
-            }
-            let selected_programs = model.shared_local_programs(&plan.shape, &expert_programs, &core_programs)?;
-            ensure!(selected_programs.names.iter().all(|name| programs[0].contains(name))
-                && programs[0].names().filter(|name| selected(name))
+                "Qwen4 MoE rank {rank} backing forecast requires SM120");
+            let selected_programs = model.selected_programs(&plan.shape, &expert_programs, &core_programs, rank)?;
+            ensure!(selected_programs.names.iter().all(|name| programs[rank].contains(name))
+                && programs[rank].names().filter(|name| selected(name))
                     .all(|name| selected_programs.names.iter().any(|active| active == name)),
-                "Qwen4 MoE selected core/routed code differs from verified program set");
-            let pending_code = crate::shared::inventory::pending_code(
-                &self.library, devices[0].id, 0, false, "qwen4moe", "fp8", &selected_programs)?;
-            let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
-            let (solved, exec, physical_diagnostic_gaps) = QwenMoe::shared_local_admission(
-                &model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?;
-            tracing::info!(?physical_diagnostic_gaps,
-                "Qwen4 MoE shared local solve admitted; exact physical receipt remains unqualified");
-            (solved, exec)
-        } else {
-            let recipe = QwenMoe::with_receipts(
-                &model, &plan.shape, budgets, &expert_programs, &core_programs, receipts,
-            )?;
-            let solved = recipe.admit()?.into_admission().map_err(|incomplete| {
-                anyhow::anyhow!(
-                    "Qwen4 MoE whole-engine admission refused (fail-closed on unmeasured device owners): {incomplete}"
-                )
-            })?;
-            let exec = recipe.execution(&solved)?;
-            (solved, exec)
-        };
+                "Qwen4 MoE rank {rank} selected core/routed code differs from its verified program set");
+            pending_code.push(crate::shared::inventory::pending_code(&self.library, device.id, rank,
+                devices.len() == 2, "qwen4moe", "fp8", &selected_programs)?);
+        }
+        let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
+        let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?;
+        let solved = recipe.admit()?;
+        let exec = recipe.execution(&solved)?;
 
         // 4. Post-admission allocation & shared-engine wiring.
         tracing::info!(
@@ -1635,7 +1470,7 @@ impl Opened {
 
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref(), |_, _| Ok(()))?;
+                &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref())?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so
@@ -1708,17 +1543,15 @@ impl Opened {
         result
     }
 
-    /// The one actual dense/embedding/PLE/expert load pipeline. Ordinary
-    /// startup calls it only after whole-engine admission. The explicit
-    /// diagnostic calls it under isolated bounds and discards all owners.
+    /// The one actual dense/embedding/PLE/expert load pipeline, called only
+    /// after whole-engine admission.
     fn load_moe_owners<'a>(&'a self, args: &EngineArgs, plan: &MoeStartupPlan,
         push_policy: crate::shared::experts::rtx::push::PushPolicy,
         media: crate::shared::experts::rtx::dense::Records,
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         owners: &[usize], placement: &cuteafd_loader::placement::Placement,
-        onboard_layers: &[usize], spark_sessions: Option<&[u64]>,
-        mut observe: impl FnMut(&'static str, Option<&ple::PleTable<'a>>) -> Result<()>)
+        onboard_layers: &[usize], spark_sessions: Option<&[u64]>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -1783,7 +1616,6 @@ impl Opened {
                 |name, bytes| loader.embedding_allocation(name, bytes),
             )?,
         };
-        observe("dense-complete", None)?;
         let (projections, head) = model_weights.check_single_residency(false, false)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
             &self.cfg,
@@ -1814,7 +1646,6 @@ impl Opened {
             })?),
             None => None,
         };
-        observe("ple-mapped", ple.as_ref())?;
         weights::arena::probe(&self.library, &plan.devices, &model_weights, &embedding)?;
         let admitted_experts = admission::ExpertAdmission {
             placement: placement.clone(),
@@ -1826,7 +1657,6 @@ impl Opened {
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
         let hybrid = self.load_hybrid(args, devices, &raw_streams, &program_refs, &admitted_experts)?;
-        observe("experts-complete", None)?;
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
     }
 

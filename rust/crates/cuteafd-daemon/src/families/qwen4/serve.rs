@@ -492,17 +492,11 @@ mod launch_argv_tests {
             assert_eq!(args.engine.pool_tokens, 0, "{label}");
             assert_eq!(args.engine.prefill_rows, 4096, "{label}");
             assert_eq!(args.engine.prefill_waves, 1, "{label}");
-            assert!(args.engine.qwen4_moe_receipts.is_none(), "{label}");
         }
-        let with_receipts = crate::cli::Cli::try_parse_from([
+        // The retired physical-receipt flag no longer parses.
+        assert!(crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
-            "--local-experts", "--gqa-kv-cache", "i8:i4", "--qwen4-moe-receipts", "/var/lib/qwen4moe-witness.json",
-        ]).expect("parse serve-qwen4 with --qwen4-moe-receipts");
-        let crate::cli::Commands::ServeQwen4(args) = with_receipts.command else { panic!("expected ServeQwen4"); };
-        assert_eq!(args.engine.kv_format, GqaRowServingLayout::I8I4);
-        assert_eq!(
-            args.engine.qwen4_moe_receipts.as_deref(),
-            Some(std::path::Path::new("/var/lib/qwen4moe-witness.json"))
-        );
+            "--local-experts", "--qwen4-moe-receipts", "/var/lib/qwen4moe-witness.json",
+        ]).is_err());
     }
 }
