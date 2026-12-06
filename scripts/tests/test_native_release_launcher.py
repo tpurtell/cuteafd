@@ -123,6 +123,7 @@ release_die() { echo "$*" >&2; exit 2; }
                                   + (f'TP2_DSPARK_EXPERTS="{requested}" # explicit override\n' if requested else ''))
                 script = '''set -euo pipefail
 source scripts/lib/release-common.sh
+source scripts/lib/family-keys.sh
 release_load_config "$1"
 release_resolve_tp2_dspark_experts deepseek_v41 2
 draft_length="$DRAFT_LENGTH"

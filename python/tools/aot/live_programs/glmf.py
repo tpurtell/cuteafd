@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
+from pathlib import Path
+import sys
 
 from live_programs import LiveExportContext
+
+
+def _bootstrap_pinned_sparkinfer() -> None:
+    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
+    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
+    if tools_lib not in sys.path:
+        sys.path.insert(0, tools_lib)
+    import _pinned_sparkinfer  # noqa: F401
 
 
 def glmf_live_decode_programs(
@@ -24,6 +34,7 @@ def glmf_live_decode_programs(
     inside bucketed CUDA graphs. Appended after all existing programs so
     legacy program indices remain unchanged.
     """
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import dsv4_mhc as mhc
     from b12x.integration.cuteafd import glm_sparse_mla as mla
     from b12x.integration.cuteafd import glmf
@@ -132,6 +143,7 @@ def glmf_live_decode_programs(
 
 def glmf_context_split_live_programs(g, decode_rows: int, max_context: int, *, page_rows: int):
     """Zero-waste ``*_live`` context-split decode programs for GLM 5.3 Flash (#299)."""
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import context_split as split
 
     pool_pages = -(-max_context // (g.index_kpool * page_rows))
@@ -153,6 +165,7 @@ def glmf_head_split_live_programs(
     page_rows: int,
 ):
     """Zero-waste ``*_live`` TP2 head-split GLM 5.3 Flash decode programs (#299)."""
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import glmf
 
     keep = ("kda_m", "kda_w8_m", "mla_producer_m", "mla_producer_kv", "o_m", "sparse_mla_", "ffn_i")
@@ -180,6 +193,7 @@ def glmf_head_split_live_programs(
 
 def glmf_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     """Zero-waste ``*_live`` decode stage programs for native/trellis GLM 5.3 Flash cores (#299)."""
+    _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.glmf_split import (
         compile_glmf_fp8_linear_aot,
         compile_glmf_fp8_stage_aot,
@@ -245,6 +259,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     wants_dense = "dense_trellis_k6" in geometries and "glmf" in ctx.dense_families
     if not wants_glmf_body and not wants_dense:
         return
+    _bootstrap_pinned_sparkinfer()
     if wants_glmf_body:
         from b12x.integration.cuteafd import GLM53_FLASH
 

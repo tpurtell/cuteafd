@@ -1199,7 +1199,7 @@ done
 [[ -z "${PREFILL_PACKING:-}" ]] || args+=(--prefill-packing "$PREFILL_PACKING")
 [[ -z "$v41_decode_lanes" ]] || args+=(--decode-lanes "$resolved_decode_lanes")
 if [[ ${v41_decode_graphs:-on} == on ]]; then args+=(--decode-graphs true); else args+=(--decode-graphs false); fi
-if [[ -n "$v41_decode_graph_buckets" ]] && family_supports_decode_graph_buckets deepseek_v41; then
+if [[ -n "${v41_decode_graph_buckets:-}" ]] && family_supports_decode_graph_buckets deepseek_v41; then
   args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
 fi
 [[ ( -z "$v41_decode_rows" || "$v41_decode_rows" == auto ) && "$resolved_decode_rows" == 64 ]] || args+=(--decode-rows "$resolved_decode_rows")
