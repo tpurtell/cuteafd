@@ -219,37 +219,97 @@ trait ContextProtocol {
     fn wait_partial(&self, rank: usize, slot: usize) -> Result<Partial>;
 }
 
-impl ContextProtocol for ContextExchange<'_> {
+trait ContextExchangeBackend {
+    fn push_query_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize) -> Result<()>;
+    fn push_query_width_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize) -> Result<()>;
+    fn push_candidates_fixed(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize) -> Result<()>;
+    fn push_partial_fixed(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize) -> Result<()>;
+    unsafe fn push_query_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, live_rows_ptr: *const u32) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn push_query_width_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize, live_rows_ptr: *const u32) -> Result<()>;
+    unsafe fn push_candidates_live(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()>;
+    unsafe fn push_partial_live(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()>;
+    fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)>;
+    fn wait_query(&self, rank: usize, slot: usize) -> Result<*mut c_void>;
+    fn wait_partial(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)>;
+}
+
+impl ContextExchangeBackend for ContextExchange<'_> {
+    fn push_query_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize) -> Result<()> {
+        self.push_query(rank, slot, query, row_pitch, rows)
+    }
+    fn push_query_width_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize) -> Result<()> {
+        self.push_query_width(rank, slot, query, row_pitch, rows, width)
+    }
+    fn push_candidates_fixed(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize) -> Result<()> {
+        self.push_candidates(rank, slot, scores, indices, rows)
+    }
+    fn push_partial_fixed(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize) -> Result<()> {
+        self.push_partial(rank, slot, partial, lse, rows)
+    }
+    unsafe fn push_query_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        // SAFETY: forwarded from `LiveContextExchange` under `context_decode_live` contract.
+        unsafe { ContextExchange::push_query_live(self, rank, slot, query, row_pitch, rows, live_rows_ptr) }
+    }
+    unsafe fn push_query_width_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize, live_rows_ptr: *const u32) -> Result<()> {
+        // SAFETY: forwarded from `LiveContextExchange` under `context_decode_live` contract.
+        unsafe { ContextExchange::push_query_width_live(self, rank, slot, query, row_pitch, rows, width, live_rows_ptr) }
+    }
+    unsafe fn push_candidates_live(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        // SAFETY: forwarded from `LiveContextExchange` under `context_decode_live` contract.
+        unsafe { ContextExchange::push_candidates_live(self, rank, slot, scores, indices, rows, live_rows_ptr) }
+    }
+    unsafe fn push_partial_live(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        // SAFETY: forwarded from `LiveContextExchange` under `context_decode_live` contract.
+        unsafe { ContextExchange::push_partial_live(self, rank, slot, partial, lse, rows, live_rows_ptr) }
+    }
+    fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
+        ContextExchange::wait_candidates(self, rank, slot)
+    }
+    fn wait_query(&self, rank: usize, slot: usize) -> Result<*mut c_void> {
+        ContextExchange::wait_query(self, rank, slot)
+    }
+    fn wait_partial(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
+        ContextExchange::wait_partial(self, rank, slot)
+    }
+}
+
+struct FixedContextExchange<'a, E: ?Sized> {
+    exchange: &'a E,
+}
+
+impl<E: ContextExchangeBackend + ?Sized> ContextProtocol for FixedContextExchange<'_, E> {
     fn push_query(&self, rank: usize, slot: usize, query: Query, rows: usize) -> Result<()> {
         match query.width {
-            Some(width) => self.push_query_width(rank, slot, query.values, query.row_pitch, rows, width),
-            None => self.push_query(rank, slot, query.values, query.row_pitch, rows),
+            Some(width) => self.exchange.push_query_width_fixed(
+                rank, slot, query.values, query.row_pitch, rows, width),
+            None => self.exchange.push_query_fixed(rank, slot, query.values, query.row_pitch, rows),
         }
     }
     fn push_candidates(&self, rank: usize, slot: usize, candidates: Candidates, rows: usize) -> Result<()> {
-        self.push_candidates(rank, slot, candidates.scores, candidates.indices, rows)
+        self.exchange.push_candidates_fixed(rank, slot, candidates.scores, candidates.indices, rows)
     }
     fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
-        self.wait_candidates(rank, slot)
+        self.exchange.wait_candidates(rank, slot)
     }
     fn wait_query(&self, rank: usize, slot: usize) -> Result<*mut c_void> {
-        self.wait_query(rank, slot)
+        self.exchange.wait_query(rank, slot)
     }
     fn push_partial(&self, rank: usize, slot: usize, partial: Partial, rows: usize) -> Result<()> {
-        self.push_partial(rank, slot, partial.values, partial.lse, rows)
+        self.exchange.push_partial_fixed(rank, slot, partial.values, partial.lse, rows)
     }
     fn wait_partial(&self, rank: usize, slot: usize) -> Result<Partial> {
-        let (values, lse) = self.wait_partial(rank, slot)?;
+        let (values, lse) = self.exchange.wait_partial(rank, slot)?;
         Ok(Partial { values, lse })
     }
 }
 
-struct LiveContextExchange<'a, 'b> {
-    exchange: &'a ContextExchange<'b>,
+struct LiveContextExchange<'a, E: ?Sized> {
+    exchange: &'a E,
     live_rows_ptr: *const u32,
 }
 
-impl ContextProtocol for LiveContextExchange<'_, '_> {
+impl<E: ContextExchangeBackend + ?Sized> ContextProtocol for LiveContextExchange<'_, E> {
     fn push_query(&self, rank: usize, slot: usize, query: Query, rows: usize) -> Result<()> {
         // SAFETY: `context_decode_live` requires `live_rows_ptr` to be initialized, 4-byte
         // aligned, disjoint from exchange destinations, ordered before the step, and live
@@ -266,7 +326,8 @@ impl ContextProtocol for LiveContextExchange<'_, '_> {
     fn push_candidates(&self, rank: usize, slot: usize, candidates: Candidates, rows: usize) -> Result<()> {
         // SAFETY: see `push_query`.
         unsafe {
-            self.exchange.push_candidates_live(rank, slot, candidates.scores, candidates.indices, rows, self.live_rows_ptr)
+            self.exchange.push_candidates_live(
+                rank, slot, candidates.scores, candidates.indices, rows, self.live_rows_ptr)
         }
     }
     fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
@@ -278,7 +339,8 @@ impl ContextProtocol for LiveContextExchange<'_, '_> {
     fn push_partial(&self, rank: usize, slot: usize, partial: Partial, rows: usize) -> Result<()> {
         // SAFETY: see `push_query`.
         unsafe {
-            self.exchange.push_partial_live(rank, slot, partial.values, partial.lse, rows, self.live_rows_ptr)
+            self.exchange.push_partial_live(
+                rank, slot, partial.values, partial.lse, rows, self.live_rows_ptr)
         }
     }
     fn wait_partial(&self, rank: usize, slot: usize) -> Result<Partial> {
@@ -293,7 +355,7 @@ impl ContextProtocol for LiveContextExchange<'_, '_> {
 /// index: interleaved KDA/SWA layers must not collapse the two exchange slots.
 pub(crate) fn context_decode(exchange: &ContextExchange<'_>, rank: usize, context_index: usize,
     lane: usize, rows: usize, kernels: &mut impl ContextKernels) -> Result<()> {
-    context_decode_with(exchange, rank, context_index, lane, rows, kernels)
+    context_decode_with(&FixedContextExchange { exchange }, rank, context_index, lane, rows, kernels)
 }
 
 /// Zero-waste `*live_rows_ptr` variant of [`context_decode`]: when `live_rows_ptr` is
@@ -308,10 +370,19 @@ pub(crate) fn context_decode(exchange: &ContextExchange<'_>, rank: usize, contex
 /// every CUDA graph replay.
 pub(crate) unsafe fn context_decode_live(exchange: &ContextExchange<'_>, rank: usize, context_index: usize,
     lane: usize, rows: usize, live_rows_ptr: Option<*const u32>, kernels: &mut impl ContextKernels) -> Result<()> {
+    // SAFETY: caller upholds `live_rows_ptr` validity, ordering, alignment, and replay lifetime.
+    unsafe { context_decode_live_with(exchange, rank, context_index, lane, rows, live_rows_ptr, kernels) }
+}
+
+unsafe fn context_decode_live_with<E: ContextExchangeBackend + ?Sized>(
+    exchange: &E, rank: usize, context_index: usize, lane: usize, rows: usize,
+    live_rows_ptr: Option<*const u32>, kernels: &mut impl ContextKernels,
+) -> Result<()> {
     match live_rows_ptr.filter(|ptr| !ptr.is_null()) {
         Some(live_rows_ptr) => context_decode_with(
             &LiveContextExchange { exchange, live_rows_ptr }, rank, context_index, lane, rows, kernels),
-        None => context_decode(exchange, rank, context_index, lane, rows, kernels),
+        None => context_decode_with(
+            &FixedContextExchange { exchange }, rank, context_index, lane, rows, kernels),
     }
 }
 
@@ -1238,31 +1309,173 @@ pub(crate) mod tests {
 
     #[test]
     fn context_decode_live_preserves_order_and_routes_to_live_pushes() {
-        let mut calls = Vec::new();
-        for (rank, expected) in [(0, "combine1,4"), (1, "combine3,2")] {
-            let rec = Recorder { calls: RefCell::new(Vec::new()), indexer: true };
-            context_decode_with(&rec, rank, 0, 0, 8, &mut &rec).unwrap();
-            let got = rec.calls.into_inner();
-            assert_eq!(got.last().map(String::as_str), Some(expected));
-            calls.push(got);
+        struct BackendRecorder {
+            calls: RefCell<Vec<String>>,
+            indexer: bool,
+            query_width: Option<usize>,
         }
-        assert_eq!(calls[0][..9], [
-            "produce", "push-q", "score", "push-candidates", "wait-candidates",
-            "merge", "wait-q", "partial1", "push-partial",
+        impl BackendRecorder {
+            fn note(&self, s: impl Into<String>) { self.calls.borrow_mut().push(s.into()); }
+        }
+        impl ContextKernels for &BackendRecorder {
+            fn produce(&mut self) -> Result<Query> {
+                self.note("produce");
+                Ok(Query {
+                    values: Recorder::ptr(0x100),
+                    row_pitch: 64,
+                    width: self.query_width,
+                })
+            }
+            fn score(&mut self) -> Result<Option<Candidates>> {
+                self.note("score");
+                Ok(self.indexer.then_some(Candidates {
+                    scores: Recorder::ptr(0x200),
+                    indices: Recorder::ptr(0x300),
+                }))
+            }
+            fn merge(&mut self, scores: *mut c_void, indices: *mut c_void) -> Result<()> {
+                self.note(format!("merge:{:#x},{:#x}", scores as usize, indices as usize));
+                Ok(())
+            }
+            fn partial(&mut self, query: *mut c_void, heads_rank: usize) -> Result<Partial> {
+                self.note(format!("partial{heads_rank}:{:#x}", query as usize));
+                Ok(Partial {
+                    values: Recorder::ptr(heads_rank + 1),
+                    lse: Recorder::ptr(0x400 + heads_rank),
+                })
+            }
+            fn combine(&mut self, partials: [Partial; 2]) -> Result<()> {
+                self.note(format!("combine{},{}", partials[0].values as usize, partials[1].values as usize));
+                Ok(())
+            }
+        }
+        impl ContextExchangeBackend for BackendRecorder {
+            fn push_query_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize) -> Result<()> {
+                self.note(format!("push-q-fixed:{rank}:{slot}:{:#x}:{row_pitch}:{rows}", query as usize));
+                Ok(())
+            }
+            fn push_query_width_fixed(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize) -> Result<()> {
+                self.note(format!("push-q-width-fixed:{rank}:{slot}:{:#x}:{row_pitch}:{rows}:{width}", query as usize));
+                Ok(())
+            }
+            fn push_candidates_fixed(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize) -> Result<()> {
+                self.note(format!("push-candidates-fixed:{rank}:{slot}:{:#x}:{:#x}:{rows}", scores as usize, indices as usize));
+                Ok(())
+            }
+            fn push_partial_fixed(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize) -> Result<()> {
+                self.note(format!("push-partial-fixed:{rank}:{slot}:{:#x}:{:#x}:{rows}", partial as usize, lse as usize));
+                Ok(())
+            }
+            unsafe fn push_query_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+                self.note(format!("push-q-live:{rank}:{slot}:{:#x}:{row_pitch}:{rows}:{:#x}", query as usize, live_rows_ptr as usize));
+                Ok(())
+            }
+            unsafe fn push_query_width_live(&self, rank: usize, slot: usize, query: *const c_void, row_pitch: usize, rows: usize, width: usize, live_rows_ptr: *const u32) -> Result<()> {
+                self.note(format!("push-q-width-live:{rank}:{slot}:{:#x}:{row_pitch}:{rows}:{width}:{:#x}", query as usize, live_rows_ptr as usize));
+                Ok(())
+            }
+            unsafe fn push_candidates_live(&self, rank: usize, slot: usize, scores: *const c_void, indices: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+                self.note(format!("push-candidates-live:{rank}:{slot}:{:#x}:{:#x}:{rows}:{:#x}", scores as usize, indices as usize, live_rows_ptr as usize));
+                Ok(())
+            }
+            unsafe fn push_partial_live(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+                self.note(format!("push-partial-live:{rank}:{slot}:{:#x}:{:#x}:{rows}:{:#x}", partial as usize, lse as usize, live_rows_ptr as usize));
+                Ok(())
+            }
+            fn wait_candidates(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
+                self.note(format!("wait-candidates:{rank}:{slot}"));
+                Ok((Recorder::ptr(0x500), Recorder::ptr(0x600)))
+            }
+            fn wait_query(&self, rank: usize, slot: usize) -> Result<*mut c_void> {
+                self.note(format!("wait-q:{rank}:{slot}"));
+                Ok(Recorder::ptr(0x700))
+            }
+            fn wait_partial(&self, rank: usize, slot: usize) -> Result<(*mut c_void, *mut c_void)> {
+                self.note(format!("wait-partial:{rank}:{slot}"));
+                Ok((Recorder::ptr(4 - rank), Recorder::ptr(0x800 + rank)))
+            }
+        }
+
+        let live_ptr = 0xdead_beef_0000usize as *const u32;
+        let ptr_hex = format!("{:#x}", live_ptr as usize);
+
+        // 1. Non-null `Some(live_ptr)` with `width: None` and indexer enabled:
+        //    every push routes to its `*_live` variant with the exact `live_ptr`,
+        //    waits are unchanged, and call + combine order are preserved on both ranks.
+        for (rank, peer_rank, expected_combine) in [(0usize, 1usize, "combine1,4"), (1, 0, "combine3,2")] {
+            let rec = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: true, query_width: None };
+            // SAFETY: recording mock never dereferences synthetic pointers.
+            unsafe { context_decode_live_with(&rec, rank, 3, 1, 8, Some(live_ptr), &mut &rec).unwrap(); }
+            let slot = super::slot(3, 1);
+            assert_eq!(rec.calls.into_inner(), vec![
+                "produce".to_owned(),
+                format!("push-q-live:{rank}:{slot}:0x100:64:8:{ptr_hex}"),
+                "score".to_owned(),
+                format!("push-candidates-live:{rank}:{slot}:0x200:0x300:8:{ptr_hex}"),
+                format!("wait-candidates:{rank}:{slot}"),
+                "merge:0x500,0x600".to_owned(),
+                format!("wait-q:{rank}:{slot}"),
+                format!("partial{peer_rank}:0x700"),
+                format!("push-partial-live:{rank}:{slot}:{:#x}:{:#x}:8:{ptr_hex}", peer_rank + 1, 0x400 + peer_rank),
+                format!("partial{rank}:0x700"),
+                format!("wait-partial:{rank}:{slot}"),
+                expected_combine.to_owned(),
+            ]);
+        }
+
+        // 2. Non-null `Some(live_ptr)` with explicit `width: Some(192)` routes specifically
+        //    to `push_query_width_live` (not `push_query_live` or fixed `push_query_width`).
+        let rec = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: false, query_width: Some(192) };
+        // SAFETY: recording mock never dereferences synthetic pointers.
+        unsafe { context_decode_live_with(&rec, 0, 2, 0, 16, Some(live_ptr), &mut &rec).unwrap(); }
+        assert_eq!(rec.calls.into_inner(), vec![
+            "produce".to_owned(),
+            format!("push-q-width-live:0:0:0x100:64:16:192:{ptr_hex}"),
+            "score".to_owned(),
+            "wait-q:0:0".to_owned(),
+            "partial1:0x700".to_owned(),
+            format!("push-partial-live:0:0:0x2:0x401:16:{ptr_hex}"),
+            "partial0:0x700".to_owned(),
+            "wait-partial:0:0".to_owned(),
+            "combine1,4".to_owned(),
         ]);
-        // LiveContextExchange wraps ContextExchange with the exact same `context_decode_with`
-        // sequence, forwarding every push to its `*_live` variant and waits unchanged.
-        let src = include_str!("attention.rs").split("#[cfg(test)]\npub(crate) mod tests").next().unwrap();
-        let live_impl = src.split("impl ContextProtocol for LiveContextExchange").nth(1).unwrap()
-            .split("pub(crate) fn context_decode(").next().unwrap();
-        assert!(live_impl.contains("push_query_width_live"));
-        assert!(live_impl.contains("push_query_live"));
-        assert!(live_impl.contains("push_candidates_live"));
-        assert!(live_impl.contains("push_partial_live"));
-        let live_fn = src.split("pub(crate) unsafe fn context_decode_live(").nth(1).unwrap()
-            .split("fn context_decode_with(").next().unwrap();
-        assert!(live_fn.contains("LiveContextExchange"));
-        assert!(live_fn.contains("context_decode_with("));
+
+        // 3. Both `Some(null)` and `None` fall back cleanly to the fixed push variants
+        //    for both `width: None` and `width: Some(192)` with identical waits and order.
+        for fallback in [Some(std::ptr::null()), None] {
+            let rec_default = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: true, query_width: None };
+            // SAFETY: recording mock never dereferences synthetic pointers.
+            unsafe { context_decode_live_with(&rec_default, 0, 0, 0, 8, fallback, &mut &rec_default).unwrap(); }
+            assert_eq!(rec_default.calls.into_inner(), vec![
+                "produce",
+                "push-q-fixed:0:0:0x100:64:8",
+                "score",
+                "push-candidates-fixed:0:0:0x200:0x300:8",
+                "wait-candidates:0:0",
+                "merge:0x500,0x600",
+                "wait-q:0:0",
+                "partial1:0x700",
+                "push-partial-fixed:0:0:0x2:0x401:8",
+                "partial0:0x700",
+                "wait-partial:0:0",
+                "combine1,4",
+            ]);
+
+            let rec_width = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: false, query_width: Some(192) };
+            // SAFETY: recording mock never dereferences synthetic pointers.
+            unsafe { context_decode_live_with(&rec_width, 1, 1, 0, 12, fallback, &mut &rec_width).unwrap(); }
+            assert_eq!(rec_width.calls.into_inner(), vec![
+                "produce",
+                "push-q-width-fixed:1:1:0x100:64:12:192",
+                "score",
+                "wait-q:1:1",
+                "partial0:0x700",
+                "push-partial-fixed:1:1:0x1:0x400:12",
+                "partial1:0x700",
+                "wait-partial:1:1",
+                "combine3,2",
+            ]);
+        }
     }
 
     #[test]

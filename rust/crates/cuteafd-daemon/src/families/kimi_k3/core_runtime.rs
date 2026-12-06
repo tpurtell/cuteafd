@@ -139,10 +139,25 @@ pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_
     down.projection.core_live(rows,activated,down.weights,down.scratch,live_rows_ptr,stream)
 }
 
-/// Whole-FFN (`side == 1`, 1-RTX) projection using `down.projection.local` / `local_live`,
-/// matching `mla.output` / `kda.output` Whole: K8 takes the single fused-local (`_live`) launch
-/// and K6 takes the non-fused (`_live`) chain + H128 egress, keeping exact-row and bucketed
-/// arithmetic identical.
+/// Whole-FFN (`side == 1`, 1-RTX) projection.
+///
+/// When `live_rows_ptr` is null (`DECODE_GRAPH_BUCKETS=off` and default `auto` while
+/// `QUALIFIED=false`), runs the exact pre-#316 `ffn_projected` (`down.projection.core`)
+/// + `down.projection.program.output` chain so default exact-row execution is unchanged.
+///
+/// When `live_rows_ptr` is non-null (`DECODE_GRAPH_BUCKETS=on`), dispatches `down` via
+/// `down.projection.local_live`:
+/// - K6 (`bits == 6`) runs the matching non-fused 3-stage live chain
+///   (`unfused_core_live` + `output_live`).
+/// - K8 (`bits == 8`, `shared_down_owned` `6144x7168, side=1`) intentionally omits a
+///   non-fused K8 live core (`live_programs/_shared.py` routes every K8 shape with a
+///   `fused_program` exclusively through `*_k8_fused_live`), so `core_live` has no
+///   zero-waste live twin (`live_covers(TrellisRoute::Core, _) == false`). `local_live`
+///   launches `fused_local_live` (`FusedK8TrellisDecode`), which preserves the exact
+///   K128 `fma_rn_f32` and ascending split-K reduction order of the unfused 3-program
+///   `trellis_input + NativeTrellisLinear + trellis_output` chain across `1..=129` rows
+///   (`third_party/sparkinfer/b12x/gemm/trellis_linear/_fused_k8.py`), keeping `on == off`
+///   bitwise identical.
 ///
 /// # Safety
 /// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
@@ -164,7 +179,7 @@ pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected
         up.run(rows,input,up_output,stream)?;
         copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
         situ.launch(rows,gate_up,activated,stream)?;
-        return down.projection.local(rows,activated,down.weights,down.scratch,output,stream);
+        return whole_ffn_down_live(&down,rows,activated,output,std::ptr::null(),stream);
     }
     gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
     up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
@@ -173,6 +188,17 @@ pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected
     unsafe {
         copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,live_rows_ptr,stream)?;
         situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    }
+    whole_ffn_down_live(&down,rows,activated,output,live_rows_ptr,stream)
+}
+
+fn whole_ffn_down_live(down:&Projected<'_,'_>,rows:usize,activated:Buffer,output:Buffer,
+    live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+    ensure!(down.projection.program.policy().side == 1, "whole Kimi FFN must have native local egress");
+    if live_rows_ptr.is_null() {
+        let partial=down.projection.core(rows,activated,down.weights,down.scratch,stream)?;
+        down.projection.program.output(rows,partial,down.weights.svh.buffer,output,stream)?;
+        return Ok(());
     }
     down.projection.local_live(rows,activated,down.weights,down.scratch,output,live_rows_ptr,stream)
 }
@@ -915,6 +941,223 @@ mod runtime_layout_tests {
         let (mut ineligible, mut missing) = (Vec::new(), Vec::new());
         probe_trellis_live_buckets(&projection, TrellisRoute::Local, 64, &mut ineligible, &mut missing);
         assert!(ineligible.is_empty() && missing.is_empty(), "{ineligible:?} {missing:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn whole_ffn_down_keeps_pre316_unfused_exact_chain_and_routes_live_by_width() -> Result<()> {
+        use crate::shared::memory::device::{Allocation, Device};
+        use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, TrellisDType, TrellisRoute};
+        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+
+        let device = Device { library: &library, id: 0 };
+        let (k, n, live_cap, fused_cap) = (128usize, 256usize, 160usize, 129usize);
+        let activated = Allocation::new(device, live_cap * k * 2, crate::shared::memory::TEST)?;
+        device.run(|| library.copy_h2d(activated.buffer, &7u32.to_ne_bytes()))?;
+        let output = Allocation::new(device, live_cap * n * 2, crate::shared::memory::TEST)?;
+        let live_header = Allocation::new(device, 256, crate::shared::memory::TEST)?;
+        let live_ptr = live_header.buffer.ptr.cast::<u32>();
+        let clear = |b: Buffer| Buffer { flags: 0, ..b };
+
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+
+        // Case 1: K8 whole FFN (`shared_down_owned`, side=1, bits=8) as exported by
+        // `kimik3_fused_k8_live_programs` + `_shared.py`: has `fused` + `fused_live`,
+        // has `output_live`, and intentionally omits non-fused K8 core `_live`.
+        // Null `live_rows_ptr` MUST keep the exact pre-#316 unfused `ICO` chain (`core` + `output`),
+        // never taking `F` (`fused_local`), while non-null `live_rows_ptr` takes `L` (`fused_local_live`).
+        //
+        // Case 2: K6 whole FFN (`shared_down_owned`, side=1, bits=6): no fused program,
+        // has unfused `input_live + core_live + output_live`. Null runs `ICO`; non-null runs `ico`.
+        for (bits, has_fused) in [(8usize, true), (6usize, false)] {
+            let suffix = if bits == 8 { "_k8" } else { "" };
+            let core_stem = format!("trellis_shared_down_owned_mul1{suffix}");
+            let fused_stem = "trellis_shared_down_owned_mul1_k8_fused";
+            let mk_input = |live: bool| json!({
+                "name": format!("dense_trellis_k6_trellis_input_k{k}_bf16{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+            });
+            let mk_core = |live: bool| {
+                let rows = if live { 64 } else { 4096 };
+                json!({
+                    "name": format!("dense_trellis_k6_{core_stem}{}", if live { "_live" } else { "" }),
+                    "capacity_rows": rows,
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"], live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": rows * n * 4},
+                    "geometry": geom(json!({
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
+                        "codebook": "mul1", "sharded_side": 1, "rotation_count": 1, "max_rows": rows,
+                        "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                    }), live),
+                })
+            };
+            let mk_output = |live: bool| json!({
+                "name": format!("dense_trellis_k6_trellis_output_n{n}_bf16{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "svh", "output"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}), live),
+            });
+            let mk_fused = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{fused_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": fused_cap,
+                "pointers": ptrs(&["x", "payload", "suh", "svh", "scratch", "output"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": fused_scratch_bytes(fused_cap, k, n).unwrap()},
+                "geometry": geom(json!({
+                    "abi_version": 1, "fused_transform": true, "input_features": k, "output_features": n,
+                    "bits": 8, "codebook": "mul1", "sharded_side": 1, "max_rows": fused_cap,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "output_dtype": "bf16",
+                    "ctas_per_sm": 4, "exact_row_cap": fused_cap, "decode_route_thresholds": [],
+                }), live),
+            });
+
+            let mut entries = vec![mk_input(false), mk_core(false), mk_output(false), mk_output(true)];
+            let mut tags = vec![b'I', b'C', b'O', b'o'];
+            let mut policy = json!({
+                "shape": "shared_down_owned", "input_features": k, "output_features": n,
+                "sharded_side": 1, "bits": bits, "codebook": "mul1",
+                "native_input": format!("trellis_input_k{k}_bf16"),
+                "native_program": core_stem,
+                "output_program": format!("trellis_output_n{n}_bf16"),
+            });
+            if has_fused {
+                policy["fused_program"] = json!(fused_stem);
+                entries.push(mk_fused(false));
+                tags.push(b'F');
+                entries.push(mk_fused(true));
+                tags.push(b'L');
+            } else {
+                entries.push(mk_input(true));
+                tags.push(b'i');
+                entries.push(mk_core(true));
+                tags.push(b'c');
+            }
+
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy]}},
+                "programs": entries,
+            }))?;
+            let projection = Projection::load_geometry_bits(&programs, k, n, 1, bits, "mul1", live_cap, TrellisDType::Bf16)?;
+            assert_eq!(projection.program.has_fused(), has_fused);
+            assert!(projection.live_covers(TrellisRoute::Local, 64));
+            if has_fused {
+                assert!(!projection.live_covers(TrellisRoute::Core, 64),
+                    "K8 side=1 has no unfused or raw_f32 live core; only Local fused_local_live covers it");
+            }
+
+            let mut scratch = ProjectionLayout::new(&projection.program, live_cap)?
+                .allocate_packed(device, crate::shared::memory::TEST)?;
+            device.run(|| library.copy_h2d(scratch.buffers["accumulator"], &7u32.to_ne_bytes()))?;
+            let table_word = (scratch.buffers["rotated"].ptr as usize as u32).max(1);
+            for (idx, &tag) in tags.iter().enumerate() {
+                let ready = if matches!(tag, b'C' | b'c') { table_word } else { 7 };
+                fixture.register_reply(&library, idx as u32, ready, tag)?;
+            }
+            for buf in scratch.buffers.values_mut() { buf.flags = 0; }
+
+            let mut weights = CoreWeights {
+                payload: Allocation::new(device, k * n * bits / 8, crate::shared::memory::TEST)?,
+                suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+                svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+                shape: [n, k],
+                side: TrellisSide::Output,
+                bits,
+                codebook: Exl3Codebook::Mul1,
+            };
+            let saved_flags = (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags);
+            weights.payload.buffer.flags = 0;
+            weights.suh.buffer.flags = 0;
+            weights.svh.buffer.flags = 0;
+
+            let down = Projected { projection: &projection, weights: &weights, scratch: &scratch };
+            for rows in [1usize, 16, 64, 129] {
+                let before = fixture.events()?.len();
+                whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
+                    std::ptr::null(), std::ptr::null_mut())?;
+                let got: String = fixture.events()?[before..].chars()
+                    .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
+                assert_eq!(got, "ICO", "bits={bits} rows={rows} null live_rows_ptr must preserve pre-#316 unfused ICO");
+            }
+            let expected_live = if has_fused { "L" } else { "ico" };
+            for rows in [1usize, 16, 64] {
+                let before = fixture.events()?.len();
+                whole_ffn_down_live(&down, rows, clear(activated.buffer), clear(output.buffer),
+                    live_ptr, std::ptr::null_mut())?;
+                let got: String = fixture.events()?[before..].chars()
+                    .filter(|c| matches!(c, 'I'|'C'|'O'|'F'|'L'|'i'|'c'|'o')).collect();
+                assert_eq!(got, expected_live, "bits={bits} rows={rows} non-null live_rows_ptr");
+            }
+            (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
+        }
+
+        // Case 3: K-split (`side == 2`) must fail closed on both null and non-null paths without launching.
+        let side2_entries = vec![
+            json!({"name": format!("dense_trellis_k6_trellis_input_k{k}_bf16"), "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"], false),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}}),
+            json!({"name": "dense_trellis_k6_trellis_shared_down_tp2_mul1", "capacity_rows": 4096,
+                "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"], false),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 4096 * n * 4},
+                "geometry": {"abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                    "codebook": "mul1", "sharded_side": 2, "rotation_count": 1, "max_rows": 4096,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}}),
+            json!({"name": format!("dense_trellis_k6_trellis_output_n{n}_bf16"), "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "svh", "output"], false),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096}}),
+        ];
+        fixture.register_programs(&library, &side2_entries)?;
+        let side2_programs = library.programs()?.with_manifest_value(json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [{
+                "shape": "shared_down_tp2", "input_features": k, "output_features": n,
+                "sharded_side": 2, "bits": 6, "codebook": "mul1",
+                "native_input": format!("trellis_input_k{k}_bf16"),
+                "native_program": "trellis_shared_down_tp2_mul1",
+                "output_program": format!("trellis_output_n{n}_bf16"),
+            }]}},
+            "programs": side2_entries,
+        }))?;
+        let side2_proj = Projection::load_geometry_bits(&side2_programs, k, n, 2, 6, "mul1", 64, TrellisDType::Bf16)?;
+        let side2_scratch = ProjectionLayout::new(&side2_proj.program, 64)?
+            .allocate_packed(device, crate::shared::memory::TEST)?;
+        let side2_weights = CoreWeights {
+            payload: Allocation::new(device, k * n * 6 / 8, crate::shared::memory::TEST)?,
+            suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
+            svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
+            shape: [n, k],
+            side: TrellisSide::Input,
+            bits: 6,
+            codebook: Exl3Codebook::Mul1,
+        };
+        let side2_down = Projected { projection: &side2_proj, weights: &side2_weights, scratch: &side2_scratch };
+        for ptr in [std::ptr::null(), live_ptr] {
+            let err = whole_ffn_down_live(&side2_down, 8, clear(activated.buffer), clear(output.buffer),
+                ptr, std::ptr::null_mut()).unwrap_err().to_string();
+            assert!(err.contains("whole Kimi FFN must have native local egress"), "{err}");
+        }
         Ok(())
     }
 }
