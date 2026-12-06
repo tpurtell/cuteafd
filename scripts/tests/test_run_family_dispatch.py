@@ -9149,6 +9149,33 @@ def test_minimax_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, g
     ("on", None, None),
     ("on", "auto", None),
     ("on", "off", None),
+    ("on", "on", None),
+    ("off", "off", None),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_v4_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    keys = f"RTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v4"}, "test/model", keys)
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert not any("serve-dsv4" in line for line in result.stderr.splitlines())
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-dsv4" in line)
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert f"--decode-graph-buckets {buckets}" in serve
+
+
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
     ("off", "auto", None),
     ("off", "off", None),
     ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for mimo_v2"),
