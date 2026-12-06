@@ -73,7 +73,7 @@ pub fn verbs_host_available() -> bool {
 
 pub fn verbs_host_preflight() -> Result<VerbsHostPreflight> {
     let infiniband_path = "/dev/infiniband";
-    if !Path::new(infiniband_path).is_dir() {
+    if !Path::new(infiniband_path).is_dir() && !crate::fabric::loopback_fixture_installed() {
         bail!(
             "verbs-host transport requires RDMA host device directory {infiniband_path}; run on a Spark or native Linux host with RDMA exposed"
         );
