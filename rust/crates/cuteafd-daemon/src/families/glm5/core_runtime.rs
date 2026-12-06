@@ -279,7 +279,8 @@ impl CoreScratch<'_> {
     }
 }
 fn stage_program(name: &str, ranks: usize) -> bool {
-    cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, ranks == 2)
+    !name.ends_with("_live")
+        && cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, ranks == 2)
 }
 fn projection_key(weights: &CoreWeights<'_>) -> (usize, usize, usize, &'static str, usize) {
     use cuteafd_loader::formats::dense_trellis::TrellisSide;
@@ -413,6 +414,11 @@ mod tests {
         }
         assert!(!stage_program("glm2_stage_swiglu_i1024", 1));
         assert!(stage_program("glm2_stage_swiglu_i1024", 2));
+        // Optional `*_live` stage twins are deferred to bucket admission, never eagerly loaded.
+        assert!(!stage_program("glm_stage_rank_pack_m64_live", 1));
+        assert!(!stage_program("glm_stage_swiglu_i2048_live", 1));
+        assert!(!stage_program("glm2_stage_rank_pack_m64_live", 2));
+        assert!(!stage_program("glm2_stage_swiglu_i1024_live", 2));
     }
 
     #[test]

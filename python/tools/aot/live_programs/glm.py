@@ -10,6 +10,8 @@ import sys
 
 from live_programs import LiveExportContext, _shared
 
+GLM_LIVE_DECODE_ROWS = 64
+
 _MLA_KV_FORMATS = {
     "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
     "i8": (("i8", "i8:bf16"), ("i8", "i8")),
@@ -17,6 +19,21 @@ _MLA_KV_FORMATS = {
     "i4": (("i4", "i4:bf16"), ("i4", "i4")),
     "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
 }
+
+
+def _require_glm_decode_rows(decode_rows: int) -> int:
+    """Reject non-64 decode capacities up front for GLM ``*_live`` exports.
+
+    GLM 5.3 runtime bucket admission looks up fixed ``*_m64_live`` program names across
+    body, TP2 head-split, attention stages, and context-split paths; emitting another
+    ``_m{N}_live`` capacity produces names runtime preflight can never resolve.
+    """
+    if isinstance(decode_rows, bool) or int(decode_rows) != GLM_LIVE_DECODE_ROWS:
+        raise ValueError(
+            f"GLM live decode export requires --decode-rows {GLM_LIVE_DECODE_ROWS} "
+            f"(fixed *_m64_live runtime contract), got {decode_rows!r}"
+        )
+    return GLM_LIVE_DECODE_ROWS
 
 
 def _bootstrap_pinned_sparkinfer() -> None:
@@ -72,13 +89,13 @@ def glm_live_decode_programs(
     (``ffn_i*_pt_m64``) is intentionally excluded because ``#343`` fails closed on
     ``tensor_scales=True`` with ``live_rows=True``.
     """
+    r = _require_glm_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import glm_attention as attn
     from b12x.integration.cuteafd import glm_ffn as ffn
     from b12x.integration.cuteafd import glm_indexer as idx
     from b12x.integration.cuteafd import glm_sparse_mla as mla
 
-    r = int(decode_rows)
     index_pages = -(-int(max_context) // int(page_rows))
     out = [
         ("norm_live", "norm", {"live_rows": True},
@@ -167,6 +184,7 @@ def glm_head_split_live_programs(
     page_rows: int = 64,
 ):
     """Zero-waste ``*_live`` TP2 head-split GLM 5.3 decode programs (``glm2_*_live``)."""
+    r = _require_glm_decode_rows(decode_rows)
     keep = (
         "producer_m",
         "producer_bf16_m",
@@ -180,7 +198,7 @@ def glm_head_split_live_programs(
     return [
         item
         for item in glm_live_decode_programs(
-            g, decode_rows, max_context, kv_caches, page_rows=page_rows
+            g, r, max_context, kv_caches, page_rows=page_rows
         )
         if item[0].startswith(keep)
     ]
@@ -188,11 +206,11 @@ def glm_head_split_live_programs(
 
 def glm_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     """Zero-waste ``*_live`` decode attention & SwiGLU stage programs (``glm[2]_stage_*_live``)."""
+    r = _require_glm_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.glm_attention import compile_glm_attention_stage_aot
     from b12x.integration.cuteafd.native_dense import compile_swiglu_split_aot
 
-    r = int(decode_rows)
     out = []
     for stage in ("rank_pack", "query_rope", "index_post", "absorb", "values"):
         modes = (None, "decode") if stage in ("absorb", "values") else (None,)
@@ -245,10 +263,10 @@ def glm_context_split_live_programs(
     page_rows: int = 64,
 ):
     """Zero-waste ``*_live`` context-split GLM 5.3 decode programs (#310 / #347)."""
+    r = _require_glm_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import context_split as split
 
-    r = int(decode_rows)
     pages = -(-int(max_context) // int(page_rows))
     half = g.heads // 2
     out = [
@@ -417,6 +435,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     wants_native_attn = "native_attention" in geometries
     if not wants_glm_body and not wants_dense and not wants_native_attn:
         return
+    decode_rows = _require_glm_decode_rows(ctx.decode_rows) if wants_glm_body else ctx.decode_rows
     _bootstrap_pinned_sparkinfer()
     if wants_glm_body:
         from b12x.integration.cuteafd import GLM53
@@ -433,7 +452,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("glm", *item)
                 for item in glm_live_decode_programs(
                     GLM53,
-                    ctx.decode_rows,
+                    decode_rows,
                     ctx.geometry_context("glm", ctx.max_context),
                     ctx.kv_caches.get("glm", ("fp8",)),
                     page_rows=ctx.page_rows,
@@ -444,7 +463,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("glm2", *item)
                 for item in glm_head_split_live_programs(
                     glm2,
-                    ctx.decode_rows,
+                    decode_rows,
                     ctx.geometry_context("glm2", ctx.max_context),
                     ctx.kv_caches.get("glm2", ("fp8",)),
                     page_rows=ctx.page_rows,
@@ -455,7 +474,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("glm_stage", *item)
                 for item in glm_stage_live_programs(
                     GLM53,
-                    ctx.decode_rows,
+                    decode_rows,
                     ctx.kv_caches.get("glm_stage", ("fp8",)),
                 )
             ]
@@ -464,7 +483,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("glm2_stage", *item)
                 for item in glm_stage_live_programs(
                     glm2,
-                    ctx.decode_rows,
+                    decode_rows,
                     ctx.kv_caches.get("glm2_stage", ("fp8",)),
                 )
             ]
@@ -473,7 +492,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("glm", *item)
                 for item in glm_context_split_live_programs(
                     GLM53,
-                    ctx.decode_rows,
+                    decode_rows,
                     ctx.geometry_context("glm", ctx.max_context),
                     ctx.kv_caches.get("glm", ("fp8",)),
                     page_rows=ctx.page_rows,
