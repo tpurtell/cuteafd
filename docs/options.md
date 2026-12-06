@@ -449,6 +449,11 @@ controls `#2697` soft-cap per-visit exact-row CUDA graphs, and `PREFILL_PACKING=
 
 ### Hy4-flash Serving
 
+The Hy4 and Hy4-flash serve and golden binaries accept `--decode-graph-buckets on` for qualification.
+The AOT kit must include the `hy4` or `hy4f` live namespace, respectively. Both families keep exact-row
+graphs with `auto` and `off`. The qualification path buckets rank-local target attention, iHC, Flash Engram, and dense and shared FFNs.
+DFly2, head projection, expert dispatch and peer exchanges run at the actual step width.
+
 Hy4-flash (`hy4_flash`, `hy_v4_flash`) exposes `cuteafd serve --family hy4_flash`
 (`serve-hy4f`) and `./run.sh --wip SLOT` on one or two RTX GPUs with `0..=6`
 Spark expert peers (#2478). `DECODE_ROWS=auto` resolves to 64; plan and serve
