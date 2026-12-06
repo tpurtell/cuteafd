@@ -198,6 +198,50 @@ impl<'library> DsparkWeights<'library> {
         })
     }
 }
+
+/// One owner of startup draft prewarm. `DsparkChain` is the production owner;
+/// the CPU stub cannot build one (its stages and terminal need draft weights
+/// and kernels the stub does not export), so tests drive this schedule loop.
+pub(super) trait StartupDraft {
+    fn startup_width(&self) -> usize;
+    fn select_width(&mut self, width: usize) -> Result<()>;
+    /// Record the complete draft for `requests`, terminal included.
+    /// # Safety
+    /// The owner pins all recorded storage; capture executes nothing.
+    unsafe fn capture_entry(&mut self, requests: usize, record: TerminalRecord) -> Result<()>;
+}
+
+/// No request is admitted at startup, so no sampling state is staged: every
+/// scheduled entry records with capture semantics, then the live width returns.
+pub(super) fn capture_startup_entries(owner: &mut impl StartupDraft,
+    entries: &[cuteafd_loader::serving_capacity::v41_graphs::V41DraftPrewarmEntry]) -> Result<()> {
+    let original = owner.startup_width();
+    let recorded = (|| -> Result<()> {
+        for entry in entries {
+            owner.select_width(entry.width)?;
+            // SAFETY: the owner pins recorded storage; capture executes nothing.
+            unsafe { owner.capture_entry(entry.requests, TerminalRecord::Capture)?; }
+        }
+        Ok(())
+    })();
+    let restored = owner.select_width(original);
+    recorded.and(restored)
+}
+
+struct StartupChain<'c, 'w, 'l> {
+    chain: &'c mut DsparkChain<'w, 'l>,
+    geometry: [WindowGeometry; 3],
+}
+impl StartupDraft for StartupChain<'_, '_, '_> {
+    fn startup_width(&self) -> usize { self.chain.width }
+    fn select_width(&mut self, width: usize) -> Result<()> { self.chain.set_width(width) }
+    unsafe fn capture_entry(&mut self, requests: usize, record: TerminalRecord) -> Result<()> {
+        // SAFETY: real ring/weight owners stay pinned; capture only records
+        // commands and never reads uninitialized metadata.
+        unsafe { self.chain.capture_geometry(&self.geometry, requests, record)?; }
+        crate::shared::decode_graph::device::observe_device(self.chain.stream.library, self.chain.tokens.buffer.device_id)
+    }
+}
 impl DsparkChain<'_, '_> {
     /// Reserve a fresh attempt in packed seed/cache row order. Failed attempts
     /// consume admitted ranges; replay reuses them until prepared again.
@@ -227,19 +271,7 @@ impl DsparkChain<'_, '_> {
             "draft startup ring device differs");
         let counts = self.tokens.buffer.bytes / 4;
         let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, counts, self.maximum);
-        let original = self.width;
-        let recorded = (|| -> Result<()> {
-            for entry in entries {
-                self.set_width(entry.width)?;
-                // SAFETY: real ring/weight owners stay pinned; capture only
-                // records commands and never reads uninitialized metadata.
-                unsafe { self.capture_geometry(&geometry, entry.requests)?; }
-                crate::shared::decode_graph::device::observe_device(self.stream.library, self.tokens.buffer.device_id)?;
-            }
-            Ok(())
-        })();
-        let restored = self.set_width(original);
-        recorded.and(restored)
+        capture_startup_entries(&mut StartupChain { chain: self, geometry }, &entries)
     }
     pub fn has_graph(&self, count: usize) -> bool { self.graphs.contains(&(count, self.width)) }
     pub fn width(&self) -> usize { self.width }
@@ -480,9 +512,10 @@ impl DsparkChain<'_, '_> {
     }
     /// Warmup completed; never suspend while capturing.
     unsafe fn capture_ready(&mut self, reads: &[WindowRead; 3], count: usize) -> Result<()> {
-        unsafe { self.capture_geometry(&reads.each_ref().map(WindowRead::geometry), count) }
+        unsafe { self.capture_geometry(&reads.each_ref().map(WindowRead::geometry), count, TerminalRecord::Capture) }
     }
-    unsafe fn capture_geometry(&mut self, reads: &[WindowGeometry; 3], count: usize) -> Result<()> {
+    unsafe fn capture_geometry(&mut self, reads: &[WindowGeometry; 3], count: usize,
+        record: TerminalRecord) -> Result<()> {
         let key = (count, self.width);
         if self.graphs.contains(&key) { return Ok(()); }
         let pinned = cuteafd_loader::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, count, self.width);
@@ -490,7 +523,7 @@ impl DsparkChain<'_, '_> {
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
         }
-        let launched = unsafe { self.enqueue_geometry(reads, count, TerminalRecord::Capture) };
+        let launched = unsafe { self.enqueue_geometry(reads, count, record) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream.library, self.stream.raw, &mut ticket); ticket.capture_result(captured) };
         self.invalidate();
         match (launched, captured) {
@@ -668,26 +701,66 @@ mod failure_tests {
             "families::deepseek_v41::v41_experts::dspark::chain::failure_tests::dspark_chain_has_keyed_capture_hit_and_census_identity")
     }
 
-    #[test]
-    fn single_device_startup_draft_capture_needs_no_staged_sampling() -> Result<()> {
-        // Min layout (one RTX rank) keeps the terminal inside the chain, and
-        // startup prewarm runs before any request stages sampling state.
-        let capacity = 16;
-        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(1, 0, capacity, 7);
-        assert!(!entries.is_empty(), "min layout prewarms draft graphs at startup");
-        for entry in entries {
-            // The startup capture used to record with execution's check.
-            let error = TerminalRecord::Execute.check(capacity, None, entry.requests).unwrap_err();
-            assert_eq!(error.to_string(), "sampling state does not match live requests");
-            TerminalRecord::Capture.check(capacity, None, entry.requests)?;
-            TerminalRecord::Execute.check(capacity, Some(entry.requests), entry.requests)?;
+    /// The startup owner as the CPU stub can host it: a real graph bank and
+    /// the terminal's own record check over unstaged sampling state.
+    struct StubStartup {
+        width: usize,
+        capacity: usize,
+        staged: Option<usize>,
+        graphs: GraphBank<(usize, usize), usize>,
+    }
+    impl StartupDraft for StubStartup {
+        fn startup_width(&self) -> usize { self.width }
+        fn select_width(&mut self, width: usize) -> Result<()> {
+            ensure!(matches!(width, 5 | 7), "draft width must be five or seven");
+            self.width = width;
+            Ok(())
         }
-        assert!(TerminalRecord::Capture.check(capacity, None, capacity + 1).is_err());
-        assert!(TerminalRecord::Execute.check(capacity, Some(2), 3).is_err());
-        let production = include_str!("chain.rs").split("#[cfg(test)]\nmod failure_tests").next().unwrap();
-        assert!(production.contains("self.enqueue_geometry(reads, count, TerminalRecord::Capture)"));
-        assert!(production.contains("requests, TerminalRecord::Execute) }"));
-        assert!(production.contains("terminal.enqueue_on(requests, self.stream.raw, record)"));
+        unsafe fn capture_entry(&mut self, requests: usize, record: TerminalRecord) -> Result<()> {
+            // DsparkTerminal::enqueue_on checks this before recording anything.
+            record.check(self.capacity, self.staged, requests)?;
+            let key = (requests, self.width);
+            let ticket = self.graphs.cache_ticket(&key, false, None).context("startup draft reserve fits")?;
+            self.graphs.cache_commit(key, requests, ticket, 1, 1, false);
+            // Production measures each capture through observe_device.
+            self.graphs.cache_measured(100);
+            Ok(())
+        }
+    }
+    impl StubStartup {
+        fn new(device: i32) -> Result<Self> {
+            use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
+            let mut graphs = GraphBank::new();
+            graphs.attach_device_for_test(device, 64 << 20, Site {
+                name: "dspark_chain", cycle: Cycle::Wave, preference: Preference::Capture,
+                bootstrap: 100, basis: Basis::Bytes, spans_devices: false,
+            })?;
+            Ok(Self { width: 5, capacity: 16, staged: None, graphs })
+        }
+    }
+
+    #[test]
+    fn single_device_startup_prewarm_installs_draft_graphs_without_staged_sampling() -> Result<()> {
+        // Min layout (one RTX rank, 16 lane requests): the startup schedule is
+        // fixed by the checked-in inventory, the same with buckets on or off.
+        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(1, 0, 16, 7);
+        assert!(!entries.is_empty(), "min layout prewarms draft graphs at startup");
+        let mut owner = StubStartup::new(-164_413)?;
+        capture_startup_entries(&mut owner, &entries)?;
+        for entry in &entries {
+            assert!(owner.graphs.contains(&(entry.requests, entry.width)),
+                "startup draft graph ({}, {}) not installed", entry.requests, entry.width);
+        }
+        assert_eq!(owner.width, 5, "startup prewarm restores the live width");
+        // The pre-fix recording mode fails exactly as the min launches logged.
+        let mut stale = StubStartup::new(-164_414)?;
+        let error = unsafe { stale.capture_entry(entries[0].requests, TerminalRecord::Execute) }.unwrap_err();
+        assert_eq!(error.to_string(), "sampling state does not match live requests");
+        assert!(!stale.graphs.contains(&(entries[0].requests, stale.width)));
+        // Eager execution still requires staged sampling for its live requests.
+        stale.staged = Some(2);
+        assert!(unsafe { stale.capture_entry(3, TerminalRecord::Execute) }.is_err());
+        unsafe { stale.capture_entry(2, TerminalRecord::Execute) }?;
         Ok(())
     }
 
