@@ -583,6 +583,75 @@ mod tests {
     }
 
     #[test]
+    fn qwen_live_bucket_mode_validates_each_rank_and_projection_boundary() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::decode_graph::{zero_waste_row_buckets, DecodeGraphBuckets::*};
+        use cuteafd_loader::families::qwen4::decode_graph_buckets;
+        use std::collections::BTreeSet;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_flash_live_decode.json"))?;
+        let exported: BTreeSet<_> = manifest["exported_live_names"].as_array().unwrap().iter()
+            .map(|name| name.as_str().unwrap().to_owned()).collect();
+        assert_eq!(exported.len(), 26);
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
+        let required = |layout, cap| {
+            let layers = (0..2).flat_map(|owner| [false,true].into_iter().flat_map(move |w8|
+                [Qwen4Attention::Full, Qwen4Attention::Gdn].into_iter().map(move |attention|
+                    LiveLayer { owner, attention, w8, ple_fp8: Some(w8) })));
+            required_live_programs(Qwen4Architecture::FlashNext, layout, cap, layers)
+        };
+        let both_ranks: BTreeSet<_> = [Bf16, Fp8].into_iter().flat_map(|layout|
+            ["m64", "m128"].into_iter().flat_map(move |cap| required(layout, cap))).collect();
+        for rank in 0..2 {
+            let names: BTreeSet<_> = both_ranks.iter().filter(|(owner, _)| *owner == rank)
+                .map(|(_, name)| name.clone()).collect();
+            assert_eq!(names, exported);
+        }
+        let buckets = decode_graph_buckets(128);
+        let resolve = |mode, graphs, ladder: &[usize], required: &BTreeSet<(usize,String)>, linked: &BTreeSet<(usize,String)>| {
+            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, || required.clone(),
+                |rank, name| linked.contains(&(rank, name.to_owned())))
+        };
+        assert!(!resolve(Off, true, buckets, &both_ranks, &both_ranks)?);
+        assert!(!resolve(Auto, true, buckets, &both_ranks, &both_ranks)?);
+        assert!(resolve(On, false, buckets, &both_ranks, &both_ranks).unwrap_err().to_string().contains("decode-graphs"));
+        assert!(resolve(On, true, buckets, &both_ranks, &both_ranks)?);
+        assert!(resolve(On, true, zero_waste_row_buckets(128), &both_ranks, &both_ranks).unwrap_err()
+            .to_string().contains("ple.kv"));
+        for rank in 0..2 {
+            let mut linked = both_ranks.clone();
+            linked.remove(&(rank, "qwen4_ple_fp8_live".into()));
+            assert!(resolve(On, true, buckets, &both_ranks, &linked).unwrap_err()
+                .to_string().contains(&format!("rank {rank} qwen4_ple_fp8_live")));
+        }
+        let integer_kv = required(I8, "m64");
+        assert!(resolve(On, true, buckets, &integer_kv, &both_ranks).unwrap_err().to_string().contains("kv_i8"));
+        assert!(!resolve(Auto, true, buckets, &integer_kv, &both_ranks)?);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_step_header_and_graph_key_follow_the_ple_boundary() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_loader::families::qwen4::{decode_graph_bucket, decode_graph_buckets};
+        assert_eq!(decode_graph_buckets(64), [1,4,8,16,24,32,48,64]);
+        assert_eq!(decode_graph_buckets(128), [1,4,8,16,24,32,48,64,96,128]);
+        assert!(StepTables { decode: true, ..Default::default() }.pad_decode(1).is_err());
+        assert!(StepTables { positions: vec![0], ..Default::default() }.pad_decode(1).is_err());
+        for (live, bucket) in [(16,16),(17,24),(23,24),(24,24),(25,32),(32,32),(65,96),(97,128)] {
+            let mut tables = StepTables { decode: true, spec: false, positions: (0..live as i64).collect(), ..Default::default() };
+            let actual = decode_graph_bucket(live, 128);
+            tables.pad_decode(actual)?;
+            let header = tables.header.unwrap();
+            assert_eq!((header.live_rows as usize,header.bucket_rows as usize,header.flags), (live,bucket,0));
+            assert_eq!(tables.positions.len(), bucket);
+            let key = GraphKey::new(0, live, Some(Qwen4Attention::Full), &tables);
+            assert!(key.live);
+            assert_eq!(key.rows, bucket);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn graph_keys_retain_only_baked_attention_scalars() {
         use super::*;
         let tables = StepTables { spec: true, long: true, page_width: 64, page_stride: 64,
@@ -1228,52 +1297,88 @@ fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
 type LayerHook<'h> = Option<&'h mut dyn FnMut(usize, &[u8]) -> Result<()>>;
 type Forced<'h> = Option<&'h dyn Fn(usize) -> Option<Vec<u8>>>;
 
+struct LiveLayer {
+    owner: usize,
+    attention: Qwen4Attention,
+    w8: bool,
+    ple_fp8: Option<bool>,
+}
+
+fn layer_program(arch: Qwen4Architecture, w8: bool, stem: &str, cap: &str) -> String {
+    let precision = if w8 { "_w8" } else { "" };
+    format!("{}{stem}{precision}_{cap}", prefix(arch))
+}
+
+fn record_program(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowServingLayout, stem: &str) -> String {
+    format!("{}{stem}{}", prefix(arch), layout.program_suffix())
+}
+
+fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowServingLayout, cap: &str,
+    layers: impl IntoIterator<Item = LiveLayer>) -> std::collections::BTreeSet<(usize, String)> {
+    let mut required = std::collections::BTreeSet::new();
+    for layer in layers {
+        let mut add = |name: &str| { required.insert((layer.owner, format!("{name}_live"))); };
+        for op in [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::HcPost] { add(op.name(arch)); }
+        if let Some(fp8) = layer.ple_fp8 {
+            add(if fp8 { FixedProgram::PleFp8.name(arch) } else { "qwen4_ple_bf16" });
+        }
+        match layer.attention {
+            Qwen4Attention::Gdn => add(&layer_program(arch, layer.w8, "gdn", cap)),
+            Qwen4Attention::Full => {
+                add(&layer_program(arch, layer.w8, "attn_projection", cap));
+                add(&record_program(arch, layout, "attn_post"));
+                add(&format!("{}index_topk_{cap}", prefix(arch)));
+                add(FixedProgram::IndexExpand.name(arch));
+                add(&format!("{}_{cap}", record_program(arch, layout, "sparse_gqa")));
+                add(&layer_program(arch, layer.w8, "attn_o", cap));
+            }
+        }
+    }
+    required
+}
+
+fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    use_graphs: bool, buckets: &[usize], ple: bool,
+    required: impl FnOnce() -> std::collections::BTreeSet<(usize, String)>,
+    linked: impl Fn(usize, &str) -> bool) -> Result<bool> {
+    use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
+    decode_graph::resolve_decode_graph_buckets(family, mode, use_graphs, buckets, || {
+        if mode == DecodeGraphBuckets::Auto {
+            return LiveDecodeRequirements::ineligible("Qwen bucket qualification pending");
+        }
+        let missing = required().into_iter().filter(|(rank, name)| !linked(*rank, name))
+            .map(|(rank, name)| format!("rank {rank} {name}")).collect();
+        LiveDecodeRequirements::checked(Vec::new(), missing)
+    }, |buckets| {
+        let fp8 = ProjectionThreshold { name: "Qwen FP8 projection", skinny_rows: FP8_PROJECTION_SKINNY_ROWS };
+        let ple_kv = ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader::families::qwen4::PLE_SKINNY_ROWS };
+        if ple {
+            decode_graph::check_bucket_thresholds(buckets, &[fp8, ple_kv])
+        } else {
+            decode_graph::check_bucket_thresholds(buckets, &[fp8])
+        }
+    })
+}
+
+struct RestoreCell<'c, T: Copy>(&'c Cell<T>, T);
+impl<T: Copy> Drop for RestoreCell<'_, T> {
+    fn drop(&mut self) { self.0.set(self.1); }
+}
+
 impl<'a> Qwen4Engine<'a> {
     pub(crate) fn decode_cap(&self) -> &'static str {
         if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
     }
 
     pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<()> {
-        use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
-        // Exact-row arithmetic remains the default until the family ABBA gate clears.
-        self.bucketed = decode_graph::resolve_decode_graph_buckets(self.cfg.family_id(), mode, self.use_graphs,
-            decode_graph::zero_waste_row_buckets(self.decode_rows), || {
-                if mode == DecodeGraphBuckets::Auto {
-                    return LiveDecodeRequirements::ineligible("Qwen bucket qualification pending");
-                }
-                let mut missing = std::collections::BTreeSet::new();
-                for (index, layer) in self.weights.layers.iter().enumerate() {
-                    let owner = self.state_map.layers[index].owner;
-                    let programs = self.gdn_banks[owner].programs;
-                    let mut check = |name: &str| {
-                        let live = format!("{name}_live");
-                        if !programs.contains(&live) { missing.insert(format!("rank {owner} {live}")); }
-                    };
-                    for op in [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::HcPost] {
-                        check(op.name(self.cfg.architecture));
-                    }
-                    if self.cfg.ple_layers.contains(&index) {
-                        check(if self.ple.as_ref().is_some_and(|p| p.fp8) {
-                            FixedProgram::PleFp8.name(self.cfg.architecture)
-                        } else { "qwen4_ple_bf16" });
-                    }
-                    let cap = self.decode_cap();
-                    match layer.attention {
-                        Qwen4Attention::Gdn => check(&self.program(layer, "gdn", cap)),
-                        Qwen4Attention::Full => {
-                            check(&self.program(layer, "attn_projection", cap));
-                            check(&self.kv_program("attn_post"));
-                            check(&format!("{}index_topk_{cap}", prefix(self.cfg.architecture)));
-                            check(FixedProgram::IndexExpand.name(self.cfg.architecture));
-                            check(&format!("{}_{cap}", self.kv_program("sparse_gqa")));
-                            check(&self.program(layer, "attn_o", cap));
-                        }
-                    }
-                }
-                LiveDecodeRequirements::checked(Vec::new(), missing.into_iter().collect())
-            }, |buckets| decode_graph::check_bucket_thresholds(buckets, &[ProjectionThreshold {
-                name: "Qwen FP8 projection", skinny_rows: FP8_PROJECTION_SKINNY_ROWS,
-            }]))?;
+        let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
+        self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, self.use_graphs,
+            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple,
+            || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
+                self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
+                    owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
+                    ple_fp8: self.cfg.ple_layers.contains(&index).then(|| self.ple.as_ref().is_some_and(|p| p.fp8)),
+                })), |rank, name| self.gdn_banks[rank].programs.contains(name))?;
         Ok(())
     }
 
@@ -2175,11 +2280,7 @@ impl<'a> Qwen4Engine<'a> {
         // Single-device engines retain their startup CUDA device, as before hybrid
         // dispatch. Only multi-owner execution needs per-hook device switching.
         if self.gdn_banks.len() == 1 { return work(); }
-        struct Restore<'c>(&'c Cell<usize>, usize);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) { self.0.set(self.1); }
-        }
-        let _restore = Restore(&self.active_owner, self.active_owner.replace(owner));
+        let _restore = RestoreCell(&self.active_owner, self.active_owner.replace(owner));
         bank.device.run(work)
     }
 
@@ -2707,10 +2808,11 @@ impl<'a> Qwen4Engine<'a> {
 
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
+        let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
+        self.last_verify_bucket.set(rows);
         // A packed head callback cannot re-enter decode before the pack's MTP
         // has submitted its last read of the borrowed planes.
         drop(self.decode_workspace.try_borrow()?);
-        let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
         ensure!(rows > 0 && rows <= self.decode_rows, "decode step of {rows} rows");
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect();
         let live_tokens = sequences.iter().map(|(p, t)| p.len + t.len()).max().unwrap_or(1);
@@ -2739,7 +2841,7 @@ impl<'a> Qwen4Engine<'a> {
             embedding_media(&media_rows)?
         } else { Default::default() };
         if self.bucketed && graphs && self.graph_capture.get() && on_layer.is_none() && media.indices.is_empty() {
-            tables.pad_decode(crate::shared::decode_graph::zero_waste_row_bucket(rows, self.decode_rows))?;
+            tables.pad_decode(cuteafd_loader::families::qwen4::decode_graph_bucket(rows, self.decode_rows))?;
         }
         self.last_verify_bucket.set(tables.positions.len());
         let logits = self.step(&Arc::new(tables), &tokens, rows, on_layer, None, &media, graphs)?;
@@ -3205,7 +3307,7 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn step_placed(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, mut on_layer: LayerHook<'_>,
         forced: Forced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
-        let graphed = graphs && self.use_graphs && tables.decode
+        let graphed = graphs && self.use_graphs && self.graph_capture.get() && tables.decode
             && on_layer.is_none() && forced.is_none() && media.indices.is_empty();
         let hops = self.hops.as_ref().context("Qwen dual residual hops")?;
         let (t, h) = (tables.header.map_or(tables.kv_slots.len(), |h| h.live_rows as usize), self.cfg.hidden);
@@ -3572,10 +3674,8 @@ impl<'a> Qwen4Engine<'a> {
     /// fallback issues the identical live program against the current upload.
     fn replay_layer(&self, w: &Workspace<'_>, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {
         let ptr = if key.live { w.index_metadata.buffer.ptr } else { std::ptr::null_mut() };
-        let previous = self.live_rows_ptr.replace(ptr);
-        let result = self.replay(key, segment);
-        self.live_rows_ptr.set(previous);
-        result
+        let _restore = RestoreCell(&self.live_rows_ptr, self.live_rows_ptr.replace(ptr));
+        self.replay(key, segment)
     }
 
     fn replay(&self, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {
@@ -3666,8 +3766,8 @@ impl<'a> Qwen4Engine<'a> {
     /// `graph_missing_variants` inventory that `probe::graph_capture_stats`
     /// publishes.
     fn miss_graph(&self, key: GraphKey) {
-        let variant = format!("rows={} spec={} head={} long={} page_width={} page_stride={} pool_stride={}",
-            key.rows, key.spec, key.head, key.long, key.page_width, key.page_stride, key.pool_stride);
+        let variant = format!("rows={} live={} spec={} head={} long={} page_width={} page_stride={} pool_stride={}",
+            key.rows, key.live, key.spec, key.head, key.long, key.page_width, key.page_stride, key.pool_stride);
         crate::shared::decode_graph::note_eager(self.cfg.family_id(), &variant, || format!(
             "segment={} max_context={} slots={} pages={}",
             key.segment, self.max_context, self.slots, self.pages));
@@ -3781,12 +3881,11 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn kv_program(&self, stem: &str) -> String {
-        format!("{}{stem}{}", prefix(self.cfg.architecture), self.kv_format.program_suffix())
+        record_program(self.cfg.architecture, self.kv_format, stem)
     }
 
     fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        let namespace = prefix(self.cfg.architecture);
-        if Self::w8(layer) { format!("{namespace}{stem}_w8_{cap}") } else { format!("{namespace}{stem}_{cap}") }
+        layer_program(self.cfg.architecture, Self::w8(layer), stem, cap)
     }
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)

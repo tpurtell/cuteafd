@@ -60,3 +60,21 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
     let scalars: &[&str] = if writer { &["rows"] } else { &["rows", "table_width", "table_stride", "plan_rows"] };
     crate::programs::validate_integer_record_operands(name, entry, operands, scalars)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_live_float_programs_and_unexported_integer_twins_are_distinct() -> Result<()> {
+        for name in ["qwen4_attn_post_live", "qwen4_sparse_gqa_m64_live", "qwen4_attn_post_kv_fp8_live",
+            "qwen4_sparse_gqa_kv_fp8_m128_live"] {
+            assert_eq!(integer_record_name(name)?, None);
+        }
+        for name in ["qwen4_attn_post_kv_i8_live", "qwen4_sparse_gqa_kv_i8_m64_live",
+            "qwen4_sparse_gqa_kv_i8_i4_m128_live", "qwen4_attn_post_kv_i4_live"] {
+            assert!(integer_record_name(name).is_err(), "{name}");
+        }
+        Ok(())
+    }
+}

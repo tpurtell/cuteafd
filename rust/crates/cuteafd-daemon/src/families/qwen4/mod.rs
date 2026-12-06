@@ -848,6 +848,19 @@ mod weight_representation_tests {
     }
 
     #[test]
+    fn moe_startup_prices_live_core_only_for_explicit_bucket_mode() -> Result<()> {
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        for mode in ["auto", "off", "on"] {
+            let args = args(&["--local-experts", "--prefill-rows", "64", "--decode-graph-buckets", mode])?;
+            let plan = validate_moe_startup_args(&args, &cfg, false, MountMode::DirectMount)?;
+            assert_eq!(plan.shape.live_core, mode == "on");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn moe_startup_validation_and_vision_boundary_are_fail_closed() -> Result<()> {
         use cuteafd_loader::plan::MediaMode;
         use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
@@ -1143,12 +1156,12 @@ impl Opened {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let with_mtp = args.mtp > 0 && layers == self.cfg.layers;
         let attention_plan = attention_plan(args, with_mtp)?;
-        let programs = programs.with_attention_plan(attention_plan, |name| programs::selected(self.cfg.architecture, name, args.kv_format))?;
+        let programs = programs::with_attention_plan(programs, attention_plan, self.cfg.architecture, args.kv_format)?;
         if let Some(manifest) = &mut manifest_json {
             cuteafd_loader::families::qwen4::select_record_manifest(manifest, args.kv_format);
             if let Some(entries) = manifest["programs"].as_array_mut() {
                 for entry in entries {
-                    if !entry["name"].as_str().is_some_and(|name| selected(name)) { continue; }
+                    if !entry["name"].as_str().is_some_and(|name| programs::selected(self.cfg.architecture, name, args.kv_format)) { continue; }
                     if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(
                         &entry["geometry"], attention_plan)? {
                         entry["scratch_bytes_at_capacity"]["scratch"] = bytes.into();

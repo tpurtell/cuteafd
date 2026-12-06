@@ -48,6 +48,12 @@ pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core
     })
 }
 
+/// Select one attention reduction recipe for exact and live twins before comparing their scratch.
+pub(super) fn with_attention_plan<'a>(programs: Programs<'a>, plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
+    arch: Qwen4Architecture, layout: cuteafd_core::GqaRowServingLayout) -> Result<Programs<'a>> {
+    programs.with_attention_plan(plan, |name| selected(arch, name, layout))
+}
+
 pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
     let names = programs.names().filter(|name| selected(cfg.architecture, name, layout));
     validate_inventory(cfg, context, layout, names, |name| programs.spec(name))
@@ -103,7 +109,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
 }
 
 pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
-    if ple { cap.min(24) } else { cap }
+    if ple { cap.min(cuteafd_loader::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
 }
 
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
@@ -232,6 +238,32 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_attention_plan_narrows_both_sparse_twins_before_validation() -> Result<()> {
+        use cuteafd_core::{coordinator_programs::AttentionReductionPlan, GqaRowServingLayout};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let export: Value = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_flash_live_decode.json"))?;
+        let rows = export["sparse_programs"].as_array().unwrap();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, rows)?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"programs": rows}))?)?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let plan = AttentionReductionPlan::new(64, Some(3), None)?;
+        assert_eq!(plan.rows(), 4);
+        let layout = GqaRowServingLayout::Bf16;
+        let programs = with_attention_plan(library.programs()?.with_manifest(&path)?, plan, cfg.architecture, layout)?;
+        validate_all(&cfg, &programs, 1_048_576, layout)?;
+        for (cap, bytes) in [(64, 50_530_304), (128, 101_058_560)] {
+            for suffix in ["", "_live"] {
+                assert_eq!(programs.spec(&format!("qwen4_sparse_gqa_m{cap}{suffix}"))?.scratch["scratch"], bytes);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn packed_inventory_uses_startup_names_and_fails_closed_on_new_programs() -> Result<()> {

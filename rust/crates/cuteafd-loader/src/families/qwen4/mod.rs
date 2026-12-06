@@ -10,6 +10,21 @@ pub use rope::{ImageSpan, RopeError, RopePositions};
 pub use config::{Qwen4Attention, Qwen4Config};
 pub use ngram::{NgramHasher, NgramHistory};
 
+/// The PLE KV projection uses the skinny arithmetic route through 24 live rows.
+pub const PLE_SKINNY_ROWS: usize = 24;
+
+/// The Qwen capture ladder includes the native PLE projection boundary.
+pub fn decode_graph_buckets(capacity: usize) -> &'static [usize] {
+    const ROWS: [usize; 10] = [1, 4, 8, 16, PLE_SKINNY_ROWS, 32, 48, 64, 96, 128];
+    &ROWS[..ROWS.partition_point(|&rows| rows <= capacity)]
+}
+
+pub fn decode_graph_bucket(rows: usize, capacity: usize) -> usize {
+    assert!(rows > 0 && rows <= capacity, "invalid Qwen decode extent {rows}/{capacity}");
+    let buckets = decode_graph_buckets(capacity);
+    buckets.get(buckets.partition_point(|&bucket| bucket < rows)).copied().unwrap_or(capacity)
+}
+
 /// Exact exported writer/reader names identify their physical record layout.
 /// No suffix aliasing: other Qwen programs, and unknown names, are not records.
 pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
@@ -338,5 +353,28 @@ mod native_record_tests {
         }
         validate_integer_target_records(None, Layout::Fp8, 128)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod live_record_tests {
+    use super::*;
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+
+    #[test]
+    fn live_record_selection_keeps_the_exact_kv_layout() {
+        for &layout in GqaRowServingLayout::ALL {
+            for op in [format!("attn_post{}", layout.program_suffix()),
+                format!("sparse_gqa{}_m64", layout.program_suffix()),
+                format!("sparse_gqa{}_m128", layout.program_suffix())] {
+                let exact = format!("qwen4_{op}");
+                let live = format!("{exact}_live");
+                assert_eq!(kv_record_program(&exact), Some(layout));
+                assert_eq!(kv_record_program(&live), Some(layout));
+                for &candidate in GqaRowServingLayout::ALL {
+                    assert_eq!(selected_program(&live, candidate), candidate == layout);
+                }
+            }
+        }
     }
 }
