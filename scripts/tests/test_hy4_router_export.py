@@ -159,3 +159,36 @@ def test_live_registry_keeps_projection_shape_dtype_and_exact_tail(hy4_exporter,
         exact_op, exact_compiler, args, kwargs = projections[name.removesuffix("_live")]()
         assert build() == (exact_op, exact_compiler, args, dict(kwargs, live_rows=True))
         assert params == {"max_rows": 64, "live_rows": True}
+
+
+@pytest.mark.parametrize("namespace,tp", [("hy4", 1), ("hy4", 2), ("hy4f", 1), ("hy4f", 2)])
+def test_live_integer_mla_records_preserve_heads_layout_and_capacity(hy4_exporter, monkeypatch, namespace, tp):
+    monkeypatch.syspath_prepend(str(EXPORTER.parent))
+    mla = _Compilers("b12x.integration.cuteafd.hy4_mla")
+    mla.Hy4MlaGeometry = dict
+    monkeypatch.setitem(sys.modules, mla.__name__, mla)
+    registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
+    family = namespace + ("2" if tp == 2 else "")
+    records = [("i4:i8", "i4_i8"), ("i8:bf16", "i8")]
+    builders = hy4_exporter.kv_builders(
+        namespace, tp, records, decode_rows=48, max_rows=512, max_context=16384,
+    )
+    entries = [(family, name, name, {"kv_cache": kv}, build) for name, (kv, build) in builders.items()]
+    registry.append_live_work(entries, types.SimpleNamespace(geometries=(family,)))
+    live = {name: (params, build) for _, name, _, params, build in entries if name.endswith("_live")}
+    target = {name for name in builders if name.startswith(("mla_rank_norm_pack_", "mla_dsa_", "mla_swa_decode_"))}
+    assert set(live) == {name + "_live" for name in target}
+    for name in target:
+        params, build = live[name + "_live"]
+        kv, exact_builder = builders[name]
+        op, compiler, (geometry,), attrs = exact_builder()
+        assert params == {"kv_cache": kv, "live_rows": True}
+        assert geometry["kv_cache"] == kv
+        assert build() == (op, compiler, (geometry,), dict(attrs, live_rows=True))
+        if name.startswith("mla_swa_decode_"):
+            assert geometry["window_size"] == 512
+            assert geometry["heads"] == 64 // tp
+            assert attrs["max_rows"] == 48
+        if name.startswith("mla_dsa_partial_"):
+            assert geometry["heads"] == 2 * attrs["head_count"]
+            assert attrs["head_begin"] in (0, attrs["head_count"])
