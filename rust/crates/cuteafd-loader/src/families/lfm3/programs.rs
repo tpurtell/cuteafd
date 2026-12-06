@@ -935,8 +935,14 @@ pub(crate) mod tests {
 
     #[test]
     fn live_twins_bind_only_on_request_and_fail_closed_when_missing() -> Result<()> {
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        // One private fixture library per package: a library's table is the manifest's.
+        let fixture = |manifest: &Value| -> Result<(Fixture, cuteafd_ffi::NativeLibrary)> {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+            Ok((fixture, library))
+        };
         let exact = synthetic_fused_manifest(64, 4096);
         let live = with_live_twins(exact.clone());
         assert_eq!(live["programs"].as_array().unwrap().len(), 99);
@@ -947,11 +953,12 @@ pub(crate) mod tests {
             assert!(inv.programs.names.iter().all(|name| !name.ends_with("_live")));
         }
         let entries = live["programs"].as_array().unwrap().clone();
-        fixture.register_programs(&library, &entries)?;
+        let (_bare_fixture, bare_library) = fixture(&exact)?;
+        let (live_fixture, live_library) = fixture(&live)?;
         for world in [1, 2] {
             let formats = KvFormats::default();
             // A package without twins reports all 14 a decode step launches, RoPE excepted.
-            let bare = library.programs()?.with_manifest_value(exact.clone())?;
+            let bare = bare_library.programs()?.with_manifest_value(exact.clone())?;
             let missing = missing_live(&bare, world, formats)?;
             assert_eq!(missing.len(), 14);
             assert!(missing.iter().all(|n| n.ends_with("_live")) && !missing.contains(&format!("{ROPE_TABLES}_live")));
@@ -960,16 +967,16 @@ pub(crate) mod tests {
             assert!(error.contains("_live"), "{error}");
 
             // Exact-row loading never loads a twin; binding loads all 14.
-            let programs = library.programs()?.with_manifest_value(live.clone())?;
+            let programs = live_library.programs()?.with_manifest_value(live.clone())?;
             assert!(missing_live(&programs, world, formats)?.is_empty());
-            fixture.record_program_loads(&library)?;
+            live_fixture.record_program_loads(&live_library)?;
             let (rank, _) = RankPrograms::load(&programs, world, formats, 4096, 32768)?;
-            let loaded = fixture.loaded_programs(&library, &entries)?;
+            let loaded = live_fixture.loaded_programs(&live_library, &entries)?;
             assert_eq!(loaded.len(), 15);
             assert!(loaded.iter().all(|name| !name.ends_with("_live")));
             assert!(rank.fields().iter().all(|twin| twin.live().is_none()));
             rank.bind_live(&programs, world, formats)?;
-            let loaded = fixture.loaded_programs(&library, &entries)?;
+            let loaded = live_fixture.loaded_programs(&live_library, &entries)?;
             assert_eq!(loaded.iter().filter(|name| name.ends_with("_live")).count(), 14);
             let [tables, rest @ ..] = rank.fields();
             assert!(tables.live().is_none() && rest.iter().all(|twin| twin.live().is_some()));
@@ -980,7 +987,8 @@ pub(crate) mod tests {
             let dropped = format!("{}_live", names.ffn);
             let mut partial = live.clone();
             partial["programs"].as_array_mut().unwrap().retain(|e| e["name"] != dropped.as_str());
-            let partial = library.programs()?.with_manifest_value(partial)?;
+            let (_partial_fixture, partial_library) = fixture(&partial)?;
+            let partial = partial_library.programs()?.with_manifest_value(partial)?;
             assert_eq!(missing_live(&partial, world, formats)?, [dropped.clone()]);
             let (rank, _) = RankPrograms::load(&partial, world, formats, 4096, 32768)?;
             assert!(rank.bind_live(&partial, world, formats).unwrap_err().to_string().contains(&dropped));
@@ -992,7 +1000,8 @@ pub(crate) mod tests {
                     e["capacity_rows"] = json!(64);
                 }
             }
-            let drifted = library.programs()?.with_manifest_value(drifted)?;
+            let (_drifted_fixture, drifted_library) = fixture(&drifted)?;
+            let drifted = drifted_library.programs()?.with_manifest_value(drifted)?;
             assert!(missing_live(&drifted, world, formats).is_err());
         }
         Ok(())
