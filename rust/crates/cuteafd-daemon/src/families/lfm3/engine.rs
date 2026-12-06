@@ -21,7 +21,9 @@ use crate::shared::{
         device::{Allocation, Device, Stream},
         receipts::{Census, Inventory},
     },
-    peer_split::{PeerExchange, RankDevice, DIRECT},
+    peer_split::{
+        self, PeerExchange, RankDevice, TerminalOwner, TerminalPeerError, TerminalState, DIRECT,
+    },
     prefix::view,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -58,9 +60,39 @@ impl ReduceSlots {
     }
 }
 
+/// Decode/verify reductions (and short eager prefill reductions) use the SM
+/// peer-copy path through the admitted head-row capacity. Wider prefill uses
+/// the sender's copy engine on the same rank stream.
+fn decode_lane_bytes(head_rows: usize, rows: usize) -> Result<usize> {
+    ensure!(head_rows > 0 && head_rows <= rows, "invalid LFM3 decode peer extent");
+    head_rows.checked_mul(4096).context("LFM3 decode peer extent overflow")
+}
+
+/// Terminal retirement is idempotent, but a failed publication/drain is never
+/// retried as if the queues were idle.
+fn retire(
+    terminal: &Cell<TerminalState>,
+    owners: &[&dyn TerminalOwner],
+    drain: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match terminal.get() {
+        TerminalState::Drained => return Ok(()),
+        TerminalState::Active => terminal.set(TerminalState::Aborting),
+        state => return Err(TerminalPeerError::Closed(state).into()),
+    }
+    let result = peer_split::terminal_sequence(owners, || Ok(()), drain);
+    terminal.set(if result.is_ok() {
+        TerminalState::Drained
+    } else {
+        TerminalState::Retained
+    });
+    result
+}
+
 pub struct Engine<'a> {
-    // Exchange shutdown precedes retirement of streams and buffers referenced by its queues.
-    failed: Cell<bool>,
+    // Engine Drop publishes aborts and drains before Graphs Drop or any
+    // exchange, stream, or buffer retirement.
+    terminal: Cell<TerminalState>,
     graphs: Option<Graphs<'a>>,
     exchange: Option<PeerExchange<'a>>,
     reduce_slots: ReduceSlots,
@@ -92,6 +124,10 @@ impl<'a> Engine<'a> {
                 && cap.sequences <= i32::MAX as usize,
             "invalid LFM3 admitted capacities"
         );
+        let decode_lane_bytes = decode_lane_bytes(cap.head_rows, cap.rows)?;
+        // reduce_receive_sizes is also the shared admission extent; validate
+        // the multiplication before constructing its two receive slots.
+        cap.rows.checked_mul(4096).context("LFM3 receive extent overflow")?;
         for &id in devices {
             let gpu = library.cuda_device_info(id)?;
             ensure!(
@@ -151,7 +187,7 @@ impl<'a> Engine<'a> {
                     library,
                     [rank(0), rank(1)],
                     &cuteafd_loader::families::lfm3::reduce_receive_sizes(cap.rows),
-                    4096,
+                    decode_lane_bytes,
                 )
             })?)
         } else {
@@ -166,7 +202,7 @@ impl<'a> Engine<'a> {
             .transpose()?;
         let logits = Allocation::new(device, bytes * 4, Tag::workspace("lfm3/f32-logits"))?;
         Ok(Self {
-            failed: Cell::new(false),
+            terminal: Cell::new(TerminalState::Active),
             graphs: None,
             exchange,
             reduce_slots: ReduceSlots::default(),
@@ -239,6 +275,9 @@ impl<'a> Engine<'a> {
         };
         let slot = self.reduce_slots.next();
         let elements = rows * 2048;
+        // Both SM push/signal and the wide copy-engine path are submitted on
+        // the sender's rank stream. Its next delta write follows the copy on
+        // that same stream, and receive-slot reuse is ordered by ReduceSlots.
         for rank in &self.ranks {
             x.push(rank.index, slot, rank.work.delta.ptr, elements * 2)?;
         }
@@ -261,24 +300,36 @@ impl<'a> Engine<'a> {
     }
 
     pub fn require_live(&self) -> Result<()> {
-        ensure!(!self.failed.get(), "LFM3 execution has terminated");
+        if self.terminal.get() != TerminalState::Active {
+            return Err(TerminalPeerError::Closed(self.terminal.get()).into());
+        }
         if let Some(x) = &self.exchange {
             x.require_live()?;
         }
         Ok(())
     }
 
+    fn shutdown(&self) -> Result<()> {
+        let owners: Vec<&dyn TerminalOwner> =
+            self.exchange.iter().map(|x| x as &dyn TerminalOwner).collect();
+        // Engine-owned compute and metadata copies are on the retained rank
+        // streams. PrefixCopies/host-cache readers retain their own backing
+        // and are retired by their independent owners. No engine-owned links
+        // need quiescing. Failed abort publication skips blocked rank drains.
+        retire(&self.terminal, &owners, || self.drain_ranks())
+    }
+
     fn execute<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        ensure!(!self.failed.get(), "LFM3 execution has already terminated");
-        let result = work();
-        if result.is_err() {
-            self.failed.set(true);
-            if let Some(x) = &self.exchange {
-                x.publish_abort()?;
-            }
-            self.drain()?;
-        }
-        result
+        crate::shared::experts::rtx::pair::submit(
+            || self.require_live(),
+            || {
+                // Without a quarantine owner, abort the process rather than
+                // allowing error/unwind to release unproved queued storage.
+                decode_graph::fatal_drain(self.shutdown(), "LFM3 submission shutdown");
+                Ok(())
+            },
+            work,
+        )
     }
 
     pub fn enable_graphs(
@@ -587,7 +638,7 @@ impl<'a> Engine<'a> {
         self.execute(|| {
             // The qualification input uses the existing loader's blocking staging window. Complete
             // queued consumers on both ranks before replacing these shared work views.
-            self.drain()?;
+            self.drain_ranks()?;
             for r in &self.ranks {
                 r.stream
                     .device
@@ -735,11 +786,29 @@ impl<'a> Engine<'a> {
         }
     }
 
-    pub fn drain(&self) -> Result<()> {
+    fn drain_ranks(&self) -> Result<()> {
         for r in &self.ranks {
             r.stream.drain()?
         }
         Ok(())
+    }
+
+    pub fn drain(&self) -> Result<()> {
+        if self.terminal.get() == TerminalState::Drained {
+            return Ok(());
+        }
+        // A failed ordinary synchronize also enters the submission retirement
+        // path instead of letting the caller release request state first.
+        self.execute(|| self.drain_ranks())
+    }
+}
+
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        // Runs before Graphs Drop (which synchronizes and clears its banks),
+        // including after a panic/partial submission. A successful retirement
+        // is idempotent; unproved drainage must never reach field drop.
+        decode_graph::fatal_drain(self.shutdown(), "LFM3 engine teardown");
     }
 }
 
@@ -905,7 +974,120 @@ impl PrefillHooks for Step<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::ReduceSlots;
+    use super::{decode_lane_bytes, retire, ReduceSlots, TerminalOwner, TerminalState};
+    use anyhow::Result;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn decode_extent_covers_all_admitted_head_rows_and_short_prefill() -> Result<()> {
+        use crate::shared::memory::device::sm_peer_copy_for;
+        for head_rows in [1, 4, 16, 64] {
+            let bytes = decode_lane_bytes(head_rows, 4096)?;
+            assert_eq!(bytes, head_rows * 4096);
+            for rows in 1..=head_rows {
+                assert!(sm_peer_copy_for(true, rows * 4096, bytes));
+            }
+            assert!(!sm_peer_copy_for(true, (head_rows + 1) * 4096, bytes));
+        }
+        assert!(decode_lane_bytes(0, 4096).is_err());
+        assert!(decode_lane_bytes(65, 64).is_err());
+        assert!(decode_lane_bytes(usize::MAX, usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct MockTerminal {
+        order: RefCell<Vec<&'static str>>,
+        fail_abort: bool,
+        fail_drain: bool,
+    }
+
+    impl TerminalOwner for MockTerminal {
+        fn publish_abort(&self) -> Result<()> {
+            self.order.borrow_mut().push("abort");
+            anyhow::ensure!(!self.fail_abort, "abort publication failed");
+            Ok(())
+        }
+        fn drain_terminal(&self) -> Result<()> {
+            self.order.borrow_mut().push("peer-drain");
+            anyhow::ensure!(!self.fail_drain, "peer drain failed");
+            Ok(())
+        }
+        fn finish_terminal(&self, drained: bool) {
+            self.order.borrow_mut().push(if drained { "finished" } else { "retained" });
+        }
+    }
+
+    #[test]
+    fn submission_error_and_unwind_retire_before_owner_drop() {
+        use crate::shared::experts::rtx::pair::{submit, StepFailure};
+        for panic in [false, true] {
+            let terminal = Cell::new(TerminalState::Active);
+            let owner = MockTerminal::default();
+            let shutdown = || retire(&terminal, &[&owner], || {
+                owner.order.borrow_mut().push("rank-drain");
+                Ok(())
+            });
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                submit(
+                    || Ok(()),
+                    shutdown,
+                    || -> Result<()> {
+                        owner.order.borrow_mut().push("partially-queued");
+                        assert!(!panic, "injected submission unwind");
+                        anyhow::bail!("injected submission failure")
+                    },
+                )
+            }));
+            if panic {
+                assert!(attempt.is_err());
+            } else {
+                assert!(StepFailure::is_terminal(&attempt.unwrap().unwrap_err()));
+            }
+            assert_eq!(terminal.get(), TerminalState::Drained);
+            assert_eq!(&*owner.order.borrow(), &[
+                "partially-queued", "abort", "peer-drain", "rank-drain", "finished",
+            ]);
+            // Engine Drop uses the same retire path; a completed shutdown
+            // must not republish or drain a second time.
+            retire(&terminal, &[&owner], || panic!("duplicate drain")).unwrap();
+            assert_eq!(owner.order.borrow().len(), 5);
+        }
+    }
+
+    #[test]
+    fn failed_terminal_proof_retains_owners_and_never_retries() {
+        for (fail_abort, fail_drain, expected) in [
+            (true, false, vec!["abort", "retained"]),
+            (false, true, vec!["abort", "peer-drain", "retained"]),
+            (false, false, vec!["abort", "peer-drain", "rank-drain", "retained"]),
+        ] {
+            let terminal = Cell::new(TerminalState::Active);
+            let owner = MockTerminal { fail_abort, fail_drain, ..Default::default() };
+            assert!(retire(&terminal, &[&owner], || {
+                owner.order.borrow_mut().push("rank-drain");
+                anyhow::bail!("rank drain failed")
+            }).is_err());
+            assert_eq!(terminal.get(), TerminalState::Retained);
+            assert_eq!(*owner.order.borrow(), expected);
+            assert!(retire(&terminal, &[&owner], || panic!("unsafe retry")).is_err());
+            assert_eq!(*owner.order.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn single_rank_terminal_retirement_also_drains_before_release() -> Result<()> {
+        let terminal = Cell::new(TerminalState::Active);
+        let drains = Cell::new(0);
+        retire(&terminal, &[], || {
+            drains.set(drains.get() + 1);
+            Ok(())
+        })?;
+        assert_eq!(terminal.get(), TerminalState::Drained);
+        retire(&terminal, &[], || panic!("duplicate single-rank drain"))?;
+        assert_eq!(drains.get(), 1);
+        Ok(())
+    }
 
     mod prewarm {
         use super::super::prewarm_geometries;
