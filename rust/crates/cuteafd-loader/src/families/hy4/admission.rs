@@ -527,7 +527,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         quota_bytes: host_quota,
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),
     };
-    let host_headroom = (8u64 << 30).max(host_total / 10);
+    let host_headroom = crate::placement::reserve::host(host_total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
 
     let index_topk = IndexTopkScratch::resolve(
         request.manifest_path,

@@ -18,10 +18,11 @@ pub mod programs;
 pub mod mount;
 
 pub const PACKAGE: &str = "qwen4moe:fp8";
-const HIDDEN: usize = 2048;
+const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+const HIDDEN: usize = GEOMETRY.hidden as usize;
 const UNIT: usize = 128;
-const EXPERTS: usize = 256;
-const UNITS: usize = 4;
+const EXPERTS: usize = GEOMETRY.experts as usize;
+const UNITS: usize = GEOMETRY.intermediate as usize / UNIT;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArenaError {
@@ -213,7 +214,7 @@ impl ExpertArena {
                 geometry.topk,
                 geometry.layers,
                 geometry.mtp_layers,
-            ) != (HIDDEN, UNITS * UNIT, EXPERTS, 8, 40, 1)
+            ) != (HIDDEN, GEOMETRY.intermediate as usize, EXPERTS, GEOMETRY.topk as usize, GEOMETRY.layers as usize, 1)
         {
             return Err(ArenaError::Geometry);
         }
@@ -238,10 +239,10 @@ impl ExpertArena {
         for layer in selection {
             let units = LayerUnits::new(home, layer)?;
             let count = units.map.resident_units();
-            regions.push((format!("{layer}.first_unit"), EXPERTS * size_of::<i16>()));
+            regions.push((format!("{layer}.first_unit"), geometry.experts * size_of::<i16>()));
             for projection in ["gate", "up", "down"] {
-                regions.push((format!("{layer}.{projection}"), count * UNIT * HIDDEN));
-                regions.push((format!("{layer}.{projection}_scale"), count * (HIDDEN / UNIT) * size_of::<f32>()));
+                regions.push((format!("{layer}.{projection}"), count * UNIT * geometry.hidden));
+                regions.push((format!("{layer}.{projection}_scale"), count * (geometry.hidden / UNIT) * size_of::<f32>()));
             }
             layers.push(units);
         }

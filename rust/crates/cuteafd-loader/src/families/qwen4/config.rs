@@ -16,6 +16,15 @@ pub enum Qwen4Architecture {
     Moe,
 }
 
+impl Qwen4Architecture {
+    pub fn family_id(self) -> &'static str {
+        match self {
+            Qwen4Architecture::FlashNext => crate::plan::Family::id(&crate::plan::families::qwen::QWEN4),
+            Qwen4Architecture::Moe => crate::plan::Family::id(&crate::plan::families::qwen4_moe::QWEN4_MOE),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Config {
     pub architecture: Qwen4Architecture,
@@ -58,10 +67,7 @@ pub struct Qwen4Config {
 impl Qwen4Config {
     /// The planner's canonical family for this validated configuration.
     pub fn family_id(&self) -> &'static str {
-        match self.architecture {
-            Qwen4Architecture::FlashNext => crate::plan::Family::id(&crate::plan::families::qwen::QWEN4),
-            Qwen4Architecture::Moe => crate::plan::Family::id(&crate::plan::families::qwen4_moe::QWEN4_MOE),
-        }
+        self.architecture.family_id()
     }
 
     pub fn read(snapshot: &Path) -> Result<Self> {

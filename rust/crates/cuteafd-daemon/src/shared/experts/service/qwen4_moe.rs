@@ -16,8 +16,11 @@ use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2Respo
 
 /// Rows one linked Qwen4 MoE program launch accepts at most.
 pub(super) const LAUNCH_ROWS: usize = cuteafd_loader::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
-/// Byte width of one BF16 H2048 hidden row on the Spark exchange.
-pub(super) const ROW_BYTES: usize = 2048 * 2;
+// The worker and the arena reject any geometry outside this linked program.
+const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+const ROW_BYTES: usize = GEOMETRY.row_bytes() as usize;
+const ID_ROW_BYTES: usize = GEOMETRY.topk as usize * size_of::<i32>();
+const WEIGHT_ROW_BYTES: usize = GEOMETRY.topk as usize * size_of::<f32>();
 
 /// Maximum units one staged Qwen4 MoE prefill wave merges: `#844` merged waves
 /// when `buffered_units > 1` and the merged segment fits in the bound program
@@ -85,10 +88,10 @@ fn owner_bytes(capacity: usize, staging_rows: usize, scratch: usize, program_row
     -> Result<(usize, usize, usize)> {
     let slot = SlotPlanes::received(scratch, program_rows)?.bytes()?;
     let hidden = capacity.checked_mul(ROW_BYTES).context("Qwen4 MoE input plane overflow")?;
-    let routes = capacity.checked_mul(8 * 4 * 2).context("Qwen4 MoE route planes overflow")?;
+    let routes = capacity.checked_mul(ID_ROW_BYTES + WEIGHT_ROW_BYTES).context("Qwen4 MoE route planes overflow")?;
     let io = hidden.checked_mul(2).and_then(|planes| planes.checked_add(routes))
         .context("Qwen4 MoE owner I/O overflow")?;
-    let pinned = staging_rows.checked_mul(8 * 8).context("Qwen4 MoE route staging overflow")?;
+    let pinned = staging_rows.checked_mul(ID_ROW_BYTES + WEIGHT_ROW_BYTES).context("Qwen4 MoE route staging overflow")?;
     Ok((slot, io, pinned))
 }
 
@@ -158,7 +161,10 @@ pub(super) fn load<'a>(
 }
 
 /// One first_unit lookup (i16 per expert), generated beside the delivered arena.
-const LOOKUP_BYTES: usize = 256 * std::mem::size_of::<i16>();
+fn lookup_bytes(plan: &ExpertArena) -> usize {
+    // Every rank plan has a nonempty target set and one i16 per global expert.
+    std::mem::size_of_val(plan.layers[0].first_unit())
+}
 
 /// Namespace-required push of this rank's arena, planned exactly as the coordinator plans
 /// the group (`push_qwen4moe::RankPlan`). `None` when the snapshot is outside a SparkNest
@@ -205,7 +211,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
         let arena = LoadingArena::new(device, plan.layout.clone(), expected,
             cuteafd_core::memory_layout::ArenaTag::experts("qwen4moe/spark-push"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
-        let window = device.run(|| HostAllocation::new(library, LOOKUP_BYTES, Tag::staging("qwen4moe/push/first_unit")))?;
+        let window = device.run(|| HostAllocation::new(library, lookup_bytes(&plan.arena), Tag::staging("qwen4moe/push/first_unit")))?;
         let rank = cuteafd_loader::push_load::PushClient::default().join(cuteafd_loader::push_load::JoinArgs {
             group, token, rank: u32::try_from(rank_id)?, ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
@@ -244,7 +250,7 @@ impl<'a> Qwen4MoeWeights<'a> {
     pub(super) fn load_inventory(&self) -> Vec<cuteafd_core::expert_geometry::SparkAllocationTerm> {
         let (terms, method) = if self.pushed {
             (vec![("pinned", "expert_load_staging",
-                cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES + LOOKUP_BYTES)],
+                cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES + lookup_bytes(&self.plan))],
                 "push receive ring and first_unit window; transient, not retained; allocation count not sampled")
         } else {
             (vec![("pinned", "expert_load_staging", UNIT_STAGING_BYTES), ("host", "expert_load_read_scratch", SOURCE_STAGING_BYTES)],
@@ -358,8 +364,8 @@ impl<'w, 'a> Worker<'w, 'a> {
             merged_output: None,
             slot,
             hidden: plane(capacity * ROW_BYTES, "qwen4moe/spark/hidden")?,
-            ids: plane(capacity * 8 * 4, "qwen4moe/spark/ids")?,
-            weights: plane(capacity * 8 * 4, "qwen4moe/spark/weights_f32")?,
+            ids: plane(capacity * ID_ROW_BYTES, "qwen4moe/spark/ids")?,
+            weights: plane(capacity * WEIGHT_ROW_BYTES, "qwen4moe/spark/weights_f32")?,
             output: plane(capacity * ROW_BYTES, "qwen4moe/spark/output")?,
             resident,
             layers: resident.layers(),
@@ -483,7 +489,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         let can_merge = merged_hidden.is_some() && merged_output.is_some();
         let mut launch = |wave: &Wave<'_>| -> Result<()> {
             let layer_id = *layers.get(wave.layer).context("staged Qwen4 MoE layer missing")?;
-            let routes_bytes = wave.rows.checked_mul(8 * 4).context("Qwen4 MoE wave route bytes overflow")?;
+            let routes_bytes = wave.rows.checked_mul(ID_ROW_BYTES).context("Qwen4 MoE wave route bytes overflow")?;
             let ids = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.ids };
             let weights = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.weights };
             if wave.segmented {
@@ -584,7 +590,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         request.require_input_dtype(ExpertV2Dtype::Bf16 as u32)?;
         let hidden_bytes = request.hidden().len();
         let bytes = request.plane_bytes()?;
-        ensure!(hidden_bytes == rows * ROW_BYTES && bytes == hidden_bytes, "Qwen4 MoE request planes differ from H2048 BF16");
+        ensure!(rows.checked_mul(ROW_BYTES) == Some(hidden_bytes) && bytes == hidden_bytes, "Qwen4 MoE request planes differ from admitted BF16 hidden extent");
         if self.deferred {
             if let (Some(view), Some(output)) = (hidden_view.filter(|view| view.bytes >= hidden_bytes), destination) {
                 if self.stage(request, CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, output, executor_id)? {
@@ -634,14 +640,14 @@ impl<'w, 'a> Worker<'w, 'a> {
             }
         };
         let output = destination.unwrap_or(self.output.buffer);
-        let routes = rows * 8;
+        let routes = rows.checked_mul(GEOMETRY.topk as usize).context("Qwen4 MoE route count overflow")?;
         // SAFETY: the packed slot, route planes, inputs and output stay owned through the
         // unit fence; the slot validates every extent before narrowing and launching.
         unsafe {
             self.routes.upload(stage, 0, routes, self.ids.buffer, self.weights.buffer, stream)?;
             self.slot.launch_received(self.resident, request,
-                x, CuteafdDeviceBuffer { bytes: routes * 4, ..self.ids.buffer },
-                CuteafdDeviceBuffer { bytes: routes * 4, ..self.weights.buffer }, output, stream)?;
+                x, CuteafdDeviceBuffer { bytes: routes * size_of::<i32>(), ..self.ids.buffer },
+                CuteafdDeviceBuffer { bytes: routes * size_of::<f32>(), ..self.weights.buffer }, output, stream)?;
             self.library.cuda_event_record(self.hidden_consumed.raw, stream)?;
             self.hidden_in_use = true;
             if self.deferred && destination.is_some() {

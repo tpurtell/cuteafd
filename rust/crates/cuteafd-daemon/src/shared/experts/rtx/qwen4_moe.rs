@@ -3,7 +3,7 @@ use super::native::RankCompletion;
 use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard};
 use crate::shared::experts::qwen4_moe::{ExpertSlot, ResidentExperts};
 use crate::shared::memory::{device::Event, receipts::Inventory};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::ffi::c_void;
 
@@ -50,18 +50,21 @@ impl RtxExpertLayer for Qwen4MoeRank<'_, '_> {
 
     unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: ExpertInput, routes: Routes,
         stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
         let base = self.output;
-        let view = |ptr: *mut c_void, row_bytes: usize| CuteafdDeviceBuffer {
-            ptr, bytes: rows.saturating_mul(row_bytes), ..base };
-        let result = match input {
+        let view = |ptr: *mut c_void, row_bytes: usize| -> Result<CuteafdDeviceBuffer> {
+            Ok(CuteafdDeviceBuffer { ptr, bytes: rows.checked_mul(row_bytes)
+                .context("Qwen4 MoE rank row extent overflow")?, ..base })
+        };
+        let result = (|| match input {
             // SAFETY: the trait's retained rank-local operand contract; the slot checks
             // every extent against its admitted capacity before queuing.
             ExpertInput::Bf16(x) => unsafe {
-                self.slot.launch_f32_routes(&self.resident, layer, rows, view(x, 2048 * 2),
-                    view(routes.ids, 8 * 4), view(routes.weights, 8 * 4), stream)
+                self.slot.launch_f32_routes(&self.resident, layer, rows, view(x, geometry.row_bytes() as usize)?,
+                    view(routes.ids, geometry.topk as usize * size_of::<i32>())?, view(routes.weights, geometry.topk as usize * size_of::<f32>())?, stream)
             }.map(|_| ()),
             ExpertInput::Fp8K32(_) => Err(anyhow::anyhow!("Qwen4 MoE experts take BF16 hidden rows")),
-        };
+        })();
         self.completion.finish(result, stream, abort)
     }
 }

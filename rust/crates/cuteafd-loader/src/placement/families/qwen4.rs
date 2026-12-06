@@ -274,7 +274,7 @@ impl<'a> QwenSingle<'a> {
     }
 
     pub fn admit(&self) -> Result<ResolvedPlan, Refusal> {
-        let mut budgets = vec![self.budget()?, self.inputs.host.budget()?];
+        let mut budgets = vec![self.budget()?, self.inputs.host.budget(self.inputs.admission.cfg.family_id())?];
         budgets.extend(self.inputs.encoders.spark_budgets.iter().cloned());
         solve_prepared(self.request()?, budgets, self, &self.pool)
     }
@@ -986,7 +986,7 @@ impl<'a> QwenDual<'a> {
             baseline: plan_baseline(&budget.baseline, budget.capacity_bytes,
                 &format!("qwen4 dual owner{gpu}"))?,
             headroom: budget.reserve_bytes })).collect::<Result<Vec<_>, Refusal>>()?;
-        budgets.push(self.inputs.host.budget()?);
+        budgets.push(self.inputs.host.budget(self.inputs.admission.cfg.family_id())?);
         budgets.extend(self.inputs.encoders.spark_budgets.iter().cloned());
         Ok(budgets)
     }

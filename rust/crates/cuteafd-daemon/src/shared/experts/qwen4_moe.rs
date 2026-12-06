@@ -418,7 +418,7 @@ impl SlotPlanes {
     fn new(scratch: usize, capacity: usize, f32_routes: bool, output: bool) -> Result<Self> {
         Ok(Self {
             scratch,
-            output: output.then(|| capacity.checked_mul(2048 * 2).context("expert slot output overflow")).transpose()?,
+            output: output.then(|| capacity.checked_mul(cuteafd_core::ExpertGeometry::QWEN4_MOE.row_bytes() as usize).context("expert slot output overflow")).transpose()?,
             wire_routes: f32_routes.then(|| wire_route_bytes(capacity)).transpose()?,
         })
     }
@@ -553,7 +553,8 @@ impl<'a> ExpertSlot<'a> {
             .context("rank does not own this target/MTP layer")?;
         let (program, scratch) = layer.programs.get(&self.capacity)
             .context("expert layer is not bound at the slot capacity")?;
-        let (hidden, routes) = (rows * 2048, rows * 8);
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let (hidden, routes) = (rows * geometry.hidden as usize, rows * geometry.topk as usize);
         for (buffer, bytes, align) in [
             (inputs.x_bf16, 2 * hidden, 16),
             (inputs.ids_i32, 4 * routes, 4),
@@ -628,12 +629,12 @@ impl<'a> ExpertSlot<'a> {
         );
         let geometry = cuteafd_core::expert_geometry();
         ensure!(
-            (geometry.hidden, geometry.topk, geometry.experts) == (2048, 8, 256),
+            geometry == cuteafd_core::ExpertGeometry::QWEN4_MOE,
             "wire selected different expert geometry"
         );
         let rows = request.rows() as usize;
         ensure!(
-            rows > 0 && request.hidden().len() == rows * 2048 * 2,
+            rows > 0 && rows.checked_mul(geometry.row_bytes() as usize) == Some(request.hidden().len()),
             "wire hidden geometry differs from H2048"
         );
         // SAFETY: forwarded from caller contract; extents checked inside `launch_received_rows`.
@@ -670,8 +671,15 @@ impl<'a> ExpertSlot<'a> {
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(rows > 0, "Qwen4 MoE received launch requires nonzero rows");
-        for (buffer, bytes) in [(x_bf16, rows * 2048 * 2), (ids_i32, rows * 8 * 4),
-            (wire_weights_f32, rows * 8 * 4), (output, rows * 2048 * 2)] {
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let hidden_row = geometry.row_bytes() as usize;
+        let id_row = geometry.topk as usize * size_of::<i32>();
+        let weight_row = geometry.topk as usize * size_of::<f32>();
+        let hidden_bytes = rows.checked_mul(hidden_row).context("expert hidden extent overflow")?;
+        let id_bytes = rows.checked_mul(id_row).context("expert ID extent overflow")?;
+        let weight_bytes = rows.checked_mul(weight_row).context("expert weight extent overflow")?;
+        for (buffer, bytes) in [(x_bf16, hidden_bytes), (ids_i32, id_bytes),
+            (wire_weights_f32, weight_bytes), (output, hidden_bytes)] {
             check(buffer, self.device.id, bytes, 4)?;
         }
         let part = |buffer: CuteafdDeviceBuffer, first: usize, count: usize, row: usize| CuteafdDeviceBuffer {
@@ -681,8 +689,8 @@ impl<'a> ExpertSlot<'a> {
         };
         for (first, count) in crate::shared::spark_waves::row_launches(rows, self.capacity) {
             let inputs = RoutedRows {
-                x_bf16: part(x_bf16, first, count, 2048 * 2),
-                ids_i32: part(ids_i32, first, count, 8 * 4),
+                x_bf16: part(x_bf16, first, count, hidden_row),
+                ids_i32: part(ids_i32, first, count, id_row),
                 weights_bf16: self
                     .wire_routes
                     .as_ref()
@@ -692,11 +700,11 @@ impl<'a> ExpertSlot<'a> {
             // SAFETY: every part is a checked, disjoint row range of a caller-retained plane;
             // launches on one stream reuse the slot's scratch and route destination in order.
             unsafe {
-                self.enqueue(resident, layer, count, &inputs, Some(part(wire_weights_f32, first, count, 8 * 4)),
-                    part(output, first, count, 2048 * 2), stream)?;
+                self.enqueue(resident, layer, count, &inputs, Some(part(wire_weights_f32, first, count, weight_row)),
+                    part(output, first, count, hidden_row), stream)?;
             }
         }
-        Ok(CuteafdDeviceBuffer { bytes: rows * 2048 * 2, ..output })
+        Ok(CuteafdDeviceBuffer { bytes: hidden_bytes, ..output })
     }
 
     /// Launch rows whose selected weights are F32. They narrow to the checkpoint's BF16

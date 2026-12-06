@@ -335,7 +335,7 @@ pub(super) fn layout(
     let host = shared::HostInput {
         total,
         available,
-        reserve: 8 << 30,
+        reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
         prefix_bytes: opts.host_cache_bytes,
         prefix_entries,
         device_sampling: true,
@@ -423,7 +423,7 @@ pub(super) fn layout(
     report.host_ledger = cuteafd_core::memory_layout::HostLayout::new(
         total,
         available,
-        host.reserve.max(total / 10),
+        crate::placement::reserve::host(total, host.reserve),
         admitted.host.prefix_bytes / admitted.host.prefix_chunk.max(1)
             * admitted.host.prefix_chunk,
         host_items,

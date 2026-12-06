@@ -292,7 +292,7 @@ pub(crate) fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inp
         pending_code: inputs.pending_code.clone(),
         context, attention, extra: Vec::new(), physical_bytes: inputs.physical.clone(),
         host: Some(v4::V4Host { total: inputs.host_memory.0, available: inputs.host_memory.1,
-            headroom: inputs.prefix.map_or(8 << 30, |p| p.host_cache_headroom_bytes).max(inputs.host_memory.0 / 10),
+            headroom: cuteafd_loader::placement::reserve::host(inputs.host_memory.0, inputs.prefix.map_or(cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, |p| p.host_cache_headroom_bytes)),
             cache_bytes: match inputs.prefix.map(|p| p.host_cache_bytes) {
                 Some(crate::shared::prefix::budget::HostBudget::Auto) => None,
                 Some(crate::shared::prefix::budget::HostBudget::Bytes(bytes)) => Some(bytes),

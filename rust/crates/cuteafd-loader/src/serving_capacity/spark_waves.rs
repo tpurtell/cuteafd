@@ -42,7 +42,7 @@ pub const QWEN4_MOE_LAUNCH_ROWS: u32 = 4096;
 /// ring onto a copy stream; `MAX_MERGED_UNITS` enables `#844` wave merging.
 pub fn staging_bf16(extent: OwnerExtent, geometry: ExpertGeometry, max_units: u32)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
-    let row_bytes = geometry.hidden.checked_mul(2).context("BF16 Spark row bytes overflow")?;
+    let row_bytes = geometry.hidden.checked_mul(size_of::<u16>() as u32).context("BF16 Spark row bytes overflow")?;
     cuteafd_core::spark_executions::wave_staging_layout(extent, row_bytes, geometry.topk, max_units)
         .context("BF16 Spark wave staging extent overflow")
 }
@@ -77,7 +77,7 @@ pub fn qwen4_moe_merged_io_bytes(extent: OwnerExtent) -> Result<u64> {
         return Ok(0);
     }
     let Some(rows) = extent.segment_rows() else { return Ok(0); };
-    let row_bytes = u64::from(ExpertGeometry::QWEN4_MOE.hidden) * 2;
+    let row_bytes = u64::from(ExpertGeometry::QWEN4_MOE.row_bytes());
     u64::from(rows)
         .checked_mul(row_bytes)
         .and_then(|plane| plane.checked_mul(2))

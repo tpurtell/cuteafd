@@ -2252,7 +2252,7 @@ impl Opened {
 
  };
         let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
-        let headroom = args.serving_prefix.as_ref().map_or(8 << 30, |prefix| prefix.host_cache_headroom_bytes).max(host.0 / 10);
+        let headroom = cuteafd_loader::placement::reserve::host(host.0, args.serving_prefix.as_ref().map_or(cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, |prefix| prefix.host_cache_headroom_bytes));
         let mut process = admission::admission::ProcessOwners::new(host, headroom);
         if split && attention.mode == placement::AttentionPlacement::Layers && native_admission.is_none()
             && core_charge.is_none() {

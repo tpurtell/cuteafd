@@ -330,7 +330,7 @@ mod tests {
             host: fit::HostInput {
                 total: 512 * GIB,
                 available: 512 * GIB,
-                reserve: 8 << 30,
+                reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR,
                 prefix_bytes: Some(0),
                 prefix_entries: 0,
                 device_sampling: true,

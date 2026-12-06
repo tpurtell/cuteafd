@@ -1013,7 +1013,7 @@ pub fn host_budget(total: u64, available: u64) -> Budget {
         physical_bytes: total, logical_bytes: total,
         baseline: Baseline::Forecast { occupied: total.saturating_sub(available),
             source: "host MemAvailable before retained owners".into(), assumed: true },
-        headroom: (8 << 30).max(total / 10) }
+        headroom: crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR) }
 }
 
 /// Estimated retained upload storage: #1329 K6 max smoke observed 39,656,288 B

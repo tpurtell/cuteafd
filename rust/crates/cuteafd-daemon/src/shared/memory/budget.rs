@@ -181,7 +181,7 @@ fn host_layout((total, available): (u64, u64),
     resident.extend(tables.iter().map(|&(name, bytes)| host_table_item(name, bytes)));
     resident.push(Item::new(Category::Workspace, "scoring/full-logits", "FP32", deferred_logits, Basis::Formula)
         .with_lifetime(ItemLifetime::PostReadyReserve));
-    HostLayout::new(total, available, headroom.max(total / 10), cache, resident)
+    HostLayout::new(total, available, cuteafd_loader::placement::reserve::host(total, headroom), cache, resident)
         .context("host admission byte count overflow")
 }
 

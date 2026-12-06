@@ -187,7 +187,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Ok(memory) => memory,
         Err(error) => { report.refuse_placement(format!("Muse host inventory refused: {error:#}"), "Provide a host memory sample."); return memory; }
     };
-    let host = shared::HostInput { total, available, reserve: 8 << 30,
+    let host = shared::HostInput { total, available, reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
         prefix_bytes: opts.host_cache_bytes, prefix_entries: opts.mimo_prefix_entries,
         media_bytes: opts.media_cache_bytes, device_sampling: true };
     // Even a typed placement refusal carries the requested encoder facts.
@@ -233,7 +233,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     host_items.retain(|item| item.category != Category::Prefix);
     for item in &mut host_items { item.lifetime = cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve; }
     report.host_ledger = cuteafd_core::memory_layout::HostLayout::new(total, available,
-        host.reserve.max(total / 10), admitted.host.prefix_bytes / admitted.host.prefix_chunk.max(1) * admitted.host.prefix_chunk,
+        crate::placement::reserve::host(total, host.reserve), admitted.host.prefix_bytes / admitted.host.prefix_chunk.max(1) * admitted.host.prefix_chunk,
         host_items);
     memory.notes.push(format!("Muse shared solve {} us; host ordinary residual {} B (estimated, #1326)",
         admitted.solve_us, shared::HOST_RUNTIME.bytes));

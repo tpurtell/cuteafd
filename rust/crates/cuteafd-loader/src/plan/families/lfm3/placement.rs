@@ -129,7 +129,7 @@ pub(super) fn layout(
             },
         });
     }
-    let host_headroom = (8u64 << 30).max(total / 10);
+    let host_headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
     budgets.push(p::Budget {
         id: "host".into(),
         locations: vec![p::Location::HOST, p::Location::PINNED],

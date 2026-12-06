@@ -343,7 +343,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
 
              };
         let host = super::recipe_host_memory(options)?;
-        let mut process = glmf::admission::ProcessOwners::new(host, (8 << 30).max(host.0 / 10));
+        let mut process = glmf::admission::ProcessOwners::new(host, crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR));
         process.remote_experts = remote_experts;
         if ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && exlr8.is_none() && core.projections.is_empty() {
             let mut alternate = resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks,

@@ -438,7 +438,7 @@ fn offline_host(checkpoint: &super::super::Checkpoint, options: &LayoutOptions, 
         serving: true, scoring_rows: 64,
         diagnostic_rows: rows.min(256) as usize, prefix_bytes, media_bytes: 0,
         // Serve adds the media quota to the base headroom (`with_media_headroom`).
-        headroom: (8u64 << 30).max(host.0 / 10).checked_add(media_cache).context("MiMo media headroom overflow")?,
+        headroom: crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR).checked_add(media_cache).context("MiMo media headroom overflow")?,
     })
 }
 

@@ -303,10 +303,7 @@ impl EngineArgs {
     }
 
     pub(super) fn prefill_wave_rows_for(&self, arch: Qwen4Architecture) -> usize {
-        let family = match arch {
-            Qwen4Architecture::FlashNext => "qwen4",
-            Qwen4Architecture::Moe => "qwen4_moe",
-        };
+        let family = arch.family_id();
         let decode = self.resolved_decode_rows_for(family, self.slots.max(1) as u64).unwrap_or(engine::DECODE_ROWS);
         self.prefill_units
             .or((self.prefill_rows > 0).then_some(self.prefill_rows))
@@ -316,7 +313,7 @@ impl EngineArgs {
     }
 
     pub(super) fn resolved_decode_rows(&self, concurrency: u64) -> Result<usize> {
-        self.resolved_decode_rows_for("qwen4", concurrency)
+        self.resolved_decode_rows_for(Qwen4Architecture::FlashNext.family_id(), concurrency)
     }
 
     pub(super) fn resolved_decode_rows_for(&self, family: &str, concurrency: u64) -> Result<usize> {
@@ -357,7 +354,7 @@ pub(super) fn validate_moe_startup_args(
         attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
     };
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "expected Qwen4Architecture::Moe");
-    cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv_format, None)
+    cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let requested = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     ensure!(
@@ -404,7 +401,7 @@ pub(super) fn validate_moe_startup_args(
         prefill.waves,
         prefill.unit_rows
     );
-    let decode_rows = args.resolved_decode_rows_for("qwen4_moe", args.slots.max(1) as u64)?;
+    let decode_rows = args.resolved_decode_rows_for(cfg.family_id(), args.slots.max(1) as u64)?;
     ensure!(
         decode_rows == engine::DECODE_ROWS,
         "Qwen4 MoE decode/verify capacity is {} rows (resolved {})",
@@ -1118,7 +1115,7 @@ impl Opened {
         let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
         cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
         let programs = self.library.programs()?.with_manifest(&args.manifest)?;
-        programs.capacities().require_context("qwen4", args.max_context)?;
+        programs.capacities().require_context(self.cfg.family_id(), args.max_context)?;
         self::programs::validate_all(&self.cfg, &programs, args.max_context, args.kv_format)?;
         let required = required_fp8_programs(args, decode_rows);
         for name in &required {
@@ -1245,7 +1242,7 @@ impl Opened {
             "Qwen checkpoint weight owners differ from the pre-upload admission: {} != {} bytes",
             loaded_weights.0, admitted_target.0);
         loaded_weights.check(0, crate::shared::memory::budget::resident_weight_limit())?;
-        let max_context = crate::shared::context::pool_context("qwen4", cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
+        let max_context = crate::shared::context::pool_context(self.cfg.family_id(), cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
         let pages = pool_tokens.div_ceil(engine::PAGE_ROWS);
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, pages, args.slots, decode_rows, args.kv_format, embedding)?;
@@ -1359,7 +1356,7 @@ impl Opened {
             })?);
         }
         for program in &programs {
-            program.capacities().require_context("qwen4_moe", args.max_context)?;
+            program.capacities().require_context(self.cfg.family_id(), args.max_context)?;
             programs::validate_all(&self.cfg, program, args.max_context, args.kv_format)?;
         }
         let peer_id = plan.devices.get(1).copied();
@@ -1389,7 +1386,7 @@ impl Opened {
             locations: vec![Location::HOST, Location::PINNED],
             physical_bytes: host_total,
             logical_bytes: host_total,
-            headroom: (8u64 << 30).max(host_total / 10),
+            headroom: cuteafd_loader::placement::reserve::host(host_total, cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR),
             baseline: PlanBaseline::Sampled {
                 free: host_avail,
                 phase: PlanPhase::Load,
@@ -1406,7 +1403,7 @@ impl Opened {
                 locations: vec![Location::coordinator(rank as u8)],
                 physical_bytes: total as u64,
                 logical_bytes: policy.gpu_cap_bytes(total as u64),
-                headroom: cuteafd_loader::placement::reserve::gpu("qwen4_moe"),
+                headroom: cuteafd_loader::placement::reserve::gpu(self.cfg.family_id()),
                 baseline: PlanBaseline::Sampled {
                     free: free as u64,
                     phase: PlanPhase::Load,
@@ -1459,12 +1456,12 @@ impl Opened {
             ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen4 MoE admitted phase ledger"
         );
-        cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4_moe");
+        cuteafd_loader::placement::reserve::log_plan(&solved, self.cfg.family_id());
         if plan.mtp {
             crate::shared::draft::report::publish(admission::moe_mtp_report(&plan.devices, &solved)?);
         }
-        admission::publish_reconciliation_for_family("qwen4_moe", args, &inventory.gpus, &solved, plan.shape.sparks)?;
-        inventory.record("qwen4_moe", &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>());
+        admission::publish_reconciliation_for_family(self.cfg.family_id(), args, &inventory.gpus, &solved, plan.shape.sparks)?;
+        inventory.record(self.cfg.family_id(), &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>());
         cuteafd_bench::context::ResolvedSettings::placement(&exec.placement).publish();
         cuteafd_bench::context::set_rtx_expert_layers(exec.onboard_layers.len());
 
@@ -1472,7 +1469,7 @@ impl Opened {
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
                 &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref())?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
-        let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
+        let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so
         // its clones are gone by the `Rc::into_inner` teardown below.
         let mut engine = {

@@ -378,7 +378,7 @@ fn v4_inputs(report: &PlanReport, input: &super::super::PlanInput, options: &Lay
         pending_code,
         context,
         attention: report.requested_attention, extra, physical_bytes: Vec::new(),
-        host: Some(v4::V4Host { total: host.0, available: host.1, headroom: (8 << 30).max(host.0 / 10),
+        host: Some(v4::V4Host { total: host.0, available: host.1, headroom: crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR),
             cache_bytes: options.host_cache_bytes, prefix_entries: options.prefix_entries("deepseek_v4"),
             span_rows: report.prefill_span_rows.unwrap_or(shape.prefill_rows * options.prefill_waves),
             embedding_bytes: if host_embedding { checkpoint.tensors.iter().find(|t| t.meta.name == "embed.weight")

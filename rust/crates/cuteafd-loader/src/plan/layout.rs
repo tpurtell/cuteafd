@@ -2038,7 +2038,7 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
             }
         }
     };
-    let host = HostLayout::new(total, available, (8 << 30).max(total / 10), cache, items)
+    let host = HostLayout::new(total, available, crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR), cache, items)
         .context("coordinator host total overflow")?;
     ensure!(host.total_bytes > 0, "coordinator host memory is zero");
     report.host_budget_bytes = cache;

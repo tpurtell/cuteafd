@@ -100,8 +100,8 @@ pub(super) fn build_shape(
         decode_rows: DECODE_ROWS,
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
-        sequences: u32::try_from(opts.resolved_state_slots("qwen4_moe")).unwrap_or(u32::MAX),
-        retained_marks: u32::try_from(opts.prefix_entries("qwen4_moe")).unwrap_or(u32::MAX),
+        sequences: u32::try_from(opts.resolved_state_slots(cfg.family_id())).unwrap_or(u32::MAX),
+        retained_marks: u32::try_from(opts.prefix_entries(cfg.family_id())).unwrap_or(u32::MAX),
         pool_pin: opts.pool_tokens.filter(|&tokens| tokens > 0),
         resident_weight_limit: (opts.weight_budget_bytes > 0).then_some(opts.weight_budget_bytes),
         host_cache_bytes: opts.host_cache_bytes,
@@ -170,12 +170,12 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let result = (|| -> anyhow::Result<_> {
         // The caps, reserves and pre-weight forecasts the daemon's live budgets carry.
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-        budgets[0].headroom = (8u64 << 30).max(total / 10);
+        budgets[0].headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
         let mut arches = Vec::with_capacity(gpus);
         for budget in &mut budgets[1..=gpus] {
             let arch = crate::placement::ArchContext::coordinator(budget.physical_bytes, None);
             budget.logical_bytes = policy.gpu_cap_bytes(budget.physical_bytes);
-            budget.headroom = crate::placement::reserve::gpu("qwen4_moe");
+            budget.headroom = crate::placement::reserve::gpu(cfg.family_id());
             budget.baseline = Baseline::Forecast { occupied: arch.context_bytes,
                 source: "SM120 context forecast".into(), assumed: true };
             arches.push(arch);
@@ -190,9 +190,9 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         }
         let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
             shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
-        let entries = opts.prefix_entries("qwen4_moe");
+        let entries = opts.prefix_entries(cfg.family_id());
         let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            opts.resolved_concurrency("qwen4_moe"), entries, mark, opts.mimo_prefix_mark_bytes,
+            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes,
             opts.host_cache_bytes != Some(0)));
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }

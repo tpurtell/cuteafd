@@ -6,6 +6,23 @@
 //! placeholders until the family's memory budget is measured.
 use cuteafd_core::memory_policy::{DeviceKind, MemoryPolicy};
 
+/// Default host RAM kept outside prefix and pinned backing budgets.
+pub const DEFAULT_HOST_FLOOR: u64 = 8 << 30;
+
+pub fn host(total_bytes: u64, floor_bytes: u64) -> u64 {
+    floor_bytes.max(total_bytes / 10)
+}
+
+#[test]
+fn host_reserve_keeps_the_configured_floor_or_one_tenth() {
+    let crossover = 80 << 30;
+    assert_eq!(host(crossover - 1, DEFAULT_HOST_FLOOR), 8 << 30);
+    assert_eq!(host(crossover, DEFAULT_HOST_FLOOR), 8 << 30);
+    assert_eq!(host(crossover + 10, DEFAULT_HOST_FLOOR), (8 << 30) + 1);
+    assert_eq!(host(100, 0), 10);
+    assert_eq!(host(100, 19), 19);
+}
+
 /// GLM 5.3 and Mistral Large 4 (GLM DSA executor). Inherited: 2 GiB hardcoded
 /// headroom (`families/glm5/mod.rs:1274` serve, `LayoutOptions::headroom_bytes`
 /// plan, dev `3ce3fbd19`). Probably covered allocator rounding and post-ready

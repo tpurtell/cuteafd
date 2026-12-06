@@ -216,7 +216,7 @@ pub(super) fn layout(
             .with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve)));
     report.host_budget_bytes = admitted.host_cache_bytes;
     report.host_ledger = Some(cuteafd_core::memory_layout::HostLayout::new(inputs.host.memory.0,
-        inputs.host.memory.1, inputs.host.headroom.max(inputs.host.memory.0 / 10),
+        inputs.host.memory.1, crate::placement::reserve::host(inputs.host.memory.0, inputs.host.headroom),
         admitted.host_cache_bytes, host_items).context("Step-5 admitted host ledger overflow")?);
     report.attention_placement = admitted.placement.attention_placement;
     report.bytes_by_owner.clear();

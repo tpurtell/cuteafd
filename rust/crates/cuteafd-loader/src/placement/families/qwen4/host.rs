@@ -23,7 +23,7 @@ pub struct HostMemory {
 
 impl HostMemory {
     /// The same ten-percent (at least 8 GiB) reserve `charge_host` kept.
-    pub fn reserve(self) -> u64 { (8u64 << 30).max(self.total / 10) }
+    pub fn reserve(self) -> u64 { crate::placement::reserve::host(self.total, crate::placement::reserve::DEFAULT_HOST_FLOOR) }
 
     pub fn budget(self, source: &str) -> Result<Budget, Refusal> {
         if self.total == 0 || self.available > self.total {
@@ -234,7 +234,7 @@ fn estimate(source: String, location: Location, curve: ByteCurve, lifetime: Life
 }
 
 impl QwenHost {
-    pub fn budget(&self) -> Result<Budget, Refusal> { self.memory.budget("qwen4") }
+    pub fn budget(&self, family: &str) -> Result<Budget, Refusal> { self.memory.budget(family) }
 
     /// Host components over `maximum_pages` pool units (`QWEN_UNIT_ROWS` rows each).
     pub fn components(&self, maximum_pages: u64) -> Result<Vec<Component>, Refusal> {

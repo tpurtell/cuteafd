@@ -683,7 +683,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         }
     }
     report.host_ledger = cuteafd_core::memory_layout::HostLayout::new(host_total, host_available,
-        (8 << 30).max(host_total / 10), host_quota, host_items);
+        crate::placement::reserve::host(host_total, crate::placement::reserve::DEFAULT_HOST_FLOOR), host_quota, host_items);
     let resolved = recipe.admit(kimi::request(crate::placement::planner::Context::resolve(context, (opts.context_tokens > 0).then_some(opts.context_tokens)), requested_pool, onboard, prefill,
         crate::placement::planner::Operation::Serving, ResidentWeights(opts.weight_budget_bytes), opts.spark_reply_formats), budgets);
     let mut vision_items = vec![Vec::new(); ranks];

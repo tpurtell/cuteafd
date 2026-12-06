@@ -927,7 +927,7 @@ pub fn budgets(inputs: &RuntimeInputs) -> Result<Vec<Budget>, Refusal> {
         physical_bytes: total, logical_bytes: total,
         baseline: Baseline::Forecast { occupied: total.saturating_sub(available),
             source: "Step-5 pre-admission host MemAvailable".into(), assumed: false },
-        headroom: inputs.host.headroom.max(total / 10) });
+        headroom: crate::placement::reserve::host(total, inputs.host.headroom) });
     Ok(budgets)
 }
 

@@ -13,7 +13,9 @@ def test_qwen4_site_flags_match_checked_in_classification():
     engine = (FAMILY / "engine.rs").read_text()
     configure = engine.split("pub fn configure_graph_cache(", 1)[1].split("fn visit_graphs(", 1)[0]
     observer = engine.split("fn visit_graphs(", 1)[1].split("fn graph_completed(", 1)[0]
-    for site in ("qwen4.segment", "qwen4_moe.segment"):
+    issued = set(re.findall(r'Site\s*\{\s*name:\s*"([^"]+)"', configure))
+    assert issued == set(classes)
+    for site in issued:
         assert f'spans_devices: super::graph_spanning::spans("{site}"),' in configure
         assert f'super::graph_spanning::spans("{site}"), bank)?' in observer
         assert f'("{site}", Scope::Local,' in classification

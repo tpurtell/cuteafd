@@ -286,7 +286,7 @@ pub fn wire_route_bytes(capacity: usize) -> Result<usize> {
         (1..=8192).contains(&capacity),
         "Qwen4 native route capacity outside 1..8192"
     );
-    Ok(capacity * 8 * size_of::<u16>())
+    Ok(capacity * super::GEOMETRY.topk as usize * size_of::<u16>())
 }
 
 fn add_owner(

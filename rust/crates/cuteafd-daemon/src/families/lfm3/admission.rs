@@ -97,7 +97,7 @@ pub fn solve(
         locations: vec![p::Location::HOST, p::Location::PINNED],
         physical_bytes: host.total,
         logical_bytes: host.total,
-        headroom: s.prefix.host_cache_headroom_bytes.max(host.total / 10),
+        headroom: cuteafd_loader::placement::reserve::host(host.total, s.prefix.host_cache_headroom_bytes),
         baseline: p::Baseline::Sampled {
             free: host.available,
             phase: p::Phase::Load,

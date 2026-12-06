@@ -123,7 +123,7 @@ pub fn startup_peak_live_streams() -> u64 { 1 + crate::push_load::COPY_STREAMS a
 impl HostInput {
     pub fn budget(self) -> Budget {
         Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
-            physical_bytes: self.total, logical_bytes: self.total, headroom: self.reserve.max(self.total / 10),
+            physical_bytes: self.total, logical_bytes: self.total, headroom: crate::placement::reserve::host(self.total, self.reserve),
             baseline: Baseline::Sampled { free: self.available, phase: Phase::Load,
                 source: "coordinator MemAvailable/cgroup working set before admission".into() } }
     }
@@ -1461,7 +1461,7 @@ mod contract_tests {
     #[test]
     fn host_prefix_quota_matches_runtime_chunk_geometry() {
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
-        let mut input = HostInput { total: 256 << 30, available: 256 << 30, reserve: 8 << 30,
+        let mut input = HostInput { total: 256 << 30, available: 256 << 30, reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
             prefix_bytes: None, prefix_entries: 20, media_bytes: Some(123), device_sampling: true };
         let quota = input.quotas(&cfg, 1 << 20, 16).unwrap();
         let chunk = (256u64 << 20).max(mark_bytes(&cfg, 1));
@@ -1480,7 +1480,7 @@ mod contract_tests {
 
     #[test]
     fn host_and_pinned_share_one_sample_and_headroom() {
-        let host = HostInput { total: 128 << 30, available: 100 << 30, reserve: 8 << 30,
+        let host = HostInput { total: 128 << 30, available: 100 << 30, reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
             prefix_bytes: Some(0), prefix_entries: 20, media_bytes: Some(0), device_sampling: true };
         let budget = host.budget();
         assert_eq!(budget.locations, vec![Location::HOST, Location::PINNED]);

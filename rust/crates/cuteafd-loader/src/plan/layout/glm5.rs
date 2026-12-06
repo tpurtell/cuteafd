@@ -668,7 +668,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
         options.spark_reply_formats)?;
     let host = super::recipe_host_memory(options)?;
     let budgets = production_budgets(&options.rtx_bytes[..gpus].iter().map(|&n| (n, n)).collect::<Vec<_>>(),
-        crate::placement::reserve::gpu("glm5"), host, (8 << 30).max(host.0 / 10), &options.spark_capacities(spark_ranks))?;
+        crate::placement::reserve::gpu("glm5"), host, crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
     let request = production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         crate::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs, expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
@@ -829,7 +829,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
         cuteafd_core::SparkIngress::Fp8K32, rings, options.spark_reply_formats)?;
     let host = super::recipe_host_memory(options)?;
     let budgets = production_budgets(&options.rtx_bytes.iter().map(|&n| (n, n)).collect::<Vec<_>>(),
-        crate::placement::reserve::gpu("glm5"), host, (8 << 30).max(host.0 / 10), &options.spark_capacities(spark_ranks))?;
+        crate::placement::reserve::gpu("glm5"), host, crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
     let operation = Operation::Serving;
     let request = production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         crate::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
@@ -1502,7 +1502,7 @@ mod tests {
             let peak = base.phases.iter().filter(|row| row.budget == "coordinator host RAM")
                 .map(|row| row.owned + row.opaque).max().unwrap();
             let total = options.host_memory.unwrap().0;
-            let free = peak + (8 << 30).max(total / 10);
+            let free = peak + crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
             plan(&LayoutOptions { host_memory: Some((total, free)), ..options.clone() }).unwrap();
             let error = plan(&LayoutOptions { host_memory: Some((total, free - 1)), ..options.clone() }).unwrap_err();
             assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Capacity { budget, .. })

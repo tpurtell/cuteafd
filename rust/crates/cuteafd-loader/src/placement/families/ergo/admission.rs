@@ -198,7 +198,7 @@ impl HostInput {
             locations: vec![Location::HOST, Location::PINNED],
             physical_bytes: self.total,
             logical_bytes: self.total,
-            headroom: self.reserve.max(self.total / 10),
+            headroom: crate::placement::reserve::host(self.total, self.reserve),
             baseline: Baseline::Sampled {
                 free: self.available,
                 phase: Phase::Load,
@@ -1939,7 +1939,7 @@ mod tests {
                     &cfg, &core, gpus, unit_rows as usize, None).unwrap(),
                 catalog,
                 budgets,
-                host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: 8 << 30,
+                host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
                     prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
                 prefill: PrefillPlan { unit_rows, waves: 1, span_rows: unit_rows },
                 embedding_homes: vec![EmbeddingHome::Device(0)],
@@ -2149,7 +2149,7 @@ mod tests {
         let host = HostInput {
             total: 512 * GIB,
             available: 512 * GIB,
-            reserve: 8 << 30,
+            reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR,
             prefix_bytes: Some(0),
             prefix_entries: 0,
             device_sampling: true,

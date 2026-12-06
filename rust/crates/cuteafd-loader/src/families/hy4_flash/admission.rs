@@ -505,7 +505,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     })?;
     let engram_row_cache_bytes = engram_shape.cache_bytes() as u64;
     let engram_staging_bytes = engram_shape.staging_bytes() as u64;
-    let host_headroom = (8u64 << 30).max(host_total / 10);
+    let host_headroom = crate::placement::reserve::host(host_total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
     let engram_preload_budget = host_available
         .saturating_sub(host_headroom)
         .saturating_sub(host_quota)
