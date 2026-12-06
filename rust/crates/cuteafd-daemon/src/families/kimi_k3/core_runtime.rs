@@ -56,7 +56,11 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
 /// Grouped trellis has no `live_rows` kernel in SparkInfer; when `live_rows_ptr` is non-null,
 /// falls through to the four standalone `local_live` projections (bitwise-equal per above)
 /// followed by `core.launch_live`.
-pub(crate) fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;4],grouped:Option<&GroupedTrellis<'_>>,
+///
+/// # Safety
+/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+pub(crate) unsafe fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;4],grouped:Option<&GroupedTrellis<'_>>,
     weights:KimiKdaCoreWeights,batch:KimiKdaCoreBatch,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
     if live_rows_ptr.is_null() {
         return kda_projected(core,projections,grouped,weights,batch,stream);
@@ -65,7 +69,9 @@ pub(crate) fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_
     for (projection,output) in projections.iter().zip(outputs) {
         projection.run_live(batch.rows,batch.input,output,live_rows_ptr,stream)?;
     }
-    core.launch_live(weights,batch,live_rows_ptr,stream)?;Ok(())
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+    unsafe { core.launch_live(weights,batch,live_rows_ptr,stream)?; }
+    Ok(())
 }
 /// Stored kv_a N640 is transformed in full; the split norm consumes its N576 prefix.
 #[cfg(test)]
@@ -100,8 +106,12 @@ pub(crate) fn ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Proje
 }
 
 /// Zero-waste `*live_rows_ptr` variant of [`ffn_projected`] for K-split TP2 (`side == 2`).
+///
+/// # Safety
+/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
+pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
     activated:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
     if live_rows_ptr.is_null() {
@@ -112,10 +122,12 @@ pub(crate) fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:
         "K6 FFN intermediate widths differ");
     gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
     up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
-    // Note: V41PeerCopy::interleave_bf16 has no _live ABI yet; buffers are sized for bucket rows
-    // and situ.launch_live masks rows >= *live_rows_ptr.
-    copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
-    situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`;
+    // gate/up/gate_up/activated are admitted lane operands retained through stream drain / replay.
+    unsafe {
+        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,live_rows_ptr,stream)?;
+        situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    }
     down.projection.core_live(rows,activated,down.weights,down.scratch,live_rows_ptr,stream)
 }
 
@@ -123,8 +135,12 @@ pub(crate) fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:
 /// matching `mla.output` / `kda.output` Whole: K8 takes the single fused-local (`_live`) launch
 /// and K6 takes the non-fused (`_live`) chain + H128 egress, keeping exact-row and bucketed
 /// arithmetic identical.
+///
+/// # Safety
+/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
+pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
     activated:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
     let width=gate.projection.program.policy().output;
@@ -140,8 +156,12 @@ pub(crate) fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>
     }
     gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
     up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
-    copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
-    situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`;
+    // gate/up/gate_up/activated are admitted lane operands retained through stream drain / replay.
+    unsafe {
+        copy.interleave_bf16_live(gate_up,gate_output,up_output,rows,width,live_rows_ptr,stream)?;
+        situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    }
     down.projection.local_live(rows,activated,down.weights,down.scratch,output,live_rows_ptr,stream)
 }
 
@@ -296,8 +316,11 @@ impl<'a> CorePrograms<'a> {
         Ok(())
     }
 
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the operands' CUDA device (disjoint from writable output/scratch) valid through replay.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn native_projection_live(&self, weight:&crate::shared::native_attention::NativeAttentionWeights<'_>,
+    pub(crate) unsafe fn native_projection_live(&self, weight:&crate::shared::native_attention::NativeAttentionWeights<'_>,
         rows:usize, input:Buffer, output:Buffer, scratch:Option<Buffer>, live_rows_ptr:*const u32,
         stream:*mut c_void)->Result<()> {
         if live_rows_ptr.is_null() {
@@ -339,11 +362,11 @@ impl<'a> CorePrograms<'a> {
 
     /// Probes zero-waste `*d_live_rows` readiness for Kimi's split/compact core.
     ///
-    /// Returns `(ineligible_reasons, missing_programs, needs_narrow_live_abi)`.
+    /// Returns `(ineligible_reasons, missing_programs, required_native_live_abi)`.
     /// Covers fused K8, non-fused K6/K8 trellis (up to `TRELLIS_LIVE_MAX_ROWS`),
     /// 1-RTX whole trellis FFN, and native BF16/FP8 body projections via `#309`.
     pub(crate) fn live_decode_requirements(&self, ranks: usize, decode_rows: usize, max_bucket_rows: usize)
-        -> (Vec<String>, Vec<String>, bool) {
+        -> (Vec<String>, Vec<String>, cuteafd_ffi::LiveDecodeAbiRequirements) {
         use cuteafd_ffi::dense_trellis::{TRELLIS_LIVE_MAX_ROWS, TrellisRoute};
         let mut ineligible = Vec::new();
         let mut missing = Vec::new();
@@ -393,8 +416,15 @@ impl<'a> CorePrograms<'a> {
                 missing.push(dense_situ.live_name().to_owned());
             }
         }
-        let needs_narrow_abi = ranks == 2 && has_split_body_trellis;
-        (ineligible, missing, needs_narrow_abi)
+        let needs_interleave_abi = self.native_inventory.projections.keys()
+            .chain(self.native_inventory.native.keys())
+            .any(|stem| stem.ends_with(".mlp.down_proj") || stem.ends_with(".shared_experts.down_proj"));
+        let abi = cuteafd_ffi::LiveDecodeAbiRequirements {
+            load_narrow_f32_bf16: ranks == 2 && has_split_body_trellis,
+            peer_copy_rows: needs_interleave_abi,
+            ..Default::default()
+        };
+        (ineligible, missing, abi)
     }
 
     /// Collects arithmetic decode route crossover thresholds for all body trellis and native FP8

@@ -18,6 +18,7 @@ struct Lanes<'a> {
 pub(crate) struct GraphWarmup {
     pub captured: usize,
     pub before_capture: Vec<u64>,
+    pub incomplete_widths: Vec<(usize, bool)>,
 }
 
 pub(crate) struct Engine<'a> {
@@ -638,12 +639,25 @@ impl<'a> Engine<'a> {
             crate::shared::decode_graph::device::observe_device(stream.device.library, stream.device.id)?;
         }
         let mut captured = 0;
+        let mut all_incomplete = std::collections::BTreeSet::new();
         for (lane, pair) in lanes.local.iter_mut().enumerate() {
             for (rank, local) in pair.iter_mut().enumerate() {
                 let binding = keys.iter().copied().filter(|key| key.lane == lane && key.rank == rank).collect::<Vec<_>>();
                 // Even an empty prewarm list must attach its lazy cache.
                 captured += local.warm_graphs(&binding, rank, reserves[rank])?;
             }
+            // Keep TP2 ranks symmetric: if any rank could not completely admit a
+            // bucketed width, roll back that unlaunched width on every rank in the lane.
+            let lane_incomplete: std::collections::BTreeSet<(usize, bool)> = pair.iter()
+                .flat_map(|local| local.incomplete_bucket_widths())
+                .collect();
+            for &(rows, speculative) in &lane_incomplete {
+                for local in pair.iter_mut() {
+                    let removed = local.mark_bucket_width_incomplete(rows, speculative);
+                    captured = captured.saturating_sub(removed);
+                }
+            }
+            all_incomplete.extend(lane_incomplete);
         }
         // Startup capture does not launch graphs; drain the metadata uploads
         // before measuring and installing the runtime completion pool.
@@ -655,7 +669,8 @@ impl<'a> Engine<'a> {
         if reserves.iter().any(|&bytes| bytes > 0) {
             *self.graph_cycles.borrow_mut() = Some(crate::shared::decode_graph::device::EventCycles::new(self.library(), &streams)?);
         }
-        Ok(GraphWarmup { captured, before_capture })
+        let incomplete_widths: Vec<(usize, bool)> = all_incomplete.into_iter().collect();
+        Ok(GraphWarmup { captured, before_capture, incomplete_widths })
     }
 
     /// Capture one explicit speculative width across every physical rank without

@@ -21,6 +21,26 @@ pub fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
     }
 }
 
+/// Effective reachable zero-waste bucket widths for a workspace bounded by `max_rows`:
+/// clamps each ladder rung to `max_rows`, appends `max_rows` when it exceeds the highest
+/// rung, and deduplicates in strictly ascending order. Matches the exact image of
+/// `rows -> zero_waste_row_bucket(rows, max_rows)` over `1..=max_rows`.
+pub fn effective_zero_waste_row_buckets(max_rows: usize) -> Vec<usize> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    let mut widths: Vec<usize> = zero_waste_row_buckets(max_rows)
+        .iter()
+        .map(|&bucket| bucket.min(max_rows))
+        .collect();
+    if widths.last().copied().unwrap_or(0) < max_rows {
+        widths.push(max_rows);
+    }
+    widths.sort_unstable();
+    widths.dedup();
+    widths
+}
+
 /// Smallest zero-waste bucket `>= rows` within `max_rows` (clamped at `max_rows`).
 ///
 /// Intentional fallback: workspaces with `max_rows > 128` clamp any `rows > 128` to
@@ -89,6 +109,23 @@ mod tests {
         // Workspace clamp when max_rows sits between rungs or above 128.
         assert_eq!(zero_waste_row_bucket(20, 24), 24);
         assert_eq!(zero_waste_row_bucket(129, 256), 256);
+
+        // Effective ladder matches the exact image of runtime bucket selection for every max_rows.
+        assert_eq!(effective_zero_waste_row_buckets(0), Vec::<usize>::new());
+        assert_eq!(effective_zero_waste_row_buckets(1), vec![1]);
+        assert_eq!(effective_zero_waste_row_buckets(24), vec![1, 4, 8, 16, 24]);
+        assert_eq!(effective_zero_waste_row_buckets(64), ZERO_WASTE_ROW_BUCKETS.to_vec());
+        assert_eq!(effective_zero_waste_row_buckets(80), vec![1, 4, 8, 16, 32, 48, 64, 80]);
+        assert_eq!(effective_zero_waste_row_buckets(128), WIDE_ZERO_WASTE_ROW_BUCKETS.to_vec());
+        assert_eq!(effective_zero_waste_row_buckets(256), vec![1, 4, 8, 16, 32, 48, 64, 96, 128, 256]);
+        for max_rows in [1, 3, 4, 16, 24, 64, 65, 80, 96, 100, 128, 200] {
+            let mut reachable: Vec<usize> = (1..=max_rows)
+                .map(|r| zero_waste_row_bucket(r, max_rows))
+                .collect();
+            reachable.sort_unstable();
+            reachable.dedup();
+            assert_eq!(effective_zero_waste_row_buckets(max_rows), reachable, "max_rows={max_rows}");
+        }
     }
 
     #[test]
