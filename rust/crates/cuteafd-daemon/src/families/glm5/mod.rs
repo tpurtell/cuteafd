@@ -1295,13 +1295,14 @@ impl Opened {
             native_load.extend(cuteafd_loader::plan::exlr8::dense::programs::vocabulary(
                 &programs, self.cfg.hidden, self.cfg.vocab_size)?);
         }
-        // Preserve native primitive split stages, but load only selected dense
-        // backbone geometry and the separately owned vocabulary.
+        // Preserve native primitive split stages, but load only selected base dense
+        // backbone geometry and the separately owned vocabulary; optional `*_live`
+        // decode twins are validated and loaded per-rank during bucket admission.
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &devices, crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-            let (loaded, skipped) = programs.load_matching(|name| selected.contains(name)
+            let (loaded, skipped) = programs.load_matching(|name| !name.ends_with("_live") && (selected.contains(name)
                 || (native && (native_load.contains(name) || dense_programs.stage(name, true)
                     || (cuteafd_core::coordinator_programs::program_namespace(name) == Some("exlr8")
-                        && !name.starts_with("exlr8_dense_")))))?;
+                        && !name.starts_with("exlr8_dense_"))))))?;
             tracing::info!(loaded, skipped, "GLM programs loaded");
             // Each layer kind's record size, then every export selected for a record other than FP8.
             // Which of those run depends on the placement and core view: GLM 5.3's original MC core

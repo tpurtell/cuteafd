@@ -9,6 +9,8 @@ import sys
 
 from live_programs import LiveExportContext, _shared
 
+ML4_LIVE_DECODE_ROWS = 64
+
 _MLA_KV_FORMATS = {
     "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
     "i8": (("i8", "i8:bf16"), ("i8", "i8")),
@@ -16,6 +18,21 @@ _MLA_KV_FORMATS = {
     "i4": (("i4", "i4:bf16"), ("i4", "i4")),
     "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
 }
+
+
+def _require_ml4_decode_rows(decode_rows: int) -> int:
+    """Reject non-64 decode capacities up front for Mistral Large 4 ``*_live`` exports.
+
+    ML4 runtime bucket admission looks up fixed ``*_m64_live`` program names across
+    body, TP2 head-split, and context-split paths; emitting another ``_m{N}_live``
+    capacity produces names runtime preflight can never resolve.
+    """
+    if isinstance(decode_rows, bool) or int(decode_rows) != ML4_LIVE_DECODE_ROWS:
+        raise ValueError(
+            f"Mistral Large 4 live decode export requires --decode-rows {ML4_LIVE_DECODE_ROWS} "
+            f"(fixed *_m64_live runtime contract), got {decode_rows!r}"
+        )
+    return ML4_LIVE_DECODE_ROWS
 
 
 def _bootstrap_pinned_sparkinfer() -> None:
@@ -73,6 +90,7 @@ def ml4_live_decode_programs(
     The bundled ``mtp_dspark`` drafter runs outside target bucketed decode graphs
     under ``BucketedTailCapturePolicy::ExactRowOutsideGraph``.
     """
+    r = _require_ml4_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import glm_ffn as ffn
     from b12x.integration.cuteafd import glm_indexer as idx
@@ -80,7 +98,6 @@ def ml4_live_decode_programs(
     from b12x.integration.cuteafd.native_dense import compile_swiglu_split_aot
     from b12x.integration.cuteafd.pointwise import compile_bf16_projection_aot
 
-    r = int(decode_rows)
     rope_g = ml4.rope_attention(g)
     index_pages = -(-int(max_context) // int(page_rows))
     kw = g.index_head_dim + g.index_heads
@@ -158,10 +175,10 @@ def ml4_live_decode_programs(
 
 def ml4_head_split_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     """Zero-waste ``*_live`` TP2 head-split Mistral Large 4 decode programs (``ml42_*_live``)."""
+    r = _require_ml4_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
-    r = int(decode_rows)
     out = []
     kv_entries = {True: [], False: []}
     for rope in (True, False):
@@ -216,11 +233,11 @@ def ml4_context_split_live_programs(
     page_rows: int = 64,
 ):
     """Zero-waste ``*_live`` context-split Mistral Large 4 decode programs (#310 / #347)."""
+    r = _require_ml4_decode_rows(decode_rows)
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd import context_split as split
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
-    r = int(decode_rows)
     rope_g, nope_g = ml4.rope_attention(g), ml4.nope_attention(g)
     pages = -(-int(max_context) // int(page_rows))
     half = g.heads // 2
@@ -346,6 +363,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     wants_native_attn = "native_attention" in geometries
     if not wants_ml4_body and not wants_dense and not wants_native_attn:
         return
+    decode_rows = _require_ml4_decode_rows(ctx.decode_rows) if wants_ml4_body else ctx.decode_rows
     _bootstrap_pinned_sparkinfer()
     if wants_ml4_body:
         from b12x.integration.cuteafd.mistral_large4 import ML4, ML4_TP2
@@ -355,18 +373,18 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
         work += [
             ("ml4", *item)
             for item in ml4_live_decode_programs(
-                ML4, ctx.decode_rows, extent, kv_caches, page_rows=ctx.page_rows
+                ML4, decode_rows, extent, kv_caches, page_rows=ctx.page_rows
             )
         ]
         work += [
             ("ml42", *item)
-            for item in ml4_head_split_live_programs(ML4_TP2, ctx.decode_rows, kv_caches)
+            for item in ml4_head_split_live_programs(ML4_TP2, decode_rows, kv_caches)
         ]
         if ctx.context_split == "on":
             work += [
                 ("ml4", *item)
                 for item in ml4_context_split_live_programs(
-                    ML4, ctx.decode_rows, extent, kv_caches, page_rows=ctx.page_rows
+                    ML4, decode_rows, extent, kv_caches, page_rows=ctx.page_rows
                 )
             ]
     _shared.append_live_twins(work, ml4_shared_live_selector(wants_dense=wants_dense))

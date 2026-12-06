@@ -467,3 +467,71 @@ def test_glm_and_ml4_shared_live_twins_cover_fp8_bf16_k6_and_fused_k8_output(stu
             assert kwargs.get("live_rows") is True, name
             if op == "trellis_linear":
                 assert params["max_rows"] == 64, name
+
+
+@pytest.mark.parametrize("bad_rows", [0, 32, 128, True])
+def test_glm_and_ml4_live_exports_reject_non_64_decode_rows(stub_b12x, bad_rows):
+    """GLM 5.3 and ML4 runtime preflight require fixed ``*_m64_live`` names across
+    body, TP2 head-split, stages, and context-split paths; non-64 ``--decode-rows``
+    must fail fast with ``ValueError`` before mutating ``work``."""
+    import live_programs
+    import live_programs.glm as glm_live
+    import live_programs.ml4 as ml4_live
+
+    glm2 = dataclasses.replace(stub_b12x.glm53, heads=32, dense_inter=6144, moe_inter=1024)
+    for fn in (
+        lambda: glm_live.glm_live_decode_programs(stub_b12x.glm53, bad_rows, 1048576, ("fp8",), page_rows=64),
+        lambda: glm_live.glm_head_split_live_programs(glm2, bad_rows, 1048576, ("fp8",), page_rows=64),
+        lambda: glm_live.glm_stage_live_programs(stub_b12x.glm53, bad_rows, ("fp8",)),
+        lambda: glm_live.glm_stage_live_programs(glm2, bad_rows, ("fp8",)),
+        lambda: glm_live.glm_context_split_live_programs(stub_b12x.glm53, bad_rows, 1048576, ("fp8",), page_rows=64),
+    ):
+        with pytest.raises(ValueError, match="--decode-rows 64"):
+            fn()
+
+    for fn in (
+        lambda: ml4_live.ml4_live_decode_programs(stub_b12x.ml4, bad_rows, 1048576, ("fp8",), page_rows=64),
+        lambda: ml4_live.ml4_head_split_live_programs(stub_b12x.ml4_tp2, bad_rows, ("fp8",)),
+        lambda: ml4_live.ml4_context_split_live_programs(stub_b12x.ml4, bad_rows, 1048576, ("fp8",), page_rows=64),
+    ):
+        with pytest.raises(ValueError, match="--decode-rows 64"):
+            fn()
+
+    glm_work = []
+    glm_ctx = live_programs.LiveExportContext(
+        geometries=("glm", "glm2", "glm_stage", "glm2_stage", "dense_trellis_k6"),
+        decode_rows=bad_rows,
+        prefill_rows=4096,
+        max_context=1048576,
+        context_split="on",
+        kv_caches={g: ("fp8",) for g in ("glm", "glm2", "glm_stage", "glm2_stage")},
+        dense_families=("glm",),
+        glmf_wide_decode_rows=0,
+        geometry_context=lambda _g, cap: cap,
+        page_rows=64,
+        args=None,
+        props=None,
+    )
+    with pytest.raises(ValueError, match="--decode-rows 64"):
+        live_programs.append_live_programs(glm_work, ("glm",), glm_ctx)
+    assert glm_work == []
+
+    ml4_work = []
+    ml4_ctx = live_programs.LiveExportContext(
+        geometries=("ml4", "dense_trellis_k6"),
+        decode_rows=bad_rows,
+        prefill_rows=4096,
+        max_context=1048576,
+        context_split="on",
+        kv_caches={"ml4": ("fp8",)},
+        dense_families=("ml4",),
+        glmf_wide_decode_rows=0,
+        geometry_context=lambda _g, cap: cap,
+        page_rows=64,
+        args=None,
+        props=None,
+    )
+    with pytest.raises(ValueError, match="--decode-rows 64"):
+        live_programs.append_live_programs(ml4_work, ("ml4",), ml4_ctx)
+    assert ml4_work == []
+

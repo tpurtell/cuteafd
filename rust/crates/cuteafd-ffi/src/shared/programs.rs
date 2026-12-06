@@ -1064,11 +1064,30 @@ mod tests {
             bad["pointers"].as_array_mut().unwrap().pop();
             assert!(try_attach(bad).is_err(), "{}: missing live_rows_ptr", base["name"]);
         }
-        // Wrong `live_rows_ptr` dtype/role.
-        for base in [rank_pack_m64, swiglu_2048] {
-            let mut bad = make_live(base);
-            bad["pointers"].as_array_mut().unwrap().last_mut().unwrap()["dtype"] = json!("uint32");
-            assert!(try_attach(bad).is_err(), "{}: wrong live_rows_ptr dtype", base["name"]);
+        // Wrong `live_rows_ptr` dtype (role stays valid) and wrong role (dtype stays valid).
+        for (base, expected_diag) in [
+            (rank_pack_m64, "pointer dtype, shape or access mismatch"),
+            (swiglu_2048, "pointer name/dtype/shape/role"),
+        ] {
+            let mut bad_dtype = make_live(base);
+            bad_dtype["pointers"].as_array_mut().unwrap().last_mut().unwrap()["dtype"] = json!("uint32");
+            let err = try_attach(bad_dtype).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_diag),
+                "{}: wrong live_rows_ptr dtype: {err:#}",
+                base["name"]
+            );
+
+            let mut bad_role = make_live(base);
+            let trailing = bad_role["pointers"].as_array_mut().unwrap().last_mut().unwrap();
+            assert_eq!(trailing["dtype"], "int32");
+            trailing["role"] = json!("out");
+            let err = try_attach(bad_role).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_diag),
+                "{}: wrong live_rows_ptr role: {err:#}",
+                base["name"]
+            );
         }
         // Missing or false `geometry.live_rows` on `_live` entries.
         for base in [rank_pack_m64, swiglu_2048] {

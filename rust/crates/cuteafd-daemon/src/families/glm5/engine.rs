@@ -979,7 +979,7 @@ impl<'a> GlmEngine<'a> {
             }
             if let Some(admission) = admission.as_ref() {
                 self.on(rank, || self.programs.load_matching(|name| {
-                    admission.programs.iter().any(|n| n == name || name.strip_suffix("_live") == Some(n.as_str()))
+                    admission_base_program(&admission.programs, name)
                 }))?;
             }
             let programs = self.on(rank, || super::core_runtime::CorePrograms::new(self.programs, &self.cfg,
@@ -1105,7 +1105,7 @@ impl<'a> GlmEngine<'a> {
         let peer = exchange.on(1, || -> Result<GlmPeer<'a>> {
             let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: self.cfg.program_family(),
                 split_family: self.cfg.split_program_family() };
-            self.programs.load_matching(|name| selected.contains(name))?;
+            self.programs.load_matching(|name| startup_base_program(selected, name))?;
             let (kv, index, cos_sin) = caches(self.library, &self.cfg, &layers, self.local_pages(), self.max_context,
                 self.weights.rope_alpha.as_ref(), cos_sin)?;
             let released = crate::shared::memory::device::Event::new(
@@ -1309,7 +1309,15 @@ impl<'a> GlmEngine<'a> {
         evaluate_glm_live_decode_requirements(
             &caps,
             &specs,
-            |name| probe_glm_live_program(self.programs, name),
+            |name| {
+                probe_and_load_glm_live_program(
+                    self.programs,
+                    name,
+                    self.ranks(),
+                    |rank, body| self.on(rank, || Ok(body())),
+                    |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
+                )
+            },
             core_reqs,
         )
     }
@@ -1330,11 +1338,13 @@ impl<'a> GlmEngine<'a> {
             names.push("live_rows_ptr");
             raw.push(live_ptr.cast_mut().cast());
         }
-        let program = self.programs.program(&resolved, &names)?;
-        // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for
-        // the rows in `scalars`; that rank's stream orders all its launches. When `is_live`
-        // is true, `live_rows_ptr` points to this rank's persistent `DecodeStepHeader.live_rows`.
-        self.on(rank, || unsafe { program.launch(&raw, scalars, self.stream_of(rank)) })
+        self.on(rank, || {
+            let program = self.programs.program(&resolved, &names)?;
+            // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for
+            // the rows in `scalars`; that rank's stream orders all its launches. When `is_live`
+            // is true, `live_rows_ptr` points to this rank's persistent `DecodeStepHeader.live_rows`.
+            unsafe { program.launch(&raw, scalars, self.stream_of(rank)) }
+        })
             .with_context(|| format!("{resolved} with {scalars:?}"))
     }
 
@@ -1998,6 +2008,7 @@ impl<'a> GlmEngine<'a> {
         ensure!(t <= w.rows && logit_rows <= t, "step exceeds the workspace");
         ensure!(tables.decode || logit_rows <= DECODE_ROWS,
             "prefill logits past {DECODE_ROWS} rows require a row consumer");
+        ensure!(tokens.len() == t, "{} tokens for a {t}-row step", tokens.len());
         // The head split's second GPU: its workspace of the same shape and the same tables
         // (under context, each rank's own: slots, half tables, shard lengths).
         let peer_workspaces = self.peer_workspaces(tables.decode, 1)?;
@@ -2006,12 +2017,24 @@ impl<'a> GlmEngine<'a> {
         let eligible = self.layer_execution.is_none()
             && decode_graph_eligible(tables.decode, logit_rows, on_layer.is_some(),
                 layers.len() == self.cfg.layers, self.pending_media.borrow().is_some());
-        let graphed = eligible
-            && self.graphs_ready.get()
-            && !self.force_route_check.get()
-            && !self.tp2.as_ref().is_some_and(|pair| pair.checking());
-        let bucketed = graphed && self.decode_buckets_active();
-        let bucket = if bucketed { zero_waste_row_bucket(t, w.rows) } else { t };
+        // Initialize this step's TP2 route diagnostics BEFORE deciding bucketed vs exact-row
+        // execution so interval-triggered diagnostic steps stay unpadded and agree with `replay_on`.
+        let (bucketed, bucket) = prepare_decode_step_row_policy(
+            eligible,
+            self.graphs_ready.get(),
+            self.decode_buckets_active(),
+            self.force_route_check.get(),
+            t,
+            w.rows,
+            |rows, force| {
+                if let Some(pair) = &self.tp2 {
+                    pair.begin_checks(&[rows], force)?;
+                    Ok(pair.checking())
+                } else {
+                    Ok(false)
+                }
+            },
+        )?;
         let ranked = self.step_tables(
             &[(w, w1, tables)],
             &[placement_pages(tables)],
@@ -2027,12 +2050,8 @@ impl<'a> GlmEngine<'a> {
             }
         }
         let tables = &ranked[0][0];
-        ensure!(tokens.len() == t, "{} tokens for a {t}-row step", tokens.len());
         let rows = Scalar::I32(t as i32);
         let cap = if tables.decode { "m64" } else { "m4096" };
-        if let Some(pair) = &self.tp2 {
-            pair.begin_checks(&[t], self.force_route_check.get())?;
-        }
         if self.layer_execution.is_some() {
             self.embedding.embed(tokens, w.ids.buffer, 1, w.h.buffer, self.stream)?;
             self.inject_media(w, tables)?;
@@ -3868,31 +3887,123 @@ fn collect_glm_layer_live_decode_requirements(
     }
 }
 
-/// Verifies that `live_name` (`{base_name}_live`) exists in `programs` and satisfies its
-/// exact-row base program's ABI plus trailing `live_rows_ptr` (`validate_live_twin`):
-/// matching export name, base pointers in order + trailing `"live_rows_ptr"`, scalar kinds,
-/// capacity rows, scratch operands/bytes, and geometry + `"live_rows": true`.
-fn probe_glm_live_program(programs: &Programs<'_>, live_name: &str) -> std::result::Result<(), String> {
+/// Matches only exact-row base programs from `CoreCharges::programs` at startup.
+/// Optional `*_live` twins stay excluded until bucket admission (`set_decode_graph_buckets`)
+/// so `--decode-graph-buckets off` never loads them and `Auto` falls back on load failures.
+fn admission_base_program(admitted: &[String], name: &str) -> bool {
+    !name.ends_with("_live") && admitted.iter().any(|n| n == name)
+}
+
+/// Startup base-program filter for `CoordinatorPrograms`: excludes optional `*_live` twins
+/// so they are validated and loaded per-rank only during bucket admission.
+fn startup_base_program(
+    selected: cuteafd_core::coordinator_programs::CoordinatorPrograms<'_>,
+    name: &str,
+) -> bool {
+    !name.ends_with("_live") && selected.contains(name)
+}
+
+/// Initializes this step's TP2 route diagnostics before deciding whether the step uses
+/// zero-waste bucketed decode graphs (`bucketed == true`, padded to `bucket`) or exact-row
+/// unpadded execution (`bucketed == false`, `bucket == live_rows`).
+///
+/// Running `begin_checks` first guarantees that an interval-triggered diagnostic step
+/// (without `force_route_check`) chooses exact-row unpadded execution, matching `replay_on`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_decode_step_row_policy(
+    eligible: bool,
+    graphs_ready: bool,
+    decode_buckets_active: bool,
+    force_route_check: bool,
+    live_rows: usize,
+    max_rows: usize,
+    begin_checks: impl FnOnce(usize, bool) -> Result<bool>,
+) -> Result<(bool, usize)> {
+    let checking = begin_checks(live_rows, force_route_check)?;
+    let graphed = eligible && graphs_ready && !force_route_check && !checking;
+    let bucketed = graphed && decode_buckets_active;
+    let bucket = if bucketed {
+        zero_waste_row_bucket(live_rows, max_rows)
+    } else {
+        live_rows
+    };
+    Ok((bucketed, bucket))
+}
+
+/// Verifies that `live_name` (`{base_name}_live`) exists in `programs` on the current device
+/// and satisfies its exact-row base program's ABI plus trailing `live_rows_ptr`
+/// (`validate_live_twin`): matching export name, base pointers in order + trailing
+/// `"live_rows_ptr"`, scalar kinds, capacity rows, scratch operands/bytes, and geometry +
+/// `"live_rows": true`. Returns the validated pointer names for loading.
+fn validate_glm_live_program_spec(
+    programs: &Programs<'_>,
+    live_name: &str,
+    rank: usize,
+) -> std::result::Result<Vec<String>, String> {
     let Some(base_name) = live_name.strip_suffix("_live") else {
         return Err(format!("{live_name} (not a *_live program name)"));
     };
     let live_spec = match programs.spec_optional(live_name) {
         Ok(Some(spec)) => spec,
         Ok(None) => return Err(live_name.to_owned()),
-        Err(err) => return Err(format!("{live_name} ({err:#})")),
+        Err(err) => return Err(format!("{live_name} (rank {rank}: {err:#})")),
     };
     let base_spec = match programs.spec(base_name) {
         Ok(spec) => spec,
-        Err(err) => return Err(format!("{live_name} (missing base {base_name}: {err:#})")),
+        Err(err) => return Err(format!("{live_name} (rank {rank}: missing base {base_name}: {err:#})")),
     };
     cuteafd_ffi::validate_live_twin(base_spec, live_spec, &[])
-        .map_err(|err| format!("{live_name} (ABI mismatch: {err:#})"))
+        .map_err(|err| format!("{live_name} (rank {rank}: ABI mismatch: {err:#})"))?;
+    Ok(live_spec.pointers.clone())
+}
+
+/// Validates and loads `live_name` (`{base_name}_live`) on every participating rank `0..ranks`
+/// before bucketed decode graphs activate.
+///
+/// Running both manifest/ABI validation (`validate_glm_live_program_spec`, which queries the
+/// rank's current device for card-specific SM specs) and CUDA module loading
+/// (`load_on_current_device`, i.e., `Programs::program`) inside `on_rank` guarantees that:
+/// - `DecodeGraphBuckets::Off` never loads optional `*_live` twins;
+/// - any missing export, record-ABI error, ABI mismatch, device-switch failure, or per-rank
+///   CUDA load failure is reported through [`LiveDecodeRequirements`] so `Auto` falls back
+///   cleanly and `On` fails closed with per-rank diagnostics;
+/// - `replay_on` never encounters an unloaded live export during segment capture.
+fn probe_and_load_glm_live_program<F, L>(
+    programs: &Programs<'_>,
+    live_name: &str,
+    ranks: usize,
+    mut on_rank: F,
+    mut load_on_current_device: L,
+) -> std::result::Result<(), String>
+where
+    F: FnMut(usize, &mut dyn FnMut() -> std::result::Result<(), String>) -> Result<std::result::Result<(), String>>,
+    L: FnMut(&Programs<'_>, &str, &[&str]) -> Result<()>,
+{
+    let rank_count = ranks.max(1);
+    for rank in 0..rank_count {
+        let rank_result = on_rank(rank, &mut || {
+            let pointers = validate_glm_live_program_spec(programs, live_name, rank)?;
+            let pointer_names: Vec<&str> = pointers.iter().map(String::as_str).collect();
+            load_on_current_device(programs, live_name, &pointer_names)
+                .map_err(|err| format!("{live_name} (rank {rank} load failed: {err:#})"))
+        });
+        match rank_result {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => return Err(reason),
+            Err(err) => {
+                return Err(format!(
+                    "{live_name} (rank {rank} device switch failed: {err:#})"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn evaluate_glm_live_decode_requirements(
     caps: &GlmLiveDecodeCaps,
     layers: &[GlmLayerLiveSpec],
-    check_program: impl Fn(&str) -> std::result::Result<(), String>,
+    mut check_program: impl FnMut(&str) -> std::result::Result<(), String>,
     core_requirements: impl IntoIterator<Item = LiveDecodeRequirements>,
 ) -> LiveDecodeRequirements {
     let mut missing_set = std::collections::BTreeSet::new();
@@ -3926,14 +4037,16 @@ fn evaluate_glm_live_decode_requirements(
     for layer in layers {
         collect_glm_layer_live_decode_requirements(layer, caps, &mut ineligible, &mut required);
     }
-    for name in required {
-        if let Err(reason) = check_program(&name) {
-            missing_set.insert(reason);
-        }
-    }
     for core_req in core_requirements {
         ineligible.extend(core_req.ineligible);
         missing_set.extend(core_req.missing);
+    }
+    if ineligible.is_empty() {
+        for name in required {
+            if let Err(reason) = check_program(&name) {
+                missing_set.insert(reason);
+            }
+        }
     }
     LiveDecodeRequirements::checked(
         ineligible.into_iter().collect(),
@@ -4732,7 +4845,18 @@ mod live_bucket_tests {
             fixture.register_programs(&library, &entries)?;
             let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
             let eval = || evaluate_glm_live_decode_requirements(
-                &caps, &layers, |name| probe_glm_live_program(&programs, name), std::iter::empty(),
+                &caps,
+                &layers,
+                |name| {
+                    probe_and_load_glm_live_program(
+                        &programs,
+                        name,
+                        caps.ranks,
+                        |_rank, body| Ok(body()),
+                        |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
+                    )
+                },
+                std::iter::empty(),
             );
             let req = eval();
             let auto = resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::Auto, true, buckets, eval, aligned)?;
@@ -4801,6 +4925,333 @@ mod live_bucket_tests {
             "{:?}", req.missing);
         assert!(!auto);
         assert!(on.unwrap_err().to_string().contains("missing base glm_o_m64"));
+        Ok(())
+    }
+
+    #[test]
+    fn interval_route_check_step_uses_exact_unpadded_execution_without_force_flag() -> Result<()> {
+        // Mirrors `Pair::start_checks` / `Pair::finish_checks` with `CUTEAFD_ROUTE_CHECK=3`
+        // and `force_route_check == false`.
+        struct IntervalChecks {
+            interval: usize,
+            steps: usize,
+            checking: bool,
+        }
+        impl IntervalChecks {
+            fn begin_checks(&mut self, _rows: usize, force: bool) -> Result<bool> {
+                self.steps += 1;
+                self.checking = force || (self.interval > 0 && self.steps % self.interval == 0);
+                Ok(self.checking)
+            }
+            fn finish_checks(&mut self) {
+                self.checking = false;
+            }
+        }
+
+        let live = 3usize;
+        let width = 8usize;
+        let pages = 64usize;
+        let tables = StepTables {
+            segments: Vec::new(),
+            decode: true,
+            spec: false,
+            positions: vec![10, 20, 30],
+            slots: vec![10, 20, 30],
+            page_table: vec![0; live * width],
+            table_width: width,
+            table_stride: width,
+            cache_lengths: vec![11, 21, 31],
+            lengths: vec![11, 21, 31],
+            exchange_rows: live,
+        };
+
+        let mut checks = IntervalChecks { interval: 3, steps: 0, checking: false };
+        let force_route_check = false;
+        for step in 1..=6 {
+            // Before the step begins, `checking` is false (previous step finished).
+            assert!(!checks.checking);
+            let (bucketed, bucket) = prepare_decode_step_row_policy(
+                true,
+                true,
+                true,
+                force_route_check,
+                live,
+                DECODE_ROWS,
+                |rows, force| checks.begin_checks(rows, force),
+            )?;
+            let replay_bypasses_capture = force_route_check || checks.checking;
+            let ranked = build_rank_tables(&tables, false, pages, bucketed.then_some(bucket))?;
+            if step % 3 == 0 {
+                // Interval-triggered diagnostic step WITHOUT `force_route_check`:
+                // must select exact-row unpadded execution, agreeing with `replay_on`.
+                assert!(checks.checking, "step {step} should trigger interval check");
+                assert!(replay_bypasses_capture, "step {step}: replay_on must bypass capture");
+                assert!(!bucketed, "step {step}: interval check must disable bucketed execution");
+                assert_eq!(bucket, live, "step {step}: interval check must stay at exact live rows");
+                assert_eq!(ranked[0].positions.len(), live);
+                assert!(
+                    std::ptr::eq(&ranked[0], &tables),
+                    "step {step}: exact-row diagnostic step must not pad StepTables"
+                );
+            } else {
+                assert!(!checks.checking, "step {step} should not trigger interval check");
+                assert!(!replay_bypasses_capture);
+                assert!(bucketed, "step {step}: ordinary decode step uses zero-waste buckets");
+                assert_eq!(bucket, 4);
+                assert_eq!(ranked[0].positions.len(), 4);
+            }
+            checks.finish_checks();
+        }
+
+        // A failing `begin_checks` propagates without computing a bucket policy.
+        let err = prepare_decode_step_row_policy(
+            true, true, true, false, live, DECODE_ROWS,
+            |_, _| anyhow::bail!("undrained TP2 route diagnostics"),
+        ).unwrap_err();
+        assert!(err.to_string().contains("undrained TP2 route diagnostics"), "{err:#}");
+
+        // Structural contract on `step_inner`: input length check precedes `begin_checks`,
+        // `begin_checks` runs once inside `prepare_decode_step_row_policy` BEFORE `step_tables`.
+        let source = include_str!("engine.rs");
+        let step_body = source.split("fn step_inner(").nth(1).unwrap()
+            .split("fn launch_head(").next().unwrap();
+        let token_check = step_body.find("ensure!(tokens.len() == t").expect("token length check");
+        let begin_pos = step_body.find("pair.begin_checks(").expect("pair.begin_checks call");
+        let tables_pos = step_body.find("self.step_tables(").expect("step_tables call");
+        assert_eq!(step_body.matches("pair.begin_checks(").count(), 1, "no double begin_checks call");
+        assert!(token_check < begin_pos, "validate tokens.len() before mutating check state");
+        assert!(begin_pos < tables_pos, "begin_checks must precede step_tables/padding");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_base_loading_skips_live_twins_and_admission_loads_every_rank() -> Result<()> {
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let caps = GlmLiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            is_ml4: false,
+            ranks: 2,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            context_split: false,
+            context_partials: Vec::new(),
+            needs_fp8_expert_input: true,
+        };
+        let layers = vec![base_layer(true, true, true, true), base_layer(false, true, true, true)];
+
+        let mk_entry = |name: &str, ptrs: &[&str], scalars: &[&str], cap: u32, scratch: Option<u64>, geom: serde_json::Value| {
+            let scratch_map = match scratch {
+                Some(bytes) => json!({"scratch": bytes}),
+                None => json!({}),
+            };
+            json!({
+                "name": name,
+                "capacity_rows": cap,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": scalars.iter().map(|t| json!({"type": t})).collect::<Vec<_>>(),
+                "scratch_bytes_at_capacity": scratch_map,
+                "geometry": geom,
+            })
+        };
+        let specs: &[(&str, &[&str], &[&str], u32, Option<u64>, serde_json::Value)] = &[
+            ("glm_norm", &["residual", "delta0", "delta1", "weight", "out"], &["int32", "int32"], 4096, None, json!({"hidden": 6144})),
+            ("glm_norm_head_split", &["residual", "delta0", "delta1", "weight", "out"], &["int32", "int32"], 4096, None, json!({"hidden": 6144, "head_split": true})),
+            ("glm_router_scores", &["x", "w", "logits"], &["int32"], 4096, None, json!({"hidden": 6144, "experts": 256})),
+            ("glm_expert_input_quant", &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"], &["int32", "int32"], 4096, None, json!({"hidden": 6144})),
+            ("glm2_producer_m64", &["x", "positions", "kv_slots", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "heads": 32, "max_rows": 64})),
+            ("glm_index_producer_m64", &["x", "q_resid", "index_cache", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "max_rows": 64})),
+            ("glm_index_topk_decode_m64", &["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch"], &["int32", "int32", "int32"], 64, Some(1024), json!({"topk": 2048, "max_rows": 64})),
+            ("glm2_sparse_mla_decode_m64", &["q", "kv_cache", "indices", "lengths", "out", "scratch"], &["int32", "int32"], 64, Some(2048), json!({"heads": 32, "max_rows": 64})),
+            ("glm2_o_m64", &["attn", "w_uv", "w_o", "out", "scratch"], &["int32"], 64, Some(256), json!({"hidden": 6144, "heads": 32, "max_rows": 64})),
+            ("glm2_ffn_i6144_m64", &["x", "w_gate_up", "w_down", "out", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "inter": 6144, "max_rows": 64})),
+            ("glm2_ffn_i1024_m64", &["x", "w_gate_up", "w_down", "out", "scratch"], &["int32"], 64, Some(256), json!({"hidden": 6144, "inter": 1024, "max_rows": 64})),
+        ];
+        let mut entries = Vec::with_capacity(specs.len() * 2);
+        let mut base_names = Vec::new();
+        let mut live_names = BTreeSet::new();
+        for (name, ptrs, scalars, cap, scratch, geom) in specs {
+            base_names.push((*name).to_owned());
+            entries.push(mk_entry(name, ptrs, scalars, *cap, *scratch, geom.clone()));
+            let mut live_ptrs = ptrs.to_vec();
+            live_ptrs.push("live_rows_ptr");
+            let mut live_geom = geom.clone();
+            live_geom["live_rows"] = json!(true);
+            let live_name = format!("{name}_live");
+            live_names.insert(live_name.clone());
+            entries.push(mk_entry(&live_name, &live_ptrs, scalars, *cap, *scratch, live_geom));
+        }
+
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+
+        // 1. Startup base-program filters (`admission_base_program` and `startup_base_program`)
+        //    load ONLY exact-row base programs and never touch optional `*_live` twins.
+        fixture.record_program_loads(&library)?;
+        let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
+            family: "glm",
+            split_family: Some("glm2"),
+        };
+        programs.load_matching(|name| startup_base_program(selected, name))?;
+        let loaded_after_startup = fixture.loaded_programs(&library, &entries)?;
+        assert_eq!(loaded_after_startup, base_names.iter().cloned().collect::<BTreeSet<_>>());
+        assert!(loaded_after_startup.iter().all(|n| !n.ends_with("_live")));
+
+        fixture.record_program_loads(&library)?;
+        programs.load_matching(|name| admission_base_program(&base_names, name))?;
+        let loaded_after_core_base = fixture.loaded_programs(&library, &entries)?;
+        assert_eq!(loaded_after_core_base, base_names.iter().cloned().collect::<BTreeSet<_>>());
+        assert!(loaded_after_core_base.iter().all(|n| !n.ends_with("_live")));
+
+        // 2. `--decode-graph-buckets off` succeeds without invoking the live loader even when
+        //    every live twin would fail to load.
+        fixture.record_program_loads(&library)?;
+        let off_active = resolve_decode_graph_buckets(
+            "glm5",
+            DecodeGraphBuckets::Off,
+            true,
+            buckets,
+            || panic!("Off must never probe or load optional *_live twins"),
+            aligned,
+        )?;
+        assert!(!off_active);
+        assert!(fixture.loaded_programs(&library, &entries)?.is_empty());
+
+        // 3. Bucket admission in `Auto` / `On` validates AND loads every required `*_live`
+        //    program on every participating rank (0 and 1) via `Programs::program`.
+        fixture.record_program_loads(&library)?;
+        let per_rank_loaded = RefCell::new([BTreeSet::<String>::new(), BTreeSet::<String>::new()]);
+        let active = resolve_decode_graph_buckets(
+            "glm5",
+            DecodeGraphBuckets::On,
+            true,
+            buckets,
+            || {
+                evaluate_glm_live_decode_requirements(
+                    &caps,
+                    &layers,
+                    |name| {
+                        let current_rank = Cell::new(0usize);
+                        probe_and_load_glm_live_program(
+                            &programs,
+                            name,
+                            caps.ranks,
+                            |rank, body| {
+                                current_rank.set(rank);
+                                Ok(body())
+                            },
+                            |programs, live_name, pointers| {
+                                programs.program(live_name, pointers)?;
+                                per_rank_loaded.borrow_mut()[current_rank.get()].insert(live_name.to_owned());
+                                Ok(())
+                            },
+                        )
+                    },
+                    std::iter::empty(),
+                )
+            },
+            aligned,
+        )?;
+        assert!(active);
+        assert_eq!(fixture.loaded_programs(&library, &entries)?, live_names);
+        assert_eq!(per_rank_loaded.borrow()[0], live_names, "rank 0 must load all required live twins");
+        assert_eq!(per_rank_loaded.borrow()[1], live_names, "rank 1 must load all required live twins");
+
+        // 4. A CUDA load failure on rank 1 (while rank 0 succeeds) is reported through
+        //    `LiveDecodeRequirements`: `Auto` falls back cleanly and `On` fails closed with
+        //    both the failing rank and program name.
+        let eval_rank1_load_failure = || {
+            evaluate_glm_live_decode_requirements(
+                &caps,
+                &layers,
+                |name| {
+                    let current_rank = Cell::new(0usize);
+                    probe_and_load_glm_live_program(
+                        &programs,
+                        name,
+                        caps.ranks,
+                        |rank, body| {
+                            current_rank.set(rank);
+                            Ok(body())
+                        },
+                        |programs, live_name, pointers| {
+                            if current_rank.get() == 1 && live_name == "glm2_o_m64_live" {
+                                anyhow::bail!("loading glm2_o_m64_live failed with CUDA status 209");
+                            }
+                            programs.program(live_name, pointers).map(|_| ())
+                        },
+                    )
+                },
+                std::iter::empty(),
+            )
+        };
+        assert!(!resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::Auto, true, buckets, eval_rank1_load_failure, aligned,
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::On, true, buckets, eval_rank1_load_failure, aligned,
+        ).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("glm2_o_m64_live") && msg.contains("rank 1 load failed") && msg.contains("CUDA status 209"),
+            "unexpected On error: {msg}"
+        );
+
+        // 5. A device-switch error on rank 1 also falls back in `Auto` and fails closed in `On`.
+        let eval_rank1_switch_failure = || {
+            evaluate_glm_live_decode_requirements(
+                &caps,
+                &layers,
+                |name| {
+                    probe_and_load_glm_live_program(
+                        &programs,
+                        name,
+                        caps.ranks,
+                        |rank, body| {
+                            if rank == 1 {
+                                anyhow::bail!("cudaSetDevice(1) failed");
+                            }
+                            Ok(body())
+                        },
+                        |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
+                    )
+                },
+                std::iter::empty(),
+            )
+        };
+        assert!(!resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::Auto, true, buckets, eval_rank1_switch_failure, aligned,
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::On, true, buckets, eval_rank1_switch_failure, aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("rank 1 device switch failed"), "{err:#}");
+
+        // 6. An ineligible launch (e.g. static W8A8 dense FFN) must not invoke the live loader.
+        let mut w8a8 = base_layer(true, true, true, true);
+        w8a8.w8a8_mlp = true;
+        let ineligible_req = evaluate_glm_live_decode_requirements(
+            &caps,
+            &[w8a8],
+            |name| panic!("ineligible launch must not load live program {name}"),
+            std::iter::empty(),
+        );
+        assert!(ineligible_req.ineligible.iter().any(|r| r.contains("W8A8")));
+
+        // 7. Structural guard: `bind_core` and `attach_peer_with_exchange` use base-only
+        //    loading helpers, never eagerly matching `*_live` twins at startup.
+        let source = include_str!("engine.rs");
+        let bind_core_body = source.split("fn bind_core(").nth(1).unwrap()
+            .split("fn bind_draft_core_head(").next().unwrap();
+        assert!(bind_core_body.contains("admission_base_program(&admission.programs, name)"));
+        assert!(!bind_core_body.contains("strip_suffix(\"_live\")"));
+        let attach_body = source.split("fn attach_peer_with_exchange(").nth(1).unwrap()
+            .split("pub fn context_kv(").next().unwrap();
+        assert!(attach_body.contains("startup_base_program(selected, name)"));
         Ok(())
     }
 }
