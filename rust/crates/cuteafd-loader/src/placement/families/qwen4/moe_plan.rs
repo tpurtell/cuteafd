@@ -1217,10 +1217,11 @@ impl<'a> QwenMoe<'a> {
         }
 
         // Decode-graph working sets of every coordinator rank are charged per attention
-        // profile below (before KV sizing), so `Dual0Spark` uses the exact `#6820`
-        // per-rank reserves on the measured `12/28` cut and the cut-safe cross-census
-        // upper bound on every other contiguous cut. Spark ranks capture no
-        // `qwen4_moe.segment` graphs: routed experts run outside replay.
+        // profile below (before KV sizing), so `Dual0Spark` (`#6820`) and `DualSparks`
+        // (`#6862`) use their exact per-rank reserves on the measured `12/28` cut and
+        // the cut-safe cross-census upper bound (`134/8/142 MiB`) on every other
+        // contiguous cut. Spark ranks capture no `qwen4_moe.segment` graphs: routed
+        // experts run outside replay.
 
         // Bundled 2048-width vision tower weights, scratch, and cuBLAS media handle when `s.vision`.
         if s.vision {
@@ -3072,14 +3073,24 @@ pub(crate) mod tests {
             assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Unqualified { family: "qwen4_moe", .. })),
                 "{error:#}");
         }
-        // Uncalibrated Spark decode-graph shapes (SingleSparks, DualSparks) refuse from
-        // contract() through the census, in admission and forecast alike.
+        // An uncalibrated decode-graph census refuses from contract() with a typed
+        // Unqualified (T1) refusal in admission and forecast alike.
+        fn uncalibrated_census(key: QwenGraphShapeKey, rank: usize)
+            -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+            Err(GraphCensusError::Uncalibrated { key, rank })
+        }
         for rtx in [1usize, 2usize] {
             let mut graphs = text(rtx, 4, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
             graphs.graphs = true;
             let sampled = sampled_budgets(&graphs);
-            for result in [recipe(&model, &graphs, sampled.clone(), &expert, &core)?.admit(),
-                recipe_forecast(&model, &graphs, forecast_budgets(&sampled), &expert, &core)] {
+            for result in [
+                recipe(&model, &graphs, sampled.clone(), &expert, &core)?
+                    .with_graph_census(uncalibrated_census)
+                    .admit(),
+                recipe(&model, &graphs, forecast_budgets(&sampled), &expert, &core)?
+                    .with_graph_census(uncalibrated_census)
+                    .forecast(),
+            ] {
                 let error = result.unwrap_err();
                 assert!(matches!(error.downcast_ref::<Refusal>(),
                     Some(Refusal::Unqualified { reason, .. }) if reason.contains("T1")), "{error:#}");
@@ -3395,13 +3406,20 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Calibrated `Single0Spark` rank 0 admits decode graphs on both live `admit()`
-    /// (`serve-qwen4` / `qwen4-golden`) and offline `forecast()` (`cuteafd plan`),
-    /// charging the exact `138 MiB` hard / `134 MiB` soft reserve once pre-KV to
-    /// `qwen4moe.graphs.rtx0`, while `Dual0Spark`, `SingleSparks`, and `DualSparks`
-    /// still fail closed with `Refusal::Unqualified` (`uncalibrated (T1)`).
+    /// All four calibrated SM120 topologies (`Single0Spark`, `Dual0Spark`, `SingleSparks`,
+    /// and `DualSparks`) admit decode graphs on both live `admit()` (`serve-qwen4` /
+    /// `qwen4-golden`) and offline `forecast()` (`cuteafd plan`), charging exact
+    /// per-rank reserves once pre-KV to `qwen4moe.graphs.rtx{rank}` and zero on Spark
+    /// ranks. `Dual0Spark` (`#6820`) and `DualSparks` (`#6862`) charge exact measured
+    /// reserves on `cut == 12` and the cut-safe cross-census upper bound (`134/8/142 MiB`)
+    /// on any other contiguous cut. Explicit `GPU_GRAPH_RESERVE` overrides preserve
+    /// calibrated growth headroom; invalid overrides fail closed with `Refusal::InvalidFact`.
     #[test]
     fn single_0spark_decode_graphs_admit_calibrated_reserve_and_uncalibrated_shapes_fail_closed() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::{
+            qwen4_moe_working_set, qwen4_moe_working_set_for_cut,
+            QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT, QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
+        };
         let (_dir, expert, core, model) = fixture()?;
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
             let base = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
@@ -3444,7 +3462,8 @@ pub(crate) mod tests {
             }
 
             // Dual0Spark (2 RTX, 0 Sparks) admits its calibrated per-rank reserves
-            // (104/108 MiB on rank 0, 122/130 MiB on rank 1) on both live admit() and offline forecast().
+            // (104/108 MiB on rank 0, 122/130 MiB on rank 1 at cut=12; 134/142 MiB otherwise)
+            // on both live admit() and offline forecast().
             {
                 let dual_base = text(2, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
                 let dual_budgets = sampled_budgets(&dual_base);
@@ -3467,7 +3486,7 @@ pub(crate) mod tests {
                     ("Dual0Spark forecast", &dual_plan_solved, &dual_plan_exec, dual_off_forecast.pool_tokens),
                 ] {
                     let cut = exec.owners.iter().filter(|&&o| o == 0).count();
-                    let expected_per_rank = if cut == crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT {
+                    let expected_per_rank = if cut == QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT {
                         [(0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
                          (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20)]
                     } else {
@@ -3503,7 +3522,7 @@ pub(crate) mod tests {
                 let sym_cut = dual_live_exec.owners.iter().filter(|&&o| o == 0).count();
                 assert_ne!(
                     sym_cut,
-                    crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                    QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
                     "unpinned symmetric 96/96 GiB Dual0Spark solves at a balanced non-12 cut",
                 );
                 assert_eq!(
@@ -3517,8 +3536,7 @@ pub(crate) mod tests {
                 cut12_shape.pool_pin = Some(32_768);
                 let mut cut12_recipe = recipe(&model, &cut12_shape, dual_budgets.clone(), &expert, &core)?;
                 cut12_recipe.profiles.retain(|p| {
-                    p.iter().filter(|&&o| o == 0).count()
-                        == crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT
+                    p.iter().filter(|&&o| o == 0).count() == QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT
                 });
                 let cut12_solved = cut12_recipe.admit()?;
                 assert_rank_owners(&cut12_shape, &dual_budgets, &cut12_solved);
@@ -3526,7 +3544,7 @@ pub(crate) mod tests {
                 let cut12_layers = cut12_exec.owners.iter().filter(|&&o| o == 0).count();
                 assert_eq!(
                     cut12_layers,
-                    crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                    QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
                     "pinned cut=12 recipe must solve at measured #6820 cut=12",
                 );
                 assert_eq!(
@@ -3570,28 +3588,267 @@ pub(crate) mod tests {
                 }
             }
 
-            // Uncalibrated Spark topologies (SingleSparks, DualSparks) MUST continue
-            // failing closed with `Refusal::Unqualified` on both live admit and offline forecast.
-            for (label, rtx, sparks, onboard, prefill_rows) in [
-                ("SingleSparks", 1usize, 2usize, Some(0usize), 2048usize),
-                ("DualSparks", 2, 2, Some(0), 2048),
+            // SingleSparks (#6862): 0 local / 40 remote Spark experts AND partial RTX onboarding
+            // admit exact 134/4/138 MiB reserve on rtx0 (zero on Sparks) on admit() and forecast(),
+            // and 0 B when decode_graphs = false.
+            for (tag, sparks, onboard, prefill_rows, prefill_waves) in [
+                ("SingleSparks_6s_0onboard_3w", 6usize, Some(0usize), 2752usize, 3usize),
+                ("SingleSparks_4s_10onboard_2w", 4, Some(10), 2048, 2),
             ] {
-                let mut uncal = text(rtx, sparks, onboard, false, prefill_rows, 1, GqaRowServingLayout::Fp8);
-                uncal.graphs = true;
-                let sb = sampled_budgets(&uncal);
-                for (path, result) in [
-                    ("admit", recipe(&model, &uncal, sb.clone(), &expert, &core)?.admit()),
-                    ("forecast", recipe_forecast(&model, &uncal, forecast_budgets(&sb), &expert, &core)),
+                let ss_base = text(1, sparks, onboard, false, prefill_rows, prefill_waves, GqaRowServingLayout::Fp8);
+                let ss_budgets = sampled_budgets(&ss_base);
+                let ss_off_recipe = recipe(&model, &ss_base, ss_budgets.clone(), &expert, &core)?;
+                let ss_off_admit = ss_off_recipe.admit()?;
+                assert_eq!(ss_off_recipe.execution(&ss_off_admit)?.graph_reserves[0].bytes, 0, "{tag}");
+                assert!(!ss_off_admit.facts.allowances.iter().any(|o| graph_reserve::is_source(&o.source)), "{tag}");
+                let ss_off_forecast = recipe_forecast(&model, &ss_base, forecast_budgets(&ss_budgets), &expert, &core)?;
+
+                let mut ss_on = ss_base.clone();
+                ss_on.graphs = true;
+                let ss_live_recipe = recipe(&model, &ss_on, ss_budgets.clone(), &expert, &core)?;
+                let ss_live_solved = ss_live_recipe.admit()?;
+                assert_rank_owners(&ss_on, &ss_budgets, &ss_live_solved);
+                let ss_live_exec = ss_live_recipe.execution(&ss_live_solved)?;
+
+                let ss_plan_recipe = recipe(&model, &ss_on, forecast_budgets(&ss_budgets), &expert, &core)?;
+                let ss_plan_solved = ss_plan_recipe.forecast()?;
+                let ss_plan_exec = ss_plan_recipe.execution(&ss_plan_solved)?;
+
+                for (label, solved, exec, off_pool) in [
+                    ("admit", &ss_live_solved, &ss_live_exec, ss_off_admit.pool_tokens),
+                    ("forecast", &ss_plan_solved, &ss_plan_exec, ss_off_forecast.pool_tokens),
                 ] {
-                    let err = result.unwrap_err();
-                    assert!(
-                        matches!(
-                            err.downcast_ref::<Refusal>(),
-                            Some(Refusal::Unqualified { family: "qwen4_moe", reason })
-                                if reason.contains("uncalibrated (T1)")
-                        ),
-                        "{label} {path}: expected uncalibrated refusal, got {err:#}"
+                    let graph_owners: Vec<_> = solved.facts.allowances.iter()
+                        .filter(|owner| graph_reserve::is_source(&owner.source))
+                        .collect();
+                    assert_eq!(graph_owners.len(), 1, "{tag} {label}: must charge rtx0 once and zero Sparks: {graph_owners:?}");
+                    assert_eq!(graph_owners[0].source, graph_reserve::source("qwen4moe.graphs.rtx0"), "{tag} {label}");
+                    assert_eq!(graph_owners[0].location, Location::coordinator(0), "{tag} {label}");
+                    assert_eq!(graph_owners[0].bytes, 138 << 20, "{tag} {label}");
+                    assert_eq!(graph_owners[0].lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth }, "{tag} {label}");
+                    assert!(!graph_owners[0].assumed, "{tag} {label}");
+                    assert_eq!(exec.graph_reserves.len(), 1, "{tag} {label}");
+                    let r = exec.graph_reserves[0];
+                    assert_eq!(
+                        (r.base_bytes, r.growth_headroom, r.bytes, r.source),
+                        (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"),
+                        "{tag} {label}",
                     );
+                    assert_eq!(exec.onboard_layers.len(), onboard.unwrap(), "{tag} {label}");
+                    assert!(solved.pool_tokens < off_pool, "{tag} {label}: 138 MiB pre-KV graph charge must shrink unpinned KV pool");
+                }
+            }
+
+            // DualSparks (#6862): 0 local / 40 remote Spark experts AND partial RTX onboarding
+            // admit exact #6862 cut=12 reserves (106/8/114 MiB rank 0, 122/8/130 MiB rank 1)
+            // and cut-safe cross-census upper bound (134/8/142 MiB) on balanced/asymmetric cuts,
+            // with zero Spark graph charge, on both admit() and forecast().
+            for (tag, sparks, onboard, prefill_rows, prefill_waves) in [
+                ("DualSparks_6s_0onboard_3w", 6usize, Some(0usize), 2752usize, 3usize),
+                ("DualSparks_4s_10onboard_2w", 4, Some(10), 2048, 2),
+            ] {
+                let ds_base = text(2, sparks, onboard, false, prefill_rows, prefill_waves, GqaRowServingLayout::Fp8);
+                let ds_budgets = sampled_budgets(&ds_base);
+                let ds_off_recipe = recipe(&model, &ds_base, ds_budgets.clone(), &expert, &core)?;
+                let ds_off_admit = ds_off_recipe.admit()?;
+                assert_eq!(
+                    ds_off_recipe.execution(&ds_off_admit)?.graph_reserves.iter().map(|r| r.bytes).collect::<Vec<_>>(),
+                    vec![0, 0],
+                    "{tag}",
+                );
+                assert!(!ds_off_admit.facts.allowances.iter().any(|o| graph_reserve::is_source(&o.source)), "{tag}");
+                let ds_off_forecast = recipe_forecast(&model, &ds_base, forecast_budgets(&ds_budgets), &expert, &core)?;
+
+                let mut ds_on = ds_base.clone();
+                ds_on.graphs = true;
+                let ds_live_recipe = recipe(&model, &ds_on, ds_budgets.clone(), &expert, &core)?;
+                let ds_live_solved = ds_live_recipe.admit()?;
+                assert_rank_owners(&ds_on, &ds_budgets, &ds_live_solved);
+                let ds_live_exec = ds_live_recipe.execution(&ds_live_solved)?;
+
+                let ds_plan_recipe = recipe(&model, &ds_on, forecast_budgets(&ds_budgets), &expert, &core)?;
+                let ds_plan_solved = ds_plan_recipe.forecast()?;
+                let ds_plan_exec = ds_plan_recipe.execution(&ds_plan_solved)?;
+
+                let sym_cut = ds_live_exec.owners.iter().filter(|&&o| o == 0).count();
+                assert_ne!(
+                    sym_cut,
+                    QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
+                    "{tag}: unpinned symmetric 96/96 GiB DualSparks solves at a balanced non-12 cut",
+                );
+                for (label, solved, exec, off_pool) in [
+                    ("admit", &ds_live_solved, &ds_live_exec, ds_off_admit.pool_tokens),
+                    ("forecast", &ds_plan_solved, &ds_plan_exec, ds_off_forecast.pool_tokens),
+                ] {
+                    let graph_owners: Vec<_> = solved.facts.allowances.iter()
+                        .filter(|owner| graph_reserve::is_source(&owner.source))
+                        .collect();
+                    assert_eq!(graph_owners.len(), 2, "{tag} {label}: must charge each RTX rank once and zero Sparks: {graph_owners:?}");
+                    assert!(
+                        graph_owners.iter().all(|o| matches!(o.location.device, Device::Coordinator(_))),
+                        "{tag} {label}: Spark ranks capture no decode graphs",
+                    );
+                    assert_eq!(exec.graph_reserves.len(), 2, "{tag} {label}");
+                    assert_eq!(exec.onboard_layers.len(), onboard.unwrap(), "{tag} {label}");
+                    for rank in 0..2 {
+                        let owner = graph_owners
+                            .iter()
+                            .find(|o| o.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")))
+                            .unwrap_or_else(|| panic!("{tag} {label}: missing graph allowance for rtx{rank}"));
+                        assert_eq!(owner.location, Location::coordinator(rank as u8), "{tag} {label} rtx{rank}");
+                        assert_eq!(owner.bytes, 142 << 20, "{tag} {label} rtx{rank} (cut={sym_cut})");
+                        assert_eq!(owner.lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth }, "{tag} {label} rtx{rank}");
+                        assert!(!owner.assumed, "{tag} {label} rtx{rank}");
+                        let r = exec.graph_reserves[rank];
+                        assert_eq!(
+                            (r.base_bytes, r.growth_headroom, r.bytes, r.source),
+                            (134 << 20, Some(8 << 20), 142 << 20, "working-set reserve"),
+                            "{tag} {label} rtx{rank} (cut={sym_cut})",
+                        );
+                    }
+                    assert!(solved.pool_tokens < off_pool, "{tag} {label}: calibrated pre-KV graph charge must shrink unpinned KV pool");
+                }
+
+                // Exact #6862 measured `12/28` cut (`cut == 12`) end-to-end on admit() and forecast()
+                // -> exact #6862 reserves (rank 0: 106/8/114 MiB, rank 1: 122/8/130 MiB).
+                let mut cut12_shape = ds_on.clone();
+                cut12_shape.pool_pin = Some(32_768);
+                let mut cut12_live_recipe = recipe(&model, &cut12_shape, ds_budgets.clone(), &expert, &core)?;
+                cut12_live_recipe.profiles.retain(|p| {
+                    p.iter().filter(|&&o| o == 0).count() == QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT
+                });
+                let cut12_live_solved = cut12_live_recipe.admit()?;
+                assert_rank_owners(&cut12_shape, &ds_budgets, &cut12_live_solved);
+                let cut12_live_exec = cut12_live_recipe.execution(&cut12_live_solved)?;
+
+                let mut cut12_plan_recipe = recipe(&model, &cut12_shape, forecast_budgets(&ds_budgets), &expert, &core)?;
+                cut12_plan_recipe.profiles.retain(|p| {
+                    p.iter().filter(|&&o| o == 0).count() == QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT
+                });
+                let cut12_plan_solved = cut12_plan_recipe.forecast()?;
+                let cut12_plan_exec = cut12_plan_recipe.execution(&cut12_plan_solved)?;
+
+                for (label, solved, exec) in [
+                    ("cut12 admit", &cut12_live_solved, &cut12_live_exec),
+                    ("cut12 forecast", &cut12_plan_solved, &cut12_plan_exec),
+                ] {
+                    assert_eq!(
+                        exec.owners.iter().filter(|&&o| o == 0).count(),
+                        QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
+                        "{tag} {label}",
+                    );
+                    let graph_owners: Vec<_> = solved.facts.allowances.iter()
+                        .filter(|owner| graph_reserve::is_source(&owner.source))
+                        .collect();
+                    assert_eq!(graph_owners.len(), 2, "{tag} {label}: zero Spark graph allowance: {graph_owners:?}");
+                    assert_eq!(
+                        (
+                            exec.graph_reserves[0].base_bytes,
+                            exec.graph_reserves[0].growth_headroom,
+                            exec.graph_reserves[0].bytes,
+                            exec.graph_reserves[1].base_bytes,
+                            exec.graph_reserves[1].growth_headroom,
+                            exec.graph_reserves[1].bytes,
+                        ),
+                        (106 << 20, Some(8 << 20), 114 << 20, 122 << 20, Some(8 << 20), 130 << 20),
+                        "{tag} {label}",
+                    );
+                }
+
+                // Asymmetric tight rtx1 on DualSparks shifts layers onto rtx0 and takes the
+                // cut-safe cross-census upper bound (134/8/142 MiB) on both ranks.
+                let mut asym_budgets = ds_budgets.clone();
+                let rtx1 = asym_budgets.iter_mut().find(|b| b.id == "rtx1").unwrap();
+                let tight_rtx1 = 44u64 << 30;
+                rtx1.physical_bytes = tight_rtx1;
+                rtx1.logical_bytes = tight_rtx1;
+                rtx1.baseline = Baseline::Sampled {
+                    free: tight_rtx1 - (1 << 30),
+                    phase: Phase::Load,
+                    source: "asymmetric 44 GiB rtx1 sample".into(),
+                };
+                let asym_recipe = recipe(&model, &ds_on, asym_budgets.clone(), &expert, &core)?;
+                let asym_solved = asym_recipe.admit()?;
+                assert_rank_owners(&ds_on, &asym_budgets, &asym_solved);
+                let asym_exec = asym_recipe.execution(&asym_solved)?;
+                let asym_cut = asym_exec.owners.iter().filter(|&&o| o == 0).count();
+                assert!(asym_cut > sym_cut, "{tag}: tight rtx1 must shift layers onto rtx0 (asym={asym_cut} > sym={sym_cut})");
+                for rank in 0..2 {
+                    let r = asym_exec.graph_reserves[rank];
+                    assert_eq!(
+                        (r.base_bytes, r.growth_headroom, r.bytes, r.source),
+                        (134 << 20, Some(8 << 20), 142 << 20, "working-set reserve"),
+                        "{tag}: asymmetric DualSparks cut={asym_cut} rtx{rank} must use cut-safe 142 MiB bound",
+                    );
+                }
+            }
+
+            // Explicit `GPU_GRAPH_RESERVE` overrides on SingleSparks and DualSparks preserve
+            // calibrated growth headroom (4 MiB on SingleSparks, 8 MiB on DualSparks), while
+            // invalid overrides / working-set extra keys fail closed with `Refusal::InvalidFact`.
+            {
+                fn spark_override_census(key: QwenGraphShapeKey, rank: usize)
+                    -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+                    let cut = (key == QwenGraphShapeKey::DualSparks).then_some(QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT);
+                    let ws = qwen4_moe_working_set_for_cut(key, rank, cut)
+                        .ok_or(GraphCensusError::Uncalibrated { key, rank })?;
+                    let spec = if key == QwenGraphShapeKey::SingleSparks { "256MiB" } else { "gpu0=256MiB,gpu1=300MiB" };
+                    graph_reserve::resolve_working_set(Some(spec), None, None, rank, ws)
+                        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+                }
+                fn spark_bad_override(key: QwenGraphShapeKey, rank: usize)
+                    -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+                    let ws = qwen4_moe_working_set(key, rank).ok_or(GraphCensusError::Uncalibrated { key, rank })?;
+                    graph_reserve::resolve_working_set(Some("banana"), None, None, rank, ws)
+                        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+                }
+                fn spark_extra_rejected(key: QwenGraphShapeKey, rank: usize)
+                    -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+                    let ws = qwen4_moe_working_set(key, rank).ok_or(GraphCensusError::Uncalibrated { key, rank })?;
+                    graph_reserve::resolve_working_set(None, Some("16MiB"), None, rank, ws)
+                        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+                }
+
+                let mut ss = text(1, 6, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+                ss.graphs = true;
+                let ss_rec = recipe(&model, &ss, sampled_budgets(&ss), &expert, &core)?
+                    .with_graph_census(spark_override_census);
+                let ss_sol = ss_rec.admit()?;
+                let ss_ex = ss_rec.execution(&ss_sol)?;
+                assert_eq!(
+                    (ss_ex.graph_reserves[0].base_bytes, ss_ex.graph_reserves[0].growth_headroom, ss_ex.graph_reserves[0].bytes),
+                    (252 << 20, Some(4 << 20), 256 << 20),
+                );
+
+                let mut ds = text(2, 6, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+                ds.graphs = true;
+                let ds_rec = recipe(&model, &ds, sampled_budgets(&ds), &expert, &core)?
+                    .with_graph_census(spark_override_census);
+                let ds_sol = ds_rec.admit()?;
+                let ds_ex = ds_rec.execution(&ds_sol)?;
+                assert_eq!(
+                    (
+                        ds_ex.graph_reserves[0].base_bytes,
+                        ds_ex.graph_reserves[0].growth_headroom,
+                        ds_ex.graph_reserves[0].bytes,
+                        ds_ex.graph_reserves[1].base_bytes,
+                        ds_ex.graph_reserves[1].growth_headroom,
+                        ds_ex.graph_reserves[1].bytes,
+                    ),
+                    (248 << 20, Some(8 << 20), 256 << 20, 292 << 20, Some(8 << 20), 300 << 20),
+                );
+
+                for bad_shape in [&ss, &ds] {
+                    for bad_fn in [spark_bad_override as GraphCensus, spark_extra_rejected as GraphCensus] {
+                        let err = recipe(&model, bad_shape, sampled_budgets(bad_shape), &expert, &core)?
+                            .with_graph_census(bad_fn)
+                            .admit()
+                            .unwrap_err();
+                        assert!(
+                            matches!(err.downcast_ref::<Refusal>(), Some(Refusal::InvalidFact(detail)) if !detail.contains("uncalibrated")),
+                            "invalid GPU_GRAPH_RESERVE must fail closed as InvalidFact, got {err:#}",
+                        );
+                    }
                 }
             }
             Ok(())
@@ -3645,16 +3902,27 @@ pub(crate) mod tests {
             assert_eq!(exec.graph_reserves[0].source, "golden graph-census trial cap");
             assert!(solved.pool_tokens < off.pool_tokens, "pre-KV graph charge ({cap} B) must shrink unpinned KV pool");
             pools.push((cap, solved.pool_tokens));
-            // Uncalibrated Spark shapes remain fail-closed.
+            // Trial cap preserves calibrated working sets and out-of-range fail-closed checks.
             for (key, rank) in [
+                (QwenGraphShapeKey::Single0Spark, 0),
                 (QwenGraphShapeKey::SingleSparks, 0),
+                (QwenGraphShapeKey::Dual0Spark, 0),
+                (QwenGraphShapeKey::Dual0Spark, 1),
                 (QwenGraphShapeKey::DualSparks, 0),
                 (QwenGraphShapeKey::DualSparks, 1),
             ] {
-                assert_eq!(qwen4_moe_working_set(key, rank), None);
+                assert!(qwen4_moe_working_set(key, rank).is_some(), "{key:?} rank {rank}");
+            }
+            for (bad_key, bad_rank) in [
+                (QwenGraphShapeKey::Single0Spark, 1),
+                (QwenGraphShapeKey::SingleSparks, 1),
+                (QwenGraphShapeKey::Dual0Spark, 2),
+                (QwenGraphShapeKey::DualSparks, 2),
+            ] {
+                assert_eq!(qwen4_moe_working_set(bad_key, bad_rank), None);
                 assert!(matches!(
-                    qwen4_moe_resolve_reserve(key, rank),
-                    Err(GraphCensusError::Uncalibrated { key: k, rank: r }) if k == key && r == rank
+                    qwen4_moe_resolve_reserve(bad_key, bad_rank),
+                    Err(GraphCensusError::Uncalibrated { key: k, rank: r }) if k == bad_key && r == bad_rank
                 ));
             }
         }
@@ -3761,18 +4029,20 @@ pub(crate) mod tests {
                 assert_eq!(exec.graph_reserves[rank].base_bytes, cap);
                 assert_eq!(exec.graph_reserves[rank].growth_headroom, None);
                 assert_eq!(exec.graph_reserves[rank].source, "golden graph-census trial cap");
-                // Trial cap preserves calibrated Dual0Spark table and never lifts Spark uncalibrated refusals.
+                // Trial cap preserves calibrated working sets across all shapes.
                 assert!(qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, rank).is_some());
+                assert!(qwen4_moe_working_set(QwenGraphShapeKey::DualSparks, rank).is_some());
             }
-            for (uncal_key, uncal_rank) in [
-                (QwenGraphShapeKey::SingleSparks, 0),
-                (QwenGraphShapeKey::DualSparks, 0),
-                (QwenGraphShapeKey::DualSparks, 1),
+            for (bad_key, bad_rank) in [
+                (QwenGraphShapeKey::Single0Spark, 1),
+                (QwenGraphShapeKey::SingleSparks, 1),
+                (QwenGraphShapeKey::Dual0Spark, 2),
+                (QwenGraphShapeKey::DualSparks, 2),
             ] {
-                assert_eq!(qwen4_moe_working_set(uncal_key, uncal_rank), None);
+                assert_eq!(qwen4_moe_working_set(bad_key, bad_rank), None);
                 assert_eq!(
-                    qwen4_moe_resolve_reserve(uncal_key, uncal_rank),
-                    Err(GraphCensusError::Uncalibrated { key: uncal_key, rank: uncal_rank }),
+                    qwen4_moe_resolve_reserve(bad_key, bad_rank),
+                    Err(GraphCensusError::Uncalibrated { key: bad_key, rank: bad_rank }),
                 );
             }
             assert!(solved.pool_tokens < off.pool_tokens, "pre-KV Dual0Spark graph charge ({cap} B/rank) must shrink unpinned KV pool");
@@ -3845,25 +4115,37 @@ pub(crate) mod tests {
 
             let mut on = base.clone();
             on.graphs = true;
-            // Without explicit golden trial cap, SingleSparks and DualSparks MUST still fail closed
-            // as uncalibrated (T1) on both live admit() and offline forecast().
-            for (path, result) in [
-                ("admit", recipe(&model, &on, budgets.clone(), &expert, &core)?.admit()),
-                ("forecast", recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)),
-            ] {
-                let err = result.unwrap_err();
-                assert!(
-                    matches!(
-                        err.downcast_ref::<Refusal>(),
-                        Some(Refusal::Unqualified { family: "qwen4_moe", reason }) if reason.contains("uncalibrated (T1)")
-                    ),
-                    "{label} {path}: expected uncalibrated refusal, got {err:#}"
+            // Without explicit golden trial cap, ordinary SingleSparks and DualSparks admit()
+            // and forecast() admit their calibrated SM120 working-set reserves (138 MiB on
+            // SingleSparks; cut-safe 142/142 MiB on unpinned balanced DualSparks) with zero
+            // Spark graph charge.
+            cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+                let expected_hard = if rtx == 1 { 138u64 << 20 } else { 142u64 << 20 };
+                let cal_admit_rec = recipe(&model, &on, budgets.clone(), &expert, &core)?;
+                let cal_admit_sol = cal_admit_rec.admit().with_context(|| format!("{label} calibrated admit"))?;
+                let cal_admit_exec = cal_admit_rec.execution(&cal_admit_sol)?;
+                assert_eq!(
+                    cal_admit_exec.graph_reserves.iter().map(|r| r.bytes).collect::<Vec<_>>(),
+                    vec![expected_hard; rtx],
+                    "{label} calibrated admit",
                 );
-            }
+                let cal_plan_sol = recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)
+                    .with_context(|| format!("{label} calibrated forecast"))?;
+                let cal_plan_owners: Vec<_> = cal_plan_sol.facts.allowances.iter()
+                    .filter(|owner| graph_reserve::is_source(&owner.source))
+                    .collect();
+                assert_eq!(cal_plan_owners.len(), rtx, "{label} calibrated forecast zero Spark charge");
+                for rank in 0..rtx {
+                    assert!(cal_plan_owners.iter().any(|owner|
+                        owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"))
+                            && owner.bytes == expected_hard), "{label} forecast rtx{rank}");
+                }
+                Ok(())
+            })?;
 
-            // Valid <= 4 GiB/rank golden-only trial cap admits on live samples, charges each
-            // coordinator rank ONCE pre-KV Warmup->Growth, charges ZERO graph reserve on Spark
-            // ranks, and shrinks unpinned KV pool monotonically.
+            // Valid <= 4 GiB/rank golden-only trial cap overrides the reserve on live samples,
+            // charges each coordinator rank ONCE pre-KV Warmup->Growth, charges ZERO graph
+            // reserve on Spark ranks, and shrinks unpinned KV pool monotonically.
             let mut pools = Vec::new();
             for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
                 let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
@@ -3903,13 +4185,9 @@ pub(crate) mod tests {
                     assert_eq!(exec.graph_reserves[rank].base_bytes, cap, "{label}");
                     assert_eq!(exec.graph_reserves[rank].growth_headroom, None, "{label}");
                     assert_eq!(exec.graph_reserves[rank].source, "golden graph-census trial cap", "{label}");
-                    // Spark working sets remain uncalibrated (None) until physical hardware censuses land.
-                    assert_eq!(qwen4_moe_working_set(key, rank), None, "{label} rank {rank}");
-                    assert_eq!(
-                        qwen4_moe_resolve_reserve(key, rank),
-                        Err(GraphCensusError::Uncalibrated { key, rank }),
-                        "{label} rank {rank}",
-                    );
+                    // Trial cap preserves calibrated Spark working sets without mutating them.
+                    assert!(qwen4_moe_working_set(key, rank).is_some(), "{label} rank {rank}");
+                    assert!(qwen4_moe_resolve_reserve(key, rank).is_ok(), "{label} rank {rank}");
                 }
                 assert!(solved.pool_tokens < off.pool_tokens, "{label}: pre-KV graph charge ({cap} B/rank) must shrink unpinned KV pool");
                 pools.push((cap, solved.pool_tokens));

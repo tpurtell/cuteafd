@@ -108,62 +108,95 @@ fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
         ExampleGraphFamily::Calibrated(GraphFamily::Qwen4)
     ));
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
-        // Single0Spark rank 0 is calibrated from qwen324-census-run1 and stays strictly
-        // distinct from FlashNext's 48-layer EXL3 working set.
-        let moe_ws = qwen4_moe_working_set(QwenGraphShapeKey::Single0Spark, 0).expect("Single0Spark rank 0");
-        assert_ne!(moe_ws, qwen_working_set(QwenGraphShapeKey::Single0Spark, 0).unwrap());
-        let moe = qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0).unwrap();
-        let flash = qwen_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0).unwrap();
-        assert_eq!((moe.base_bytes, moe.growth_headroom, moe.bytes, moe.source),
-            (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"));
-        assert_ne!(moe.bytes, flash.bytes);
-
-        // Dual0Spark ranks 0 and 1 return the exact #6820 per-rank measurements on the
-        // measured 12/28 cut and the cut-safe cross-census upper bound (134/8/142 MiB)
-        // when cut is omitted or differs, staying strictly distinct from FlashNext.
-        for (rank, expected_soft, expected_headroom, expected_hard) in [
-            (0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
-            (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20),
-        ] {
-            let cut12_ws = crate::serving_capacity::qwen_graphs::qwen4_moe_working_set_for_cut(
-                QwenGraphShapeKey::Dual0Spark,
-                rank,
-                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT),
-            )
-            .expect("Dual0Spark cut=12 rank calibrated");
-            assert_ne!(cut12_ws, qwen_working_set(QwenGraphShapeKey::Dual0Spark, rank).unwrap());
-            let cut12_moe = crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
-                QwenGraphShapeKey::Dual0Spark,
-                rank,
-                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT),
-            )
-            .unwrap();
-            let dual_flash = qwen_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
+        // Single0Spark (#324 PR1) and SingleSparks (#6862) rank 0 resolve their calibrated
+        // SM120 working sets (134/4/138 MiB), strictly distinct from FlashNext (126/8/134 MiB).
+        for key in [QwenGraphShapeKey::Single0Spark, QwenGraphShapeKey::SingleSparks] {
+            let moe_ws = qwen4_moe_working_set(key, 0).expect("single rank 0 calibrated");
+            assert_ne!(moe_ws, qwen_working_set(key, 0).unwrap(), "{key:?}");
+            let moe = qwen4_moe_resolve_reserve(key, 0).unwrap();
+            let flash = qwen_resolve_reserve(key, 0).unwrap();
             assert_eq!(
-                (cut12_moe.base_bytes, cut12_moe.growth_headroom, cut12_moe.bytes, cut12_moe.source),
-                (expected_soft, Some(expected_headroom), expected_hard, "working-set reserve"),
+                (moe.base_bytes, moe.growth_headroom, moe.bytes, moe.source),
+                (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"),
+                "{key:?}",
             );
-            assert_ne!(cut12_moe.bytes, dual_flash.bytes);
-
-            let safe_ws = qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, rank)
-                .expect("Dual0Spark cut-safe bound calibrated");
-            assert_ne!(safe_ws, qwen_working_set(QwenGraphShapeKey::Dual0Spark, rank).unwrap());
-            let safe_moe = qwen4_moe_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
-            assert_eq!(
-                (safe_moe.base_bytes, safe_moe.growth_headroom, safe_moe.bytes, safe_moe.source),
-                (134 << 20, Some(8 << 20), 142 << 20, "working-set reserve"),
-            );
-            assert_ne!(safe_moe.bytes, dual_flash.bytes);
+            assert_ne!(moe.bytes, flash.bytes, "{key:?}");
         }
 
-        // Uncalibrated Spark shapes (SingleSparks, DualSparks) and out-of-range
-        // ranks continue failing closed without borrowing FlashNext or 0-Spark calibrations.
+        // Dual0Spark (#6820) and DualSparks (#6862) ranks 0 and 1 return their exact per-rank
+        // measurements on the measured 12/28 cut and the cut-safe cross-census upper bound
+        // (134/8/142 MiB) when cut is omitted or differs, staying strictly distinct from FlashNext.
+        for (key, measured_cut, expected_per_rank) in [
+            (
+                QwenGraphShapeKey::Dual0Spark,
+                crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                [(104u64 << 20, 4u64 << 20, 108u64 << 20), (122u64 << 20, 8u64 << 20, 130u64 << 20)],
+            ),
+            (
+                QwenGraphShapeKey::DualSparks,
+                crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
+                [(106u64 << 20, 8u64 << 20, 114u64 << 20), (122u64 << 20, 8u64 << 20, 130u64 << 20)],
+            ),
+        ] {
+            for (rank, (expected_soft, expected_headroom, expected_hard)) in expected_per_rank.into_iter().enumerate() {
+                let cut12_ws = crate::serving_capacity::qwen_graphs::qwen4_moe_working_set_for_cut(
+                    key,
+                    rank,
+                    Some(measured_cut),
+                )
+                .expect("dual cut=12 rank calibrated");
+                assert_ne!(cut12_ws, qwen_working_set(key, rank).unwrap(), "{key:?} rank {rank}");
+                let cut12_moe = crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+                    key,
+                    rank,
+                    Some(measured_cut),
+                )
+                .unwrap();
+                let dual_flash = qwen_resolve_reserve(key, rank).unwrap();
+                assert_eq!(
+                    (cut12_moe.base_bytes, cut12_moe.growth_headroom, cut12_moe.bytes, cut12_moe.source),
+                    (expected_soft, Some(expected_headroom), expected_hard, "working-set reserve"),
+                    "{key:?} rank {rank}",
+                );
+                assert_ne!(cut12_moe.bytes, dual_flash.bytes, "{key:?} rank {rank}");
+
+                let safe_ws = qwen4_moe_working_set(key, rank)
+                    .expect("dual cut-safe bound calibrated");
+                assert_ne!(safe_ws, qwen_working_set(key, rank).unwrap(), "{key:?} rank {rank}");
+                let safe_moe = qwen4_moe_resolve_reserve(key, rank).unwrap();
+                assert_eq!(
+                    (safe_moe.base_bytes, safe_moe.growth_headroom, safe_moe.bytes, safe_moe.source),
+                    (134 << 20, Some(8 << 20), 142 << 20, "working-set reserve"),
+                    "{key:?} rank {rank}",
+                );
+                assert_ne!(safe_moe.bytes, dual_flash.bytes, "{key:?} rank {rank}");
+            }
+        }
+        // DualSparks rank 0 (#6862: 106/8/114 MiB) stays distinct from Dual0Spark rank 0 (#6820: 104/4/108 MiB).
+        assert_ne!(
+            crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+                QwenGraphShapeKey::DualSparks,
+                0,
+                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT),
+            )
+            .unwrap()
+            .bytes,
+            crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+                QwenGraphShapeKey::Dual0Spark,
+                0,
+                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT),
+            )
+            .unwrap()
+            .bytes,
+        );
+
+        // Out-of-range coordinator ranks across all four shapes fail closed without
+        // borrowing FlashNext or valid-rank calibrations.
         for (key, rank) in [
             (QwenGraphShapeKey::Single0Spark, 1),
+            (QwenGraphShapeKey::SingleSparks, 1),
             (QwenGraphShapeKey::Dual0Spark, 2),
-            (QwenGraphShapeKey::SingleSparks, 0),
-            (QwenGraphShapeKey::DualSparks, 0),
-            (QwenGraphShapeKey::DualSparks, 1),
+            (QwenGraphShapeKey::DualSparks, 2),
         ] {
             assert!(qwen4_moe_working_set(key, rank).is_none(), "{key:?} rank {rank}");
             assert_eq!(
@@ -388,6 +421,7 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 for sparks in [false, true] {
                     let key = crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::resolve(ranks, sparks);
                     assert!(crate::serving_capacity::qwen_graphs::qwen_resolve_reserve(key, rank).unwrap().bytes > 0);
+                    assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve(key, rank).unwrap().bytes > 0);
                 }
                 // Qwen 3.5: traced variant, other checkpoints/KV, two-rank layouts.
                 let suffix = if ranks == 2 { format!("-layers-rtx2-rank{rank}") } else { String::new() };

@@ -362,38 +362,68 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         assert!(!dual_report.executable(), "Planned qwen4_moe must never be release-executable yet");
     }
 
-    // 5. Uncalibrated SingleSparks with decode_graphs=true must fail closed even with a Spark-attached ProgramKit,
-    //    while decode_graphs=false solves cleanly on the same Spark-attached ProgramKit.
+    // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a
+    //    Spark-attached ProgramKit for both decode_graphs=true and decode_graphs=false
+    //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON),
+    //    while preserving the unrelated qwen4moe:fp8 Spark-recipe refusal
+    //    (`placement_supported=false`) and Planned status (`executable=false`).
     let spark_kit_dir = tempfile::tempdir().unwrap();
     let (spark_manifest_path, _spark_lib_path) = build_union_program_kit(spark_kit_dir.path(), true).unwrap();
-    let mut single_sparks_opts = make_options(1, true, Some(spark_manifest_path.clone()), MediaMode::Off);
-    single_sparks_opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
-    single_sparks_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
-    single_sparks_opts.layout.as_mut().unwrap().prefill_rows = 2048;
-    let sparks_uncal = input.plan(&single_sparks_opts).unwrap();
-    assert!(!sparks_uncal.fits && !sparks_uncal.placement_supported);
-    assert!(!sparks_uncal.native_serving_admitted && !sparks_uncal.wip_launchable() && !sparks_uncal.executable());
-    assert!(
-        sparks_uncal.hints.iter().any(|h| h.what.contains("decode-graph working set is uncalibrated")),
-        "SingleSparks decode_graphs=true should refuse specifically for uncalibrated graphs: {:?}",
-        sparks_uncal.hints
-    );
-    let mut single_sparks_nograph = make_options(1, false, Some(spark_manifest_path), MediaMode::Off);
-    single_sparks_nograph.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
-    single_sparks_nograph.layout.as_mut().unwrap().spark_bytes = 128 << 30;
-    single_sparks_nograph.layout.as_mut().unwrap().prefill_rows = 2048;
-    let sparks_ok = input.plan(&single_sparks_nograph).unwrap();
-    assert!(
-        sparks_ok.native_serving_admitted,
-        "SingleSparks decode_graphs=false should solve QwenMoe placement cleanly: {:?}",
-        sparks_ok.hints
-    );
-    assert!(
-        !sparks_ok.hints.iter().any(|h| h.what.contains("Qwen4 MoE placement refused") || h.what.contains("decode-graph working set is uncalibrated")),
-        "SingleSparks decode_graphs=false must not hit QwenMoe placement or graph refusal: {:?}",
-        sparks_ok.hints
-    );
-    assert!(!sparks_ok.executable());
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+        for (label, rtx_gpus, expected_rtx_graph_bytes) in [
+            ("SingleSparks", 1usize, 138u64 << 20),
+            ("DualSparks", 2usize, 142u64 << 20),
+        ] {
+            for decode_graphs in [true, false] {
+                let mut opts = make_options(rtx_gpus, decode_graphs, Some(spark_manifest_path.clone()), MediaMode::Off);
+                opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+                opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+                opts.layout.as_mut().unwrap().prefill_rows = 2048;
+                let report = input.plan(&opts).unwrap();
+                assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{label} graphs={decode_graphs}");
+                assert!(
+                    report.native_serving_admitted,
+                    "{label} decode_graphs={decode_graphs} should solve QwenMoe placement cleanly: {:?}",
+                    report.hints,
+                );
+                assert!(
+                    !report.hints.iter().any(|h| {
+                        h.what.contains("Qwen4 MoE placement refused")
+                            || h.what.contains("decode-graph working set is uncalibrated")
+                    }),
+                    "{label} decode_graphs={decode_graphs} must not hit QwenMoe placement or graph refusal: {:?}",
+                    report.hints,
+                );
+                // Preserve the unrelated qwen4moe:fp8 Spark-recipe refusal (not weakened by graph calibration).
+                assert!(!report.placement_supported, "{label} graphs={decode_graphs} preserves qwen4moe:fp8 Spark-recipe refusal");
+                assert!(!report.wip_launchable() && !report.executable(), "{label} graphs={decode_graphs}");
+                let layout = report.memory_layout.as_ref().expect("solved Spark memory layout");
+                for device in &layout.devices {
+                    let graph_items: Vec<_> = device
+                        .items
+                        .iter()
+                        .filter(|item| item.group.starts_with("graph reserve: "))
+                        .collect();
+                    if device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && decode_graphs {
+                        assert_eq!(graph_items.len(), 1, "{label} rtx{} graphs=true: {graph_items:?}", device.index);
+                        assert_eq!(
+                            graph_items[0].group,
+                            format!("graph reserve: qwen4moe.graphs.rtx{}", device.index),
+                            "{label}",
+                        );
+                        assert_eq!(graph_items[0].bytes, expected_rtx_graph_bytes, "{label} rtx{}", device.index);
+                    } else {
+                        assert!(
+                            graph_items.is_empty(),
+                            "{label} {:?}{} graphs={decode_graphs} must carry zero graph reserve: {graph_items:?}",
+                            device.kind,
+                            device.index,
+                        );
+                    }
+                }
+            }
+        }
+    });
 
     // 6. Unqualified bundled vision must fail closed even on calibrated Single0Spark.
     let vision = input
