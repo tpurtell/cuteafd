@@ -17,8 +17,11 @@ int32_t cuteafd_peer_copy_rows_async(void* destination,const void* source,
     uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,void* stream);
 // Zero-waste bucketed-graph variants: launched at the bucket's `rows`, each
 // replay touches only the first `min(rows, *live_rows_ptr)` rows. The header is a
-// 4-byte aligned device u32 that outlives every replay. A null `live_rows_ptr`
-// copies every row (cuteafd_peer_copy_rows_async); zeroing requires the header.
+// 4-byte aligned device u32 that outlives every replay, under the shared live
+// ordering contract (cuteafd_decode_step.h): written and ordered before the
+// launch and unchanged until the op completes, since each CTA reads it on its own.
+// A null `live_rows_ptr` copies every row (cuteafd_peer_copy_rows_async); zeroing
+// requires the header.
 int32_t cuteafd_peer_copy_rows_live_async(void* destination,const void* source,
     uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,
     const uint32_t* live_rows_ptr,void* stream);
