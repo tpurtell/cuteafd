@@ -41,7 +41,7 @@ impl<'a> GlmEngine<'a> {
     /// `index > 0`, Rank 0 has already queued `ffn[index - 1]` push.
     #[allow(clippy::too_many_arguments)]
     fn local_stage_rank1_attention(&self, index: usize, previous: Previous, w1: &Workspace<'_>,
-        ranked: &[StepTables; 2], actual_rows: usize, graph_rows: usize,
+        ranked: &RankedTables<'_>, actual_rows: usize, graph_rows: usize,
         header1: Option<*const u32>) -> Result<()> {
         let tables1 = &ranked[1];
         let layer1 = self.local_rank_layer(1, index)?;
@@ -111,7 +111,7 @@ impl<'a> GlmEngine<'a> {
     ///   exact `actual_rows`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_layers_local(&self, w: &Workspace<'_>, w1: Option<&Workspace<'_>>,
-        ranked: &[StepTables; 2], actual_rows: usize, bucket_rows: usize, bucketed: bool,
+        ranked: &RankedTables<'_>, actual_rows: usize, bucket_rows: usize, bucketed: bool,
         experts: &mut Option<(&mut SparkLink<'_>, &tokio::runtime::Runtime)>,
         gather: bool, head: bool) -> Result<()> {
         let tables = &ranked[0];

@@ -578,25 +578,57 @@ impl<'a> GlmEngine<'a> {
 /// GPU's scratch row. Decode: each row's compact half table (its own pages' local indices,
 /// padded with the scratch page) and its shard's row count (0 for padded rows). Prefill:
 /// the staging view's identity table, logical slots.
-fn rank_tables(tables: &StepTables, rank: usize, pages: usize) -> Result<StepTables> {
-    let local_count = pages / 2;
-    let scratch = (local_count * PAGE_ROWS) as i64;
-    let mut out = StepTables { segments: tables.segments.clone(), decode: tables.decode, spec: tables.spec, positions: tables.positions.clone(), slots: Vec::new(),
-        page_table: Vec::new(), table_width: tables.table_width, table_stride: tables.table_stride,
-        cache_lengths: tables.cache_lengths.clone(), lengths: tables.lengths.clone(),
-        exchange_rows: tables.exchange_rows };
-    if !tables.decode {
-        out.slots = tables.positions.clone();
-        out.page_table = (0..tables.table_width as i32).collect();
-        return Ok(out);
+///
+/// When `bucket` is `Some(target)`, pre-sizes all output buffers to `target` rows and
+/// appends rows `live..target` directly under the AUDIT A8c local-scratch sentinel contract
+/// (`positions = 0`, `slots = (pages / 2) * PAGE_ROWS`, `cache_lengths = 0`, `lengths = 0`,
+/// `page_table = pages / 2`, `exchange_rows = live`) without cloning an intermediate table.
+pub(super) fn rank_tables_bucketed(
+    tables: &StepTables,
+    rank: usize,
+    pages: usize,
+    bucket: Option<usize>,
+) -> Result<StepTables> {
+    if let Some(target) = bucket {
+        tables.validate_bucket_padding(target)?;
+        let _ = i32::try_from(pages).context("GLM scratch page index overflow")?;
     }
+    let local_count = pages / 2;
+    let local_scratch = i32::try_from(local_count).context("GLM scratch page index overflow")?;
+    let scratch = i64::from(local_scratch) * PAGE_ROWS as i64;
+    if !tables.decode {
+        return Ok(StepTables {
+            segments: tables.segments.clone(),
+            decode: false,
+            spec: tables.spec,
+            positions: tables.positions.clone(),
+            slots: tables.positions.clone(),
+            page_table: (0..tables.table_width as i32).collect(),
+            table_width: tables.table_width,
+            table_stride: tables.table_stride,
+            cache_lengths: tables.cache_lengths.clone(),
+            lengths: tables.lengths.clone(),
+            exchange_rows: tables.exchange_rows,
+        });
+    }
+    let live = tables.positions.len();
+    let target = bucket.unwrap_or(live);
     let half = tables.table_stride.div_ceil(2);
     let pool_slots = (pages * PAGE_ROWS) as i64;
-    for row in 0..tables.positions.len() {
+    let mut positions = Vec::with_capacity(target);
+    positions.extend_from_slice(&tables.positions);
+    positions.resize(target, 0);
+    let mut slots = Vec::with_capacity(target);
+    let mut cache_lengths = Vec::with_capacity(target);
+    let mut lengths = Vec::with_capacity(target);
+    lengths.extend_from_slice(&tables.lengths);
+    lengths.resize(target, 0);
+    let mut page_table = Vec::with_capacity(target * half);
+    for row in 0..live {
         let slot = tables.slots[row];
         let padded = slot >= pool_slots;
         let position = tables.positions[row] as usize;
-        out.slots.push(if !padded && page_owner(position / PAGE_ROWS) == rank {
+        slots.push(if !padded && page_owner(position / PAGE_ROWS) == rank {
             ensure!((slot / PAGE_ROWS as i64) as usize % 2 == rank, "row {row}: slot {slot} on the wrong GPU");
             (slot / PAGE_ROWS as i64 >> 1) * PAGE_ROWS as i64 + slot % PAGE_ROWS as i64
         } else { scratch });
@@ -606,13 +638,32 @@ fn rank_tables(tables: &StepTables, rank: usize, pages: usize) -> Result<StepTab
             let ids: Vec<u32> = tables.page_table[row * tables.table_stride..][..used].iter().map(|&p| p as u32).collect();
             local_pages(&ids, rank)?
         };
-        out.page_table.extend(local.iter().map(|&p| p as i32));
-        out.page_table.extend(std::iter::repeat_n(local_count as i32, half - local.len()));
-        out.cache_lengths[row] = if padded { 0 } else { shard_rows(cached, PAGE_ROWS, rank) as i32 };
+        page_table.extend(local.iter().map(|&p| p as i32));
+        page_table.extend(std::iter::repeat_n(local_scratch, half - local.len()));
+        cache_lengths.push(if padded { 0 } else { shard_rows(cached, PAGE_ROWS, rank) as i32 });
     }
-    out.table_width = tables.table_width.div_ceil(2);
-    out.table_stride = half;
-    Ok(out)
+    if target > live {
+        slots.resize(target, scratch);
+        cache_lengths.resize(target, 0);
+        page_table.resize(target * half, local_scratch);
+    }
+    Ok(StepTables {
+        segments: tables.segments.clone(),
+        decode: true,
+        spec: tables.spec,
+        positions,
+        slots,
+        page_table,
+        table_width: tables.table_width.div_ceil(2),
+        table_stride: half,
+        cache_lengths,
+        lengths,
+        exchange_rows: tables.exchange_rows,
+    })
+}
+
+fn rank_tables(tables: &StepTables, rank: usize, pages: usize) -> Result<StepTables> {
+    rank_tables_bucketed(tables, rank, pages, None)
 }
 
 /// The commit blocks of rows `[start, start + rows)` on `rank`'s pages, staging -> pool: the
@@ -629,11 +680,6 @@ fn commit_blocks(records: &[usize], rank: usize, start: usize, rows: usize, page
         }).collect();
     let blocks = commit_blocks(rank, pages, &planes, limit)?;
     Ok((blocks.table, blocks.counts[0]))
-}
-
-#[cfg(test)]
-pub(super) fn rank_tables_for_test(tables: &StepTables, rank: usize, pages: usize) -> Result<StepTables> {
-    rank_tables(tables, rank, pages)
 }
 
 #[cfg(test)]

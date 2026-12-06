@@ -33,7 +33,7 @@ use cuteafd_loader::serving_capacity::glm_graphs::{GlmGraphKey as GraphKey, GlmG
 use std::ffi::c_void;
 use crate::shared::experts::rtx::{pair::Pair, ExpertInput, Routes, ExchangeDtype, RtxExpertLayer};
 use crate::shared::decode_graph::{
-    BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold,
+    BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
     check_bucket_thresholds, resolve_decode_graph_buckets, resolve_live_program,
     zero_waste_row_bucket, zero_waste_row_buckets,
 };
@@ -155,15 +155,8 @@ struct StepTables {
 }
 
 impl StepTables {
-    /// Clones an unpacked decode step's host tables and pads rows `live..bucket`
-    /// under the AUDIT A8c scratch-page pad contract:
-    /// - `positions`: `0` (valid non-negative RoPE/SSMax index; `context::rank_tables` casts `as usize`)
-    /// - `slots`: `pool_pages * PAGE_ROWS` (the pool-tail scratch page, NEVER `-1`, so `context::rank_tables`
-    ///   detects `padded = slot >= pool_slots` and maps each padded row to that rank's local scratch page)
-    /// - `page_table`: filled with `pool_pages` across `table_stride` columns
-    /// - `cache_lengths` and `lengths`: `0`
-    /// - `exchange_rows`: unchanged (`live`), so expert-usage telemetry and diagnostics see real rows only.
-    fn padded_to(&self, pool_pages: usize, bucket: usize) -> Result<Self> {
+    /// Validates that `self` is an unpacked dense decode step that can be padded to `bucket` rows.
+    fn validate_bucket_padding(&self, bucket: usize) -> Result<()> {
         let live = self.positions.len();
         ensure!(
             self.decode && self.segments.is_empty(),
@@ -181,26 +174,52 @@ impl StepTables {
             bucket >= live,
             "GLM decode bucket {bucket} is narrower than {live} live rows"
         );
-        let mut out = self.clone();
-        if bucket == live {
-            return Ok(out);
-        }
-        let extra = bucket - live;
+        Ok(())
+    }
+
+    /// Builds a decode step's host tables pre-sized to `bucket` rows (one allocation per vector,
+    /// zero reallocation), copying rows `0..live` once and appending rows `live..bucket` under the
+    /// AUDIT A8c scratch-page pad contract:
+    /// - `positions`: `0` (valid non-negative RoPE/SSMax index; `context::rank_tables` casts `as usize`)
+    /// - `slots`: `pool_pages * PAGE_ROWS` (the pool-tail scratch page, NEVER `-1`)
+    /// - `page_table`: filled with `pool_pages` across `table_stride` columns
+    /// - `cache_lengths` and `lengths`: `0`
+    /// - `exchange_rows`: unchanged (`live`), so expert-usage telemetry and diagnostics see real rows only.
+    fn build_padded(&self, pool_pages: usize, bucket: usize) -> Result<Self> {
+        self.validate_bucket_padding(bucket)?;
         let scratch = i32::try_from(pool_pages).context("GLM scratch page index overflow")?;
         let scratch_slot = i64::from(scratch) * PAGE_ROWS as i64;
-        out.positions.reserve(extra);
-        out.slots.reserve(extra);
-        out.cache_lengths.reserve(extra);
-        out.lengths.reserve(extra);
-        out.page_table.reserve(extra * self.table_stride);
-        for _ in live..bucket {
-            out.positions.push(0);
-            out.slots.push(scratch_slot);
-            out.cache_lengths.push(0);
-            out.lengths.push(0);
-            out.page_table.extend(std::iter::repeat_n(scratch, self.table_stride));
-        }
-        Ok(out)
+        let mut positions = Vec::with_capacity(bucket);
+        positions.extend_from_slice(&self.positions);
+        positions.resize(bucket, 0);
+        let mut slots = Vec::with_capacity(bucket);
+        slots.extend_from_slice(&self.slots);
+        slots.resize(bucket, scratch_slot);
+        let mut cache_lengths = Vec::with_capacity(bucket);
+        cache_lengths.extend_from_slice(&self.cache_lengths);
+        cache_lengths.resize(bucket, 0);
+        let mut lengths = Vec::with_capacity(bucket);
+        lengths.extend_from_slice(&self.lengths);
+        lengths.resize(bucket, 0);
+        let table_len = bucket
+            .checked_mul(self.table_stride)
+            .context("GLM padded page table length overflow")?;
+        let mut page_table = Vec::with_capacity(table_len);
+        page_table.extend_from_slice(&self.page_table);
+        page_table.resize(table_len, scratch);
+        Ok(Self {
+            segments: Vec::new(),
+            decode: true,
+            spec: self.spec,
+            positions,
+            slots,
+            page_table,
+            table_width: self.table_width,
+            table_stride: self.table_stride,
+            cache_lengths,
+            lengths,
+            exchange_rows: self.exchange_rows,
+        })
     }
 
     #[cfg(test)]
@@ -213,6 +232,52 @@ impl StepTables {
             self.lengths.push(1);
             self.page_table.extend(std::iter::repeat_n(scratch, self.table_width));
         }
+    }
+}
+
+/// Per-rank tables for a step: shared zero-copy (or one pre-sized padded allocation)
+/// under 1x/heads, or per-GPU sharded tables under context split.
+enum RankedTables<'t> {
+    Shared(std::borrow::Cow<'t, StepTables>),
+    Split([StepTables; 2]),
+}
+
+impl std::ops::Index<usize> for RankedTables<'_> {
+    type Output = StepTables;
+    fn index(&self, rank: usize) -> &StepTables {
+        match self {
+            Self::Shared(tables) => tables.as_ref(),
+            Self::Split(ranks) => &ranks[rank],
+        }
+    }
+}
+
+/// Builds the rank-specific tables for `tables`, optionally padding decode rows to `bucket`
+/// directly into the final per-rank allocations (zero intermediate full page-table clone or
+/// reallocation). When `bucket` is `None` or equals `tables.positions.len()`, non-context
+/// steps borrow `tables` zero-copy and context steps keep exact-row layout byte-identically.
+fn build_rank_tables<'t>(
+    tables: &'t StepTables,
+    context_split: bool,
+    pool_pages: usize,
+    bucket: Option<usize>,
+) -> Result<RankedTables<'t>> {
+    if context_split {
+        Ok(RankedTables::Split([
+            context::rank_tables_bucketed(tables, 0, pool_pages, bucket)?,
+            context::rank_tables_bucketed(tables, 1, pool_pages, bucket)?,
+        ]))
+    } else if let Some(target) = bucket {
+        tables.validate_bucket_padding(target)?;
+        if target == tables.positions.len() {
+            Ok(RankedTables::Shared(std::borrow::Cow::Borrowed(tables)))
+        } else {
+            Ok(RankedTables::Shared(std::borrow::Cow::Owned(
+                tables.build_padded(pool_pages, target)?,
+            )))
+        }
+    } else {
+        Ok(RankedTables::Shared(std::borrow::Cow::Borrowed(tables)))
     }
 }
 
@@ -1241,7 +1306,12 @@ impl<'a> GlmEngine<'a> {
         };
         let core_reqs = self.core_programs.iter().flatten()
             .map(|core| core.live_decode_requirements());
-        evaluate_glm_live_decode_requirements(&caps, &specs, |name| self.programs.spec(name).is_ok(), core_reqs)
+        evaluate_glm_live_decode_requirements(
+            &caps,
+            &specs,
+            |name| probe_glm_live_program(self.programs, name),
+            core_reqs,
+        )
     }
 
     /// Launches `name` on rank `rank`'s stream. When `active_live_rows(rank)` is non-null
@@ -1942,13 +2012,11 @@ impl<'a> GlmEngine<'a> {
             && !self.tp2.as_ref().is_some_and(|pair| pair.checking());
         let bucketed = graphed && self.decode_buckets_active();
         let bucket = if bucketed { zero_waste_row_bucket(t, w.rows) } else { t };
-        let padded_tables = if bucketed && bucket > t {
-            Some(tables.padded_to(self.pages, bucket)?)
-        } else {
-            None
-        };
-        let step_tables_src = padded_tables.as_ref().unwrap_or(tables);
-        let ranked = self.step_tables(&[(w, w1, step_tables_src)], &[placement_pages(step_tables_src)])?;
+        let ranked = self.step_tables(
+            &[(w, w1, tables)],
+            &[placement_pages(tables)],
+            bucketed.then_some(bucket),
+        )?;
         if bucketed {
             let header = DecodeStepHeader::new(t, bucket, tables.spec)?;
             let header0 = w.step_header.as_ref().context("rank 0 decode step header")?;
@@ -2175,7 +2243,7 @@ impl<'a> GlmEngine<'a> {
     /// post-attention norm. Both ranks queue this front before either queues FFN work.
     #[allow(clippy::too_many_arguments)]
     fn peer_attention(&self, index: usize, lane: usize, w1: &Workspace<'_>, rows: Scalar, cap: &str,
-        tables: &[StepTables; 2], bytes: usize) -> Result<()> {
+        tables: &RankedTables<'_>, bytes: usize) -> Result<()> {
         let peer = self.peer()?;
         let (layer, exchange) = (&peer.layers[index], self.exchange()?);
         if index == 0 {
@@ -2708,9 +2776,7 @@ impl<'a> GlmEngine<'a> {
         let pages = lanes.iter().map(placement_pages).collect::<Vec<_>>();
         let mut ranked = Vec::with_capacity(lanes.len());
         for tables in lanes {
-            ranked.push(if self.context.is_some() {
-                [self.rank_tables(tables, 0)?, self.rank_tables(tables, 1)?]
-            } else { [tables.clone(), tables.clone()] });
+            ranked.push(build_rank_tables(tables, self.context.is_some(), self.pages, None)?);
         }
         *self.context_units.borrow_mut() = vec![[context::ContextUnit::default(); 2]; lanes.len()];
         let owned_hops = self.layer_execution.as_ref().map(|_| self.validate_owned_units()).transpose()?;
@@ -2921,7 +2987,7 @@ impl<'a> GlmEngine<'a> {
     /// picks the prefill lane's commit blocks).
     #[allow(clippy::too_many_arguments)]
     fn attention_unit(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, rows: Scalar,
-        cap: &str, ranked: &[StepTables; 2], lane: usize) -> Result<()> {
+        cap: &str, ranked: &RankedTables<'_>, lane: usize) -> Result<()> {
         let tables = &ranked[rank];
         if !tables.segments.is_empty() {
             for (segment, original) in &tables.segments {
@@ -2992,30 +3058,31 @@ impl<'a> GlmEngine<'a> {
 
     /// Uploads a step's tables (one per prefill lane, or the decode step) to rank 0's and
     /// rank 1's workspaces, in order on each rank's stream behind the work still reading the
-    /// previous tables (no host wait), and returns each lane's per-rank tables: identical
-    /// under heads, each GPU's own under context ([`Self::rank_tables`]).
-    fn step_tables(&self, units: &[(&Workspace<'_>, Option<&Workspace<'_>>, &StepTables)], pages: &[Vec<u32>])
-        -> Result<Vec<[StepTables; 2]>> {
-        let mut out = Vec::new();
+    /// previous tables (no host wait), and returns each lane's per-rank tables: shared under
+    /// heads (zero-copy when unpadded, or one pre-sized padded allocation), or each GPU's own
+    /// under context ([`context::rank_tables_bucketed`]).
+    fn step_tables<'t>(
+        &self,
+        units: &[(&Workspace<'_>, Option<&Workspace<'_>>, &'t StepTables)],
+        pages: &[Vec<u32>],
+        bucket: Option<usize>,
+    ) -> Result<Vec<RankedTables<'t>>> {
+        let mut out = Vec::with_capacity(units.len());
         let mut context_units = Vec::new();
         // Gather lists are one buffer per rank and every unit's history is a prefix
         // of the sequence's pages: upload the units in order so the last (longest)
         // list stays, and each unit's shard counts select its own prefix of it.
         for (lane, (&(w, w1, tables), pages)) in units.iter().zip(pages).enumerate() {
-            let ranked = if self.context.is_some() {
+            if self.context.is_some() && !tables.decode && tables.segments.is_empty() {
                 let start = tables.positions.first().map_or(0, |&p| p as usize);
-                if !tables.decode && tables.segments.is_empty() {
-                    // Each unit records its full history; at its attention it gathers it
-                    // only when its predecessor's rows are not already in the staging view
-                    // ([`Self::context_unit_turn`]).
-                    context_units.push([0, 1].map(|rank| self.context_prefill_tables(rank, lane, start,
-                        start, tables.positions.len(), pages)).into_iter().collect::<Result<Vec<_>>>()?
-                        .try_into().map_err(|_| anyhow::anyhow!("two ranks"))?);
-                }
-                [self.rank_tables(tables, 0)?, self.rank_tables(tables, 1)?]
-            } else {
-                [tables.clone(), tables.clone()]
-            };
+                // Each unit records its full history; at its attention it gathers it
+                // only when its predecessor's rows are not already in the staging view
+                // ([`Self::context_unit_turn`]).
+                context_units.push([0, 1].map(|rank| self.context_prefill_tables(rank, lane, start,
+                    start, tables.positions.len(), pages)).into_iter().collect::<Result<Vec<_>>>()?
+                    .try_into().map_err(|_| anyhow::anyhow!("two ranks"))?);
+            }
+            let ranked = build_rank_tables(tables, self.context.is_some(), self.pages, bucket)?;
             self.put_tables(w, &ranked[0])?;
             if let Some(w1) = w1 {
                 self.on(1, || self.put_tables(w1, &ranked[1]))?;
@@ -3354,7 +3421,7 @@ struct UnitHooks<'h, 'a, 'l, B, A, P> {
     transport: &'h mut crate::shared::spark_waves::Waves<'l>,
     cap: &'static str,
     waves: usize,
-    ranked: &'h [[StepTables; 2]],
+    ranked: &'h [RankedTables<'h>],
     total: usize,
     owned_hops: Option<Vec<Vec<usize>>>,
     scoring: Option<crate::shared::probe::ScoringRows<'h>>,
@@ -3801,10 +3868,31 @@ fn collect_glm_layer_live_decode_requirements(
     }
 }
 
+/// Verifies that `live_name` (`{base_name}_live`) exists in `programs` and satisfies its
+/// exact-row base program's ABI plus trailing `live_rows_ptr` (`validate_live_twin`):
+/// matching export name, base pointers in order + trailing `"live_rows_ptr"`, scalar kinds,
+/// capacity rows, scratch operands/bytes, and geometry + `"live_rows": true`.
+fn probe_glm_live_program(programs: &Programs<'_>, live_name: &str) -> std::result::Result<(), String> {
+    let Some(base_name) = live_name.strip_suffix("_live") else {
+        return Err(format!("{live_name} (not a *_live program name)"));
+    };
+    let live_spec = match programs.spec_optional(live_name) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => return Err(live_name.to_owned()),
+        Err(err) => return Err(format!("{live_name} ({err:#})")),
+    };
+    let base_spec = match programs.spec(base_name) {
+        Ok(spec) => spec,
+        Err(err) => return Err(format!("{live_name} (missing base {base_name}: {err:#})")),
+    };
+    cuteafd_ffi::validate_live_twin(base_spec, live_spec, &[])
+        .map_err(|err| format!("{live_name} (ABI mismatch: {err:#})"))
+}
+
 fn evaluate_glm_live_decode_requirements(
     caps: &GlmLiveDecodeCaps,
     layers: &[GlmLayerLiveSpec],
-    has_program: impl Fn(&str) -> bool,
+    check_program: impl Fn(&str) -> std::result::Result<(), String>,
     core_requirements: impl IntoIterator<Item = LiveDecodeRequirements>,
 ) -> LiveDecodeRequirements {
     let mut missing_set = std::collections::BTreeSet::new();
@@ -3839,8 +3927,8 @@ fn evaluate_glm_live_decode_requirements(
         collect_glm_layer_live_decode_requirements(layer, caps, &mut ineligible, &mut required);
     }
     for name in required {
-        if !has_program(&name) {
-            missing_set.insert(name);
+        if let Err(reason) = check_program(&name) {
+            missing_set.insert(reason);
         }
     }
     for core_req in core_requirements {
@@ -4053,7 +4141,7 @@ mod prefill_unit_tests {
         let peer = body.find("self.peer_attention(").expect("rank 1 attention");
         let own = body.find("self.attention_unit(0,").expect("rank 0 attention");
         assert!(set < peer && set < own, "the plan is selected before either rank's attention");
-        let tables = source.split("fn step_tables(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let tables = source.split("fn step_tables<").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(tables.contains("context_single_step(&self.context_unit, &self.context_reuse, &self.staging_owner)"),
             "single-pass steps reset both their cursor and staging reuse");
 
@@ -4233,10 +4321,14 @@ mod live_bucket_tests {
     }
 
     #[test]
-    fn step_tables_padded_to_preserves_audit_a8c_scratch_page_contract() -> Result<()> {
+    fn rank_tables_bucket_padding_preserves_audit_a8c_without_intermediate_clone() -> Result<()> {
         let pages = 64usize; // 32 local pages per GPU under context split
         let width = 8usize;
+        let half = width.div_ceil(2);
         let scratch_slot = (pages * PAGE_ROWS) as i64;
+        let local_scratch_page = (pages / 2) as i32;
+        let local_scratch_slot = ((pages / 2) * PAGE_ROWS) as i64;
+
         for live in [1usize, 2, 3, 5, 17, 49, 64] {
             let bucket = zero_waste_row_bucket(live, DECODE_ROWS);
             assert!(bucket >= live && bucket <= DECODE_ROWS);
@@ -4268,7 +4360,23 @@ mod live_bucket_tests {
                 lengths: lengths.clone(),
                 exchange_rows: live,
             };
-            let padded = tables.padded_to(pages, bucket)?;
+
+            // 1. Non-context (1x / 2x head-split): shared across both ranks without intermediate clone.
+            let heads = build_rank_tables(&tables, false, pages, Some(bucket))?;
+            assert!(std::ptr::eq(&heads[0], &heads[1]), "head-split shares one table across ranks");
+            if bucket == live {
+                assert!(
+                    std::ptr::eq(&heads[0], &tables),
+                    "exact-row bucket must borrow input StepTables zero-copy"
+                );
+            } else {
+                assert_eq!(heads[0].positions.capacity(), bucket);
+                assert_eq!(heads[0].slots.capacity(), bucket);
+                assert_eq!(heads[0].cache_lengths.capacity(), bucket);
+                assert_eq!(heads[0].lengths.capacity(), bucket);
+                assert_eq!(heads[0].page_table.capacity(), bucket * width);
+            }
+            let padded = &heads[0];
             assert_eq!(padded.positions.len(), bucket);
             assert_eq!(padded.slots.len(), bucket);
             assert_eq!(padded.cache_lengths.len(), bucket);
@@ -4292,32 +4400,69 @@ mod live_bucket_tests {
                 assert_eq!(padded.lengths[r], 0);
                 assert!(padded.page_table[r * width..(r + 1) * width].iter().all(|&p| p == pages as i32));
             }
-            // Context split `rank_tables` maps padded rows to each GPU's local scratch page.
-            let local_scratch = ((pages / 2) * PAGE_ROWS) as i64;
+
+            // 2. Context split: builds both rank-specific tables directly from unpadded `tables`
+            //    with pre-sized buffers and appends local scratch sentinel rows in place.
+            let unpadded_ctx = build_rank_tables(&tables, true, pages, None)?;
+            let padded_ctx = build_rank_tables(&tables, true, pages, Some(bucket))?;
             for rank in 0..2 {
-                let ranked = context::rank_tables_for_test(&padded, rank, pages)?;
+                let exact = &unpadded_ctx[rank];
+                let ranked = &padded_ctx[rank];
                 assert_eq!(ranked.exchange_rows, live);
+                assert_eq!((ranked.table_width, ranked.table_stride), (half, half));
+                assert_eq!(ranked.positions.len(), bucket);
+                assert_eq!(ranked.positions.capacity(), bucket);
+                assert_eq!(ranked.slots.capacity(), bucket);
+                assert_eq!(ranked.cache_lengths.capacity(), bucket);
+                assert_eq!(ranked.lengths.capacity(), bucket);
+                assert_eq!(ranked.page_table.len(), bucket * half);
+                assert_eq!(ranked.page_table.capacity(), bucket * half);
+                // Live rows match unpadded context rank_tables byte-identically.
+                assert_eq!(&ranked.positions[..live], &exact.positions[..]);
+                assert_eq!(&ranked.slots[..live], &exact.slots[..]);
+                assert_eq!(&ranked.cache_lengths[..live], &exact.cache_lengths[..]);
+                assert_eq!(&ranked.lengths[..live], &exact.lengths[..]);
+                assert_eq!(&ranked.page_table[..live * half], &exact.page_table[..]);
+                // Padded tail maps directly to each rank's local scratch page.
                 for r in live..bucket {
-                    assert_eq!(ranked.slots[r], local_scratch);
+                    assert_eq!(ranked.positions[r], 0);
+                    assert_eq!(ranked.slots[r], local_scratch_slot);
+                    assert!(ranked.slots[r] >= 0, "AUDIT A8c forbids -1 pad sentinel");
                     assert_eq!(ranked.cache_lengths[r], 0);
+                    assert_eq!(ranked.lengths[r], 0);
+                    assert!(ranked.page_table[r * half..(r + 1) * half]
+                        .iter().all(|&p| p == local_scratch_page));
                 }
             }
         }
-        // Fail-closed guards: prefill and bucket < live are rejected.
+
+        // Fail-closed guards: prefill, packed segments, non-dense page table, and bucket < live.
         let prefill = StepTables {
             segments: Vec::new(), decode: false, spec: false,
             positions: vec![0, 1], slots: vec![0, 1], page_table: vec![0],
             table_width: 1, table_stride: 0, cache_lengths: vec![1, 2],
             lengths: vec![1, 2], exchange_rows: 2,
         };
-        assert!(prefill.padded_to(pages, 4).is_err());
         let narrow = StepTables {
             segments: Vec::new(), decode: true, spec: false,
             positions: vec![0, 1, 2], slots: vec![0, 1, 2], page_table: vec![0; 3],
             table_width: 1, table_stride: 1, cache_lengths: vec![1, 2, 3],
             lengths: vec![1, 2, 3], exchange_rows: 3,
         };
-        assert!(narrow.padded_to(pages, 2).is_err());
+        let sparse = StepTables {
+            table_width: 2, table_stride: 1, ..narrow.clone()
+        };
+        for context_split in [false, true] {
+            assert!(build_rank_tables(&prefill, context_split, pages, Some(4)).is_err());
+            assert!(build_rank_tables(&narrow, context_split, pages, Some(2)).is_err());
+            assert!(build_rank_tables(&sparse, context_split, pages, Some(4)).is_err());
+        }
+        // Ensure `step_inner` forwards `bucket` into `step_tables` directly (no intermediate padded clone).
+        let source = include_str!("engine.rs");
+        let step_body = source.split("fn step_inner(").nth(1).unwrap()
+            .split("fn step_tables<").next().unwrap();
+        assert!(!step_body.contains("padded_to("));
+        assert!(step_body.contains("bucketed.then_some(bucket)"));
         Ok(())
     }
 
@@ -4347,6 +4492,8 @@ mod live_bucket_tests {
     fn glm5_and_ml4_live_requirements_cover_fp8_bf16_trellis_w8a8_and_context_split() -> Result<()> {
         let buckets = zero_waste_row_buckets(DECODE_ROWS);
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let none_present = |n: &str| Err(n.to_owned());
+        let all_present = |_: &str| Ok(());
 
         // 1. GLM 5.3 FP8 1x RTX (dense + MoE).
         let glm_1x_caps = GlmLiveDecodeCaps {
@@ -4372,16 +4519,22 @@ mod live_bucket_tests {
             "glm_ffn_i12288_m64_live",
             "glm_ffn_i2048_m64_live",
         ].into_iter().collect();
-        let req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, |_| false, std::iter::empty());
+        let req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, none_present, std::iter::empty());
         assert!(req.ineligible.is_empty());
         assert_eq!(req.missing.iter().map(String::as_str).collect::<BTreeSet<_>>(), glm_1x_expected);
         assert!(resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::On, true, buckets,
-            || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, |n| glm_1x_expected.contains(n), std::iter::empty()),
+            || evaluate_glm_live_decode_requirements(
+                &glm_1x_caps,
+                &glm_1x_layers,
+                |n| glm_1x_expected.contains(n).then_some(()).ok_or_else(|| n.to_owned()),
+                std::iter::empty(),
+            ),
             aligned,
         )?);
         // Removing any single required live symbol falls back in Auto and fails closed in On.
-        let one_missing = |n: &str| glm_1x_expected.contains(n) && n != "glm_o_m64_live";
+        let one_missing = |n: &str| (glm_1x_expected.contains(n) && n != "glm_o_m64_live")
+            .then_some(()).ok_or_else(|| n.to_owned());
         assert!(!resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::Auto, true, buckets,
             || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, one_missing, std::iter::empty()),
@@ -4413,7 +4566,7 @@ mod live_bucket_tests {
         let mut bf16_moe = bf16_dense.clone();
         bf16_moe.dense = false;
         let req_ctx = evaluate_glm_live_decode_requirements(
-            &glm_2x_ctx_caps, &[bf16_dense, bf16_moe], |_| false, std::iter::empty(),
+            &glm_2x_ctx_caps, &[bf16_dense, bf16_moe], none_present, std::iter::empty(),
         );
         let ctx_missing: BTreeSet<&str> = req_ctx.missing.iter().map(String::as_str).collect();
         for expected in [
@@ -4432,7 +4585,7 @@ mod live_bucket_tests {
         // 3. ModelOpt static W8A8 dense FFN fails closed in On and falls back in Auto.
         let mut w8a8 = base_layer(true, true, true, false);
         w8a8.w8a8_mlp = true;
-        let w8a8_req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &[w8a8], |_| true, std::iter::empty());
+        let w8a8_req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &[w8a8], all_present, std::iter::empty());
         assert!(w8a8_req.ineligible.iter().any(|r| r.contains("W8A8")));
         assert!(!resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::Auto, true, buckets, || w8a8_req, aligned)?);
 
@@ -4461,7 +4614,7 @@ mod live_bucket_tests {
         ml4_nope_shared.core_gate = true;
         ml4_nope_shared.core_gate_inter = Some(3072);
         let ml4_req = evaluate_glm_live_decode_requirements(
-            &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], |_| false, std::iter::empty(),
+            &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], none_present, std::iter::empty(),
         );
         assert!(ml4_req.ineligible.is_empty());
         let ml4_missing: BTreeSet<&str> = ml4_req.missing.iter().map(String::as_str).collect();
@@ -4492,7 +4645,7 @@ mod live_bucket_tests {
             let eval = || {
                 let core_req = LiveDecodeRequirements::checked(Vec::new(), vec![missing_twin.to_string()]);
                 evaluate_glm_live_decode_requirements(
-                    &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], |_| true, [core_req],
+                    &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, [core_req],
                 )
             };
             let r = eval();
@@ -4505,13 +4658,149 @@ mod live_bucket_tests {
         // When all ML4 + shared core live twins are present, On succeeds with zero ineligibility.
         assert!(resolve_decode_graph_buckets(
             "mistral_large4", DecodeGraphBuckets::On, true, buckets,
-            || evaluate_glm_live_decode_requirements(&ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], |_| true, std::iter::empty()),
+            || evaluate_glm_live_decode_requirements(&ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, std::iter::empty()),
             aligned,
         )?);
 
         // 6. Projection thresholds align with [1, 4, 8, 16, 32, 48, 64] and reject straddled buckets.
         assert!(aligned(buckets).is_ok());
         assert!(aligned(&[1, 12, 64]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_twin_abi_mismatch_falls_back_in_auto_and_fails_closed_in_on() -> Result<()> {
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let caps = GlmLiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            is_ml4: false,
+            ranks: 1,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            context_split: false,
+            context_partials: Vec::new(),
+            needs_fp8_expert_input: true,
+        };
+        let layers = vec![base_layer(true, true, true, false), base_layer(false, true, true, false)];
+
+        let mk_entry = |name: &str, ptrs: &[&str], scalars: &[&str], cap: u32, scratch: Option<u64>, geom: serde_json::Value| {
+            let scratch_map = match scratch {
+                Some(bytes) => json!({"scratch": bytes}),
+                None => json!({}),
+            };
+            json!({
+                "name": name,
+                "capacity_rows": cap,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": scalars.iter().map(|t| json!({"type": t})).collect::<Vec<_>>(),
+                "scratch_bytes_at_capacity": scratch_map,
+                "geometry": geom,
+            })
+        };
+
+        let base_catalog = || -> Vec<serde_json::Value> {
+            let specs: &[(&str, &[&str], &[&str], u32, Option<u64>, serde_json::Value)] = &[
+                ("glm_norm", &["residual", "delta0", "delta1", "weight", "out"], &["int32", "int32"], 4096, None, json!({"hidden": 6144})),
+                ("glm_router_scores", &["x", "w", "logits"], &["int32"], 4096, None, json!({"hidden": 6144, "experts": 256})),
+                ("glm_expert_input_quant", &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"], &["int32", "int32"], 4096, None, json!({"hidden": 6144})),
+                ("glm_producer_m64", &["x", "positions", "kv_slots", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "max_rows": 64})),
+                ("glm_index_producer_m64", &["x", "q_resid", "index_cache", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "max_rows": 64})),
+                ("glm_index_topk_decode_m64", &["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch"], &["int32", "int32", "int32"], 64, Some(1024), json!({"topk": 2048, "max_rows": 64})),
+                ("glm_sparse_mla_decode_m64", &["q", "kv_cache", "indices", "lengths", "out", "scratch"], &["int32", "int32"], 64, Some(2048), json!({"heads": 64, "max_rows": 64})),
+                ("glm_o_m64", &["attn", "w_uv", "w_o", "out", "scratch"], &["int32"], 64, Some(256), json!({"hidden": 6144, "heads": 64, "max_rows": 64})),
+                ("glm_ffn_i12288_m64", &["x", "w_gate_up", "w_down", "out", "scratch"], &["int32"], 64, Some(512), json!({"hidden": 6144, "inter": 12288, "max_rows": 64})),
+                ("glm_ffn_i2048_m64", &["x", "w_gate_up", "w_down", "out", "scratch"], &["int32"], 64, Some(256), json!({"hidden": 6144, "inter": 2048, "max_rows": 64})),
+            ];
+            let mut entries = Vec::with_capacity(specs.len() * 2);
+            for (name, ptrs, scalars, cap, scratch, geom) in specs {
+                entries.push(mk_entry(name, ptrs, scalars, *cap, *scratch, geom.clone()));
+                let mut live_ptrs = ptrs.to_vec();
+                live_ptrs.push("live_rows_ptr");
+                let mut live_geom = geom.clone();
+                live_geom["live_rows"] = json!(true);
+                entries.push(mk_entry(&format!("{name}_live"), &live_ptrs, scalars, *cap, *scratch, live_geom));
+            }
+            entries
+        };
+
+        let eval_entries = |entries: Vec<serde_json::Value>| -> Result<(LiveDecodeRequirements, bool, Result<bool>)> {
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+            let eval = || evaluate_glm_live_decode_requirements(
+                &caps, &layers, |name| probe_glm_live_program(&programs, name), std::iter::empty(),
+            );
+            let req = eval();
+            let auto = resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::Auto, true, buckets, eval, aligned)?;
+            let on = resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::On, true, buckets, eval, aligned);
+            Ok((req, auto, on))
+        };
+
+        // 1. Valid twins matching base ABI + trailing `live_rows_ptr` enable buckets in both Auto and On.
+        let (ok_req, ok_auto, ok_on) = eval_entries(base_catalog())?;
+        assert!(ok_req.ineligible.is_empty() && ok_req.missing.is_empty(), "{ok_req:?}");
+        assert!(ok_auto);
+        assert!(ok_on?);
+
+        // 2. Present-but-ABI-incompatible `glm_o_m64_live` must fall back cleanly in Auto and fail closed in On.
+        let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+            ("missing trailing live_rows_ptr", Box::new(|entry| {
+                entry["pointers"].as_array_mut().unwrap().pop();
+            })),
+            ("wrong trailing pointer name", Box::new(|entry| {
+                *entry["pointers"].as_array_mut().unwrap().last_mut().unwrap() = json!({"name": "live_rows"});
+            })),
+            ("reordered base pointers", Box::new(|entry| {
+                entry["pointers"].as_array_mut().unwrap().swap(0, 1);
+            })),
+            ("mismatched scalar_kinds", Box::new(|entry| {
+                entry["scalars"].as_array_mut().unwrap().push(json!({"type": "int32"}));
+            })),
+            ("missing geometry.live_rows", Box::new(|entry| {
+                entry["geometry"].as_object_mut().unwrap().remove("live_rows");
+            })),
+            ("mismatched capacity_rows", Box::new(|entry| {
+                entry["capacity_rows"] = json!(4096);
+            })),
+            ("exceeded scratch bytes", Box::new(|entry| {
+                entry["scratch_bytes_at_capacity"]["scratch"] = json!(512);
+            })),
+            ("mismatched geometry attribute", Box::new(|entry| {
+                entry["geometry"]["hidden"] = json!(4096);
+            })),
+        ];
+        for (label, mutate) in cases {
+            let mut entries = base_catalog();
+            let target = entries.iter_mut()
+                .find(|e| e["name"] == "glm_o_m64_live")
+                .expect("glm_o_m64_live fixture");
+            mutate(target);
+            let (req, auto, on) = eval_entries(entries)?;
+            assert!(req.ineligible.is_empty(), "{label}: {:?}", req.ineligible);
+            assert!(
+                req.missing.iter().any(|m| m.contains("glm_o_m64_live") && m.contains("ABI mismatch")),
+                "{label}: expected glm_o_m64_live ABI mismatch in {:?}", req.missing
+            );
+            assert!(!auto, "{label}: Auto must fall back to exact-row graphs");
+            let err = on.unwrap_err();
+            assert!(
+                err.to_string().contains("glm_o_m64_live") && err.to_string().contains("ABI mismatch"),
+                "{label}: {err:#}"
+            );
+        }
+
+        // 3. A `*_live` twin without its base program also falls back in Auto and fails closed in On.
+        let mut orphan = base_catalog();
+        orphan.retain(|e| e["name"] != "glm_o_m64");
+        let (req, auto, on) = eval_entries(orphan)?;
+        assert!(req.missing.iter().any(|m| m.contains("glm_o_m64_live") && m.contains("missing base glm_o_m64")),
+            "{:?}", req.missing);
+        assert!(!auto);
+        assert!(on.unwrap_err().to_string().contains("missing base glm_o_m64"));
         Ok(())
     }
 }
