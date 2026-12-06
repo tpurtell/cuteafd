@@ -122,6 +122,7 @@ def test_ernie55f_ordinary_and_target_candidate_placement_are_exact():
     args = ordinary['programs'][1]
     assert 'ernie55f' in args[args.index('--geometry') + 1].split(',')
     assert 'ernie55f' in args[args.index('--dense-trellis-families') + 1].split(',')
+    assert 'ernie55f' in args[args.index('--live-rows') + 1].split(',')
     assert ordinary['exl3/exl3-ernie55f-k45-mul1'] == (
         'package_exl3_aot.py', ['--geometry', 'ernie55f', '--bits', '4,5',
         '--capacities', publisher.compare.EXL3_CAPACITIES, '--role', 'coordinator', '--codebook', 'mul1'])
