@@ -393,6 +393,14 @@ pub(crate) fn trim_copy_rows(sequences: &mut [Vec<u32>], limit: usize) {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PrefillFailure {
+    #[default]
+    Local,
+    Cancelled,
+    FailedPass,
+}
+
 /// An admitted prompt waiting for its remaining prefill chunks.
 struct Prefill<'a, P, D> {
     job: NativeRequest,
@@ -407,8 +415,7 @@ struct Prefill<'a, P, D> {
     plan: PointPlan,
     /// Chunks prefilled so far.
     chunks: usize,
-    /// The client left mid-prefill: its prefilled rows are parked as a prompt snapshot.
-    cancelled: bool,
+    failure: PrefillFailure,
     placement: P,
     capacity: usize,
     lease: Lease,
@@ -427,6 +434,47 @@ struct Prefill<'a, P, D> {
     phases: [f64; 2],
     id: u64,
     ticket: console::Ticket,
+}
+
+impl<P, D> Prefill<'_, P, D> {
+    fn commit_chunk(&mut self, end: usize, outcome: Result<()>) -> Result<()> {
+        outcome?;
+        self.done = end;
+        if let Some(ahead) = &self.ahead { ahead.commit(end as u64); }
+        // Check even if this member had no callback, or disconnected after its head.
+        if self.job.events.is_closed() {
+            self.failure = PrefillFailure::Cancelled;
+            anyhow::bail!("client went away");
+        }
+        Ok(())
+    }
+}
+
+impl<P: Placement, D> Prefill<'_, P, D> {
+    fn retire<M: Clone + Default, F: PrefixFamily<M, Placement = P>, E: cuteafd_hostcache::copy::CopyEngine>(
+        &mut self, family: &F, cache: &mut PrefixCache<E, M>, slots: &mut Vec<i32>, name: &str,
+        error: &anyhow::Error, cancel: impl FnOnce() -> Result<()>,
+    ) {
+        if self.failure == PrefillFailure::Cancelled {
+            self.ticket.cancel();
+            if self.placement.len() == self.done && self.done > self.resume && !probe::cold(&self.job.probe) {
+                cache.capture_session(self.ticket.session());
+                if let Err(error) = cache.park_media(family, &self.keys.tokens()[..self.done], self.keys.spans(), &self.placement) {
+                    tracing::warn!("parking a cancelled prefill: {error:#}");
+                }
+            }
+        } else {
+            tracing::warn!("prefill failed: {error:#}");
+            let _ = self.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+        }
+        if self.failure == PrefillFailure::FailedPass {
+            if let Err(error) = release_failed(family, cache, slots, &self.placement, cancel) {
+                tracing::error!(%error, family = name, slot = self.placement.slot(), "failed prefill units and state slot quarantined");
+            }
+        } else {
+            release(family, cache, slots, &self.placement, name, cancel);
+        }
+    }
 }
 
 /// Per-cycle step costs for policy work (`CUTEAFD_SPECULATION_TRACE=path`, JSON lines).
@@ -645,7 +693,7 @@ mod readiness_tests {
         let source = include_str!("scheduler.rs").split_once("\npub(crate) fn schedule").unwrap().1;
         let source = source.split_once("\nfn media_failure").unwrap().0;
         let releases = source.lines().filter(|line| line.contains("release(&family,")
-            || line.contains("release_failed(&family,")).collect::<Vec<_>>();
+            || line.contains("release_failed(&family,") || line.contains("p.retire(&family,")).collect::<Vec<_>>();
         // Admission, scoring, binding and reconcile failures, early ends and finishes.
         assert_eq!(releases.len(), 9);
         let round = include_str!("scheduler.rs").split_once("\nasync fn decode_round").unwrap().1;
@@ -899,8 +947,8 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         }
         observe_prefill(|| engine.prefill_packed(&mut sequences, cache.pool(), &mut |i, logits| {
             let (job, constraint, first, retained, len, end, resume) = &mut outputs[i];
-            // Even a departed member's state advanced; only its local completion fails.
-            if job.events.is_closed() { return Ok(Err(anyhow::anyhow!("client went away"))); }
+            // commit_chunk handles departures only after the entire pass succeeds.
+            if job.events.is_closed() { return Ok(Ok(())); }
             if end != len { return Ok(Ok(())); }
             anyhow::ensure!(logits.rows == 1, "packed prefill must produce one member head row");
             if caching && !probe::cold(&job.probe) && resume < len {
@@ -925,16 +973,17 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         Ok((outcomes, units)) => (Ok(outcomes), Some(units)),
         Err(error) => (Err(error), None),
     };
+    let committed = result.as_ref().is_ok_and(|outcomes| outcomes.len() == group.len());
     let outcomes = member_outcomes(group.len(), result);
     group.iter_mut().zip(&ends).zip(&counts).zip(row_shares(&counts)).zip(outcomes)
         .map(|((((p, &end), &count), share), outcome)| {
-            p.done = end;
-            if let Some(ahead) = &p.ahead { ahead.commit(end as u64); }
-            p.cancelled = p.job.events.is_closed();
             add_phases(&mut p.phases, phases.map(|seconds| seconds * share));
             p.busy += elapsed * share;
+            if !committed {
+                p.failure = PrefillFailure::FailedPass;
+            }
+            p.commit_chunk(end, outcome)?;
             p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
-            outcome?;
             if let Some(units) = units.filter(|_| end == p.tokens.len()) {
                 probe::prefill_units(&p.job.probe, units);
             }
@@ -1237,7 +1286,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             // Family table rows for the whole prompt are read from admission
             // on, in the plan's chunks, overlapping earlier members' work.
             let ahead = if logits.is_none() { engine.read_ahead(&placement, &tokens, resume, &plan.chunks) } else { None };
-            prefills.push(Prefill { job, constraint, tokens, keys, done: resume, resume, plan, chunks: 0, cancelled: false,
+            prefills.push(Prefill { job, constraint, tokens, keys, done: resume, resume, plan, chunks: 0, failure: PrefillFailure::Local,
                 placement, capacity, lease, seq, logits, first: None, prompt_row: None,
                 started: Instant::now(), ahead, busy: 0.0, phases: [0.0; 2], id: admissions, ticket });
         }
@@ -1256,21 +1305,20 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                         return prefill_group(engine, &family, &mut cache, &mut selector, group, neural);
                     }
                     group.iter_mut().map(|p| {
-                if p.done == p.tokens.len() {
-                    return Ok(Chunk::Done);
-                }
                 if p.job.events.is_closed() {
-                    p.cancelled = true;
+                    p.failure = PrefillFailure::Cancelled;
                     anyhow::bail!("client went away");
                 }
+                if p.done == p.tokens.len() { return Ok(Chunk::Done); }
                 offer()?;
                 let timer = Instant::now();
                 crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
                 let end = p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len());
+                let count = end - p.done;
                 let chunk = &p.tokens[p.done..end];
                 // Its demand gathers own the running chunk from here on.
                 if let Some(ahead) = &p.ahead { ahead.running(); }
-                let (result, phases) = isolated_phases(engine.profile(), || -> Result<()> {
+                let (result, phases) = isolated_phases(engine.profile(), || -> crate::shared::prefill_packing::MemberOutcome {
                     let start = p.placement.len();
                     let decode = p.job.probe.as_ref().and_then(|probe| probe.spec.cold_steps.get(p.chunks))
                         .is_some_and(|step| step.decode);
@@ -1299,22 +1347,26 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                             probe::device_rows(engine.library(), &p.job.probe, &logits, 0, 1, p.tokens.len())?;
                         }
                         let mut batch = SelectBatch::default();
-                        batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64)?;
+                        if let Err(error) = batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64) {
+                            return Ok(Err(error));
+                        }
                         let selected = selector.select(&logits, &batch)?;
-                        p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
+                        p.first = match take(p.constraint.as_mut(), &selected[0]) {
+                            Ok(token) => Some(token),
+                            Err(error) => return Ok(Err(error)),
+                        };
                     }
                     if effective_neural(neural, &p.job.probe) {
                         engine.prefill_draft(&p.placement, start, chunk, p.tokens.get(end).copied(),
                             &mut p.seq)?;
                     }
-                    Ok(())
+                    Ok(Ok(()))
                 });
-                p.done += chunk.len();
-                if let Some(ahead) = &p.ahead { ahead.commit(p.done as u64); }
                 add_phases(&mut p.phases, phases);
                 p.busy += timer.elapsed().as_secs_f64();
-                p.ticket.prefill(chunk.len(), p.chunks, p.plan.chunks.len(), timer);
-                result?;
+                let outcome = result.inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+                p.commit_chunk(end, outcome)?;
+                p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
                 // Intermediate snapshot points this chunk ends at (off unless configured).
                 for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
                     cache.capture_session(p.ticket.session());
@@ -1338,20 +1390,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             for (mut p, prefilled) in finished {
                 let (placement, resume) = (p.placement.clone(), p.resume);
                 if let Err(error) = &prefilled {
-                    if p.cancelled {
-                        p.ticket.cancel();
-                        // The client left during the prefill: keep what it computed for a retry.
-                        if placement.len() > resume && !probe::cold(&p.job.probe) {
-                            cache.capture_session(p.ticket.session());
-                            if let Err(error) = cache.park_media(&family, &p.keys.tokens()[..placement.len()], p.keys.spans(), &placement) {
-                                tracing::warn!("parking a cancelled prefill: {error:#}");
-                            }
-                        }
-                    } else {
-                        tracing::warn!("prefill failed: {error:#}");
-                        let _ = p.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                    }
-                    release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                    p.retire(&family, &mut cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
                     continue;
                 }
                 // A whole-prompt hit selects from its retained logits; a prefill selected already.
@@ -2356,11 +2395,11 @@ mod probed_decode_tests {
     const VOCAB: usize = 8;
 
     #[derive(Clone, Default)]
-    struct Placed { len: usize, slot: i32 }
+    struct Placed { len: usize, slot: i32, pages: Vec<u32> }
     impl Placement for Placed {
         fn len(&self) -> usize { self.len }
         fn set_len(&mut self, len: usize) { self.len = len; }
-        fn units(&self) -> &[u32] { &[0] }
+        fn units(&self) -> &[u32] { &self.pages }
         fn slot(&self) -> i32 { self.slot }
         fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
     }
@@ -2372,19 +2411,20 @@ mod probed_decode_tests {
         fn close(&mut self, _: u32) {}
     }
 
-    struct Family;
+    #[derive(Default)]
+    struct Family { drains: Cell<usize> }
     impl PrefixFamily for Family {
         type Placement = Placed;
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { page_rows: 64, pages: 4, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
                 rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
-        fn pages<'p>(&self, _: &'p Placed) -> &'p [u32] { &[] }
+        fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
         fn commit_point(&self, placement: &Placed) -> usize { placement.len }
         fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
         fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
         fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
-        fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), BoxError> { self.drains.set(self.drains.get() + 1); Ok(()) }
         fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
         fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
     }
@@ -2438,7 +2478,7 @@ mod probed_decode_tests {
         fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache,
             _: &Path) -> Result<()> { unreachable!() }
         fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
-        fn placement(&self, _: Vec<u32>, slot: i32) -> Placed { Placed { len: 0, slot } }
+        fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed { Placed { len: 0, slot, pages } }
         fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
         fn history(&self, _: &Placed) {}
         fn require_live(&self) -> Result<()> { Ok(()) }
@@ -2487,7 +2527,7 @@ mod probed_decode_tests {
             cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 1_000_000).unwrap(), 1)
             .lease(0, 64, 1, usize::MAX).unwrap();
         (Active { job, history: vec![1; 4], keyed_history: vec![1; 4], constraint: None,
-            placement: Placed { len: 4, slot }, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None,
+            placement: Placed { len: 4, slot, pages: vec![0] }, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None,
             capacity: 256, lease, next: 1,
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
@@ -2502,26 +2542,36 @@ mod probed_decode_tests {
         let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0) };
         let dir = super::loop_abort_tests::byte_tokenizer();
-        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(Family.layout(), PrefixConfig {
-            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let family = Family::default();
+        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         let mut receivers = Vec::new();
         let mut group = Vec::new();
         for slot in 0..2 {
             let (active, rx) = request(&dir, slot, None);
             if slot == 1 { receivers.push(rx); }
-            let tokens = vec![1; 8];
+            let tokens = vec![1; 64];
+            let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 4, slot })?.placement;
             let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
             group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
-                plan: PointPlan { chunks: vec![8], points: vec![] }, chunks: 0, cancelled: false,
-                placement: active.placement, capacity: active.capacity, lease: active.lease, seq: Draft,
+                plan: PointPlan { chunks: vec![64], points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
+                placement, capacity: active.capacity, lease: active.lease, seq: Draft,
                 logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
                 busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
         }
-        let outcomes = prefill_group(&engine, &Family, &mut cache, &mut selector, &mut group, false);
+        let outcomes = prefill_group(&engine, &family, &mut cache, &mut selector, &mut group, false);
         assert!(outcomes.iter().all(Result::is_err));
-        assert_eq!(group[0].placement.len, 8);
-        assert!(!group[0].cancelled, "failed device state eligible for parking");
+        assert_eq!(group[0].placement.len, 64);
+        assert!(group.iter().all(|p| p.failure == PrefillFailure::FailedPass), "failed device state eligible for parking");
         assert!(group.iter().all(|member| member.done == member.resume));
+        let mut slots = Vec::new();
+        for (member, outcome) in group.iter_mut().zip(outcomes) {
+            member.retire(&family, &mut cache, &mut slots, "fixture", &outcome.err().unwrap(), || Ok(()));
+        }
+        assert_eq!(cache.stats().parked, 0);
+        assert_eq!(family.drains.get(), 2);
+        assert_eq!(cache.pool().free(), 4);
+        assert_eq!(slots, [0, 1]);
         Ok(())
     }
 
@@ -2538,7 +2588,8 @@ mod probed_decode_tests {
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
-        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(Family.layout(), PrefixConfig {
+        let family = Family::default();
+        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let steps = 3;
@@ -2562,7 +2613,7 @@ mod probed_decode_tests {
             for _ in 0..steps {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::None, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &Family, &mut free, &mut trace, Instant::now())))?
+                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
                     .context("decode round failed")?;
                 assert!(finished.iter().all(|&done| !done));
             }

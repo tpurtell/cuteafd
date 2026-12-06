@@ -450,6 +450,31 @@ impl<'a> Engine<'a> {
         self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false, false, mode))
     }
 
+    /// A callback may submit copies or token selection on the head stream.
+    /// An outer error anywhere in the pass retires both ranks together.
+    pub(super) fn packed_prefill(
+        &self,
+        tables: &Tables,
+        tokens: &[u32],
+        segments: &[UnitSegment],
+        live: usize,
+        mut consume: impl FnMut(usize, B) -> crate::shared::prefill_packing::MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        let mode = self.mode_label();
+        let _step = self.graph_coverage.step("prefill", segments.len().max(1), tokens.len());
+        self.execute(|| {
+            self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
+            crate::shared::prefill_packing::finish_members(
+                segments.len(),
+                |i| {
+                    let end = segments[i].rows.end;
+                    self.head_inner(end - 1..end, live, None, None, false, mode)
+                },
+                &mut consume,
+            )
+        })
+    }
+
     /// Execute forward and terminal vocabulary head together inside one graph cycle so
     /// the final post-FFN residual (`finish_block(last_layer)`) folds into `Part::Head`.
     #[allow(clippy::too_many_arguments)]

@@ -26,7 +26,7 @@ use cuteafd_engine::{
     media::{EmbeddingCache, EncodeJob, MediaKeys, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
 };
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::{cell::RefCell, collections::HashSet, path::Path, rc::Rc};
 
 #[derive(Default)]
@@ -230,15 +230,17 @@ impl<'a> Runtime<'a> {
     }
     fn head(&self, range: std::ops::Range<usize>, live: usize) -> Result<DeviceLogits> {
         let rows = range.len();
-        let buffer = self.engine.head(range, live)?;
-        Ok(DeviceLogits {
+        Ok(self.head_logits(self.engine.head(range, live)?, rows))
+    }
+    fn head_logits(&self, buffer: CuteafdDeviceBuffer, rows: usize) -> DeviceLogits {
+        DeviceLogits {
             ptr: buffer.ptr,
             rows,
             vocab: 128000,
             stride: 128000,
             stream: self.engine.ranks[0].stream.raw,
             greedy: None,
-        })
+        }
     }
     fn verify(
         &self,
@@ -510,19 +512,17 @@ impl<'a> Backend<'a> for Runtime<'a> {
             total_rows,
             None,
         )?;
-        self.engine
-            .forward_mode(&tables, &padded_tokens, &segments, None)?;
+        let outcomes = self.engine.packed_prefill(
+            &tables,
+            &padded_tokens,
+            &segments,
+            count,
+            |i, buffer| on_logits(i, self.head_logits(buffer, 1)),
+        )?;
         for (s, span) in sequences.iter_mut().zip(&segments) {
             s.placement.len = span.tokens.end;
         }
-        crate::shared::prefill_packing::finish_members(
-            sequences.len(),
-            |i| {
-                let end = segments[i].rows.end;
-                self.head(end - 1..end, count)
-            },
-            on_logits,
-        )
+        Ok(outcomes)
     }
     fn verify_device(
         &self,
