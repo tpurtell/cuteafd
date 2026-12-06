@@ -77,6 +77,10 @@ impl<'a> MlaNative<'a> {
         })
     }
 
+    pub(super) fn missing_live(&self, programs: &Programs<'a>) -> Vec<String> {
+        super::programs::missing_live_variants(programs, self.programs.keys().map(String::as_str).filter(|name| *name != "ernie55_mla_phase"))
+    }
+
     pub(super) fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
         self.live.bind(programs, self.programs.keys().map(String::as_str)
             .filter(|name| *name != "ernie55_mla_phase"))
