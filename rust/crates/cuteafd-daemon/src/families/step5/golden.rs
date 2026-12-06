@@ -65,6 +65,11 @@ pub(crate) struct GoldenArgs {
         "save_logits", "dump_residuals", "dump_layers", "dump_layer0", "poison_scratch",
         "prefill", "prefill_units", "prefill_waves"])]
     graph_oracle: bool,
+    /// `DECODE_GRAPH_BUCKETS` for `--graph-oracle`: `on` captures zero-waste
+    /// section rungs and also replays them below the rung (3, 7, 33).
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto,
+        requires = "graph_oracle")]
+    decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, value_delimiter = ',')]
     peers: Vec<SocketAddr>,
     /// Last target layer, inclusive; logits require the complete target through layer 91.
@@ -1073,7 +1078,7 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     execution.retain_diagnostic_outputs(&retained_layers)?;
     tracing::info!(seconds=started.elapsed().as_secs_f64(), "Step-5 shared readiness");
     if args.graph_oracle {
-        execution.configure_graphs(true, graph_layout)?;
+        execution.configure_graphs(true, args.decode_graph_buckets, graph_layout)?;
         graph_oracle(&execution, &caches, &stages, &pool, &mut placement, &input,
             checkpoint, cfg, &reference.tokens)?;
         pool.borrow_mut().release(&family, &placement.pages)?;
@@ -1208,7 +1213,7 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
     caches: &[RefCell<CacheRank<'a>>; 2], stages: &[Staging<'a>; 2],
     pool: &RefCell<PrefixCache<StubCopyEngine, Frontier>>, placement: &mut Placement,
     input: &Allocation<'a>, checkpoint: &Checkpoint, cfg: &Config, tokens: &[u32]) -> Result<()> {
-    use crate::shared::decode_graph::device::{self, Cycle};
+    use crate::shared::decode_graph::device;
     const PROMPT: usize = 64;
     const MAX_ROWS: usize = 64;
     ensure!(tokens.len() >= PROMPT + MAX_ROWS, "Step-5 graph oracle token extent");
@@ -1231,15 +1236,14 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
             "Step-5 graph oracle rank {id} exceeded its admitted reserve");
         Ok(snapshot.cycles.get(&cycle).copied().unwrap_or_default())
     };
-    for (rows, kind, cycle) in [(1, ExpertV2SourceKind::Decode, Cycle::Decode),
-        (2, ExpertV2SourceKind::MtpVerify, Cycle::Verify),
-        (4, ExpertV2SourceKind::MtpVerify, Cycle::Verify),
-        (MAX_ROWS, ExpertV2SourceKind::MtpVerify, Cycle::Verify)] {
+    for (rows, kind, cycle) in graph_oracle_rows(execution.graph_buckets().is_some(), MAX_ROWS) {
         let mut outputs: Vec<Vec<f32>> = Vec::new();
         let mut captured = Vec::new();
         let warmed_before = execution.graph_capture_ready_per_rank(rows)?;
         let any_cold = warmed_before.iter().any(|&(_, warmed)| !warmed);
-        let arms = oracle_arms(&warmed_before);
+        // A narrower width on an already captured rung only replays it.
+        let resident = execution.retained_graph_rows(rows)?.iter().all(|&(_, retained)| retained > 0);
+        let arms: &[&str] = if resident { &["eager", "replay"] } else { oracle_arms(&warmed_before) };
         for &arm in arms {
             for cache in caches { cache.borrow_mut().restore(0, 0, PROMPT as u64)?; }
             upload(&tokens[PROMPT..PROMPT + rows])?;
@@ -1297,6 +1301,19 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
         println!("Step-5 graph oracle: rows={rows} cycle={cycle:?} warmed={warmed_before:?} ranks={captured:?}; every logit float-bit identical");
     }
     Ok(())
+}
+
+/// Oracle widths: exact rows, then under zero-waste buckets every rung's
+/// first width captures it and a narrower width replays it (2 and 3 on rung
+/// 4, 5 and 7 on 8, 47 and 33 on 48), each bit-compared with eager.
+fn graph_oracle_rows(bucketed: bool, max_rows: usize)
+    -> Vec<(usize, ExpertV2SourceKind, crate::shared::decode_graph::device::Cycle)> {
+    use crate::shared::decode_graph::device::Cycle;
+    let verify = |rows| (rows, ExpertV2SourceKind::MtpVerify, Cycle::Verify);
+    let mut rows = vec![(1, ExpertV2SourceKind::Decode, Cycle::Decode), verify(2), verify(4)];
+    if bucketed { rows.extend([3, 5, 7, 47, 33].map(verify)); }
+    rows.push(verify(max_rows));
+    rows
 }
 
 fn checkpoint_identity(
@@ -1611,6 +1628,23 @@ fn run(args: GoldenArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::shared::golden_scores::select_scored_rows;
+
+    #[test]
+    fn bucketed_graph_oracle_captures_each_rung_then_replays_below_it() {
+        let widths = |bucketed| graph_oracle_rows(bucketed, 64).into_iter().map(|(rows, ..)| rows).collect::<Vec<_>>();
+        assert_eq!(widths(false), [1, 2, 4, 64]);
+        let rows = widths(true);
+        assert_eq!(rows, [1, 2, 4, 3, 5, 7, 47, 33, 64]);
+        // Each width either opens a rung or replays one opened before it.
+        let mut opened = Vec::new();
+        for &width in &rows {
+            let key = super::super::live_rows::graph_rows(Some(64), width);
+            if !opened.contains(&key) { opened.push(key); }
+        }
+        assert_eq!(opened, [1, 4, 8, 48, 64]);
+        assert!(rows.iter().filter(|&&w| super::super::live_rows::graph_rows(Some(64), w) != w).count() >= 4,
+            "replays below the rung are compared bitwise");
+    }
     fn diagnostic_args(flags: &[&str]) -> Result<GoldenArgs> {
         use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from([
@@ -2027,6 +2061,7 @@ mod tests {
             golden: Some(golden),
             window: Some("code-1".into()),
             graph_oracle: false,
+            decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto,
             peers: vec![],
             last_layer: 87,
             prefill: Some(1),
@@ -2088,7 +2123,7 @@ mod tests {
         let mut args = GoldenArgs {
             attention: Default::default(),
             kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16, snapshot: root.path().into(), native_lib: None,
-            manifest: PathBuf::new(), golden: Some(golden.clone()), window: Some("code-1".into()), graph_oracle: false,
+            manifest: PathBuf::new(), golden: Some(golden.clone()), window: Some("code-1".into()), graph_oracle: false, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto,
             peers: vec![], last_layer: 91, prefill: None, device: 0, split_device: None,  poison_scratch: false, check_headers: true, nll: true, prefix_state: false,
             fp8_diagnostic_reference: false, compare_layers: vec![], compare_final_norm: false,
             save_logits: None, dump_residuals: None, dump_layers: vec![], dump_layer0: None,

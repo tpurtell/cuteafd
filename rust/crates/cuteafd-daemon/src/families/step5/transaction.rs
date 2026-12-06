@@ -60,6 +60,12 @@ pub(super) struct Staging<'a> {
     graph_requests: Plane<'a>,
     graph_ring_table: Plane<'a>,
     graph_page_table: Plane<'a>,
+    /// Per-step `DecodeStepHeader` (`live_rows` at offset 0) that bucketed
+    /// section graphs read as `live_rows_ptr`; written on this lane stream.
+    live_header: Plane<'a>,
+    /// Decode width while zero-waste buckets are active: each step at most
+    /// this wide uploads its header before any section replays.
+    live_width: Cell<Option<usize>>,
     sequences: usize,
 }
 
@@ -90,6 +96,16 @@ pub(super) struct AttentionRead<'s, 'a> {
     pub pages: usize,
 }
 
+impl<'s, 'a> AttentionRead<'s, 'a> {
+    /// The same read enqueued at `rows` rows: the live count on an eager run,
+    /// the graph rung inside a bucketed capture (bounded by the live header).
+    pub(super) fn at_rows(&self, rows: usize) -> Self {
+        let mut read = self.clone();
+        read.inputs.rows = rows;
+        read
+    }
+}
+
 // Every sequence can prepend seven committed CSA rows. Keep each prefix
 // disjoint until acceptance, while compressor scratch is reused in stream order.
 #[cfg(test)]
@@ -101,6 +117,12 @@ fn retained_wave_rows(rows: usize, sequences: usize) -> Result<usize> {
 }
 
 impl<'a> Staging<'a> {
+    /// The live header's `live_rows` word, stable for the lane's lifetime.
+    pub(super) fn live_rows_ptr(&self) -> *const u32 { self.live_header.buffer.ptr.cast_const().cast() }
+
+    /// Starts (`Some(width)`) or stops per-step header uploads.
+    pub(super) fn upload_live_rows(&self, width: Option<usize>) { self.live_width.set(width); }
+
     pub fn bytes(
         layout: &cuteafd_loader::serving_capacity::step5::Step5CacheLayout,
         rank: usize,
@@ -169,6 +191,7 @@ impl<'a> Staging<'a> {
         };
         let (positions, requests, ring_table, page_table) = (next()?, next()?, next()?, next()?);
         let (graph_requests, graph_ring_table, graph_page_table) = (next()?, next()?, next()?);
+        let live_header = next()?;
         let (sparse, pending_zero) = if cache.layout().ranks[cache.rank()].regions.is_empty() {
             (None, None)
         } else {
@@ -224,6 +247,7 @@ impl<'a> Staging<'a> {
             compact,
             positions, requests, ring_table, page_table,
             graph_requests, graph_ring_table, graph_page_table,
+            live_header, live_width: Cell::new(None),
             table_width,
             sequences,
             rows,
@@ -671,6 +695,15 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 unsafe { stage.stream.device.library.copy_h2d_ordered(
                     stage.positions.buffer, &positions, stage.stream.raw) }
             })?;
+            if let Some(header) = stage.live_width.get().map(|width| super::live_rows::header(width, rows))
+                .transpose()?.flatten() {
+                stage.stream.device.run(|| {
+                    // SAFETY: the header plane is this lane's admitted staging; every section
+                    // graph reading it is ordered after this upload on the same lane stream.
+                    unsafe { stage.stream.device.library.copy_h2d_ordered(
+                        stage.live_header.buffer, header.as_bytes(), stage.stream.raw) }
+                })?;
+            }
             for (index, sequence) in step.sequences.iter().enumerate() {
                 let table: Vec<u8> = sequence.pages.iter().flat_map(|p| (*p as i32).to_le_bytes()).collect();
                 let bytes = (stage.table_width * 4).max(256);
@@ -1683,8 +1716,9 @@ pub(super) mod tests {
         let mut layout = super::super::cache::tests::layout_for(1024, 2, 0, 64);
         layout.ranks[1].regions.clear();
         layout.geometry.ranks[1].persistent_unit_bytes = 0;
-        // Positions, eager/graph request ids and eager/graph attention page tables.
-        assert_eq!(Staging::bytes(&layout, 1)?, 64 * 8 + 2 * 256 + 4 * 256);
+        // Positions, eager/graph request ids, eager/graph attention page tables and the live header.
+        assert_eq!(Staging::bytes(&layout, 1)?, 64 * 8 + 2 * 256 + 4 * 256
+            + cuteafd_loader::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES);
         assert!(Staging::bytes(&layout, 0)? > Staging::bytes(&layout, 1)?);
         Ok(())
     }
@@ -1757,7 +1791,7 @@ pub(super) mod tests {
                 let layout = super::super::cache::tests::layout_with_format(8192, 2, 0, rows, format);
                 let storage = staging_layout(&layout, 0, 4)?;
                 assert_eq!(storage.bytes, Staging::bytes_for_sequences(&layout, 0, 4)?);
-                assert_eq!(storage.regions.len(), 7 + 4 + 2 * 23 + if format == GqaPlaneKvLayout::Fp8 { 2 } else { 0 });
+                assert_eq!(storage.regions.len(), 8 + 4 + 2 * 23 + if format == GqaPlaneKvLayout::Fp8 { 2 } else { 0 });
                 assert!(storage.regions.windows(2).all(|r| r[0].end <= r[1].start));
                 let before = fixture.events()?.matches('D').count();
                 let arena = Arena::new(device, storage.bytes, Tag::staging("step5/test-producers"))?;
@@ -1791,6 +1825,7 @@ pub(super) mod tests {
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
                 (step as usize * 4).max(256),
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
+                cuteafd_loader::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES,
                 (regions * 4).max(256), (regions * 4).max(256), (regions * 1024).max(256), 4096];
             sizes.extend(vec![(step as usize + 7) * 512; 2 * 23]);
             let expected = cuteafd_loader::serving_capacity::PackedWeightRegions::new(sizes).unwrap().bytes;

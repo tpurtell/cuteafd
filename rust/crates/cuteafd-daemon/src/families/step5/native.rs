@@ -33,30 +33,50 @@ impl<'a> NativeLinear<'a> {
         }
         Ok(())
     }
+    // Every route reads the bucketed capture's live header, if any
+    // (`live_rows::current`): the #309 live wrappers fall back to the exact
+    // route on null and refuse to without their twin on non-null.
     fn fp8_launch(&self,rows:usize,input:Buffer,output:Buffer,scratch:&ProjectionScratch<'_>,stream:*mut c_void)->Result<()> {
         let Self::Fp8 {weights,layout,projection,..}=self else {anyhow::bail!("not a nativeFP8linear")};
         let [n,k]=layout.shape;
         let (values,scales)=super::weights::fp8_buffers(weights.buffer,&[n,k])?;
-        // SAFETY: caller retains typed buffers, final arena weights and lane-private scratch through drain.
-        unsafe {projection.launch(input.ptr,values.ptr,scales.ptr,output,scratch.buffers["fp8"],rows,k,n,stream)?;}
+        // SAFETY: caller retains typed buffers, final arena weights and lane-private scratch through drain;
+        // a live header outlives every replay of the capture that records it.
+        unsafe {projection.launch_live(input.ptr,values.ptr,scales.ptr,output,scratch.buffers["fp8"],rows,k,n,
+            super::live_rows::current(),stream)?;}
         Ok(())
     }
     pub(super) fn launch(&self,rows:usize,input:Buffer,output:Buffer,scratch:&ProjectionScratch<'_>,stream:*mut c_void)->Result<()> {
         ensure!(self.side()==TrellisSide::Output,"K-split native projection requires peer reduction");
-        match self {Self::Trellis {weights,projection}=>projection.local(rows,input,weights,scratch,output,stream),
+        match self {Self::Trellis {weights,projection}=>match super::live_rows::current() {
+                live if live.is_null()=>projection.local(rows,input,weights,scratch,output,stream),
+                live=>projection.local_live(rows,input,weights,scratch,output,live,stream)},
             Self::Fp8 {..}=>self.fp8_launch(rows,input,output,scratch,stream)}
     }
     pub(super) fn partial(&self,rows:usize,input:Buffer,output:Buffer,scratch:&ProjectionScratch<'_>,stream:*mut c_void)->Result<()> {
         ensure!(self.side()==TrellisSide::Input && output.bytes>=rows*self.shape()[0]*4,"native split output geometry");
-        match self {Self::Trellis {weights,projection}=>projection.core_into(rows,input,weights,scratch,output,stream),
+        match self {Self::Trellis {weights,projection}=>match super::live_rows::current() {
+                live if live.is_null()=>projection.core_into(rows,input,weights,scratch,output,stream),
+                live=>projection.core_into_live(rows,input,weights,scratch,output,live,stream)},
             Self::Fp8 {..}=>self.fp8_launch(rows,input,output,scratch,stream)}
     }
     pub(super) fn egress(&self,rows:usize,sum:Buffer,output:Buffer,stream:*mut c_void)->Result<()> {
-        match self {Self::Trellis {weights,projection}=>{projection.program.output(rows,sum,weights.svh.buffer,output,stream)?;Ok(())},
+        match self {Self::Trellis {weights,projection}=>{projection.program.output_live(rows,sum,weights.svh.buffer,output,
+                super::live_rows::current(),stream)?;Ok(())},
             Self::Fp8 {library,..}=>{
+                ensure!(super::live_rows::current().is_null(),"Step-5 FP8 split egress has no live route");
                 // SAFETY: caller orders reduction before narrowing disjoint retained row views.
                 unsafe {library.cuda_f32_to_bf16_async(sum,output,rows*self.shape()[0],stream)}
             }}
+    }
+    /// Live programs a bucketed section launching this projection up to `rows` lacks.
+    pub(super) fn missing_live(&self,rows:usize)->Vec<String> {
+        match self {
+            Self::Trellis {weights,projection}=>projection.missing_live(match weights.side {
+                TrellisSide::Output=>cuteafd_ffi::dense_trellis::TrellisRoute::Local,
+                TrellisSide::Input=>cuteafd_ffi::dense_trellis::TrellisRoute::Core}, rows),
+            Self::Fp8 {projection,..}=>projection.missing_live(),
+        }
     }
     fn scratch_layout(&self,rows:usize)->Result<ProjectionScratchLayout> {
         match self {Self::Trellis {weights,projection}=>ProjectionScratchLayout::new_with_fused(weights.shape[1],weights.shape[0],rows,projection.program.has_fused()),
@@ -223,6 +243,10 @@ impl<'a> NativeAttention<'a> {
         edges.dedup();
         Ok(edges)
     }
+
+    pub(super) fn missing_live(&self, rows: usize) -> Vec<String> {
+        self.qkv.iter().flatten().chain(self.o.iter()).flat_map(|linear| linear.missing_live(rows)).collect()
+    }
 }
 
 /// Mixed-attention O keeps the selected storage and typed output together.
@@ -250,19 +274,30 @@ impl<'a> OutputProjection<'a> {
         match self { Self::Bf16(program) => program.output(), Self::Fp8 { output, .. } => *output }
     }
 
+    pub(super) fn missing_live(&self) -> Vec<String> {
+        match self { Self::Bf16(program) => program.missing_live(), Self::Fp8 { program, .. } => program.missing_live() }
+    }
+
+    /// Row-tiled breakpoints of the BF16 route below `max_rows` (FP8 decodes one route to 64 rows).
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        match self { Self::Bf16(program) => program.decode_route_thresholds(max_rows), Self::Fp8 { .. } => Vec::new() }
+    }
+
     pub(super) fn launch(&self, input: *const c_void, weight: Buffer, out: Buffer,
         scratch: Buffer, rows: usize, k: usize, n: usize, stream: *mut c_void) -> Result<()> {
         match self {
             Self::Bf16(program) => {
-                // SAFETY: caller retains admitted BF16 input, weight and typed output until stream drain.
-                unsafe { program.launch_checked(input, weight.ptr, out, rows, k, n, stream)?; }
+                // SAFETY: caller retains admitted BF16 input, weight and typed output until stream drain;
+                // a bucketed capture's live header outlives its replays.
+                unsafe { program.launch_live(input, weight.ptr, out, rows, k, n, super::live_rows::current(), stream)?; }
             }
             Self::Fp8 { program, .. } => {
                 let (values, scales) = super::weights::fp8_buffers(weight, &[n,k])?;
                 // Dedicated lane-local scratch stays disjoint from every attention plane.
                 // SAFETY: disjoint admitted input/output/final weights and lane-local scratch,
                 // retained by the lane through stream drainage; no hot-path allocation.
-                unsafe { program.launch(input, values.ptr, scales.ptr, out, scratch, rows, k, n, stream)?; }
+                unsafe { program.launch_live(input, values.ptr, scales.ptr, out, scratch, rows, k, n,
+                    super::live_rows::current(), stream)?; }
             }
         }
         Ok(())
