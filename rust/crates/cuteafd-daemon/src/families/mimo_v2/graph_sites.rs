@@ -1,11 +1,11 @@
 //! Graph capture-site classification (#2303). An unclassified site is
 //! spanning: it stays prewarmed under `GRAPH_PREWARM=off` and sealed after
-//! readiness (#1878). Evidence line numbers refer to dev 672a7e25f1.
+//! readiness (#1878).
 use crate::shared::decode_graph::sites::{Scope, Table};
 
 // (site, scope, capture and host-issue-order evidence).
 pub(super) const SITES: &Table = &[
-    ("mimo_v2.segment", Scope::Declared, "engine.rs peer_segment captures TP2 push/wait in exact mode; engine/live.rs queues all exchanges outside local_graph"),
+    ("mimo_v2.segment", Scope::Declared, "engine.rs:2303 peer_segment captures the exact TP2 attention exchange. engine/live.rs:224 live_layer sends both partials after their local graphs and before the waits."),
 ];
 
 pub(super) fn spans(name: &str, declared: bool) -> bool {
