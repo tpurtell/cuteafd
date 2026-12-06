@@ -311,6 +311,7 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
             &native,
             &manifest,
             None,
+            crate::shared::decode_graph::DecodeGraphBuckets::Off,
             |pair, fit, _preweight| {
                 let mut pool = RefPagePool::new(fit.target_ranks[0].cache.pages, HCA_SOURCE_PAGE);
                 score_rows(pair, &mut pool, window, &output)

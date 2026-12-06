@@ -269,6 +269,8 @@ pub(crate) struct TargetGraphs<'a> {
     limits: Limits,
     buckets: Vec<usize>,
     draft_buckets: RefCell<Vec<usize>>,
+    live_buckets: RefCell<Option<Vec<usize>>>,
+    exact_rows: Cell<bool>,
 }
 
 impl<'a> TargetGraphs<'a> {
@@ -293,6 +295,8 @@ impl<'a> TargetGraphs<'a> {
             limits: Limits { layers, rows, slots },
             buckets,
             draft_buckets: RefCell::new(DSPARK_BASE_BUCKETS.to_vec()),
+            live_buckets: RefCell::new(None),
+            exact_rows: Cell::new(false),
         })
     }
 
@@ -334,22 +338,49 @@ impl<'a> TargetGraphs<'a> {
     pub fn active(&self) -> bool {
         capture_cycle(self.cycle.get()) && self.attached()
     }
+    pub(super) fn configure_exact_rows(&self) -> Result<()> {
+        ensure!(!self.attached() && self.touched.borrow().is_empty(),
+            "ERNIE exact-row configuration after attachment");
+        self.exact_rows.set(true);
+        *self.live_buckets.borrow_mut() = None;
+        Ok(())
+    }
+
+    pub(super) fn live_active(&self) -> bool {
+        self.live_buckets.borrow().is_some()
+    }
+
+    /// Set only before graph attachment or any capture, after all consumer
+    /// bindings/owner admission have passed. Do not mutate a live bank's keys.
+    pub(super) fn configure_live_buckets(&self, buckets: Vec<usize>) -> Result<()> {
+        ensure!(!self.attached() && self.touched.borrow().is_empty()
+            && !buckets.is_empty() && buckets.last() == self.buckets.last(),
+            "ERNIE live bucket configuration after attachment or inconsistent capacity");
+        self.exact_rows.set(false);
+        *self.live_buckets.borrow_mut() = Some(buckets);
+        Ok(())
+    }
+
     pub fn bucket_rows(&self, rows: usize) -> usize {
-        if self.attached() {
-            bucket_rows(rows, &self.buckets)
+        if self.attached() && !self.exact_rows.get() {
+            let live = self.live_buckets.borrow();
+            bucket_rows(rows, live.as_deref().unwrap_or(&self.buckets))
         } else {
             rows
         }
     }
     pub fn draft_bucket_rows(&self, members: usize) -> usize {
-        if self.attached() {
+        if self.attached() && !self.live_active() && !self.exact_rows.get() {
             bucket_rows(members, &self.draft_buckets.borrow())
         } else {
             members
         }
     }
-    pub fn target_buckets(&self) -> &[usize] {
-        &self.buckets
+    pub fn target_buckets(&self) -> Vec<usize> {
+        if self.exact_rows.get() {
+            return (1..=*self.buckets.last().expect("validated bucket capacity")).collect();
+        }
+        self.live_buckets.borrow().clone().unwrap_or_else(|| self.buckets.clone())
     }
     pub fn cycle(&self, cycle: Cycle) {
         self.cycle.set(cycle);
@@ -478,9 +509,16 @@ impl<'a> TargetGraphs<'a> {
         members: usize,
         section: Section,
         prev_ffn: bool,
-        work: impl FnMut() -> Result<()>,
+        mut work: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         debug_assert!(section.is_draft());
+        // W0 exact-row outside graph lock. Never pad target-live draft/tap
+        // work or record a stale per-step target header in the draft bank.
+        if self.live_active() || self.exact_rows.get() {
+            crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
+                .validate("ernie55_flash.dspark", None)?;
+            return work();
+        }
         unsafe { self.run(Key::new(layer, members, section, prev_ffn), work) }
     }
 
