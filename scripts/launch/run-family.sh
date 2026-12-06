@@ -3341,7 +3341,8 @@ peers=()
 [[ -z "$deployment_peer_csv" ]] || IFS=, read -r -a peers <<<"$deployment_peer_csv"
 # Recipe registration is not proof that this seal/image contains its TP variants.
 package_requirements="$(jq -c '.artifact_requirements.spark_packages // {}' <<<"$deployment_json")"
-if [[ "$package_requirements" != '{}' ]]; then
+pmul_manifest_sha256="$(jq -r '.artifact_requirements.pmul_roles.spark_manifest_sha256 // empty' <<<"$deployment_json")"
+if [[ "$package_requirements" != '{}' || -n "$pmul_manifest_sha256" ]]; then
   for rank in "${spark_expert_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
     identity="$checkpoint_family $host image $spark_image"
@@ -3354,6 +3355,9 @@ if [[ "$package_requirements" != '{}' ]]; then
         "$package_requirements" "$identity slot $wip_slot" "$wip_remote_root_default" "$wip_slot"
     else
       printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$package_requirements" "$identity"
+    fi
+    if [[ -n "$pmul_manifest_sha256" ]]; then
+      printf -v package_command '%s --pmul-manifest-sha256 %q' "$package_command" "$pmul_manifest_sha256"
     fi
     timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$package_command" < "$repo_root/scripts/launch/preflight-spark-packages.py" ||
       release_die "$host is missing deployment Spark packages (before startup)"

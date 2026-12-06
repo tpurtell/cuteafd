@@ -53,7 +53,9 @@ pub enum SparkAdmission {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ArtifactRequirements {
+pub struct ArtifactRequirements<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pmul_roles: Option<&'a crate::families::kimi_k3::pmul::DeploymentRoles>,
     /// Exact package-relative directories required on every expert host.
     pub spark_packages: std::collections::BTreeMap<String, Vec<String>>,
     pub verify_live_identity: bool,
@@ -101,7 +103,7 @@ pub struct DeploymentSpec<'a> {
     pub encoder: Option<&'a EncoderPlacement>,
     pub audio_encoder: Option<&'a EncoderPlacement>,
     pub encoder_plan_hash: &'a str,
-    pub artifact_requirements: ArtifactRequirements,
+    pub artifact_requirements: ArtifactRequirements<'a>,
     pub executable: bool,
     /// Includes release-ready deployments and native-admitted, unqualified WIP runtimes.
     pub wip_launchable: bool,
@@ -142,8 +144,15 @@ impl<'a> DeploymentSpec<'a> {
         let exl3 = report.experts.as_ref().is_some_and(|e| e.package.contains("exl3"));
         let topology = Topology { tp: ranks };
         let mut spark_packages = std::collections::BTreeMap::new();
-        if ranks > 0 {
-            ensure!(ranks <= 8, "Spark transport supports at most eight ranks");
+        let pmul_roles = report.pmul_roles.as_ref();
+        ensure!(pmul_roles.is_some() == report.startup_admission.is_some(),
+            "incomplete Kimi PMUL role or pending startup admission");
+        if pmul_roles.is_some() {
+            ensure!(family == "kimi_k3" && native.is_none() && report.experts.is_none() && report.placement_supported
+                && report.solver_placement.is_some(), "Kimi PMUL deployment requires its selected native roles and placement");
+        }
+        ensure!(ranks <= 8, "Spark transport supports at most eight ranks");
+        if ranks > 0 && pmul_roles.is_none() {
             let experts = report.experts.as_ref().context("Spark deployment requires an expert package")?;
             let intermediate = report.spec.as_ref().and_then(|spec| spec.moe.as_ref())
                 .context("Spark deployment requires routed expert geometry")?.intermediate;
@@ -198,7 +207,7 @@ impl<'a> DeploymentSpec<'a> {
             estimated_placement: report.solver_placement.as_ref(), memory_layout,
             encoder: report.encoder.as_ref(), audio_encoder: report.audio_encoder.as_ref(),
             encoder_plan_hash: &report.encoder_plan_hash,
-            artifact_requirements: ArtifactRequirements { spark_packages, verify_live_identity: true,
+            artifact_requirements: ArtifactRequirements { pmul_roles, spark_packages, verify_live_identity: true,
                 verify_resolved_config_fingerprint: family == "deepseek_v41",
                 require_symbols_verified: spark_tp_role.is_some(),
                 verify_native_library_sha256: spark_tp_role.is_some(), spark_tp_role,
@@ -415,6 +424,9 @@ mod tests {
         assert_eq!(direct.startup_admission, Some(StartupAdmission::PmulRoleModules));
         assert_eq!(serde_json::to_value(&direct)?["startup_admission"], "pmul_role_modules");
         assert!(render(&direct).contains("startup requires physical role module admission"));
+        let deployment_options = DeploymentOptions { rtx_gpus: 1, speculator: "off".into(), ..Default::default() };
+        assert!(DeploymentSpec::from_report(&direct, &deployment_options).unwrap_err().to_string()
+            .contains("incomplete Kimi PMUL role"));
 
         let mut push = accepted.clone();
         push.finish_pmul_candidate(|| Ok(true))?;

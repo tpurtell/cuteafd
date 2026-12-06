@@ -2,6 +2,7 @@
 """CPU-only proof of the deployment's exact Spark packages, before startup."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -20,10 +21,27 @@ def verify(root, requirements, identity):
                 raise ValueError(f'{identity}: missing Spark package {package}/{layout}')
 
 
+def verify_pmul(root, manifest, expected, identity):
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    if digest != expected:
+        raise ValueError(f'{identity}: PMUL worker PROGRAMS.json differs from the validated SM121 companion')
+    if not (root / "libcuteafd_native.so").is_file():
+        raise ValueError(f'{identity}: missing native Spark library for PMUL')
+
+
 def main():
     try:
-        requirements, identity, *roots = sys.argv[1:]
-        verify(Path(roots[0] if roots else '/opt/cuteafd/lib').expanduser(), json.loads(requirements), identity)
+        parser = argparse.ArgumentParser()
+        parser.add_argument('requirements')
+        parser.add_argument('identity')
+        parser.add_argument('root', nargs='?', type=Path)
+        parser.add_argument('--pmul-manifest-sha256')
+        args = parser.parse_args()
+        root = args.root.expanduser() if args.root is not None else Path('/opt/cuteafd/lib')
+        verify(root, json.loads(args.requirements), args.identity)
+        if args.pmul_manifest_sha256 is not None:
+            manifest = root / 'PROGRAMS.json' if args.root is not None else root.parent / 'share/PROGRAMS.json'
+            verify_pmul(root, manifest, args.pmul_manifest_sha256, args.identity)
     except (ValueError, OSError) as error:
         print(error, file=sys.stderr)
         return 2

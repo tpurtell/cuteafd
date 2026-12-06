@@ -25,6 +25,28 @@ pub fn programs(path: &Path, role: Role) -> Result<RolePrograms> {
     Ok(programs)
 }
 
+/// Identity of the validated SM120 coordinator and its exact SM121 companion.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DeploymentRoles {
+    pub coordinator_seal: String,
+    pub spark_seal: String,
+    pub spark_manifest_sha256: String,
+}
+
+pub(crate) fn deployment_programs(path: &Path) -> Result<(RolePrograms, RolePrograms, DeploymentRoles)> {
+    use sha2::{Digest, Sha256};
+    let coordinator = programs(path, Role::Rtx)?;
+    let companion = path.with_file_name("PROGRAMS.spark.json");
+    let bytes = std::fs::read(&companion).with_context(|| format!("reading {}", companion.display()))?;
+    let worker = RolePrograms::from_manifest(&serde_json::from_slice(&bytes)?, Role::Spark)?;
+    let roles = DeploymentRoles {
+        coordinator_seal: coordinator.seal().to_owned(),
+        spark_seal: worker.seal().to_owned(),
+        spark_manifest_sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    Ok((coordinator, worker, roles))
+}
+
 /// Three distinct device allocations retained by each active local expert lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtxBuffers {

@@ -306,6 +306,8 @@ impl StartupAdmission {
 pub struct PlanReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_admission: Option<StartupAdmission>,
+    #[serde(skip)]
+    pub(crate) pmul_roles: Option<crate::families::kimi_k3::pmul::DeploymentRoles>,
     /// Per-role file sizes for the selected native schedules. Excluded from device memory totals.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
@@ -1106,6 +1108,7 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
         startup_admission: None,
+        pmul_roles: None,
         pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
         mapped_placement: Default::default(),

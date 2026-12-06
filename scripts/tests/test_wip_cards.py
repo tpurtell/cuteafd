@@ -4517,6 +4517,23 @@ def test_shared_launcher_package_verifier_requires_every_rank(tmp_path):
     verifier.verify(tmp_path, {package: layouts}, 'ml4 seal fixture')
 
 
+def test_pmul_spark_preflight_matches_exact_worker_companion_and_native_library(tmp_path):
+    import hashlib
+    spec = importlib.util.spec_from_file_location('spark_preflight', ROOT / 'scripts/launch/preflight-spark-packages.py')
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    manifest = tmp_path / 'PROGRAMS.json'
+    manifest.write_bytes(b'{"role":"spark"}')
+    expected = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match='missing native Spark library'):
+        verifier.verify_pmul(tmp_path, manifest, expected, 'worker')
+    (tmp_path / 'libcuteafd_native.so').touch()
+    verifier.verify_pmul(tmp_path, manifest, expected, 'worker')
+    manifest.write_bytes(b'{"role":"coordinator"}')
+    with pytest.raises(ValueError, match='differs from the validated SM121 companion'):
+        verifier.verify_pmul(tmp_path, manifest, expected, 'worker')
+
+
 def test_spark_package_preflight_resolves_the_slot_on_the_sparks_own_home(tmp_path, monkeypatch, capsys):
     """The launcher passes a ~-relative WIP slot root; the Spark expands it against its own HOME,
     which need not be the coordinator's."""

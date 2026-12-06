@@ -1,7 +1,6 @@
 //! Kimi physical-owner admission with checkpoint residency and shared native allocation layouts.
 use super::{Model, RoutedWeights};
 use crate::families::kimi_k3::pmul;
-use cuteafd_ffi::pmul1x::Role;
 use anyhow::Context;
 use crate::families::kimi_k3::{allocation, core};
 use crate::placement::families::kimi::{self, ExpertProfile, FixedOwner, KimiRecipe, SparkOwner, tp2_arenas, whole_arenas};
@@ -133,10 +132,13 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let pmul_programs = if pmul {
         let checked = (|| -> anyhow::Result<_> {
             super::pmul_source(input.checkpoint().view.as_ref().context("PMUL1x selected view")?, opts.spark_reply_formats)?;
-            Ok((pmul::programs(path, Role::Rtx)?, pmul::programs(path, Role::Spark)?))
+            pmul::deployment_programs(path)
         })();
         match checked {
-            Ok(programs) => Some(programs),
+            Ok((rtx, spark, roles)) => {
+                report.pmul_roles = Some(roles);
+                Some((rtx, spark))
+            },
             Err(error) => {
                 report.refuse_placement(format!("Kimi PMUL1x role admission refused: {error:#}"),
                     "Supply the matching native union program inventories for the selected roles.");
