@@ -8,7 +8,9 @@ selection, selected-GQA readers, router weights and the expert input quant),
 built by the same compiler with the same arguments plus ``live_rows=True``
 (``export_b12x_step5_aot.builders(..., live=True)``), and the shared #309 twins
 of its native FP8 and BF16 projections and its non-fused K6 trellis chain
-(``_shared.append_live_twins``).
+(``_shared.append_live_twins``), plus the fused K8 live twins of its MC K8
+compact cores (:func:`step5_fused_k8_live_programs`): a K8 shape with a fused
+program decodes through it in both bucket arms, so it has no non-fused twin.
 
 Section programs only: KV plane packers and cache commits run in eager
 staging, rope tables at load, and the final norm and MTP projection in the
@@ -20,8 +22,10 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+from functools import partial
+
 from live_programs import LiveExportContext
-from live_programs._shared import append_live_twins
+from live_programs._shared import _bootstrap_pinned_sparkinfer, append_live_twins
 
 GEOMETRIES = {"step5": 64, "step52": 32}
 GROUPS = ("pointwise", "projections", "attention", "metadata", "native")
@@ -37,6 +41,43 @@ DRAFT_O_SHAPES = frozenset({(12288, 4096), (6144, 4096)})
 TRELLIS_GEOMETRIES = frozenset({(4096, 12288, 1), (4096, 6144, 1), (4096, 768, 1), (4096, 384, 1),
                                 (12288, 4096, 1), (6144, 4096, 2), (4096, 1536, 1), (1536, 4096, 1),
                                 (4096, 13824, 1), (13824, 4096, 1)})
+
+
+def compile_trellis_linear_fused_live(**params):
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
+    return compile_trellis_linear_fused_aot(**params)
+
+
+def step5_fused_k8_live_programs(families) -> list:
+    """``{fused_program}_live`` twins of the target layers' fused K8 cores (``k8-compact``).
+
+    Stems follow ``shapes_for(families)`` canonical names, as ``row_policies(families)``
+    names the exact fused program; the vocabulary head and MTP run eager and get none.
+    """
+    aot = str(Path(__file__).resolve().parents[1])
+    if aot not in sys.path:
+        sys.path.insert(0, aot)
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+
+    keys = {(*geometry, 8) for geometry in TRELLIS_GEOMETRIES}
+    fused_rows = min(4096, dense_aot.FUSED_K8_MAX_ROWS)
+    out, seen = [], set()
+    for item in dense_aot.shapes_for(families):
+        name, k, n, side = item[:4]
+        if (dense_aot._bits(item) != 8 or dense_aot._key(item) not in keys
+                or (k, n, side) in dense_aot.FUSED_K8_EXCLUDED):
+            continue
+        output = "raw_f32" if side == 2 else dense_aot.output_dtype(k, n, side, dense_aot.F32_OUTPUTS)
+        for codebook in dense_aot._codebooks(name):
+            stem = f"trellis_{name}_{codebook}_k8_fused_live"
+            if stem in seen:
+                continue
+            seen.add(stem)
+            params = dict(input_features=k, output_features=n, bits=8, codebook=codebook, sharded_side=side,
+                          max_rows=fused_rows, input_dtype="bf16", output_dtype=output, live_rows=True)
+            out.append((stem, "trellis_linear_fused", params, partial(compile_trellis_linear_fused_live, **params)))
+    return out
 
 
 def _exporter():
@@ -93,4 +134,8 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     for name in active:
         work += [(name, *item) for item in step5_live_programs(
             GEOMETRIES[name], ctx.prefill_rows, ctx.geometry_context(name, ctx.max_context), p3c_k3_kv=k3)]
+    if "dense_trellis_k6" in ctx.geometries and "step5" in ctx.dense_families:
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [("dense_trellis_k6", *item) for item in step5_fused_k8_live_programs(ctx.dense_families)
+                 if ("dense_trellis_k6", item[0]) not in existing]
     append_live_twins(work, is_section_projection)
