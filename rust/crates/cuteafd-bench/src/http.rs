@@ -1,6 +1,6 @@
 //! `/bench` and `/v1/bench/*`, the lockout of other inference while a run is
 //! active. Controls require the server's API key, including on private networks.
-use crate::client::BENCH_HEADER;
+use crate::client::{BENCH_HEADER, COLD_HEADER};
 use crate::profiles::Profile;
 use crate::render;
 use crate::report::Report;
@@ -31,8 +31,24 @@ fn inference(method: &Method, headers: &HeaderMap, path: &str) -> bool {
         || (headers.contains_key(header::UPGRADE) && matches!(path, "/v1/responses" | "/v1/realtime"))
 }
 
-/// Refuses other clients' inference with 503 + Retry-After while a run is active.
-pub async fn lockout(State(bench): State<Arc<Bench>>, request: Request, next: Next) -> Response {
+/// Reclaims an unclaimed cold probe if an inner extractor rejects the request
+/// before `openai::build` claims it.
+struct ColdProbeGuard {
+    id: String,
+    _probe: Arc<cuteafd_api::openai::probe::Probe>,
+}
+
+impl Drop for ColdProbeGuard {
+    fn drop(&mut self) {
+        let _ = cuteafd_api::openai::probe::registry().claim(&self.id);
+    }
+}
+
+/// Refuses other clients' inference with 503 + Retry-After while a run is active,
+/// and translates authorised [`COLD_HEADER`] requests on `/v1/chat/completions`
+/// into one-shot in-process cold probes so concurrent external sweeps stay cold
+/// on the ordinary streaming path.
+pub async fn lockout(State(bench): State<Arc<Bench>>, mut request: Request, next: Next) -> Response {
     if inference(request.method(), request.headers(), request.uri().path()) {
         // The run's own requests carry its token; tools it runs as subprocesses
         // (tool-eval-bench) pass it as their API key.
@@ -48,6 +64,35 @@ pub async fn lockout(State(bench): State<Arc<Bench>>, request: Request, next: Ne
             return response;
         }
     }
+    let _cold_probe = if request.method() == Method::POST
+        && request.uri().path() == "/v1/chat/completions"
+        && request.headers().contains_key(COLD_HEADER)
+    {
+        if request.headers().get(COLD_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+                "message": format!("{COLD_HEADER} must be \"1\""),
+                "type": "invalid_request_error"}}))).into_response();
+        }
+        if request.headers().contains_key(cuteafd_api::openai::probe::HEADER) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+                "message": format!("{COLD_HEADER} cannot be combined with {}", cuteafd_api::openai::probe::HEADER),
+                "type": "invalid_request_error"}}))).into_response();
+        }
+        let own = request.headers().get(BENCH_HEADER).and_then(|v| v.to_str().ok())
+            .is_some_and(|t| bench.accepts_internal(t));
+        if !own && !authorized(&bench, None, request.headers()) {
+            return forbidden();
+        }
+        let (id, probe) = cuteafd_api::openai::probe::registry()
+            .register(cuteafd_api::openai::probe::ProbeSpec { cold: true, ..Default::default() });
+        request.headers_mut().insert(
+            cuteafd_api::openai::probe::HEADER,
+            HeaderValue::from_str(&id).expect("probe uuid is valid header value"),
+        );
+        Some(ColdProbeGuard { id, _probe: probe })
+    } else {
+        None
+    };
     next.run(request).await
 }
 
@@ -741,6 +786,83 @@ mod tests {
         let latest = current.panel("fidelity").unwrap().latest().unwrap();
         assert!(latest["paired"]["unavailable"].as_str().unwrap().contains("different tiers"));
         assert!(latest["paired_prefill"]["unavailable"].as_str().unwrap().contains("different tiers"));
+    }
+
+    #[tokio::test]
+    async fn cold_header_requires_authorization_validates_and_supports_concurrent_waves() {
+        use tower::ServiceExt;
+        let secret = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(secret.path(), "c".repeat(64)).unwrap();
+        let gate = cuteafd_api::console_gate::ConsoleGate::from_file(secret.path(), false).unwrap();
+
+        let bench = Bench::new(crate::store::Store::memory().unwrap());
+        bench.set_console_gate(gate.clone());
+        bench.set_api_key(cuteafd_api::openai::auth::ApiKey::new("bench-key").unwrap());
+        let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_in = seen_ids.clone();
+        let rejected_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let rejected_in = rejected_id.clone();
+        let inner = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap, body: String| {
+            let seen = seen_in.clone();
+            let rejected = rejected_in.clone();
+            async move {
+                let id = headers.get(cuteafd_api::openai::probe::HEADER)
+                    .and_then(|v| v.to_str().ok()).unwrap().to_string();
+                if body == "reject-early" {
+                    *rejected.lock().unwrap() = Some(id);
+                    return (StatusCode::BAD_REQUEST, "bad body").into_response();
+                }
+                let claimed = cuteafd_api::openai::probe::registry().claim(&id).expect("registered cold probe");
+                assert!(claimed.spec.cold && !claimed.spec.no_speculation && !claimed.spec.pair_exempt);
+                seen.lock().unwrap().push(id);
+                StatusCode::OK.into_response()
+            }
+        }));
+        let app = gate.mount(mount(inner, bench));
+
+        // Unauthenticated cold header -> 403 Forbidden (never registers a probe).
+        let unauth = Request::post("/v1/chat/completions").header(COLD_HEADER, "1").body(Body::from("{}")).unwrap();
+        assert_eq!(app.clone().oneshot(unauth).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Wrong value or combined with x-cuteafd-probe -> 400 Bad Request.
+        let bad_val = Request::post("/v1/chat/completions").header(COLD_HEADER, "0")
+            .header("Authorization", "Bearer bench-key").body(Body::from("{}")).unwrap();
+        assert_eq!(app.clone().oneshot(bad_val).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let conflict = Request::post("/v1/chat/completions").header(COLD_HEADER, "1")
+            .header(cuteafd_api::openai::probe::HEADER, "existing")
+            .header("Authorization", "Bearer bench-key").body(Body::from("{}")).unwrap();
+        assert_eq!(app.clone().oneshot(conflict).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // Console cookie authorizes cold header on keyless or keyed servers.
+        let unlock = app.clone().oneshot(Request::get(format!("/console/unlock?token={}", "c".repeat(64)))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        let cookie = unlock.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let by_cookie = Request::post("/v1/chat/completions").header(COLD_HEADER, "1")
+            .header("cookie", cookie).body(Body::from("{}")).unwrap();
+        assert_eq!(app.clone().oneshot(by_cookie).await.unwrap().status(), StatusCode::OK);
+
+        // Concurrent wave of 4 cold requests all succeed with distinct claimed probes.
+        let futs: Vec<_> = (0..4).map(|_| {
+            let app = app.clone();
+            async move {
+                let req = Request::post("/v1/chat/completions").header(COLD_HEADER, "1")
+                    .header("Authorization", "Bearer bench-key").body(Body::from("{}")).unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        }).collect();
+        let statuses = futures::future::join_all(futs).await;
+        assert_eq!(statuses, vec![StatusCode::OK; 4]);
+        let ids = seen_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 5);
+
+        // Early inner rejection reclaims its unclaimed probe via ColdProbeGuard.
+        let rejected = Request::post("/v1/chat/completions").header(COLD_HEADER, "1")
+            .header("Authorization", "Bearer bench-key").body(Body::from("reject-early")).unwrap();
+        assert_eq!(app.oneshot(rejected).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let leaked_id = rejected_id.lock().unwrap().clone().expect("header injected");
+        assert!(cuteafd_api::openai::probe::registry().claim(&leaked_id).is_none(),
+            "ColdProbeGuard must reclaim unclaimed probe on early rejection");
     }
 
     #[test]

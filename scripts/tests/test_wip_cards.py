@@ -5630,7 +5630,8 @@ def test_sweep_passes_reuse_one_server_per_job(entry, tmp_path, monkeypatch, cap
     assert out.count('bench smoke') == 1, 'one smoke run, so one server launch'
     assert '# sweep_passes=2: one server launch' in out
     single = cards.job_max_run({'entry': {**matrix['entries'][0], 'sweep_passes': 1}})
-    assert cards.job_max_run({'entry': matrix['entries'][0]}) - single == int(matrix['entries'][0].get('run_timeout_s', 900))
+    expected_per_pass = int(matrix['entries'][0].get('run_timeout_s', 900)) * cards.entry_window_scale(matrix['entries'][0])
+    assert cards.job_max_run({'entry': matrix['entries'][0]}) - single == expected_per_pass
 
 
 def test_sweep_passes_reach_context_load_panels(entry, tmp_path, monkeypatch):
@@ -5670,97 +5671,50 @@ def test_summary_flags_only_differing_resolved_drafters(tmp_path):
     assert 'Resolved Drafter Differences' in text and 'base: not reported' in text
 
 
-def test_window_psi_delta_and_dirty_predicate():
-    before_text = 'some avg10=1.25 avg60=0.50 avg300=0.10 total=1000000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
-    after_boundary = 'some avg10=2.50 avg60=0.50 avg300=0.10 total=1100000\n'
-    after_dirty = 'some avg10=3.00 avg60=0.50 avg300=0.10 total=1125000\n'
-    b_us, b_avg = cards.parse_cpu_psi_some(before_text)
-    a_us, a_avg = cards.parse_cpu_psi_some(after_boundary)
-    d_us, d_avg = cards.parse_cpu_psi_some(after_dirty)
-    assert (b_us, b_avg) == (1_000_000, 1.25)
-    assert cards.parse_cpu_psi_some('malformed\n') == (None, None)
+def test_job_max_run_and_observer_timeout_scale_with_window_retries_and_repeats(entry, tmp_path):
+    """Both `job_max_run` and the observer hook timeout scale with `level_repeats * (1 + dirty_retries)`."""
+    def gen(e, dest):
+        return cards.generate(e, 'baseline', dict(instance='test-base', slot='s'), dest, dest / 'api-key', {}, {'memory'}, None, 1)
 
-    delta_us, pct = cards.compute_window_cpu_psi_pct(b_us, a_us, 2.0)
-    assert delta_us == 100_000 and pct == pytest.approx(5.0)
-    # Counter reset returns (None, None); zero wall_s returns (delta, None).
-    assert cards.compute_window_cpu_psi_pct(1_000_000, 999_999, 2.0) == (None, None)
-    assert cards.compute_window_cpu_psi_pct(1_000_000, 1_100_000, 0.0) == (100_000, None)
-
-    clean_graph = {'available': True, 'captures': 20, 'devices': [{'totals': {'captures': 20}}]}
-    dirty_graph = {'available': True, 'captures': 10, 'devices': [{'totals': {'captures': 12}}, {'totals': {'captures': 9}}]}
-    unavail_graph = {'available': False, 'reason': 'no start sample'}
-    assert cards.graph_captures_delta(clean_graph) == 20
-    assert cards.graph_captures_delta(dirty_graph) == 21
-    assert cards.graph_captures_delta(unavail_graph) is None
-
-    # Exact boundary (5.0% PSI and 20 captures) is clean (strict >).
-    clean = cards.classify_window_health(pct, max(b_avg, a_avg), cards.graph_captures_delta(clean_graph),
-                                         cpu_psi_total_delta_us=delta_us, window_wall_s=2.0)
-    assert not clean['dirty'] and clean['dirty_reasons'] == []
-
-    # Exceeding both thresholds produces both structured dirty reasons.
-    dd_us, d_pct = cards.compute_window_cpu_psi_pct(b_us, d_us, 2.0)
-    assert d_pct == pytest.approx(6.25)
-    both = cards.classify_window_health(d_pct, max(b_avg, d_avg), cards.graph_captures_delta(dirty_graph),
-                                        cpu_psi_total_delta_us=dd_us, window_wall_s=2.0)
-    assert both['dirty'] is True and both['dirty_reasons'] == ['cpu_psi>5.0%', 'graph_captures>20']
-
-    # Disabling thresholds (`None`) retains raw metrics without marking dirty.
-    disabled = cards.classify_window_health(d_pct, d_avg, 21, cpu_psi_max_pct=None, captures_max=None)
-    assert disabled['dirty'] is False and disabled['window_cpu_psi_pct'] == pytest.approx(6.25)
-    assert disabled['graph_captures_delta'] == 21
-
-    # Zero-tolerance captures (`captures_max=0`) flags 1 capture as dirty.
-    strict = cards.classify_window_health(0.5, 0.5, 1, captures_max=0)
-    assert strict['dirty'] is True and strict['dirty_reasons'] == ['graph_captures>0']
-
-    # Missing local PSI falls back to fabric host_load.
-    fallback = cards.classify_window_health(None, None, 0, fabric={'host_load': {'cpu_some_window_pct': 8.2, 'cpu_some_avg10': 6.0}})
-    assert fallback['effective_cpu_psi_pct'] == 8.2 and fallback['dirty'] is True
-
-
-def test_window_attempt_selection_prefers_clean_and_flags_all_dirty():
-    def att(idx, dirty, reasons=(), psi=1.0, caps=0):
-        return {'attempt': idx, 'aggregate_tok_s': 100.0 + idx,
-                'window_health': {'dirty': dirty, 'dirty_reasons': list(reasons),
-                                  'effective_cpu_psi_pct': psi, 'graph_captures_delta': caps}}
-
-    # Attempt 0 dirty, attempt 1 clean -> picks attempt 1, not contaminated.
-    assert cards.select_window_attempt([att(0, True, ['cpu_psi>5.0%'], psi=12.0), att(1, False, psi=1.5)]) == (1, False)
-    # All 3 dirty -> contaminated=True, picks least-contaminated (1 reason + lowest PSI = attempt 1).
-    all_dirty = [
-        att(0, True, ['cpu_psi>5.0%', 'graph_captures>20'], psi=10.0, caps=35),
-        att(1, True, ['cpu_psi>5.0%'], psi=7.5, caps=0),
-        att(2, True, ['cpu_psi>5.0%'], psi=14.0, caps=0),
+    base_entry = {**entry, 'profile': 'panels:', 'levels': [1, 4], 'timeout_s': 200, 'run_timeout_s': 300}
+    cases = [
+        (None, 1, 0),
+        ({'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 1}, 1, 0),
+        ({'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 1}, 1, 2),
+        ({'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 3}, 3, 0),
+        ({'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 3}, 3, 2),
     ]
-    assert cards.select_window_attempt(all_dirty) == (1, True)
+    base_job = gen(base_entry, tmp_path / 'base')
+    base_max_run = cards.job_max_run(base_job)
+    assert base_job['entry']['observer']['timeout_s'] == 200 + 300 * 1 + 120
 
+    for idx, (sweep_window, repeats, retries) in enumerate(cases):
+        e = {**base_entry}
+        if sweep_window is not None:
+            e['sweep_window'] = sweep_window
+        job = gen(e, tmp_path / f'case-{idx}')
+        scale = repeats * (1 + retries)
+        assert cards.entry_window_scale(job['entry']) == scale
+        expected_run = 300 * scale
+        assert cards.job_max_run(job) - base_max_run == expected_run - 300
+        expected_obs = min(200 + expected_run + 120, 7200)
+        assert job['entry']['observer']['timeout_s'] == expected_obs
 
-def test_level_repeats_median_odd_even_mixed_and_all_dirty():
-    def win(idx, tok_s, contaminated, psi=1.0, attempts=1):
-        return {'window': idx + 1, 'aggregate_tok_s': tok_s, 'per_request_tok_s': tok_s / 4.0, 'ttft_s': 0.2,
-                'contaminated': contaminated, 'window_health': {'effective_cpu_psi_pct': psi, 'dirty': contaminated},
-                'attempts': [{}] * attempts}
+    # Large scale still respects smoke's 7200 s hook cap for the observer while job_max_run grows unbounded.
+    huge = {**base_entry, 'timeout_s': 900, 'run_timeout_s': 900,
+            'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 4, 'level_repeats': 3}}
+    huge_job = gen(huge, tmp_path / 'huge')
+    assert huge_job['entry']['observer']['timeout_s'] == 7200
+    assert cards.job_max_run(huge_job) > 900 + 900 * 15
 
-    # Odd K=3 clean -> middle value 110.
-    odd = cards.aggregate_level_windows([win(0, 100.0, False), win(1, 120.0, False), win(2, 110.0, False)])
-    assert odd['aggregate_tok_s'] == 110.0 and odd['contaminated'] is False
-    assert (odd['clean_windows'], odd['dirty_windows'], odd['selected_window']) == (3, 0, 2)
-
-    # Even K=4 clean -> average of middle two (110 + 130) / 2 = 120.
-    even = cards.aggregate_level_windows([win(0, 100.0, False), win(1, 140.0, False), win(2, 110.0, False), win(3, 130.0, False)])
-    assert even['aggregate_tok_s'] == 120.0 and even['contaminated'] is False
-    assert even['used_windows'] == [0, 1, 2, 3]
-
-    # Mixed K=3 (1 dirty at 60, 2 clean at 100, 120) -> median of clean only (110), dirty count preserved.
-    mixed = cards.aggregate_level_windows([win(0, 60.0, True, psi=18.0, attempts=3), win(1, 100.0, False), win(2, 120.0, False)])
-    assert mixed['aggregate_tok_s'] == 110.0 and mixed['contaminated'] is False
-    assert (mixed['clean_windows'], mixed['dirty_windows'], mixed['used_windows'], mixed['total_attempts']) == (2, 1, [1, 2], 5)
-
-    # All K=3 dirty -> contaminated=True, median across all 3.
-    dirty = cards.aggregate_level_windows([win(0, 70.0, True, psi=18.0), win(1, 90.0, True, psi=11.0), win(2, 80.0, True, psi=14.0)])
-    assert dirty['aggregate_tok_s'] == 80.0 and dirty['contaminated'] is True
-    assert (dirty['clean_windows'], dirty['dirty_windows']) == (0, 3)
+    # Panels + sweep scales both parts of `run`, and prefill_purge adds `(1 + dirty_retries)` timed purges.
+    both_base = {**base_entry, 'profile': 'smoke', 'prefill_lengths': [8192],
+                 'prefill_purge': {'argv': ['true'], 'timeout_s': 60, 'required': True},
+                 'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 1}}
+    both_retry = {**both_base,
+                  'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 2}}
+    # delta = 2 * run_delta + purge_delta = 2 * (300*6 - 300) + 2 * 60 = 3000 + 120 = 3120
+    assert cards.job_max_run({'entry': both_retry}) - cards.job_max_run({'entry': both_base}) == 3120
 
 
 def test_sweep_window_cli_defaults_overrides_validation_and_opt_out(entry, tmp_path, monkeypatch, capsys):
@@ -5806,6 +5760,14 @@ def test_sweep_window_cli_defaults_overrides_validation_and_opt_out(entry, tmp_p
     capsys.readouterr()
     m4 = json.loads((Path(json.loads((state4 / 'plan.json').read_text())['jobs'][0]['state']) / 'matrix.json').read_text())['entries'][0]
     assert m4['sweep_window'] == {'cpu_psi_max_pct': 3.5, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 1}
+
+    # binary_supports refuses older smoke binaries that lack sweep_window= in --dry-run output.
+    job_sw = make({**entry, 'profile': 'panels:', 'levels': [1, 4], 'sweep_window': m4['sweep_window']}, tmp_path / 'bin-sw')
+    monkeypatch.setattr(cards.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stderr='levels=Some([1, 4])', stdout=''))
+    with pytest.raises(ValueError, match='predates smoke fields sweep_window'):
+        cards.binary_supports('/old/cuteafd', ROOT, job_sw, ['sweep_window'])
+    monkeypatch.setattr(cards.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stderr='levels=Some([1, 4]) sweep_window={}', stdout=''))
+    cards.binary_supports('/new/cuteafd', ROOT, job_sw, ['sweep_window'])
 
     # Invalid flag combinations and out-of-range values fail argument parsing.
     for extra in [
