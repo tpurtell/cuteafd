@@ -48,10 +48,16 @@ impl<'a> LivePrograms<'a> {
             !header.is_null() && self.header.get().is_null(),
             "invalid HY4 capture header scope"
         );
+        struct ClearHeader<'a>(&'a Cell<*mut c_void>);
+        impl Drop for ClearHeader<'_> {
+            fn drop(&mut self) {
+                self.0.set(std::ptr::null_mut());
+            }
+        }
+
         self.header.set(header);
-        let result = run();
-        self.header.set(std::ptr::null_mut());
-        result
+        let _guard = ClearHeader(&self.header);
+        run()
     }
 
     /// # Safety
@@ -109,6 +115,29 @@ pub(crate) fn pad_dsa_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_header_clears_on_unwind_and_can_be_reused() -> Result<()> {
+        let programs = LivePrograms::default();
+        let mut rows = 3_u32;
+        let header = std::ptr::from_mut(&mut rows);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            programs.with_header(header.cast(), || -> Result<()> {
+                panic!("interrupted capture")
+            })
+        }));
+        assert_eq!(
+            panic.unwrap_err().downcast_ref::<&str>(),
+            Some(&"interrupted capture")
+        );
+        assert!(programs.header().is_null());
+        assert_eq!(
+            programs.with_header(header.cast(), || Ok(programs.header()))?,
+            header.cast_const()
+        );
+        assert!(programs.header().is_null());
+        Ok(())
+    }
 
     #[test]
     fn sparse_metadata_preserves_owner_and_zero_candidate_rows() -> Result<()> {
