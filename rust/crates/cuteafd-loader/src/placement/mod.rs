@@ -326,6 +326,10 @@ pub struct ExecutorModes {
     pub family: &'static str,
     /// Every mode the executor runs, on any layer.
     pub modes: &'static [LayerMode],
+    /// Allowed homes for independently placed draft/MTP routed expert arenas
+    /// (`Placement::draft_experts`); empty when the executor runs no separate
+    /// solved draft expert residency.
+    pub draft_experts: &'static [ExpertHome],
     /// Whether it runs hop points beyond the entry broadcast (ownership
     /// boundaries, split-FFN broadcasts, the exit hop to the head's GPU).
     pub hops: bool,
@@ -338,12 +342,56 @@ impl ExecutorModes {
         self.modes.contains(&mode)
     }
 
-    /// Refuses `placement` unless every layer's mode and every hop is one
-    /// this executor runs.
+    /// Refuses `placement.draft_experts` unless its mode, expert home, layers,
+    /// arena size, and unit-map fingerprints are supported by this executor.
+    pub fn check_draft_experts(&self, placement: &Placement) -> Result<(), PlacementError> {
+        let Some(draft) = &placement.draft_experts else {
+            return Ok(());
+        };
+        if !self.runs(draft.mode) {
+            return Err(PlacementError::UnsupportedMode {
+                family: self.family,
+                layer: draft.layers.first().copied().unwrap_or(placement.layers.len()),
+                mode: draft.mode,
+            });
+        }
+        if !self.draft_experts.contains(&draft.experts) {
+            return Err(PlacementError::UnsupportedDraftExperts {
+                family: self.family,
+                experts: draft.experts,
+                reason: format!("allowed draft expert homes: {:?}", self.draft_experts),
+            });
+        }
+        if let ExpertHome::RtxWhole { gpu } = draft.experts {
+            if !matches!(draft.mode, LayerMode::Whole { gpu: mode_gpu, .. } if mode_gpu == gpu) {
+                return Err(PlacementError::UnsupportedDraftExperts {
+                    family: self.family,
+                    experts: draft.experts,
+                    reason: format!("whole draft expert home on rtx{gpu} disagrees with mode {:?}", draft.mode),
+                });
+            }
+        }
+        if draft.layers.is_empty()
+            || draft.arena_bytes == 0
+            || draft.unit_map_fingerprints.len() != draft.layers.len()
+            || draft.unit_map_fingerprints.iter().any(String::is_empty)
+        {
+            return Err(PlacementError::UnsupportedDraftExperts {
+                family: self.family,
+                experts: draft.experts,
+                reason: "draft expert placement requires non-empty layers, positive arena bytes, and one non-empty unit-map fingerprint per layer".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuses `placement` unless every layer's mode, every hop, and any
+    /// solved draft expert residency are ones this executor runs.
     pub fn check(&self, placement: &Placement) -> Result<(), PlacementError> {
         if let Some((layer, assignment)) = placement.layers.iter().enumerate().find(|(_, a)| !self.runs(a.mode)) {
             return Err(PlacementError::UnsupportedMode { family: self.family, layer, mode: assignment.mode });
         }
+        self.check_draft_experts(placement)?;
         match placement.hops.iter().find(|h| h.at != HopPoint::Entry) {
             Some(hop) if !self.hops => Err(PlacementError::UnsupportedHop { family: self.family, hop: *hop }),
             _ => Ok(()),
@@ -604,9 +652,25 @@ pub struct Placement {
     /// TP2 RTX expert halves (placement PR 4): one contiguous range of routed
     /// layers whose halves live on both GPUs, with each GPU's arena peak.
     pub tp2: Option<Tp2Range>,
+    /// Independently placed draft/MTP expert residency (for example, Qwen4 MoE's
+    /// native layer-40 MTP arena held whole on rank 0 across 1-RTX and 2-RTX).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_experts: Option<DraftExpertPlacement>,
     /// Every item the solver charged, per GPU (fixed demands, KV records,
     /// expert arenas); the baseline's loaded bytes are not repeated here.
     pub items: Vec<Vec<Item>>,
+}
+
+/// Independently placed draft/MTP routed expert residency solved alongside
+/// target layers, validated by [`ExecutorModes::check`] and propagated into
+/// `DeploymentSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftExpertPlacement {
+    pub mode: LayerMode,
+    pub experts: ExpertHome,
+    pub layers: Vec<usize>,
+    pub arena_bytes: u64,
+    pub unit_map_fingerprints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +814,8 @@ pub enum PlacementError {
     OwnerDemand { layer: usize, group: String, mode: LayerMode },
     #[error("{family} cannot run the residual hop {hop:?}")]
     UnsupportedHop { family: &'static str, hop: Hop },
+    #[error("{family} cannot run draft experts at {experts:?}: {reason}")]
+    UnsupportedDraftExperts { family: &'static str, experts: ExpertHome, reason: String },
     #[error("{family} cannot run attention placement {mode}: {reason}")]
     AttentionPlacement { family: &'static str, mode: AttentionPlacement, reason: &'static str },
     #[error("{family} attention placement context needs the context-split programs ({programs}); this build's programs manifest lacks at least one of them — export the context-split kernels or request `heads`")]

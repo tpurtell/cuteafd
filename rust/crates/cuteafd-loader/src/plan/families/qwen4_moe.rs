@@ -122,10 +122,8 @@ impl Family for Qwen4Moe {
                     official FP8 publication.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
-                "native MTP layer (full attention + 256 experts) is not qualified".to_string(),
-                "The QwenMoe recipe prices the MTP owners; its device forward and rollback need the hardware \
-                 gates of #267."
-                    .to_string(),
+                "native MTP layer (layer-0 BF16 core + 256 FP8 E4M3 128x128 FP32-scaled routed experts) outside the official contract".to_string(),
+                format!("Qwen4 MoE native MTP accepts the 29 BF16 layer-0 dense tensors and 256 {PACKAGE} routed experts on mtp.layers.0."),
             ),
             Component::Vision => (
                 "Qwen resident BF16 ViT with native-id M-RoPE".to_string(),
@@ -213,8 +211,24 @@ impl FamilyModel for Model {
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {
         let name = leaf(stem);
         match role.component {
-            Component::Speculator | Component::SpeculatorExpert => {
-                Err("the native MTP forward is not qualified on device".into())
+            Component::Speculator => {
+                if self.cfg.mtp_layers != 1 {
+                    return Err(format!("Qwen4 MoE native MTP requires exactly 1 MTP layer, found {}", self.cfg.mtp_layers));
+                }
+                let shape = mtp_dense_shape(&self.cfg, stem)
+                    .ok_or_else(|| format!("{stem} is not a Qwen4 MoE layer-0 native MTP tensor"))?;
+                require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, ||
+                    format!("{stem} needs BF16 {shape:?}, found {}", describe(operand)))
+            }
+            Component::SpeculatorExpert => {
+                if self.cfg.mtp_layers != 1 {
+                    return Err(format!("Qwen4 MoE native MTP requires exactly 1 MTP layer, found {}", self.cfg.mtp_layers));
+                }
+                let shape = mtp_expert_shape(&self.cfg, stem)
+                    .ok_or_else(|| format!("{stem} is not a Qwen4 MoE layer-0 native MTP routed expert"))?;
+                require(operand.logical == shape, || format!("MTP experts are {shape:?}, found {}", describe(operand)))?;
+                require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
+                    format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand)))
             }
             Component::Vision => {
                 let shape = vision_shape(stem, self.cfg.hidden)
@@ -257,5 +271,62 @@ impl FamilyModel for Model {
                 spark_worlds: crate::plan::experts::TRANSPORT_WORLDS.to_vec(),
                 local: Ok("serve-qwen4 (resident qwen4moe:fp8 RTX ranks through the QwenMoe recipe)".into()),
             })
+    }
+}
+
+/// Exact shapes for the 29 non-routed BF16 tensors of Qwen4 MoE's single native
+/// MTP layer (`mtp.*` and `mtp.layers.0.*`). Extra layers and unknown stems return `None`.
+fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
+    let hc = cfg.hc_width();
+    let shape: Vec<usize> = match stem {
+        "mtp.pre_fc_norm_hidden" | "mtp.hyper_connection_mixer.hc_norm" => vec![hc],
+        "mtp.pre_fc_norm_embedding" => vec![cfg.hidden],
+        "mtp.fc_hidden" | "mtp.fc_embedding" => vec![cfg.hidden, cfg.hidden],
+        "mtp.hyper_connection_mixer.input_mix_weight_down" => vec![cfg.hc_lowrank, hc],
+        "mtp.hyper_connection_mixer.input_mix_weight_up" => vec![hc, cfg.hc_lowrank],
+        _ => {
+            let rest = stem.strip_prefix("mtp.layers.0.")?;
+            match rest {
+                "attn_hyper_connection.hc_norm" | "mlp_hyper_connection.hc_norm" => vec![hc],
+                "attn_hyper_connection.input_mix_weight_down"
+                | "mlp_hyper_connection.input_mix_weight_down" => vec![cfg.hc_lowrank, hc],
+                "attn_hyper_connection.block_inject_weight"
+                | "mlp_hyper_connection.block_inject_weight" => vec![cfg.hc_count, hc],
+                "attn_hyper_connection.input_mix_weight_up"
+                | "mlp_hyper_connection.input_mix_weight_up" => vec![hc, cfg.hc_lowrank],
+                "self_attn.q_norm" | "self_attn.k_norm" => vec![cfg.head_dim],
+                "self_attn.indexer.q_layernorm" | "self_attn.indexer.k_layernorm" => vec![128],
+                "self_attn.q_proj" => vec![cfg.heads * cfg.head_dim * 2, cfg.hidden],
+                "self_attn.k_proj" | "self_attn.v_proj" => vec![cfg.kv_heads * cfg.head_dim, cfg.hidden],
+                "self_attn.indexer.index_qk_proj" => vec![(cfg.index_heads + 1) * 128, cfg.hidden],
+                "self_attn.o_proj" => vec![cfg.hidden, cfg.heads * cfg.head_dim],
+                "mlp.gate" => vec![cfg.experts, cfg.hidden],
+                "mlp.shared_expert.gate_proj" | "mlp.shared_expert.up_proj" => {
+                    vec![cfg.shared_intermediate, cfg.hidden]
+                }
+                "mlp.shared_expert_gate" => vec![1, cfg.hidden],
+                "mlp.shared_expert.down_proj" => vec![cfg.hidden, cfg.shared_intermediate],
+                _ => return None,
+            }
+        }
+    };
+    Some(shape)
+}
+
+/// Exact shapes for layer-0 native MTP routed experts (`mtp.layers.0.mlp.experts.{e}.{gate,up,down}_proj`).
+fn mtp_expert_shape(cfg: &Qwen4Config, stem: &str) -> Option<[usize; 2]> {
+    let rest = stem.strip_prefix("mtp.layers.0.mlp.experts.")?;
+    let (expert_str, proj) = rest.split_once('.')?;
+    if expert_str.is_empty() || !expert_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let expert: usize = expert_str.parse().ok()?;
+    if expert >= cfg.experts {
+        return None;
+    }
+    match proj {
+        "gate_proj" | "up_proj" => Some([cfg.moe_intermediate, cfg.hidden]),
+        "down_proj" => Some([cfg.hidden, cfg.moe_intermediate]),
+        _ => None,
     }
 }

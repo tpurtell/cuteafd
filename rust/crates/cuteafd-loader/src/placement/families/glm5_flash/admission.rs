@@ -1134,6 +1134,7 @@ impl PreparedGlmf<'_> {
             residual: residual_homes(modes, &hop).map_err(invalid)?, hops: plan_hops(modes, &hop).map_err(invalid)?,
             tp2: (i.gpus.len() == 2 && count > 0).then(|| Tp2Range {
                 first: working.rtx_layers[0], layers: count, peak_bytes: [self.arena[option][0], self.arena[option][1]] }),
+            draft_experts: None,
             items: (0..i.gpus.len()).map(|gpu| solved.items(p::Location::coordinator(gpu as u8))).collect::<Result<_, _>>()? };
         super::super::GLM5_FLASH.check(&placement).map_err(invalid)?;
         for (gpu, items) in placement.items.iter_mut().enumerate() {

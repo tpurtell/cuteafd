@@ -108,6 +108,9 @@ pub(super) struct ExpertAdmission {
     pub candidate: Option<qwen4::ExpertCandidate>,
     /// Contiguous onboarded target layer prefix for Qwen4 MoE (which has no dense `ExpertCandidate`).
     pub moe_layers: Option<Vec<usize>>,
+    /// Solved coordinator routed-expert budgets (target and optional Whole rank-0 MTP)
+    /// extracted directly from `QwenMoe::execution(&solved)` for fail-closed verification.
+    pub moe_experts: Option<cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts>,
     /// Probed Spark worker session IDs (`0..sparks`) bound into `WorkerSelection`
     /// so a restarted or swapped Spark worker between pre-weight probe and weight load fails closed.
     pub spark_sessions: Option<Vec<u64>>,
@@ -213,7 +216,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         "Qwen shared solver admission before allocation");
     let selected = inputs.experts.as_ref().map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned()).transpose()?;
     Ok((usize::try_from(placement.pool_tokens)?, inputs.host,
-        ExpertAdmission { placement, candidate: selected, moe_layers: None, spark_sessions: None, draft_budget }))
+        ExpertAdmission { placement, candidate: selected, moe_layers: None, moe_experts: None, spark_sessions: None, draft_budget }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.
@@ -232,21 +235,32 @@ pub(super) fn mtp_report(devices: &[i32], plan: &cuteafd_loader::placement::plan
 }
 
 /// Qwen4 MoE native MTP drafter projection over `QwenMoe` solved owners:
-/// `Placement::Whole` on 1-RTX and `Placement::Split` on 2-RTX (matching
-/// `MtpExperts::Whole` / `MtpExperts::Tp2` in `hybrid.rs`).
+/// always `Placement::Whole` on lead rank 0 (both 1-RTX and 2-RTX, matching
+/// `MtpExperts::Whole` on rank 0 in `hybrid.rs`), failing closed if any
+/// non-zero coordinator rank or Spark rank carries an MTP allocation.
 pub(super) fn moe_mtp_report(
     devices: &[i32],
     plan: &cuteafd_loader::placement::planner::ResolvedPlan,
 ) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
-    let placement = if devices.len() == 2 { Placement::Split } else { Placement::Whole };
-    report::from_plan(Kind::Mtp, placement, 0, devices, plan, |owner| {
+    use cuteafd_loader::placement::planner::{Device as PlanDevice, Location};
+    let is_mtp = |owner: &cuteafd_loader::placement::planner::Allocation| {
         owner.id == "qwen4/mtp/rank0"
             || (owner.id.starts_with("qwen4moe.rtx") && owner.id.contains(".mtp."))
             || (owner.id.starts_with("qwen4moe:fp8.")
                 && (owner.id.contains(".mtp.") || owner.id.ends_with(".mtp")))
             || owner.group.starts_with("MTP ")
-    })
+    };
+    for owner in plan.facts.allocations.iter().filter(|owner| owner.view.is_none() && is_mtp(owner)) {
+        anyhow::ensure!(
+            !matches!(owner.location, Location { device: PlanDevice::Coordinator(rank), .. } if rank != 0)
+                && !matches!(owner.location.device, PlanDevice::Spark(_)),
+            "Qwen4 MoE native MTP owner {} must stay Whole on rank 0, found {:?}",
+            owner.id,
+            owner.location
+        );
+    }
+    report::from_plan(Kind::Mtp, Placement::Whole, 0, devices, plan, is_mtp)
 }
 
 /// Publish the admission identity the shared Ready and first-request memory
@@ -1329,10 +1343,10 @@ mod tests {
     }
 
     #[test]
-    fn moe_mtp_report_projects_qwen4_moe_owner_ids_for_whole_and_tp2_placements() -> anyhow::Result<()> {
+    fn moe_mtp_report_projects_whole_rank0_and_refuses_rank1_or_spark_owners() -> anyhow::Result<()> {
         use crate::shared::draft::report::{self, Kind, Placement, Rank};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Allocation, Lifetime, Location, Phase};
+        use cuteafd_loader::placement::planner::{Allocation, Device as PlanDevice, Domain, Lifetime, Location, Phase};
         let draft_life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
         let alloc = |id: &str, rank: u8, bytes: u64, cat: Category| {
             Allocation::buffer(id, Location::coordinator(rank), bytes, draft_life, cat, "qwen4_moe mtp")
@@ -1345,29 +1359,46 @@ mod tests {
             Category::Workspace,
             "target slot",
         );
-        let plan = report::tests::plan(vec![
-            target_alloc,
+        let rank0_only = report::tests::plan(vec![
+            target_alloc.clone(),
             alloc("qwen4/mtp/rank0", 0, 100 << 20, Category::Weights),
             alloc("qwen4moe.rtx0.mtp.qsa-kv-and-index", 0, 16 << 20, Category::Kv),
             alloc("qwen4moe.rtx0.mtp.sequence-state", 0, 2 << 20, Category::Kv),
             alloc("qwen4moe.rtx0.mtp.prefill-step-workspace", 0, 8 << 20, Category::Workspace),
-            alloc("qwen4moe:fp8.rtx.rank0.mtp", 0, 400 << 20, Category::Experts),
+            alloc("qwen4moe.rtx0.mtp.drafts", 0, 16 << 10, Category::Drafter),
+            alloc("qwen4moe:fp8.mtp.rtx.tp1.rank0", 0, 800 << 20, Category::Drafter),
             alloc("qwen4moe:fp8.rtx.rank0.mtp.serial.scratch", 0, 12 << 20, Category::Workspace),
-            alloc("qwen4moe:fp8.rtx.rank1.mtp", 1, 400 << 20, Category::Experts),
+        ]);
+        let expected_bytes = ((100 + 16 + 2 + 8 + 800 + 12) << 20) + (16 << 10);
+        for devices in [&[0i32][..], &[0, 1][..]] {
+            let whole = super::moe_mtp_report(devices, &rank0_only)?;
+            assert_eq!(whole.kind, Kind::Mtp);
+            assert_eq!(whole.placement, Some(Placement::Whole), "devices={devices:?}");
+            assert_eq!(whole.ranks, vec![Rank::CudaRank(0)], "devices={devices:?}");
+            assert_eq!(whole.arena_bytes, vec![expected_bytes], "devices={devices:?}");
+        }
+
+        // Fail closed if any non-zero RTX rank or Spark rank carries an MTP allocation.
+        let bad_rank1 = report::tests::plan(vec![
+            target_alloc.clone(),
+            alloc("qwen4/mtp/rank0", 0, 100 << 20, Category::Weights),
             alloc("qwen4moe:fp8.rtx.rank1.mtp.serial.scratch", 1, 12 << 20, Category::Workspace),
         ]);
+        assert!(super::moe_mtp_report(&[0, 1], &bad_rank1).is_err());
 
-        let whole = super::moe_mtp_report(&[0], &plan)?;
-        assert_eq!(whole.kind, Kind::Mtp);
-        assert_eq!(whole.placement, Some(Placement::Whole));
-        assert_eq!(whole.ranks, vec![Rank::CudaRank(0)]);
-        assert_eq!(whole.arena_bytes, vec![(100 + 16 + 2 + 8 + 400 + 12) << 20]);
-
-        let split = super::moe_mtp_report(&[0, 1], &plan)?;
-        assert_eq!(split.kind, Kind::Mtp);
-        assert_eq!(split.placement, Some(Placement::Split));
-        assert_eq!(split.ranks, vec![Rank::CudaRank(0), Rank::CudaRank(1)]);
-        assert_eq!(split.arena_bytes, vec![(100 + 16 + 2 + 8 + 400 + 12) << 20, (400 + 12) << 20]);
+        let bad_spark = report::tests::plan(vec![
+            target_alloc,
+            alloc("qwen4/mtp/rank0", 0, 100 << 20, Category::Weights),
+            Allocation::buffer(
+                "qwen4moe:fp8.mtp.spark.tp2.rank0",
+                Location { device: PlanDevice::Spark(0), domain: Domain::Managed },
+                400 << 20,
+                draft_life,
+                Category::Drafter,
+                "disallowed spark mtp",
+            ),
+        ]);
+        assert!(super::moe_mtp_report(&[0], &bad_spark).is_err());
         Ok(())
     }
 

@@ -44,13 +44,15 @@ import copy
 import json
 from pathlib import Path
 
-import numpy as np
-import torch
+from typing import TYPE_CHECKING
 
-from golden import PREFIX, Weights, experts_fp32, load_experts, load_module
+if TYPE_CHECKING:
+    import torch
 
 
 def gemma_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    import torch
+
     v = x.float()
     v = v * torch.rsqrt(v.square().mean(-1, keepdim=True) + eps)
     return (v * (1.0 + w.float())).to(x.dtype)
@@ -58,6 +60,7 @@ def gemma_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 
 def fp32_attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
     """transformers' eager attention with FP32 probabilities and PV (output rounded to BF16 once)."""
+    import torch
     from transformers.models.qwen4_exp.modeling_qwen4_exp import repeat_kv
 
     key = repeat_kv(key, module.num_key_value_groups)
@@ -82,6 +85,17 @@ def main() -> None:
                    help="transformers' eager attention (BF16 probabilities before PV)")
     a = p.parse_args()
 
+    for snapshot in {a.snapshot, a.experts_snapshot or a.snapshot}:
+        raw = json.loads((snapshot / "config.json").read_bytes())
+        if raw.get("model_type") != "qwen4_exp":
+            raise ValueError("this independent draft oracle requires Flash Next (qwen4_exp); "
+                             "Qwen4 MoE uses families/qwen4_moe/golden.py for target scoring")
+    if a.logit_every <= 0:
+        p.error("--logit-every must be positive")
+
+    import numpy as np
+    import torch
+    from golden import PREFIX, Weights, experts_fp32, load_experts, load_module
     from transformers import AutoConfig
     from transformers.masking_utils import create_causal_mask
     from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
@@ -92,12 +106,14 @@ def main() -> None:
     torch.cuda.set_device(a.device)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    config = AutoConfig.from_pretrained(a.snapshot).text_config
+    config = AutoConfig.from_pretrained(a.snapshot, local_files_only=True).text_config
     config._attn_implementation = "eager"
     if int(config.mtp_num_hidden_layers) != 1:
         raise ValueError("one MTP layer expected")
     tokens = np.fromfile(a.golden / "tokens.bin", dtype=np.int32)
     t = len(tokens)
+    if t < 3 or (tokens < 0).any() or (tokens >= config.vocab_size).any():
+        raise ValueError("MTP oracle requires at least three in-vocabulary tokens")
     hidden = config.hidden_size
     last = config.num_hidden_layers - 1
     streams = torch.from_numpy(np.fromfile(a.golden / f"layer{last:02d}.bin", dtype=np.int16).copy()) \

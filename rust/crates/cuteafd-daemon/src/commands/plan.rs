@@ -609,13 +609,33 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             }
         }
     }
-    if family == "qwen4" || family == "qwen4_moe" {
+    if family == "qwen4" {
         let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
         let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
             .map(|value| value.parse().context("SPECULATOR_DEPTH")).transpose()?;
         let enabled = matches!(args.speculator.as_str(), "auto" | "mtp");
         let depth = defaults::selected(explicit, configured, if enabled { 3 } else { 0 },
             "three recursive Qwen drafts when native MTP is selected; zero when disabled");
+        args.native_mtp_layers = depth.value;
+        resolved.insert("native_mtp_layers".into(), setting(depth));
+    }
+    if family == "qwen4_moe" {
+        let max_depth = crate::families::qwen4::engine::DECODE_ROWS - 1;
+        let depth = if args.speculator == "mtp" {
+            let explicit = args.explicit_settings.contains("native_mtp_layers")
+                .then_some(args.native_mtp_layers.min(max_depth));
+            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH").map(|d| d.min(max_depth))).transpose()?;
+            let resolved_depth = defaults::selected(explicit, configured, 3,
+                "three recursive Qwen4 MoE drafts when native MTP is explicitly selected; zero when disabled");
+            if resolved_depth.value == 0 {
+                args.speculator = "off".into();
+            }
+            resolved_depth
+        } else {
+            defaults::selected(None, None, 0,
+                "zero when Qwen4 MoE native MTP is disabled")
+        };
         args.native_mtp_layers = depth.value;
         resolved.insert("native_mtp_layers".into(), setting(depth));
     }
@@ -1904,7 +1924,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark") && args.drafter_snapshot.is_some() { "dflash2".into() }
-            else if family == "mimo_v2" && args.include_speculator { "mtp".into() }
+            else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
@@ -1915,6 +1935,23 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
+    if family == "qwen4_moe" {
+        let max_depth = crate::families::qwen4::engine::DECODE_ROWS - 1;
+        if args.speculator == "off" {
+            args.native_mtp_layers = 0;
+        } else if args.speculator == "mtp" {
+            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
+            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
+            let depth = explicit.or(configured).unwrap_or(3).min(max_depth);
+            if depth == 0 {
+                args.speculator = "off".into();
+                args.native_mtp_layers = 0;
+            } else {
+                args.native_mtp_layers = depth;
+            }
+        }
+    }
     if family == "qwen3_5" && args.speculator == "mtp" {
         if named_draft_kv(args, cfg).is_none() {
             args.kv.dense_qwen_draft = cuteafd_core::GqaPlaneKvLayout::Bf16;
@@ -6739,5 +6776,77 @@ mod tests {
             assert!(resolve_speculator(&mut bad_req, dir.path(), "qwen4_moe", &cfg).is_err(),
                 "qwen4_moe must refuse SPECULATOR={unsupported}");
         }
+    }
+
+    #[test]
+    fn qwen4_moe_mtp_cli_and_config_coherence_preserves_shipping_off_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+        ).unwrap();
+
+        // 1. Shipping default stays off even if SPECULATOR_DEPTH is set in config.
+        let mut cfg_with_depth = std::collections::BTreeMap::new();
+        cfg_with_depth.insert("SPECULATOR_DEPTH".into(), "3".into());
+        let mut auto_req = args(dir.path(), 0, false);
+        auto_req.speculator = "auto".into();
+        resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg_with_depth).unwrap();
+        let resolved = resolve_settings(&mut auto_req, "qwen4_moe", &cfg_with_depth).unwrap();
+        assert_eq!(auto_req.speculator, "off");
+        assert_eq!(auto_req.native_mtp_layers, 0);
+        assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(0));
+        assert_eq!(
+            cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &auto_req.speculator),
+            cuteafd_loader::plan::spec::DraftOwnership::None
+        );
+
+        // 2. Explicit SPECULATOR=mtp + depth 0 (via config or CLI) turns MTP off coherently.
+        let mut cfg_zero = std::collections::BTreeMap::new();
+        cfg_zero.insert("SPECULATOR".into(), "mtp".into());
+        cfg_zero.insert("SPECULATOR_DEPTH".into(), "0".into());
+        let mut zero_cfg_req = args(dir.path(), 0, false);
+        zero_cfg_req.speculator = "auto".into();
+        resolve_speculator(&mut zero_cfg_req, dir.path(), "qwen4_moe", &cfg_zero).unwrap();
+        let resolved_zero = resolve_settings(&mut zero_cfg_req, "qwen4_moe", &cfg_zero).unwrap();
+        assert_eq!(zero_cfg_req.speculator, "off");
+        assert_eq!(zero_cfg_req.native_mtp_layers, 0);
+        assert_eq!(resolved_zero["native_mtp_layers"].value, serde_json::json!(0));
+
+        let empty = std::collections::BTreeMap::new();
+        let mut zero_cli_req = args(dir.path(), 0, false);
+        zero_cli_req.speculator = "mtp".into();
+        zero_cli_req.native_mtp_layers = 0;
+        zero_cli_req.explicit_settings.insert("native_mtp_layers".into());
+        resolve_speculator(&mut zero_cli_req, dir.path(), "qwen4_moe", &empty).unwrap();
+        let resolved_zero_cli = resolve_settings(&mut zero_cli_req, "qwen4_moe", &empty).unwrap();
+        assert_eq!(zero_cli_req.speculator, "off");
+        assert_eq!(zero_cli_req.native_mtp_layers, 0);
+        assert_eq!(resolved_zero_cli["native_mtp_layers"].value, serde_json::json!(0));
+
+        // 3. Explicit SPECULATOR=mtp respects depth 1..=3 and clamps oversized depths to DECODE_ROWS - 1 (63).
+        for (input, expected) in [(1usize, 1usize), (2, 2), (3, 3), (63, 63), (64, 63), (99, 63)] {
+            let mut req = args(dir.path(), 0, false);
+            req.speculator = "mtp".into();
+            req.native_mtp_layers = input;
+            req.explicit_settings.insert("native_mtp_layers".into());
+            resolve_speculator(&mut req, dir.path(), "qwen4_moe", &empty).unwrap();
+            let resolved = resolve_settings(&mut req, "qwen4_moe", &empty).unwrap();
+            assert_eq!(req.speculator, "mtp");
+            assert_eq!(req.native_mtp_layers, expected, "input depth {input}");
+            assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(expected));
+            assert_eq!(
+                cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &req.speculator),
+                cuteafd_loader::plan::spec::DraftOwnership::NativeMtp
+            );
+        }
+
+        // 4. --include-speculator activates MTP for qwen4_moe file inventories.
+        let mut inc = args(dir.path(), 0, false);
+        inc.speculator = "auto".into();
+        inc.include_speculator = true;
+        resolve_speculator(&mut inc, dir.path(), "qwen4_moe", &empty).unwrap();
+        assert_eq!(inc.speculator, "mtp");
+        assert_eq!(inc.native_mtp_layers, 3);
     }
 }

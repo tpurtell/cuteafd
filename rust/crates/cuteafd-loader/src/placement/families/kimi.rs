@@ -499,6 +499,7 @@ impl KimiRecipe {
             residual,
             hops,
             tp2,
+            draft_experts: None,
             items: (0..self.gpus)
                 .map(|rank| solved.items(Location::coordinator(rank as u8)))
                 .collect::<Result<_, _>>()?,

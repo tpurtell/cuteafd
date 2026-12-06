@@ -777,7 +777,7 @@ impl MuseRecipe<'_> {
             attention_by_kind: vec![(AttentionClass::Gqa, AttentionPlacement::Heads),
                 (AttentionClass::Swa, AttentionPlacement::Heads)],
             peer_row_bytes: 0, onboard_layers: count, max_pool_tokens_no_onboard: None,
-            layers: assignments, movables: home.into_iter().map(|gpu| (crate::placement::MovableId::Drafter, gpu)).collect(), expert_ranges: ranges, residual, hops, tp2,
+            layers: assignments, movables: home.into_iter().map(|gpu| (crate::placement::MovableId::Drafter, gpu)).collect(), expert_ranges: ranges, residual, hops, tp2, draft_experts: None,
             items: (0..self.gpus).map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<_, _>>()? };
         MUSE_SPARK.check(&placement).map_err(|error| invalid(&error.to_string()))?;

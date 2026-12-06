@@ -8,8 +8,8 @@ use crate::shared::{experts::{qwen4_moe::{Registry, ResidentExperts}, rtx::qwen4
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::placement::families::qwen4::moe_experts::{mount::ExpertSources, ExpertArena,
-    ExpertHome as MoeHome};
+use cuteafd_loader::placement::families::qwen4::moe_experts::{mount::ExpertSources, ExpertArena};
+use cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts;
 use cuteafd_loader::{placement::families::qwen4::ExpertCandidate, OfficialV41Catalog};
 use std::{cell::RefCell, path::Path};
 
@@ -61,6 +61,18 @@ impl MoeCoordinatorPlan {
     fn has_local_sets(&self) -> bool {
         self.target_mode != MoeOwnerMode::None || self.draft_mode != MoeOwnerMode::None
     }
+
+    /// Number of coordinator ranks participating in a push group: every GPU
+    /// when target layers are resident on RTX, else only rank 0 for Whole MTP.
+    fn push_world(&self) -> usize {
+        if self.target > 0 {
+            self.plans.len()
+        } else if self.draft_mode != MoeOwnerMode::None {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 fn plan_moe_coordinator_sets(
@@ -77,15 +89,148 @@ fn plan_moe_coordinator_sets(
         "Qwen4 MoE Spark ranks hold every target layer past the onboarded prefix");
     let target = layers.len();
     let plans = (0..gpus)
-        .map(|rank| ExpertArena::assigned(cfg, MoeHome::Rtx { world: gpus, rank }, 0..target, mtp))
+        .map(|rank| ExpertArena::coordinator_assigned(cfg, gpus, rank, 0..target, mtp))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mode = |present: bool| match (present, gpus) {
+    let target_mode = match (target > 0, gpus) {
         (false, _) => MoeOwnerMode::None,
         (true, 1) => MoeOwnerMode::Whole,
         (true, 2) => MoeOwnerMode::Tp2,
         _ => unreachable!(),
     };
-    Ok(MoeCoordinatorPlan { target, plans, target_mode: mode(target > 0), draft_mode: mode(mtp) })
+    // Native layer-40 MTP always stays Whole on coordinator rank 0 across both
+    // 1-RTX and 2-RTX (never TP2, never on rank 1).
+    let draft_mode = if mtp { MoeOwnerMode::Whole } else { MoeOwnerMode::None };
+    Ok(MoeCoordinatorPlan { target, plans, target_mode, draft_mode })
+}
+
+/// Fail-closed pre-mount/push admission verifier for Qwen4 MoE coordinator routed sets.
+/// Validates the shared `QWEN4_MOE` executor gate, `draft::require_home`, typed
+/// `Placement::draft_experts`, arena bytes, phase/lifetime, unit-map fingerprints,
+/// slot workspace budgets, and rank-0-only Whole MTP residency before any allocation.
+fn validate_moe_coordinator_admission(
+    cfg: &cuteafd_loader::families::qwen4::Qwen4Config,
+    plan: &MoeCoordinatorPlan,
+    placement: &cuteafd_loader::placement::Placement,
+    admitted: &AdmittedMoeExperts,
+    rows: usize,
+) -> Result<()> {
+    use cuteafd_loader::placement::{
+        families::QWEN4_MOE,
+        planner::{Lifetime, Phase},
+        ExpertHome as ExecExpertHome, FfnMode, LayerMode, MovableId,
+    };
+    QWEN4_MOE.check(placement)?;
+    let gpus = plan.plans.len();
+    ensure!(
+        admitted.rtx == gpus && (1..=2).contains(&gpus),
+        "Qwen4 MoE admitted coordinator count ({}) differs from active devices ({gpus})",
+        admitted.rtx
+    );
+    ensure!(
+        plan.draft_mode != MoeOwnerMode::Tp2,
+        "Qwen4 MoE native MTP must run Whole on rank 0; TP2 MTP is disallowed"
+    );
+    let expected_target_ranks = if plan.target > 0 { gpus } else { 0 };
+    ensure!(
+        admitted.target.len() == expected_target_ranks,
+        "Qwen4 MoE admitted target set count ({}) differs from coordinator plan ({expected_target_ranks})",
+        admitted.target.len()
+    );
+    for (rank, sets) in plan.plans.iter().enumerate() {
+        let target_arenas: Vec<_> = sets.iter().filter(|a| !a.is_mtp()).collect();
+        let mtp_arenas: Vec<_> = sets.iter().filter(|a| a.is_mtp()).collect();
+        if plan.target > 0 {
+            ensure!(target_arenas.len() == 1, "Qwen4 MoE rank {rank} expected 1 target arena");
+            let arena = target_arenas[0];
+            let budget = admitted.target.get(rank).context("Qwen4 MoE admitted target rank missing")?;
+            ensure!(
+                budget.rank == rank
+                    && budget.arena_id == arena.layout.id()
+                    && budget.arena_bytes == arena.layout.bytes() as u64
+                    && budget.lifetime == Lifetime::RESIDENT
+                    && budget.layers == arena.layer_ids()
+                    && budget.unit_map_fingerprints == arena.unit_map_fingerprints()
+                    && budget.slot_rows >= rows
+                    && budget.slot_scratch_bytes > 0
+                    && budget.slot_out_bytes >= (rows * cfg.hidden * 2) as u64
+                    && budget.slot_wire_route_bytes > 0
+                    && budget.load_staging_bytes > 0,
+                "Qwen4 MoE target admission mismatch on rank {rank} ({})",
+                arena.layout.id()
+            );
+        } else {
+            ensure!(target_arenas.is_empty(), "Qwen4 MoE rank {rank} carries unexpected target arena");
+        }
+        if rank > 0 {
+            ensure!(
+                mtp_arenas.is_empty(),
+                "Qwen4 MoE rank {rank} must never carry an MTP expert arena"
+            );
+        }
+    }
+
+    let draft_life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+    let has_drafter_movable = placement.movables.iter().any(|&(id, _)| id == MovableId::Drafter);
+    match plan.draft_mode {
+        MoeOwnerMode::None => {
+            ensure!(
+                admitted.mtp.is_none() && placement.draft_experts.is_none() && !has_drafter_movable,
+                "Qwen4 MoE MTP is disabled but admitted placement carries a draft expert owner"
+            );
+            ensure!(
+                plan.plans.iter().flatten().all(|a| !a.is_mtp()),
+                "Qwen4 MoE MTP is disabled but coordinator plan includes an MTP arena"
+            );
+        }
+        MoeOwnerMode::Whole => {
+            ensure!(
+                cuteafd_loader::placement::draft::require_home(placement, "qwen4_moe", &[0])? == Some(0),
+                "Qwen4 MoE MTP enabled without Drafter movable on rank 0"
+            );
+            let draft_placement = placement
+                .draft_experts
+                .as_ref()
+                .context("Qwen4 MoE MTP enabled without Placement::draft_experts")?;
+            let budget = admitted
+                .mtp
+                .as_ref()
+                .context("Qwen4 MoE MTP enabled without admitted MTP expert budget")?;
+            let mtp_arenas: Vec<_> = plan.plans[0].iter().filter(|a| a.is_mtp()).collect();
+            ensure!(mtp_arenas.len() == 1, "Qwen4 MoE rank 0 expected exactly 1 Whole MTP arena");
+            let arena = mtp_arenas[0];
+            ensure!(
+                arena.layout.id() == "qwen4moe:fp8.mtp.rtx.tp1.rank0"
+                    && arena.layer_ids() == [cfg.layers],
+                "Qwen4 MoE MTP arena {} must be Whole tp1 rank 0 layer {}",
+                arena.layout.id(),
+                cfg.layers
+            );
+            ensure!(
+                draft_placement.mode == LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }
+                    && draft_placement.experts == ExecExpertHome::RtxWhole { gpu: 0 }
+                    && draft_placement.layers == arena.layer_ids()
+                    && draft_placement.arena_bytes == arena.layout.bytes() as u64
+                    && draft_placement.unit_map_fingerprints == arena.unit_map_fingerprints(),
+                "Qwen4 MoE Placement::draft_experts differs from rank-0 Whole MTP arena"
+            );
+            ensure!(
+                budget.rank == 0
+                    && budget.arena_id == arena.layout.id()
+                    && budget.arena_bytes == arena.layout.bytes() as u64
+                    && budget.lifetime == draft_life
+                    && budget.layers == arena.layer_ids()
+                    && budget.unit_map_fingerprints == arena.unit_map_fingerprints()
+                    && budget.slot_rows >= rows
+                    && budget.slot_scratch_bytes > 0
+                    && budget.slot_out_bytes >= (rows * cfg.hidden * 2) as u64
+                    && budget.slot_wire_route_bytes > 0
+                    && budget.load_staging_bytes > 0,
+                "Qwen4 MoE admitted MTP budget differs from rank-0 Whole MTP arena"
+            );
+        }
+        MoeOwnerMode::Tp2 => unreachable!(),
+    }
+    Ok(())
 }
 
 impl Opened {
@@ -228,10 +373,11 @@ impl Opened {
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }
 
-    /// Qwen4 MoE resident ranks: each coordinator GPU's target prefix and, with MTP, its
-    /// MTP shard, delivered by the shared coordinator push (mounted outside a SparkNest
-    /// namespace), bound to the linked role table by static rank geometry, and served by
-    /// the shared whole or TP2 RTX owner (for both target layers and the MTP draft layer).
+    /// Qwen4 MoE resident ranks: each coordinator GPU's target prefix (Whole on 1-RTX,
+    /// TP2 on 2-RTX) and, with MTP, the single Whole layer-40 MTP arena on rank 0,
+    /// delivered by the shared coordinator push (mounted outside a SparkNest namespace),
+    /// bound to the linked role table by static rank geometry, and verified against the
+    /// typed solved budgets before any mount or push.
     fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {
@@ -241,24 +387,39 @@ impl Opened {
             (None, None) => anyhow::bail!("Qwen4 MoE expert prefix was not admitted"),
         };
         admitted.validate_layers(&layers)?;
+        let admitted_moe = admitted
+            .moe_experts
+            .as_ref()
+            .context("Qwen4 MoE routed-expert admission budget missing")?;
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
             "Qwen4 MoE device, stream and program owners differ");
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
-        let mtp = admitted.draft_budget > 0;
+        let mtp = admitted_moe.mtp.is_some();
+        ensure!(
+            mtp == (args.mtp > 0),
+            "Qwen4 MoE MTP admission ({mtp}) disagrees with requested --mtp {}",
+            args.mtp
+        );
         let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &remote, gpus, mtp)?;
         let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
         let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
         // One statically selected capacity per rank: no live row count enters program selection.
         let rows = usize::try_from(prefill.unit_rows)?.max(decode_rows);
+        validate_moe_coordinator_admission(&self.cfg, &plan, &admitted.placement, admitted_moe, rows)?;
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
-        let mut pushed = if plan.has_local_sets() {
+        let push_world = plan.push_world();
+        let mut pushed = if push_world > 0 {
             let policy = PushPolicy::for_snapshot(source)?;
-            let experts = CoordinatorExperts::Qwen4Moe { sources: sources.clone(), world: gpus, target: plan.target, mtp };
-            match policy.plan(|| CoordinatorPush::prepare_alone(source, None, gpus, Some(experts)))? {
+            let experts = CoordinatorExperts::Qwen4Moe {
+                sources: sources.clone(),
+                ranks: plan.plans[..push_world].to_vec(),
+            };
+            match policy.plan(|| CoordinatorPush::prepare_alone(source, None, push_world, Some(experts)))? {
                 Some(push) => {
-                    let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(devices.to_vec(), None, 0, None, || ());
+                    let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(
+                        devices[..push_world].to_vec(), None, 0, None, || ());
                     policy.committed(pushed).context("Qwen4 MoE routed expert push")?
                 }
                 None => None,
@@ -266,6 +427,10 @@ impl Opened {
         } else { None };
         let mut ranks = Vec::with_capacity(gpus);
         for (rank, sets) in plan.plans.iter().enumerate() {
+            if sets.is_empty() {
+                ranks.push(Vec::new());
+                continue;
+            }
             let (device, linked) = (devices[rank], programs[rank]);
             let resident = match pushed.as_mut() {
                 Some(pushed) => {
@@ -283,11 +448,31 @@ impl Opened {
             ranks.push(resident);
         }
         let mut targets = Vec::with_capacity(gpus);
-        let mut drafts = Vec::with_capacity(gpus);
-        for mut sets in ranks {
-            if mtp { drafts.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE MTP set missing")?)?); }
-            if plan.target > 0 { targets.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE target set missing")?)?); }
-            ensure!(sets.is_empty(), "unexpected Qwen4 MoE expert set");
+        let mut draft = None;
+        for (rank, mut sets) in ranks.into_iter().enumerate() {
+            if mtp && rank == 0 {
+                let resident = sets.pop().context("Qwen4 MoE rank-0 Whole MTP set missing")?;
+                let budget = admitted_moe.mtp.as_ref().context("Qwen4 MoE MTP budget missing")?;
+                let scratch = resident.bound_scratch(rows)? as u64;
+                ensure!(
+                    scratch <= budget.slot_scratch_bytes,
+                    "Qwen4 MoE MTP bound scratch ({scratch} B) exceeds admitted slot budget ({} B)",
+                    budget.slot_scratch_bytes
+                );
+                draft = Some(Qwen4MoeRank::new(resident)?);
+            }
+            if plan.target > 0 {
+                let resident = sets.pop().context("Qwen4 MoE target set missing")?;
+                let budget = admitted_moe.target.get(rank).context("Qwen4 MoE target budget missing")?;
+                let scratch = resident.bound_scratch(rows)? as u64;
+                ensure!(
+                    scratch <= budget.slot_scratch_bytes,
+                    "Qwen4 MoE rank {rank} target bound scratch ({scratch} B) exceeds admitted slot budget ({} B)",
+                    budget.slot_scratch_bytes
+                );
+                targets.push(Qwen4MoeRank::new(resident)?);
+            }
+            ensure!(sets.is_empty(), "unexpected Qwen4 MoE expert set on rank {rank}");
         }
         use cuteafd_loader::plan::family::Family;
         let combine = cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
@@ -305,17 +490,11 @@ impl Opened {
             (MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
             _ => anyhow::bail!("Qwen4 MoE target rank count differs from coordinator plan"),
         };
-        let mtp = match (plan.draft_mode, <[_; 2]>::try_from(drafts)) {
-            (MoeOwnerMode::Tp2, Ok(pair)) => {
-                let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
-                Some(engine::MtpExperts::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
-                    rank_devices(), pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe-mtp")?)))
-            }
-            (MoeOwnerMode::Whole, Err(mut whole)) => Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(
-                &self.library, devices[0].id, Box::new(whole.pop().context("Qwen4 MoE whole MTP missing")?),
-                self.cfg.hidden, rows, combine)?)),
-            (MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
-            _ => anyhow::bail!("Qwen4 MoE MTP rank count differs from coordinator plan"),
+        let mtp = match (plan.draft_mode, draft) {
+            (MoeOwnerMode::Whole, Some(whole)) => Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(
+                &self.library, devices[0].id, Box::new(whole), self.cfg.hidden, rows, combine)?)),
+            (MoeOwnerMode::None, None) => None,
+            _ => anyhow::bail!("Qwen4 MoE MTP owner differs from Whole rank-0 coordinator plan"),
         };
         let mut transport = Vec::new();
         if !remote.is_empty() {
@@ -386,55 +565,161 @@ mod tests {
     }
 
     #[test]
-    fn tp2_mtp_coordinator_plan_partitions_layer_40_across_both_ranks() -> Result<()> {
+    fn whole_rank0_mtp_coordinator_plan_and_fail_closed_admission_validation() -> Result<()> {
+        use cuteafd_loader::placement::{
+            families::qwen4::moe_plan::{AdmittedExpertSet, AdmittedMoeExperts, MountMode},
+            planner::{Lifetime, Phase},
+            AttentionPlacement, DraftExpertPlacement, ExpertHome as ExecExpertHome, FfnMode, LayerAssignment,
+            LayerMode, MovableId, Placement, PoolLimits,
+        };
         let cfg = moe_config()?;
         let target: Vec<usize> = (0..14).collect();
         let remote: Vec<usize> = (14..40).collect();
 
-        // 2 RTX with onboarded target prefix + TP2 MTP.
+        // 2 RTX with onboarded target prefix (TP2) + Whole rank-0 MTP (u4, 1024 units, rank 0 only).
         let both = plan_moe_coordinator_sets(&cfg, &target, &remote, 2, true)?;
-        assert_eq!((both.target_mode, both.draft_mode), (MoeOwnerMode::Tp2, MoeOwnerMode::Tp2));
+        assert_eq!((both.target_mode, both.draft_mode), (MoeOwnerMode::Tp2, MoeOwnerMode::Whole));
         assert!(both.has_local_sets());
+        assert_eq!(both.push_world(), 2);
         assert_eq!(both.plans.len(), 2);
-        let mut mtp_units = 0;
-        let mut mtp_fingerprints = Vec::new();
-        for (rank, sets) in both.plans.iter().enumerate() {
-            assert_eq!(sets.len(), 2, "rank {rank}: target + MTP sets");
-            assert_eq!(sets[0].layers.len(), 14);
-            assert_eq!(sets[1].layers.len(), 1);
-            let mtp_map = sets[1].layers[0].map();
-            assert_eq!((mtp_map.world, mtp_map.rank, mtp_map.layer), (2, rank, 40));
-            assert_eq!(mtp_map.resident_units(), 512);
-            assert_eq!(sets[1].layers[0].program(), "qwen4moe_w8a8_h2048_i512_u2");
-            mtp_units += mtp_map.resident_units();
-            mtp_fingerprints.push(mtp_map.fingerprint());
-        }
-        assert_eq!(mtp_units, 1024);
-        assert_ne!(mtp_fingerprints[0], mtp_fingerprints[1]);
+        assert_eq!(both.plans[0].len(), 2, "rank 0: target u2 + Whole MTP u4");
+        assert_eq!(both.plans[1].len(), 1, "rank 1: target u2 only, never MTP");
+        assert_eq!(both.plans[0][0].layers.len(), 14);
+        assert_eq!(both.plans[1][0].layers.len(), 14);
+        let mtp_arena = &both.plans[0][1];
+        assert!(mtp_arena.is_mtp());
+        assert_eq!(mtp_arena.layout.id(), "qwen4moe:fp8.mtp.rtx.tp1.rank0");
+        let mtp_map = mtp_arena.layers[0].map();
+        assert_eq!((mtp_map.world, mtp_map.rank, mtp_map.layer), (1, 0, 40));
+        assert_eq!(mtp_map.resident_units(), 1024);
+        assert_eq!(mtp_arena.layers[0].program(), "qwen4moe_w8a8_h2048_i512_u4");
+        assert!(!both.plans[1].iter().any(ExpertArena::is_mtp));
 
-        // 2 RTX with 0 onboarded target layers (all 40 on Sparks) + TP2 MTP on the 2 RTX ranks.
+        // 2 RTX with 0 onboarded target layers (all 40 on Sparks) + Whole rank-0 MTP:
+        // push_world is 1 so rank 1 never joins an empty push receive group.
         let all_remote: Vec<usize> = (0..40).collect();
         let draft_only = plan_moe_coordinator_sets(&cfg, &[], &all_remote, 2, true)?;
-        assert_eq!((draft_only.target_mode, draft_only.draft_mode), (MoeOwnerMode::None, MoeOwnerMode::Tp2));
+        assert_eq!((draft_only.target_mode, draft_only.draft_mode), (MoeOwnerMode::None, MoeOwnerMode::Whole));
         assert!(draft_only.has_local_sets());
-        for (rank, sets) in draft_only.plans.iter().enumerate() {
-            assert_eq!(sets.len(), 1);
-            let mtp_map = sets[0].layers[0].map();
-            assert_eq!((mtp_map.world, mtp_map.rank, mtp_map.layer), (2, rank, 40));
-            assert_eq!(mtp_map.resident_units(), 512);
-        }
+        assert_eq!(draft_only.push_world(), 1);
+        assert_eq!(draft_only.plans[0].len(), 1);
+        assert!(draft_only.plans[1].is_empty());
+        assert_eq!(draft_only.plans[0][0].layers[0].map().resident_units(), 1024);
 
         // 2 RTX with 0 onboarded target layers and MTP disabled skips coordinator push.
         let none = plan_moe_coordinator_sets(&cfg, &[], &all_remote, 2, false)?;
         assert_eq!((none.target_mode, none.draft_mode), (MoeOwnerMode::None, MoeOwnerMode::None));
         assert!(!none.has_local_sets());
+        assert_eq!(none.push_world(), 0);
         assert!(none.plans.iter().all(Vec::is_empty));
 
         // 1 RTX keeps Whole ownership for both target and MTP (u4, 1024 units).
         let whole = plan_moe_coordinator_sets(&cfg, &all_remote, &[], 1, true)?;
         assert_eq!((whole.target_mode, whole.draft_mode), (MoeOwnerMode::Whole, MoeOwnerMode::Whole));
+        assert_eq!(whole.push_world(), 1);
         assert_eq!(whole.plans[0][1].layers[0].map().resident_units(), 1024);
         assert_eq!(whole.plans[0][1].layers[0].program(), "qwen4moe_w8a8_h2048_i512_u4");
+
+        // Build valid placement + AdmittedMoeExperts for `both` and verify every fail-closed check.
+        let rows = 2048usize;
+        let out_bytes = (rows * cfg.hidden * 2) as u64;
+        let draft_life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        let make_set = |rank: usize, arena: &ExpertArena, lifetime: Lifetime| AdmittedExpertSet {
+            rank,
+            arena_id: arena.layout.id().to_owned(),
+            arena_bytes: arena.layout.bytes() as u64,
+            lifetime,
+            layers: arena.layer_ids(),
+            unit_map_fingerprints: arena.unit_map_fingerprints(),
+            slot_rows: rows,
+            slot_scratch_bytes: 16 << 20,
+            slot_out_bytes: out_bytes,
+            slot_wire_route_bytes: 1 << 20,
+            load_staging_bytes: 64 << 20,
+        };
+        let valid_placement = Placement {
+            pool_tokens: 65_536,
+            pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Layers,
+            attention_by_kind: vec![],
+            peer_row_bytes: 0,
+            onboard_layers: 14,
+            max_pool_tokens_no_onboard: None,
+            layers: (0..40).map(|l| LayerAssignment {
+                mode: LayerMode::Whole { gpu: u8::from(l >= 20), ffn: FfnMode::Owner },
+                experts: if l < 14 { ExecExpertHome::RtxTp2 } else { ExecExpertHome::Spark },
+            }).collect(),
+            movables: vec![(MovableId::Drafter, 0)],
+            expert_ranges: vec![],
+            residual: vec![],
+            hops: vec![],
+            tp2: None,
+            draft_experts: Some(DraftExpertPlacement {
+                mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
+                experts: ExecExpertHome::RtxWhole { gpu: 0 },
+                layers: vec![40],
+                arena_bytes: mtp_arena.layout.bytes() as u64,
+                unit_map_fingerprints: mtp_arena.unit_map_fingerprints(),
+            }),
+            items: vec![],
+        };
+        let valid_admitted = AdmittedMoeExperts {
+            rtx: 2,
+            mount_mode: MountMode::DirectMount,
+            target: vec![
+                make_set(0, &both.plans[0][0], Lifetime::RESIDENT),
+                make_set(1, &both.plans[1][0], Lifetime::RESIDENT),
+            ],
+            mtp: Some(make_set(0, mtp_arena, draft_life)),
+        };
+        validate_moe_coordinator_admission(&cfg, &both, &valid_placement, &valid_admitted, rows)?;
+
+        // Fail-closed mutations:
+        // 1. Enabled MTP with missing draft_experts, missing admitted.mtp, or wrong drafter home GPU.
+        let mut p = valid_placement.clone();
+        p.draft_experts = None;
+        assert!(validate_moe_coordinator_admission(&cfg, &both, &p, &valid_admitted, rows).is_err());
+
+        let mut p = valid_placement.clone();
+        p.movables = vec![(MovableId::Drafter, 1)];
+        assert!(validate_moe_coordinator_admission(&cfg, &both, &p, &valid_admitted, rows).is_err());
+
+        let mut p = valid_placement.clone();
+        p.draft_experts.as_mut().unwrap().experts = ExecExpertHome::RtxTp2;
+        assert!(validate_moe_coordinator_admission(&cfg, &both, &p, &valid_admitted, rows).is_err());
+
+        let mut a = valid_admitted.clone();
+        a.mtp = None;
+        assert!(validate_moe_coordinator_admission(&cfg, &both, &valid_placement, &a, rows).is_err());
+
+        // 2. 1-byte / undersized arena, zero scratch, undersized out, wrong lifetime, wrong fingerprint, short slot_rows.
+        for mutate in [
+            Box::new(|a: &mut AdmittedMoeExperts| a.mtp.as_mut().unwrap().arena_bytes = 1) as Box<dyn Fn(&mut AdmittedMoeExperts)>,
+            Box::new(|a| a.mtp.as_mut().unwrap().slot_scratch_bytes = 0),
+            Box::new(|a| a.mtp.as_mut().unwrap().slot_out_bytes -= 1),
+            Box::new(|a| a.mtp.as_mut().unwrap().load_staging_bytes = 0),
+            Box::new(|a| a.mtp.as_mut().unwrap().lifetime = Lifetime::RESIDENT),
+            Box::new(|a| a.mtp.as_mut().unwrap().unit_map_fingerprints[0] = "forged".into()),
+            Box::new(|a| a.mtp.as_mut().unwrap().slot_rows = rows - 1),
+            Box::new(|a| a.mtp.as_mut().unwrap().rank = 1),
+        ] {
+            let mut a = valid_admitted.clone();
+            mutate(&mut a);
+            assert!(validate_moe_coordinator_admission(&cfg, &both, &valid_placement, &a, rows).is_err());
+        }
+
+        // 3. Disabled MTP with stray draft_experts, stray movables, or stray admitted.mtp must refuse.
+        let mut p_off = valid_placement.clone();
+        p_off.movables.clear();
+        p_off.draft_experts = None;
+        let mut a_off = valid_admitted.clone();
+        a_off.target.clear();
+        a_off.mtp = None;
+        validate_moe_coordinator_admission(&cfg, &none, &p_off, &a_off, rows)?;
+        assert!(validate_moe_coordinator_admission(&cfg, &none, &valid_placement, &a_off, rows).is_err());
+        let mut a_stray = a_off.clone();
+        a_stray.mtp = valid_admitted.mtp.clone();
+        assert!(validate_moe_coordinator_admission(&cfg, &none, &p_off, &a_stray, rows).is_err());
 
         // Fail-closed on invalid GPU counts, gaps, or non-contiguous prefixes.
         assert!(plan_moe_coordinator_sets(&cfg, &target, &remote, 0, true).is_err());

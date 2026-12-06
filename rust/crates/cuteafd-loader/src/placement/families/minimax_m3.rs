@@ -154,11 +154,11 @@ impl Owner {
 /// split FFNs; explicit heads has its own native execution descriptor.
 pub const MINIMAX_M3: ExecutorModes = ExecutorModes { family: "minimax_m3",
     modes: &[WHOLE, LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner },
-        LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }, LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }], hops: true,
+        LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }, LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }], draft_experts: &[], hops: true,
     attention: AttentionPlacement::Layers };
 
 const HEADS_PLAN: ExecutorModes = ExecutorModes { family: "minimax_m3",
-    modes: &[LayerMode::HeadSplit], hops: false, attention: AttentionPlacement::Heads };
+    modes: &[LayerMode::HeadSplit], draft_experts: &[], hops: false, attention: AttentionPlacement::Heads };
 
 /// Serving requires an explicitly qualified split wire precision.
 #[derive(Debug, thiserror::Error)]
@@ -626,7 +626,7 @@ impl MiniMaxInputs {
             attention_by_kind: vec![(AttentionClass::Gqa, self.attention)],
             peer_row_bytes: 0, onboard_layers: count, max_pool_tokens_no_onboard: None, layers,
             movables: solved.decisions.draft_home.map(|gpu| (MovableId::Drafter, gpu)).into_iter().collect(),
-            expert_ranges, residual, hops, tp2,
+            expert_ranges, residual, hops, tp2, draft_experts: None,
             items: (0..self.gpus).map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<_, _>>()? };
         // The heads descriptor validates planning geometry, not native qualification.

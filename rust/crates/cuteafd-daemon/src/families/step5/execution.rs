@@ -2463,7 +2463,7 @@ mod tests {
             attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0,
             onboard_layers: 0, max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Spark }).collect(),
             movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?,
-            hops: plan_hops(&modes, &spec)?, tp2: None, items: vec![] };
+            hops: plan_hops(&modes, &spec)?, tp2: None, draft_experts: None, items: vec![] };
         let ownership = ExecutionOwnership::new(&cfg, 1, LayerExecutionPlan::new(&placement, spec)?)?;
         let trace = Trace { ownership, host: RefCell::new(HostSchedule::default()),
             heads: Cell::new(0), waves: Cell::new(0) };
@@ -3024,7 +3024,7 @@ mod decode_extent_tests {
                 movables: vec![], expert_ranges: vec![],
                 residual: residual_homes(&modes, &spec)?,
                 hops: plan_hops(&modes, &spec)?,
-                tp2: None, items: vec![],
+                tp2: None, draft_experts: None, items: vec![],
             };
             Ok(LayerExecutionPlan::new(&placement, spec)?)
         };

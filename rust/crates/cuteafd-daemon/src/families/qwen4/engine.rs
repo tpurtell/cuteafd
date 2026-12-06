@@ -891,6 +891,7 @@ struct WorkspaceFactory<'a, 'b> {
     decode_rows: usize,
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
+    mtp_only: bool,
     unit_prefill: bool,
     has_sparks: bool,
     mtp: bool,
@@ -921,7 +922,9 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let namespace = prefix(arch);
         let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
             FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-        if self.ple.is_some_and(|ple| ple.fp8) {
+        if self.mtp_only {
+            ensure!(self.ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
+        } else if self.ple.is_some_and(|ple| ple.fp8) {
             names.push(FixedProgram::PleFp8.name(arch).to_owned());
         } else if arch == Qwen4Architecture::FlashNext {
             names.push("qwen4_ple_bf16".to_owned());
@@ -1241,7 +1244,8 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Active decode/verify row capacity (`64` or `128`).
     pub decode_rows: usize,
     /// Deferred MTP drafts of a cycle: U32 [MTP_DEFERRED_STEPS, decode_rows].
-    mtp_drafts: Dev<'a>,
+    /// Allocated only when native MTP weights are loaded.
+    mtp_drafts: Option<Dev<'a>>,
     pub(super) attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
 }
 
@@ -1419,15 +1423,16 @@ impl<'a> Qwen4Engine<'a> {
         };
         // The MTP layer's own attention cache and its per-slot stash of target
         // rows (snapshotted with the rest of a slot's state) are drafter state.
-        let (mtp_kv, mtp_pending) = if weights.mtp.is_some() {
+        let (mtp_kv, mtp_pending, mtp_drafts) = if weights.mtp.is_some() {
             let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_record_bytes)?;
             let arena = zeroed(records + keys + pooled, Tag::drafter_kv("qwen4/mtp-kv-arena"))?;
             (Some((Rc::new(Allocation::view(&arena, 0, records)?),
                 Rc::new(Allocation::view(&arena, records, keys)?),
                 Rc::new(Allocation::view(&arena, records + keys, pooled)?))),
-             Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?))
+             Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?),
+             Some(zeroed(MTP_DEFERRED_STEPS * decode_rows * 4, Tag::drafter_workspace("qwen4/mtp-drafts"))?))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
         Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape: None, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
@@ -1446,7 +1451,7 @@ impl<'a> Qwen4Engine<'a> {
             packed_row_cap: Cell::new(None),
             l2: None, embedding,
             decode_rows,
-            mtp_drafts: zeroed(MTP_DEFERRED_STEPS * decode_rows * 4, Tag::drafter_workspace("qwen4/mtp-drafts"))?,
+            mtp_drafts,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -1673,6 +1678,12 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(experts.local_layers == planned
             && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
             "Qwen resident expert IDs differ from admitted homes");
+        validate_moe_mtp_mode(
+            self.cfg.architecture,
+            matches!(&experts.mtp, Some(MtpExperts::Tp2(_))),
+            placement.draft_experts.is_some(),
+            experts.mtp.is_some(),
+        )?;
         if let Some(mtp) = &experts.mtp {
             if matches!(mtp, MtpExperts::Tp2(_)) {
                 ensure!(self.gdn_banks.len() == 2, "Qwen TP2 MTP experts require two attention owners");
@@ -1807,7 +1818,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         if self.weights.mtp.is_some() && self.mtp_prefill_workspace.borrow().is_none() {
             *self.mtp_prefill_workspace.borrow_mut() = Some(self.on_owner(0, ||
-                self.workspace(self.mtp_prefill_rows(), false, 1))?);
+                self.workspace_mtp_prefill(self.mtp_prefill_rows()))?);
         }
         Ok(())
     }
@@ -2213,6 +2224,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(crate) fn mtp_keep_last_pending(&self, slot: i32, last: usize) -> Result<()> {
+        self.require_mtp_owner0("mtp_keep_last_pending")?;
         let pending = self.mtp_pending.as_ref().context("MTP stash absent")?;
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots && last < MTP_PENDING_ROWS, "invalid MTP snapshot pending row");
@@ -2294,6 +2306,21 @@ impl<'a> Qwen4Engine<'a> {
         self.workspace_rows(t, decode, logit_rows, t, 0, 0)
     }
 
+    /// Standalone prefill workspace for MTP layer 0: omits unused PLE gather storage and scratch.
+    fn workspace_mtp_prefill(&self, t: usize) -> Result<Workspace<'a>> {
+        self.allow_workspace_creation()?;
+        WorkspaceFactory {
+            library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
+            pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
+            decode_rows: self.decode_rows, kv_format: self.kv_format,
+            ple: None,
+            mtp_only: true,
+            unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
+            mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
+            bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
+        }.create(t, false, 1, t, 0, 0)
+    }
+
     fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize)
         -> Result<Workspace<'a>> {
         self.allow_workspace_creation()?;
@@ -2302,6 +2329,7 @@ impl<'a> Qwen4Engine<'a> {
             pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
             decode_rows: self.decode_rows, kv_format: self.kv_format,
             ple: self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }),
+            mtp_only: false,
             unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
             mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
             bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
@@ -2351,10 +2379,30 @@ impl<'a> Qwen4Engine<'a> {
             .with_context(|| format!("Qwen state stream missing for device {device_id}"))
     }
 
+    fn require_mtp_owner0(&self, op: &str) -> Result<()> {
+        validate_mtp_owner0(
+            self.active_owner.get(),
+            self.library.cuda_get_device()?,
+            self.gdn_banks[0].device.id,
+            self.execution_stream(),
+            self.gdn_banks[0].stream,
+            op,
+        )
+    }
+
+    fn mtp_drafts_buffer(&self) -> Result<&Dev<'a>> {
+        self.mtp_drafts.as_ref().context("MTP deferred drafts buffer absent (MTP is disabled)")
+    }
+
     fn download(&self, dev: &Dev<'_>, bytes: usize) -> Result<Vec<u8>> {
         let stream = &self.rank_streams[self.active_owner.get()];
-        stream.drain()?;
+        validate_download_buffer(dev.buffer.device_id, stream.device.id, bytes, dev.buffer.bytes)?;
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = vec![0u8; bytes];
+        // `Stream::copy_d2h` invokes `cuteafd_copy_d2h`, which enqueues an async D2H copy
+        // ordered on `stream` followed by one `cudaStreamSynchronize(stream)`.
         stream.copy_d2h(&mut out, cuteafd_ffi::CuteafdDeviceBuffer { bytes, ..dev.buffer })?;
         Ok(out)
     }
@@ -2886,6 +2934,7 @@ impl<'a> Qwen4Engine<'a> {
     /// workspace, else the prefill one) into the MTP stash: `(state slot,
     /// first step row, rows, first stash row)` per sequence.
     pub fn mtp_stash(&self, decode: bool, rows: &[(i32, usize, usize, usize)]) -> Result<()> {
+        self.require_mtp_owner0("mtp_stash")?;
         let pending = self.mtp_pending.as_ref().context("MTP is not loaded")?;
         let (last_decode, cur) = self.last_streams.get();
         ensure!(last_decode == decode, "the stash reads the last step's workspace");
@@ -2928,6 +2977,7 @@ impl<'a> Qwen4Engine<'a> {
     pub(super) fn mtp_step_with_tables(&self, decode: bool, groups: &[MtpGroup<'_>], source: MtpSource,
         heads: &[usize], tokens: MtpTokens<'_>, output: MtpOut, packed: Option<AttentionTables>)
         -> Result<(Vec<(u32, f32)>, Option<Vec<f32>>)> {
+        self.require_mtp_owner0("mtp_step")?;
         if packed.is_some() {
             ensure!(!decode && self.gdn_banks.len() == 1 && self.execution_stream() == self.gdn_banks[0].stream
                 && self.decode_workspace.try_borrow().is_err(), "Qwen MTP requires the packed decode-table lease");
@@ -2994,7 +3044,11 @@ impl<'a> Qwen4Engine<'a> {
         let separate = !decode && self.prefill_shape.is_some();
         let slot = if decode { &self.decode_workspace } else if separate { &self.mtp_prefill_workspace } else { &self.workspace };
         if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(self.workspace(capacity, decode, if decode { self.decode_rows } else { 1 })?);
+            *slot.borrow_mut() = Some(if separate {
+                self.workspace_mtp_prefill(capacity)?
+            } else {
+                self.workspace(capacity, decode, if decode { self.decode_rows } else { 1 })?
+            });
         }
         let workspace = slot.borrow();
         let w = workspace.as_ref().context("workspace")?;
@@ -3038,7 +3092,7 @@ impl<'a> Qwen4Engine<'a> {
                 ensure!(step < MTP_DEFERRED_STEPS && index.iter().all(|&i| (i as usize) < self.decode_rows),
                     "MTP chain step reads draft step {step}");
                 self.stage_table(w, &w.ids, index)?;
-                let drafts = Self::region(&self.mtp_drafts, step * self.decode_rows * 4, self.decode_rows * 4);
+                let drafts = Self::region(self.mtp_drafts_buffer()?, step * self.decode_rows * 4, self.decode_rows * 4);
                 // SAFETY: the drafts of `step` and the staged indices are ordered on this
                 // stream before the gather; `x` holds t rows.
                 unsafe { self.embedding.embed_device_ids(drafts, Some((w.ids.buffer.ptr.cast_const(), index)), t, 1,
@@ -3097,7 +3151,7 @@ impl<'a> Qwen4Engine<'a> {
         let logits = match output {
             MtpOut::Defer { step } => {
                 ensure!(step < MTP_DEFERRED_STEPS, "deferred MTP step {step}");
-                let at = Self::region(&self.mtp_drafts, step * self.decode_rows * 4, n * 4);
+                let at = Self::region(self.mtp_drafts_buffer()?, step * self.decode_rows * 4, n * 4);
                 // SAFETY: both regions are live; the stream orders the copy after the argmax.
                 unsafe { crate::shared::memory::device::copy_device_ordered(self.library, at, Self::region(&w.argmax, 0, n * 4), n * 4, self.execution_stream())? };
                 return Ok((Vec::new(), None));
@@ -3114,8 +3168,9 @@ impl<'a> Qwen4Engine<'a> {
     /// The deferred drafts of a cycle's steps: `counts[s]` drafts of step `s`
     /// (synchronizes).
     pub fn mtp_drafts(&self, counts: &[usize]) -> Result<Vec<Vec<u32>>> {
+        self.require_mtp_owner0("mtp_drafts")?;
         ensure!(counts.len() <= MTP_DEFERRED_STEPS && counts.iter().all(|&n| n <= self.decode_rows), "deferred drafts");
-        let bytes = self.download(&self.mtp_drafts, counts.len() * self.decode_rows * 4)?;
+        let bytes = self.download(self.mtp_drafts_buffer()?, counts.len() * self.decode_rows * 4)?;
         Ok(counts.iter().enumerate().map(|(s, &n)| (0..n).map(|i| {
             let at = (s * self.decode_rows + i) * 4;
             u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
@@ -3124,6 +3179,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// The last MTP step's output streams (BF16 [rows, 4, H]).
     pub fn mtp_output(&self, rows: usize) -> Result<Vec<u8>> {
+        self.require_mtp_owner0("mtp_output")?;
         let (decode, cur) = self.mtp_streams.get();
         let workspace = if decode { self.decode_workspace.borrow() }
             else if self.prefill_shape.is_some() { self.mtp_prefill_workspace.borrow() } else { self.workspace.borrow() };
@@ -4035,6 +4091,7 @@ impl<'a> Qwen4Engine<'a> {
                 ensure!(index == self.cfg.layers, "unknown Qwen expert layer {index}");
                 match experts.mtp.as_ref().context("Qwen independent MTP expert owner missing")? {
                     MtpExperts::Whole(whole) => {
+                        self.require_mtp_owner0("moe_mtp_whole")?;
                         let input = if whole.uses_fp8_input() { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
                             else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
                         // SAFETY: target and MTP share one serialized owner-zero stream,
@@ -4511,6 +4568,65 @@ fn validate_prefill_span(rows: usize, start: usize, admitted_span: usize, max_co
     Ok(())
 }
 
+pub(super) fn validate_mtp_owner0(
+    active_owner: usize,
+    current_device: i32,
+    owner0_device: i32,
+    active_stream: *mut c_void,
+    owner0_stream: *mut c_void,
+    op: &str,
+) -> Result<()> {
+    ensure!(
+        active_owner == 0,
+        "Qwen MTP {op} must execute on owner 0, got active owner {active_owner}"
+    );
+    ensure!(
+        current_device == owner0_device,
+        "Qwen MTP {op} active CUDA device {current_device} differs from owner 0 device {owner0_device}"
+    );
+    ensure!(
+        active_stream == owner0_stream,
+        "Qwen MTP {op} execution stream differs from owner 0 stream"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_download_buffer(
+    buffer_device: i32,
+    stream_device: i32,
+    requested: usize,
+    buffer_bytes: usize,
+) -> Result<()> {
+    ensure!(
+        buffer_device == stream_device,
+        "Qwen download buffer device {buffer_device} differs from active stream device {stream_device}"
+    );
+    ensure!(
+        requested <= buffer_bytes,
+        "Qwen download of {requested} bytes exceeds buffer extent {buffer_bytes}"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_moe_mtp_mode(
+    arch: Qwen4Architecture,
+    is_tp2: bool,
+    draft_experts_present: bool,
+    mtp_present: bool,
+) -> Result<()> {
+    if arch == Qwen4Architecture::Moe {
+        ensure!(
+            !is_tp2,
+            "Qwen4 MoE native MTP runs Whole on rank 0; TP2 MTP experts are disallowed"
+        );
+        ensure!(
+            draft_experts_present == mtp_present,
+            "Qwen4 MoE hybrid MTP presence ({mtp_present}) disagrees with Placement::draft_experts ({draft_experts_present})"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod gather_recovery_tests {
     /// #1817: every Qwen submission boundary takes the request-local path,
@@ -4812,6 +4928,25 @@ mod prefill_unit_tests {
                     })?;
                     let planned = admitted.items.iter().find(|item| item.1 == "prefill step").unwrap().2;
                     assert_eq!(planned, runtime, "{shape:?}, MTP {mtp}, PLE {mapped:?}");
+                    if mtp {
+                        // Standalone MTP prefill workspace omits unused PLE gather storage and terminal rows.
+                        let mut mtp_buffers = vec![rows * 4 * h * 2, rows * 4 * h * 2, rows * 4 * 2,
+                            rows * h * 2, rows * h * 2, rows * h * 2, rows * h * 2,
+                            rows * heads * hd * 2, rows * heads * hd * 2,
+                            rows * cfg.index_heads as u64 * INDEX_DIM as u64 * 2, rows * heads * hd * 2,
+                            rows * (cfg.index_budget / BLOCK) as u64 * 4, rows * SPARSE_TOPK as u64 * 4,
+                            rows * 4, 0, 0, cfg.vocab_size as u64 * 4,
+                            rows * cfg.experts as u64 * 4, rows * topk * 4, rows * topk * 4,
+                            rows * (h + h / 32), rows * 4, 8, 8, VOCABULARY_HEAD_WORKSPACE as u64];
+                        mtp_buffers.extend([tables.positions, tables.rope_positions, tables.block_rope_positions,
+                            tables.kv_slots, tables.slots, tables.seq_first, tables.pool_slots,
+                            tables.cache_lengths, tables.page_table, tables.pool_table, tables.ple_ids, tables.ids]
+                            .map(|bytes| bytes as u64));
+                        mtp_buffers.push(rows * 4);
+                        let mtp_runtime = mtp_buffers.into_iter().map(|bytes| bytes.max(256)).sum::<u64>();
+                        let mtp_planned = admitted.items.iter().find(|item| item.1 == "prefill MTP step").unwrap().2;
+                        assert_eq!(mtp_planned, mtp_runtime, "MTP prefill {shape:?}, PLE {mapped:?}");
+                    }
                 }
             }
         }
@@ -5197,5 +5332,29 @@ mod owner_state_tests {
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
             < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));
+    }
+
+    #[test]
+    fn mtp_owner0_download_and_moe_mode_guards_fail_closed() -> Result<()> {
+        let s0 = 0x1000usize as *mut c_void;
+        let s1 = 0x2000usize as *mut c_void;
+        validate_mtp_owner0(0, 0, 0, s0, s0, "mtp_step")?;
+        assert!(validate_mtp_owner0(1, 0, 0, s0, s0, "mtp_step").is_err());
+        assert!(validate_mtp_owner0(0, 1, 0, s0, s0, "mtp_step").is_err());
+        assert!(validate_mtp_owner0(0, 0, 0, s1, s0, "mtp_step").is_err());
+
+        validate_download_buffer(0, 0, 16, 64)?;
+        validate_download_buffer(0, 0, 0, 0)?;
+        assert!(validate_download_buffer(1, 0, 16, 64).is_err());
+        assert!(validate_download_buffer(0, 0, 65, 64).is_err());
+
+        validate_moe_mtp_mode(Qwen4Architecture::Moe, false, true, true)?;
+        validate_moe_mtp_mode(Qwen4Architecture::Moe, false, false, false)?;
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, true, true, true).is_err());
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, false, true, false).is_err());
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, false, false, true).is_err());
+        // FlashNext retains independent behavior.
+        validate_moe_mtp_mode(Qwen4Architecture::FlashNext, true, false, true)?;
+        Ok(())
     }
 }

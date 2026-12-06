@@ -36,6 +36,7 @@ pub const ERGO: ExecutorModes = ExecutorModes {
             ffn: FfnMode::Owner,
         },
     ],
+    draft_experts: &[],
     hops: false,
     attention: AttentionPlacement::Heads,
 };

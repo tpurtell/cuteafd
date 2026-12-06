@@ -290,7 +290,7 @@ impl GlmRecipe<'_> {
             peer_row_bytes, onboard_layers: local.len(), max_pool_tokens_no_onboard: None,
             layers: assignments, movables: solved.decisions.draft_home
                 .map(|gpu| (crate::placement::MovableId::Drafter, gpu)).into_iter().collect(),
-            expert_ranges: ranges, residual, hops, tp2,
+            expert_ranges: ranges, residual, hops, tp2, draft_experts: None,
             items: (0..self.gpus).map(|rank| solved.items(Location::coordinator(rank as u8)))
                 .collect::<Result<_, _>>()? };
         super::super::GLM5.check(&placement).map_err(|error| invalid(&error.to_string()))?;

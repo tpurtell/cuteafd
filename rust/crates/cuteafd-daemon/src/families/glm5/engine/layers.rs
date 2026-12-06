@@ -706,7 +706,7 @@ mod tests {
                 peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
                 layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
                 movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec).unwrap(),
-                tp2: None, items: vec![], hops: plan_hops(&modes, &spec).unwrap() };
+                tp2: None, draft_experts: None, items: vec![], hops: plan_hops(&modes, &spec).unwrap() };
             let plan = LayerExecutionPlan::new(&placement, spec).unwrap();
             let owners = (0..modes.len()).map(|layer| plan.attention_owners(layer).unwrap()).collect();
             Self { plan, owners, schedule: RefCell::new(Default::default()), lane: Cell::new(0),

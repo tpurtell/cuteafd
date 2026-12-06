@@ -34,6 +34,7 @@ const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 pub const INKLING2_MINI: ExecutorModes = ExecutorModes {
     family: "inkling2_mini",
     modes: &[WHOLE],
+    draft_experts: &[],
     hops: false,
     attention: AttentionPlacement::Heads,
 };
@@ -258,6 +259,7 @@ impl MiniInputs {
             residual,
             hops,
             tp2: None,
+            draft_experts: None,
             items: vec![solved.items(Location::coordinator(0))?],
         };
         INKLING2_MINI.check(&placement).map_err(invalid)?;
