@@ -34,7 +34,7 @@ impl RankPlan {
                 let view = arena.layout.view(&format!("{}.{plane}", layer.map().layer)).context("missing packed expert view")?;
                 hash.update(format!("{plane}:{}+{};", view.offset(), view.bytes()));
             }
-            Ok(Placement { slice, fingerprint: format!("{:x}", hash.finalize()) })
+            Ok(Placement { slice: slice.into(), fingerprint: format!("{:x}", hash.finalize()) })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { arena, layout, placement })
     }
@@ -94,7 +94,7 @@ mod tests {
             assert_eq!(plan.layout.bytes(), plan.arena.layout.bytes());
             assert_eq!(plan.layout.logical_bytes(), plan.arena.layout.bytes());
             let assignment = SparkAssignment { rank: rank as u32, resident_bytes: plan.arena.layout.bytes() as u64,
-                slices: plan.arena.layers.iter().map(|layer| layer.spark_slice()).collect::<Result<_, _>>()?,
+                slices: plan.arena.layers.iter().map(|layer| layer.spark_slice().map(Into::into)).collect::<Result<_, _>>()?,
                 io: Default::default() };
             let offer = Offer { rank, host: "spark".into(), arena_bytes: plan.layout.logical_bytes() as u64,
                 placement: plan.placement.clone() };

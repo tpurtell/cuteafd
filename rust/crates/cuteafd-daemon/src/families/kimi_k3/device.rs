@@ -359,6 +359,7 @@ fn coordinator_packing_cap(programs: &Programs<'_>, core: bool, rows: usize, nat
 /// before measuring its CUDA baseline; this allocates no family tensor storage.
 /// The shared layer executor, not this table, owns cross-device ordering.
 pub(crate) struct NativePrograms<'a> {
+    pub source_programs: &'a Programs<'a>,
     pub device: Device<'a>,
     pub w8: W8<'a>,
     pub norm: KimiRmsNorm<'a>,
@@ -509,7 +510,7 @@ impl<'a> NativePrograms<'a> {
             let core = super::core_runtime::CorePrograms::load_for_ranks_rows(programs, cfg, inventory, rows, cache_format, ranks, decode_rows)?;
             ensure!(core.as_ref().map_or(0, |core| core.native_scratch) as u64 == native.fp8_scratch_bytes,
                 "Kimi runtime native scratch differs from exact shared manifest charge");
-            Ok(Self { device, w8: W8::load_for_ranks(cfg, programs, ffn_mode, ranks)?, norm: KimiRmsNorm::load(programs, cfg.hidden)?,
+            Ok(Self { device, source_programs: programs, w8: W8::load_for_ranks(cfg, programs, ffn_mode, ranks)?, norm: KimiRmsNorm::load(programs, cfg.hidden)?,
                 kda, commit: if cfg.dsa.is_some() { KimiKdaCommit::load_k31_rows(programs, heads, decode_cap)? }
                     else { KimiKdaCommit::load_heads_rows(programs, heads, decode_cap)? }, mla, dsa, latent: KimiLatent::load(programs)?,
                 router: KimiRouter::load(programs)?, wire: KimiExpertInput::load(programs)?,

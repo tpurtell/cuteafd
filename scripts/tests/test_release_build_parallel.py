@@ -228,3 +228,59 @@ done
     result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert result.stdout.count('[expert] test leg complete') == 3
+
+
+@pytest.mark.parametrize("failure", ["none", "sync", "export", "killed", "occupied"])
+def test_spark_pmul_staging_is_owned_and_removed_before_image(tmp_path, failure):
+    text = BUILD.read_text()
+    cleanup = text[text.index("release_cleanup_spark_pmul() {"):text.index("build_spark_release() (")]
+    leg = text[text.index("build_spark_release_leg dev\n"):text.index("\nverify_remote_source_manifest\n)")]
+    cancel = block("release-build-cancellation")
+    work = tmp_path / "remote release"
+    artifacts = work / ".cuteafd-release"
+    artifacts.mkdir(parents=True)
+    stage = artifacts / ".pmul-test-expert"
+    unrelated = artifacts / ".pmul-another-expert"
+    unrelated.mkdir()
+    sentinel = unrelated / "object"
+    sentinel.write_text("other release")
+    if failure == "occupied":
+        stage.mkdir()
+        (stage / "older.owner").touch()
+    env = dict(os.environ, CUTEAFD_PMUL_AOT_ROOT="enabled", remote_dir=str(work),
+               release_leg_log_dir=str(tmp_path / "build-legs.random"), seed_host="fixture",
+               export_container="test", failure=failure, stage=str(stage), tmp=str(tmp_path))
+    stub = r"""
+release_ssh() { [[ "$1" == fixture ]]; bash -c "$2"; }
+release_sync() {
+  [[ "$2" == "fixture:$stage/" ]] || return 90
+  touch "$stage/verified.o"
+  [[ "$failure" != sync ]]
+}
+build_spark_release_leg() {
+  case "$1" in
+    dev) return 0 ;;
+    export)
+      [[ -f "$stage/verified.o" && -f "$stage/build-legs.random.owner" ]] || return 91
+      [[ "$failure" != killed ]] || kill -KILL "$BASHPID"
+      [[ "$failure" != export ]] ;;
+    image)
+      [[ ! -e "$stage" ]] || return 92
+      touch "$tmp/image" ;;
+  esac
+}
+"""
+    result = subprocess.run(["bash", "-euc", cleanup + stub + leg], env=env, capture_output=True)
+    assert (result.returncode == 0) == (failure == "none")
+    assert (tmp_path / "image").exists() == (failure == "none")
+    if failure == "killed":
+        assert (stage / "verified.o").is_file()  # SIGKILL bypassed the worker trap.
+        # The supervisor's separate cancellation path must reclaim the staging.
+        subprocess.run(["bash", "-euc", cleanup + stub + cancel + """
+release_ssh_opts=()
+timeout() { cat >/dev/null; }
+release_cancel_remote_build
+"""], env=env, check=True)
+    assert stage.exists() == (failure == "occupied")
+    assert sentinel.read_text() == "other release"
+    assert ".cuteafd-release" in (ROOT / ".dockerignore").read_text().splitlines()

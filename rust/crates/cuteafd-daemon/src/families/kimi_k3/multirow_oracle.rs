@@ -80,7 +80,7 @@ fn prepare(engine: &Engine<'_>, histories: &[usize], tokens: &[Vec<u32>])
             slot, len: 0, state_len: 0 };
         family.bind(&mut placement).map_err(|e| anyhow::anyhow!("{e}"))?;
         for chunk in tokens[slot][..history].chunks(256) {
-            engine.step_device(&mut [(&mut placement, chunk)], &pool, 1, false)?;
+            engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(&mut placement, chunk)], &pool, 1, false)?;
         }
         placements.push(placement);
     }
@@ -123,7 +123,7 @@ fn case(engine: &Engine<'_>, histories: &[usize], tokens: &[Vec<u32>], n: usize,
         let (values, selected) = capture(|| {
             let mut batch = placements.iter_mut().enumerate().map(|(s, p)|
                 (p, &tokens[s][histories[s] + row..histories[s] + row + 1])).collect::<Vec<_>>();
-            read_logits(engine, engine.step_device(&mut batch, &pool, histories.len(), false)?)
+            read_logits(engine, engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut batch, &pool, histories.len(), false)?)
         })?;
         ensure!(engine.target_view().config()?["model_type"] != "kimi_k31" || !selected.is_empty(),
             "oracle did not observe a Context DSA selector");
@@ -247,7 +247,7 @@ fn k31_double_abort_publication_drains_cleanly() -> Result<()> {
         let (pool, mut placements) = prepare(engine, &[63], tokens)?;
         super::super::layers::fault::arm_half_issued();
         let mut batch = placements.iter_mut().map(|p| (p, &tokens[0][63..64])).collect::<Vec<_>>();
-        let error = engine.step_device(&mut batch, &pool, 1, false).err().context("injected step succeeded")?;
+        let error = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut batch, &pool, 1, false).err().context("injected step succeeded")?;
         println!("KIMI_DOUBLE_ABORT error={error:#}");
         ensure!(format!("{error:#}").contains("injected Kimi half-issued step failure"), "unexpected failure: {error:#}");
         match error.downcast_ref::<crate::shared::experts::rtx::pair::StepFailure>() {
@@ -259,7 +259,7 @@ fn k31_double_abort_publication_drains_cleanly() -> Result<()> {
             "engine ended {:?}", engine.terminal_state());
         ensure!(engine.library().peer_wait_timeout().is_none(), "abort must release the wait before the watchdog");
         ensure!(!engine.library().is_quarantined_after_failed_drain(), "clean drain quarantined the module");
-        ensure!(engine.step_device(&mut batch, &pool, 1, false).is_err(), "terminal engine accepted a step");
+        ensure!(engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut batch, &pool, 1, false).is_err(), "terminal engine accepted a step");
         println!("KIMI_DOUBLE_ABORT drained=true quarantined=false watchdog=false");
         Ok(())
     })

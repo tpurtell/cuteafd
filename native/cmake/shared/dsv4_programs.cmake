@@ -11,6 +11,9 @@
 # SM121 builds the Spark programs only: the union of what the enabled expert
 # families need (EXLR8's routed serving programs, and the partial-reply
 # epilogue `expert_partial` for families listed in CUTEAFD_PARTIAL_REPLY_FAMILIES).
+if(CUTEAFD_PMUL_AOT_DIR AND CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
+  set(CUTEAFD_ENABLE_KIMIK3_AOT ON)
+endif()
 set(CUTEAFD_FAMILY_PROGRAMS OFF)
 if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
    CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
@@ -21,7 +24,7 @@ endif()
 if(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
   set(CUTEAFD_EXLR8_ROLE coordinator)
   set(CUTEAFD_DSV4_CAPABILITY 120)
-elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
+elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
        AND NOT CUTEAFD_FAMILY_PROGRAMS)
   set(CUTEAFD_EXLR8_ROLE spark)
   set(CUTEAFD_DSV4_CAPABILITY 121)
@@ -275,6 +278,9 @@ if(NOT context_split_aot MATCHES "^(off|on|only)$")
   message(FATAL_ERROR "CUTEAFD_CONTEXT_SPLIT_AOT must be OFF, ON or ONLY")
 endif()
 if(context_split_aot STREQUAL "only")
+  if(CUTEAFD_PMUL_AOT_DIR)
+    message(FATAL_ERROR "PMUL requires the shared program inventory; context-split ONLY cannot supply it")
+  endif()
   if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT)
     message(FATAL_ERROR "LFM3 and ERNIE target programs cannot be exported with context-split ONLY")
   endif()
@@ -294,7 +300,7 @@ if(context_split_aot STREQUAL "only")
 endif()
 if(NOT context_split_aot STREQUAL "only")
   if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
-    if(CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR
+    if(CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR
        CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
       set(CUTEAFD_PROGRAM_GEOMETRY "expert_reply")
     else()
@@ -389,8 +395,24 @@ if(CUTEAFD_ENABLE_EXLR8_AOT)
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --exlr8-role "${CUTEAFD_EXLR8_ROLE}"
     --exlr8-family "${exlr8_families}")
 endif()
+set(pmul_import_command)
+set(pmul_import_inputs)
+set(pmul_stamp "")
+if(CUTEAFD_PMUL_AOT_DIR)
+  set(pmul_tool "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/import-pmul-aot.py")
+  file(SHA256 "${CUTEAFD_PMUL_AOT_DIR}/manifest.json" pmul_digest)
+  set(pmul_stamp "|pmul=${pmul_digest}")
+  set(pmul_import_command COMMAND "${Python3_EXECUTABLE}" "${pmul_tool}"
+    --export-dir "${CUTEAFD_PMUL_AOT_DIR}" --sm "${CUTEAFD_DSV4_CAPABILITY}" --host "${CMAKE_SYSTEM_PROCESSOR}"
+    --source "${CUTEAFD_SPARKINFER_SOURCE_DIR}" --lock "${CUTEAFD_SPARKINFER_LOCK_FILE}" --union "${CUTEAFD_DSV4_DIR}")
+  file(GLOB pmul_import_inputs CONFIGURE_DEPENDS "${CUTEAFD_PMUL_AOT_DIR}/*.o" "${CUTEAFD_PMUL_AOT_DIR}/*.h")
+  list(APPEND pmul_import_inputs "${CUTEAFD_PMUL_AOT_DIR}/manifest.json" "${pmul_tool}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/package-pmul-programs.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/kernel-records.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/qualify/deepseek_v41/inspect-cute-object.py")
+endif()
 set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
-file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}\n")
+file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}${pmul_stamp}\n")
 # The program list lives in the exporter; objects are collected into one
 # archive so CMake need not know each stem.
 set(CUTEAFD_DSV4_ARCHIVE "${CUTEAFD_DSV4_DIR}/libcuteafd_dsv4_programs.a")
@@ -402,8 +424,9 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
     ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py"
     --output-dir "${CUTEAFD_DSV4_DIR}" ${CUTEAFD_DSV4_EXPORT_ARGS}
+  ${pmul_import_command}
   COMMAND sh -c "${CMAKE_AR} qcs '${CUTEAFD_DSV4_ARCHIVE}' '${CUTEAFD_DSV4_DIR}'/*.o"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}" ${pmul_import_inputs}
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ernie55_aot.py"

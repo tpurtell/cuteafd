@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run `cuteafd programs-check` on a freshly built artifact set.
 #
-# Usage: programs-check.sh CUTEAFD_BINARY NATIVE_LIB MANIFEST ROLE FAMILIES
+# Usage: programs-check.sh CUTEAFD_BINARY NATIVE_LIB MANIFEST ROLE FAMILIES (EXLR8)
+#        programs-check.sh CUTEAFD_BINARY NATIVE_LIB MANIFEST ROLE (PMUL)
 #
 # The check only reads the built program table and its manifest; it never touches a
 # GPU. But loading libcuteafd_native.so pulls in the CUDA driver library
@@ -10,7 +11,7 @@
 # (SONAME libcuda.so.1) for this one command; the stub satisfies the loader and
 # would fail any real driver call, which programs-check does not make.
 set -euo pipefail
-binary="$1" native_lib="$2" manifest="$3" role="$4" families="$5"
+binary="$1" native_lib="$2" manifest="$3" role="$4" families="${5:-}"
 case "$role" in coordinator|spark) ;; *) echo "programs-check.sh: role must be coordinator or spark, got: $role" >&2; exit 2 ;; esac
 
 cuda_driver_present() {
@@ -32,6 +33,10 @@ fi
 
 if [[ -n "$stub_dir" ]]; then
   export LD_LIBRARY_PATH="$stub_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if (($# == 4)); then
+  "$binary" programs-check --native-lib "$native_lib" --manifest "$manifest" --pmul-role "$role"
+  exit
 fi
 "$binary" programs-check --native-lib "$native_lib" --manifest "$manifest" \
   --exlr8-role "$role" --exlr8-family "$families"

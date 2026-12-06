@@ -5,6 +5,7 @@
 //! alone: the routed serving core and the 64-row grouped instance both keep
 //! K1's per-row numerics, so a row that changes with its wave's width means a
 //! kernel read scratch another group or another stage wrote.
+use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_transport::{protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
@@ -88,7 +89,7 @@ fn native_exlr8_decode_widths_finite_and_row_invariant() -> Result<()> {
     let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
         cuteafd_loader::plan::checkpoint::CoreView::Original)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-    ensure!(catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8,
+    ensure!(catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2),
         "decode gate requires an EXLR8 checkpoint");
     let geometry = catalog.routed_experts().geometry()?;
     cuteafd_core::set_expert_geometry(geometry)

@@ -388,14 +388,14 @@ fn installed_native_rank_plan_tp4_tp6_rejects_changed_worker_placement() -> Resu
             let plan = RankPlan::new(&catalog, &[slice.clone()], world, rank, resident)?;
             let checked = plan.checked(&catalog, root, world, rank)?;
             checked.plan.check(&checked.file_sizes, &checked.arenas)?;
-            assert_eq!(plan.placement[0].slice, slice);
+            assert_eq!(plan.placement[0].slice.legacy(), Some(&slice));
             let assignment = cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
-                resident_bytes: resident as u64, slices: vec![slice.clone()], io: Default::default() };
+                resident_bytes: resident as u64, slices: vec![slice.clone().into()], io: Default::default() };
             let offer = Offer { rank, host: format!("rank-{rank}"),
                 arena_bytes: plan.logical_bytes(), placement: plan.placement.clone() };
             super::super::push_exl3::validate_offer(&offer, rank, &assignment, &plan.placement, offer.arena_bytes)?;
             let mut bad = offer.clone();
-            bad.placement[0].slice.first += 32;
+            bad.placement[0].slice.legacy_mut().unwrap().first += 32;
             assert!(super::super::push_exl3::validate_offer(&bad, rank, &assignment, &plan.placement, offer.arena_bytes).is_err());
             bad = offer.clone();
             bad.placement[0].fingerprint.push('0');
@@ -406,7 +406,7 @@ fn installed_native_rank_plan_tp4_tp6_rejects_changed_worker_placement() -> Resu
             let mut changed = slice;
             changed.width -= 32;
             assert!(RankPlan::new(&catalog, &[changed], world, rank, resident).is_err());
-            assert!(RankPlan::new(&catalog, &[plan.placement[0].slice.clone()], world, rank, resident - 1).is_err());
+            assert!(RankPlan::new(&catalog, std::slice::from_ref(plan.placement[0].slice.legacy().unwrap()), world, rank, resident - 1).is_err());
             eprintln!("native TP{world} rank={rank}: checked {} entries, resident={resident}, scratch={}",
                 checked.plan.entries.len(), plan.scratch);
             plans.push((resident as u64, plan.placement.clone(), checked));

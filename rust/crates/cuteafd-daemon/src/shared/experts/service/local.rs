@@ -1,4 +1,5 @@
 //! The GPU owner polls admitted QPs and sends results without work queues.
+use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use super::*;
 use cuteafd_transport::{LocalVerbsExpertConnection, ProtocolV2ExecutorResponseRef};
 use super::backend::{Execution, Weights};
@@ -36,6 +37,12 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
 
 pub(super) fn admit_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection, catalog: &OfficialV41Catalog) -> Result<()> {
+    if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
+        ensure!(config.exlr8_manifest.is_none(), "Kimi PMUL1x-F16 has no v2 worker manifest");
+        crate::shared::spark_topology::require_pmul1x_admission(
+            selection.model().context("Kimi PMUL1x-F16 worker requires typed model admission")?,
+            cuteafd_core::spark_reply::requested())?;
+    }
     apply_worker_selection(config, selection, catalog.routed_experts().first_layer,
         catalog.routed_experts().layers)?;
     if !selection.ranges().is_empty() { validate_topology(config, catalog)?; }
@@ -307,6 +314,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     experts.require_wire(config.spark_world()?)?;
     let geometry = experts.geometry()?;
     let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
+    ensure!(!skip_compute || !experts.catalog().is_some_and(|catalog|
+        catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5)),
+        "Kimi PMUL1x-F16 Spark requires native expert computation");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
     config.native_spark_roles = experts.native_spark_roles();
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
@@ -317,6 +327,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     census.sample("before_native_library", None)?;
     // SAFETY: this owner outlives media, weights, retained modules and executions.
     let library = unsafe { NativeLibrary::load(&config.library) }?;
+    let pmul_programs = if view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
+        let path = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
+        let programs = library.programs()?.with_manifest(&path)?;
+        programs.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)?;
+        Some(programs)
+    } else { None };
     census.identify_device(&library)?;
     census.sample("before_context", None)?;
     // cudaGetDevice can report the default ordinal with no context current.
@@ -444,8 +460,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             }
         };
         let selected = (|| -> Result<_> {
-            let identity = cuteafd_transport::worker_selection::WorkerIdentity::from_view(
-                &view, geometry, config.spark_world()?, config.exlr8_manifest.as_deref())?;
+            let role = pmul_programs.as_ref().map(|p| p.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)).transpose()?;
+            let identity = cuteafd_transport::worker_selection::WorkerIdentity::from_view_programs(
+                &view, geometry, config.spark_world()?, config.exlr8_manifest.as_deref(), role)?;
             selection.validate_for(&identity)?;
             experts.admit_selection(&mut config, &selection)?;
             Ok(selection)
@@ -500,6 +517,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let epilogue = experts.epilogue();
     let partial_replies = epilogue == Exl3Epilogue::PartialReplies;
     let programs = (|| -> Result<_> {
+        if pmul_programs.is_some() { return Ok(pmul_programs); }
         // Qwen4 MoE ranks bind their programs from the linked role table.
         let required = match experts.catalog() {
             Some(catalog) => super::modules::requires_programs(catalog)?,
@@ -744,7 +762,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let reconciliation_provenance = worker_reconciliation_provenance(&config);
     let role = match experts.catalog() {
         None => None,
-        Some(_) if config.exlr8_manifest.is_some() => None,
+        Some(catalog) if catalog.exlr8_codec().is_some() => None,
         Some(catalog) if catalog.exl3().is_some() => Some(config.exl3_selection(resident[0])?.role()),
         Some(_) => Some(config.selection(resident[0])?.role()),
     };

@@ -134,14 +134,18 @@ def test_remote_leg_selects_and_reuses_exact_image_across_ssh_phases(tmp_path):
 
 def test_coordinator_release_branch_uses_pulled_id_and_provenance(tmp_path):
     text = (ROOT/'build.sh').read_text()
-    branch = text[text.index('release_dev_reuse_label_args=()'):text.index('echo "== compiling coordinator')]
+    start = text.index('if [[ -n "${CUTEAFD_RELEASE_DEV_IMAGE:-}" ]]; then',
+                       text.index('build_coordinator_release() ('))
+    branch = text[start:text.index('echo "== compiling coordinator', start)]
+    read_labels = next(line for line in text.splitlines() if
+                       line.startswith('mapfile -t release_dev_reuse_label_args <"$release_leg_log_dir/'))
     script = 'set -euo pipefail\n'
     for key, value in dict(repo_root=str(ROOT), COORDINATOR_DOCKER_DEV='local-dev',
                            CUTEAFD_RELEASE_DEV_IMAGE='', release_dev_image_source='registry',
                            engine_commit='fixture', release_leg_log_dir=str(tmp_path),
                            release_dev_reuse_manifest=str(tmp_path/'manifest.json')).items():
         script += f'{key}={shlex.quote(value)}\n'
-    script += branch + '\nprintf "%s\\n" "$COORDINATOR_DOCKER_DEV" "${release_dev_reuse_label_args[@]}"\n'
+    script += branch + read_labels + '\nprintf "%s\\n" "$COORDINATOR_DOCKER_DEV" "${release_dev_reuse_label_args[@]}"\n'
     result = subprocess.run(['bash', '-c', script], env=fixture(tmp_path), capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == 'io.cuteafd.dev-image.registry.digest=' + DIGEST

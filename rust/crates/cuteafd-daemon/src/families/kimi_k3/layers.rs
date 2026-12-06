@@ -10,7 +10,7 @@ use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, Laye
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use crate::shared::peer_split::attention::{AttentionStateOwners, LayerKernels, PipelineKernels};
 use super::{block::MixSite, device::{CoreMeet, CorePartial, CoreShape, LocalLane}, spark::RoutedLane};
-use crate::shared::experts::rtx::{exl3::Exl3Tp2, ExpertInput, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
+use crate::shared::experts::rtx::{ExpertInput, PartialDtype, PartialLayout, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
 /// Only these two lane bindings are needed to create the layer executor.
@@ -22,6 +22,15 @@ pub(super) trait AttentionRank<'a> {
 impl<'a> AttentionRank<'a> for LocalLane<'a> {
     fn compute_stream(&self) -> &Rc<Stream<'a>> { self.stream() }
     fn resident(&self, layer: usize) -> Result<(bool, bool, Option<bool>)> { self.attention_resident(layer) }
+}
+
+pub(super) type LocalExpert<'a> = Box<dyn RtxExpertLayer + 'a>;
+
+fn require_token_sum(expert: &dyn RtxExpertLayer, rows: usize) -> Result<()> {
+    ensure!(expert.uses_fp8_input() && expert.partial() == PartialDtype::F32
+        && expert.partial_layout(rows)? == PartialLayout::Tokens,
+        "Kimi RTX experts require latent FP8 K32 input and final FP32 token sums");
+    Ok(())
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -106,6 +115,7 @@ pub(crate) enum Output { Normalized, Residual }
 pub(crate) struct Execution<'a> {
     pub skip_routed_experts: bool,
     pub expert_usage: Option<Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>,
+    pub(super) pmul1x: bool,
     pub usage_phase: Cell<cuteafd_ffi::expert_usage::UsagePhase>,
     pub plan: LayerExecutionPlan,
     lanes: Vec<LaneJoins<'a>>,
@@ -176,7 +186,7 @@ impl<'a> Execution<'a> {
             let narrow = streams[0].device.run(|| streams[0].device.library.f32_bf16_narrow())?;
             Ok(LaneJoins { owners, streams, produced, landed, reducer, narrow })
         }).collect::<Result<_>>()?;
-        Ok(Self { skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending })
+        Ok(Self { pmul1x: false, skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending })
     }
 
     /// The family has no second scheduler: use the shared layer-major pipeline
@@ -184,7 +194,7 @@ impl<'a> Execution<'a> {
     pub(crate) fn run<'e>(&'e self, scope: &'e SubmissionScope<'_>,
         peer: Option<&'e PeerExchange<'a>>, hops: Option<&'e HopLink<'a>>,
         locals: &'e mut [Vec<LocalLane<'a>>], routed: &'e mut [RoutedLane<'a>],
-        experts: &'e mut [Vec<Option<Exl3Tp2<'a>>>], rows: &[usize], speculative: bool, output: Output, draft: Option<&'e super::draft::NativeDraft<'a>>) -> Result<Vec<CuteafdDeviceBuffer>> {
+        experts: &'e mut [Vec<Option<LocalExpert<'a>>>], rows: &[usize], speculative: bool, output: Output, draft: Option<&'e super::draft::NativeDraft<'a>>) -> Result<Vec<CuteafdDeviceBuffer>> {
         ensure!(!rows.is_empty() && rows.len() == locals.len() && rows.len() == routed.len() && rows.len() == experts.len(),
             "Kimi shared pipeline needs matching local, Spark and row lanes");
         let protocol = self.protocol(peer, hops)?;
@@ -200,7 +210,7 @@ impl<'a> Execution<'a> {
     pub(crate) fn run_packed<'e>(&'e self, scope: &'e SubmissionScope<'_>,
         peer: Option<&'e PeerExchange<'a>>, hops: Option<&'e HopLink<'a>>,
         local: &'e mut [LocalLane<'a>], routed: &'e mut RoutedLane<'a>,
-        experts: &'e mut [Option<Exl3Tp2<'a>>],
+        experts: &'e mut [Option<LocalExpert<'a>>],
         sequences: &[super::device::SequenceRows<'_>], pool: &cuteafd_engine::prefix::RefPagePool,
         draft: Option<&'e super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
         let rows = sequences.iter().map(|sequence| sequence.rows).sum();
@@ -228,7 +238,7 @@ impl<'a> Execution<'a> {
     /// in flight, each unit owning its rows of every lane operand.
     pub(crate) fn run_units(&self, scope: &SubmissionScope<'_>, peer: Option<&PeerExchange<'a>>,
         hops: Option<&HopLink<'a>>, local: &mut [LocalLane<'a>], routed: &mut RoutedLane<'a>,
-        experts: &mut [Option<Exl3Tp2<'a>>], units: &[crate::shared::prefill_pipeline::Unit], waves: usize,
+        experts: &mut [Option<LocalExpert<'a>>], units: &[crate::shared::prefill_pipeline::Unit], waves: usize,
         sequence: &super::device::SequenceRows<'_>, pool: &cuteafd_engine::prefix::RefPagePool,
         draft: Option<&super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
         let protocol = self.protocol(peer, hops)?;
@@ -814,7 +824,7 @@ pub(crate) struct Bindings<'e, 'a, 's> {
     scope: &'e SubmissionScope<'s>,
     local: &'e mut [LocalLane<'a>],
     routed: &'e mut RoutedLane<'a>,
-    experts: &'e mut [Option<Exl3Tp2<'a>>],
+    experts: &'e mut [Option<LocalExpert<'a>>],
     protocol: Protocol<'e, 'a>,
     lane: usize,
     rows: usize,
@@ -845,8 +855,17 @@ fn transfer_plane(source: CuteafdDeviceBuffer, destination: CuteafdDeviceBuffer,
 }
 
 impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
+    fn source_kind(&self) -> cuteafd_transport::ExpertV2SourceKind {
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        use cuteafd_transport::ExpertV2SourceKind;
+        if self.speculative { return ExpertV2SourceKind::MtpVerify; }
+        let prefill = if self.execution.pmul1x { self.execution.usage_phase.get() == UsagePhase::Prefill }
+            else { self.rows > self.local[0].decode_rows() };
+        if prefill { ExpertV2SourceKind::Prefill } else { ExpertV2SourceKind::Decode }
+    }
+
     pub(crate) fn new(local: &'e mut [LocalLane<'a>], routed: &'e mut RoutedLane<'a>,
-        experts: &'e mut [Option<Exl3Tp2<'a>>], execution: &'e Execution<'a>, peer: Option<&'e PeerExchange<'a>>, hops: Option<&'e HopLink<'a>>,
+        experts: &'e mut [Option<LocalExpert<'a>>], execution: &'e Execution<'a>, peer: Option<&'e PeerExchange<'a>>, hops: Option<&'e HopLink<'a>>,
         scope: &'e SubmissionScope<'s>, lane: usize, rows: usize, speculative: bool) -> Result<Self> {
         let protocol = execution.protocol(peer, hops)?;
         let joins = execution.lanes.get(lane).context("Kimi binding lane outside admission")?;
@@ -880,12 +899,10 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                 let expert = self.experts[0].as_mut().context("Kimi whole expert absent")?;
                 ensure!(expert.shard() == RtxShard::Whole && expert.device() == stream.device.id,
                     "Kimi single-device expert is not a whole physical owner");
+                require_token_sum(expert.as_ref(), self.rows)?;
                 // SAFETY: all operands and whole-expert workspace are retained through lane drainage.
-                unsafe { expert.enqueue(layer, self.rows, ExpertInput::Fp8K32(wire.ptr),
+                unsafe { expert.enqueue_phase(self.execution.usage_phase.get(), layer, self.rows, ExpertInput::Fp8K32(wire.ptr),
                     Routes { ids: routes.ids.ptr, weights: routes.weights.ptr }, stream.raw, &mut || {})?; }
-                ensure!(expert.partial() == crate::shared::experts::rtx::PartialDtype::F32
-                    && expert.partial_layout(self.rows)? == crate::shared::experts::rtx::PartialLayout::Tokens,
-                    "Kimi whole expert must emit final FP32 token sums");
                 let partial = CuteafdDeviceBuffer { ptr: expert.output(), bytes: self.rows * 3584 * 4,
                     device_id: expert.device(), flags: 0 };
                 let output = self.local[0].buffer("expert combined")?;
@@ -893,9 +910,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                     &self.protocol.execution.lanes[self.lane].narrow, partial, output, self.rows * 3584, stream.raw))?;
                 None
             } else {
-                let kind = if self.speculative { cuteafd_transport::ExpertV2SourceKind::MtpVerify }
-                    else if self.rows > self.local[0].decode_rows() { cuteafd_transport::ExpertV2SourceKind::Prefill }
-                    else { cuteafd_transport::ExpertV2SourceKind::Decode };
+                let kind = self.source_kind();
                 Some(self.routed.begin(&self.local[0], layer, self.rows, kind, routes, wire)?)
             }
         };
@@ -1235,10 +1250,11 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                     ensure!(expert.shard() == (RtxShard::Tp2 { rank: rank as u8 })
                         && expert.device() == stream.device.id && expert.layers().contains(&layer),
                         "Kimi TP2 expert shard/device/layers differ from admission");
+                    require_token_sum(expert.as_ref(), self.rows)?;
                     let peer = self.protocol.peer()?;
                     // SAFETY: canonical input publication joins this exact lane;
                     // weights and scratch survive replay and terminal teardown.
-                    unsafe { expert.enqueue(layer, self.rows,
+                    unsafe { expert.enqueue_phase(self.execution.usage_phase.get(), layer, self.rows,
                         ExpertInput::Fp8K32(self.local[rank].buffer("expert wire")?.ptr),
                         Routes { ids: self.local[rank].buffer("route ids")?.ptr,
                             weights: self.local[rank].buffer("route weights")?.ptr }, stream.raw,
@@ -1246,9 +1262,6 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                             "Kimi TP2 expert abort"))?; }
                 }
                 let experts = [self.experts[0].as_ref().unwrap(), self.experts[1].as_ref().unwrap()];
-                ensure!(experts[0].partial() == experts[1].partial()
-                    && experts[0].partial_layout(self.rows)? == experts[1].partial_layout(self.rows)?,
-                    "Kimi TP2 partial contracts differ");
                 let partials = std::array::from_fn(|rank| CuteafdDeviceBuffer {
                     ptr: experts[rank].output(), bytes: self.rows * 3584 * 4,
                     device_id: experts[rank].device(), flags: 0 });
@@ -1261,9 +1274,7 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                 for local in self.local.iter_mut() { local.ffn(layer, self.rows)?; }
                 None
             } else {
-                let kind = if self.speculative { cuteafd_transport::ExpertV2SourceKind::MtpVerify }
-                    else if self.rows > self.local[0].decode_rows() { cuteafd_transport::ExpertV2SourceKind::Prefill }
-                    else { cuteafd_transport::ExpertV2SourceKind::Decode };
+                let kind = self.source_kind();
                 let routes = cuteafd_ffi::KimiRoutes {
                     ids: self.local[1].buffer("route ids")?, weights: self.local[1].buffer("route weights")? };
                 let wire = self.local[1].buffer("expert wire")?;

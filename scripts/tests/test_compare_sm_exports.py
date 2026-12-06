@@ -1764,7 +1764,8 @@ def test_v4_placement_publication_preserves_compiler_metadata_and_provenance(tmp
     commands = []
 
     def compile_export(command, **kwargs):
-        payload = json.loads(command[-1])
+        request = Path(command[-1])
+        payload = {**json.loads(request.read_bytes()), "output": str(request.parent)}
         commands.append(payload)
         output = Path(payload['output'])
         lock = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())
@@ -1843,9 +1844,13 @@ def test_all_family_placement_publication_preserves_compiler_metadata(tmp_path, 
             *[job for job in publisher.export_jobs() if job[0] in publisher.V41_MANIFESTS]]
     monkeypatch.setattr(publisher, 'export_jobs', lambda: jobs)
     calls = []
+    run = publisher.subprocess.run
 
     def compile_export(command, **kwargs):
-        payload = json.loads(command[-1])
+        if Path(command[1]).name == "package-pmul-programs.py":
+            return run(command, **kwargs)
+        request = Path(command[-1])
+        payload = {**json.loads(request.read_bytes()), "output": str(request.parent)}
         calls.append(payload)
         output = Path(payload['output'])
         lock = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())
@@ -1871,7 +1876,7 @@ def test_all_family_placement_publication_preserves_compiler_metadata(tmp_path, 
             source, _ = publisher.V41_MANIFESTS[output.name]
             (output / source).write_text('{"compiler":true,"scratch_bytes":123}')
         else:
-            (output / 'dsv4_programs.json').write_text('{"compiler":true}')
+            (output / 'dsv4_programs.json').write_text('{"compiler":true,"programs":[]}')
     monkeypatch.setattr(publisher.subprocess, 'run', compile_export)
     monkeypatch.setattr(publisher.subprocess, 'check_output', lambda *a, **kw: 'a' * 40)
     monkeypatch.setattr(publisher, 'require_job_specs', lambda: None)  # synthetic job list

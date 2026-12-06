@@ -3279,7 +3279,7 @@ if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == glm5_flash
   selected="$(python3 -c '
 import json,sys
 p=json.load(sys.stdin); e=p.get("encoder")
-assert p["placement_supported"] and p["fits"], "encoder deployment cannot fit: "+str(p.get("hints"))
+assert p["placement_supported"] and (p["fits"] or p.get("startup_admission") in ("pmul_role_modules", "pmul_role_modules_and_coordinator_push_host")), "encoder deployment cannot fit: "+str(p.get("hints"))
 k=e["kind"] if e else {"kind":"off"}; kind=k["kind"]; h=p["encoder_plan_hash"]
 cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160}.get(sys.argv[1],4096))
 assert type(cap) is int and 1<=cap<=16698, "invalid encoder image cap"

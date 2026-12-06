@@ -53,7 +53,8 @@ pub struct PackedWeightRegions {
 
 impl PackedWeightRegions {
     pub fn new(sizes: impl IntoIterator<Item = usize>) -> Result<Self> {
-        let mut regions = Vec::new();
+        let sizes = sizes.into_iter();
+        let mut regions = Vec::with_capacity(sizes.size_hint().0);
         let mut bytes = 0usize;
         for size in sizes {
             bytes = bytes.checked_add(WeightArenaLayout::ALIGNMENT - 1)

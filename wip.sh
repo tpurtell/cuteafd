@@ -1117,6 +1117,46 @@ for feature in $wip_cargo_features; do
   [[ "$feature" == jemalloc || "$feature" =~ ^dev-[a-z0-9-]+$ ]] || release_die "CUTEAFD_WIP_CARGO_FEATURES: expected jemalloc or dev-* features ($feature)"
 done
 wip_cargo_features="$(echo $wip_cargo_features)"
+# A previously exported Spark union is an optional coordinator packaging input.
+# The instance lock protects this private, container-visible copy.
+wip_pmul_rtx=""
+wip_pmul_spark=""
+if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+  for sm in 120 121; do
+    [[ "$sm:$role" != 120:expert && "$sm:$role" != 121:coordinator ]] || continue
+    pmul_export="$CUTEAFD_PMUL_AOT_ROOT/sm$sm"
+    digest="$(sha256sum <"$pmul_export/manifest.json")"
+    digest="${digest%% *}"
+    if [[ "$sm" == 120 ]]; then
+      machine=x86_64
+      wip_pmul_rtx="$digest"
+    else
+      machine=aarch64
+      wip_pmul_spark="$digest"
+    fi
+    python3 "$repo_root/scripts/build/import-pmul-aot.py" --export-dir "$pmul_export" --sm "$sm" --host "$machine" \
+      --stage "$state_dir/pmul-native/$digest"
+    printf '%s  %s\n' "$digest" "$state_dir/pmul-native/$digest/manifest.json" | sha256sum -c -
+  done
+fi
+wip_pmul_union=""
+wip_pmul_digest=""
+wip_pmul_source="${CUTEAFD_PMUL_SPARK_PROGRAMS:-}"
+if [[ "$role" == coordinator && -n "$wip_pmul_rtx" && -z "$wip_pmul_source" && -f "$state_dir/output/expert/PROGRAMS.json" ]] &&
+  grep -q kimi_pmul1x_k1p5_ "$state_dir/output/expert/PROGRAMS.json"; then
+  wip_pmul_source="$state_dir/output/expert/PROGRAMS.json"
+fi
+if [[ "$role" != expert && -n "$wip_pmul_source" ]]; then
+  wip_pmul_digest="$(sha256sum <"$wip_pmul_source")"
+  wip_pmul_digest="${wip_pmul_digest%% *}"
+  mkdir -p "$state_dir/pmul-inputs"
+  wip_pmul_union="/wip/pmul-inputs/$wip_pmul_digest.json"
+  cp "$wip_pmul_source" "$state_dir/pmul-inputs/$wip_pmul_digest.tmp"
+  printf '%s  %s\n' "$wip_pmul_digest" "$state_dir/pmul-inputs/$wip_pmul_digest.tmp" | sha256sum -c -
+  mv -f "$state_dir/pmul-inputs/$wip_pmul_digest.tmp" "$state_dir/pmul-inputs/$wip_pmul_digest.json"
+fi
+wip_pair_from_slot=0
+[[ "$role" != both || -n "$from_slot" ]] || wip_pair_from_slot=1
 wip_build_key=""
 wip_coordinator_key=""
 wip_expert_key=""
@@ -1151,6 +1191,9 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
         local_name="CUTEAFD_WIP_$key"
         printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
       done
+      if [[ -n "$wip_pmul_rtx$wip_pmul_spark" ]]; then
+        printf 'PMUL native objects %s %s\n' "$wip_pmul_rtx" "$wip_pmul_spark"
+      fi
       # Keyed only when on, so every existing slot keeps its build key.
       [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
     } | sha256sum | awk '{print $1}'
@@ -1158,6 +1201,9 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
   # Each role's key adds the dev image that builds it.
   wip_coordinator_key="$(printf '%s coordinator %s\n' "$wip_build_key" \
     "$(docker image inspect -f '{{.Id}}' "$COORDINATOR_DOCKER_DEV")" | sha256sum | awk '{print $1}')"
+  if [[ -n "$wip_pmul_digest" ]]; then
+    wip_coordinator_key="$(printf '%s %s\n' "$wip_coordinator_key" "$wip_pmul_digest" | sha256sum | awk '{print $1}')"
+  fi
   if ((wip_spark_leg)); then
     wip_expert_key="$(printf '%s spark-expert %s\n' "$wip_build_key" \
       "${wip_spark_image_ids[$seed_host]}" | sha256sum | awk '{print $1}')"
@@ -1485,6 +1531,9 @@ build_coordinator() {
     fi
   fi
   local -a coordinator_build=(docker exec \
+    -e "CUTEAFD_PMUL_SPARK_PROGRAMS=${wip_pmul_union:-}" \
+    -e "CUTEAFD_PMUL_AOT_DIR=${wip_pmul_rtx:+/wip/pmul-native/$wip_pmul_rtx}" \
+    -e "CUTEAFD_WIP_PAIR_FROM_SLOT=${wip_pair_from_slot:-0}" \
     "${cache_env[@]}" \
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void \
     -e "CUTEAFD_WIP_DEV_IMAGE_ID=$image_id" -e "CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}" \
@@ -1566,6 +1615,17 @@ build_coordinator() {
     wip_exec "${coordinator_build[@]}" native ||
       release_die "coordinator WIP CPU export failed"
   fi
+  if [[ "${wip_pair_from_slot:-0}" == 1 ]]; then
+    local primary="$state_dir/output/coordinator/PROGRAMS.json"
+    if grep -q kimi_pmul1x_k1p5_ "$primary"; then
+      wip_read_worker_union
+      wip_exec docker exec -e "CUTEAFD_PMUL_SPARK_PROGRAMS=$wip_pmul_union" "$coordinator_container" \
+        python3 /wip/source/scripts/build/package-pmul-programs.py --role coordinator --primary /wip/output/coordinator/PROGRAMS.json
+      (cd "$state_dir/output/coordinator" && sha256sum PROGRAMS.spark.json >>ARTIFACT_SHA256SUMS)
+    elif [[ -n "$wip_pmul_union" ]]; then
+      release_die "supplied PMUL Spark union requires a PMUL coordinator"
+    fi
+  fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator publish
   wip_exec docker exec -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_coordinator_key:-}" ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
     -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$coordinator_container" \
@@ -1578,6 +1638,12 @@ build_coordinator() {
 build_expert() (
   echo "== incrementally building Spark expert slot $slot on $seed_host =="
   sync_seed_source
+  if [[ -n "$wip_pmul_spark" ]]; then
+    local pmul_remote
+    pmul_remote="$(release_remote_cache_path "$seed_host" "builds/$(release_remote_wip_rel)/pmul-native/$wip_pmul_spark")"
+    ssh -o BatchMode=yes "$seed_host" "mkdir -p '$pmul_remote'"
+    rsync -a "$state_dir/pmul-native/$wip_pmul_spark/" "$seed_host:$pmul_remote/"
+  fi
   local image_id image_layers
   image_id="${wip_spark_image_ids[$seed_host]}"
   image_layers="$wip_spark_image_layers"
@@ -1600,7 +1666,7 @@ build_expert() (
   # The role list and build-scope opt-ins travel inside a single quoted remote
   # command so a `tp2;tp3` value is never split by the remote shell.
   local build_command
-  build_command="docker exec -i -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_PMUL_AOT_DIR=${wip_pmul_spark:+/wip/pmul-native/$wip_pmul_spark}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
   local seed_root
@@ -1886,6 +1952,18 @@ wip_distribute_sealed_expert() (
   esac
 )
 
+wip_read_worker_union() {
+  local slot_union="/wip/slots/$slot/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json"
+  local copied="$state_dir/pmul-worker.json"
+  timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" \
+    "docker exec '$spark_container' cat '$slot_union'" >"$copied" ||
+    release_die "could not read PMUL union from sealed worker $seed_host:$slot_union"
+  if [[ -n "$wip_pmul_union" && "$wip_pmul_union" != /wip/pmul-worker.json ]]; then
+    cmp -s "$copied" "$state_dir/${wip_pmul_union#/wip/}" || release_die "supplied PMUL export differs from sealed worker"
+  fi
+  wip_pmul_union=/wip/pmul-worker.json
+}
+
 wip_build_selected_roles() {
   wip_build_coordinator=0
   wip_build_expert=0
@@ -1902,6 +1980,17 @@ wip_build_selected_roles() {
   wip_build_resource_release
   echo "WIP build resources released before Spark distribution and coordinator export"
   wip_distribute_sealed_expert
+  if ((wip_reused_coordinator)) && [[ "$role" == both && -z "$from_slot" ]]; then
+    local installed="$state_dir/slots/$slot/coordinator/workspace/.cuteafd-wip/PROGRAMS.spark.json"
+    if [[ -f "$installed" || -n "$wip_pmul_union" ]]; then
+      wip_read_worker_union
+      if ! cmp -s "$installed" "$state_dir/pmul-worker.json"; then
+        wip_reused_coordinator=0
+        wip_build_coordinator=1
+        build_coordinator rust "$staging_dir"
+      fi
+    fi
+  fi
   ((wip_build_coordinator == 0)) || build_coordinator native "$staging_dir"
 }
 

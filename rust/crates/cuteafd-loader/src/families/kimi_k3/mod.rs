@@ -9,6 +9,7 @@ pub mod kda;
 pub mod mla;
 pub mod records;
 pub mod reference;
+pub mod pmul;
 pub mod spark;
 pub mod w8;
 pub mod weight_layout;
@@ -163,6 +164,28 @@ fn selected_package(
     Ok(package)
 }
 
+pub(super) fn validate_expert_frontend(programs: &serde_json::Value) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    let inventory = programs["programs"].as_array().context("missing Kimi program inventory")?;
+    for name in ["kimik3_router_scores", "kimik3_expert_input_quant", "kimik3_latent_down",
+        "kimik3_latent_up", "kimik3_rmsnorm_h3584"] {
+        let entries = inventory.iter().filter(|p| p["name"] == name).collect::<Vec<_>>();
+        ensure!(entries.len() == 1 && entries[0]["object_sha256"].as_str().is_some_and(|s| s.len() == 64),
+            "Kimi K3 program inventory requires one sealed {name}");
+        let geometry = &entries[0]["geometry"];
+        match name {
+            "kimik3_router_scores" => ensure!(geometry["hidden"] == 7168 && geometry["experts"] == 896
+                && geometry["top_k"] == 16, "Kimi router geometry mismatch"),
+            "kimik3_latent_down" => ensure!(geometry["width"] == 7168 && geometry["outputs"] == 3584,
+                "Kimi latent down geometry mismatch"),
+            "kimik3_latent_up" => ensure!(geometry["width"] == 3584 && geometry["outputs"] == 7168,
+                "Kimi latent up geometry mismatch"),
+            _ => ensure!(geometry["hidden"] == 3584, "Kimi latent input geometry mismatch"),
+        }
+    }
+    Ok(())
+}
+
 /// Validate sealed role artifacts at runtime, never during checkpoint planning.
 pub fn validate_expert_inventory(path: &std::path::Path, root: &std::path::Path) -> anyhow::Result<()> {
     let expected_codebook = if root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with("-mul1")) {
@@ -236,23 +259,7 @@ fn validate_package(
         },
         Some("coordinator") => {
             ensure!(programs["sparkinfer_revision"] == revision, "Kimi K3 program/package revision mismatch");
-            let inventory = programs["programs"].as_array().unwrap();
-            for name in ["kimik3_router_scores", "kimik3_expert_input_quant", "kimik3_latent_down",
-                "kimik3_latent_up", "kimik3_rmsnorm_h3584"] {
-                let entries = inventory.iter().filter(|p| p["name"] == name).collect::<Vec<_>>();
-                ensure!(entries.len() == 1 && entries[0]["object_sha256"].as_str().is_some_and(|s| s.len() == 64),
-                    "Kimi K3 program inventory requires one sealed {name}");
-                let geometry = &entries[0]["geometry"];
-                match name {
-                    "kimik3_router_scores" => ensure!(geometry["hidden"] == 7168 && geometry["experts"] == 896
-                        && geometry["top_k"] == 16, "Kimi router geometry mismatch"),
-                    "kimik3_latent_down" => ensure!(geometry["width"] == 7168 && geometry["outputs"] == 3584,
-                        "Kimi latent down geometry mismatch"),
-                    "kimik3_latent_up" => ensure!(geometry["width"] == 3584 && geometry["outputs"] == 7168,
-                        "Kimi latent up geometry mismatch"),
-                    _ => ensure!(geometry["hidden"] == 3584, "Kimi latent input geometry mismatch"),
-                }
-            }
+            validate_expert_frontend(&programs)?;
             (vec![("rtx-tp1".into(), 3072), ("rtx-tp2".into(), 1536)], "fp32")
         }
         _ => anyhow::bail!("Kimi K3 EXL3 package must declare coordinator or spark role"),

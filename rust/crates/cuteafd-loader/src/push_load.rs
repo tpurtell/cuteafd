@@ -18,6 +18,51 @@ pub use nest_push::{client::{JoinArgs, Poll, Conn, Listener}, plan, proto, slot}
 pub mod builder;
 pub mod native;
 
+/// One plan entry's destination shape: `run` bytes at each point of
+/// `dims` (outermost first, `(count, dst_stride)`, unit and dense axes folded).
+pub struct PushDestinationShape {
+    pub dst_base: u64,
+    pub dst_len: u64,
+    pub packed_base: u64,
+    pub run: u64,
+    pub dims: Vec<(u64, u64)>,
+}
+
+/// Deterministic mount order. Host high-water admission and the shared loader
+/// traverse the same rank-specific permutation of the selected layer slots.
+pub fn rank_load_order(layers: usize, rank: usize) -> Vec<usize> {
+    let mut order: Vec<_> = (0..layers).collect();
+    let mut state = 0x6a09_e667_f3bc_c909u64.wrapping_add(rank as u64);
+    for end in (1..order.len()).rev() {
+        // SplitMix64 and rejection sampling make a reproducible Fisher-Yates
+        // permutation without a process-global RNG or modulo bias.
+        let bound = (end + 1) as u64;
+        let threshold = bound.wrapping_neg() % bound;
+        let slot = loop {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = state;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^= value >> 31;
+            if value >= threshold { break (value % bound) as usize; }
+        };
+        order.swap(end, slot);
+    }
+    order
+}
+
+/// An existing non-SparkNest directory permits mount loading. Namespace errors
+/// (including missing files or malformed identity) must propagate to the caller.
+pub fn required_namespace(snapshot: &Path, namespace: io::Result<(std::path::PathBuf, String)>)
+    -> io::Result<Option<(std::path::PathBuf, String)>> {
+    match namespace {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && error.raw_os_error().is_none()
+            && snapshot.exists() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Concurrent H2D streams per push destination; admission shares this count.
 pub const COPY_STREAMS: usize = 4;
 

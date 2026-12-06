@@ -1171,6 +1171,7 @@ fn mixed_native_assignment_matches_each_worker_groups_exact_units() {
                         &endpoints, rings).unwrap();
                     let mut resident = 0u64;
                     for slice in &assignment.slices {
+                        let slice = slice.legacy().unwrap();
                         let view = tensors.for_layer(slice.layer as usize).unwrap();
                         let slicing = view.slicing_for_directory(std::path::Path::new(&format!("tp{world}")), world);
                         assert_eq!(slicing, Slicing::Blocks(view.block()));

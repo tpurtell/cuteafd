@@ -141,8 +141,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn log_table_stats(&self, _phase: &str) {}
     fn prefill_device(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize,
         pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        self.engine.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
-        self.engine.step_device(&mut [(placement, tokens)], pool, logit_rows.max(1), true)
+        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(placement, tokens)], pool, logit_rows.max(1), true)
             .map(|logits| (logit_rows > 0).then_some(logits))
     }
     fn streamed_prefill_scoring(&self) -> bool { true }
@@ -153,7 +152,6 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
             return Ok(self.prefill_device(placement, tokens, logit_rows, pool)?
                 .map(crate::shared::probe::ScoreLogits::Device));
         }
-        self.engine.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         let rows = crate::shared::probe::ScoringRows { consumer: probe, position };
         self.engine.prefill_scoring(placement, tokens, logit_rows, pool, &mut |offset, logits| {
             rows.record(self.library(), offset, &logits)
@@ -166,7 +164,6 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
         pool: &RefPagePool, on_logits: &mut dyn FnMut(usize, DeviceLogits)
             -> crate::shared::prefill_packing::MemberOutcome) -> Result<Vec<Result<()>>> {
-        self.engine.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         let segments = crate::shared::prefill_packing::plan(&sequences.iter()
             .map(|s| (s.start, s.tokens.len())).collect::<Vec<_>>(), &self.engine.packed_limits()?)?;
         let mut target = Vec::with_capacity(sequences.len());
@@ -195,16 +192,14 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     }
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool,
         pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        self.engine.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Decode);
         if speculative { return self.engine.verify_device(sequences, pool, true).map(Some); }
         let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
-        self.engine.step_device(sequences, pool, rows, true).map(Some)
+        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, true).map(Some)
     }
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
-        self.engine.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
-        self.engine.step_device(sequences, pool, rows, false).map(Some)
+        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, sequences, pool, rows, false).map(Some)
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {

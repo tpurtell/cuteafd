@@ -1,4 +1,5 @@
 //! Initialize only installed code; keep owners alive through execution teardown.
+use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use super::*;
 use crate::shared::experts::{
     exl3::{execution::{Exl3Epilogue, Exl3Modules}, worker::Exl3Worker},
@@ -11,6 +12,7 @@ pub(super) enum WarmModules<'a> {
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
     ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
     Fp8(Option<Vec<Fp8Group>>),
+    Pmul1x(&'a cuteafd_ffi::programs::Programs<'a>),
     Exlr8(&'a cuteafd_ffi::programs::Programs<'a>),
     /// Qwen4 MoE warms nothing: its rank programs bind from the linked role table.
     Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
@@ -98,7 +100,7 @@ impl Fp8Group {
 /// backend that needs programs can never be handed `None`.
 pub(super) fn requires_programs(catalog: &OfficialV41Catalog) -> Result<bool> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
-    Ok(catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8
+    Ok(catalog.exlr8_codec().is_some()
         || (ergo && catalog.exl3().is_some())
         || super::ergo_mxfp4::is_checkpoint(catalog)?
         || Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies
@@ -109,6 +111,20 @@ impl<'a> WarmModules<'a> {
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {
+        if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
+            use cuteafd_ffi::pmul1x::{KernelPair, Role, Schedule};
+            let model = config.model_admission.as_ref().context("Kimi PMUL1x requires sealed Spark admission")?;
+            crate::shared::spark_topology::require_pmul1x_admission(model, cuteafd_core::spark_reply::requested())?;
+            let programs = programs.context("Kimi PMUL1x requires installed Spark role programs")?;
+            programs.pmul1x_role(Role::Spark)?;
+            for schedule in [Schedule::Decode, Schedule::Prefill] {
+                KernelPair::bind(programs, Role::Spark, schedule)?;
+            }
+            if model.executions.prefill.buffered_units > 1 {
+                KernelPair::bind(programs, Role::Spark, Schedule::Segments)?;
+            }
+            return Ok(Self::Pmul1x(programs));
+        }
         if catalog.exl3().is_some()
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
@@ -135,13 +151,13 @@ impl<'a> WarmModules<'a> {
                 fp8::validate_reply_formats(tensors.format(), cuteafd_core::spark_reply::requested())?;
             }
             let programs = programs.context("compressed Spark reply admission requires a program table")?;
-            let kind = if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
+            let kind = if catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2) {
                 if cuteafd_core::expert_geometry().hidden == 4096 { "exlr8_glmf" } else { "exlr8" }
             } else if catalog.fp8().is_some() { "fp8" }
             else if catalog.exl3().is_some() { "exl3" } else { "native" };
             crate::shared::experts::reply::validate_exports(programs, kind)?;
         }
-        if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
+        if catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2) {
             let programs = programs.context("EXLR8 module owner requires validated programs")?;
             let geometry = catalog.routed_experts().geometry()?;
             let family = cuteafd_ffi::exlr8::KernelFamily::from_geometry(geometry.hidden as usize,
@@ -217,6 +233,10 @@ impl<'a> WarmModules<'a> {
     pub(super) fn ergo_exl3(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::ErgoExl3(programs) => Ok(*programs),
             _ => anyhow::bail!("Ergo EXL3 module owner/backend mismatch") }
+    }
+    pub(super) fn pmul1x(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
+        match self { Self::Pmul1x(programs) => Ok(*programs),
+            _ => anyhow::bail!("PMUL1x module owner/backend mismatch") }
     }
     pub(super) fn exlr8(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::Exlr8(programs) => Ok(*programs),

@@ -23,6 +23,7 @@ pub mod projected_index;
 pub mod index_cache;
 pub(crate) mod projected_buffers;
 pub mod exlr8;
+pub mod pmul1x;
 pub mod dense_trellis;
 pub(crate) mod l2_prefetch;
 pub mod peer_exchange;

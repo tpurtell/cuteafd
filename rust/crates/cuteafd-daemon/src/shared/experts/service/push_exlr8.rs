@@ -2,17 +2,17 @@
 #[cfg(test)]
 #[path = "push_exlr8/tests.rs"]
 mod tests;
-use crate::shared::memory::Tag;
 use super::NativeExpertServiceConfig;
 use crate::shared::{experts::{exlr8::Exlr8Weights, layer::ExpertLoadBudget}, memory::{
-    device::Device, push_consumer, push_exlr8::RankPlan, push_initialize,
-    weight_arena::{ExpectedCoverage, LoadingArena},
+    push_exlr8::RankPlan, push_initialize,
 }};
 use anyhow::{ensure, Result};
-use cuteafd_ffi::{push_ring::{RegisteredRing, DEFAULT_SLOT_BYTES, DEFAULT_SLOTS}, NativeLibrary};
-use cuteafd_loader::{plan::exlr8::residency::Residency, push_load::{JoinArgs, PushClient}};
-use cuteafd_transport::worker_selection::push::{self, Offer};
-use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
+use cuteafd_ffi::NativeLibrary;
+#[cfg(test)]
+use cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES;
+use cuteafd_loader::{plan::exlr8::residency::Residency, push_load::PushClient};
+use cuteafd_transport::worker_selection::push::Offer;
+use std::{net::TcpStream, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
 
 pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceConfig,
@@ -47,35 +47,12 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
     rank_id: usize, client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,
 ) -> Result<Option<Vec<Exlr8Weights<'a>>>> {
-    let device = Device { library, id: library.cuda_get_device()? };
-    tracing::info!(group, rank = rank_id, "Spark EXLR8 push rank joining load group");
-    let joined = (|| -> Result<_> {
-        let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
-        let arena = LoadingArena::new(device, plan.layout.clone(), expected, ArenaTag::experts("experts/spark-exlr8"))?;
-        let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
-        let rank = client.join(JoinArgs { group, token, rank: u32::try_from(rank_id)?,
-            ring_fd: ring.fd().as_raw_fd(), slots: u32::try_from(ring.slots())?,
-            slot_bytes: u32::try_from(ring.slot_bytes())? })?;
-        Ok((arena, ring, rank))
-    })();
-    push::joined_with(stream, joined.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))?;
-    let candidate = joined.and_then(|(arena, ring, rank)| {
-        let delivered = push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?;
+    super::push::receive_arena(library,plan.layout.clone(),checked,rank_id,client,stream,group,token,
+        ArenaTag::experts("experts/spark-exlr8"), |delivered| {
         let initializers = plan.residencies.iter().enumerate().map(|(region, residency)|
             push_initialize::Layer::Exlr8 { region, residency }).collect::<Vec<_>>();
         let ready = Rc::new(push_initialize::initialize(delivered, &initializers, None, 0)?);
         plan.residencies.into_iter().zip(budgets).enumerate().map(|(region, (layout, &budget))|
             Exlr8Weights::from_push(ready.clone(), region, layout, budget)).collect::<Result<Vec<_>>>()
-    });
-    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Spark EXLR8 push candidate rejected"); }
-    if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
-        let weights = candidate?;
-        tracing::info!(group, rank = rank_id, layers = weights.len(),
-            "Spark EXLR8 push committed; publishing ready rank arena");
-        return Ok(Some(weights));
-    }
-    drop(candidate);
-    ensure!(!library.is_quarantined_after_failed_drain(), "failed push drain prevents safe startup cleanup");
-    push::drained(stream)?;
-    Ok(None)
+    })
 }

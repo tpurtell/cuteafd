@@ -10,6 +10,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub mod pmul1x;
+
 type Result<T> = std::result::Result<T, ResidencyError>;
 
 /// One physical shared-expert backing per coordinator rank. Layer images keep
@@ -205,7 +207,7 @@ impl MetadataInput {
                         && owned[ordinal * 4 + 2..ordinal * 4 + 4] == (group[0].unit as i16).to_le_bytes(),
                         "EXLR8 slice ownership mismatch");
                     for load in group {
-                        ensure!(load.bits == bits as i32, "EXLR8 slice disagrees with selected manifest width");
+                        ensure!(load.format.bits == bits as i32, "EXLR8 slice disagrees with selected manifest width");
                         let slot = ordinal * 3 + load.projection;
                         ensure!(offsets[slot * 8..slot * 8 + 8] == load.source[0].offset.to_le_bytes(),
                             "EXLR8 slice payload offset mismatch");
@@ -283,25 +285,26 @@ impl Range {
 }
 
 #[derive(Debug, Clone)]
-pub struct Unit {
+pub struct Unit<F = E4m3Unit> {
     /// Descriptor expert index (zero for the shared expert).
     pub expert: usize,
     pub unit: usize,
     /// gate=0, up=1, down=2; each owns payload, channel and block pointers.
     pub projection: usize,
-    pub bits: i32,
+    pub format: F,
     pub source: [Range; 3],
     pub destination: [usize; 3],
 }
-impl Unit {
+/// V2's integer variant is absent from the uniform v4 descriptor.
+#[derive(Debug, Clone, Copy)]
+pub struct E4m3Unit {
+    pub bits: i32,
+}
+impl<F> Unit<F> {
     pub fn staging_bytes(&self) -> usize {
         self.source.iter().map(|r| r.bytes).sum()
     }
 
-    /// Read each component into its bounded staging range.
-    pub fn read(&self, staging: &mut [u8]) -> Result<()> {
-        self.read_inner(staging).map_err(Into::into)
-    }
     fn read_inner(&self, staging: &mut [u8]) -> anyhow::Result<()> {
         ensure!(
             staging.len() == self.staging_bytes(),
@@ -311,6 +314,26 @@ impl Unit {
         for source in &self.source {
             source.read(&mut staging[at..at + source.bytes])?;
             at += source.bytes;
+        }
+        Ok(())
+    }
+}
+
+pub trait UnitFormat {
+    /// A balanced v4 rank knows the one writer for the shared block vector.
+    fn block_writer(&self) -> Option<bool> { None }
+    fn accepts_staged(&self, bytes: &[u8]) -> bool;
+}
+impl UnitFormat for E4m3Unit {
+    fn accepts_staged(&self, _: &[u8]) -> bool { true }
+}
+impl<F: UnitFormat> Unit<F> {
+    /// Read each native component and check it before returning the upload bank.
+    pub fn read(&self, staging: &mut [u8]) -> Result<()> {
+        self.read_inner(staging)?;
+        if !self.format.accepts_staged(staging) {
+            return Err(anyhow::anyhow!("checksum differs for expert {} projection {} unit {}",
+                self.expert, self.projection, self.unit).into());
         }
         Ok(())
     }
@@ -721,7 +744,7 @@ impl Residency {
                         expert: e,
                         unit: u,
                         projection: p,
-                        bits: k as i32,
+                        format: E4m3Unit { bits: k as i32 },
                         source: [
                             Range {
                                 path: path.clone(),
@@ -775,7 +798,7 @@ impl Residency {
                 let cursor = &mut cursors[rank];
                 reserve(cursor, unit.source[0].bytes)?;
                 reserve(cursor, unit.source[1].bytes)?;
-                if blocks.insert((rank, unit.expert, unit.projection, unit.bits)) {
+                if blocks.insert((rank, unit.expert, unit.projection, unit.format.bits)) {
                     reserve(cursor, unit.source[2].bytes)?;
                 }
             }
@@ -843,9 +866,9 @@ impl Residency {
     fn spark_slice_inner(&self) -> anyhow::Result<cuteafd_core::SparkSlice> {
         let mut counts = [[0u32; 3]; 3];
         for unit in &self.loads {
-            ensure!((2..=4).contains(&unit.bits) && unit.projection < 3,
+            ensure!((2..=4).contains(&unit.format.bits) && unit.projection < 3,
                 "invalid EXLR8 projection tier");
-            let count = &mut counts[(unit.bits - 2) as usize][unit.projection];
+            let count = &mut counts[(unit.format.bits - 2) as usize][unit.projection];
             *count = count.checked_add(1).context("EXLR8 projection count overflow")?;
         }
         let width = u32::try_from(self.units.checked_mul(128).context("EXLR8 slice width overflow")?)?;
@@ -885,7 +908,7 @@ fn ensure_inner(plan: &Residency, address: u64) -> anyhow::Result<(Vec<u64>, Vec
     let mut bits = vec![0; plan.experts * plan.units * 3];
     for unit in &plan.loads {
         let slot = (unit.expert * plan.units + unit.unit) * 3 + unit.projection;
-        bits[slot] = unit.bits;
+        bits[slot] = unit.format.bits;
         for (j, &offset) in unit.destination.iter().enumerate() {
             pointers[slot * 3 + j] = address + offset as u64;
         }
@@ -1092,7 +1115,7 @@ mod tests {
                         for (tier, counts) in slice.tiers.iter().zip(&slice.projection_counts) {
                             for (projection, &count) in counts.iter().enumerate() {
                                 assert_eq!(count as usize, plan.loads.iter().filter(|unit|
-                                    unit.bits as u32 == *tier && unit.projection == projection).count());
+                                    unit.format.bits as u32 == *tier && unit.projection == projection).count());
                             }
                         }
                         if set == ExpertSet::Routed {
@@ -1137,7 +1160,7 @@ mod tests {
                             };
                             assert_eq!(owner(3, source_e, unit.unit, 3, world), rank);
                             let slot = (unit.expert * 3 + unit.unit) * 3 + unit.projection;
-                            assert_eq!(bits[slot], unit.bits);
+                            assert_eq!(bits[slot], unit.format.bits);
                             for (i, &dest) in unit.destination.iter().enumerate() {
                                 assert_eq!(dest % 256, 0);
                                 assert!(dest + unit.source[i].bytes <= plan.resident_bytes);
@@ -1155,7 +1178,7 @@ mod tests {
                         let mut block_offsets = BTreeMap::new();
                         for unit in &plan.loads {
                             if let Some(previous) = block_offsets.insert(
-                                (unit.expert, unit.projection, unit.bits),
+                                (unit.expert, unit.projection, unit.format.bits),
                                 unit.destination[2],
                             ) {
                                 assert_eq!(previous, unit.destination[2]);

@@ -952,7 +952,7 @@ mod budget_tests {
         let report = ModelAdmissionResponse {
             rank: 0, resident_bytes: 1,
             slices: vec![SparkSlice { unit_map: None, layer: 13, first: 0, width: 1024, stored_width: 1024,
-                tiers: vec![], projection_counts: vec![] }],
+                tiers: vec![], projection_counts: vec![] }.into()],
             runtime: SparkRuntimeInventory { detail: Default::default(), sample: RuntimeSample {
                 device: 0, total_bytes: 121 << 30, free_bytes: 100 << 30, context_bytes: 1,
                 module_bytes: 1, sms: 48, arch: "sm_121".into(), driver: "test".into(),

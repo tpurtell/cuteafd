@@ -403,6 +403,46 @@ mod tests {
     }
 
     #[test]
+    fn pmul_module_and_push_admission_require_an_otherwise_accepted_candidate() -> anyhow::Result<()> {
+        use crate::plan::{render, StartupAdmission};
+        let (_dir, accepted) = fixture(1, 3);
+        assert!(accepted.executable() && accepted.solver_placement.is_some());
+        let ordinary = serde_json::to_value(&accepted)?;
+        assert!(ordinary.get("startup_admission").is_none() && ordinary.get("pmul_artifact_bytes").is_none());
+        let mut direct = accepted.clone();
+        direct.finish_pmul_candidate(|| Ok(false))?;
+        assert!(!direct.fits && direct.executable() && direct.wip_launchable());
+        assert_eq!(direct.startup_admission, Some(StartupAdmission::PmulRoleModules));
+        assert_eq!(serde_json::to_value(&direct)?["startup_admission"], "pmul_role_modules");
+        assert!(render(&direct).contains("startup requires physical role module admission"));
+
+        let mut push = accepted.clone();
+        push.finish_pmul_candidate(|| Ok(true))?;
+        assert!(!push.fits && push.executable() && push.wip_launchable());
+        assert_eq!(push.startup_admission, Some(StartupAdmission::PmulRoleModulesAndCoordinatorPushHost));
+        let json = serde_json::to_value(&push)?;
+        assert_eq!(json["fits"], false);
+        assert_eq!(json["startup_admission"], "pmul_role_modules_and_coordinator_push_host");
+        assert!(render(&push).contains("startup requires physical role module and coordinator push host admission"));
+
+        let mut refused = accepted.clone();
+        refused.fits = false;
+        let mut missing = accepted;
+        missing.missing_shards.push("missing expert header".into());
+        for mut candidate in [refused, missing] {
+            candidate.finish_pmul_candidate(|| panic!("a prior refusal cannot enter the startup gate"))?;
+            assert!(candidate.startup_admission.is_none() && !candidate.wip_launchable());
+        }
+        push.refuse_placement("native role unavailable".into(), "Install the source-matched role.");
+        assert!(push.startup_admission.is_none() && !push.executable());
+        let mut unsolved = direct;
+        unsolved.solver_placement = None;
+        unsolved.finish_pmul_candidate(|| panic!("an inventory cannot enter the startup gate"))?;
+        assert!(!unsolved.fits && !unsolved.placement_supported && !unsolved.executable());
+        Ok(())
+    }
+
+    #[test]
     fn wip_readiness_preserves_release_and_hard_admission_guards() {
         use crate::plan::{ComponentPlan, Rejection, RoleReadiness, RuntimeStatus, Status, spec::Component};
         let (_dir, mut report) = fixture(1, 3);

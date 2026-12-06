@@ -15,6 +15,7 @@ pub struct ManifestIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointIdentity {
     pub fingerprint: String,
+    pub pmul1x_sha256: Option<String>,
     pub manifest: Option<ManifestIdentity>,
 }
 
@@ -80,12 +81,18 @@ impl CheckpointIdentity {
         hash.update(view.fingerprint().as_bytes());
         hash.update(b"cuteafd-checkpoint-identity-v2\0");
 
+        let mut pmul1x_sha256 = None;
         let manifest = match format {
             CheckpointFormat::HfIndexed | CheckpointFormat::HfSingle => {
                 ensure!(
                     manifest.is_none(),
                     "EXLR8 manifest requires an EXLR8 checkpoint"
                 );
+                if view.hybrid_codec().is_some() {
+                    let identity = view.pmul1x_catalog()?.identity();
+                    hash.update(identity.as_bytes());
+                    pmul1x_sha256 = Some(identity.to_owned());
+                }
                 // Indexed configuration and inventories are already frozen in the view digest.
                 if format == CheckpointFormat::HfSingle {
                     hash_file(&mut hash, snapshot, "model.safetensors", true)?;
@@ -110,6 +117,7 @@ impl CheckpointIdentity {
         };
         Ok(Self {
             fingerprint: format!("{:x}", hash.finalize()),
+            pmul1x_sha256,
             manifest,
         })
     }

@@ -1,6 +1,6 @@
 //! Retained coordinator submission owner. Startup supplies admitted operands and
 //! ordinary Spark links; this uses the shared executor and terminal sequence.
-use super::{device::{LocalLane, SequenceRows, TokenIo}, layers::Execution, spark::RoutedLane};
+use super::{device::{LocalLane, SequenceRows, TokenIo}, layers::{Execution, LocalExpert}, spark::RoutedLane};
 use crate::shared::{experts::rtx::pair::{submit_scoped, teardown, Teardown},
     peer_split::{hop::HopLink, PeerExchange, TerminalState}};
 use anyhow::{ensure, Context, Result};
@@ -12,7 +12,7 @@ struct Lanes<'a> {
     local: Vec<Vec<LocalLane<'a>>>,
     routed: Vec<RoutedLane<'a>>,
     io: Vec<Vec<TokenIo<'a>>>,
-    experts: Vec<Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>>>,
+    experts: Vec<Vec<Option<LocalExpert<'a>>>>,
 }
 
 pub(crate) struct GraphWarmup {
@@ -173,6 +173,7 @@ impl<'a> Engine<'a> {
         peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>, peers: Vec<std::net::SocketAddr>,
         config: cuteafd_transport::TcpTransportConfig,
         mut expert_modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; RANKS],
+        spark_programs: Option<cuteafd_ffi::pmul1x::RolePrograms>,
         memory: &mut crate::shared::inventory::StartupMemoryPhases<'_>) -> Result<Self> {
         use crate::shared::placement::{spark_rings, SparkAdmission};
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
@@ -209,31 +210,36 @@ impl<'a> Engine<'a> {
             (None, None) if RANKS == 1 => ensure!(plan.hops().is_empty(), "Kimi single owner cannot have hops"),
             _ => anyhow::bail!("Kimi exchange inventory differs from physical rank count"),
         }
-        let (pending, expert_weights, weights) = if skip_routed_experts {
+        let (pending, expert_weights, weights, decode_handoff) = if skip_routed_experts {
             ensure!(draft.is_none(), "Kimi skipped-routed golden cannot use a drafter");
             let weights = admission.load_skipped_routed(devices, checkpoint,
                 exchange_streams.each_ref().map(|stream| stream.raw), memory)?;
-            (None, (0..RANKS).map(|_| None).collect::<Vec<_>>(), weights)
+            (None, (0..RANKS).map(|_| None).collect::<Vec<_>>(), weights, 0)
         } else {
         let rows = u32::try_from(admission.unit_rows())?;
         let endpoints = vec![SparkEndpoint { ring_depth: None, capacity: rows, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
             plan.spec().lanes as usize];
         let catalog = cuteafd_loader::read_expert_catalog_view(checkpoint.view.as_ref()
             .context("Kimi engine requires the immutable selected checkpoint view")?)?;
-        let executions = cuteafd_loader::plan::spark_executions::admit_family("kimi_k3",
-            &cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports(),
-            Some(u32::try_from(programs[0].decode_rows())?),
-            u64::from(rows), admission.waves() as u64)?;
+        let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+        let decode_handoff = backend.decode_handoff_rows(u32::try_from(programs[0].decode_rows())?);
+        let executions = if catalog.pmul1x().is_some() {
+            cuteafd_loader::families::kimi_k3::spark::pmul_executions(admission.waves() as u64,
+                u64::from(rows), u64::from(decode_handoff))?
+        } else {
+            cuteafd_loader::plan::spark_executions::admit_family("kimi_k3", &backend.exports(),
+                Some(decode_handoff), u64::from(rows), admission.waves() as u64)?
+        };
         let model = ModelAdmission::new(endpoints, spark_rings(config.max_frame_bytes)?, executions)?;
         model.validate(ExpertGeometry::KIMI_K3)?;
-        let spark = SparkAdmission::plan_view(checkpoint.view.as_ref()
+        let spark = SparkAdmission::plan_view_programs(checkpoint.view.as_ref()
             .context("Kimi bootstrap requires the immutable selected checkpoint view")?, ExpertGeometry::KIMI_K3,
-            Some(&catalog), &admission.working_set(), peers.len(), model, None)?;
+            Some(&catalog), &admission.working_set(), peers.len(), model, None, spark_programs.as_ref())?;
         // Dense operands and TP2 halves land inside the Spark load (pushed as
         // coordinator ranks when the group pushes, else through the mount).
-        let (pending, expert_weights, weights) = admission.start_and_load(spark, &peers, devices, checkpoint, &catalog,
+        let (pending, expert_weights, weights) = admission.start_and_load(spark, &peers, devices, checkpoint, &catalog, programs.each_ref().map(|p| p.source_programs),
             exchange_streams.each_ref().map(|stream| stream.raw), draft_records, memory)?;
-        (Some(pending), expert_weights, weights)
+        (Some(pending), expert_weights, weights, decode_handoff as usize)
         };
         let lanes = usize::try_from(plan.spec().lanes)?;
         let allocated = (0..lanes).map(|lane| (0..RANKS).map(|rank|
@@ -260,7 +266,7 @@ impl<'a> Engine<'a> {
         let mut io = Vec::with_capacity(lanes);
         for (lane, allocated) in allocated.into_iter().enumerate() {
             experts.push((0..RANKS).map(|rank| expert_weights[rank].as_ref()
-                .map(|owner| owner.execution_with_modules(expert_modules[rank].take())).transpose())
+                .map(|owner| owner.execution(&programs[rank], admission.unit_rows(), expert_modules[rank].take())).transpose())
                 .collect::<Result<Vec<_>>>()?);
             local.push(allocated.into_iter().enumerate().map(|(rank, allocated)| {
                 let mut local = admission.bind_local(rank, lane, allocated, programs[rank].clone())?;
@@ -275,7 +281,6 @@ impl<'a> Engine<'a> {
         }
         memory.sample("expert-execution-and-target-io")?;
         for owners in &experts {
-            use crate::shared::experts::rtx::RtxExpertLayer;
             check_expert_owners(&admission.placement.layers,
                 std::array::from_fn::<_, RANKS, _>(|rank| owners[rank].as_ref().map_or(&[][..], |e| e.layers())))?;
         }
@@ -292,7 +297,7 @@ impl<'a> Engine<'a> {
         } else {
             let world = SparkWorld::canonical(peers.len())?;
             local.iter().map(|owners| admission.connect_spark(library, &owners[RANKS - 1],
-                world, peers.clone(), config.clone())).collect::<Result<Vec<_>>>()?
+                world, peers.clone(), config.clone(), decode_handoff)).collect::<Result<Vec<_>>>()?
         };
         memory.sample("registered-transport-egress-staging")?;
         let prefill = PrefillUnits { unit_rows: admission.unit_rows(), waves: admission.waves() };
@@ -314,7 +319,7 @@ impl<'a> Engine<'a> {
         plan: LayerExecutionPlan, peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>,
         local: Vec<Vec<LocalLane<'a>>>, routed: Vec<RoutedLane<'a>>,
         io: Vec<Vec<TokenIo<'a>>>,
-        experts: Vec<Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>>>,
+        experts: Vec<Vec<Option<LocalExpert<'a>>>>,
         prefill: PrefillUnits, coordinator_packing_cap: usize,
         target_view: cuteafd_loader::plan::checkpoint::CheckpointView) -> Result<Self> {
         ensure!(matches!(exchange_streams.len(), 1 | 2) && !local.is_empty()
@@ -332,7 +337,8 @@ impl<'a> Engine<'a> {
                     exchange_streams[rank].device.library), "Kimi local and exchange native libraries differ");
             }
         }
-        let execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
+        let mut execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
+        execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();
         Ok(Self { probe_media: RefCell::new(Default::default()), host_prefix: None, max_pool_tokens_no_onboard: None, target_view, depth, draft: None, execution, lanes: RefCell::new(Lanes { local, routed, io, experts }),
@@ -422,6 +428,7 @@ impl<'a> Engine<'a> {
         pool: &cuteafd_engine::prefix::RefPagePool,
         on_logits: &mut dyn FnMut(usize, usize, crate::shared::token_io::DeviceLogits)
             -> crate::shared::prefill_packing::MemberOutcome) -> Result<Vec<Result<()>>> {
+        self.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         self.require_live()?;
         ensure!(self.provisional.borrow().is_none(), "Kimi packed prefill cannot overwrite pending verify");
         let segments = crate::shared::prefill_packing::plan(&sequences.iter()
@@ -682,10 +689,11 @@ impl<'a> Engine<'a> {
 
     /// Scheduler submission keeps full logits on the terminal device. Page
     /// metadata validates against the cache's real refcounts after its COW.
-    pub(crate) fn step_device(&self,
+    pub(crate) fn step_device(&self, phase: cuteafd_ffi::expert_usage::UsagePhase,
         sequences: &mut [(&mut super::prefix::Placement, &[u32])],
         pool: &cuteafd_engine::prefix::RefPagePool, logit_rows: usize, graphed: bool)
         -> Result<crate::shared::token_io::DeviceLogits> {
+        self.usage_phase(phase);
         self.step_device_mode(sequences, pool, logit_rows, graphed, false, None)
     }
 
@@ -694,12 +702,14 @@ impl<'a> Engine<'a> {
         -> Result<crate::shared::token_io::DeviceLogits> {
         let rows = sequences.iter().try_fold(0usize, |rows, (_, tokens)|
             rows.checked_add(tokens.len()).ok_or_else(|| anyhow::anyhow!("Kimi verify rows overflow")))?;
+        self.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Decode);
         self.step_device_mode(sequences, pool, rows, graphed, true, None)
     }
 
     pub(crate) fn prefill_scoring(&self, placement: &mut super::prefix::Placement, tokens: &[u32],
         logit_rows: usize, pool: &cuteafd_engine::prefix::RefPagePool,
         consume: &mut dyn FnMut(usize, crate::shared::token_io::DeviceLogits) -> Result<()>) -> Result<()> {
+        self.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         self.step_device_mode(&mut [(placement, tokens)], pool, logit_rows, true, false, Some(consume))?;
         Ok(())
     }
@@ -760,7 +770,11 @@ impl<'a> Engine<'a> {
                     &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool,
                     self.draft.as_deref()).map(|output| vec![output])
             } else {
-                ensure!(rows <= self.prefill.unit_rows, "Kimi {rows}-row multi-sequence step exceeds one prefill unit");
+                let capacity = if self.execution.pmul1x
+                    && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
+                    geometry.decode_rows
+                } else { self.prefill.unit_rows };
+                ensure!(rows <= capacity, "Kimi {rows}-row step exceeds the admitted {capacity}-row owner");
                 self.execution.run(scope, self.peer.as_deref(), self.hops.as_ref(),
                     &mut local[..1], &mut routed[..1], &mut experts[..1], &[rows], speculative,
                     super::layers::Output::Normalized, self.draft.as_deref())
@@ -912,6 +926,7 @@ impl<'a> Engine<'a> {
     /// Never applies output mixing, normalization or vocabulary projection.
     pub(crate) fn prefix_residual(&self, tokens: &[u32], pages: &[u32],
         pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Vec<f32>> {
+        self.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         ensure!(self.provisional.borrow().is_none(), "Kimi diagnostic cannot overwrite pending verify");
         let output = submit_scoped(|| self.require_live(), || self.shutdown(), |scope| {
             self.begin_graph_cycle()?;
@@ -964,6 +979,7 @@ impl<'a> Engine<'a> {
     pub(crate) fn forward(&self, tokens: &[Vec<u32>], sequences: &[Vec<SequenceRows<'_>>],
         pool: &cuteafd_engine::prefix::RefPagePool,
         mut consume: impl FnMut(usize, usize, usize, &[f32]) -> Result<()>) -> Result<()> {
+        self.usage_phase(cuteafd_ffi::expert_usage::UsagePhase::Prefill);
         // A truncated inventory is permitted only under the explicit skipped-routed diagnostic.
         {
             let lanes = self.lanes.try_borrow()?;

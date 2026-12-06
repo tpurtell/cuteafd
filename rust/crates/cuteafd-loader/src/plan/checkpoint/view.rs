@@ -12,6 +12,8 @@ pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-
 #[derive(Debug, Clone)]
 pub struct CheckpointView {
     snapshot: PathBuf,
+    hybrid_codec: Option<super::Exlr8Codec>,
+    pmul1x: Arc<std::sync::OnceLock<crate::plan::exlr8::pmul1x::Pmul1xCatalog>>,
     mode: CoreView,
     original_core_dtype: Option<String>,
     config_name: String,
@@ -78,8 +80,10 @@ impl CheckpointView {
         if let Some(variant) = variant {
             variant.check_metadata(config_name, &config_bytes)?;
         }
-        serde_json::from_slice(&config_bytes)
-            .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))
+        let config = serde_json::from_slice(&config_bytes)
+            .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+        super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
+        Ok(config)
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str) -> Result<Self> {
@@ -91,6 +95,7 @@ impl CheckpointView {
         let config_bytes = metadata_bytes(&snapshot.join(config_name))
             .with_context(|| format!("selecting CORE_VIEW={mode}: {config_name}"))?;
         let config: Value = serde_json::from_slice(&config_bytes)?;
+        let hybrid_codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_from_config(&config))?;
         let quant_names: Vec<String> = if let Some(variant) = variant { vec![variant.quantize.clone()] }
@@ -135,7 +140,7 @@ impl CheckpointView {
         }
         let weight_map = if snapshot.join(&index_name).is_file() {
             #[derive(Deserialize)]
-            struct Index { weight_map: BTreeMap<String, String> }
+            struct Index { #[serde(deserialize_with = "super::unique_map")] weight_map: BTreeMap<String, String> }
             let bytes = metadata_bytes(&snapshot.join(&index_name))?;
             let index: Index = serde_json::from_slice(&bytes).context("decoding selected weight_map")?;
             if let Some((manifest, _)) = &mc {
@@ -143,6 +148,7 @@ impl CheckpointView {
                 variant.check_metadata(&index_name, &bytes)?;
                 manifest.check_index(variant, &index.weight_map)?;
             }
+            super::routed::check_index(hybrid_codec, &index.weight_map)?;
             bind(&index_name, &bytes);
             Some(Arc::new(index.weight_map))
         } else {
@@ -151,10 +157,31 @@ impl CheckpointView {
         };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
-        Ok(Self { snapshot: snapshot.into(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
+        Ok(Self { snapshot: snapshot.into(), hybrid_codec, pmul1x: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             metadata_digests, classification_headers: Arc::default() })
+    }
+
+    pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
+
+    /// Configuration-only planners may inspect a partial HF snapshot without a weight inventory.
+    pub fn is_legacy_exlr8(&self) -> Result<bool> {
+        if self.hybrid_codec.is_some() || self.mode.compact() { return Ok(false); }
+        crate::plan::exlr8::recognizes(self.snapshot())
+    }
+
+    pub(crate) fn pmul1x_catalog(&self) -> Result<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
+        if let Some(catalog) = self.pmul1x.get() { return Ok(catalog); }
+        anyhow::ensure!(self.hybrid_codec == Some(super::Exlr8Codec::Pmul1xF16K1p5),
+            "PMUL1x catalog requires a selected native K1.5 view");
+        let catalog = crate::plan::exlr8::pmul1x::Pmul1xCatalog::open(self)?;
+        let _ = self.pmul1x.set(catalog);
+        Ok(self.pmul1x.get().expect("validated catalog initialized"))
+    }
+
+    pub(crate) fn opened_pmul1x(&self) -> Option<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
+        self.pmul1x.get()
     }
 
     pub fn engram_fp8(&self) -> Option<&EngramFp8> { self.engram_fp8.as_deref() }

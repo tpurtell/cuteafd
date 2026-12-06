@@ -15,6 +15,7 @@ libloading.workspace = true
 libc.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 # Process-wide expert geometry. `cuteafd-core` does not depend on `cuteafd-ffi`.

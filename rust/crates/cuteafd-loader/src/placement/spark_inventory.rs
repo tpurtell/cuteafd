@@ -509,8 +509,8 @@ pub fn v41_spark_inventory(assignment: &SparkAssignment, execution: &SparkExecut
     capacities(execution.compiled_capacity, execution.live_capacity, &execution.retained_capacities)?;
     if runtime.arch != "sm_121" || runtime.driver.is_empty() || runtime.physical_sms != execution.physical_sms
         || execution.load.source.is_empty() || assignment.slices.is_empty()
-        || assignment.slices.iter().any(|s| s.width != execution.logical_intermediate
-            || s.stored_width != execution.stored_intermediate) {
+        || assignment.slices.iter().any(|s| s.legacy().is_none_or(|s| s.width != execution.logical_intermediate
+            || s.stored_width != execution.stored_intermediate)) {
         return Err(invalid("assignment/execution/runtime qualification mismatch (idle rank needs no execution)"));
     }
     validate_runtime(execution, runtime)?;
@@ -611,7 +611,7 @@ mod tests {
     }
     fn assignment() -> SparkAssignment {
         SparkAssignment { rank: 1, resident_bytes: 1000, slices: vec![cuteafd_core::SparkSlice { unit_map: None,
-            layer: 5, first: 768, width: 768, stored_width: 768, tiers: vec![], projection_counts: vec![] }],
+            layer: 5, first: 768, width: 768, stored_width: 768, tiers: vec![], projection_counts: vec![] }.into()],
             io: crate::placement::SparkIoBytes { intake: u64::MAX, host_exchange: 111, row_indices: 222, mapped_rings: 333, endpoint_staging: 444 } }
     }
     #[test]

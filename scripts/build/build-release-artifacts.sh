@@ -298,6 +298,7 @@ cmake \
   -DCUTEAFD_ENABLE_V41_NARROW_AOT="$coordinator_aot" \
   -DCUTEAFD_ENABLE_RDMA=ON \
   -DCUTEAFD_HOST_ISA="${host_isa_cmake:-}" \
+  -DCUTEAFD_PMUL_AOT_DIR="${CUTEAFD_PMUL_AOT_DIR:-}" \
   -DCUTEAFD_SPARKINFER_SOURCE_DIR="$build_root/source/third_party/sparkinfer" \
   -DCUTEAFD_SPARKINFER_LOCK_FILE="$build_root/source/third_party/sparkinfer.lock.json" \
   -DCUTEAFD_ENABLE_NCCL=OFF \
@@ -432,6 +433,12 @@ if [[ "$role" == expert || -s "$build_root/native/dsv4_programs/dsv4_programs.js
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
 fi
+if [[ "$role" == coordinator && "${CUTEAFD_RELEASE_DEFER_PMUL_PAIR:-0}" == 1 ]]; then
+  # build.sh installs the paired metadata after the supervised worker export.
+  rm -f "$output_dir/PROGRAMS.spark.json"
+else
+  python3 "$source_dir/scripts/build/package-pmul-programs.py" --primary "$output_dir/PROGRAMS.json" --role "$role"
+fi
 if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
   qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
   python3 "$build_root/source/scripts/build/package-qwen4moe-program-kit.py" package \
@@ -492,6 +499,10 @@ if [[ "$role" == coordinator && "$(uname -m)" == x86_64 ]]; then
 fi
 # EXLR8 images: the engine's fail-closed loader validates the built table and
 # its manifest, and the role's EXLR8 programs must all be present.
+if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] || grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then
+  "$source_dir/scripts/build/programs-check.sh" "$output_dir/cuteafd" "$output_dir/libcuteafd_native.so" \
+    "$output_dir/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
+fi
 if [[ "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" == ON ]]; then
   "$source_dir/scripts/build/programs-check.sh" "$output_dir/cuteafd" "$output_dir/libcuteafd_native.so" \
     "$output_dir/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)" \

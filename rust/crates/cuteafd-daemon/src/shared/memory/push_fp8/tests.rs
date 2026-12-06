@@ -330,7 +330,7 @@ fn planar_rank_images_match_mount_at_tp4_tp6_with_native_scalar_tails() -> Resul
                     let assignment = cuteafd_loader::placement::SparkAssignment {
                         rank: rank as u32,
                         resident_bytes: admitted as u64,
-                        slices: vec![plan.layers[0].slice.clone()],
+                        slices: vec![plan.layers[0].slice.clone().into()],
                         io: Default::default(),
                     };
                     super::super::push_exl3::validate_offer(

@@ -231,6 +231,7 @@ pub struct Programs<'a> {
     // An unused candidate may coexist with the shipping records. Surface a
     // malformed candidate only when its spec is selected for binding/loading.
     record_abi_errors: HashMap<String, String>,
+    pmul1x: Option<std::result::Result<super::pmul1x::RolePrograms, String>>,
     capacities: ProgramCapacities,
     families: serde_json::Value,
     /// Set by a launch's one [`Programs::with_mla_record`], FP8 included, in the family core tracks.
@@ -280,10 +281,20 @@ impl NativeLibrary {
             };
             programs.insert(name, (index, spec));
         }
-        Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(), record_abi_errors: HashMap::new(),
+        Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(), record_abi_errors: HashMap::new(), pmul1x: None,
             capacities: ProgramCapacities::default(), families: serde_json::Value::Null,
             mla_record: None, precision_selected: false, fresh: true, attached: false, launched: false })
     }
+}
+
+fn validate_pmul1x_selection(role: super::pmul1x::Role, selected: &HashSet<&str>) -> Result<()> {
+    use super::pmul1x::{PREFIX, Schedule};
+    let includes = |schedule: Schedule| schedule.names(role).iter().all(|name| selected.contains(name.as_str()));
+    let count = selected.iter().filter(|name| name.starts_with(PREFIX)).count();
+    ensure!(includes(Schedule::Decode) && includes(Schedule::Prefill)
+        && (count == 4 || (count == 6 && includes(Schedule::Segments))),
+        "PMUL1x selection requires the role's decode and prefill pairs and an optional complete segments pair");
+    Ok(())
 }
 
 impl<'a> Programs<'a> {
@@ -315,6 +326,14 @@ impl<'a> Programs<'a> {
         self.can_attach()?;
         ensure!(self.programs.len() == self.native_entries as usize,
             "the native table lists {} programs under only {} names", self.native_entries, self.programs.len());
+        let keep: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        if keep.iter().any(|name| name.starts_with(super::pmul1x::PREFIX)) {
+            // The transport seal covers every native object in the role, including
+            // schedules this lane will never load. Qualify it before pruning either table.
+            let role = self.qualify_pmul1x(&manifest)?;
+            validate_pmul1x_selection(role.role(), &keep)?;
+            self.pmul1x = Some(Ok(role));
+        }
         let entries = manifest["programs"].as_array_mut().context("manifest has no programs")?;
         ensure!(entries.len() == self.programs.len(), "manifest lists {} programs, the library {}",
             entries.len(), self.programs.len());
@@ -324,7 +343,6 @@ impl<'a> Programs<'a> {
             ensure!(seen.insert(name), "manifest lists repeated program {name}");
             ensure!(self.programs.contains_key(name), "manifest program {name} is not in the library");
         }
-        let keep: HashSet<&str> = selected.iter().map(String::as_str).collect();
         ensure!(!keep.is_empty() && keep.len() == selected.len(), "empty or duplicate active program set");
         ensure!(keep.iter().all(|name| seen.contains(name)), "active program missing from manifest/native table");
         for entry in entries.iter().filter(|entry| keep.contains(entry["name"].as_str().unwrap())) {
@@ -379,6 +397,9 @@ impl<'a> Programs<'a> {
     fn attach(mut self, mut manifest: serde_json::Value, sms: Option<usize>) -> Result<Self> {
         self.can_attach()?;
         self.fresh = false;
+        if self.pmul1x.is_none() && self.programs.keys().any(|name| name.starts_with(super::pmul1x::PREFIX)) {
+            self.pmul1x = Some(self.qualify_pmul1x(&manifest).map_err(|e| format!("{e:#}")));
+        }
         if manifest["programs"].as_array().is_some_and(|programs| programs.iter().any(|p| p.get("card_plans").is_some())) {
             let sms = match sms { Some(sms) => sms, None => self.library.sm_count()? };
             cuteafd_core::coordinator_programs::select_card_plans(&mut manifest,
@@ -659,7 +680,31 @@ impl<'a> Programs<'a> {
         Ok((loaded, skipped))
     }
 
+    fn qualify_pmul1x(&self, manifest: &serde_json::Value) -> Result<super::pmul1x::RolePrograms> {
+        let role = super::pmul1x::RolePrograms::for_architecture(manifest)?;
+        for name in role.names() {
+            let spec = &self.programs.get(&name).with_context(|| format!("{name}: export absent from native table"))?.1;
+            let (pointers, scalars) = if name.ends_with("_group") { (7, 2) } else { (12, 4) };
+            ensure!(spec.pointers.len() == pointers && spec.scalar_kinds.len() == scalars
+                && spec.scalar_kinds.iter().all(|k| *k == b'i'),
+                "{name}: native table differs from frozen PMUL1x operand ABI");
+        }
+        Ok(role)
+    }
+
+    fn checked_pmul1x(&self) -> Result<&super::pmul1x::RolePrograms> {
+        self.pmul1x.as_ref().context("PMUL1x requires the source-bound role manifest and native table")?
+            .as_ref().map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    pub fn pmul1x_role(&self, role: super::pmul1x::Role) -> Result<&super::pmul1x::RolePrograms> {
+        let programs = self.checked_pmul1x()?;
+        ensure!(programs.role() == role, "PMUL1x native inventory belongs to a different role");
+        Ok(programs)
+    }
+
     fn require_record_abi(&self, name: &str) -> Result<()> {
+        if name.starts_with(super::pmul1x::PREFIX) { self.checked_pmul1x()?; }
         if let Some(error) = self.record_abi_errors.get(name) { bail!("{error}"); }
         Ok(())
     }
@@ -1455,6 +1500,34 @@ void mock_sms(int count) {{ sms = count; }}
     }
 
     #[test]
+    fn pmul1x_active_lane_selects_whole_schedule_pairs() {
+        use crate::pmul1x::{Role, Schedule};
+        for role in [Role::Rtx, Role::Spark] {
+            let [decode, prefill, segments] = Schedule::ALL.map(|s| s.names(role));
+            let other = Schedule::Segments.names(if role == Role::Rtx { Role::Spark } else { Role::Rtx });
+            let core = HashSet::from([decode[0].as_str(), decode[1].as_str(),
+                prefill[0].as_str(), prefill[1].as_str(), "kimi_k3_attention"]);
+            assert!(validate_pmul1x_selection(role, &core).is_ok());
+            let mut all = core.clone();
+            all.extend(segments.iter().map(String::as_str));
+            assert!(validate_pmul1x_selection(role, &all).is_ok());
+            for name in decode.iter().chain(prefill.iter()).chain(segments.iter()) {
+                let mut missing = all.clone();
+                missing.remove(name.as_str());
+                assert!(validate_pmul1x_selection(role, &missing).is_err(), "{name}");
+            }
+            let mut no_prefill = all.clone();
+            for name in &prefill { no_prefill.remove(name.as_str()); }
+            assert!(validate_pmul1x_selection(role, &no_prefill).is_err());
+            let mut mixed = core.clone();
+            mixed.extend(other.iter().map(String::as_str));
+            assert!(validate_pmul1x_selection(role, &mixed).is_err());
+            all.insert("kimi_pmul1x_k1p5_unknown");
+            assert!(validate_pmul1x_selection(role, &all).is_err());
+        }
+    }
+
+    #[test]
     fn selected_union_attach_keeps_native_indices_and_refuses_inactive_lookup() {
         let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -1667,12 +1740,13 @@ void mock_sms(int count) {{ sms = count; }}
                         other_failures.push(format!("{case}, direct and launch programs differ"));
                     }
                     // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
-                    let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, record_abi_errors, capacities, families,
+                    let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, record_abi_errors, pmul1x, capacities, families,
                         mla_record, precision_selected, fresh, attached, launched } = &new;
                     assert!(std::ptr::eq(*own, &library) && std::ptr::eq(old.library, &library), "{case}");
                     assert_eq!((*load as usize, *launch as usize), (old.load as usize, old.launch as usize), "{case}");
                     assert_eq!((*native_entries, old.native_entries), (5, 5), "{case}");
                     assert_eq!((*attached, old.attached), (true, true), "{case}");
+                    assert_eq!(pmul1x, &old.pmul1x, "{case}");
                     assert_eq!(record_abi_errors, &old.record_abi_errors, "{case}");
                     assert!(record_abi_errors.is_empty(), "{case}");
                     assert_eq!((capacities, families), (&old.capacities, &old.families), "{case}");

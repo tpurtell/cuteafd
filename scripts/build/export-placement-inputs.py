@@ -194,8 +194,14 @@ def worker_command(payload, staging):
     WIP builds and republishes then reuse each other's programs (export-cache.py):
     keys are what each program read and captured, not which tool asked for it.
     """
-    payload = {**payload, "host_admission": True}
-    worker = [sys.executable, str(ROOT / "scripts/build/compare-sm-exports.py"), "--_worker", json.dumps(payload)]
+    output = Path(payload["output"])
+    request = json.dumps({k: v for k, v in payload.items() if k != "output"},
+                         sort_keys=True, separators=(",", ":")).encode()
+    # A full geometry can select thousands of objects. Pass only the immutable
+    # request path through execve, with its content hash in the export-cache key.
+    request_path = output / (compare.sha(request) + ".worker-request")
+    request_path.write_bytes(request)
+    worker = [sys.executable, str(Path(__file__).resolve()), "--worker-request", str(request_path)]
     if os.environ.get("CUTEAFD_EXPORT_CACHE", "off") in ("", "off"):
         return worker
     return [sys.executable, str(ROOT / "scripts/build/export-cache.py"), "run", "--build-dir", str(staging), "--", *worker]
@@ -443,14 +449,14 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False):
 
 
 def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verify_skips=False,
-                program_pool=None, workers=1):
+                program_pool=None, workers=1, replay=True):
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True)
     payload = dict(sms=188, exporter=exporter, args=extra, output=str(output), program_records=True)
     if backend_cache:
         payload["backend_cache"] = str(backend_cache)
-    prior = verified_job_files(previous, name) if previous else None
+    prior = verified_job_files(previous, name) if previous and replay else None
     skipped = False
     if prior:
         prior_directory, prior_files, prior_records = prior
@@ -507,6 +513,41 @@ def refuse_current(*paths):
                                  "target; publish into <store>/<sha> and promote with scripts/dev/land-pr")
 
 
+def pmul_inputs():
+    root = os.environ.get("CUTEAFD_PMUL_AOT_ROOT")
+    if not root:
+        return {}
+    worker = os.environ.get("CUTEAFD_PMUL_SPARK_PROGRAMS")
+    if not worker:
+        raise ValueError("PMUL placement publication requires the linked worker's CUTEAFD_PMUL_SPARK_PROGRAMS")
+    return {"sm120": compare.sha((Path(root) / "sm120/manifest.json").read_bytes()),
+            "sm121": compare.sha((Path(root) / "sm121/manifest.json").read_bytes()),
+            "worker_union": compare.sha(Path(worker).read_bytes())}
+
+
+def publish_pmul(staging, share, records):
+    importer = load("pmul_import", ROOT / "scripts/build/import-pmul-aot.py")
+    source, lock = ROOT / "third_party/sparkinfer", ROOT / "third_party/sparkinfer.lock.json"
+    root = Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"])
+    spark = importer.integrate(root / "sm121", 121, "aarch64", source, lock)
+    worker = json.loads(Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"]).read_bytes())
+    if importer.package.entries(worker) != spark:
+        raise ValueError("linked worker union differs from supplied SM121 object inventory")
+    # Base replay receipts describe the generic export only. Each publication
+    # assembles its selected role after collecting the measured base records.
+    paired = staging / "pmul-placement"
+    paired.mkdir()
+    for name in ("dsv4_programs.h", "dsv4_programs.json"):
+        shutil.copy2(staging / "programs" / name, paired / name)
+    rtx = importer.integrate(root / "sm120", 120, "x86_64", source, lock, paired)
+    shutil.copy2(paired / "dsv4_programs.json", share / "PROGRAMS.json")
+    for entry in rtx:
+        records["pmul/" + entry["name"] + ".o"] = {
+            "group": "pmul", "object_sha256": entry["object_sha256"], "resources": entry["resources"],
+            "cubin_sha256": entry["cubin_sha256s"], "planner_metadata": entry,
+            "scratch_bytes_at_capacity": {str(entry["capacity_rows"]): entry["scratch_bytes_at_capacity"]}}
+
+
 def publish(destination, staging, timeout, workers, previous=None, expect=None,
             backend_cache=None, verify_skips=False):
     refuse_current(destination, staging)
@@ -525,19 +566,28 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
     engine = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     require_job_specs()
     jobs = export_jobs()
+    pmul_key = pmul_inputs()
 
     def compile_one(job):
-        return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips)
+        return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips,
+                           replay=not (pmul_key and job[0] == "programs"))
 
-    report_previous = previous
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if workers > 1 and jobs[0][0] == "programs" and "--geometry" in jobs[0][2]:
             pending = [pool.submit(compile_one, job) for job in jobs[1:]]
-            programs = compile_job(jobs[0], staging, previous, lock, timeout,
-                                   backend_cache, verify_skips, program_pool=pool, workers=workers)
+            programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
+                                   verify_skips, program_pool=pool, workers=workers, replay=not pmul_key)
             summaries = [programs, *[future.result() for future in pending]]
         else:
             summaries = list(pool.map(compile_one, jobs))
+    publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
+                     pmul_key, previous, expect, started)
+
+
+def publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
+                     pmul_key, report_previous, expect, started):
+    """Seal completed export jobs after checking their pinned source and CUDA provenance."""
+    refuse_current(destination, staging)
     if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()):
         raise ValueError("placement export sources changed during compilation")
     if any(summary.get("sparkinfer_revision") != lock["revision"]
@@ -580,11 +630,19 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
     copy_replay_metadata(staging, destination, jobs)
     records = publication_records(staging, jobs)
     require_reads_hashed(summaries, records, sources["engine_sources_sha256"])
+    if pmul_key:
+        publish_pmul(staging, share, records)
+    subprocess.run([sys.executable, str(ROOT / "scripts/build/package-pmul-programs.py"),
+                    "--primary", str(share / "PROGRAMS.json"), "--role", "coordinator"], check=True)
+    if pmul_key != pmul_inputs():
+        raise ValueError("PMUL export selection changed during publication")
     files = {str(path.relative_to(destination)): compare.sha(path.read_bytes())
              for path in sorted(destination.rglob("*.json"))}
     provenance = dict(schema=1, engine_commit=engine, sparkinfer_revision=lock["revision"],
                       source_tree_sha256=lock["source_tree_sha256"], **sources,
                       exports=summaries, files=files, wall_seconds=round(time.monotonic() - started, 3))
+    if pmul_key:
+        provenance["pmul_aot_inputs"] = pmul_key
     provenance["program_records"] = records
     (destination / "INPUTS.json").write_text(json.dumps(provenance, indent=2) + "\n")
     sm_report = kernel_records.change_report({}, records)
@@ -725,6 +783,8 @@ def reattest(destination, source, kind="all"):
     metadata = json.loads((source / "INPUTS.json").read_text())
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
     sources = source_hashes(kind)
+    if kind == "all" and metadata.get("pmul_aot_inputs", {}) != pmul_inputs():
+        raise ValueError("PMUL input selection differs from the source publication; publish a fresh candidate")
     if (metadata.get("sparkinfer_revision"), metadata.get("source_tree_sha256")) != (
             lock["revision"], lock["source_tree_sha256"]):
         raise ValueError(f"{source} was compiled at a different fork pin; publish with a compile instead")
@@ -743,6 +803,10 @@ def reattest(destination, source, kind="all"):
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", "--reflink=auto", "--preserve=mode,timestamps", str(source / name), str(target)],
                        check=True)
+    if "share/PROGRAMS.json" in metadata["files"]:
+        subprocess.run([sys.executable, str(ROOT / "scripts/build/package-pmul-programs.py"),
+                        "--primary", str(destination / "share/PROGRAMS.json"),
+                        "--role", "coordinator", "--check"], check=True)
     for name in ("CHANGES.json", "CHANGES.md"):
         if (source / name).is_file():
             shutil.copy2(source / name, destination / name)
@@ -823,6 +887,7 @@ def publication_records(staging, jobs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker-request", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--staging", type=Path, help="staging directory on NVMe")
     parser.add_argument("--reattest-from", type=Path, help="publication whose compiled tier equals this checkout's: "
@@ -840,6 +905,15 @@ def main():
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache on NVMe")
     parser.add_argument("--verify-skips", action="store_true", help="run skipped frontends and reject changed IR")
     args = parser.parse_args()
+    if args.worker_request is not None:
+        request = args.worker_request.read_bytes()
+        if args.worker_request.stem != compare.sha(request):
+            parser.error("placement worker request checksum mismatch")
+        sys.path.insert(0, str(ROOT / "python/tools/lib"))
+        from _export_jobs import export_slot
+        with export_slot():
+            compare.worker({**json.loads(request), "output": str(args.worker_request.parent)})
+        return
     if args.write_jobs:
         (ROOT / JOBS).write_text(json.dumps(derived_jobs(), indent=1) + "\n")
         return

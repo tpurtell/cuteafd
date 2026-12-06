@@ -807,10 +807,10 @@ fn score_decode(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engin
         let prefix = window.score_from - 1;
         for first in (0..prefix).step_by(capacity) {
             let chunk = &window.tokens[first..(first + capacity).min(prefix)];
-            engine.step_device(&mut [(&mut placement, chunk)], pool, 1, true)?;
+            engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(&mut placement, chunk)], pool, 1, true)?;
         }
         for first in prefix..count {
-            let logits = engine.step_device(&mut [(&mut placement, &window.tokens[first..first + 1])], pool, 1, graphs)?;
+            let logits = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut [(&mut placement, &window.tokens[first..first + 1])], pool, 1, graphs)?;
             library.cuda_set_device(args.split_device.unwrap_or(args.device))?;
             let values = logits.to_host(library)?;
             ensure!(values.len() == 163840, "Kimi decode logits shape differs");
@@ -891,7 +891,7 @@ fn score_verify(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engin
         let prefix = window.score_from - 1;
         for first in (0..prefix).step_by(capacity) {
             let chunk = &window.tokens[first..(first + capacity).min(prefix)];
-            engine.step_device(&mut [(&mut placement, chunk)], pool, 1, true)?;
+            engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(&mut placement, chunk)], pool, 1, true)?;
         }
         let mut first = prefix;
         while first < end {
@@ -1031,7 +1031,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         let units = pool.alloc(total_toks.div_ceil(cuteafd_ffi::MLA_PAGE_ROWS))?;
         let mut placement = super::prefix::Placement { media_spans: Vec::new(), units: units.clone(), slot: 0, len: 0, state_len: 0 };
         family.bind(&mut placement).map_err(|error| anyhow::anyhow!("{error}"))?;
-        engine.step_device(&mut [(&mut placement, &sample.prefix)], pool, 1, false)?;
+        engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(&mut placement, &sample.prefix)], pool, 1, false)?;
         let start = placement.len;
         let logits = engine.verify_device(&mut [(&mut placement, &sample.verify)], pool, false)?;
         library.cuda_set_device(head_device)?;
@@ -1043,7 +1043,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         engine.accept_provisional::<_, ()>(&mut [crate::shared::qwen::scheduler::Verified {
             placement: &mut placement, seq: &mut seq, start, history: (), rows: &sample.verify,
             first_row: 0, kept: Some((sample.kept, 0)), finished: false, neural: false }])?;
-        let follow = engine.step_device(&mut [(&mut placement, &[sample.followup])], pool, 1, false)?;
+        let follow = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut [(&mut placement, &[sample.followup])], pool, 1, false)?;
         library.cuda_set_device(head_device)?;
         let follow_vals = follow.to_host(library)?;
         ensure!(follow_vals.len() == vocab, "Kimi solo follow-up logits shape");
@@ -1062,7 +1062,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
             let units = pool.alloc(total_toks.div_ceil(cuteafd_ffi::MLA_PAGE_ROWS))?;
             let mut placement = super::prefix::Placement { media_spans: Vec::new(), units: units.clone(), slot, len: 0, state_len: 0 };
             family.bind(&mut placement).map_err(|error| anyhow::anyhow!("{error}"))?;
-            engine.step_device(&mut [(&mut placement, &sample.prefix)], pool, 1, false)?;
+            engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, &mut [(&mut placement, &sample.prefix)], pool, 1, false)?;
             all_units.push(units);
             placements.push(placement);
         }
@@ -1095,7 +1095,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         // decode path as solo, isolating the 16-slot kda_commit_m128 state commit.
         let mut follow_rows = Vec::with_capacity(SEQS);
         for (p, s) in placements.iter_mut().zip(&samples) {
-            let follow_logits = engine.step_device(&mut [(p, &[s.followup])], pool, 1, false)?;
+            let follow_logits = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut [(p, &[s.followup])], pool, 1, false)?;
             library.cuda_set_device(head_device)?;
             let follow_vals = follow_logits.to_host(library)?;
             ensure!(follow_vals.len() == vocab, "Kimi wide-batch follow-up logits shape");

@@ -28,12 +28,9 @@ impl PushPolicy {
 
     pub(crate) fn from_namespace(snapshot: &Path,
         namespace: std::io::Result<(PathBuf, String)>) -> Result<Self, PushStartupError> {
-        match namespace {
-            Ok(_) => Ok(Self::Required),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                && error.raw_os_error().is_none() && snapshot.exists() => Ok(Self::Mount),
-            Err(source) => Err(PushStartupError::Namespace { snapshot: snapshot.into(), source }),
-        }
+        cuteafd_loader::push_load::required_namespace(snapshot, namespace)
+            .map(|selected| if selected.is_some() { Self::Required } else { Self::Mount })
+            .map_err(|source| PushStartupError::Namespace { snapshot: snapshot.into(), source })
     }
 
     /// Planning is not attempted for a mount snapshot; errors never change the selected route.

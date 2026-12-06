@@ -288,8 +288,27 @@ pub struct AdmissionTiming {
     pub admissions: u32,
 }
 
+/// A launch may enter a native startup gate while the offline fit remains unverified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupAdmission { PmulRoleModules, PmulRoleModulesAndCoordinatorPushHost }
+
+impl StartupAdmission {
+    fn description(self) -> &'static str {
+        match self {
+            Self::PmulRoleModules => "startup requires physical role module admission",
+            Self::PmulRoleModulesAndCoordinatorPushHost => "startup requires physical role module and coordinator push host admission",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_admission: Option<StartupAdmission>,
+    /// Per-role file sizes for the selected native schedules. Excluded from device memory totals.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
     pub fp8_prefill: Vec<fp8_prefill::Resolution>,
     pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     /// Coordinator-host admission including estimated owner bounds, separate from mapped-scale preload.
@@ -463,8 +482,28 @@ impl PlanReport {
         if self.spark_expert_layers().is_empty() { 0 } else { self.spark_ranks }
     }
 
+    fn finish_pmul_candidate(&mut self, requires_push: impl FnOnce() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        if self.solver_placement.is_none() && self.placement_supported {
+            self.refuse_placement("Kimi PMUL1x requires source-qualified role and memory admission".into(),
+                "Resolve the deployment layout with the installed role inventories and worker capacities.");
+        } else if self.executable() {
+            let push = requires_push()?;
+            self.fits = false;
+            self.startup_admission = Some(if push { StartupAdmission::PmulRoleModulesAndCoordinatorPushHost }
+                else { StartupAdmission::PmulRoleModules });
+            self.hints.push(Hint { what: "CUDA residency of the selected PMUL1x programs requires a physical device sample.".into(),
+                how: "Startup binds the selected programs on each active role and checks the remaining memory before loading weights.".into() });
+            if push {
+                self.hints.push(Hint { what: "Coordinator SparkNest upload host peak awaits the recorded core transforms and complete group plan.".into(),
+                    how: "Startup checks the selected ranks and recorded staging against host memory before joining the load group.".into() });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn refuse_placement(&mut self, what: String, how: impl Into<String>) {
         self.fits = false;
+        self.startup_admission = None;
         self.placement_supported = false;
         self.hints.push(Hint { what, how: how.into() });
     }
@@ -484,7 +523,7 @@ impl PlanReport {
             && self.components.iter().all(|c| matches!(c.status, Status::Ready | Status::Unused | Status::Disabled)
                 || (planned && c.status == Status::Planned && c.rejected == 0))
             && self.placement_supported
-            && self.fits
+            && (self.fits || self.startup_admission.is_some())
     }
 }
 
@@ -1055,12 +1094,19 @@ fn plan_of(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanE
         },
         Err(error) => return Err(error),
     }
+    if input.checkpoint().view.as_ref().is_some_and(|view|
+        view.hybrid_codec() == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5))
+    {
+        report.finish_pmul_candidate(|| crate::families::kimi_k3::pmul::uses_push(&input.checkpoint().snapshot))?;
+    }
     Ok(report)
 }
 
 pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<PlanReport> {
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
+        startup_admission: None,
+        pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
         mapped_placement: Default::default(),
         host_budget_bytes: 0,
@@ -1176,6 +1222,22 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
     // Routed-expert operands by label, for the placement contract.
     let mut routed_operands: BTreeMap<String, QuantOperand> = BTreeMap::new();
     for (component, tensors) in &by_component {
+        if *component == Component::RoutedExpert && checkpoint.view.as_ref().and_then(|view| view.hybrid_codec())
+            == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+            // These are physical records of a complete layer, including an index and checksums.
+            // The v4 catalog validates their relationships. A scalar sign or checksum record
+            // cannot be detected independently as a generic weight operand.
+            let layers = tensors.iter().filter_map(|tensor| {
+                roles.get(format::split_stem(&tensor.meta.name).0)?.layer
+            }).collect::<BTreeSet<_>>();
+            components.insert(*component, ComponentCensus {
+                tensors: tensors.len(), groups: layers.len(),
+                source_bytes: tensors.iter().map(|tensor| tensor.meta.byte_length).sum(),
+                formats: BTreeMap::from([(families::kimi::PMUL_FORMAT.into(), layers.len())]),
+                rejected: 0, rejections: Vec::new(),
+            });
+            continue;
+        }
         let groups = format::group_tensor_refs(tensors.iter().copied());
         let mut formats: BTreeMap<String, usize> = BTreeMap::new();
         let mut rejected = 0usize;
@@ -1414,7 +1476,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         report.bytes_by_owner.insert("host-preloaded".into(), report.mapped_placement.preloaded_bytes);
     }
     // The expert staging's own verdict on the routed experts.
-    let catalog = (family.expert_catalog() && census.components.contains_key(&Component::RoutedExpert))
+    let catalog = ((family.expert_catalog() || checkpoint.view.as_ref().is_some_and(|view| view.hybrid_codec().is_some()))
+        && census.components.contains_key(&Component::RoutedExpert))
         .then(|| input.expert_catalog());
     report.expert_storage = catalog.as_ref().and_then(|catalog| catalog.as_ref().ok()?.exl3().map(|m| m.storage));
     let catalog_error = catalog.and_then(Result::err).map(|error| format!("{error:#}"));
@@ -2207,12 +2270,19 @@ pub fn render(report: &PlanReport) -> String {
         let verdict = match (report.placement_supported, report.fits) {
             (false, _) => "UNSUPPORTED",
             (true, true) => "fits",
+            (true, false) if report.startup_admission.is_some() => "physical admission pending",
             (true, false) => "DOES NOT FIT",
         };
         let _ = writeln!(out, "capacity   routed experts need {min}; at {at}: {verdict} (Spark budget {:.1} GiB/rank)",
             report.spark_budget_bytes as f64 / GIB);
     }
-    let _ = writeln!(out, "\nverdict    {}", if report.executable() { "READY to serve" } else { "NOT servable by this build" });
+    for (role, artifact) in &report.pmul_artifact_bytes {
+        let _ = writeln!(out, "PMUL code  {role} selected artifacts: {} object bytes including {} embedded cubin bytes",
+            artifact.object_bytes, artifact.cubin_bytes);
+    }
+    let verdict = if report.executable() { report.startup_admission.map_or("READY to serve", StartupAdmission::description) }
+        else { "NOT servable by this build" };
+    let _ = writeln!(out, "\nverdict    {verdict}");
     if !report.hints.is_empty() {
         let _ = writeln!(out, "\n--- hints for a code agent ---");
         for hint in &report.hints {

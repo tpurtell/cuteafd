@@ -53,7 +53,8 @@ def test_wip_audio_opt_in_is_validated_before_operations_and_forwarded(value):
                'slot=test; coordinator_container=coordinator; spark_container=spark; seed_host=fixture\n'
                'COORDINATOR_DOCKER_DEV=fixture; SPARK_EXPERT_DOCKER_DEV=fixture\n'
                'wip_spark_image_layers="[]"; declare -A wip_spark_image_ids=([fixture]=fixture)\n'
-               'wip_spark_tp_roles=; bf16_families=\n'
+               'wip_spark_tp_roles=; bf16_families=; wip_pmul_union=; wip_pmul_spark=; wip_pmul_rtx=\n'
+               'cuteafd_cache_root() { echo /fixture-cache; }\n'
                'sync_local_source() { :; }; sync_seed_source() { :; }\n'
                'docker() { printf "docker %s\\n" "$*"; }\n'
                'ssh() { printf "ssh %s\\n" "$*"; }\n'
@@ -295,7 +296,7 @@ def test_wip_programs_stage_current_table_or_empty_even_after_previous_opt_in(tm
     output = tmp_path / 'output'
     generated = build / 'native/dsv4_programs/dsv4_programs.json'
     generated.parent.mkdir(parents=True)
-    generated.write_text('{"schema":1,"programs":["current"]}\n')
+    generated.write_text('{"schema":1,"programs":[{"name":"current"}]}\n')
     output.mkdir()
     for name in ('cuteafd', 'libcuteafd_native.so', 'V41_EXPERT_AOT.json',
                  'V41_EXPERT_TP_AOT.json', 'V41_FP8_AOT.json'):
@@ -303,12 +304,12 @@ def test_wip_programs_stage_current_table_or_empty_even_after_previous_opt_in(tm
     (output / 'V41_EXPERT_WORKSPACES').mkdir()
     (output / 'PROGRAMS.json').write_text('stale table')
     env = {key: value for key, value in os.environ.items() if not key.startswith('CUTEAFD_WIP_')}
-    env.update(role=role, build_dir=str(build), output_dir=str(output), v41_expert_aot='OFF')
+    env.update(role=role, source_dir=str(ROOT), build_dir=str(build), output_dir=str(output), v41_expert_aot='OFF')
     env[f'CUTEAFD_WIP_{family}_AOT'] = 'ON' if enabled else 'OFF'
     result = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + block], env=env,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    expected = ['current'] if role == 'coordinator' and enabled else []
+    expected = [{'name': 'current'}] if role == 'coordinator' and enabled else []
     assert json.loads((output / 'PROGRAMS.json').read_text())['programs'] == expected
     sums = (output / 'ARTIFACT_SHA256SUMS').read_text()
     assert hashlib.sha256((output / 'PROGRAMS.json').read_bytes()).hexdigest() + '  PROGRAMS.json' in sums
@@ -371,7 +372,8 @@ def test_finalizer_retains_checked_programs_and_frozen_transformers_identity(tmp
     shutil.copyfile(lock, source / 'third_party/transformers.lock.json')
     scripts = source / 'scripts/build'
     scripts.mkdir(parents=True)
-    for name in ('verify-transformers-source.py', 'verify-release-source-manifest.py', 'wip-slot-reuse.py'):
+    for name in ('verify-transformers-source.py', 'verify-release-source-manifest.py', 'wip-slot-reuse.py',
+                 'package-pmul-programs.py'):
         shutil.copyfile(ROOT / 'scripts/build' / name, scripts / name)
     (scripts / 'verify-sparkinfer-source.py').write_text('print("fixture-sparkinfer")\n')
     output = tmp_path / 'output'
@@ -729,3 +731,20 @@ def test_no_hardware_queue_waits_on_true_then_takes_flocks():
                                                     if p.suffix in ('.sh', '.py') and 'tests' not in p.parts]):
         text = (ROOT / path).read_text()
         assert not re.search(r"hwlock\.py.*(-- true\b|'--', 'true')", text), path
+
+@pytest.mark.parametrize("role", ["expert", "coordinator"])
+def test_pmul_only_scope_stages_generated_native_table(tmp_path, role):
+    script = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    block = "# Generic-family tables" + script.split("# Generic-family tables", 1)[1].split(
+        "# Publish this build", 1)[0]
+    build, output = tmp_path / "build", tmp_path / "output"
+    generated = build / "native/dsv4_programs/dsv4_programs.json"
+    generated.parent.mkdir(parents=True)
+    output.mkdir()
+    # The copy operation is independent of the programs contained in the table.
+    table = (ROOT / "rust/crates/cuteafd-ffi/tests/fixtures/exlr8_grouped_programs_sm121.json").read_bytes()
+    generated.write_bytes(table)
+    env = dict(PATH=os.environ["PATH"], role=role, CUTEAFD_PMUL_AOT_DIR=str(tmp_path),
+               build_dir=str(build), output_dir=str(output))
+    subprocess.run(["bash", "-ec", block], env=env, check=True, timeout=10)
+    assert (output / "PROGRAMS.json").read_bytes() == table

@@ -1,6 +1,9 @@
 //! Deterministic source-byte plans. Offsets come from the existing loader's
 //! slicing descriptors; transforms and device-address relocation happen later.
 
+mod pmul1x;
+pub use pmul1x::{PmulSources, pmul_coverage_bytes, pmul_rank_push_peaks};
+
 #[cfg(test)]
 mod coordinator_tests;
 #[cfg(test)]
@@ -843,7 +846,7 @@ impl Builder {
                         source.path.clone(),
                         source.bytes,
                         unit.projection,
-                        unit.bits,
+                        unit.format.bits,
                         unit.expert,
                         component,
                     ))

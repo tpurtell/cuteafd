@@ -588,7 +588,7 @@ impl SparkWorkingSet {
 pub struct SparkAssignment {
     pub rank: u32,
     pub resident_bytes: u64,
-    pub slices: Vec<cuteafd_core::SparkSlice>,
+    pub slices: Vec<cuteafd_core::RoutedSparkSlice>,
     pub io: SparkIoBytes,
 }
 
@@ -603,6 +603,36 @@ pub enum SparkResidentLayout {
 }
 
 impl SparkAssignment {
+    /// Reconstruct the ABI v1 resident image and native source map on the
+    /// coordinator from the selected, authenticated routed catalog.
+    pub fn from_pmul1x(catalog: &crate::plan::exlr8::pmul1x::Pmul1xCatalog,
+        working: &SparkWorkingSet, world: usize, rank: usize,
+        endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
+        programs: &cuteafd_ffi::pmul1x::RolePrograms) -> anyhow::Result<Self> {
+        use anyhow::ensure;
+        use crate::plan::exlr8::residency::pmul1x::PmulRankData;
+        use cuteafd_core::expert_geometry::Pmul1xSlice;
+        ensure!(programs.role() == cuteafd_ffi::pmul1x::Role::Spark
+            && (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world
+            && (working.spark_layers.is_empty() || working.spark_ranks == world)
+            && working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
+            "PMUL1x Spark assignment requires a matching rank, ordered layers and Spark programs");
+        let mut slices = Vec::with_capacity(working.spark_layers.len());
+        let mut regions = Vec::with_capacity(working.spark_layers.len());
+        for &layer in &working.spark_layers {
+            let layout = PmulRankData::layout(layer, world, rank)?;
+            regions.push(layout.resident_bytes());
+            let slice = Pmul1xSlice::for_rank(catalog.identity(), programs.seal(), layer, world, rank)?;
+            slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(slice));
+        }
+        Ok(Self {
+            rank: u32::try_from(rank)?,
+            resident_bytes: u64::try_from(crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?,
+            slices,
+            io: working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::KIMI_K3, endpoints, rings)?,
+        })
+    }
+
     pub fn from_catalog(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
         rank: usize, layout: SparkResidentLayout, endpoints: &[cuteafd_core::SparkEndpoint],
         rings: cuteafd_core::SparkRings) -> anyhow::Result<Self> {
@@ -719,7 +749,7 @@ impl SparkAssignment {
                 }
             };
             regions.extend(resident);
-            assignment.slices.push(slice);
+            assignment.slices.push(slice.into());
         }
         assignment.resident_bytes = u64::try_from(
             crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?;
@@ -758,11 +788,22 @@ impl SparkAssignment {
     }
 }
 
+/// Unified host payload for one selected suffix. Shared solver phases charge
+/// the steady metadata after upload and the complete source host high-water mark during load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SparkLoadOwners {
+    pub metadata: u64,
+    pub load_peak: u64,
+    pub source: &'static str,
+}
+
 /// Offline Spark ceiling: exact header arenas and endpoint allocations plus an
 /// explicitly estimated worker reserve. Feeds the existing pool-first solver's
 /// mandatory prefix; it does not choose RTX owners or allocate worker storage.
 #[derive(Debug, Clone)]
 pub struct SparkBudgetInventory {
+    /// Optional rank-by-onboard-count source census, including the empty suffix.
+    pub load_owners: Vec<Vec<SparkLoadOwners>>,
     pub layers: Vec<usize>,
     pub resident: Vec<Vec<u64>>,
     pub overhead: Vec<u64>,
@@ -789,7 +830,7 @@ impl SparkBudgetInventory {
                     sum.checked_add(bytes).context("Spark estimated overhead overflow"))?;
             overhead.push(bytes);
         }
-        Ok(Self { layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
+        Ok(Self { load_owners: Vec::new(), layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
     }
 
     /// Exact per-rank Spark ceiling for fp8-family / MXFP4 catalogs (e.g. Ergo native MXFP4),
@@ -819,11 +860,19 @@ impl SparkBudgetInventory {
                     sum.checked_add(bytes).context("Spark estimated overhead overflow"))?;
             overhead.push(bytes);
         }
-        Ok(Self { layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
+        Ok(Self { load_owners: Vec::new(), layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
     }
 
     pub fn rank_budget(&self, rank: usize) -> u64 {
         self.rank_budgets.get(rank).copied().unwrap_or(self.budget)
+    }
+
+    pub fn load_at(&self, rank: usize, onboard: usize) -> anyhow::Result<SparkLoadOwners> {
+        use anyhow::Context;
+        if self.load_owners.is_empty() { return Ok(SparkLoadOwners::default()); }
+        let costs = self.load_owners.get(rank).context("missing Spark rank source load census")?;
+        anyhow::ensure!(costs.len() == self.layers.len() + 1, "Spark source load census has incomplete layer suffixes");
+        costs.get(onboard).copied().context("Spark source load census outside layer suffix")
     }
 
     pub fn rank_bytes(&self, rank: usize, onboard: usize) -> anyhow::Result<u64> {
@@ -836,8 +885,14 @@ impl SparkBudgetInventory {
         let resident = costs[onboard..].iter().try_fold(0u64, |sum, bytes|
             sum.checked_add(*bytes).context("Spark resident arena overflow"))?;
         let growth = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident);
-        resident.checked_add(self.overhead[rank]).and_then(|bytes| bytes.checked_add(growth))
-            .context("Spark estimated retained bytes overflow")
+        let source = self.load_at(rank, onboard)?;
+        let serve = self.overhead[rank].checked_add(source.metadata).context("Spark serve overhead overflow")?;
+        let peak = if source.source.is_empty() { serve } else {
+            let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime overflow")?;
+            serve.max(runtime.checked_add(source.load_peak).context("Spark load peak overflow")?)
+        };
+        resident.checked_add(growth).and_then(|bytes| bytes.checked_add(peak))
+            .context("Spark estimated peak overflow")
     }
 
     pub fn minimum_rtx_layers(&self) -> anyhow::Result<usize> {
@@ -1221,7 +1276,7 @@ mod tests {
                     else { SparkResidentLayout::Native { world: 4, rank: 3 } };
                 let assignment = SparkAssignment::from_catalog(&catalog, &working, 3,
                     layout, &endpoints, rings).unwrap();
-                assert_eq!((assignment.slices[0].first, assignment.slices[0].width, assignment.slices[0].stored_width),
+                assert_eq!((assignment.slices[0].legacy().unwrap().first, assignment.slices[0].legacy().unwrap().width, assignment.slices[0].legacy().unwrap().stored_width),
                     (1728, 576, stored_width as u32));
                 let expected = if nvfp4 {
                     super::super::families::deepseek_v41::resident_bytes(
@@ -1278,10 +1333,10 @@ mod tests {
         let plan = catalog.exl3().unwrap().balanced_residency(crate::V41Exl3Layer::Backbone(0), 4, 3).unwrap();
         assert_eq!(assignment.resident_bytes, plan.device_arena_layout().unwrap().1 as u64);
         assert!(assignment.resident_bytes > plan.bytes() as u64);
-        assert_eq!(assignment.slices[0].unit_map, plan.unit_map.as_ref().map(|map| map.fingerprint()));
-        assert_eq!(assignment.slices[0].width, plan.intermediate as u32);
-        assert_eq!(assignment.slices[0].tiers, plan.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
-        assert_eq!(assignment.slices[0].projection_counts,
+        assert_eq!(assignment.slices[0].legacy().unwrap().unit_map, plan.unit_map.as_ref().map(|map| map.fingerprint()));
+        assert_eq!(assignment.slices[0].legacy().unwrap().width, plan.intermediate as u32);
+        assert_eq!(assignment.slices[0].legacy().unwrap().tiers, plan.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
+        assert_eq!(assignment.slices[0].legacy().unwrap().projection_counts,
             plan.projection_counts.iter().map(|row| row.map(|count| count as u32)).collect::<Vec<_>>());
     }
 
@@ -1312,8 +1367,8 @@ mod tests {
                 SparkResidentLayout::Fp8 { world: 6, rank: 5, slicing: Slicing::Blocks(128) }, &endpoints, rings).unwrap();
             let padded = SparkAssignment::from_catalog(&catalog, &working, 5,
                 SparkResidentLayout::Fp8 { world: 6, rank: 5, slicing: Slicing::Padded }, &endpoints, rings).unwrap();
-            assert_eq!((exact.slices[0].first, exact.slices[0].width, exact.slices[0].stored_width), (1536, 256, 256));
-            assert_eq!(padded.slices[0].stored_width, 384);
+            assert_eq!((exact.slices[0].legacy().unwrap().first, exact.slices[0].legacy().unwrap().width, exact.slices[0].legacy().unwrap().stored_width), (1536, 256, 256));
+            assert_eq!(padded.slices[0].legacy().unwrap().stored_width, 384);
             assert!(exact.resident_bytes < padded.resident_bytes);
             assert_eq!(exact.io, padded.io);
             let empty = SparkAssignment::from_catalog(&catalog, &working, 6,
@@ -1364,10 +1419,10 @@ mod tests {
                         * original.shape().experts) as u64);
                 let bf16 = assign(vec![2]);
                 let mixed = assign(vec![1, 2]);
-                let slice = &bf16.slices[0];
+                let slice = bf16.slices[0].legacy().unwrap();
                 assert_eq!(bf16.resident_bytes, 3 * 4096 * u64::from(slice.stored_width) * 2 * 2);
                 assert_eq!(mixed.resident_bytes, fp8.resident_bytes + bf16.resident_bytes);
-                assert_eq!(mixed.slices, [fp8.slices[0].clone(), slice.clone()]);
+                assert_eq!(mixed.slices, [fp8.slices[0].clone(), bf16.slices[0].clone()]);
                 let view = original.for_layer(2).unwrap();
                 let (first, width) = view.rank_range_with(world, rank, Slicing::Blocks(128)).unwrap();
                 assert_eq!((slice.first, slice.width, slice.stored_width),
@@ -1382,7 +1437,7 @@ mod tests {
         use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory, SparkSlice};
         let assignment = SparkAssignment { rank: 2, resident_bytes: 1 << 30,
             slices: vec![SparkSlice { unit_map: None, layer: 3, first: 768, width: 384, stored_width: 384,
-                tiers: vec![2, 3], projection_counts: vec![[10, 11, 12], [12, 11, 10]] }],
+                tiers: vec![2, 3], projection_counts: vec![[10, 11, 12], [12, 11, 10]] }.into()],
             io: SparkIoBytes { intake: 100, host_exchange: 200, row_indices: 400, mapped_rings: 800, endpoint_staging: 160 } };
         let report = ModelAdmissionResponse { rank: 2, resident_bytes: assignment.resident_bytes,
             slices: assignment.slices.clone(), mapped_ring_bytes: 800, host_exchange_bytes: 200,
@@ -1397,8 +1452,8 @@ mod tests {
             match field {
                 0 => invalid.rank = 3,
                 1 => invalid.resident_bytes += 1,
-                2 => invalid.slices[0].projection_counts[0][1] += 1,
-                3 => invalid.slices[0].stored_width += 128,
+                2 => invalid.slices[0].legacy_mut().unwrap().projection_counts[0][1] += 1,
+                3 => invalid.slices[0].legacy_mut().unwrap().stored_width += 128,
                 4 => invalid.mapped_ring_bytes += 1,
                 5 => invalid.host_exchange_bytes += 1,
                 6 => invalid.row_indices_bytes += 1,

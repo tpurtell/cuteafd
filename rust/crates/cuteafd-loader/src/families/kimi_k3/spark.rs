@@ -118,3 +118,38 @@ mod tests {
         Ok(())
     }
 }
+
+/// The immutable decode and prefill execution owners of a K1.5 Spark.
+pub fn pmul_executions(waves: u64, unit_rows: u64, decode_rows: u64) -> Result<SparkExecutions> {
+    use cuteafd_core::{DecodeExecution, PrefillExecution};
+    use cuteafd_ffi::pmul1x::Schedule;
+    anyhow::ensure!((1..=128).contains(&decode_rows), "Kimi coordinator decode rows outside 1..=128");
+    let decode = crate::plan::spark_executions::SparkBackend::Pmul1xF16K1p5.decode_handoff_rows(u32::try_from(decode_rows)?);
+    let rows = u32::try_from(unit_rows)?;
+    let plan = SparkExecutions {
+        decode: vec![DecodeExecution { capacity: decode, compiled_capacity: u32::try_from(Schedule::Decode.max_rows())? }],
+        prefill: PrefillExecution { capacity: rows, compiled_capacity: u32::try_from(Schedule::Prefill.max_rows())?,
+            unit_rows: rows, buffered_units: u8::try_from(waves)? },
+    };
+    plan.validate()?;
+    Ok(plan)
+}
+
+/// Mirrors the source-sealed Spark executor's retained allocations per owner.
+pub fn pmul_owner_bytes(extent: OwnerExtent, unit_limit: usize) -> Result<OwnerBytes> {
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry};
+    use cuteafd_ffi::pmul1x::{Schedule, Workspace};
+    let schedule = match extent.owner { ExecutionOwner::Decode(_) => Schedule::Decode,
+        ExecutionOwner::Prefill => Schedule::Prefill };
+    anyhow::ensure!(extent.compiled as usize == schedule.max_rows() && extent.capacity > 0
+        && extent.capacity <= extent.compiled, "PMUL1x owner extent differs from the admitted role");
+    let mut scratch = u64::try_from(Workspace::new(schedule, unit_limit)?.bytes)?;
+    let staging = crate::serving_capacity::spark_waves::staging_for_input(extent, ExpertGeometry::KIMI_K3, 3696)?;
+    if staging.rows > 0 {
+        scratch = scratch.checked_add(u64::try_from(Workspace::new(Schedule::Segments, unit_limit)?.bytes)?)
+            .context("PMUL1x segmented workspace overflow")?;
+    }
+    let io = u64::from(extent.capacity) * (3696 + 2 * 16 * 4 + 3584 * 2);
+    Ok(OwnerBytes { scratch, io: io + staging.plane_bytes + staging.table_bytes,
+        pinned_staging: u64::from(extent.staging_rows) * 16 * 8 + staging.pinned_per_unit })
+}

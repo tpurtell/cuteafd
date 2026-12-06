@@ -6,12 +6,15 @@ mod census;
 mod modules;
 pub(super) mod routes;
 mod exlr8;
+mod pmul1x;
 mod push;
 mod push_fp8;
 mod push_native;
 mod push_exlr8;
+mod push_pmul1x;
 mod qwen4_moe;
 
+use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use crate::shared::experts::execution::HostExpertExchange;
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
 use anyhow::{ensure, Context, Result};
@@ -130,7 +133,8 @@ pub(super) enum NativeSparkRoles {
 
 impl NativeSparkRoles {
     pub(super) fn of(catalog: &OfficialV41Catalog) -> Self {
-        if catalog.exl3().is_some() || catalog.fp8().is_some() { Self::None }
+        if catalog.exl3().is_some() || catalog.fp8().is_some()
+            || catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) { Self::None }
         else if catalog.nvfp4().is_some() { Self::Nvfp4 } else { Self::Mxfp4 }
     }
 }
@@ -233,6 +237,44 @@ fn admit_worker_peak(library: &NativeLibrary, rank: usize, load_peak: usize, ser
     Ok(())
 }
 
+fn load_pmul1x<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig,
+    layers: &[usize], programs: &cuteafd_ffi::pmul1x::RolePrograms, push: Option<&mut std::net::TcpStream>)
+    -> Result<(backend::Weights<'a>, usize)> {
+    use super::pmul1x::weights::PmulWeights;
+    let source = catalog.pmul1x().context("expected selected Kimi PMUL1x source catalog")?;
+    use cuteafd_loader::families::kimi_k3::pmul;
+    let required = pmul::uses_push(catalog.snapshot())?;
+    ensure!(!required || push.is_some(), "PMUL SparkNest weights require a coordinated push transaction");
+    let rank = pmul::spark_rank_source(source, programs, layers, config.world, config.rank, required)?;
+    let resident = rank.images.iter().try_fold(0usize, |sum, &bytes| sum.checked_add(usize::try_from(bytes)?)
+        .context("PMUL Spark weights overflow"))?;
+    let source_owners = rank.suffixes.first().context("missing PMUL source census")?;
+    let unit_limit = rank.unit_limit;
+    ensure!(unit_limit > 0, "PMUL Spark rank has no selected layers");
+    let model = config.model_admission.as_ref().context("PMUL Spark worker requires coordinator admission")?;
+    model.validate_pmul1x()?;
+    let owners = model.executions.workspace_bytes(|extent|
+        cuteafd_loader::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit))?
+        .context("PMUL Spark execution workspace overflow")?;
+    let workspace = usize::try_from(owners.total().context("PMUL Spark workspace sum overflow")?)?;
+    let remaining = config.device_budget.checked_sub(resident).context("PMUL Spark arena exceeds budget")?;
+    let ready = workspace.checked_add(usize::try_from(source_owners.metadata)?)
+        .context("PMUL Spark ready metadata overflow")?;
+    let peak = spark_admission_budget(config, resident, 0, 0, usize::try_from(source_owners.load_peak)?, ready)?;
+    ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
+        "PMUL needs {} load and {} serve bytes, available {}", peak.load_peak, peak.serve_peak, config.device_budget);
+    admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+    if let Some(stream) = push {
+        if let Some(weights) = push_pmul1x::load(library, config, source, programs, layers, resident, stream)? {
+            ensure!(required, "PMUL worker namespace changed after source admission");
+            return Ok((backend::Weights::Pmul1x(weights), remaining));
+        }
+        ensure!(!required, "PMUL SparkNest transaction did not deliver weights");
+    }
+    let weights = PmulWeights::mount(library, library.cuda_get_device()?, source, layers, config.world, config.rank, programs)?;
+    Ok((backend::Weights::Pmul1x(weights), remaining))
+}
+
 fn load_weights<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
@@ -247,8 +289,11 @@ fn load_weights<'a>(
     validate_topology(config, catalog)?;
     // Release metadata temporaries after the final topology recheck, before admission.
     cuteafd_ffi::trim_startup_metadata();
-    if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
-        return exlr8::load(library, catalog, config, modules.exlr8()?, push);
+    match catalog.exlr8_codec() {
+        Some(Exlr8Codec::E4m3V2) => return exlr8::load(library, catalog, config, modules.exlr8()?, push),
+        Some(Exlr8Codec::Pmul1xF16K1p5) => return load_pmul1x(library, catalog, config, &layers,
+            modules.pmul1x()?.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)?, push),
+        None => (),
     }
     if catalog.exl3().is_some() { return backend::load_exl3(library, catalog, config, push); }
     if ergo_mxfp4::is_checkpoint(catalog)? { return ergo_mxfp4::load(library, catalog, config, push); }
@@ -1600,7 +1645,7 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
     }
     ensure!(config.world == world.topology().world_size() && config.rank < config.world,
         "Spark worker rank/world differs from its declared topology");
-    if catalog.format() != cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
+    if catalog.exlr8_codec() != Some(Exlr8Codec::E4m3V2) {
         ensure!(
             config.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
             "EXLR8 prefill activations require an EXLR8 checkpoint"

@@ -552,7 +552,8 @@ def test_changed_identity_runs_traced_with_unchanged_reads_and_ir(tmp_path, monk
     monkeypatch.setattr(publisher, "check_job_sm170", lambda *args, **kwargs: {})
     observed = []
     def compile_worker(command, **kwargs):
-        payload = json.loads(command[-1])
+        request = Path(command[-1])
+        payload = {**json.loads(request.read_bytes()), "output": str(request.parent)}
         assert payload["program_records"] is True
         assert "prior_source_records" not in payload
         output = Path(payload["output"])
@@ -584,7 +585,7 @@ def test_job_replay_checksums_and_verify_skips_reject_ir_drift(tmp_path, monkeyp
     monkeypatch.setattr(publisher.kernel_records, "stage0_inputs", lambda *args: context["stage0_inputs"])
     monkeypatch.setattr(publisher.kernel_records, "job_candidates", lambda *args: [])
     def compile_worker(command, **kwargs):
-        output = Path(json.loads(command[-1])["output"])
+        output = Path(command[-1]).parent
         (output / "program-records.json").write_text(json.dumps({"kernel.o": {"ir_sha256": "changed"}}))
     monkeypatch.setattr(publisher.subprocess, "run", compile_worker)
     with pytest.raises(ValueError, match="--verify-skips changed IR"):
@@ -605,7 +606,7 @@ def test_export_policy_environment_changes_invalidate_identity(monkeypatch):
     assert records.export_environment() != before
 
 
-def test_export_environment_covers_every_source_read(monkeypatch):
+def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
     import ast
     # _export_cache.py is cache tooling like kernel-records.py: it reads only its
     # own control variables and replays recorded names, never export semantics.
@@ -614,24 +615,49 @@ def test_export_environment_covers_every_source_read(monkeypatch):
              ROOT / "scripts/build/compare-sm-exports.py",
              ROOT / "scripts/build/export-placement-inputs.py"]
     names = set()
+    assembly = set()
     for path in paths:
         tree = ast.parse(path.read_text())
+        # The final publisher independently fingerprints the supplied bundles by
+        # file contents. Those paths do not enter the generic CUDA compiler.
+        assembly_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
+                          and path.name == "export-placement-inputs.py"
+                          and f.name in {"pmul_inputs", "publish_pmul"} for child in ast.walk(f)}
         for node in ast.walk(tree):
+            reads = assembly if node in assembly_nodes else names
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 owner = ast.unparse(node.func.value)
                 if ((owner == "os.environ" and node.func.attr in ("get", "setdefault"))
                         or (owner == "os" and node.func.attr == "getenv")
                         or (owner == "env" and node.func.attr == "get")):
                     assert node.args and isinstance(node.args[0], ast.Constant), (path, node.lineno)
-                    names.add(node.args[0].value)
+                    reads.add(node.args[0].value)
             if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
                 if ast.unparse(node.value) in ("os.environ", "env"):
                     if isinstance(node.slice, ast.Constant):
-                        names.add(node.slice.value)
+                        reads.add(node.slice.value)
                     else:
                         # The comparison context uses this fixed two-name loop.
                         assert (path.name == "compare-sm-exports.py"
                                 and ast.unparse(node.slice) == "key"), (path, node.lineno)
+    assert assembly == {"CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"}
+    spec = importlib.util.spec_from_file_location("assembly_publisher", ROOT / "scripts/build/export-placement-inputs.py")
+    publisher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(publisher)
+    inputs = {"worker_union": tmp_path / "worker.json"}
+    for target in ("sm120", "sm121"):
+        (tmp_path / target).mkdir()
+        inputs[target] = tmp_path / target / "manifest.json"
+    for name, file in inputs.items():
+        file.write_text(name)
+    monkeypatch.setenv("CUTEAFD_PMUL_AOT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CUTEAFD_PMUL_SPARK_PROGRAMS", str(inputs["worker_union"]))
+    expected = {name: records.digest(file.read_bytes()) for name, file in inputs.items()}
+    assert publisher.pmul_inputs() == expected
+    for name, file in inputs.items():
+        file.write_text(name + " changed")
+        expected[name] = records.digest(file.read_bytes())
+        assert publisher.pmul_inputs() == expected
     assert names <= records.EXPORT_ENVIRONMENT_NAMES
     assert names <= records.export_environment().keys()
     for name in names - records.PROVENANCE_ENVIRONMENT_NAMES - {"CUTEAFD_SOURCE_ROOT", "CUTEAFD_SPARKINFER_SOURCE_DIR",
@@ -693,7 +719,8 @@ def test_sm170_recompiles_only_changed_routed_objects(tmp_path, monkeypatch):
     monkeypatch.setattr(publisher, "publication_records", publication)
     calls = []
     def worker(command, **kwargs):
-        payload = json.loads(command[-1])
+        request = Path(command[-1])
+        payload = {**json.loads(request.read_bytes()), "output": str(request.parent)}
         calls.append(payload)
         (Path(payload["output"]) / "program-records.json").write_text(json.dumps({"changed.o": {"object_sha256": "new"}}))
     monkeypatch.setattr(publisher.subprocess, "run", worker)
@@ -734,7 +761,8 @@ def test_publisher_writes_sm170_report_before_failing(tmp_path, monkeypatch):
                                                                         "selection_sources_sha256": {}})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
-    def worker(job, staging, *args):
+    def worker(job, staging, *args, replay):
+        assert replay
         directory = staging / "programs"
         directory.mkdir()
         (directory / "dsv4_programs.json").write_text('{"programs": []}')

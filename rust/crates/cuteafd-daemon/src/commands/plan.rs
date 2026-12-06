@@ -1339,6 +1339,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
     // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
     let view = (!args.resolve_settings_only).then(|| args.attention.select(&snapshot)).transpose()?;
+    let legacy_exlr8 = view.as_ref().map(|view| view.is_legacy_exlr8()).transpose()?.unwrap_or(false);
     let mut family_config = match &view {
         Some(view) => view.config()?,
         None => cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
@@ -1349,7 +1350,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         "glm5_flash"
     } else if args.resolve_settings_only && family_config["model_type"].as_str().is_some_and(|v| v.starts_with("mimo")) {
         "mimo_v2"
-    } else if !args.resolve_settings_only && cuteafd_loader::plan::exlr8::recognizes(&snapshot)? {
+    } else if legacy_exlr8 {
         cuteafd_loader::plan::exlr8::architecture(&family_config)?
     } else {
         let checkpoint = cuteafd_loader::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
@@ -1427,7 +1428,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
-    if view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original && cuteafd_loader::plan::exlr8::recognizes(&snapshot)? {
+    if view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original && legacy_exlr8 {
         if args.spark_range {
             return Err(PlanError::InvalidOption { option: "--spark-range", reason:
                 "EXLR8 range geometry requires its native manifest planner".into() }.into());

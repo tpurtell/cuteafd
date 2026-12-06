@@ -613,6 +613,33 @@ python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_log_root
 mkdir -p "$release_log_root"
 release_leg_log_dir="$(mktemp -d "$release_log_root/build-legs.XXXXXXXX")"
 release_dev_reuse_manifest="$release_leg_log_dir/coordinator-dev-image.json"
+pmul_coord_mount=()
+if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+  python3 "$repo_root/scripts/build/import-pmul-aot.py" --sm 120 --host x86_64 \
+    --export-dir "$CUTEAFD_PMUL_AOT_ROOT/sm120" --stage "$release_leg_log_dir/sm120"
+  python3 "$repo_root/scripts/build/import-pmul-aot.py" --sm 121 --host aarch64 \
+    --export-dir "$CUTEAFD_PMUL_AOT_ROOT/sm121" --stage "$release_leg_log_dir/sm121"
+  pmul_coord_mount=(-v "$release_leg_log_dir/sm120:/pmul-aot:ro" -e CUTEAFD_PMUL_AOT_DIR=/pmul-aot)
+fi
+
+build_coordinator_image() (
+mapfile -t release_dev_reuse_label_args <"$release_leg_log_dir/coordinator-dev-labels"
+echo "== building coordinator inference image: $COORDINATOR_DOCKER_INFERENCE =="
+DOCKER_BUILDKIT=1 docker build \
+  "${release_source_label_args[@]}" \
+  "${release_dev_reuse_label_args[@]}" \
+  --label "io.cuteafd.release.scope=$release_scope" \
+  --label "io.cuteafd.release.matrix.sha256=$release_matrix_sha256" \
+  --build-arg CUTEAFD_ROLE=coordinator \
+  --build-arg CUDA_ARCH=120 \
+  --build-arg CUTEAFD_ENGINE_COMMIT="$engine_commit" \
+  --build-arg CUTEAFD_SPARKINFER_COMMIT="$sparkinfer_commit" \
+  --build-arg CUTEAFD_RELEASE_VERSION="$release_version" \
+  --build-arg CUTEAFD_SPARK_TP_ROLES= \
+  -f "$repo_root/docker/Dockerfile.release" \
+  -t "$COORDINATOR_DOCKER_INFERENCE" \
+  "$repo_root"
+)
 
 build_coordinator_release() (
 release_source_dir=""
@@ -623,7 +650,6 @@ release_export_cleanup() {
 trap 'release_export_cleanup; rm -rf "$release_source_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-release_dev_reuse_label_args=()
 if [[ -n "${CUTEAFD_RELEASE_DEV_IMAGE:-}" ]]; then
   echo "== verifying reused coordinator development image: $CUTEAFD_RELEASE_DEV_IMAGE =="
   COORDINATOR_DOCKER_DEV="$(python3 "$repo_root/scripts/build/verify-release-dev-image.py" \
@@ -638,7 +664,6 @@ else
     --output "$release_dev_reuse_manifest")"
 fi
 python3 "$repo_root/scripts/build/select-dev-image.py" labels --manifest "$release_dev_reuse_manifest" >"$release_leg_log_dir/coordinator-dev-labels"
-mapfile -t release_dev_reuse_label_args <"$release_leg_log_dir/coordinator-dev-labels"
 
 echo "== compiling coordinator release artifacts in CPU-only development container =="
 mkdir -p "$artifact_dir"
@@ -702,6 +727,8 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_EXLR8_AOT=${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_EXLR8_FAMILIES=${CUTEAFD_RELEASE_EXLR8_FAMILIES:-}" \
   ${release_build_root_args[@]+"${release_build_root_args[@]}"} \
+  ${pmul_coord_mount[@]+"${pmul_coord_mount[@]}"} \
+  -e CUTEAFD_RELEASE_DEFER_PMUL_PAIR=1 \
   -v "$release_source_dir:/source:ro" \
   -v "$artifact_dir:/output" \
   "$COORDINATOR_DOCKER_DEV" \
@@ -712,22 +739,20 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
 rm -rf "$release_source_dir"
 release_source_dir=""
 
-echo "== building coordinator inference image: $COORDINATOR_DOCKER_INFERENCE =="
-DOCKER_BUILDKIT=1 docker build \
-  "${release_source_label_args[@]}" \
-  "${release_dev_reuse_label_args[@]}" \
-  --label "io.cuteafd.release.scope=$release_scope" \
-  --label "io.cuteafd.release.matrix.sha256=$release_matrix_sha256" \
-  --build-arg CUTEAFD_ROLE=coordinator \
-  --build-arg CUDA_ARCH=120 \
-  --build-arg CUTEAFD_ENGINE_COMMIT="$engine_commit" \
-  --build-arg CUTEAFD_SPARKINFER_COMMIT="$sparkinfer_commit" \
-  --build-arg CUTEAFD_RELEASE_VERSION="$release_version" \
-  --build-arg CUTEAFD_SPARK_TP_ROLES= \
-  -f "$repo_root/docker/Dockerfile.release" \
-  -t "$COORDINATOR_DOCKER_INFERENCE" \
-  "$repo_root"
+if grep -q kimi_pmul1x_k1p5_ "$artifact_dir/PROGRAMS.json"; then
+  touch "$release_leg_log_dir/pmul-coordinator"
+else
+  build_coordinator_image
+fi
 )
+
+# The per-release marker proves this invocation created the directory, including
+# when the supervisor has to clean up after a killed export worker.
+release_cleanup_spark_pmul() {
+  local stage="$remote_dir/.cuteafd-release/.pmul-$export_container-expert"
+  local marker="$stage/${release_leg_log_dir##*/}.owner"
+  release_ssh "$seed_host" "if test -f $(printf '%q' "$marker"); then rm -rf -- $(printf '%q' "$stage"); fi"
+}
 
 build_spark_release() (
 echo "== staging native Spark build on $seed_host:$remote_dir =="
@@ -793,7 +818,7 @@ build_spark_release_leg() {
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__legacy__}")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${release_dev_image_source:-registry}" "$audio_aot" "${CUTEAFD_BUILD_CACHES:-on}" \
-  "$(printf '%s' "$release_scope_exports" | base64 -w0)" "$(release_remote_cache_root)" <<'REMOTE'
+  "$(printf '%s' "$release_scope_exports" | base64 -w0)" "$(release_remote_cache_root)" "${CUTEAFD_PMUL_AOT_ROOT:+pmul}" <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
 dev_image="$2"
@@ -906,6 +931,10 @@ container_home=/tmp/cuteafd-home
 cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$CUTEAFD_CACHE_ROOT/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$dev_image" /output/EXPORT_CACHE_STATS.jsonl)
+pmul_spark_args=()
+[[ "${24:-}" != pmul ]] || pmul_spark_args=(
+  --mount "type=bind,src=$remote_dir/.cuteafd-release/.pmul-$export_container,dst=/pmul-aot,readonly"
+  -e CUTEAFD_PMUL_AOT_DIR=/pmul-aot)
 spark_export_status=0
 docker run --rm --name "$export_container" \
   "${compiler_cache_args[@]}" \
@@ -933,6 +962,7 @@ docker run --rm --name "$export_container" \
   ${native_build_env_args[@]+"${native_build_env_args[@]}"} \
   ${release_build_root_args[@]+"${release_build_root_args[@]}"} \
   -v "$remote_dir:/source:ro" \
+  ${pmul_spark_args[@]+"${pmul_spark_args[@]}"} \
   -v "$remote_dir/.cuteafd-release-image:/output" \
   "$dev_image" \
   /source/scripts/build/build-release-artifacts.sh /source expert 121 /output ||
@@ -960,7 +990,24 @@ fi
 REMOTE
 }
 build_spark_release_leg dev
-build_spark_release_leg export
+if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+  (
+    pmul_remote="$remote_dir/.cuteafd-release/.pmul-$export_container-expert"
+    pmul_marker="$pmul_remote/${release_leg_log_dir##*/}.owner"
+    trap 'status=$?; release_cleanup_spark_pmul || exit 1; exit "$status"' EXIT
+    release_ssh "$seed_host" "mkdir -- $(printf '%q' "$pmul_remote") && touch -- $(printf '%q' "$pmul_marker")"
+    release_sync "$release_leg_log_dir/sm121/" "$seed_host:$pmul_remote/"
+    build_spark_release_leg export
+  )
+else
+  build_spark_release_leg export
+fi
+# Make this generation's completed worker union visible to the concurrent
+# coordinator packager. Transfer bytes only for a PMUL-enabled release.
+if release_ssh "$seed_host" "grep -q kimi_pmul1x_k1p5_ '$remote_dir/.cuteafd-release-image/PROGRAMS.json'"; then
+  release_sync "$seed_host:$remote_dir/.cuteafd-release-image/PROGRAMS.json" "$release_leg_log_dir/worker-union.tmp"
+  mv "$release_leg_log_dir/worker-union.tmp" "$release_leg_log_dir/PROGRAMS.spark.json"
+fi
 build_spark_release_leg image
 verify_remote_source_manifest
 )
@@ -997,6 +1044,9 @@ fi
 docker rm -f "$container" >/dev/null 2>&1 || true
 rm -f "$process_dir/$container.pid"
 CANCEL
+  if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+    release_cleanup_spark_pmul
+  fi
 }
 # release-build-cancellation:end
 
@@ -1011,6 +1061,15 @@ release_build_legs() {
 # release-build-supervision:end
 
 release_build_legs
+if [[ -f "$release_leg_log_dir/pmul-coordinator" || -f "$release_leg_log_dir/PROGRAMS.spark.json" || -n "${CUTEAFD_PMUL_SPARK_PROGRAMS:-}" ]]; then
+  [[ -f "$release_leg_log_dir/pmul-coordinator" && -f "$release_leg_log_dir/PROGRAMS.spark.json" ]] ||
+    release_die "both release exports must include PMUL programs"
+  python3 "$repo_root/scripts/build/package-pmul-programs.py" --role coordinator \
+    --primary "$artifact_dir/PROGRAMS.json" --spark-candidate "$release_leg_log_dir/PROGRAMS.spark.json"
+  cmp -s "$artifact_dir/PROGRAMS.spark.json" "$release_leg_log_dir/PROGRAMS.spark.json" ||
+    release_die "packaged PMUL companion differs from this release's worker export"
+  build_coordinator_image
+fi
 
 echo "== exporting release binaries =="
 mkdir -p "$repo_root/dist/coordinator" "$repo_root/dist/spark-expert"
@@ -1036,6 +1095,12 @@ for host_isa in x86-64-v4; do
 done
 docker cp "$coordinator_container:/opt/cuteafd/lib/exl3" "$repo_root/dist/coordinator/exl3"
 docker cp "$coordinator_container:/opt/cuteafd/lib/fp8" "$repo_root/dist/coordinator/fp8"
+if [[ -f "$artifact_dir/PROGRAMS.spark.json" ]]; then
+  mkdir -p "$repo_root/dist/coordinator/share"
+  for union in PROGRAMS.json PROGRAMS.spark.json; do
+    docker cp "$coordinator_container:/opt/cuteafd/share/$union" "$repo_root/dist/coordinator/share/$union"
+  done
+fi
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_AOT.json"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$repo_root/dist/coordinator/V41_EXPERT_WORKSPACES"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_TP_AOT.json"
@@ -1065,7 +1130,7 @@ docker rm "$coordinator_container" >/dev/null
 coordinator_container=""
 
 release_ssh "$seed_host" bash -s -- \
-  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" <<'REMOTE'
+  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" "$([[ -f "$artifact_dir/PROGRAMS.spark.json" ]] && echo pmul || echo base)" <<'REMOTE'
 set -euo pipefail
 image="$1"
 destination="$2"
@@ -1077,6 +1142,10 @@ docker cp "$container:/opt/cuteafd/bin/cuteafd" "$destination/cuteafd"
 docker cp "$container:/opt/cuteafd/lib/libcuteafd_native.so" "$destination/libcuteafd_native.so"
 docker cp "$container:/opt/cuteafd/lib/exl3" "$destination/exl3"
 docker cp "$container:/opt/cuteafd/lib/fp8" "$destination/fp8"
+if [[ "$3" == pmul ]]; then
+  mkdir -p "$destination/share"
+  docker cp "$container:/opt/cuteafd/share/PROGRAMS.json" "$destination/share/PROGRAMS.json"
+fi
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$destination/V41_EXPERT_AOT.json"
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$destination/V41_EXPERT_WORKSPACES"
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$destination/V41_EXPERT_TP_AOT.json"
@@ -1166,7 +1235,10 @@ for role in coordinator spark-expert; do
 done
 (
   cd "$repo_root/dist"
-  sha256sum \
+  pmul_files=()
+  [[ ! -f coordinator/share/PROGRAMS.spark.json ]] ||
+    pmul_files+=(coordinator/share/PROGRAMS.json coordinator/share/PROGRAMS.spark.json spark-expert/share/PROGRAMS.json)
+  sha256sum ${pmul_files[@]+"${pmul_files[@]}"} \
     coordinator/cuteafd coordinator/libcuteafd_native.so coordinator/x86-64-v4/cuteafd coordinator/x86-64-v4/libcuteafd_native.so coordinator/V41_EXPERT_AOT.json coordinator/V41_EXPERT_TP_AOT.json coordinator/V41_FP8_AOT.json \
     coordinator/THIRD_PARTY_NOTICES.md \
     coordinator/SPARKINFER_PROVENANCE.json \

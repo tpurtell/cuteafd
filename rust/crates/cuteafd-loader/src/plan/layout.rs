@@ -576,6 +576,11 @@ pub fn planned_spark_executions(family: &str, backend: super::spark_executions::
     let decode_rows = decode_rows.or_else(|| {
         (options.decode_rows != super::decode_rows::DEFAULT_DECODE_ROWS).then_some(options.decode_rows)
     });
+    if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {
+        anyhow::ensure!(family == "kimi_k3", "PMUL1x Spark execution requires Kimi");
+        return crate::families::kimi_k3::spark::pmul_executions(options.prefill_waves, unit,
+            u64::from(decode_rows.unwrap_or(options.decode_rows)));
+    }
     super::spark_executions::admit_family_lanes(family, &backend.exports(), decode_rows, unit, options.prefill_waves,
         options.decode_lanes)
 }

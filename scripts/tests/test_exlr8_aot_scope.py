@@ -179,13 +179,16 @@ def test_cmake_spark_programs_are_the_union_of_the_enabled_spark_needs():
         < cmake.index('if(CUTEAFD_ENABLE_MUSE_AOT)') < cmake.index('if(CUTEAFD_ENABLE_EXLR8_AOT)\n  # Last')
     assert 'set(CUTEAFD_EXLR8_ROLE coordinator)' in cmake and 'set(CUTEAFD_EXLR8_ROLE spark)' in cmake
     # SM121 builds the Spark programs only (never a family table), and only when a Spark need asks.
-    assert ('MATCHES "^121" AND (CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
+    assert ('MATCHES "^121" AND (CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
             '       AND NOT CUTEAFD_FAMILY_PROGRAMS') in cmake
     assert 'SM121 builds only the Spark programs' in cmake
     assert '--exlr8-family "${exlr8_families}")' in cmake
     top = (ROOT / 'native/CMakeLists.txt').read_text()
     gate = 'CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)'
     assert top.count(gate) == 2  # include + link
+    include_gate = top.split('  include(cmake/shared/dsv4_programs.cmake)', 1)[0].splitlines()[-1]
+    link_gate = top.split('  add_dependencies(cuteafd_native cuteafd_dsv4_programs_export)', 1)[0].splitlines()[-1]
+    assert include_gate == link_gate and 'CUTEAFD_PMUL_AOT_DIR' in include_gate
     assert 'set(CUTEAFD_PARTIAL_REPLY_FAMILIES muse)' in top
     assert 'CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_FP8_EXPERT_FAMILIES)' in top  # SparkInfer AOT runtime
 
@@ -211,6 +214,9 @@ def _program_geometry(tmp_path, **flags):
 
 @pytest.mark.skipif(shutil.which('cmake') is None, reason='needs cmake')
 def test_spark_and_coordinator_program_geometry_by_scope(tmp_path):
+    # PMUL objects join the generic reply table immediately before archiving.
+    fields, error = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_PMUL_AOT_DIR='/sm121')
+    assert fields == {'GEOMETRY': 'expert_reply', 'DENSE': '', 'ROLE': 'spark'}, error
     # EXLR8-only Spark build: exactly today's table.
     fields, _ = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_ENABLE_EXLR8_AOT='ON')
     assert fields['GEOMETRY'] == 'exlr8,expert_reply' and fields['ROLE'] == 'spark'
@@ -559,7 +565,7 @@ def test_release_flash_inventory_cannot_use_glm_experts(tmp_path):
         SCOPE.check_inventory(tmp_path, 'expert', wanted, symbols=set())
 
 
-def _spark_table(tmp_path, expert_families, exlr8):
+def _spark_table(tmp_path, expert_families, exlr8, pmul=False):
     """A Spark (SM121) build's program table: whether CMake includes the table at
     all (CMakeLists' partial-reply scan and include gate, evaluated under
     `cmake -P`), and whether the WIP build installs a PROGRAMS.json table
@@ -567,13 +573,13 @@ def _spark_table(tmp_path, expert_families, exlr8):
     top = (ROOT / 'native/CMakeLists.txt').read_text()
     scan = top[top.index('set(CUTEAFD_PARTIAL_REPLY_FAMILIES'):]
     scan = scan[:scan.index('endforeach()') + len('endforeach()')]
-    gate = top[top.index('if(CUTEAFD_ENABLE_DSV4_AOT OR', top.index(scan)):]
-    gate = gate[:gate.index('\n')]
+    gate = top.split('  include(cmake/shared/dsv4_programs.cmake)', 1)[0].splitlines()[-1]
     switches = ['DSV4', 'GLM', 'MIMO', 'GLMF', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE']
     script = tmp_path / 'gate.cmake'
     script.write_text('cmake_policy(SET CMP0057 NEW)\n'
         + ''.join(f'set(CUTEAFD_ENABLE_{name}_AOT OFF)\n' for name in switches)
         + f'set(CUTEAFD_ENABLE_EXLR8_AOT {"ON" if exlr8 else "OFF"})\n'
+        + f'set(CUTEAFD_PMUL_AOT_DIR "{"/sm121" if pmul else ""}")\n'
         + f'set(CUTEAFD_EXPERT_FAMILIES "{";".join(expert_families)}")\n' + scan + '\n'
         + gate + '\n  message(STATUS "TABLE=ON PARTIAL=${CUTEAFD_PARTIAL_REPLY_PROGRAMS}")\nelse()\n'
         + '  message(STATUS "TABLE=OFF PARTIAL=${CUTEAFD_PARTIAL_REPLY_PROGRAMS}")\nendif()\n')
@@ -585,6 +591,7 @@ def _spark_table(tmp_path, expert_families, exlr8):
     final = build[build.index('# Generic-family tables must come from this build'):]
     condition = final[final.index('elif [[') + len('elif [['):final.index(']]; then')]
     env = {'PATH': '/usr/bin:/bin', 'role': 'expert', 'expert_families': ';'.join(expert_families),
+           'CUTEAFD_PMUL_AOT_DIR': '/sm121' if pmul else '',
            'CUTEAFD_WIP_EXLR8_AOT': 'ON' if exlr8 else 'OFF', 'v41_expert_aot': 'OFF'}
     shell = subprocess.run(['bash', '-c', f'if [[ {condition} ]]; then echo install; else echo none; fi'],
                            env=env, capture_output=True, text=True, timeout=60)
@@ -599,6 +606,8 @@ def test_spark_builds_without_a_spark_need_have_no_program_table(tmp_path):
     assert _spark_table(tmp_path, ['glm:exl3-k45', 'glm:fp8'], False) == (True, False, True)
     assert _spark_table(tmp_path, ['kimik3:exl3-k23'], False) == (True, False, True)
     # Each Spark need alone builds and installs the table.
+    assert _spark_table(tmp_path, [], False, pmul=True) == (True, False, True)
+    assert _spark_table(tmp_path, ['muse:exl3-k45'], True, pmul=True) == (True, True, True)
     assert _spark_table(tmp_path, [], True) == (True, False, True)
     assert _spark_table(tmp_path, ['muse:exl3-k45'], False) == (True, True, True)
     assert _spark_table(tmp_path, ['glm:exl3-k45', 'muse:exl3-k45'], True) == (True, True, True)

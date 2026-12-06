@@ -238,15 +238,7 @@ impl Coverage {
     }
 }
 
-/// One plan entry's destination shape: `run` bytes at each point of
-/// `dims` (outermost first, `(count, dst_stride)`, unit and dense axes folded).
-struct Shape {
-    dst_base: u64,
-    dst_len: u64,
-    packed_base: u64,
-    run: u64,
-    dims: Vec<(u64, u64)>,
-}
+use cuteafd_loader::push_load::PushDestinationShape as Shape;
 
 /// Exact destination footprint of a checked plan, excluding generated padding.
 ///
@@ -261,6 +253,11 @@ pub(crate) struct ExpectedCoverage {
     bytes: u64,
 }
 impl ExpectedCoverage {
+    pub fn heap_bytes(&self) -> usize {
+        self.shapes.capacity() * size_of::<Shape>()
+            + self.shapes.iter().map(|shape| shape.dims.capacity() * size_of::<(u64,u64)>()).sum::<usize>()
+    }
+
     pub fn from_plan(
         plan: &cuteafd_loader::push_load::builder::CheckedPlan,
         rank: u32,
@@ -301,7 +298,8 @@ impl ExpectedCoverage {
                 continue;
             }
             dims.reverse();
-            shapes.push(Shape { dst_base: entry.dst_base, dst_len: extent, packed_base: 0, run, dims });
+            shapes.push(Shape { dst_base: entry.dst_base, dst_len: extent, packed_base: 0, run,
+                dims: dims.into_boxed_slice().into_vec() });
         }
         shapes.sort_unstable_by_key(|shape| shape.dst_base);
         let mut bytes = 0u64;
@@ -324,7 +322,7 @@ impl ExpectedCoverage {
             Some(&bytes) == plan.totals.rank_bytes.get(rank as usize),
             "checked plan destination total differs from footprint"
         );
-        Ok(Self { shapes, bytes })
+        Ok(Self { shapes: shapes.into_boxed_slice().into_vec(), bytes })
     }
 
     /// The packed position of destination byte `offset` and the bytes left in
@@ -700,6 +698,7 @@ impl<'a> DeliveredArena<'a> {
 }
 
 impl ReadyArena<'_> {
+    pub(crate) fn device(&self) -> Device<'_> { self.allocation.device }
     pub(crate) fn allocation_buffer(&self) -> CuteafdDeviceBuffer { self.allocation.buffer }
 
     pub(crate) fn inventory_view(&self, inventory: &mut super::receipts::Inventory<'_>,

@@ -250,6 +250,10 @@ wip_native_key() {
     # exported environment variables. Packages installed below use this scope.
     printf 'expert-families %s\nbf16-families %s\nspark-tp-roles %s\nhost-isas %s\n' \
       "$expert_families" "$bf16_families" "$spark_tp_roles" "${host_isas[*]}"
+    if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]]; then
+      sha256sum <"$CUTEAFD_PMUL_AOT_DIR/manifest.json"
+      (cd "$source_dir" && sha256sum scripts/build/kernel-records.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
+    fi
     wip_native_required_items
     # Pinned submodule trees by their verified lock digests (sparkinfer, xgrammar,
     # transformers), then every native, exporter and build-helper file that is a
@@ -364,6 +368,7 @@ cmake \
   -DCUTEAFD_ENABLE_RDMA=ON \
   -DCUTEAFD_EXPORT_LINEINFO="${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}" \
   -DCUTEAFD_HOST_ISA="${host_isa_cmake:-}" \
+  -DCUTEAFD_PMUL_AOT_DIR="${CUTEAFD_PMUL_AOT_DIR:-}" \
   -DCUTEAFD_SPARKINFER_SOURCE_DIR="$source_dir/third_party/sparkinfer" \
   -DCUTEAFD_SPARKINFER_LOCK_FILE="$source_dir/third_party/sparkinfer.lock.json" \
   -DCUTEAFD_ENABLE_NCCL=OFF \
@@ -520,7 +525,7 @@ fi
 # optional package flags use that same codec table.
 if ((${native_hit:-0})); then
   :
-elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF}" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
+elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF}" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
     || ( "$role" == expert && ( -n "${expert_families:-}${bf16_families:-}" || "${exl3_aot:-OFF}" == ON || "${v41_nvfp4_aot:-OFF}" == ON || "${v41_expert_aot:-OFF}" == ON ) ) ]]; then
   install -m 0644 "$build_dir/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else
@@ -545,6 +550,10 @@ if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
     --kit "$output_dir/qwen4moe"
 fi
 # Publish this build's native outputs for the next build with the same key.
+if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] && ! grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then
+  echo "PMUL object selection produced no native PMUL program inventory" >&2
+  exit 1
+fi
 if [[ -n "${native_key:-}" ]] && ((${native_hit:-0} == 0)); then
   native_stage="$native_store_root/$role-$cuda_arch/.stage-$native_key-$$"
   rm -rf "$native_stage"
@@ -573,12 +582,20 @@ fi
 [[ -z "${native_started:-}" ]] ||
   wip_phase_mark native $((SECONDS - native_started)) "$([[ ${native_hit:-0} == 1 ]] && echo reused || echo built)${export_cache_summary:+; exports $export_cache_summary}"
 
+if [[ "$role" == coordinator && "${CUTEAFD_WIP_PAIR_FROM_SLOT:-0}" == 1 ]]; then
+  # wip.sh pairs this output with the completed worker before sealing the slot.
+  rm -f "$output_dir/PROGRAMS.spark.json"
+else
+  python3 "$source_dir/scripts/build/package-pmul-programs.py" --primary "$output_dir/PROGRAMS.json" --role "$role"
+fi
 [[ "${phase:-all}" != export ]] || exit 0
 (
   cd "$output_dir"
+  pmul_files=()
+  [[ ! -f PROGRAMS.spark.json ]] || pmul_files+=(PROGRAMS.spark.json)
   qwen4_moe_kit_files=()
   [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
-  sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json \
+  sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json ${pmul_files[@]+"${pmul_files[@]}"} \
     $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
     ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS
   sha256sum -c ARTIFACT_SHA256SUMS

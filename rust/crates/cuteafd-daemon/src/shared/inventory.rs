@@ -10,6 +10,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InventoryPhase {
     PreWeight,
+    /// A second window after core admission has sampled its pending code.
+    ExpertModulesPreWeight,
     PostLoad,
 }
 
@@ -17,13 +19,14 @@ impl InventoryPhase {
     fn description(self) -> &'static str {
         match self {
             Self::PreWeight => "after context and program modules, before weights",
+            Self::ExpertModulesPreWeight => "after selected expert programs, before weights",
             Self::PostLoad => "after retained weights and execution workspace",
         }
     }
 
     fn module_bytes(self, before: usize, after: usize) -> u64 {
         match self {
-            Self::PreWeight => before.saturating_sub(after) as u64,
+            Self::PreWeight | Self::ExpertModulesPreWeight => before.saturating_sub(after) as u64,
             Self::PostLoad => 0,
         }
     }
@@ -196,6 +199,7 @@ mod phase_tests {
     fn only_pre_weight_samples_attribute_module_growth() {
         assert_eq!(InventoryPhase::PreWeight.module_bytes(100, 60), 40);
         assert_eq!(InventoryPhase::PreWeight.module_bytes(60, 100), 0);
+        assert_eq!(InventoryPhase::ExpertModulesPreWeight.module_bytes(100, 60), 40);
         assert_eq!(InventoryPhase::PostLoad.module_bytes(100, 60), 0);
         assert!(InventoryPhase::PreWeight.description().contains("before weights"));
         assert!(!InventoryPhase::PostLoad.description().contains("before weights"));

@@ -240,7 +240,7 @@ impl<'a> Qwen4MoeWeights<'a> {
     }
 
     /// Physical roots of the one arena, and each layer's sealed unit-map slice.
-    pub(super) fn loaded_residency(&self, library: &NativeLibrary) -> Result<(u64, Vec<cuteafd_core::SparkSlice>)> {
+    pub(super) fn loaded_residency(&self, library: &NativeLibrary) -> Result<(u64, Vec<cuteafd_core::RoutedSparkSlice>)> {
         let physical = [library.cuda_get_device()?];
         let mut inventory = Inventory::new(
             cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
@@ -249,7 +249,7 @@ impl<'a> Qwen4MoeWeights<'a> {
         self.resident.inventory(&mut inventory)?;
         let bytes = crate::shared::experts::weight_layout::backing_bytes(&inventory.receipts)?;
         ensure!(bytes >= self.plan.layout.bytes() as u64, "Spark physical roots undercount the Qwen4 MoE arena");
-        let slices = self.plan.layers.iter().map(|layer| layer.spark_slice().map_err(Into::into))
+        let slices = self.plan.layers.iter().map(|layer| layer.spark_slice().map(Into::into).map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
         Ok((bytes, slices))
     }

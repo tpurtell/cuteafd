@@ -8,6 +8,7 @@ pub(crate) mod reply;
 pub(crate) mod exl3;
 pub(crate) mod weight_layout;
 pub(crate) mod exlr8;
+pub(crate) mod pmul1x;
 #[cfg(test)]
 mod exlr8_decode_gate;
 pub(crate) mod fp8;
@@ -27,23 +28,7 @@ mod tp_reference;
 /// layer-indexed residency. Admission must finish before invoking this loader.
 fn load_in_rank_order<T>(layers: &[usize], rank: usize,
     mut load: impl FnMut(usize, usize) -> anyhow::Result<T>) -> anyhow::Result<Vec<T>> {
-    let mut order: Vec<_> = (0..layers.len()).collect();
-    let mut state = 0x6a09_e667_f3bc_c909u64.wrapping_add(rank as u64);
-    for end in (1..order.len()).rev() {
-        // SplitMix64 and rejection sampling make a reproducible Fisher-Yates
-        // permutation without a process-global RNG or modulo bias.
-        let bound = (end + 1) as u64;
-        let threshold = bound.wrapping_neg() % bound;
-        let slot = loop {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut value = state;
-            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            value ^= value >> 31;
-            if value >= threshold { break (value % bound) as usize; }
-        };
-        order.swap(end, slot);
-    }
+    let order = cuteafd_loader::push_load::rank_load_order(layers.len(), rank);
     let mut weights: Vec<_> = (0..layers.len()).map(|_| None).collect();
     for index in order { weights[index] = Some(load(index, layers[index])?); }
     Ok(weights.into_iter().map(|weight| weight.expect("every layer loaded once")).collect())

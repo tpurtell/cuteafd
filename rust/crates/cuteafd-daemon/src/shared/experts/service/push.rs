@@ -111,6 +111,47 @@ pub(super) fn admit_peak(resident: usize, validation: usize, validation_budget: 
     Ok(peak)
 }
 
+/// Join, verify delivery coverage, build unpublished owners and wait for group commit.
+pub(super) fn receive_arena<'a,T>(library: &'a NativeLibrary,
+    layout: crate::shared::memory::weight_arena::ArenaLayout,
+    checked: &cuteafd_loader::push_load::builder::CheckedPlan, rank_id: usize,
+    client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,
+    tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    initialize: impl FnOnce(crate::shared::memory::weight_arena::DeliveredArena<'a>) -> Result<T>,
+) -> Result<Option<T>> {
+    let expected=ExpectedCoverage::from_plan(checked,u32::try_from(rank_id)?)?;
+    receive_covered_arena(library,layout,expected,rank_id,client,stream,group,token,tag,initialize)
+}
+
+pub(super) fn receive_covered_arena<'a,T>(library: &'a NativeLibrary,
+    layout: crate::shared::memory::weight_arena::ArenaLayout,
+    expected: ExpectedCoverage, rank_id: usize,
+    client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,
+    tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    initialize: impl FnOnce(crate::shared::memory::weight_arena::DeliveredArena<'a>) -> Result<T>,
+) -> Result<Option<T>> {
+    let device = Device { library, id: library.cuda_get_device()? };
+    let joined = (|| -> Result<_> {
+        let rank_id = u32::try_from(rank_id)?;
+        let arena = LoadingArena::new(device, layout, expected, tag)?;
+        let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
+        let rank = client.join(JoinArgs { group, token, rank: rank_id, ring_fd: ring.fd().as_raw_fd(),
+            slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
+        Ok((arena, ring, rank))
+    })();
+    push::joined_with(stream, joined.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))?;
+    let candidate = joined.and_then(|(arena, ring, rank)|
+        initialize(push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?));
+    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Spark push candidate rejected"); }
+    if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
+        return Ok(Some(candidate?));
+    }
+    drop(candidate);
+    ensure!(!library.is_quarantined_after_failed_drain(), "failed push drain prevents safe startup cleanup");
+    push::drained(stream)?;
+    Ok(None)
+}
+
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
     rank_id: usize, client: &PushClient, stream: &mut TcpStream, group: u64, token: u64,

@@ -53,6 +53,10 @@ fi
 (
   cd "$build_output"
   sha256sum -c ARTIFACT_SHA256SUMS
+  if [[ -f PROGRAMS.spark.json ]]; then
+    grep -Fxq "$(sha256sum PROGRAMS.spark.json)" ARTIFACT_SHA256SUMS ||
+      { echo "PMUL companion is absent from the WIP artifact checksum inventory" >&2; exit 1; }
+  fi
 )
 if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
   python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
@@ -64,6 +68,10 @@ if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
 fi
 # EXLR8 slots: the engine's own fail-closed loader opens the built table with its
 # manifest (pointer/scalar ABI, scratch, geometry) and requires the role's programs.
+if grep -q kimi_pmul1x_k1p5_ "$build_output/PROGRAMS.json"; then
+  "$source_dir/scripts/build/programs-check.sh" "$build_output/cuteafd" "$build_output/libcuteafd_native.so" \
+    "$build_output/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
+fi
 if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   "$source_dir/scripts/build/programs-check.sh" "$build_output/cuteafd" "$build_output/libcuteafd_native.so" \
     "$build_output/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)" \
@@ -98,7 +106,11 @@ cp -a "$build_output/V41_EXPERT_WORKSPACES" "$incoming/workspace/.cuteafd-wip/V4
 for variants in bin-variants lib-variants; do
   [[ ! -d "$build_output/$variants" ]] || cp -a "$build_output/$variants" "$incoming/workspace/.cuteafd-wip/$variants"
 done
+python3 "$source_dir/scripts/build/package-pmul-programs.py" --check --primary "$build_output/PROGRAMS.json" --role "$role"
 install -m 0644 "$build_output/PROGRAMS.json" "$incoming/workspace/.cuteafd-wip/PROGRAMS.json"
+if [[ -f "$build_output/PROGRAMS.spark.json" ]]; then
+  install -m 0644 "$build_output/PROGRAMS.spark.json" "$incoming/workspace/.cuteafd-wip/"
+fi
 if [[ -d "$build_output/qwen4moe" ]]; then
   cp -a "$build_output/qwen4moe" "$incoming/workspace/.cuteafd-wip/qwen4moe"
 fi

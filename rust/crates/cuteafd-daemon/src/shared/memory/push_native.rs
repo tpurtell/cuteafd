@@ -224,7 +224,7 @@ impl RankPlan {
             let end = scalar_bytes.checked_add(planes.scalar_bytes()).context("native scalar tail overflow")?;
             layers.push(LayerPlan { slice: slice.clone(), planes, scalars: scalar_bytes..end });
             scalar_bytes = end;
-            placement.push(Placement { slice: slice.clone(), fingerprint: format!("{:x}", hash.finalize()) });
+            placement.push(Placement { slice: slice.clone().into(), fingerprint: format!("{:x}", hash.finalize()) });
         }
         let layout = ArenaLayout::new(layers.iter().map(|l| l.planes.bytes), admitted)?
             .with_validation(scalar_bytes, scalar_bytes)?;
@@ -283,7 +283,7 @@ fn checked_plan(root: &Path, catalog: &OfficialV41Catalog,
         "native push offer world differs from admission");
     let mut plans = Vec::new();
     for (rank, (offer, assignment)) in offers[..sparks].iter().zip(assignments).enumerate() {
-        let slices = offer.placement.iter().map(|p| p.slice.clone()).collect::<Vec<_>>();
+        let slices = offer.placement.iter().map(|p| p.slice.legacy().cloned().context("native push requires a native slice")).collect::<Result<Vec<_>>>()?;
         let plan = RankPlan::new(catalog, &slices, sparks, rank, usize::try_from(assignment.resident_bytes)?)?;
         super::push_exl3::validate_offer(offer, rank, assignment, &plan.placement, plan.logical_bytes())?;
         plans.push(plan);

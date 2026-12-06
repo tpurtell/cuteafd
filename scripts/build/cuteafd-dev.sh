@@ -118,6 +118,17 @@ if [[ -n "$dev_target_dir" ]]; then
 fi
 # Sealed WIP artifacts for tests that need a built native library and packages:
 # mounted read-only at the same absolute path, so package paths resolve unchanged.
+if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+  pmul_root="$(realpath "$CUTEAFD_PMUL_AOT_ROOT")"
+  [[ -d "$pmul_root" ]] || { echo "missing PMUL export root: $pmul_root" >&2; exit 2; }
+  docker_args+=(--mount "type=bind,src=$pmul_root,dst=/pmul-aot,readonly" -e CUTEAFD_PMUL_AOT_ROOT=/pmul-aot)
+fi
+if [[ -n "${CUTEAFD_PMUL_SPARK_PROGRAMS:-}" ]]; then
+  pmul_source="$(realpath "$CUTEAFD_PMUL_SPARK_PROGRAMS")"
+  [[ -f "$pmul_source" ]] || { echo "missing PMUL worker union: $pmul_source" >&2; exit 2; }
+  docker_args+=(--mount "type=bind,src=$pmul_source,dst=/pmul-worker.json,readonly"
+                -e CUTEAFD_PMUL_SPARK_PROGRAMS=/pmul-worker.json)
+fi
 if [[ -n "${CUTEAFD_DEV_ARTIFACTS:-}" ]]; then
   [[ -d "$CUTEAFD_DEV_ARTIFACTS" ]] || { echo "CUTEAFD_DEV_ARTIFACTS is not a directory: $CUTEAFD_DEV_ARTIFACTS" >&2; exit 2; }
   artifacts="$(cd "$CUTEAFD_DEV_ARTIFACTS" && pwd -P)"

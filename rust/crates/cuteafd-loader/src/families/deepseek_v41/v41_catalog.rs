@@ -217,6 +217,10 @@ impl OfficialV41Catalog {
     /// Spark workers always select `None`: bundled draft experts are local.
     pub fn select_draft(&mut self, ownership: crate::plan::spec::DraftOwnership) -> Result<()> {
         self.exl3_arena_bytes.get_mut().expect("catalog arena cache poisoned").clear();
+        if self.pmul1x().is_some() {
+            ensure!(!ownership.uses_checkpoint(), "Kimi PMUL1x has no bundled draft experts");
+            return Ok(());
+        }
         if self.format == crate::plan::checkpoint::CheckpointFormat::Exlr8 {
             ensure!(!ownership.uses_checkpoint(), "EXLR8 MTP drafter not wired; use the default GLM DFlash2 external drafter");
             self.experts.draft_stages = 0;
@@ -242,6 +246,16 @@ impl OfficialV41Catalog {
     }
 
     pub fn format(&self) -> crate::plan::checkpoint::CheckpointFormat { self.format }
+
+    pub fn pmul1x(&self) -> Option<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
+        self.selected_view().and_then(|view| view.opened_pmul1x())
+    }
+
+    pub fn exlr8_codec(&self) -> Option<crate::plan::checkpoint::Exlr8Codec> {
+        use crate::plan::checkpoint::{CheckpointFormat, Exlr8Codec};
+        if self.format == CheckpointFormat::Exlr8 { Some(Exlr8Codec::E4m3V2) }
+        else { self.selected_view().and_then(|view| view.hybrid_codec()) }
+    }
 
     /// Package-fixed MXFP4 scale layout. Other native families retain UE8M0
     /// until their packages adopt the same checked transform.
@@ -986,13 +1000,15 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
 /// contract, or a DeepSeek V4 (Flash/Pro) checkpoint whose experts share the
 /// V4.1 storage (packed FP4 in I8, E8M0 scales per 32 values).
 pub fn read_expert_catalog_view(view: &crate::plan::checkpoint::CheckpointView) -> Result<OfficialV41Catalog> {
+    if view.hybrid_codec().is_some() {
+        return read_kimi_pmul_catalog(view);
+    }
     let (checkpoint, validation) = crate::plan::Checkpoint::open_view_with_header_validation(view)?;
     expert_catalog_from_checkpoint(&checkpoint, &validation)
 }
 
 pub fn read_expert_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
-    let config: serde_json::Value =
-        crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)?;
+    let config = crate::plan::checkpoint::CheckpointView::select_config(snapshot, crate::plan::checkpoint::CoreView::Original)?;
     read_expert_catalog_with_checkpoint(snapshot, &config, None)
 }
 
@@ -1176,17 +1192,41 @@ fn kimi_catalog_config(config: &serde_json::Value) -> bool {
             matches!(name.as_str(), Some("KimiK3ForConditionalGeneration" | "KimiK31ForConditionalGeneration" | "KimiLinearForCausalLM"))))
 }
 
-fn read_kimi_expert_catalog(snapshot: &Path, config: &serde_json::Value,
-    checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
+fn kimi_expert_shape(config: &serde_json::Value) -> Result<RoutedExpertShape> {
     let cfg = crate::families::kimi_k3::config::KimiK3Config::from_hf(config)?;
     cfg.release_geometry()?;
-    ensure!(config["quantization_config"]["quant_method"] == "exl3",
-        "Kimi Spark experts require the checkpoint's native EXL3 K2/K3 format");
     let first_layer = cfg.dense.iter().position(|dense| !dense).context("Kimi config has no routed layers")?;
     ensure!(cfg.dense[first_layer..].iter().all(|dense| !dense), "Kimi routed layers must follow dense layers");
-    let shape = RoutedExpertShape { layers: cfg.layers, first_layer, experts: cfg.experts,
+    Ok(RoutedExpertShape { layers: cfg.layers, first_layer, experts: cfg.experts,
         topk: cfg.topk, hidden: cfg.latent, intermediate: cfg.moe_intermediate,
-        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::Situ4_25 };
+        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::Situ4_25 })
+}
+
+fn read_kimi_pmul_catalog(view: &crate::plan::checkpoint::CheckpointView) -> Result<OfficialV41Catalog> {
+    let shape = kimi_expert_shape(&view.config()?)?;
+    view.pmul1x_catalog()?;
+    Ok(OfficialV41Catalog {
+        source: CatalogSource::Selected(view.clone()), reader: Default::default(),
+        exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+        config: None, experts: shape, snapshot: view.snapshot().into(), tensors: Vec::new(),
+        exl3: None, nvfp4: None, fp8: None,
+    })
+}
+
+fn read_kimi_expert_catalog(snapshot: &Path, config: &serde_json::Value,
+    checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
+    let selected;
+    let view = match checkpoint.and_then(|cp| cp.view.as_ref()) {
+        Some(view) => view,
+        None => {
+            selected = crate::plan::checkpoint::CheckpointView::select(snapshot, crate::plan::checkpoint::CoreView::Original)?;
+            &selected
+        }
+    };
+    if view.hybrid_codec().is_some() { return read_kimi_pmul_catalog(view); }
+    let shape = kimi_expert_shape(config)?;
+    ensure!(config["quantization_config"]["quant_method"] == "exl3",
+        "Kimi Spark experts require the checkpoint's native EXL3 K2/K3 format");
     let catalog = if let Some(checkpoint) = checkpoint {
         deepseek_v4_exl3_catalog_input(snapshot, &checkpoint.weight_map, shape, &[2, 3], Some(checkpoint))?
     } else {

@@ -16,6 +16,9 @@ pub(crate) struct ProgramsCheckArgs {
     /// Explicit checkpoint family scopes, not inferred from the built inventory.
     #[arg(long, requires = "exlr8_role")]
     pub(crate) exlr8_family: Option<String>,
+    /// Require all six typed Kimi PMUL programs in this role's linked table.
+    #[arg(long, value_parser = ["coordinator", "spark"])]
+    pub(crate) pmul_role: Option<String>,
 }
 
 /// SM counts of the supported coordinator cards (RTX 5090, RTX PRO 6000): the two
@@ -39,6 +42,18 @@ pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
     }
     let programs = library.programs()?.with_manifest_for_sms(&args.manifest, CARD_SM_COUNTS[0])?;
     let names: BTreeSet<&str> = programs.names().collect();
+    if let Some(role) = &args.pmul_role {
+        let role = match role.as_str() {
+            "coordinator" => cuteafd_ffi::pmul1x::Role::Rtx,
+            "spark" => cuteafd_ffi::pmul1x::Role::Spark,
+            _ => anyhow::bail!("unknown PMUL role {role}"),
+        };
+        let qualified = programs.pmul1x_role(role)?;
+        for name in qualified.names() {
+            programs.spec(&name)?;
+        }
+        println!("programs-check: {} PMUL role seal {}", role.name(), qualified.seal());
+    }
     let exlr8 = expert_programs(names.iter().copied());
     println!("programs-check: {} programs ({} EXLR8: {}) validated against {}", names.len(), exlr8.len(),
         exlr8.iter().copied().collect::<Vec<_>>().join(","), args.manifest.display());

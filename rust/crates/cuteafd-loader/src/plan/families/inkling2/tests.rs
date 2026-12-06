@@ -233,6 +233,7 @@ fn mixed_four_rank_assignment_uses_each_layers_native_unit() -> anyhow::Result<(
                 SparkResidentLayout::Fp8 { world: 4, rank, slicing: Slicing::Blocks(unit) })?;
             assert_eq!(assignment.slices.len(), 4);
             for slice in assignment.slices {
+                let slice = slice.legacy().unwrap();
                 assert_eq!((slice.first, slice.width, slice.stored_width), ((rank * 576) as u32, 576, 576));
             }
         }

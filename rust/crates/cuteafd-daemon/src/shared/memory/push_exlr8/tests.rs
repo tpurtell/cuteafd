@@ -205,7 +205,7 @@ fn onboarded_tp2_destinations_join_the_exlr8_group_without_changing_residency() 
                 plan.as_ref().unwrap().exlr8_host_bytes()).collect::<Result<Vec<_>>>()?.into_iter().sum::<usize>();
             assert_eq!(CoordinatorExpertPlan::admit_host(&host_plans.iter().map(Option::as_ref).collect::<Vec<_>>(), &[], 128, 1 << 20, host_peak as u64)?, host_peak);
             assert!(CoordinatorExpertPlan::admit_host(&host_plans.iter().map(Option::as_ref).collect::<Vec<_>>(), &[], 128, 1 << 20, host_peak as u64 - 1).is_err());
-            let coordinator = super::super::push_exl3::CoordinatorRanks { ranks: 2,
+            let coordinator = super::super::push_exl3::CoordinatorRanks { pmul_future_host_bytes: None, ranks: 2,
                 append: Box::new(move |builder, catalog, offers| {
                     let catalog = catalog.context("fixture catalog")?;
                     for (gpu, offer) in offers.iter().enumerate() {

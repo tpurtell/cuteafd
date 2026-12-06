@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
-const SUPPORTED_FEATURES: &[&str] = &[];
+const SUPPORTED_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 pub const ENGRAM_FP8_MAX_PART_BYTES: u64 = 45_000_000_000;
@@ -197,7 +197,7 @@ impl EngramFp8 {
 pub(super) struct Manifest {
     schema: String,
     #[serde(default)]
-    required_features: Vec<String>,
+    pub(super) required_features: Vec<String>,
     source: Source,
     pub(super) original_core_dtype: String,
     shared_inventory_sha256: String,
@@ -302,6 +302,14 @@ impl Manifest {
             ensure!(names.insert(variant.name.name()), "duplicate MC variant {}", variant.name);
         }
         ensure!(names.contains("original"), "MC requires an original view");
+        if manifest.required_features.iter().any(|f| f == super::routed::PMUL_FEATURE) {
+            ensure!(manifest.original_core_dtype == "BF16" && names.contains("k6-compact") && names.contains("k8-compact")
+                && manifest.exl3_codebook.as_ref().is_some_and(|c| c.name == "mcg" && c.multiplier == 0xCBAC_1FED),
+                "PMUL1x MC requires BF16 original and K6/K8 MCG core views");
+            ensure!(manifest.variants.iter().all(|v| v.core_tensors.iter()
+                .all(|name| !name.contains(".block_sparse_moe.experts."))),
+                "PMUL1x routed tensors cannot belong to an MC core view");
+        }
         if let Some(codebook) = &manifest.exl3_codebook {
             ensure!(matches!((codebook.name.as_str(), codebook.multiplier),
                 ("mcg", 0xCBAC_1FED) | ("mul1", 0x83DC_D12D)),
@@ -433,6 +441,130 @@ mod tests {
         assert_ne!(before.fingerprint(), after.fingerprint());
         let (parsed, _) = Manifest::read(dir.path())?.unwrap();
         assert_eq!(parsed.unknown_fields(), ["perf_hints", "source.license", "variants[k8-compact].preferred_tile"]);
+        Ok(())
+    }
+
+    // Regenerate only index/config metadata using the existing MC digest contract.
+    fn pmul_mc(with_feature: bool, edit: impl Fn(&mut serde_json::Value, &mut BTreeMap<String,String>))
+        -> Result<tempfile::TempDir> {
+        use serde_json::{json, Value};
+        let dir = copy_fixture();
+        let (_, raw) = Manifest::read(dir.path())?.unwrap();
+        let mut manifest: Value = serde_json::from_slice(&raw)?;
+        manifest["exl3_codebook"] = json!({"name":"mcg","multiplier":0xcbac1fedu64});
+        if with_feature { manifest["required_features"] = json!([super::super::routed::PMUL_FEATURE]); }
+        let mut digest = None;
+        for variant in manifest["variants"].as_array_mut().unwrap() {
+            let bits = variant["core_bits"].as_u64().unwrap();
+            let mut config = crate::families::kimi_k3::config::tests::k31_config();
+            // Use both source-supported locations across the three physical views.
+            let q = json!({
+                "quant_method":"exlr8", "format":"exlr8-v4", "checkpoint_format":"exlr8-v4",
+                "core_bits":bits,
+                "core_quantization": if bits == 16 { json!({"format":"bf16"}) }
+                    else { json!({"format":"exl3","bits":bits,"codebook":"mcg"}) },
+                "routed_experts":{"format":"exlr8-v4","bits":1.5,"width":"k1p5",
+                    "layout":"native-unit","codebook":"pmul1x-f16",
+                    "tensor_namespace":"language_model.model.layers.{layer}.block_sparse_moe.experts.exlr8."}
+            });
+            config.as_object_mut().unwrap().remove("quantization_config");
+            config["text_config"].as_object_mut().unwrap().remove("quantization_config");
+            if bits != 6 { config["quantization_config"] = q.clone(); }
+            if bits != 8 { config["text_config"]["quantization_config"] = q; }
+            let mut weights = crate::plan::exlr8::pmul1x::routed_mapping();
+            edit(&mut config, &mut weights);
+            let mut shared = Sha256::new();
+            for (name, shard) in &weights { shared.update(format!("{name}\0{shard}\n")); }
+            let shared = format!("{:x}", shared.finalize());
+            if let Some(previous) = digest.replace(shared.clone()) { assert_eq!(previous, shared); }
+            for name in variant["core_tensors"].as_array().unwrap() {
+                weights.insert(name.as_str().unwrap().into(), "core.safetensors".into());
+            }
+            for (kind, bytes) in [("config", serde_json::to_vec(&config)?), ("index", serde_json::to_vec(&json!({"weight_map":weights}))?)] {
+                let filename = variant[kind].as_str().unwrap().to_owned();
+                variant["metadata_sha256"][&filename] = format!("{:x}", Sha256::digest(&bytes)).into();
+                std::fs::write(dir.path().join(filename), bytes)?;
+            }
+            let parsed: Variant = serde_json::from_value(variant.clone())?;
+            variant["fingerprint"] = parsed.expected_fingerprint(&shared).into();
+        }
+        manifest["shared_inventory_sha256"] = digest.unwrap().into();
+        std::fs::write(dir.path().join(MC_MANIFEST), serde_json::to_vec(&manifest)?)?;
+        // V2 detection opening this directory would fail on its invalid header.
+        std::fs::create_dir(dir.path().join("experts"))?;
+        std::fs::write(dir.path().join("experts/exlr8-layer-001.index.safetensors"), b"invalid")?;
+        Ok(dir)
+    }
+
+    const ALL_VIEWS: [CoreView;4] = [CoreView::Original,CoreView::K6Compact,CoreView::K8Compact,CoreView::Fp8Compact];
+
+    #[test]
+    fn pmul_all_views_precede_legacy_detection_and_require_real_headers() -> Result<()> {
+        use super::super::{CheckpointFormat, Exlr8Codec, identity::CheckpointIdentity};
+        let root = pmul_mc(true, |_,_| {})?;
+        assert_eq!(CheckpointFormat::detect(root.path())?, CheckpointFormat::HfIndexed);
+        for mode in ALL_VIEWS {
+            let view = CheckpointView::select(root.path(), mode)?;
+            assert_eq!(view.hybrid_codec(), Some(Exlr8Codec::Pmul1xF16K1p5));
+            assert_eq!(CheckpointFormat::detect_view(&view)?, CheckpointFormat::HfIndexed);
+            assert_eq!(view.index_name(), mode.files()[0]);
+            assert!(CheckpointIdentity::from_view(&view, Some("up1")).is_err());
+            assert!(format!("{:#}", view.pmul1x_catalog().unwrap_err()).contains("layer 1"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pmul_all_views_require_typed_width_and_reject_conflicting_generic_bits() -> Result<()> {
+        use serde_json::{Value, json};
+        for (generic, typed, valid) in [
+            (Some(json!(1.5)), Some(json!(1.5)), true),
+            (Some(json!(2)), Some(json!(1.5)), false),
+            (Some(Value::Null), Some(json!(1.5)), false),
+            (Some(json!("1.5")), Some(json!(1.5)), false),
+            (Some(json!(1.5)), None, false),
+            (None, Some(json!(2)), false),
+        ] {
+            let dir = pmul_mc(true, |cfg, _| {
+                for path in ["/quantization_config", "/text_config/quantization_config"] {
+                    if let Some(q) = cfg.pointer_mut(path) {
+                        if let Some(bits) = &generic { q["bits"] = bits.clone(); }
+                        let routed = q["routed_experts"].as_object_mut().unwrap();
+                        routed.remove("bits");
+                        if let Some(bits) = &typed { routed.insert("bits".into(), bits.clone()); }
+                    }
+                }
+            })?;
+            for mode in ALL_VIEWS {
+                assert_eq!(CheckpointView::select(dir.path(), mode).is_ok(), valid,
+                           "{mode} generic {generic:?}, routed {typed:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pmul_all_views_reject_cross_codec_incomplete_or_stale_selections() -> Result<()> {
+        let missing_feature = pmul_mc(false, |_, _| {})?;
+        let wrong = pmul_mc(true, |c, _| {
+            if let Some(q) = c.pointer_mut("/quantization_config") {
+                q["routed_experts"]["codebook"] = "mcg".into();
+            }
+            if let Some(q) = c.pointer_mut("/text_config/quantization_config") {
+                q["routed_experts"]["codebook"] = "e4m3".into();
+            }
+        })?;
+        let stale = pmul_mc(true, |_, weights| {
+            weights.insert("language_model.model.layers.1.block_sparse_moe.experts.0.w1.trellis".into(), "retired.safetensors".into());
+        })?;
+        let missing_declaration = pmul_mc(true, |c,_| {
+            c.as_object_mut().unwrap().remove("quantization_config");
+            c["text_config"].as_object_mut().unwrap().remove("quantization_config");
+        })?;
+        for dir in [&missing_feature, &wrong, &stale, &missing_declaration] {
+            assert!(super::super::CheckpointFormat::detect(dir.path()).is_err());
+            for mode in ALL_VIEWS { assert!(CheckpointView::select(dir.path(), mode).is_err(), "{mode}"); }
+        }
         Ok(())
     }
 

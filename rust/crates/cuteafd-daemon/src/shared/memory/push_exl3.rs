@@ -43,7 +43,7 @@ impl RankPlan {
             };
             // Include the source-unit seal: the public residency JSON omits it.
             let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&(r, &slice))?));
-            Ok(Placement { slice, fingerprint })
+            Ok(Placement { slice: slice.into(), fingerprint })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { residencies, layout, validation, placement })
     }
@@ -129,6 +129,9 @@ pub(crate) fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog, layers: &[u
 
 /// In-process coordinator-GPU ranks of a Spark push group.
 pub(crate) struct CoordinatorRanks {
+    /// Additional coordinator host payload and configured headroom after every
+    /// checked rank plan exists and before SparkNest grants group membership.
+    pub pmul_future_host_bytes: Option<u64>,
     pub ranks: usize,
     pub append: Box<dyn Fn(&mut Builder, Option<&OfficialV41Catalog>, &[Offer]) -> Result<()> + Send>,
 }
@@ -147,6 +150,9 @@ pub(crate) fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41C
     let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
+    if catalog.is_some_and(|catalog| catalog.pmul1x().is_some()) {
+        return super::push_pmul1x::create_group(client, Some(coordinator), ranks, checked);
+    }
     let group = client.create(ranks, checked.plan.files.clone())?;
     checked.upload(&group)?;
     Ok(group)

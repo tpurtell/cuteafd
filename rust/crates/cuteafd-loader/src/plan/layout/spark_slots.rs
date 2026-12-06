@@ -153,6 +153,9 @@ pub(crate) fn native_catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, fa
 pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &str,
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    if catalog.pmul1x().is_some() {
+        return crate::families::kimi_k3::spark::pmul_owner_bytes(extent, pmul_unit_limit(working, rank)?);
+    }
     if catalog.fp8().is_some() { return native_catalog_owner_bytes(catalog, family, working, rank, extent); }
     let geometry = catalog.routed_experts().geometry()?;
     let rows = exl3_census();
@@ -431,6 +434,15 @@ fn legacy_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 }
 }
 
+/// Largest local expert assembled from the actual rotated layer maps on this rank.
+pub(crate) fn pmul_unit_limit(working: &SparkWorkingSet, rank: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(working.selected_ranks().contains(&rank), "Kimi PMUL1x Spark rank has no hosted layers");
+    working.spark_layers.iter().try_fold(0usize, |limit, &layer| {
+        let layout = crate::plan::exlr8::residency::pmul1x::PmulRankData::layout(layer, working.spark_ranks, rank)?;
+        Ok(limit.max(layout.unit_limit()))
+    })
+}
+
 /// One owner's bytes on this rank's installed backend.
 pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, family: &str,
     rank: usize) -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes>> {
@@ -438,6 +450,7 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
     let catalog = input.expert_catalog()?;
     let geometry = catalog.routed_experts().geometry()?;
     let backend = SparkBackend::for_catalog(catalog)?;
+    let unit_limit = (backend == SparkBackend::Pmul1xF16K1p5).then(|| pmul_unit_limit(working, rank)).transpose()?;
     let groups = native_groups(input, family, working, rank)?;
     let world = working.spark_ranks;
     let artifacts = if backend.is_native_census() && catalog.nvfp4().is_none() {
@@ -461,6 +474,8 @@ pub(crate) fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkin
             (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes(&family, geometry, extent, segment_width),
+            (_, SparkBackend::Pmul1xF16K1p5) =>
+                crate::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit.context("missing PMUL1x Spark unit limit")?),
             (_, SparkBackend::Exlr8) => Ok(legacy_owner_bytes(&family, geometry, extent)),
             (_, SparkBackend::Native | SparkBackend::V41 | SparkBackend::Fp8) =>
                 Ok(legacy_owner_bytes(&family, geometry, extent)),
@@ -475,6 +490,10 @@ pub(crate) fn charge_executions(device: &mut DeviceLayout, input: &super::super:
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
     device.items.retain(|item| item.group != "execution owners" && item.group != "execution staging");
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
+    if input.expert_catalog()?.pmul1x().is_some() {
+        let limit = pmul_unit_limit(working, device.index as usize)?;
+        return charge_pmul_owners(device, executions, limit);
+    }
     if family == "kimi_k3" {
         return crate::families::kimi_k3::spark::charge(device, working.spark_ranks, executions);
     }
@@ -485,8 +504,12 @@ pub(crate) fn charge_executions(device: &mut DeviceLayout, input: &super::super:
 pub(crate) fn charge_installed_executions(device: &mut DeviceLayout, input: &super::super::PlanInput,
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions,
     options: &LayoutOptions) -> anyhow::Result<()> {
-    if family == "kimi_k3" { return charge_executions(device, input, working, family, executions); }
     let catalog = input.expert_catalog()?;
+    if catalog.pmul1x().is_some() && working.selected_ranks().contains(&(device.index as usize)) {
+        let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+        crate::families::kimi_k3::pmul::programs(path, cuteafd_ffi::pmul1x::Role::Spark)?;
+    }
+    if family == "kimi_k3" { return charge_executions(device, input, working, family, executions); }
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
@@ -503,6 +526,22 @@ pub(crate) fn charge_installed_executions(device: &mut DeviceLayout, input: &sup
         owner.scratch = owner.scratch.checked_add(scratch).context("installed wave scratch overflow")?;
         Ok(owner)
     })
+}
+
+/// Replace the legacy first-slot residual with the source-sealed Kimi execution owners.
+pub(crate) fn charge_pmul_owners(device: &mut DeviceLayout, executions: &cuteafd_core::SparkExecutions,
+    unit_limit: usize) -> anyhow::Result<()> {
+    let owners = executions.workspace_bytes(|extent| crate::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit))?
+        .context("PMUL1x Spark workspace sum overflow")?;
+    device.items.retain(|item| !matches!(item.group.as_str(), "expert waves" | "Kimi synchronous upload staging"
+        | "execution owners" | "execution staging"));
+    cuteafd_core::memory_layout::charge_spark_runtime(device).context("PMUL1x Spark runtime owner overflow")?;
+    device.items.push(Item::new(Category::Workspace, "execution owners",
+        format!("PMUL1x group and A16 arenas and I/O, {} decode + 1 prefill", executions.decode.len()),
+        owners.device_bytes, Basis::Formula));
+    device.items.push(Item::new(Category::Workspace, "execution staging",
+        "PMUL1x pinned routes and wave addresses", owners.pinned_bytes, Basis::Formula));
+    Ok(())
 }
 
 /// Record the owner sum, crediting only bytes the legacy first-slot residual
@@ -531,6 +570,29 @@ pub(crate) fn charge_owners(device: &mut DeviceLayout, executions: &cuteafd_core
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmul_rank_owners_replace_legacy_residual_and_charge_each_plane_once() -> anyhow::Result<()> {
+        let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![1, 7], spark_ranks: 5, prefill_lanes: 1 };
+        let limit = pmul_unit_limit(&working, 4)?;
+        assert_eq!(limit, 5);
+        assert!(pmul_unit_limit(&working, 5).is_err());
+        let exec = crate::families::kimi_k3::spark::pmul_executions(3, 384, 128)?;
+        let expected = exec.workspace_bytes(|extent| crate::families::kimi_k3::spark::pmul_owner_bytes(extent, limit))?.unwrap();
+        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 4, capacity_bytes: 128 << 30,
+            worker_budget_bytes: 120 << 30, kv_tokens: 0, items: vec![
+                Item::new(Category::Workspace, "expert waves", "", 1 << 20, Basis::Calibrated),
+                Item::new(Category::Staging, "Kimi synchronous upload staging", "", 4096, Basis::Calibrated),
+            ] };
+        for _ in 0..2 {
+            charge_pmul_owners(&mut device, &exec, limit)?;
+            let named = |group: &str| device.items.iter().filter(|item| item.group == group).map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(named("execution owners"), vec![expected.device_bytes]);
+            assert_eq!(named("execution staging"), vec![expected.pinned_bytes]);
+            assert!(named("expert waves").is_empty() && named("Kimi synchronous upload staging").is_empty());
+        }
+        Ok(())
+    }
 
     fn extent(capacity: u32, compiled: u32) -> cuteafd_core::OwnerExtent {
         cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill, capacity, compiled,

@@ -5,6 +5,7 @@
 //! [`cuteafd_transport::expert::SparkTopology`]: this module never
 //! re-derives executor ids or rank maps, so transport, worker shard selection
 //! and coordinator assembly cannot drift apart.
+use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Result};
 use cuteafd_loader::OfficialV41Catalog;
 use cuteafd_transport::expert::SparkWorld;
@@ -17,20 +18,36 @@ pub(crate) fn world(ranks: usize) -> Result<SparkWorld> {
 
 /// Check the checkpoint's reply formats before admitting any world.
 pub(crate) fn require_supported(catalog: &OfficialV41Catalog) -> Result<()> {
+    if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
+        ensure!(catalog.routed_experts().geometry()? == cuteafd_core::ExpertGeometry::KIMI_K3,
+            "PMUL1x-F16 Spark requires Kimi E896/K16/H3584/U24 SiTU geometry");
+        require_pmul1x_replies(cuteafd_core::spark_reply::requested())?;
+    }
     if let Some(tensors) = catalog.fp8() {
         super::experts::fp8::validate_reply_formats(tensors.format(), cuteafd_core::spark_reply::requested())?;
     }
     Ok(())
 }
 
+fn require_pmul1x_replies(formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<()> {
+    ensure!(!formats.can_compress(), "Kimi PMUL1x-F16 Spark requires compact BF16 replies for prefill and decode");
+    Ok(())
+}
+
+pub(crate) fn require_pmul1x_admission(model: &cuteafd_transport::worker_selection::ModelAdmission,
+    formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<()> {
+    require_pmul1x_replies(formats)?;
+    model.validate_pmul1x()
+}
+
 /// Every rank count in the checkpoint's Spark package range is served on the
 /// canonical wire; the registry, not a per-family list, gates native worlds.
 pub(crate) fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<()> {
-    if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
+    require_supported(catalog)?;
+    if catalog.exlr8_codec().is_some() {
         ensure!((1..=8).contains(&world.topology().world_size()), "EXLR8 requires 1..=8 ranks");
         return Ok(());
     }
-    require_supported(catalog)?;
     if catalog.exl3().is_none() && catalog.fp8().is_none() {
         let geometry = catalog.routed_experts().geometry()?;
         let family = geometry.family().unwrap_or("v41");
@@ -44,7 +61,7 @@ pub(crate) fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> R
 
 pub(crate) fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[usize]) -> Result<()> {
     require_wire(world, catalog)?;
-    if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {
+    if catalog.exlr8_codec().is_some() {
         let shape = catalog.routed_experts();
         ensure!(!layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1])
             && layers.iter().all(|&layer| layer >= shape.first_layer && layer < shape.layers),
@@ -76,6 +93,37 @@ mod tests {
     fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<()> {
         let shape = catalog.routed_experts();
         super::require_world(world, catalog, &(shape.first_layer..shape.layers).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn pmul1x_spark_refuses_cross_role_inputs_replies_and_decode_extents() -> Result<()> {
+        use cuteafd_core::{SparkEndpoint, SparkExecutions, SparkIngress, SparkReplyFormat};
+        use cuteafd_core::spark_reply::SparkReplyFormats;
+        for compressed in [SparkReplyFormat::Fp8, SparkReplyFormat::Nvfp4] {
+            for (prefill, decode) in [(Some(compressed), None), (None, Some(compressed))] {
+                assert!(require_pmul1x_replies(SparkReplyFormats { prefill, decode }).is_err());
+            }
+        }
+        let endpoint = SparkEndpoint { ring_depth: None, capacity: 4096,
+            ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
+        let model = cuteafd_transport::worker_selection::ModelAdmission::new(vec![endpoint],
+            cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 2, slot_bytes: 1 << 20, alignment: 4096 },
+            SparkExecutions::admit(&[64], 4096, 4096, 1, &[64, 4096])?)?;
+        require_pmul1x_admission(&model, SparkReplyFormats::default())?;
+        for ingress in [SparkIngress::Native, SparkIngress::Bf16, SparkIngress::Bf16Decode { rows: 64 }] {
+            let mut invalid = model.clone();
+            invalid.endpoints[0].ingress = ingress;
+            assert!(require_pmul1x_admission(&invalid, SparkReplyFormats::default()).is_err());
+        }
+        let mut invalid = model.clone();
+        invalid.endpoints[0].partial_reply_bytes = Some(4 * 3584 * 4096);
+        assert!(require_pmul1x_admission(&invalid, SparkReplyFormats::default()).is_err());
+        for (rows, compiled) in [(64, 80), (65, 80), (128, 128)] {
+            let mut invalid = model.clone();
+            invalid.executions = SparkExecutions::admit(&[rows], 4096, 4096, 1, &[compiled, 4096])?;
+            assert!(require_pmul1x_admission(&invalid, SparkReplyFormats::default()).is_err());
+        }
+        Ok(())
     }
 
     #[test]

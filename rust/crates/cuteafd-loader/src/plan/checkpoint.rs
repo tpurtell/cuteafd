@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub mod identity;
+mod routed;
+mod unique;
+pub(crate) use unique::unique_map;
+pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
 pub use mc::CoreView;
@@ -49,7 +53,10 @@ pub fn index_path(snapshot: &Path) -> Result<PathBuf> {
 
 impl CheckpointFormat {
     pub fn detect_view(view: &CheckpointView) -> Result<Self> {
-        if !view.mode().compact() && super::exlr8::recognizes(view.snapshot())? {
+        if view.hybrid_codec().is_some() {
+            return Ok(Self::HfIndexed);
+        }
+        if view.is_legacy_exlr8()? {
             return Ok(Self::Exlr8);
         }
         if view.weight_map().is_some() { return Ok(Self::HfIndexed); }
@@ -59,11 +66,7 @@ impl CheckpointFormat {
     }
 
     pub fn detect(snapshot: &Path) -> Result<Self> {
-        if super::exlr8::recognizes(snapshot)? { return Ok(Self::Exlr8); }
-        if index_path(snapshot)?.is_file() { return Ok(Self::HfIndexed); }
-        ensure!(snapshot.join("model.safetensors").is_file(),
-            "checkpoint has no recognized tensor inventory");
-        Ok(Self::HfSingle)
+        Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?)
     }
 }
 

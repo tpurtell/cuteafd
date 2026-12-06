@@ -33,13 +33,13 @@ impl RankPlan {
                 let components = unit.source.iter().map(|source| Ok((
                     source.path.strip_prefix(snapshot)?, source.offset, source.bytes)))
                     .collect::<Result<Vec<_>>>()?;
-                Ok((unit.expert, unit.unit, unit.projection, unit.bits, components,
+                Ok((unit.expert, unit.unit, unit.projection, unit.format.bits, components,
                     unit.destination))
             }).collect::<Result<Vec<_>>>()?;
             let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
                 &slice, &r.set_id, &r.manifest, r.resident_bytes, r.signs_offsets,
                 r.pointers_offset, r.bits_offset, r.compact_offsets, sources))?));
-            Ok(Placement { slice, fingerprint })
+            Ok(Placement { slice: slice.into(), fingerprint })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { residencies, layout, placement })
     }

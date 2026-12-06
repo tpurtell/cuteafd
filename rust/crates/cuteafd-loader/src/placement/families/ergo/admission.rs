@@ -1175,7 +1175,7 @@ impl<'a> ProductionInput<'a> {
             .map_or(0, |budget| budget.physical_bytes);
         let spark_budget = if spark_ranks == 0 {
             SparkBudgetInventory {
-                rank_budgets: Vec::new(),
+                load_owners: Vec::new(), rank_budgets: Vec::new(),
                 layers: working.spark_layers.clone(),
                 resident: vec![],
                 overhead: vec![],

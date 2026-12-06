@@ -47,6 +47,9 @@ pub fn spark_owner_workspace_bytes(owners: impl IntoIterator<Item = SparkOwnerWo
     })
 }
 
+/// Kimi K3 latent expert request placement version.
+pub const KIMI_K3_PLACEMENT_VERSION: u64 = 17;
+
 /// Debug response header bytes a partial reply frame may carry (no row indices).
 pub const PARTIAL_RESPONSE_HEADER_BYTES: usize = 128;
 
@@ -114,6 +117,10 @@ pub struct SparkSlice {
     pub tiers: Vec<u32>,
     pub projection_counts: Vec<[u32; 3]>,
 }
+
+#[path = "pmul1x_slice.rs"]
+mod pmul1x_slice;
+pub use pmul1x_slice::{Pmul1xCodec, Pmul1xSlice, Pmul1xWidth, RoutedSparkSlice};
 
 /// Shared runtime sample, measured on the device that owns the allocations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +233,7 @@ pub struct SparkRuntimeInventory {
 pub struct ModelAdmissionResponse {
     pub rank: u32,
     pub resident_bytes: u64,
-    pub slices: Vec<SparkSlice>,
+    pub slices: Vec<RoutedSparkSlice>,
     pub runtime: SparkRuntimeInventory,
     pub mapped_ring_bytes: u64,
     pub host_exchange_bytes: u64,

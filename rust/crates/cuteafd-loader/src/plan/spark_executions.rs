@@ -5,6 +5,7 @@
 //! supplies the selected unit and wave count, fixed at startup. The prefill
 //! owner covers that admitted unit, never an unused larger ladder shape or
 //! the sum of buffered units; waves only buffer per-unit I/O.
+use crate::plan::checkpoint::Exlr8Codec;
 use cuteafd_core::{ExecutionAdmissionError, SparkExecutions};
 
 /// Fixed prefill shape: one owner at the covering export for `unit_rows`,
@@ -44,6 +45,8 @@ pub enum SparkBackend {
     V41,
     /// Native EXLR8: one 64-row decode arena and one 4096-row prefill arena.
     Exlr8,
+    /// Uniform Kimi K1.5. Its workspace and programs are role-specific.
+    Pmul1xF16K1p5,
 }
 
 const FP8_EXPORTS: [u32; 6] = [1, 16, 80, 256, 1024, 4096];
@@ -56,13 +59,18 @@ impl SparkBackend {
     pub fn for_catalog(catalog: &crate::OfficialV41Catalog) -> anyhow::Result<Self> {
         let geometry = catalog.routed_experts().geometry()?;
         Ok(Self::for_formats(geometry,
-            catalog.format() == crate::plan::checkpoint::CheckpointFormat::Exlr8,
+            catalog.exlr8_codec(),
             catalog.fp8().is_some(), catalog.exl3().is_some()))
     }
 
-    fn for_formats(geometry: cuteafd_core::ExpertGeometry, exlr8: bool, fp8: bool, exl3: bool) -> Self {
-        if exlr8 { Self::Exlr8 }
-        else if fp8 { Self::Fp8 }
+    fn for_formats(geometry: cuteafd_core::ExpertGeometry, exlr8: Option<Exlr8Codec>, fp8: bool, exl3: bool) -> Self {
+        if let Some(codec) = exlr8 {
+            return match codec {
+                Exlr8Codec::E4m3V2 => Self::Exlr8,
+                Exlr8Codec::Pmul1xF16K1p5 => Self::Pmul1xF16K1p5,
+            };
+        }
+        if fp8 { Self::Fp8 }
         else if exl3 { Self::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry)) }
         else if geometry.same_shape(&cuteafd_core::ExpertGeometry::DEEPSEEK_V41) { Self::V41 }
         else { Self::Native }
@@ -73,6 +81,15 @@ impl SparkBackend {
         matches!(self, Self::Native | Self::V41)
     }
 
+    /// Rows in one Spark decode or verify request. The coordinator keeps its
+    /// full live-row extent and dispatches consecutive slices to this owner.
+    pub fn decode_handoff_rows(self, coordinator_rows: u32) -> u32 {
+        match self {
+            Self::Pmul1xF16K1p5 => coordinator_rows.min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32),
+            _ => coordinator_rows,
+        }
+    }
+
     /// Compiled exports this backend can load for live capacities up to 4096.
     pub fn exports(self) -> Vec<u32> {
         match self {
@@ -80,7 +97,7 @@ impl SparkBackend {
             Self::Fp8 => FP8_EXPORTS.to_vec(),
             Self::Native => NATIVE_EXPORTS.to_vec(),
             Self::V41 => cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec(),
-            Self::Exlr8 => vec![cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32, 4096],
+            Self::Exlr8 | Self::Pmul1xF16K1p5 => vec![cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32, 4096],
         }
     }
 
@@ -141,11 +158,22 @@ mod tests {
     #[test]
     fn artifact_format_precedes_v41_native_geometry() {
         let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
-        assert_eq!(SparkBackend::for_formats(geometry, false, true, false), SparkBackend::Fp8);
-        assert_eq!(SparkBackend::for_formats(geometry, false, false, true),
+        assert_eq!(SparkBackend::for_formats(geometry, None, true, false), SparkBackend::Fp8);
+        assert_eq!(SparkBackend::for_formats(geometry, None, false, true),
             SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry)));
-        assert_eq!(SparkBackend::for_formats(geometry, true, true, true), SparkBackend::Exlr8);
-        assert_eq!(SparkBackend::for_formats(geometry, false, false, false), SparkBackend::V41);
+        assert_eq!(SparkBackend::for_formats(geometry, Some(Exlr8Codec::E4m3V2), true, true), SparkBackend::Exlr8);
+        assert_eq!(SparkBackend::for_formats(geometry, None, false, false), SparkBackend::V41);
+    }
+
+    #[test]
+    fn hybrid_codec_selects_its_own_owner_and_caps_decode_handoff() {
+        let kimi = cuteafd_core::ExpertGeometry::KIMI_K3;
+        let backend = SparkBackend::for_formats(kimi, Some(Exlr8Codec::Pmul1xF16K1p5), false, true);
+        assert_eq!(backend, SparkBackend::Pmul1xF16K1p5);
+        for rows in [1, 63, 64, 65, 127, 128] {
+            assert_eq!(backend.decode_handoff_rows(rows), rows.min(64));
+            assert_eq!(SparkBackend::for_formats(kimi, None, false, true).decode_handoff_rows(rows), rows);
+        }
     }
 
     #[test]

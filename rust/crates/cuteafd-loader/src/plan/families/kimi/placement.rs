@@ -1,5 +1,7 @@
 //! Kimi physical-owner admission with checkpoint residency and shared native allocation layouts.
-use super::Model;
+use super::{Model, RoutedWeights};
+use crate::families::kimi_k3::pmul;
+use cuteafd_ffi::pmul1x::Role;
 use anyhow::Context;
 use crate::families::kimi_k3::{allocation, core};
 use crate::placement::families::kimi::{self, ExpertProfile, FixedOwner, KimiRecipe, SparkOwner, tp2_arenas, whole_arenas};
@@ -60,6 +62,12 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             "Place every shard's header locally (nest replicate) or plan from a complete snapshot.");
         return memory;
     }
+    let Some(routed_codec) = model.routed else {
+        report.refuse_placement("Kimi checkpoint lacks routed expert storage evidence".into(),
+            "Provide the routed expert index and headers for the selected core view.");
+        return memory;
+    };
+    let pmul = routed_codec == RoutedWeights::Pmul1xF16K1p5;
     let experts = *model.bytes.get(&Component::RoutedExpert).unwrap_or(&0);
     let routed_layers = cfg.dense.iter().filter(|d| !**d).count() as u64;
     let layer_bytes = experts / routed_layers;
@@ -122,6 +130,20 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     }
     let path = opts.workspace_manifest.as_deref().unwrap_or_else(||
         std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let pmul_programs = if pmul {
+        let checked = (|| -> anyhow::Result<_> {
+            super::pmul_source(input.checkpoint().view.as_ref().context("PMUL1x selected view")?, opts.spark_reply_formats)?;
+            Ok((pmul::programs(path, Role::Rtx)?, pmul::programs(path, Role::Spark)?))
+        })();
+        match checked {
+            Ok(programs) => Some(programs),
+            Err(error) => {
+                report.refuse_placement(format!("Kimi PMUL1x role admission refused: {error:#}"),
+                    "Supply the matching native union program inventories for the selected roles.");
+                return memory;
+            }
+        }
+    } else { None };
     // Header-only diagnostics remain available without installed artifacts. An
     // explicit package or a serving image must supply a complete allocation ledger.
     let manifest = if path.is_file() {
@@ -208,6 +230,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     }
     let mut baseline = vec![Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }; gpus];
     let mut tp2_workspace = [0; 2];
+    let mut pmul_rtx = None;
     let mut shaped = Vec::new();
     if let Some(manifest) = &manifest {
         let extra = (|| -> anyhow::Result<_> {
@@ -277,8 +300,19 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                     lane: 0, layout: lane.clone(), extra_requests: Vec::new() }));
             }
             if opts.onboard != Some(OnboardSetting::Layers(0)) {
-                let package = allocation::expert_package_for_ranks_codebook(path, gpus, model.expert_codebook)?;
-                tp2_workspace = [allocation::expert_workspace_for_ranks_with(&package, unit, gpus, |path| input.manifest(path))?; 2];
+                let bytes = match routed_codec {
+                    RoutedWeights::Pmul1xF16K1p5 => {
+                        let layout = crate::plan::exlr8::residency::pmul1x::PmulRankData::layout(1, gpus, 0)?;
+                        let buffers = pmul::RtxBuffers::new(layout.unit_limit(), unit, decode_rows)?;
+                        pmul_rtx = Some(buffers);
+                        u64::try_from(buffers.bytes()?)?
+                    }
+                    RoutedWeights::Exl3(codebook) => {
+                        let package = allocation::expert_package_for_ranks_codebook(path, gpus, codebook)?;
+                        allocation::expert_workspace_for_ranks_with(&package, unit, gpus, |path| input.manifest(path))?
+                    }
+                };
+                tp2_workspace = [bytes; 2];
             }
             Ok(demands)
         })();
@@ -287,7 +321,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 fixed.extend(demands);
             },
             Err(error) => { report.refuse_placement(format!("Kimi package admission refused: {error:#}"),
-                "Supply complete matching native and EXL3 workspace manifests."); return memory; }
+                "Supply the installed program and workspace manifests for the selected expert format."); return memory; }
         }
         memory.notes[0] = "Kimi shared runtime allocation ledger; the bounded graph reserve is charged once as a configured per-device arena".into();
     } else if model.core.has_split_core() {
@@ -304,9 +338,18 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         let endpoints = [cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit as u32,
             ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }];
         let budget = opts.spark_capacities(ranks).into_iter().max().unwrap_or(0);
-        let mut spark = SparkBudgetInventory::exl3(&catalog, &working, &endpoints,
-            cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-                slot_bytes: rings.slot_bytes, alignment: rings.alignment }, budget,
+        let rings = cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
+            slot_bytes: rings.slot_bytes, alignment: rings.alignment };
+        if let Some((_, programs)) = &pmul_programs {
+            let mut spark = pmul::spark_budget(catalog, programs, &working, &endpoints, rings, budget,
+                admitted.unit_rows, admitted.waves, decode_rows as u64)?;
+            spark.rank_budgets = opts.spark_capacities(ranks);
+            let costs = pmul::rtx_costs(catalog, cfg.layers, gpus)?.into_iter().map(|pair| {
+                [pair[0], pair.get(1).copied().unwrap_or_default()]
+            }).collect();
+            return Ok((spark, costs));
+        }
+        let mut spark = SparkBudgetInventory::exl3(catalog, &working, &endpoints, rings, budget,
             crate::families::kimi_k3::spark::reserve_bytes_for_rows(ranks, admitted.waves, admitted.unit_rows, decode_rows as u64)?)?;
         spark.rank_budgets = opts.spark_capacities(ranks);
         let manifest = catalog.exl3().ok_or_else(|| anyhow::anyhow!("Kimi TP2 requires EXL3 headers"))?;
@@ -321,7 +364,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let (spark_budget, costs) = match inventory {
         Ok(value) => value,
         Err(error) => {
-            report.refuse_placement(format!("Kimi header inventory refused: {error:#}"), "Provide complete native EXL3 headers.");
+            report.refuse_placement(format!("Kimi header inventory refused: {error:#}"), "Provide complete checkpoint headers for the selected routed expert format.");
             return memory;
         }
     };
@@ -496,7 +539,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let arenas = match arenas {
         Ok(value) => value,
         Err(error) => { report.refuse_placement(format!("Kimi expert arena inventory refused: {error}"),
-            "Check the routed EXL3 arena costs."); return memory; }
+            "Check the routed expert arena costs."); return memory; }
     };
     let mut spark = Vec::new();
     let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
@@ -509,7 +552,12 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         };
         for &count in &counts {
             let active = count < spark_budget.layers.len();
-            spark.push(SparkOwner { count, rank,
+            let load = match spark_budget.load_at(rank, count) {
+                Ok(load) => load,
+                Err(error) => { report.refuse_placement(format!("Kimi Spark source census: {error:#}"),
+                    "Supply the selected rank source inventory."); return memory; }
+            };
+            spark.push(SparkOwner { load, count, rank,
                 experts: spark_budget.resident[rank][count..].iter().sum(),
                 runtime: if active { runtime } else { 0 },
                 overhead: if active { owners } else { 0 } });
@@ -573,8 +621,15 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Err(error) => { report.refuse_placement(format!("Kimi transport owners refused: {error}"),
             "Supply supported Spark endpoint geometry."); return memory; }
     };
+    let pmul_host = if pmul {
+        match input.expert_catalog().and_then(|catalog| pmul::coordinator_host(catalog, gpus, &spark_budget.layers)) {
+            Ok(owners) => owners,
+            Err(error) => { report.refuse_placement(format!("PMUL1x coordinator upload census: {error:#}"),
+                "Supply the selected header and host source inventory."); return memory; }
+        }
+    } else { Vec::new() };
     let mut recipe = KimiRecipe {
-        pool,
+        pmul_host, pmul_rtx, pool,
         vision: None,
         expert_usage: kimi::usage_geometry(cfg, opts.expert_usage),
         context, gpus, placement: attention, attention: modes,
@@ -695,7 +750,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 *items = selection.solved.items(crate::placement::planner::Location {
                     device: crate::placement::planner::Device::Spark(rank as u8),
                     domain: crate::placement::planner::Domain::Managed }).unwrap_or_default().into_iter()
-                    .filter(|item| item.group.starts_with("vision ")).collect();
+                    .filter(|item| item.group.starts_with("vision ") || item.group == "PMUL1x retained rank and program identity").collect();
             }
             let served = selection.solved.request.context.served(selection.solved.pool_tokens);
             memory.notes.retain(|note| !note.starts_with("Kimi API max context:"));
@@ -742,19 +797,37 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         }
     };
     // Sparks: resident slices of the routed layers left on them, plus the
-    // shared runtime residual, latent-width (3584) I/O and EXL3 workspace.
+    // shared runtime residual, latent-width (3584) I/O and selected expert workspace.
     let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: spark_budget.layers[onboarded..].to_vec(), spark_ranks: ranks, prefill_lanes: LANES };
+    if let Some((rtx, spark)) = &pmul_programs {
+        // Startup warms coordinator code before solving onboarding. Workers
+        // bind the segments pair only for buffered prefill.
+        if opts.onboard != Some(OnboardSetting::Layers(0)) {
+            report.pmul_artifact_bytes.insert(rtx.role().name(), rtx.artifact_bytes(false));
+        }
+        if !working.spark_layers.is_empty() {
+            report.pmul_artifact_bytes.insert(spark.role().name(), spark.artifact_bytes(admitted.waves > 1));
+        }
+    }
     let rings = crate::plan::layout::spark_ring_geometry(LANES as usize);
     for rank in 0..ranks {
         let resident = spark_budget.resident[rank][onboarded..].iter().sum::<u64>();
         let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: opts.spark_capacity(rank), worker_budget_bytes: opts.spark_capacity(rank),
-            kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed experts (balanced H128, replicated 3584 rotations)",
+            kv_tokens: 0, items: vec![Item::new(Category::Experts, if pmul { "PMUL1x packed rank weights, signs, scales and static descriptors" }
+                else { "routed experts (balanced H128, replicated 3584 rotations)" },
                 model.expert_formats.join("+"), resident, Basis::Exact)] };
         if let Err(error) = crate::plan::layout::charge_spark_io(&mut device, &working, cuteafd_core::ExpertGeometry::KIMI_K3,
             unit as u32, false, rings, 0) {
             report.refuse_placement(format!("Kimi K3 Spark rank {rank} I/O: {error}"), "Fix the Spark ring geometry.");
         }
-        if let Err(error) = kimi_owners(&mut device, &working, admitted.unit_rows, admitted.waves, decode_rows as u64) {
+        let owners = if pmul && !working.spark_layers.is_empty() {
+            (|| -> anyhow::Result<()> {
+                let exec = crate::families::kimi_k3::spark::pmul_executions(admitted.waves, admitted.unit_rows, decode_rows as u64)?;
+                let limit = crate::plan::layout::spark_slots::pmul_unit_limit(&working, rank)?;
+                crate::plan::layout::spark_slots::charge_pmul_owners(&mut device, &exec, limit)
+            })()
+        } else { kimi_owners(&mut device, &working, admitted.unit_rows, admitted.waves, decode_rows as u64) };
+        if let Err(error) = owners {
             report.refuse_placement(format!("Kimi Spark execution owners: {error:#}"), "Use a supported wave count.");
         }
         device.items.extend(vision_items[rank].clone());
@@ -778,6 +851,7 @@ mod program_tests {
             serde_json::json!({"name":"kimik31_index_producer_m64", "scratch_bytes_at_capacity":{"scratch":32}}),
             serde_json::json!({"name":"kimik31_sparse_mla_h96_m64", "scratch_bytes_at_capacity":{"scratch":64}}),
             serde_json::json!({"name":"glmf_index_topk_decode_m64", "scratch_bytes_at_capacity":{"scratch":256}}),
+            serde_json::json!({"name":"kimi_pmul1x_k1p5_coordinator_decode_a16"}),
         ];
         // Populate the exact unprefixed split programs for 1x/2x at 64 rows so manifest validation succeeds.
         let mut split_seed = std::collections::BTreeSet::new();
@@ -811,7 +885,7 @@ mod program_tests {
                     assert_eq!(programs.names.iter().any(|name| name == "kda_fused_h96_m64"), gpus == 1);
                     assert_eq!(programs.names.iter().any(|name| name == &format!("kda_core_h{}_m64", 96 / gpus)),
                         has_split_core);
-                    assert!(!programs.names.iter().any(|name| name.starts_with("glmf_")));
+                    assert!(!programs.names.iter().any(|name| name.starts_with("glmf_") || name.starts_with("kimi_pmul1x_")));
                     assert_eq!(programs.names.len(), 1 + usize::from(dsa) * 2 + expected_split);
                 }
             }

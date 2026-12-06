@@ -16,6 +16,7 @@ use super::format::{
 };
 
 pub mod residency;
+pub mod pmul1x;
 pub mod dense;
 pub mod native;
 pub(crate) mod workspace;

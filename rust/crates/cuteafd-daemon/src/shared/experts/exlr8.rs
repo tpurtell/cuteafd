@@ -195,77 +195,8 @@ impl<'a> Exlr8Weights<'a> {
             return Ok(Self { buffer: arena.buffer, _arena: ArenaOwner::Mount { _allocation: arena },
                 layout, budget });
         }
-        let per_bank = layout.staging_bytes.max(16);
-        let mut hosts = (0..BANKS).map(|_| (0..EXPERT_READ_LANES)
-            .map(|_| HostAllocation::new(library, per_bank, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Staging, "experts/load/exlr8")))
-            .collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
-        // Declared after the banks so every exit drains before releasing pinned memory.
-        let streams = (0..BANKS).map(|_| Ok(LoadStream {
-            library, raw: library.cuda_stream_create()?,
-        })).collect::<Result<Vec<_>>>()?;
         let started = std::time::Instant::now();
-        let mut uploaded_blocks = std::collections::BTreeSet::new();
-        for (batch, first) in (0..layout.loads.len())
-            .step_by(EXPERT_READ_LANES)
-            .enumerate()
-        {
-            let bank = batch % BANKS;
-            let count = (layout.loads.len() - first).min(EXPERT_READ_LANES);
-            // SAFETY: the bank's previous uploads use this owned stream.
-            unsafe {
-                library.cuda_stream_synchronize(streams[bank].raw)?;
-            }
-            std::thread::scope(|scope| -> Result<()> {
-                let readers = hosts[bank]
-                    .iter_mut()
-                    .take(count)
-                    .zip(&layout.loads[first..first + count])
-                    .map(|(host, unit)| {
-                        let bytes = &mut host.bytes_mut()[..unit.staging_bytes()];
-                        scope.spawn(move || unit.read(bytes))
-                    })
-                    .collect::<Vec<_>>();
-                for reader in readers {
-                    reader
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("EXLR8 reader panicked"))??;
-                }
-                Ok(())
-            })?;
-            for (host, unit) in hosts[bank].iter().zip(&layout.loads[first..first + count]) {
-                let mut offset = 0;
-                for (component, (source, &destination)) in
-                    unit.source.iter().zip(&unit.destination).enumerate()
-                {
-                    // Deduplicated blocks must have one writer across streams.
-                    if component == 2 && !uploaded_blocks.insert(destination) {
-                        offset += source.bytes;
-                        continue;
-                    }
-                    // SAFETY: the pinned bank has unit.staging_bytes bytes; it
-                    // is untouched until its stream is synchronized above.
-                    let input = CuteafdHostBuffer {
-                        ptr: unsafe { host.buffer.ptr.cast::<u8>().add(offset).cast() },
-                        bytes: source.bytes,
-                        ..host.buffer
-                    };
-                    // SAFETY: checked destination extent and pinned lifetime.
-                    unsafe {
-                        library.copy_host_buffer_h2d_async(
-                            view(arena.buffer, destination, source.bytes)?,
-                            input,
-                            source.bytes,
-                            streams[bank].raw,
-                        )?;
-                    }
-                    offset += source.bytes;
-                }
-            }
-        }
-        for stream in &streams {
-            // SAFETY: these owned streams retain the arena and pinned banks.
-            unsafe { library.cuda_stream_synchronize(stream.raw)? };
-        }
+        upload_units(library, arena.buffer, &layout.loads, layout.staging_bytes)?;
         tracing::info!(layer = layout.layer, rank = layout.rank, world = layout.world,
             manifest = %layout.manifest, payload_bytes = layout.payload_bytes,
             resident_bytes = layout.resident_bytes, seconds = started.elapsed().as_secs_f64(),
@@ -277,6 +208,83 @@ impl<'a> Exlr8Weights<'a> {
             budget,
         })
     }
+}
+
+/// Both routed codecs stage one checked unit in each bank lane. The unit type
+/// authenticates the bytes before the bank is enqueued to its nonblocking stream.
+pub(super) fn upload_units<F: cuteafd_loader::plan::exlr8::residency::UnitFormat + Sync>(library: &NativeLibrary, buffer: CuteafdDeviceBuffer,
+    units: &[cuteafd_loader::plan::exlr8::residency::Unit<F>], staging_bytes: usize) -> Result<()> {
+    let per_bank = staging_bytes.max(16);
+    let mut hosts = (0..BANKS).map(|_| (0..EXPERT_READ_LANES)
+        .map(|_| HostAllocation::new(library, per_bank, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Staging, "experts/load/exlr8")))
+        .collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
+    // Declared after the banks so every exit drains before releasing pinned memory.
+    let streams = (0..BANKS).map(|_| Ok(LoadStream {
+        library, raw: library.cuda_stream_create()?,
+    })).collect::<Result<Vec<_>>>()?;
+    let mut uploaded_blocks = std::collections::BTreeSet::new();
+    for (batch, first) in (0..units.len())
+        .step_by(EXPERT_READ_LANES)
+        .enumerate()
+    {
+        let bank = batch % BANKS;
+        let count = (units.len() - first).min(EXPERT_READ_LANES);
+        // SAFETY: the bank's previous uploads use this owned stream.
+        unsafe {
+            library.cuda_stream_synchronize(streams[bank].raw)?;
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let readers = hosts[bank]
+                .iter_mut()
+                .take(count)
+                .zip(&units[first..first + count])
+                .map(|(host, unit)| {
+                    let bytes = &mut host.bytes_mut()[..unit.staging_bytes()];
+                    scope.spawn(move || unit.read(bytes))
+                })
+                .collect::<Vec<_>>();
+            for reader in readers {
+                reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("EXLR8 reader panicked"))??;
+            }
+            Ok(())
+        })?;
+        for (host, unit) in hosts[bank].iter().zip(&units[first..first + count]) {
+            let mut offset = 0;
+            for (component, (source, &destination)) in
+                unit.source.iter().zip(&unit.destination).enumerate()
+            {
+                // Deduplicated blocks must have one writer across streams.
+                if component == 2 && !unit.format.block_writer().unwrap_or_else(|| uploaded_blocks.insert(destination)) {
+                    offset += source.bytes;
+                    continue;
+                }
+                // SAFETY: the pinned bank has unit.staging_bytes bytes; it
+                // is untouched until its stream is synchronized above.
+                let input = CuteafdHostBuffer {
+                    ptr: unsafe { host.buffer.ptr.cast::<u8>().add(offset).cast() },
+                    bytes: source.bytes,
+                    ..host.buffer
+                };
+                // SAFETY: checked destination extent and pinned lifetime.
+                unsafe {
+                    library.copy_host_buffer_h2d_async(
+                        view(buffer, destination, source.bytes)?,
+                        input,
+                        source.bytes,
+                        streams[bank].raw,
+                    )?;
+                }
+                offset += source.bytes;
+            }
+        }
+    }
+    for stream in &streams {
+        // SAFETY: these owned streams retain the arena and pinned banks.
+        unsafe { library.cuda_stream_synchronize(stream.raw)? };
+    }
+    Ok(())
 }
 
 #[cfg(test)]

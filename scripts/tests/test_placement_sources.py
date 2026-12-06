@@ -269,7 +269,7 @@ def _publisher():
 
 def _source_publication(publisher, path, fingerprint):
     (path / 'share').mkdir(parents=True)
-    (path / 'share/PROGRAMS.json').write_text('{"programs": [1]}')
+    (path / 'share/PROGRAMS.json').write_text('{"schema": 1, "programs": []}')
     (path / 'CHANGES.json').write_text('{"leaks": []}')
     files = {'share/PROGRAMS.json': publisher.compare.sha((path / 'share/PROGRAMS.json').read_bytes())}
     lock = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())
@@ -305,3 +305,24 @@ def test_reattest_copies_compiled_bytes_and_records_the_checkouts_selection_tier
         with pytest.raises(ValueError, match='compiled tier differs|differs from its INPUTS|land-pr'):
             publisher.reattest(target, other)
         assert not (target / 'INPUTS.json').exists()
+
+
+def test_placement_worker_large_selection_survives_exec_and_cache_keys(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    publisher = _publisher()
+    labels = [f"geometry_{row:05d}_retained_native_program" for row in range(5000)]
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", "off")
+    command = publisher.worker_command({"output": str(tmp_path), "selected_objects": labels}, tmp_path)
+    assert max(map(len, command)) < 4096
+    request = Path(command[-1])
+    assert len(request.read_bytes()) > 131072
+    observed = []
+    monkeypatch.setattr(publisher.compare, "worker", observed.append)
+    monkeypatch.setattr(sys, "argv", command[1:])
+    publisher.main()
+    assert observed == [{"output": str(tmp_path), "selected_objects": labels}]
+    request.write_bytes(b"{}")
+    refused = subprocess.run(command, capture_output=True, text=True)
+    assert refused.returncode and "checksum mismatch" in refused.stderr

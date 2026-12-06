@@ -38,6 +38,20 @@ image requires the complete target, drafter and expert programs in the
 multi-family inventory. The example configs inherit the checkout's release
 image pair rather than pinning an older qualification image.
 
+To build the Kimi PMUL1x K1.5 native table, set `CUTEAFD_PMUL_AOT_ROOT` to a
+directory containing `sm120/` and `sm121/` from the pinned fork's
+`scripts/export_kimi_pmul_k1p5_aot.py --arch 120|121 --output DIR`.
+Produce the SM120 objects in the x86-64 development image and SM121 objects
+in the aarch64 Spark development image with `CUDA_VISIBLE_DEVICES=""`.
+Each directory carries the exporter's `manifest.json`, C headers and objects.
+A role-only WIP needs the directory for the role it builds.
+
+Kimi PMUL1x K1.5 packaging uses the SM121 worker's exported `PROGRAMS.json`.
+Both-role WIP and release builds obtain it from their worker build. For a
+standalone coordinator or placement export, set `CUTEAFD_PMUL_SPARK_PROGRAMS`
+to the worker manifest at the same native source pin. The coordinator and
+placement kit install its exact bytes beside their primary as `PROGRAMS.spark.json`.
+
 ## Benchmark panel configuration
 
 Before any timed profile or sweep, the server runs one untimed, authenticated

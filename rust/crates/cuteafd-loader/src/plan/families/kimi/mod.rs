@@ -31,6 +31,32 @@ const GIB: u64 = 1 << 30;
 /// the K2/K3 tier set, TP6 width 512.
 pub const PACKAGE: &str = "kimik3:exl3-k23";
 
+/// The external MC core view is independent of the routed projection codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedWeights {
+    Exl3(crate::Exl3Codebook),
+    Pmul1xF16K1p5,
+}
+
+impl RoutedWeights {
+    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Option<Self>> {
+        use crate::plan::checkpoint::Exlr8Codec;
+        if checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()) == Some(Exlr8Codec::Pmul1xF16K1p5) {
+            return Ok(Some(Self::Pmul1xF16K1p5));
+        }
+        Ok(classify_routed_codebook(checkpoint)?.map(Self::Exl3))
+    }
+}
+
+/// Validate the native source and Spark reply contract before admitting a runtime role.
+pub fn pmul_source(view: &crate::plan::checkpoint::CheckpointView, replies: cuteafd_core::spark_reply::SparkReplyFormats)
+    -> Result<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
+    ensure!(!replies.can_compress(), "Kimi PMUL1x supports compact BF16 Spark replies");
+    view.pmul1x_catalog()
+}
+
+pub(crate) const PMUL_FORMAT: &str = "exlr8-v4/k1p5/pmul1x-f16";
+
 /// Coordinator streams live at the load peak, per GPU: the retained exchange
 /// stream (`startup.rs:292`) and lane compute stream (`startup.rs:304`), the
 /// shared push copy set (`shared/memory/push_consumer.rs:99`, `COPY_STREAMS`),
@@ -60,7 +86,7 @@ pub(super) struct Model {
     complete: bool,
     /// Routed formats observed (`exl3-k2`, ...).
     expert_formats: Vec<String>,
-    pub(super) expert_codebook: crate::formats::exl3_storage::Exl3Codebook,
+    routed: Option<RoutedWeights>,
     /// Coordinator text bytes by TP2 residency (embedding, head and MLA excluded).
     coordinator: Residency,
     /// One canonical latent/router frontend, alternating by routed ordinal.
@@ -166,7 +192,7 @@ impl Model {
         let spec = spec(&cfg, checkpoint);
         let mla = vec![Residency::default(); cfg.layers];
         let mut model = Self { vision_shapes, cfg, spec, tensors, bytes: BTreeMap::new(), complete: true, expert_formats: Vec::new(),
-            expert_codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg,
+            routed: RoutedWeights::from_checkpoint(checkpoint)?,
             coordinator: Residency::default(), frontends: [0; 2], mla,
             core: crate::families::kimi_k3::core::CoreInventory::default() };
         model.core = crate::families::kimi_k3::core::CoreInventory::from_checkpoint(&model.cfg, checkpoint,
@@ -228,8 +254,8 @@ impl Model {
                 formats.insert(format!("exl3-k{bits}"));
             }
         }
-        if let Some(codebook) = classify_routed_codebook(checkpoint)? {
-            model.expert_codebook = codebook;
+        if model.routed == Some(RoutedWeights::Pmul1xF16K1p5) {
+            formats.insert(PMUL_FORMAT.into());
         }
         model.expert_formats = formats.into_iter().collect();
         Ok(model)
@@ -253,9 +279,11 @@ pub fn classify_routed_codebook(checkpoint: &Checkpoint) -> Result<Option<crate:
 }
 
 pub fn routed_exl3_codebook(checkpoint: &Checkpoint) -> Result<crate::formats::exl3_storage::Exl3Codebook> {
-    use anyhow::Context;
-    classify_routed_codebook(checkpoint)?
-        .context("Kimi K3 checkpoint has no routed EXL3 expert projections")
+    match RoutedWeights::from_checkpoint(checkpoint)? {
+        Some(RoutedWeights::Exl3(codebook)) => Ok(codebook),
+        Some(RoutedWeights::Pmul1xF16K1p5) => anyhow::bail!("selected routed experts are PMUL1x-F16 K1.5"),
+        None => anyhow::bail!("Kimi K3 checkpoint has no routed EXL3 expert projections"),
+    }
 }
 
 fn spec(cfg: &KimiK3Config, checkpoint: &Checkpoint) -> ModelSpec {
@@ -344,6 +372,9 @@ impl Family for KimiK3 {
         if rest.starts_with("output_attn_res_") { return Some(TensorRole::new(Component::ResidualMix)); }
         let (layer, rest) = indexed(rest, "layers.")?;
         if layer >= spec.layers.len() { return None; }
+        if rest.starts_with("block_sparse_moe.experts.exlr8.") {
+            return Some(TensorRole::layer(Component::RoutedExpert, layer));
+        }
         if let Some(expert) = rest.strip_prefix("block_sparse_moe.experts.")
             .and_then(|r| r.split_once('.')).and_then(|(e, _)| e.parse().ok()) {
             return Some(TensorRole::expert(Component::RoutedExpert, layer, expert));
@@ -412,9 +443,9 @@ impl FamilyModel for Model {
         }
         if role.component == Component::RoutedExpert && matches!(operand.exl3_routed(), Some((2, _))) {
             let (_, codebook) = operand.exl3_routed().unwrap();
-            if codebook != self.expert_codebook {
-                return Err(format!("{stem}: Kimi routed EXL3 codebook {} differs from {}",
-                    codebook.marker(), self.expert_codebook.marker()));
+            if self.routed != Some(RoutedWeights::Exl3(codebook)) {
+                return Err(format!("{stem}: Kimi routed EXL3 codebook {} conflicts with selected {:?}",
+                    codebook.marker(), self.routed));
             }
             let expected = match stem.rsplit_once('.').map(|(_, name)| name) {
                 Some("w1" | "w3") => [self.cfg.moe_intermediate, self.cfg.latent],
@@ -440,7 +471,7 @@ impl FamilyModel for Model {
     }
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
         operand.exl3_routed()
-            .filter(|&(bits, codebook)| bits == 2 && codebook == self.expert_codebook)
+            .filter(|&(bits, codebook)| bits == 2 && self.routed == Some(RoutedWeights::Exl3(codebook)))
             .map(|(_, codebook)| {
                 let package = format!("{PACKAGE}{}", codebook.package_suffix());
                 ExpertContract {

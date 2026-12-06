@@ -92,6 +92,7 @@ pub struct Arena {
 /// One Spark rank's retained work at one admitted onboard count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SparkOwner {
+    pub load: crate::placement::SparkLoadOwners,
     pub count: usize,
     pub rank: usize,
     pub experts: u64,
@@ -271,6 +272,8 @@ pub fn draft_head_replica(core: &crate::families::kimi_k3::core::CoreInventory,
 /// attention modes, retention, expert inventory and the transient load peaks.
 #[derive(Debug, Clone)]
 pub struct KimiRecipe {
+    pub pmul_host: Vec<crate::placement::SparkLoadOwners>,
+    pub pmul_rtx: Option<crate::families::kimi_k3::pmul::RtxBuffers>,
     pub pool: crate::placement::PoolPolicy,
     pub vision: Option<crate::placement::still_encoder::StillEncoder>,
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
@@ -855,8 +858,27 @@ impl Recipe for KimiRecipe {
             for rank in 0..self.gpus {
                 let peak = arena.peak[rank];
                 if peak == 0 { continue; }
+                let mut weight_arena = arena.resident[rank];
+                if let Some(buffers) = self.pmul_rtx {
+                    for lane in 0..self.lanes {
+                        for (name, bytes) in buffers.owners() {
+                            let bytes = u64::try_from(bytes).map_err(|_| Refusal::Overflow("PMUL1x workspace owner"))?;
+                            weight_arena = weight_arena.checked_sub(bytes)
+                                .ok_or_else(|| invalid("PMUL1x workspace exceeds expert owner"))?;
+                            let owner = Allocation::buffer(format!("experts.{}.rank{rank}.lane{lane}.{name}", arena.count),
+                                Location::coordinator(rank as u8), bytes, Lifetime::RESIDENT,
+                                Category::Workspace, format!("Kimi PMUL1x lane {lane} {name}"));
+                            let mut component = Component::allocation(owner, ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages);
+                            component.activation = Activation::choice(choice.variable, choice.option);
+                            contract.components.push(component);
+                        }
+                    }
+                    if weight_arena != arena.weights[rank] {
+                        return Err(invalid("PMUL1x packed weight arena differs from selected rank images"));
+                    }
+                }
                 let owner = Allocation::buffer(format!("experts.{}.{rank}", arena.count),
-                    Location::coordinator(rank as u8), arena.resident[rank], Lifetime::RESIDENT,
+                    Location::coordinator(rank as u8), weight_arena, Lifetime::RESIDENT,
                     Category::Experts, group.clone());
                 if arena.weights[rank] > 0 {
                     if arena.weights[rank] > peak {
@@ -869,7 +891,7 @@ impl Recipe for KimiRecipe {
                     contract.components.push(weights);
                 }
                 let mut component = Component::allocation(owner,
-                    ByteCurve::fixed(arena.resident[rank], self.maximum_pages), false, self.maximum_pages);
+                    ByteCurve::fixed(weight_arena, self.maximum_pages), false, self.maximum_pages);
                 component.activation = Activation::choice(choice.variable, choice.option);
                 contract.components.push(component);
                 let staging = peak.checked_sub(arena.resident[rank]).ok_or_else(|| invalid("expert peak below resident"))?;
@@ -883,18 +905,43 @@ impl Recipe for KimiRecipe {
                 }
             }
         }
+        if !self.pmul_host.is_empty() {
+            let profile = self.experts.as_ref().ok_or_else(|| invalid("PMUL1x host costs require an onboard profile"))?;
+            for &count in &profile.counts {
+                let choice = option(count)?;
+                let load = self.pmul_host.get(count).ok_or_else(|| invalid("missing PMUL1x host prefix"))?;
+                for (kind, group, bytes, lifetime) in [
+                    ("load", load.source, load.load_peak, Lifetime { first: Phase::Load, last: Phase::Load }),
+                    ("ready", "PMUL1x coordinator resident program identities", load.metadata,
+                        Lifetime { first: Phase::DraftLoad, last: Phase::Growth }),
+                ] {
+                    if bytes == 0 { continue; }
+                    let owner = Allocation::buffer(format!("kimi.pmul1x.host.{kind}.{count}"), Location::HOST,
+                        bytes, lifetime, Category::Staging, group);
+                    let mut component = Component::allocation(owner, ByteCurve::fixed(bytes,self.maximum_pages), false,self.maximum_pages);
+                    component.activation = Activation::choice(choice.variable, choice.option);
+                    contract.components.push(component);
+                }
+            }
+        }
         for spark in &self.spark {
             let activation = if self.experts.is_none() && spark.count == 0 { Activation::always() }
                 else { let choice = option(spark.count)?; Activation::choice(choice.variable, choice.option) };
-            for (owner_kind, group, bytes, category) in [
-                ("experts", "routed experts (balanced H128, replicated 3584 rotations)", spark.experts, Category::Experts),
-                ("overhead", "Spark rank I/O and execution owners", spark.overhead, Category::Workspace),
-                ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), spark.runtime, Category::Runtime),
+            let expert_group = if spark.load.source.is_empty() { "routed experts (balanced H128, replicated 3584 rotations)" }
+                else { "PMUL1x packed rank weights, signs, scales and static descriptors" };
+            let worker_serve = if spark.load.source.is_empty() { Lifetime::RESIDENT }
+                else { Lifetime { first: Phase::Warmup, last: Phase::Growth } };
+            for (owner_kind, group, bytes, category, lifetime) in [
+                ("experts", expert_group, spark.experts, Category::Experts, Lifetime::RESIDENT),
+                ("overhead", "Spark rank I/O and execution owners", spark.overhead, Category::Workspace, worker_serve),
+                ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), spark.runtime, Category::Runtime, Lifetime::RESIDENT),
+                ("metadata", "PMUL1x retained rank and program identity", spark.load.metadata, Category::Runtime, worker_serve),
+                ("upload", spark.load.source, spark.load.load_peak, Category::Staging, Lifetime { first: Phase::Load, last: Phase::Load }),
             ] {
                 if bytes == 0 { continue; }
                 let owner = Allocation::buffer(format!("spark.{}.{owner_kind}.{}", spark.rank, spark.count),
                     Location { device: Device::Spark(spark.rank as u8), domain: Domain::Managed },
-                    bytes, Lifetime::RESIDENT, category, group);
+                    bytes, lifetime, category, group);
                 let mut component = Component::allocation(owner,
                     ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages);
                 component.activation = activation.clone();
@@ -1214,7 +1261,7 @@ mod tests {
     }
 
     pub(super) fn recipe() -> KimiRecipe {
-        let mut recipe = KimiRecipe {
+        let mut recipe = KimiRecipe { pmul_host: Vec::new(), pmul_rtx: None,
             pool: crate::placement::prepare_pool(crate::plan::testing::pool_facts(&[96 << 30], 256, None, 64, &[128])).unwrap(),
             vision: None,
             expert_usage: None,
@@ -1669,8 +1716,8 @@ mod tests {
             counts: vec![0, 1, 2], rank_sets: vec![vec![0]] });
         recipe.arenas.push(Arena { count: 2, peak: vec![2000], resident: vec![2000], weights: vec![1800] });
         recipe.spark = vec![
-            SparkOwner { count: 0, rank: 0, experts: 200, overhead: 0, runtime: 0 },
-            SparkOwner { count: 1, rank: 0, experts: 100, overhead: 0, runtime: 0 },
+            SparkOwner { load: Default::default(), count: 0, rank: 0, experts: 200, overhead: 0, runtime: 0 },
+            SparkOwner { load: Default::default(), count: 1, rank: 0, experts: 100, overhead: 0, runtime: 0 },
         ];
         toy_weight_owners(&mut recipe);
         let budgets = budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[150]).unwrap();

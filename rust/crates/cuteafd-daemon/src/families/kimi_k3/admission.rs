@@ -96,6 +96,7 @@ pub(crate) struct Inputs<'a, const RANKS: usize = 2> {
     pub pool_bounded: Vec<BoundedDemand>,
     pub rtx: Option<RtxInventory>,
     pub spark_budget: Option<SparkBudgetInventory>,
+    pub pmul_host: Vec<cuteafd_loader::placement::SparkLoadOwners>,
     pub draft: Option<DraftLayout>,
     /// Exact speculative verify widths with startup graphs: the drafter's block, else 0.
     pub verify_rows: usize,
@@ -105,6 +106,7 @@ pub(crate) struct Inputs<'a, const RANKS: usize = 2> {
 /// CPU-planned native residency; no backend owner allocates before solve.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct RtxInventory {
+    pub pmul: Option<cuteafd_loader::families::kimi_k3::pmul::RtxBuffers>,
     pub package: std::path::PathBuf,
     pub costs: Vec<Vec<Bytes2>>,
     pub workspace: usize,
@@ -132,7 +134,7 @@ pub(crate) fn plan_rtx_for_ranks(cfg: &KimiK3Config, catalog: &cuteafd_loader::O
             Ok(Bytes2 { resident: plan.resident_bytes as u64, staging: plan.device_staging_bytes as u64 })
         }).collect::<Result<Vec<_>>>()
     }).collect::<Result<Vec<_>>>()?;
-    Ok(RtxInventory { package, costs, workspace, layers: Onboard::Layers(layers) })
+    Ok(RtxInventory { pmul: None, package, costs, workspace, layers: Onboard::Layers(layers) })
 }
 
 pub(crate) struct Admission<'a> {
@@ -187,8 +189,28 @@ pub(crate) struct LoadedWeights<'a> {
     pub layers: Vec<Vec<Rc<LayerWeights<'a>>>>,
 }
 
-/// The normal Spark lane consumes these selected layer IDs; selection still
-/// goes through shared `SparkAdmission` before any transport connects.
+/// Resident RTX weights shared by all execution lanes on this physical rank.
+pub(super) enum ResidentExperts<'a> {
+    Exl3(crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>),
+    Pmul1x { weights: Vec<Rc<crate::shared::experts::pmul1x::weights::PmulWeights<'a>>>,
+        world: usize, rank: usize, budget: usize },
+}
+
+impl<'a> ResidentExperts<'a> {
+    pub(super) fn execution(&self, programs: &NativePrograms<'a>, rows: usize,
+        modules: Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>)
+        -> Result<super::layers::LocalExpert<'a>> {
+        match self {
+            Self::Exl3(owner) => Ok(Box::new(owner.execution_with_modules(modules)?)),
+            Self::Pmul1x { weights, world, rank, budget } => {
+                ensure!(modules.is_none(), "Kimi PMUL1x cannot bind EXL3 modules");
+                Ok(Box::new(crate::shared::experts::rtx::pmul1x::PmulRank::new(programs.device,
+                    programs.source_programs, weights, *world, *rank, programs.decode_rows(), rows, *budget)?))
+            }
+        }
+    }
+}
+
 impl<'a> Admission<'a> {
     pub(crate) fn context_layout(&self) -> Option<&cuteafd_loader::families::kimi_k3::context::ContextLayout> {
         self.context.as_ref()
@@ -429,12 +451,12 @@ impl<'a> Admission<'a> {
     pub(crate) fn connect_spark(&mut self, library: &'a std::sync::Arc<cuteafd_ffi::NativeLibrary>,
         local: &LocalLane<'a>,
         world: cuteafd_transport::expert::SparkWorld, peers: Vec<std::net::SocketAddr>,
-        config: cuteafd_transport::TcpTransportConfig) -> Result<super::spark::RoutedLane<'a>> {
+        config: cuteafd_transport::TcpTransportConfig, decode_handoff: usize) -> Result<super::spark::RoutedLane<'a>> {
         let lane = local.lane_index();
         let expected = self.check_spark(lane)?;
         ensure!(Rc::ptr_eq(&expected, local.stream()), "Kimi Spark lane differs from admitted GPU1 intake owner");
         let routed = super::spark::RoutedLane::connect(library, local, &self.placement, world, peers, config,
-            self.waves, self.unit_rows, self.spark_links.get(lane).context("Kimi missing admitted Spark link")?.clone())?;
+            self.waves, self.unit_rows, decode_handoff, self.spark_links.get(lane).context("Kimi missing admitted Spark link")?.clone())?;
         self.spark_connected[lane] = true;
         Ok(routed)
     }
@@ -452,11 +474,12 @@ impl<'a> Admission<'a> {
     /// Returns the pending admission with the loaded owners.
     pub(crate) fn start_and_load<const RANKS: usize>(&mut self, spark: crate::shared::placement::SparkAdmission,
         peers: &[std::net::SocketAddr], devices: [Device<'a>; RANKS], checkpoint: &cuteafd_loader::plan::Checkpoint,
-        catalog: &cuteafd_loader::OfficialV41Catalog, streams: [*mut std::ffi::c_void; RANKS],
+        catalog: &cuteafd_loader::OfficialV41Catalog, programs: [&'a cuteafd_ffi::programs::Programs<'a>; RANKS],
+        streams: [*mut std::ffi::c_void; RANKS],
         draft_records: crate::shared::experts::rtx::dense::Records,
         memory: &mut crate::shared::inventory::StartupMemoryPhases<'_>)
         -> Result<(crate::shared::placement::PendingSparkAdmission,
-            Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>>>, LoadedWeights<'a>)> {
+            Vec<Option<ResidentExperts<'a>>>, LoadedWeights<'a>)> {
         use crate::shared::experts::rtx::{dense::{self, DenseLoad}, push::{CoordinatorExperts, CoordinatorPush}};
         ensure!(RANKS == self.devices.len(), "Kimi load physical rank inventory differs");
         check_prefix(&KimiK3Config::from_hf(&checkpoint.config)?, &self.cfg)?;
@@ -467,6 +490,21 @@ impl<'a> Admission<'a> {
         }
         let streams = devices.iter().zip(streams).map(|(device, stream)| (device.id, stream)).collect::<Vec<_>>();
         let rtx = self.rtx_plan(&devices)?;
+        if let (Some(_), Some((layers, budgets, _))) = (catalog.pmul1x(), &rtx) {
+            use cuteafd_ffi::pmul1x::Role;
+            use cuteafd_loader::plan::exlr8::residency::pmul1x::PmulRankData;
+            let workspace = self.rtx.as_ref().context("Kimi PMUL1x inventory missing")?.workspace;
+            let seal = programs[0].pmul1x_role(Role::Rtx)?.seal();
+            for rank in 0..RANKS {
+                ensure!(programs[rank].pmul1x_role(Role::Rtx)?.seal() == seal,
+                    "Kimi PMUL1x RTX rank program set differs");
+                let peak = layers.iter().try_fold(workspace, |total, &layer| {
+                    let layout = PmulRankData::layout(layer, RANKS, rank)?;
+                    total.checked_add(layout.resident_bytes()).context("Kimi PMUL1x rank size overflow")
+                })?;
+                ensure!(peak <= budgets[rank], "Kimi PMUL1x rank {rank} needs {peak} bytes, admitted {}", budgets[rank]);
+            }
+        }
         let load = DenseLoad::push(devices[0].library);
         // Dense owners and records, planned before membership.
         let policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&checkpoint.snapshot)?;
@@ -483,16 +521,39 @@ impl<'a> Admission<'a> {
                 let workspace = self.rtx.as_ref().context("Kimi missing TP2 inventory")?.workspace;
                 let budgets = budgets.iter().map(|budget| budget.checked_sub(workspace)
                     .context("Kimi pushed expert payload cannot spend workspace")).collect::<Result<Vec<_>>>()?;
-                Ok(if RANKS == 1 {
+                Ok(if catalog.pmul1x().is_some() {
+                    let role = programs[0].pmul1x_role(cuteafd_ffi::pmul1x::Role::Rtx)?;
+                    CoordinatorExperts::Pmul1x { layers: layers.clone(), budgets, programs: role.clone() }
+                } else if RANKS == 1 {
                     CoordinatorExperts::Whole { owners: vec![crate::shared::experts::rtx::push::WholeOwner {
                         rank: 0, selections: layers.iter().map(|&layer|
                             crate::shared::experts::layer::ExpertLayer::BackboneFull { layer }).collect(),
                         budget: budgets[0] }] }
                 } else { CoordinatorExperts::Tp2 { layers: layers.clone(), budgets } })
             }).transpose()?;
-            let prepared = CoordinatorPush::prepare_view(checkpoint.view.as_ref()
+            let mut prepared = CoordinatorPush::prepare_view(checkpoint.view.as_ref()
                 .context("Kimi push requires the immutable selected checkpoint view")?, Some(catalog), RANKS,
                 experts)?;
+            if catalog.pmul1x().is_some() {
+                use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+                let rank_layers = rtx.as_ref().map_or(&[][..], |(layers, _, _)| layers.as_slice());
+                let headroom = self.receipt.budgets.iter().find(|b| b.id == "host")
+                    .context("PMUL1x coordinator host budget")?.headroom;
+                let mut future = headroom;
+                for (rank, plan) in dense.0.iter().enumerate() {
+                    let ring = DEFAULT_SLOT_BYTES.checked_mul(DEFAULT_SLOTS).context("PMUL1x host ring extent")?;
+                    let relocation = rank_layers.iter().try_fold(0usize, |peak, &layer| {
+                        let layout = cuteafd_loader::plan::exlr8::residency::pmul1x::PmulRankData::layout(layer, RANKS, rank)?;
+                        Ok::<_,anyhow::Error>(peak.max(layout.descriptor_host_bytes()?.checked_add(layout.pointers().len())
+                            .context("PMUL1x rank relocation overflow")?))
+                    })?;
+                    let coverage = cuteafd_loader::push_load::builder::pmul_coverage_bytes(rank_layers.len())?;
+                    let rank_peak = ring.max(relocation).checked_add(plan.host_staging.bytes()?)
+                        .and_then(|bytes| bytes.checked_add(coverage)).context("PMUL1x rank upload peak overflow")?;
+                    future = future.checked_add(u64::try_from(rank_peak)?).context("PMUL1x coordinator upload overflow")?;
+                }
+                prepared.2.pmul_future_host_bytes = Some(future);
+            }
             Ok((prepared, owners, records, dense))
         })?;
         let (planned, ranks) = match planned {
@@ -519,7 +580,7 @@ impl<'a> Admission<'a> {
             }
         };
         memory.sample("dense-and-pushed-experts-delivered")?;
-        let experts = self.finish_rtx(&devices, catalog, rtx, pushed)?;
+        let experts = self.finish_rtx(&devices, &programs, catalog, rtx, pushed)?;
         memory.sample("rtx-onboarding-finished")?;
         Ok((pending, experts, self.register(&devices, weights)?))
     }
@@ -547,14 +608,36 @@ impl<'a> Admission<'a> {
 
     /// Publish committed payloads or mount the identical actual-owner slices.
     #[allow(clippy::type_complexity)]
-    fn finish_rtx(&mut self, devices: &[Device<'a>], catalog: &cuteafd_loader::OfficialV41Catalog,
+    fn finish_rtx(&mut self, devices: &[Device<'a>], programs: &[&'a cuteafd_ffi::programs::Programs<'a>],
+        catalog: &cuteafd_loader::OfficialV41Catalog,
         rtx: Option<(Vec<usize>, Vec<usize>, std::path::PathBuf)>,
         pushed: Option<Vec<crate::shared::experts::rtx::push::PushedExperts<'a>>>)
-        -> Result<Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>>>> {
+        -> Result<Vec<Option<ResidentExperts<'a>>>> {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
         ensure!(!self.rtx_loaded && devices.len() == self.devices.len(), "Kimi experts already loaded or wrong owners");
         self.rtx_loaded = true;
         let Some((layers, budgets, package)) = rtx else { return Ok(devices.iter().map(|_| None).collect()) };
+        if let Some(pmul) = catalog.pmul1x() {
+            use crate::shared::experts::pmul1x::weights::PmulWeights;
+            use cuteafd_ffi::pmul1x::Role;
+            let world = devices.len();
+            ensure!(programs.len() == world && budgets.len() == world, "PMUL1x rank owner count differs");
+            let owners = match pushed {
+                Some(ranks) => {
+                    ensure!(ranks.len() == world, "Kimi PMUL1x pushed rank count differs");
+                    ranks.into_iter().map(|r| r.pmul1x()).collect::<Result<Vec<_>>>()?
+                }
+                None => devices.iter().enumerate().map(|(rank, device)| {
+                    PmulWeights::mount(device.library, device.id, pmul, &layers, world, rank,
+                        programs[rank].pmul1x_role(Role::Rtx)?)
+                }).collect::<Result<Vec<_>>>()?,
+            };
+            return owners.into_iter().enumerate().map(|(rank, weights)| {
+                ensure!(weights.iter().map(|w| w.layer()).eq(layers.iter().copied()),
+                    "Kimi PMUL1x resident layers differ from admission");
+                Ok(Some(ResidentExperts::Pmul1x { weights, world, rank, budget: budgets[rank] }))
+            }).collect();
+        }
         let rows = self.unit_rows;
         let selection = RtxSelectionPolicy::FirstCapacity;
         let geometry = cuteafd_core::ExpertGeometry::KIMI_K3;
@@ -568,7 +651,7 @@ impl<'a> Admission<'a> {
                 }
                 None => Exl3Tp2::load_whole_weights(devices[0], catalog, &package, layers, rows, budgets[0], selection)?,
             };
-            return Ok(vec![Some(weights)]);
+            return Ok(vec![Some(ResidentExperts::Exl3(weights))]);
         }
         let pair = [devices[0], devices[1]];
         let budgets = [budgets[0], budgets[1]];
@@ -579,7 +662,7 @@ impl<'a> Admission<'a> {
             }
             None => Exl3Tp2::load_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection)?,
         };
-        Ok(weights.into_iter().map(Some).collect())
+        Ok(weights.into_iter().map(|w| Some(ResidentExperts::Exl3(w))).collect())
     }
 
     pub(crate) fn load_skipped_routed<const RANKS: usize>(&mut self,
@@ -862,6 +945,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
         .collect::<Result<Vec<_>>>()?;
     let rtx = inputs.rtx.take();
     let spark_budget = inputs.spark_budget.take();
+    let pmul_host = std::mem::take(&mut inputs.pmul_host);
     let draft = inputs.draft.clone();
     let graph_reserve = inputs.startup.iter().any(|d| d.group == super::graphs::RESERVE);
     let graph_rows = unit_rows;
@@ -949,7 +1033,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
                 .context("Spark overhead excludes startup reserve")?;
             for &count in &counts {
                 let active = count < budget.layers.len();
-                spark.push(SparkOwner { count, rank,
+                spark.push(SparkOwner { load: budget.load_at(rank, count)?, count, rank,
                     experts: budget.resident[rank][count..].iter().sum(),
                     runtime: if active { runtime } else { 0 },
                     overhead: if active { owners } else { 0 } });
@@ -970,7 +1054,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
             bytes: request.inventory.gpus[rank].capacity_bytes.saturating_sub(free_bytes), weights: 0,
             lifetime: contract::Lifetime::RESIDENT, basis: Basis::Exact });
     }
-    let mut recipe = KimiRecipe { pool: request.pool, vision: None, expert_usage: kimi::usage_geometry(cfg, expert_usage), context: request.pool.compiled_context(), gpus: RANKS,
+    let mut recipe = KimiRecipe { pmul_host, pmul_rtx: rtx.as_ref().and_then(|inventory| inventory.pmul), pool: request.pool, vision: None, expert_usage: kimi::usage_geometry(cfg, expert_usage), context: request.pool.compiled_context(), gpus: RANKS,
         placement: placement_mode, attention,
         prefill: contract::PrefillShape { rows: unit_rows as u64, waves: inputs_waves as u64 },
         lanes, spark_links: spark_ranks > 0, hop_spec: request.hops.clone(),
@@ -1561,8 +1645,8 @@ pub(super) mod tests {
                 super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }, RANKS).unwrap()); 2],
             fixed: (0..RANKS).map(|rank| Demand::new(rank as u8, Category::Workspace, "native engine buffers", 1 << 20, Basis::Exact)).collect(),
             startup: vec![], pool_bounded: vec![], rtx: None,
-            spark_budget: Some(SparkBudgetInventory {
-                rank_budgets: Vec::new(), layers: cfg.dense.iter().enumerate().filter_map(|(layer, dense)| (!dense).then_some(layer)).collect(),
+            pmul_host: Vec::new(), spark_budget: Some(SparkBudgetInventory {
+                load_owners: Vec::new(), rank_budgets: Vec::new(), layers: cfg.dense.iter().enumerate().filter_map(|(layer, dense)| (!dense).then_some(layer)).collect(),
                 resident: vec![vec![0; cfg.dense.iter().filter(|dense| !**dense).count()]; 6],
                 overhead: vec![cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).unwrap(); 6],
                 budget: 112 << 30,
@@ -1780,7 +1864,7 @@ pub(super) mod tests {
     fn single_owner_admits_full_state_whole_experts_and_no_peer_hops() -> Result<()> {
         let cfg = cfg();
         let mut i = inputs_for_ranks::<1>(&cfg);
-        i.rtx = Some(RtxInventory { package: Default::default(),
+        i.rtx = Some(RtxInventory { pmul: None, package: Default::default(),
             costs: cfg.dense.iter().map(|dense| vec![if *dense { Bytes2::default() }
                 else { Bytes2 { resident: 1 << 20, staging: 4096 } }]).collect(),
             workspace: 8192, layers: Onboard::Layers(1) });
@@ -1951,7 +2035,7 @@ pub(super) mod tests {
             i.draft = Some(draft_layout_with_cache(2, 2, 8192, i.cache_format));
             // Only checkpoint expert payload sizes are synthetic; the live shape,
             // pool, slots, drafter and exact allocation check match the failed run.
-            i.rtx = Some(RtxInventory { package: Default::default(),
+            i.rtx = Some(RtxInventory { pmul: None, package: Default::default(),
                 costs: cfg.dense.iter().map(|dense| vec![if *dense { Bytes2::default() }
                     else { Bytes2 { resident: 1 << 20, staging: 4096 } }]).collect(),
                 workspace: 8192, layers: Onboard::Layers(4) });
@@ -2130,7 +2214,7 @@ pub(super) mod tests {
     fn tp2_rank_slices_are_admitted_on_both_gpus_and_removed_from_spark_selection() -> Result<()> {
         let cfg = cfg();
         let mut i = inputs(&cfg);
-        i.rtx = Some(RtxInventory { package: "not-loaded".into(), costs: vec![vec![Bytes2 {
+        i.rtx = Some(RtxInventory { pmul: None, package: "not-loaded".into(), costs: vec![vec![Bytes2 {
             resident: 1024 * 1024, staging: 4096 }; 2]; cfg.layers], workspace: 8192, layers: Onboard::Layers(3) });
         let admitted = admit(i)?;
         let local = admitted.working_set();
@@ -2148,10 +2232,10 @@ pub(super) mod tests {
         let cfg = cfg();
         let make = |selection| {
             let mut i = inputs(&cfg);
-            i.rtx = Some(RtxInventory { package: "not-loaded".into(), costs: vec![vec![Bytes2 {
+            i.rtx = Some(RtxInventory { pmul: None, package: "not-loaded".into(), costs: vec![vec![Bytes2 {
                 resident: 1024 * 1024, staging: 4096 }; 2]; cfg.layers], workspace: 8192, layers: selection });
             let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).unwrap();
-            i.spark_budget = Some(SparkBudgetInventory { rank_budgets: Vec::new(), layers: vec![1, 2, 3, 4],
+            i.spark_budget = Some(SparkBudgetInventory { load_owners: Vec::new(), rank_budgets: Vec::new(), layers: vec![1, 2, 3, 4],
                 resident: vec![vec![100; 4]; 6], overhead: vec![runtime + 50; 6], budget: runtime + 253 });
             i
         };
@@ -3430,7 +3514,7 @@ pub(super) mod tests {
                 startup: reserve_demands,
                 pool_bounded: vec![],
                 rtx: None,
-                spark_budget: None,
+                pmul_host: Vec::new(), spark_budget: None,
                 draft: None,
                 verify_rows,
                 prefix: None,

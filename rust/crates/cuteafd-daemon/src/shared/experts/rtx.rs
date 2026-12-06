@@ -23,6 +23,7 @@ pub(crate) mod dense;
 pub(crate) mod draft;
 pub(crate) mod exl3;
 pub(crate) mod exlr8;
+pub(crate) mod pmul1x;
 pub(crate) mod fp8moe;
 pub(crate) mod landed;
 pub(crate) mod native;
@@ -196,6 +197,17 @@ pub(crate) trait RtxExpertLayer {
         stream: *mut c_void,
         abort: &mut dyn FnMut(),
     ) -> Result<()>;
+    /// Phase-aware enqueue for families with separate decode and prefill programs.
+    /// The caller observes the same device-buffer and stream lifetime contract as
+    /// `enqueue`; verify and ordinary decode both use the decode program.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn enqueue_phase(&mut self, _phase: cuteafd_ffi::expert_usage::UsagePhase, layer: usize,
+        rows: usize, input: ExpertInput, routes: Routes, stream: *mut c_void,
+        abort: &mut dyn FnMut()) -> Result<()> {
+        // SAFETY: all requirements of enqueue are inherited by this method.
+        unsafe { self.enqueue(layer, rows, input, routes, stream, abort) }
+    }
+
 }
 
 #[cfg(test)]
