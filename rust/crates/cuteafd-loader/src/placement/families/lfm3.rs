@@ -1,6 +1,7 @@
-//! One target allocation recipe for offline planning and RTX startup.
-use super::{cache::KvFormats, Config, ModelWeights};
+//! LFM3 physical owners for the shared contract planner: one target
+//! allocation recipe for offline planning and RTX startup.
 use crate::{
+    families::lfm3::{cache::KvFormats, reduce_receive_sizes, workspace, Config, ModelWeights},
     placement::{self, planner as p, FfnMode, LayerMode},
     plan::Checkpoint,
     serving_capacity::PeerStorageLayout,
@@ -185,7 +186,7 @@ pub fn solve(
                 ));
             }
         };
-        let work = super::workspace::workspace_layout(
+        let work = workspace::workspace_layout(
             rank,
             world,
             s.rows,
@@ -202,7 +203,7 @@ pub fn solve(
             Category::Workspace,
             "target workspace",
         ));
-        for name in super::workspace::ORDERED_UPLOADS {
+        for name in workspace::ORDERED_UPLOADS {
             add(
                 &mut allocs,
                 &format!("upload.{name}"),
@@ -240,7 +241,7 @@ pub fn solve(
         );
         if world == 2 {
             // Every alternating receive slot is its own allocation of the widest extent.
-            let sizes = super::reduce_receive_sizes(s.rows);
+            let sizes = reduce_receive_sizes(s.rows);
             let peer = PeerStorageLayout::new(sizes.len(), sizes[0], s.peer_diagnostics)?;
             for (name, bytes) in [
                 ("recv", peer.receive_bytes * sizes.len()),

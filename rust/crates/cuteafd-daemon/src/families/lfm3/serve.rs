@@ -16,8 +16,11 @@ use cuteafd_core::{GqaKvFormat, KvPrecision};
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
-    families::lfm3::{admission as shared_admission, cache::KvFormats},
-    placement::planner::{self as p, Context as ContextLimit},
+    families::lfm3::cache::KvFormats,
+    placement::{
+        families::lfm3 as lfm3_placement,
+        planner::{self as p, Context as ContextLimit},
+    },
     plan::{families::lfm3::LFM3, Checkpoint, Family},
     serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides, PrefillPlan},
 };
@@ -150,7 +153,7 @@ impl Args {
         );
         let requested_attention = cuteafd_loader::placement::attention::parse(&self.attention_placement)
             .map_err(anyhow::Error::msg)?;
-        let placement = shared_admission::EXECUTOR.check_attention(
+        let placement = lfm3_placement::EXECUTOR.check_attention(
             requested_attention,
             devices.len(),
             devices.len() == 2,
@@ -717,9 +720,8 @@ mod tests {
     fn runtime_inventory_reconciles_every_engine_owner_against_admission() -> Result<()> {
         use crate::shared::memory::{device::WeightArenaBacking, receipts::Inventory, MemoryKind};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::families::lfm3::{
-            admission::full_kv_backing, reduce_receive_sizes, workspace::workspace_id,
-        };
+        use cuteafd_loader::families::lfm3::{reduce_receive_sizes, workspace::workspace_id};
+        use cuteafd_loader::placement::families::lfm3::full_kv_backing;
         let gpu = p::Location::coordinator;
         let owner = |id: &str, location, bytes| {
             p::Allocation::buffer(id, location, bytes, p::Lifetime::RESIDENT, Category::Workspace, "test")

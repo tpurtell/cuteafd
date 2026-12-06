@@ -15,6 +15,7 @@ pub mod glm5_flash;
 pub mod hy4;
 pub mod hy4_flash;
 pub mod kimi;
+pub mod lfm3;
 pub mod inkling2;
 pub mod inkling2_mini;
 pub mod minimax_m3;
@@ -103,7 +104,7 @@ pub const ERNIE55_FLASH: ExecutorModes = ExecutorModes { family: "ernie55_flash"
 pub const EXECUTORS: [ExecutorModes; 19] = [DEEPSEEK_V4, DEEPSEEK_V41, ergo::ERGO, GLM5, GLM5_FLASH, MIMO_V2, QWEN4, QWEN4_MOE,
     qwen3_5::EXECUTOR, KIMI_K3, STEP5, muse_spark::MUSE_SPARK, minimax_m3::MINIMAX_M3, inkling2::INKLING2,
     inkling2_mini::INKLING2_MINI, hy4_flash::HY4_FLASH, hy4::HY4, ERNIE55_FLASH,
-    crate::families::lfm3::admission::EXECUTOR];
+    lfm3::EXECUTOR];
 
 pub fn executor(family: &str) -> Option<ExecutorModes> {
     EXECUTORS.into_iter().find(|e| e.family == family)

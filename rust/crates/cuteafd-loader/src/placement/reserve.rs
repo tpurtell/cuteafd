@@ -90,7 +90,7 @@ pub const MIMO_V2: u64 = 0;
 pub const ERGO: u64 = 0;
 /// LFM3 (RTX-only). Inherited: none; the family was ported after the
 /// 2026-11 reserve campaign and never had a hardcoded headroom. Its admission
-/// (`families/lfm3/admission.rs`) charges every startup owner by name: the
+/// (`placement/families/lfm3.rs`) charges every startup owner by name: the
 /// per-rank weight arena and its tail, workspace, paged KV, convolution/SWA
 /// state, prefix marks, the TP2 peer exchange, the logit buffers, the device
 /// selector and the provisional decode-graph allowance. Startup reconciles the

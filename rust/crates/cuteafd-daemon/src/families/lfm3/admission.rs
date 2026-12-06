@@ -9,8 +9,8 @@ use anyhow::{ensure, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
 use cuteafd_loader::{
-    families::lfm3::{admission as shared, cache::KvFormats, Config},
-    placement::{self, planner as p},
+    families::lfm3::{cache::KvFormats, Config},
+    placement::{self, families::lfm3 as shared, planner as p},
     plan::Checkpoint,
     serving_capacity::peer_wait_diagnostics,
 };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::placement::families::lfm3 as lfm3_placement;
 use crate::plan::{self, families::lfm3::LFM3, family::RuntimeStatus, Family};
 use cuteafd_core::{GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
 use std::path::PathBuf;
@@ -208,7 +209,7 @@ fn serving_lfm3_admits_deployments_only_with_native_layout() -> Result<()> {
     assert_eq!(LFM3.runtime(), RuntimeStatus::Serving);
     assert_eq!(
         crate::placement::families::executor("lfm3"),
-        Some(admission::EXECUTOR)
+        Some(lfm3_placement::EXECUTOR)
     );
 
     let dir = tempfile::tempdir()?;
@@ -361,9 +362,9 @@ fn live_admission_charges_each_rank_sample_once_as_a_named_owner() -> Result<()>
                 .collect::<Vec<_>>();
             budgets.push(host.clone());
             MemoryPolicy::default().scoped(|| {
-                admission::solve(
+                lfm3_placement::solve(
                     &checkpoint,
-                    admission::Settings {
+                    lfm3_placement::Settings {
                         formats: cache::KvFormats::default(),
                         context: p::Context::automatic(262144),
                         pool: None,
@@ -444,9 +445,9 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
             budget("host", vec![p::Location::HOST, p::Location::PINNED]),
         ];
         let plan = MemoryPolicy::default().scoped(|| {
-            admission::solve(
+            lfm3_placement::solve(
                 &checkpoint,
-                admission::Settings {
+                lfm3_placement::Settings {
                     formats: cache::KvFormats::default(),
                     context: p::Context::pinned(8192),
                     pool: Some(32768),
@@ -505,9 +506,9 @@ fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
                 .collect::<Vec<_>>();
             budgets.push(budget("host", vec![p::Location::HOST, p::Location::PINNED]));
             let plan = MemoryPolicy::default().scoped(|| {
-                admission::solve(
+                lfm3_placement::solve(
                     &checkpoint,
-                    admission::Settings {
+                    lfm3_placement::Settings {
                         formats: cache::KvFormats::default(),
                         context: p::Context::pinned(context as u64),
                         pool,
@@ -540,7 +541,7 @@ fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
                     cache::KvFormats::default(), scratch)?;
                 assert_eq!(work.id(), workspace::workspace_id(rank));
                 assert_eq!(owned(work.id()), [(location, work.bytes() as u64)], "world={world}");
-                let full = admission::full_kv_backing(page_bytes, pages)? as u64;
+                let full = lfm3_placement::full_kv_backing(page_bytes, pages)? as u64;
                 assert_eq!(owned(&format!("lfm3.r{rank}.full")), [(location, full)], "world={world} pool={pool:?}");
                 assert!(full >= (page_bytes * pages) as u64 && full - ((page_bytes * pages) as u64) < 2 << 20);
             }

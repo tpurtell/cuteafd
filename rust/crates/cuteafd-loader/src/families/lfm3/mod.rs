@@ -1,5 +1,4 @@
 //! Native LiquidAI LFM3 checkpoint geometry and ModelOpt tensor contract.
-pub mod admission;
 pub mod cache;
 pub mod programs;
 pub mod workspace;

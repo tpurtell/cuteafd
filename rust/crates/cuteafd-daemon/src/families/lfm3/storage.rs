@@ -206,7 +206,7 @@ impl<'a> Cache<'a> {
         let alloc = |bytes, tag| Allocation::new(device, bytes, tag).map(Rc::new);
         // The admitted backing: the pages plus the 2 MiB tail the driver commits anyway.
         let paged = alloc(
-            cuteafd_loader::families::lfm3::admission::full_kv_backing(
+            cuteafd_loader::placement::families::lfm3::full_kv_backing(
                 layout.page_bytes,
                 layout.pages,
             )?,

@@ -1,8 +1,8 @@
 //! Offline inputs to the same typed allocation recipe that private startup admits.
 use super::Model;
 use crate::{
-    families::lfm3::{admission, programs},
-    placement::{self, planner as p},
+    families::lfm3::programs,
+    placement::{self, families::lfm3 as lfm3_placement, planner as p},
     plan::{
         layout::{self, LayoutOptions},
         ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger,
@@ -145,9 +145,9 @@ pub(super) fn layout(
     let graphs = (0..ranks)
         .map(|r| crate::serving_capacity::lfm3_graphs::policy(ranks, r, opts.decode_graphs))
         .collect::<Result<Vec<_>, _>>()?;
-    let plan = admission::solve(
+    let plan = lfm3_placement::solve(
         input.checkpoint(),
-        admission::Settings {
+        lfm3_placement::Settings {
             context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
             formats: opts.lfm3_kv,
             slots,
