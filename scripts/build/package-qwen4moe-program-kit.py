@@ -358,6 +358,7 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
         entry = record.get("entry")
         require(isinstance(entry, str) and entry.startswith(f"_mlir_cuteafd_{name}__"),
                 f"{name}: wrong core object entry")
+        core["record_json"] = canonical_json_bytes(record).decode("utf-8")
         core["entry"] = entry
         core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
     for base_name in LIVE_CORE_BASES:
@@ -373,6 +374,13 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
                 and live["scalars"] == base["scalars"]
                 and live["scratch_bytes"] <= base["scratch_bytes"],
                 f"{name}: incompatible live core ABI, geometry, capacity or scratch")
+
+
+def core_receipt_rows(core: list[dict]) -> list[dict]:
+    # Preserve the exact digest preimage across JSON readers' float and key-order conventions.
+    if len(core) == len(LIVE_CORE_SET):
+        return [{key: row[key] for key in ("name", "record_json", "record_sha256")} for row in core]
+    return core
 
 
 def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], list[dict]]:
@@ -590,7 +598,7 @@ def package_kit(
             "manifest_sha256": manifest_sha,
             "library_sha256": library_sha,
             "expected_core_programs": len(core),
-            "programs": core,
+            "programs": core_receipt_rows(core),
         }
         if lock_info is not None:
             core_receipt["sparkinfer_revision"] = lock_info[0]
@@ -829,7 +837,7 @@ def verify_kit(
                 and core_doc.get("manifest_sha256") == manifest_sha
                 and core_doc.get("library_sha256") == library_sha
                 and core_doc.get("expected_core_programs") == len(core)
-                and core_doc.get("programs") == core,
+                and core_doc.get("programs") == core_receipt_rows(core),
                 f"{core_path}: core receipt does not match sibling PROGRAMS.json")
         if expected_lock is not None:
             require(core_doc.get("sparkinfer_revision") == expected_lock[0]

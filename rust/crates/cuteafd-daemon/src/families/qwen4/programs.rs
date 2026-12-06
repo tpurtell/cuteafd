@@ -41,6 +41,7 @@ pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core
         return cuteafd_loader::families::qwen4::selected_program(name, layout);
     }
     name.strip_prefix(prefix(arch)).is_some_and(|op| {
+        let op = op.strip_suffix("_live").unwrap_or(op);
         // Rank-bound routed experts are owned and validated by the expert runtime.
         !moe::is_routed_receipt(op)
             && kv_record_operation(op).is_none_or(|record| record == layout)
@@ -61,7 +62,6 @@ fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd
     }
     for name in selected_names {
         if let Some(base) = name.strip_suffix("_live") {
-            ensure!(cfg.architecture == Qwen4Architecture::FlashNext, "{name}: unexpected Qwen live namespace");
             let exact = spec(base)?;
             let live = spec(name)?;
             ensure!(live.geometry["live_rows"] == true && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
@@ -207,7 +207,7 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
     let base = spec.name.strip_suffix("_live").unwrap_or(&spec.name);
     let expected = expected(cfg, base)?;
     if cfg.architecture == Qwen4Architecture::Moe {
-        moe::validate_abi(spec.name.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
+        moe::validate_abi(base.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
     }
     for (key, value) in expected.as_object().expect("geometry object") {
         let actual = spec.geometry.get(key);

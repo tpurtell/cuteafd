@@ -95,6 +95,7 @@ pub(super) fn build_shape(
         mtp_on_sparks: false,
         vision: vision != MediaMode::Off,
         graphs: opts.decode_graphs,
+        live_core: opts.qwen4_moe_live_core,
         prefill_rows,
         prefill_waves,
         decode_rows: DECODE_ROWS,

@@ -196,6 +196,8 @@ pub struct LayoutOptions {
     /// Coordinator decode/verify CUDA graphs (`--decode-graphs`, `DECODE_GRAPHS`;
     /// engine default on for every family). Off charges no graph reserve.
     pub decode_graphs: bool,
+    /// Include sealed live coordinator code in Qwen4 MoE admission.
+    pub qwen4_moe_live_core: bool,
     /// Physical SM count for scratch when simulating a smaller memory budget.
     pub physical_sms: Option<u32>,
     /// MiMo bundled drafter representation; launch cards select single-copy FP8.
@@ -418,6 +420,7 @@ impl Default for LayoutOptions {
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,
+            qwen4_moe_live_core: false,
             physical_sms: None,
             mimo_draft_bf16: false,
             mimo_drafter_disabled: false,

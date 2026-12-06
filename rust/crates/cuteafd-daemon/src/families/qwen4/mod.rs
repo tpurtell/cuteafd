@@ -264,8 +264,6 @@ impl EngineArgs {
 
     pub(super) fn resolved_prefill_for(&self, arch: Qwen4Architecture)
         -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        ensure!(arch != Qwen4Architecture::Moe || self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
-            "Qwen4 MoE bucketed decode requires the live core program inventory");
         use cuteafd_loader::plan::family::Family;
         use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
         let ranks = self.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
@@ -448,6 +446,7 @@ pub(super) fn validate_moe_startup_args(
         mtp_on_sparks: false,
         vision,
         graphs: args.decode_graphs,
+        live_core: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
         prefill_waves: usize::try_from(prefill.waves)?,
         decode_rows,
@@ -622,6 +621,7 @@ mod weight_representation_tests {
                     mtp_on_sparks: false,
                     vision: false,
                     graphs: false,
+                    live_core: false,
                     prefill_rows,
                     prefill_waves,
                     decode_rows: engine::DECODE_ROWS,
@@ -1317,6 +1317,7 @@ impl Opened {
         })?;
         let (expert_programs, core_programs) =
             kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
+        let selected_core = core_programs.selected_names(&plan.shape)?;
         let model = moe_plan::Model::open(&args.snapshot)?;
 
         // 2. Resolve context, check floor, and measure pre-weight device residency.
@@ -1351,7 +1352,7 @@ impl Opened {
                 devices[rank].run(|| self.library.cuda_enable_peer(devices[1 - rank].id))?;
             }
         }
-        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format);
+        let selected = |name: &str| selected_core.contains(name);
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1359,7 +1360,7 @@ impl Opened {
                 self.library
                     .programs()?
                     .with_manifest(&args.manifest)?
-                    .with_attention_plan(attn_plan, |name| selected(name))
+                    .with_attention_plan(attn_plan, |name| programs::selected(self.cfg.architecture, name, args.kv_format))
             })?);
         }
         for program in &programs {
@@ -1504,6 +1505,7 @@ impl Opened {
             )?
         };
         engine.use_graphs = args.decode_graphs;
+        engine.configure_buckets(args.decode_graph_buckets)?;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
         engine.prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
         engine.attention_plan = attn_plan;

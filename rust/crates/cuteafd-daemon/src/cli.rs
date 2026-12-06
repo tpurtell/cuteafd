@@ -758,6 +758,9 @@ pub(crate) struct PlanArgs {
     /// `--decode-graphs`; on by default). Off charges no graph reserve.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     pub(crate) decode_graphs: String,
+    /// Qwen4 MoE coordinator live decode program selection for layout admission.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Physical coordinator SM count for memory-budget simulations.
     #[arg(long)]
     pub(crate) physical_sms: Option<u32>,
