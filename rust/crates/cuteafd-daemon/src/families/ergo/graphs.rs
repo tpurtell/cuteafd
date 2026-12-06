@@ -124,7 +124,7 @@ pub(crate) enum Section {
     LocalExperts(bool),
     /// TP2 rank 0 local MoE: `local_combine(p_parity)` + `add_shared` + `finish_branch`.
     LocalCombineFinish(bool),
-    /// Residual epilogue (`add_shared` + `finish_branch`; `parity` selects `Channel::RoutedOut` recv buffer on TP2 rank 1).
+    /// Residual epilogue (`add_shared` + `finish_branch`; `parity` selects `Channel::RoutedOut` recv buffer on the TP2 rank that receives `routed_out`).
     Residual(bool),
     /// Final RMSNorm + LM head GEMM.
     Head,

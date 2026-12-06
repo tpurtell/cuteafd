@@ -1767,3 +1767,62 @@ fn sparknest_snapshot_plans_only_the_gpu_embedding_serve_ergo_can_load() {
     assert!(!refused.fits && refused.hints.iter().any(|hint| hint.what.contains("coordinator push group")),
         "{:?}", refused.hints);
 }
+
+/// The r11 witness plan inputs: 2x RTX PRO 6000 capped at 96 GiB, the four
+/// Spark ranks at their sampled worker budgets, the GPU F32 embedding a
+/// SparkNest snapshot loads, a 256K pool and context, no host prefix tier and
+/// eager decode (`ergo240-witness-6893`/`-6894` live-header-plan.json).
+fn witness_tp2_four_spark_options(manifest: &std::path::Path) -> PlanOptions {
+    let mut options = with_cluster(2, 4, manifest);
+    options.coordinator_gpu_budget_bytes = 96 * GIB;
+    options.coordinator_budget_bytes = 96 * GIB;
+    let layout = options.layout.as_mut().unwrap();
+    layout.rtx_bytes = vec![96 * GIB; 2];
+    layout.spark_rank_bytes = vec![123_305_738_240, 123_478_900_736, 123_576_446_976, 123_615_182_848];
+    layout.force_gpu_embedding = true;
+    layout.pool_tokens = Some(262_144);
+    layout.context_tokens = 262_144;
+    layout.decode_graphs = false;
+    options
+}
+
+/// Ready slack per RTX: capacity less every planned owner, release padding included.
+fn rtx_slack(report: &PlanReport) -> Vec<i128> {
+    report.memory_layout.as_ref().unwrap().devices.iter().filter(|d| d.kind == DeviceKind::Rtx)
+        .map(|d| d.capacity_bytes as i128 - d.items.iter().map(|i| i128::from(i.bytes)).sum::<i128>())
+        .collect()
+}
+
+/// #391: every Spark intake plane is read by one combine launch on the Spark
+/// home, so the planner places the whole link on one RTX of the pair and picks
+/// the RTX by Ready slack. Before, GPU 0 held the 4.33 GB intake beside the
+/// 8 GiB F32 embedding and bound at 13 layers with ~9 GB idle on GPU 1.
+#[test]
+fn witness_tp2_four_spark_plans_balance_rtx_slack_and_onboard_more_layers() {
+    let mut failures = Vec::new();
+    for (label, (dir, manifest)) in [("MXFP4", mxfp4_snapshot()), ("EXL3-K4-MC", mc_snapshot())] {
+        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+        let report = input.plan(&witness_tp2_four_spark_options(&manifest)).unwrap();
+        assert!(report.fits && report.placement_supported, "{label}: {:?}", report.hints);
+        let onboard = report.onboard_layers.unwrap();
+        let slack = rtx_slack(&report);
+        let devices = &report.memory_layout.as_ref().unwrap().devices;
+        let bytes = |gpu: usize, pick: &dyn Fn(&cuteafd_core::memory_layout::Item) -> bool| devices.iter()
+            .filter(|d| d.kind == DeviceKind::Rtx).nth(gpu).unwrap().items.iter().filter(|i| pick(i))
+            .map(|i| i.bytes).sum::<u64>();
+        let intake = [0, 1].map(|gpu| bytes(gpu, &|i| i.group == "Spark intake"));
+        let summary = format!("{label} witness TP2 + 4 Sparks: onboard {onboard}, Ready slack rtx0 {} rtx1 {} bytes, \
+            Spark intake rtx0 {} rtx1 {} bytes", slack[0], slack[1], intake[0], intake[1]);
+        eprintln!("{summary}");
+        // One onboarded layer costs an equal expert half on each RTX.
+        let half = bytes(0, &|i| i.category == Category::Experts) / onboard as u64;
+        assert_eq!(bytes(1, &|i| i.category == Category::Experts), half * onboard as u64);
+        // The whole link lands on one RTX: its combine reads every rank plane.
+        assert!(intake.contains(&0) && intake.iter().sum::<u64>() > 0, "{summary}");
+        if !(onboard >= 14 && slack.iter().all(|&s| s >= 0)
+            && (slack[0] - slack[1]).unsigned_abs() < u128::from(half)) {
+            failures.push(format!("{summary}; layer half {half}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
