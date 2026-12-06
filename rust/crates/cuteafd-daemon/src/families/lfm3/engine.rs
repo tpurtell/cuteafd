@@ -451,15 +451,7 @@ impl<'a> Engine<'a> {
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
                 }
-                let unit = Unit {
-                    index: 0,
-                    sequence: 0,
-                    segments: segments.to_vec(),
-                    rows: 0..tokens.len(),
-                    layers: 0..layers,
-                    slot: 0,
-                    barrier: false,
-                };
+                let unit = step_unit(tokens.len(), layers);
                 bank.cycle(&self.ranks, cycle, || {
                     self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
                     self.head_inner(
@@ -517,15 +509,7 @@ impl<'a> Engine<'a> {
         for r in &self.ranks {
             r.work.upload(&r.stream, tables, tokens)?;
         }
-        let unit = Unit {
-            index: 0,
-            sequence: 0,
-            segments: segments.to_vec(),
-            rows: 0..tokens.len(),
-            layers: 0..layers,
-            slot: 0,
-            barrier: false,
-        };
+        let unit = step_unit(tokens.len(), layers);
         if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
             bank.cycle(&self.ranks, cycle, || {
                 self.run_single_unit(tables, tokens, &unit, Some(bank), defer_last_finish, prewarm, mode)
@@ -772,6 +756,14 @@ pub(super) fn prewarm_geometries(
 
 /// The target has one local dense lane. Every packed member retains its own
 /// page table and state slot throughout the shared unit's layer walk.
+/// The one unit of a step over `rows` token rows. Decode and verify pad the
+/// live members to a graph row bucket (`bucket_rows`), so the members cannot
+/// tile the unit's rows; every step is a singleton unit and the hooks read
+/// each row's request from `Tables`, as graph prewarm captures it.
+fn step_unit(rows: usize, layers: usize) -> Unit {
+    Unit::single(0..rows, layers)
+}
+
 struct Step<'e, 'a> {
     engine: &'e Engine<'a>,
     tables: &'e Tables,
@@ -906,6 +898,51 @@ impl PrefillHooks for Step<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::ReduceSlots;
+
+    /// TP2 runs every step through the shared unit schedule (TP1 replays its
+    /// whole-step graph without it). The census C2 wave (prompts of 3126 and
+    /// 6097 tokens) failed on its first decode step: two live rows padded to
+    /// the 4-row bucket were packed as a unit whose members cover 2 of 4 rows.
+    mod step_unit {
+        use super::super::step_unit;
+        use crate::families::lfm3::backend::bucket_rows;
+        use crate::shared::prefill_pipeline::{prefill_schedule, FfnRoute, Step, Unit, UnitSegment};
+
+        const LAYERS: usize = 24;
+
+        fn members(frontiers: &[usize]) -> Vec<UnitSegment> {
+            frontiers.iter().enumerate().map(|(sequence, &end)| UnitSegment {
+                sequence,
+                rows: sequence..sequence + 1,
+                tokens: end..end + 1,
+                prompt_end: false,
+                snapshot: false,
+                head: false,
+            }).collect()
+        }
+
+        fn schedule(unit: Unit) -> anyhow::Result<Vec<Step>> {
+            prefill_schedule(&[FfnRoute::Local; LAYERS], &[unit], 1)
+        }
+
+        #[test]
+        fn padded_decode_members_never_form_a_packed_unit() -> anyhow::Result<()> {
+            // C2 decode after its 3126/6097-token prefills; the long waves' 3 rows; C16 exact.
+            for frontiers in [&[3126, 6097][..], &[5000, 6500, 7500], &[1024; 16]] {
+                let padded = bucket_rows(frontiers.len(), 64);
+                let segments = members(frontiers);
+                let packed = Unit { segments, ..Unit::single(0..padded, LAYERS) };
+                if padded > frontiers.len() {
+                    let error = schedule(packed).unwrap_err().to_string();
+                    assert_eq!(error, "packed members do not cover unit 0");
+                }
+                let steps = schedule(step_unit(padded, LAYERS))?;
+                assert_eq!(steps.len(), 2 * LAYERS + 3);
+                assert_eq!((steps[0], steps[steps.len() - 1]), (Step::Begin { unit: 0 }, Step::Commit { unit: 0 }));
+            }
+            Ok(())
+        }
+    }
 
     mod prewarm {
         use super::super::prewarm_geometries;

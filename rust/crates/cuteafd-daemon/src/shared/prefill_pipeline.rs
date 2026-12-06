@@ -189,6 +189,14 @@ impl ReplyOrigins {
 }
 
 impl Unit {
+    /// One whole call as a singleton unit over `rows`. A step padded to a graph
+    /// row bucket uses this: its padding rows belong to no request, so its live
+    /// members cannot tile `rows` and it is never a packed unit. Per-row
+    /// membership stays in the family's own row tables.
+    pub(crate) fn single(rows: std::ops::Range<usize>, layers: usize) -> Self {
+        Unit { index: 0, sequence: 0, segments: Vec::new(), rows, layers: 0..layers, slot: 0, barrier: false }
+    }
+
     /// Packed units carry their real members in every mode; leave singleton
     /// descriptors unchanged. Worker math does not consume this metadata.
     pub(crate) fn reply_origins(&self) -> anyhow::Result<Option<ReplyOrigins>> {
