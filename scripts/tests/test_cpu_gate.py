@@ -563,12 +563,20 @@ def test_every_rust_test_run_gets_the_gate_python(tmp_path, monkeypatch, skip):
 def test_slow_runs_only_explicit_cpu_tests(tmp_path, monkeypatch):
     (tmp_path / 'logs').mkdir()
     ok = 'test result: ok. 1 passed; 0 failed; 0 ignored\n'
-    calls = _fake(monkeypatch, [(0, BUILD_OK), (0, ok), *[(0, ok)] * len(gate.SLOW_TESTS)])
+    slow_crates = tuple(dict.fromkeys(crate for crate, _ in gate.SLOW_TESTS))
+    calls = _fake(monkeypatch, [
+        (0, BUILD_OK),
+        *[(0, BUILD_OK)] * len(slow_crates),
+        (0, ok),
+        *[(0, ok)] * len(gate.SLOW_TESTS),
+    ])
     args = SimpleNamespace(**vars(ARGS), slow=True)
     result = gate.cargo(ROOT, tmp_path, args, {})
     assert result['status'] == 'pass'
-    assert len(calls) == 2 + len(gate.SLOW_TESTS)
-    assert all('--ignored' in call and '--include-ignored' not in call for call in calls[2:])
+    assert len(calls) == 2 + len(slow_crates) + len(gate.SLOW_TESTS)
+    for call, crate in zip(calls[1:1 + len(slow_crates)], slow_crates):
+        assert '-p' in call and call[call.index('-p') + 1] == crate and '--no-run' in call
+    assert all('--ignored' in call and '--include-ignored' not in call for call in calls[2 + len(slow_crates):])
 
 
 def test_suites_overlap_without_changing_receipt_order(tmp_path, monkeypatch):
@@ -3317,3 +3325,239 @@ def test_nextest_phase_b_uses_prebuilt_metadata_and_never_recompiles(tmp_path, m
     prepared['env']['RUSTC'] = '/nonexistent/rustc'
     result = gate.run_cargo_tests(repo, task_root, args, prepared)
     assert result['status'] == 'pass' and result['passed'] == 1 and result['failed'] == 0
+
+
+@pytest.mark.parametrize('with_base', [False, True])
+def test_run_gate_captures_started_timestamp_before_phase_a_and_phase_b(tmp_path, monkeypatch, with_base):
+    """receipt['started'] is captured before entering gate() or _run_base_two_phase() (before build, wait, and tests)."""
+    clock = {'now': '2026-12-06T10:00:00+0000'}
+    events = []
+
+    def fake_strftime(fmt, *a):
+        events.append(('strftime', clock['now']))
+        return clock['now']
+
+    def fake_side_record(head):
+        return dict(
+            source=str(ROOT), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
+            placement_inputs={'stub': True}, gate_lease={'slot': 0, 'slots': 3, 'ticket': 1, 'wait_s': 0.0},
+            phase_a_failed=False, status='pass',
+            suites=[dict(suite='cargo', status='pass', passed=3, failed=0, failing=[], exit=0, test_s=5)],
+        )
+
+    def fake_gate(source, root, args, owned=False, take_lease=False):
+        events.append(('gate:start', clock['now']))
+        clock['now'] = '2026-12-06T10:12:34+0000'
+        events.append(('gate:end', clock['now']))
+        return fake_side_record('a' * 40)
+
+    def fake_base_two_phase(args, root):
+        events.append(('base_two_phase:start', clock['now']))
+        clock['now'] = '2026-12-06T10:25:00+0000'
+        events.append(('base_two_phase:end', clock['now']))
+        return fake_side_record('a' * 40), fake_side_record('b' * 40)
+
+    monkeypatch.setattr(gate.time, 'strftime', fake_strftime)
+    monkeypatch.setattr(gate, 'gate', fake_gate)
+    monkeypatch.setattr(gate, '_run_base_two_phase', fake_base_two_phase)
+
+    args = SimpleNamespace(
+        **vars(ARGS),
+        task='started-before-phases',
+        source=ROOT,
+        base='HEAD~1' if with_base else None,
+        cargo=True,
+        scripts=False,
+        benches=False,
+        cargo_filter=None,
+        pytest_target='scripts/tests',
+        jobs=4,
+        full=False,
+        slow=False,
+        take_gate_lease=True,
+    )
+    assert gate.run_gate(args, tmp_path) == 0
+    receipt = json.loads((tmp_path / 'cpu-gate.json').read_text())
+    assert receipt['started'] == '2026-12-06T10:00:00+0000'
+    assert events[0] == ('strftime', '2026-12-06T10:00:00+0000')
+    expected_entry = 'base_two_phase:start' if with_base else 'gate:start'
+    assert events[1] == (expected_entry, '2026-12-06T10:00:00+0000')
+
+
+def test_slow_prebuilds_package_selections_in_phase_a_under_build_lock(tmp_path, monkeypatch):
+    """--slow prebuilds every unique SLOW_TESTS -p crate inside Phase A under --locks build before cpu-gate."""
+    slow_crates = tuple(dict.fromkeys(crate for crate, _ in gate.SLOW_TESTS))
+    listed = ''.join(f'{name}: test\n' for name in {*gate.FULL_TESTS, *gate.MERGE_INSTALLED_PLANNERS})
+    events = []
+    held_locks = set()
+    phase_a_slow_builds = []
+
+    def fake_exec_argv(locks, command, **kwargs):
+        return ['fake-hwlock', ','.join(locks), '--', *command]
+
+    def fake_run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        if stderr_path is not None:
+            Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(stderr_path).write_text('')
+        if cmd[0] == 'fake-hwlock':
+            locks = cmd[1].split(',')
+            assert locks == ['build'], f'Phase A requested unexpected locks: {locks}'
+            assert 'cpu-gate' not in held_locks, f'cpu-gate held during Phase A: {events}'
+            held_locks.update(locks)
+            if '--no-run' in cmd and '--workspace' in cmd:
+                events.append('phase-a:workspace-build')
+                Path(log_path).write_text(BUILD_OK)
+                dur = 2.0
+            elif '--no-run' in cmd and '-p' in cmd:
+                crate = cmd[cmd.index('-p') + 1]
+                phase_a_slow_builds.append((crate, list(cmd)))
+                events.append(f'phase-a:slow-build:{crate}')
+                Path(log_path).write_text(BUILD_OK)
+                dur = 1.5
+            elif '--list' in cmd:
+                events.append('phase-a:inventory')
+                Path(log_path).write_text(listed)
+                dur = 0.5
+            elif 'metadata' in cmd:
+                events.append('phase-a:cargo-meta')
+                Path(log_path).write_text('{}')
+                dur = 0.5
+            elif '--list-type' in cmd:
+                events.append('phase-a:nextest-list')
+                Path(log_path).write_text('{}')
+                dur = 0.5
+            else:
+                pytest.fail(f'unexpected build-locked command: {cmd}')
+            held_locks.difference_update(locks)
+            return 0, dur
+        assert 'cpu-gate' in held_locks and 'build' not in held_locks, (
+            f'Phase B command ran with wrong locks: cmd={cmd}, held={held_locks}'
+        )
+        if 'nextest' in cmd and 'run' in cmd:
+            events.append('phase-b:nextest-run')
+            Path(log_path).write_text('')
+            return 0, 1.0
+        if '--doc' in cmd:
+            events.append('phase-b:doc')
+            Path(log_path).write_text('test result: ok. 1 passed; 0 failed; 0 ignored\n')
+            return 0, 0.5
+        if '--ignored' in cmd:
+            crate = cmd[cmd.index('-p') + 1]
+            events.append(f'phase-b:slow-run:{crate}')
+            Path(log_path).write_text('test result: ok. 1 passed; 0 failed; 0 ignored\n')
+            return 0, 0.5
+        pytest.fail(f'unexpected Phase B command: {cmd}')
+
+    @contextlib.contextmanager
+    def fake_gate_lease():
+        assert 'build' not in held_locks
+        events.append('cpu-gate:enter')
+        held_locks.add('cpu-gate')
+        try:
+            yield {'slot': 0, 'slots': 3, 'ticket': 77, 'wait_s': 0.0}
+        finally:
+            held_locks.discard('cpu-gate')
+            events.append('cpu-gate:exit')
+
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', fake_exec_argv)
+    monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
+    monkeypatch.setattr(gate, 'gate_lease', fake_gate_lease)
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+    monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(5, 0, len(gate.SLOW_TESTS))], []))
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'a' * 40 if 'rev-parse' in cmd else '')
+
+    args = SimpleNamespace(
+        **vars(ARGS), cargo=True, scripts=False, benches=False, cargo_filter=None,
+        pytest_target='scripts/tests', jobs=4, full=False, slow=True,
+    )
+    record = gate.gate(ROOT, tmp_path / 'head', args, take_lease=True)
+    assert record['status'] == 'pass'
+    assert tuple(crate for crate, _ in phase_a_slow_builds) == slow_crates
+    for crate, cmd in phase_a_slow_builds:
+        assert cmd[:3] == ['fake-hwlock', 'build', '--']
+        assert '--locked' in cmd and '--no-run' in cmd and '--message-format=json-render-diagnostics' in cmd
+        assert cmd[cmd.index('-p') + 1] == crate
+    expected_prefix = [
+        'phase-a:workspace-build',
+        *(f'phase-a:slow-build:{crate}' for crate in slow_crates),
+        'phase-a:inventory',
+        'phase-a:cargo-meta',
+        'phase-a:nextest-list',
+        'cpu-gate:enter',
+    ]
+    assert events[:len(expected_prefix)] == expected_prefix
+    assert events[-1] == 'cpu-gate:exit'
+    cargo_suite = next(s for s in record['suites'] if s['suite'] == 'cargo')
+    assert cargo_suite['build_s'] == round(2.0 + 1.5 * len(slow_crates))
+
+
+@pytest.mark.parametrize('with_base', [False, True])
+def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tmp_path, monkeypatch, with_base):
+    """If a --slow package prebuild fails in Phase A, fail immediately without acquiring cpu-gate or running scripts."""
+    slow_crates = tuple(dict.fromkeys(crate for crate, _ in gate.SLOW_TESTS))
+    failing_crate = slow_crates[-1]
+    monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('slow prebuild failure acquired cpu-gate lease'))
+    monkeypatch.setattr(gate, 'scripts', lambda *a, **k: pytest.fail('slow prebuild failure ran scripts'))
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+    monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: pytest.fail('inventory ran after slow prebuild failure'))
+    checked_cmds = []
+
+    def fake_checked(cmd, **k):
+        checked_cmds.append(cmd)
+        return 'a' * 40 if 'rev-parse' in cmd else ''
+
+    monkeypatch.setattr(gate, 'checked', fake_checked)
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', lambda locks, command, **k: ['fake-hwlock', ','.join(locks), *command])
+
+    build_cmds = []
+
+    def fake_run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        assert cmd[:2] == ['fake-hwlock', 'build'], f'slow prebuild ran outside build lock: {cmd}'
+        build_cmds.append(cmd)
+        if '-p' in cmd and cmd[cmd.index('-p') + 1] == failing_crate:
+            Path(log_path).write_text('error[E0433]: failed to resolve\n')
+            return 101, 1.5
+        Path(log_path).write_text(BUILD_OK)
+        return 0, 1.0
+
+    monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
+    args = SimpleNamespace(
+        **vars(ARGS),
+        task='slow-prebuild-fail',
+        source=ROOT,
+        cargo=True,
+        scripts=True,
+        benches=False,
+        cargo_filter=None,
+        pytest_target='scripts/tests',
+        jobs=4,
+        full=False,
+        slow=True,
+        base='HEAD~1' if with_base else None,
+        take_gate_lease=True,
+    )
+    assert gate.run_gate(args, tmp_path) == 1
+    assert len(build_cmds) == 1 + len(slow_crates)
+    receipt = json.loads((tmp_path / 'cpu-gate.json').read_text())
+    assert receipt['verdict'] == 'failed'
+    assert receipt.get('gate_lease') is None
+    assert 'base' not in receipt
+    assert not any('worktree' in cmd for cmd in checked_cmds)
+    by_suite = {s['suite']: s for s in receipt['suites']}
+    assert by_suite['cargo']['status'] == 'failed'
+    assert by_suite['cargo']['build_exit'] == 101
+    assert by_suite['cargo']['build_complete'] is False
+    assert f'compile failed ({failing_crate}):' in by_suite['cargo']['error']
+    assert by_suite['cargo']['build_log'].endswith(f'cargo-slow-build-{failing_crate}.log')
+    assert by_suite['scripts']['status'] == 'skipped'
+    assert by_suite['scripts']['note'] == 'skipped after Phase A compile failure'

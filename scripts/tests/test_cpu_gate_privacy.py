@@ -1153,7 +1153,8 @@ def _rust_steps(monkeypatch, tmp_path, on_command, nextest=True, after=lambda nu
     return link, started
 
 
-RUST_COMMANDS = ('build', 'test list', 'nextest cargo metadata', 'nextest binaries metadata',
+RUST_COMMANDS = ('build', *('slow build',) * len(dict.fromkeys(crate for crate, _ in gate.SLOW_TESTS)),
+                 'test list', 'nextest cargo metadata', 'nextest binaries metadata',
                  'tests', 'doc tests', *('slow test',) * len(gate.SLOW_TESTS))
 
 

@@ -50,10 +50,11 @@ recording each bench's medians. Everything lives under
 directories guarded by a non-blocking per-target flock, falling back to -{run_id} overflow only
 on concurrent contention for the same task+mode), per-invocation TMPDIR (tmp/run-<run_id>/) and
 pytest's basetemp. Submodules are initialized at their pinned commits first.
-Compiling and test-inventory/metadata preparation (cargo test --no-run, cargo test --list,
-cargo metadata, cargo-nextest list, and release bench --no-run) run in Phase A holding
-ONLY a PeerSwarm build slot (no cpu-gate lease); failed Phase A compiles exit cleanly
-without ever acquiring cpu-gate and explicitly record remaining requested suites as skipped.
+Compiling and test-inventory/metadata preparation (cargo test --no-run, --slow package
+--no-run prebuilds, cargo test --list, cargo metadata, cargo-nextest list, and release
+bench --no-run) run in Phase A holding ONLY a PeerSwarm build slot (no cpu-gate lease);
+failed Phase A compiles exit cleanly without ever acquiring cpu-gate and explicitly record
+remaining requested suites as skipped.
 Phase B acquires ONLY the cpu-gate lease (no build slot) and runs tests alongside pytest:
 when cargo-nextest is installed, the main test suite runs via --cargo-metadata and
 --binaries-metadata with zero cargo/rustc invocations. Doctests (cargo test --doc, since
@@ -2026,11 +2027,36 @@ def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease, *, p
     )
     complete = cargo_build_succeeded(build_log)
     result = dict(suite='cargo', build_exit=code, build_complete=complete, build_s=round(build_s), build_log=str(build_log),
-                  compiler_cache=compiler_cache_receipt(env, target, cache_run),
                   scrubbed_env=scrubbed_lease, deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
                   **({'placement_inputs': placement} if placement is not None else {}))
     if code or not complete:
+        result['compiler_cache'] = compiler_cache_receipt(env, target, cache_run)
         return None, {**result, 'status': 'failed', 'error': f'compile failed: {compile_failure(build_log, code)}'}
+    if getattr(args, 'slow', False):
+        for crate in dict.fromkeys(crate for crate, _ in SLOW_TESTS):
+            build_folder(root, env)
+            log(f'cargo: compiling slow tests for {crate} (build slot held while compiling; no cpu-gate lease)')
+            slow_build_log = private_logs(root) / f'cargo-slow-build-{crate}.log'
+            slow_code, slow_s = run_build_locked(
+                ['cargo', 'test', '--locked', '-p', crate, '--no-run', '--message-format=json-render-diagnostics'],
+                slow_build_log, env, root, source / 'rust', args.cargo_build_timeout,
+                owner='cpu-gate-cargo',
+                check_folder=False,
+            )
+            build_s += slow_s
+            slow_complete = cargo_build_succeeded(slow_build_log)
+            if slow_code or not slow_complete:
+                result.update(
+                    build_exit=slow_code,
+                    build_complete=False,
+                    build_s=round(build_s),
+                    build_log=str(slow_build_log),
+                    compiler_cache=compiler_cache_receipt(env, target, cache_run),
+                )
+                return None, {**result, 'status': 'failed',
+                              'error': f'compile failed ({crate}): {compile_failure(slow_build_log, slow_code)}'}
+        result['build_s'] = round(build_s)
+    result['compiler_cache'] = compiler_cache_receipt(env, target, cache_run)
     try:
         policy = test_policy(source, args)
     except (OSError, ValueError, SyntaxError, KeyError):
@@ -2891,13 +2917,14 @@ def _run_base_two_phase(args, root):
 
 
 def run_gate(args, root):
+    started = time.strftime('%Y-%m-%dT%H:%M:%S%z')
     take_lease = getattr(args, 'take_gate_lease', False)
     base_record = None
     if args.base and take_lease:
         head_record, base_record = _run_base_two_phase(args, root)
     else:
         head_record = gate(args.source.resolve(), root / 'head', args, take_lease=take_lease)
-    record = {'task': args.task, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+    record = {'task': args.task, 'started': started,
               'gate_lease': getattr(args, 'gate_lease', None),
               'resolved_tools': getattr(args, 'resolved_tools', None),
               'full': getattr(args, 'full', False),
