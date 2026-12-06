@@ -242,7 +242,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
             RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &diagnostics))?,
     ];
     for (i, rank) in ranks.iter().enumerate() {
-        rank.configure_decode_buckets(&programs[i], bucket_mode, request.decode_graphs,
+        rank.configure_decode_buckets(&programs[i], bucket_mode, !request.graph_reserve.is_empty(),
             request.attention == crate::placement::AttentionPlacement::Context)?;
     }
     if request.drafter {
@@ -623,7 +623,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
             target.context, target.static_weights, request.attention))?;
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
-    rank.configure_decode_buckets(&programs, bucket_mode, request.decode_graphs,
+    rank.configure_decode_buckets(&programs, bucket_mode, !request.graph_reserve.is_empty(),
         request.attention == crate::placement::AttentionPlacement::Context)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
