@@ -57,6 +57,34 @@ def test_ergo_ordered_route_slots_are_a_separate_native_selector():
     assert "select_fast_kernel" not in wrapper
     assert source.count("select_ergo_kernel<<<") == 1
 
+def test_ergo_live_selector_is_the_exact_selector_behind_a_live_row_guard():
+    import re
+    source = (ROOT / "native/shared/cuda/expert_router.cu").read_text()
+    def body(start):
+        text = source[source.index(start):]
+        text = text[text.index("{") + 1:text.index("\n}\n")]
+        # The live kernel spells the warp argmax through the shared helper.
+        loop = re.compile(r"for\(int offset=16;offset;offset>>=1\) \{\s*const float ov=__shfl_down_sync"
+                          r"\(0xffffffffu,v,offset\);\s*const uint32_t oi=__shfl_down_sync\(0xffffffffu,i,offset\);"
+                          r"\s*if\(ov>v \|\| \(ov==v && oi<i\)\) \{v=ov;i=oi;\}\s*\}")
+        text = loop.sub("warp_argmax_reduce(v,i);", text)
+        text = re.sub(r"//[^\n]*", "", text)
+        return [line.strip() for line in text.splitlines() if line.strip()]
+    exact = body("void __launch_bounds__(512) select_ergo_kernel(")
+    live = body("void __launch_bounds__(512) select_ergo_live_kernel(")
+    guard = "if(inactive_live_row(row,tid,topk,live_rows_ptr,ids,routing)) return;"
+    assert live.count(guard) == 1 and live.index(guard) == 3, "padded rows exit before any read"
+    live.remove(guard)
+    assert live == exact, "a live row runs the exact selector's arithmetic"
+    wrapper = source[source.index('extern "C" int32_t cuteafd_ergo_router_select_live('):]
+    wrapper = wrapper[:wrapper.index("\n}\n")]
+    assert "if(!live_rows_ptr) return cuteafd_ergo_router_select(logits,bias,ids,weights,rows,stream);" in wrapper
+    assert "valid_live_router_buffers(logits,ids,weights,rows,256,8,live_rows_ptr)" in wrapper
+    assert source.count("select_ergo_live_kernel<<<") == 1
+    header = (ROOT / "native/shared/include/cuteafd_router.h").read_text()
+    assert "cuteafd_ergo_router_select_live(" in header
+
+
 def test_v41_projection_uses_aot_without_native_score_fallback():
     source = (ROOT / "native/shared/cuda/expert_router.cu").read_text()
     router = source[source.index('extern "C" int32_t cuteafd_v41_router('):
