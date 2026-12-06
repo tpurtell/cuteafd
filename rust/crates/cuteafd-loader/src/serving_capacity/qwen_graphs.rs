@@ -336,6 +336,12 @@ pub struct QwenWorkspaceRequests {
 }
 
 impl QwenWorkspaceRequests {
+    /// Every physical request, for one aggregate owner whose payload is `bytes()`.
+    pub fn requests(&self) -> Vec<u64> {
+        self.activation.iter().chain(&self.router_sampler).copied()
+            .chain([self.program_scratch, self.index_scratch, self.record_map, self.pool_map]).collect()
+    }
+
     pub fn bytes(&self) -> u64 {
         self.activation.iter().chain(&self.router_sampler).sum::<u64>()
             + self.program_scratch + self.index_scratch + self.record_map + self.pool_map
@@ -515,6 +521,34 @@ impl QwenAdmissionInputs<'_> {
     }
 }
 
+/// The physical requests of each step workspace `qwen_admission` charges, keyed
+/// by its item group. The admission prices each of these items as the sum of
+/// its requests, so an aggregate owner's SM120 backing reads this same list.
+pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'static str, QwenWorkspaceRequests)> {
+    let decode_rows = inputs.decode_capacity();
+    let mapped = inputs.ple.map(|p| p.0);
+    let ple_fp8 = inputs.ple.is_some_and(|p| p.1);
+    let scratch = |decode: bool| inputs.manifest
+        .map_or((0, 0), |m| qwen_step_scratch_rows(m, decode, decode_rows, ple_fp8, inputs.kv_format));
+    let step = |rows: u64, waves: u64, decode: bool, terminal: u64| {
+        let (scratch, topk) = scratch(decode);
+        qwen_step_workspace_requests(inputs.cfg, rows, waves, decode, terminal, mapped, scratch, topk)
+    };
+    // Page tables follow the pool (`per_token`), so every map here is its 256 B minimum.
+    let mut steps = vec![("decode step", step(decode_rows as u64, 1, true, 0))];
+    match inputs.prefill_shape {
+        Some(shape) => {
+            let terminal = if inputs.mtp { inputs.prefill_rows } else { 0 };
+            steps.push(("prefill step", step(shape.unit_rows, shape.waves, false, terminal)));
+            if inputs.mtp {
+                steps.push(("prefill MTP step", step(shape.unit_rows, 1, false, 0)));
+            }
+        }
+        None => steps.push(("prefill step", step(inputs.prefill_rows.max(1), 1, false, 0))),
+    }
+    steps
+}
+
 pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, super::CacheGeometryError> {
     use cuteafd_core::memory_layout::Category;
     let decode_rows = inputs.decode_capacity();
@@ -526,28 +560,12 @@ pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission,
     let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;
     let tables_per_unit = (1 + decode_rows as u64 + u64::from(separate_mtp)) * 5 * 4;
     let per_token = (rank.persistent_unit_bytes + rank.pool_metadata_unit_bytes + tables_per_unit).div_ceil(unit);
-    let ple_fp8 = inputs.ple.is_some_and(|p| p.1);
-    let mapped = inputs.ple.map(|p| p.0);
-    let workspace = |decode: bool| {
-        let (scratch, topk) = inputs.manifest.map_or((0, 0), |m| qwen_step_scratch_rows(m, decode, decode_rows, ple_fp8, inputs.kv_format));
-        let (t, logits) = if decode { (decode_rows as u64, decode_rows as u64) } else { (inputs.prefill_rows.max(1), 1) };
-        // Page tables follow the pool (per_token above).
-        if !decode {
-            if let Some(shape) = inputs.prefill_shape {
-                let terminal = if inputs.mtp { inputs.prefill_rows } else { 0 };
-                return qwen_unit_workspace_bytes(inputs.cfg, shape, terminal, logits, mapped, scratch, topk);
-            }
-        }
-        qwen_workspace_bytes(inputs.cfg, t, decode, logits, 0, mapped, scratch, topk)
-    };
-    let mtp_workspace = if separate_mtp {
-        let (scratch, topk) = inputs.manifest.map_or((0, 0), |m| qwen_step_scratch_rows(m, false, decode_rows, ple_fp8, inputs.kv_format));
-        qwen_workspace_bytes(inputs.cfg, inputs.prefill_shape.unwrap().unit_rows, false, 1, 0, mapped, scratch, topk)
-    } else { 0 };
+    let steps = qwen_admission_step_requests(inputs);
+    let workspace = |group: &str| steps.iter().find(|(name, _)| *name == group).map_or(0, |(_, step)| step.bytes());
     let items = vec![
-        (Category::Workspace, "decode step", workspace(true)),
-        (Category::Workspace, "prefill step", workspace(false)),
-        (Category::Workspace, "prefill MTP step", mtp_workspace),
+        (Category::Workspace, "decode step", workspace("decode step")),
+        (Category::Workspace, "prefill step", workspace("prefill step")),
+        (Category::Workspace, "prefill MTP step", workspace("prefill MTP step")),
         (Category::Kv, "state", rank.active_state_per_sequence_bytes * inputs.slots + rank.fixed_state_bytes
             + rank.speculative_replay_bytes),
         (Category::Prefix, "marks", inputs.mark_bytes),

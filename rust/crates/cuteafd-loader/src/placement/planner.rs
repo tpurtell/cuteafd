@@ -586,6 +586,8 @@ pub use granularity::{AllocationGranularity, GranularityBacking, GranularityEvid
     exact_owner_tail, first_independent_pages, fixed_request_tails, independent_backing_slack,
     independent_request, sm120_request_backing, weight_arena_components,
     weight_arena_extent_components};
+#[cfg(test)]
+pub(crate) use granularity::testing::assert_tails_bind;
 pub mod native_attention;
 pub mod serving;
 pub use contract::{

@@ -1815,26 +1815,26 @@ impl Model {
                     s.kv_format,
                     true,
                 )?;
-                let mtp_step = qwen_workspace_bytes(
-                    cfg,
-                    s.prefill_rows as u64,
-                    false,
-                    1,
-                    0,
-                    mapped,
-                    general_mtp,
-                    index_mtp,
-                );
+                let mtp_step = qwen_step_workspace_requests(cfg, s.prefill_rows as u64, 1, false, 0, mapped,
+                    general_mtp, index_mtp);
+                let id = "qwen4moe.rtx0.mtp.prefill-step-workspace";
                 add_grouped(
                     c,
-                    "qwen4moe.rtx0.mtp.prefill-step-workspace".into(),
+                    id.into(),
                     "MTP prefill step workspace".into(),
                     loc,
                     Category::Workspace,
                     DRAFT,
-                    ByteCurve::fixed(mtp_step, max),
+                    ByteCurve::fixed(mtp_step.bytes(), max),
                     act,
                 )?;
+                // Its buffers are separate cudaMallocs beside the slot workspaces: one
+                // tail on the same owner, rank and DRAFT lifetime rounds each above 1 MiB.
+                if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id.into(), loc, DRAFT,
+                    mtp_step.requests(), max)? {
+                    tail.activation = act.clone();
+                    c.components.push(tail);
+                }
             }
         }
         Ok(())
@@ -3135,6 +3135,69 @@ mod tests {
                 Some(planes(s.prefill_span_rows() as u64)), "{slot_name}");
             assert_eq!(planes(s.prefill_span_rows() as u64) - planes(0), s.prefill_span_rows() as u64 * 4 * cfg.hidden as u64 * 2);
             assert!(find("qwen4moe.rtx0.mtp.prefill-step-workspace").is_some_and(|b| b > 0), "{slot_name}");
+        }
+        Ok(())
+    }
+
+    /// MoE rank 0 with MTP, unit prefill 2752 rows at H2048: the standalone MTP step
+    /// workspace keeps its DRAFT payload, and its separate cudaMallocs (two 45,088,768 B
+    /// hyper-connection streams among them, 1,048,576 B of backing each) carry one exact
+    /// tail on the same owner, rank and DRAFT lifetime. An equal budget admits and one byte
+    /// less refuses. The ordinary slot backings are the control: TARGET Forecast tails over
+    /// their own typed planes only, and no tail on any other rank or with MTP off.
+    #[test]
+    fn mtp_step_workspace_tail_binds_on_rank_zero_beside_unchanged_slot_tails() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+        assert_eq!(cfg.hidden, 2048);
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        let id = "qwen4moe.rtx0.mtp.prefill-step-workspace";
+        let tail_id = format!("{id}.tail");
+        for (rtx, mtp) in [(1, true), (2, true), (1, false)] {
+            let s = text(rtx, 0, Some(40), mtp, 2752, 1, GqaRowServingLayout::Fp8);
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            let tails = &solved.facts.allocation_granularity;
+            for rank in 0..rtx {
+                for (slot, _) in s.slots() {
+                    let backing = tails.iter().find(|owner|
+                        owner.id == format!("qwen4moe.rtx{rank}.{slot}.workspace-backing")).unwrap();
+                    assert_eq!((backing.location, backing.lifetime, &backing.evidence),
+                        (Location::coordinator(rank as u8), Lifetime::TARGET, &GranularityEvidence::Forecast));
+                    let planes = ["program-scratch", "index-topk-scratch", "router-topk-and-sampler",
+                        "activation-and-auxiliary-planes"].map(|name| format!("qwen4moe.rtx{rank}.{slot}.{name}"));
+                    assert_eq!(backing.backings.iter().map(|owner| owner.backing.clone()).collect::<Vec<_>>(), planes);
+                    assert_eq!(backing.bytes()?, allocation_granularity_forecast(&backing.requests())?);
+                }
+            }
+            // Exactly one tail backs the MTP step workspace; other MTP owners keep their own.
+            let mtp_tails = tails.iter().filter(|owner| owner.id == tail_id
+                || owner.backings.iter().any(|backing| backing.backing == id)).collect::<Vec<_>>();
+            if !mtp {
+                assert!(mtp_tails.is_empty() && !solved.facts.allocations.iter().any(|owner| owner.id == id));
+                continue;
+            }
+            assert_eq!(mtp_tails.iter().map(|owner| owner.id.as_str()).collect::<Vec<_>>(), [tail_id.as_str()]);
+            let owner = solved.facts.allocations.iter().find(|owner| owner.id == id).unwrap();
+            let tail = mtp_tails[0];
+            assert_eq!((owner.location, owner.lifetime, owner.view.is_none()), (Location::coordinator(0), DRAFT, true));
+            assert_eq!((tail.location, tail.lifetime, &tail.evidence),
+                (owner.location, DRAFT, &GranularityEvidence::IndependentLarge));
+            assert_eq!(tail.backings.len(), 1);
+            assert_eq!(tail.backings[0].backing, id);
+            let requests = &tail.backings[0].requests;
+            assert_eq!(requests.iter().sum::<u64>(), owner.bytes, "payload is the sum of its requests");
+            assert_eq!(requests[..2], [2752 * 4 * 2048 * 2; 2]);
+            assert_eq!(requests[..2], [45_088_768; 2]);
+            assert_eq!(independent_backing_slack(requests[..2].iter().copied())?, 2 * 1_048_576);
+            assert_eq!(tail.bytes()?, independent_backing_slack(requests.iter().copied())?);
+            if rtx == 1 {
+                let (general, index) = core.workspace(2752, true, true, true, true, true, s.kv_format, true)?;
+                assert_eq!(*requests,
+                    qwen_step_workspace_requests(&cfg, 2752, 1, false, 0, mapped, general, index).requests());
+            }
+            let bytes = crate::placement::planner::assert_tails_bind(&solved, &[tail_id.as_str()],
+                Location::coordinator(0));
+            assert!(bytes >= 2 * 1_048_576, "{bytes}");
         }
         Ok(())
     }
