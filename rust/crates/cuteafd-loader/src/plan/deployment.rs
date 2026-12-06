@@ -144,15 +144,19 @@ impl<'a> DeploymentSpec<'a> {
         let exl3 = report.experts.as_ref().is_some_and(|e| e.package.contains("exl3"));
         let topology = Topology { tp: ranks };
         let mut spark_packages = std::collections::BTreeMap::new();
+        let pmul = report.hybrid_codec == Some(super::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let pmul_roles = report.pmul_roles.as_ref();
-        ensure!(pmul_roles.is_some() == report.startup_admission.is_some(),
+        ensure!(pmul_roles.is_some() == report.startup_admission.is_some()
+            && pmul_roles.is_some() == (pmul && report.wip_launchable()),
             "incomplete Kimi PMUL role or pending startup admission");
-        if pmul_roles.is_some() {
-            ensure!(family == "kimi_k3" && native.is_none() && report.experts.is_none() && report.placement_supported
-                && report.solver_placement.is_some(), "Kimi PMUL deployment requires its selected native roles and placement");
+        if pmul {
+            ensure!(family == "kimi_k3" && native.is_none() && report.experts.is_none(),
+                "Kimi PMUL deployment requires its native expert format");
+            ensure!(pmul_roles.is_none() || (report.placement_supported && report.solver_placement.is_some()),
+                "Kimi PMUL deployment requires its selected native roles and placement");
         }
         ensure!(ranks <= 8, "Spark transport supports at most eight ranks");
-        if ranks > 0 && pmul_roles.is_none() {
+        if ranks > 0 && !pmul {
             let experts = report.experts.as_ref().context("Spark deployment requires an expert package")?;
             let intermediate = report.spec.as_ref().and_then(|spec| spec.moe.as_ref())
                 .context("Spark deployment requires routed expert geometry")?.intermediate;

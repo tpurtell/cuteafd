@@ -224,6 +224,7 @@ INSTALLED_PLANNERS = (
     'installed_mc_views_cover_executable_projection_manifests',
     'installed_qwen_hybrid_min_sim_and_dual_publish_exact_layer_homes',
     'installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners',
+    'installed_kimi_pmul_deployment_preserves_post_role_refusal',
     'commands::plan::tests::installed_kimi_min_auto_context_matches_serve_and_admitted_pool',
     'installed_release_and_example_families_match_dev_d6aecfcb7',
     'families::glm5::weights::inventory_tests::installed_variant_weight_inventory_equals_production_requests',

@@ -1819,6 +1819,31 @@ fn bench_panels_json_cli_matches_fixture_and_selectable_panel_ids() {
 }
 
 #[test]
+fn installed_kimi_pmul_deployment_preserves_post_role_refusal() {
+    let test = "installed_kimi_pmul_deployment_preserves_post_role_refusal";
+    let hf = require_installed_hf_home(test, std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
+    let snapshot = require_installed_snapshot(test, "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
+        Some("958dfca181066f3e63873bba2b96c2e8b70cb2c2"), &hf);
+    let programs = installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
+        &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let output = test_command(env!("CARGO_BIN_EXE_cuteafd")).arg("plan").arg(snapshot)
+        .args(["--deployment", "--layout", "--core-view", "k8-compact", "--rtx", "2", "--spark-ranks", "6",
+            "--decode-rows", "64", "--prefix-slots"]).arg(u64::MAX.to_string())
+        .arg("--workspace-manifest").arg(programs).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let spec: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = &spec["report"];
+    assert_eq!(report["fits"], false);
+    assert_eq!(spec["executable"], false);
+    assert_eq!(spec["wip_launchable"], false);
+    assert!(report.get("startup_admission").is_none());
+    assert!(spec["artifact_requirements"].get("pmul_roles").is_none());
+    assert_eq!(spec["artifact_requirements"]["spark_packages"], serde_json::json!({}));
+    assert!(report["hints"].as_array().unwrap().iter().any(|hint|
+        hint["what"] == "Kimi mark reservation overflow" && hint["how"] == "Reduce prefix retention."), "{report}");
+}
+
+#[test]
 #[ignore = "requires real CUTEAFD_KIMI_SNAPSHOT, CUTEAFD_KIMI_DRAFTER and CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
 fn installed_kimi_tp1_automatic_plan_finishes_within_ten_seconds() {
     let required = |key| std::env::var_os(key).unwrap_or_else(|| panic!("{key} required"));

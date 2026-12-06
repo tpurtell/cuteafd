@@ -307,6 +307,8 @@ pub struct PlanReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_admission: Option<StartupAdmission>,
     #[serde(skip)]
+    hybrid_codec: Option<checkpoint::Exlr8Codec>,
+    #[serde(skip)]
     pub(crate) pmul_roles: Option<crate::families::kimi_k3::pmul::DeploymentRoles>,
     /// Per-role file sizes for the selected native schedules. Excluded from device memory totals.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -499,6 +501,10 @@ impl PlanReport {
                 self.hints.push(Hint { what: "Coordinator SparkNest upload host peak awaits the recorded core transforms and complete group plan.".into(),
                     how: "Startup checks the selected ranks and recorded staging against host memory before joining the load group.".into() });
             }
+        } else {
+            // Budget overflow and component failures can reject a candidate after role validation.
+            self.pmul_roles = None;
+            self.fits = false;
         }
         Ok(())
     }
@@ -506,6 +512,7 @@ impl PlanReport {
     pub(crate) fn refuse_placement(&mut self, what: String, how: impl Into<String>) {
         self.fits = false;
         self.startup_admission = None;
+        self.pmul_roles = None;
         self.placement_supported = false;
         self.hints.push(Hint { what, how: how.into() });
     }
@@ -1096,9 +1103,7 @@ fn plan_of(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanE
         },
         Err(error) => return Err(error),
     }
-    if input.checkpoint().view.as_ref().is_some_and(|view|
-        view.hybrid_codec() == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5))
-    {
+    if report.hybrid_codec == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         report.finish_pmul_candidate(|| crate::families::kimi_k3::pmul::uses_push(&input.checkpoint().snapshot))?;
     }
     Ok(report)
@@ -1108,6 +1113,7 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
         startup_admission: None,
+        hybrid_codec: checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()),
         pmul_roles: None,
         pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
