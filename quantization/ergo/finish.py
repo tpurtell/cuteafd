@@ -318,6 +318,9 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
         combine_writers(root, rolling, run_lineage=run_lineage)
         required = sum(s['receipt']['file_identity']['bytes'] for g in rolling.state['groups'].values()
                        for s in g['shards'] if not (output / s['filename']).is_file())
+        # finalize then packs every group into the published per-layer stack files.
+        required += sum(s['receipt']['file_identity']['bytes'] for g in rolling.state['groups'].values()
+                        for s in g['shards'])
         # restore_groups rechecks exact free space after reclaiming its own
         # verified-directory partials on an interrupted restore.
         if not output.exists() and shutil.disk_usage(adoption_root.parent).free < required:

@@ -165,6 +165,13 @@ These rules come from past runs: Inkling 2, Kimi K3/K3.1, GLM 5.3/Flash, ML4, Mu
 - **Progress reporting:** an update every 30 min via a durable timer, with remaining time and an Asia/Taipei ETA. Exclude the interrupted layer from averages, and allow separately for head/MTP, upload and placement.
 
 ## 9. Output and validation
+- **File layout (TJ, 2026-12-07, item 392):** routed experts use at most one file per layer, and so does core (everything that isn't a routed expert). Files should hold several whole layers and land at 2–5 GB; a layer bigger than 5 GB gets a file of its own and is never split. Each stack gets its own files and never mixes with another: shared experts, shared native core, original core, K8 core, K6 core, and PLE/Engram tables.
+  - Computing and sealing experts in blocks is fine. Only the published files change.
+  - `quantization/file_layout.py` plans the files (`<stack>-NNNNN-of-NNNNN.safetensors`). `DirectMCWriter.finalize` packs its sealed groups with it, then moves them to `<output>.groups/` for the operator to delete.
+  - `mc_package.validate`, `validate_export` and both publishers refuse any other layout.
+  - Loaders find tensors only through the index. Never depend on shard filenames.
+  - To repack a published snapshot without changing its tensor bytes, use `quantization/repack_layout.py SNAPSHOT STAGING [--plan|--stack S|--audit]`. It checks a SHA256 for every tensor.
+  - **Why:** Ergo K4-MC had 2,299 files, with about 32 expert files per layer. One rank's push manifest of 1,600 files went over SparkNest's 128 KiB Create limit (#6894).
 - **MC contract:** follow `docs/mc-checkpoints.md` exactly. Earlier packages needed post-publication repairs (`quantization/mc_repair_*.py`), because of:
   - incomplete `tensor_storage`: use the shared builder, with quant format, bpw, codebook multiplier, in/out/stored features and stored tensors (`85d080f37f`);
   - view declarations not mirrored into the metadata (`05d890fbcf`);

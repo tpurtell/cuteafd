@@ -9,13 +9,16 @@ from __future__ import annotations
 from copy import deepcopy
 import filecmp
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 
+import file_layout
 import mc_package as package
 from core_export import packed_specs
-from kimi_k3.uniform_k2.storage import atomic_json, canonical, file_identity, read_header, verify_receipt
+from kimi_k3.uniform_k2.storage import (atomic_json, canonical, file_identity, fsync_directory, read_header,
+                                       verify_receipt)
 
 VIEWS = ('original', 'k8-compact', 'k6-compact')
 KINDS = ('shared', *VIEWS)
@@ -122,13 +125,23 @@ class DirectMCWriter:
             self.state = dict(schema='cuteafd-direct-mc-writer-v1', **immutable, groups={})
             atomic_json(self.state_path, self.state)
 
+    @property
+    def group_root(self):
+        """Where sealed group shards move once finalize packs the published files."""
+        return self.output.with_name(self.output.name + '.groups')
+
+    def group_path(self, filename):
+        """A sealed group shard: in the output until packed, then in ``group_root``."""
+        moved = self.group_root / filename
+        return moved if not (self.output / filename).exists() and moved.exists() else self.output / filename
+
     def group_complete(self, label):
         """Check committed output stat receipts without reopening retired inputs."""
         group = self.state['groups'].get(label)
         if not group or not group.get('complete'):
             return False
         for shard in group['shards']:
-            verify_receipt(self.output / shard['filename'], shard['receipt'])
+            verify_receipt(self.group_path(shard['filename']), shard['receipt'])
         return True
 
     def write_group(self, label, *, shared=None, original=None, k8=None, k6=None, packed_hashes=None):
@@ -214,6 +227,59 @@ class DirectMCWriter:
         atomic_json(self.state_path, self.state)
         return group
 
+    def pack_layout(self, mappings, sizes, group_shards):
+        """Repack sealed group shards into the published per-stack layer files.
+
+        Groups stay the encoder's durability unit (experts may seal in blocks);
+        the published files follow ``file_layout``: whole layers, 2-5 GB, one
+        stack per file. Every tensor is copied once with a SHA256 per tensor;
+        source copy proofs carried by the groups must match those digests.
+        Sealed group shards then move to ``group_root`` (never deleted here).
+        """
+        stacks, origin = {}, {}
+        for kind in KINDS:
+            for name, filename in mappings[kind].items():
+                stack = file_layout.tensor_stack(name, shared=kind == 'shared', view=kind)
+                stacks.setdefault(stack, {})[name] = sizes[kind][name]
+                origin[stack, name] = (kind, filename)
+        plan = {filename: dict(stack=stack, names=names) for filename, (stack, names)
+                in file_layout.plan_files(stacks).items()}
+        previous = self.state.get('layout')
+        if previous is not None and previous['files'] != plan:
+            raise ValueError('packed layout recovery plan differs')
+        if previous is None:
+            self.state['layout'] = dict(schema='cuteafd-quant-file-layout-v1', files=plan, moved=False)
+            atomic_json(self.state_path, self.state)
+        packed = {kind: {} for kind in KINDS}
+        receipts = {}
+        for filename, row in plan.items():
+            entries, proofs = {}, {}
+            for name in row['names']:
+                kind, source = origin[row['stack'], name]
+                entries[name] = (self.group_path(source), name)
+                proof = group_shards[source].get('original_tensor_proofs', {}).get(name)
+                if proof is not None:
+                    proofs[name] = proof
+                packed[kind][name] = filename
+            receipt = package.write_shard(self.output, filename, entries,
+                dict(producer=self.identity, layout=row['stack']), prove_original=True, verify_checksum=False)
+            copied = receipt['original_tensor_proofs']
+            if any(copied[name]['sha256'] != proof['sha256'] for name, proof in proofs.items()):
+                raise ValueError('packed tensor bytes differ from the sealed group copy proof')
+            # Source proofs (reviewed snapshot path and identity) survive the repack.
+            receipts[filename] = dict(receipt, original_tensor_proofs=dict(copied, **proofs))
+        if not self.state['layout']['moved']:
+            self.group_root.mkdir(exist_ok=True)
+            for source in group_shards:
+                for name in (source, source + '.receipt.json'):
+                    if (self.output / name).exists():
+                        os.replace(self.output / name, self.group_root / name)
+            fsync_directory(self.group_root)
+            fsync_directory(self.output)
+            self.state['layout']['moved'] = True
+            atomic_json(self.state_path, self.state)
+        return packed, receipts
+
     def finalize(self, *, core_selection, configs, quantizes, assets=None,
                  expected_payload_bytes=None, verification='streaming-receipts',
                  k6_use_k8=(), engram=None, expected_shared_specs=None, exl3_codebook=None):
@@ -240,6 +306,7 @@ class DirectMCWriter:
                     mappings[kind][name] = filename
                     sizes[kind][name] = group['sizes'][kind][name]
                     specs[kind][name] = group['specs'][kind][name]
+        mappings, shards = self.pack_layout(mappings, sizes, shards)
         extra_bytes = 0
         if engram is not None:
             if self.family != 'hy4_flash':

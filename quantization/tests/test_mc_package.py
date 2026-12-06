@@ -389,9 +389,14 @@ def test_wrong_source_revision_rejected_before_writes(tmp_path, monkeypatch):
 
 
 def test_publication_packet_is_local_and_detects_changed_metadata(tmp_path, monkeypatch):
+    import mc_publish
     from mc_publish import publication_inventory
     args=fixture(tmp_path,monkeypatch)
     package.assemble(**args)
+    # The inherited parent shard mixes K6 core with shared tensors (item 392 layout rule).
+    with pytest.raises(ValueError,match='one-file-per-layer'):
+        publication_inventory(args['output'])
+    monkeypatch.setattr(mc_publish.file_layout,'require_snapshot_layout',lambda *a,**k: None)
     packet=publication_inventory(args['output'])
     assert packet['repo_id']=='wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC'
     assert packet['copies']=={'mixed.safetensors':'mixed.safetensors'}
@@ -406,9 +411,13 @@ def test_publication_packet_is_local_and_detects_changed_metadata(tmp_path, monk
     ('glm5', 'wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC'),
 ])
 def test_seed_publication_packets_copy_whole_parent_shards(tmp_path, monkeypatch, family, repo):
+    import mc_publish
     from mc_publish import publication_inventory
     args = fixture(tmp_path, monkeypatch, family=family)
     package.assemble(**args)
+    with pytest.raises(ValueError, match='mixed.safetensors mixes stacks'):
+        publication_inventory(args['output'])
+    monkeypatch.setattr(mc_publish.file_layout, 'require_snapshot_layout', lambda *a, **k: None)
     packet = publication_inventory(args['output'])
     assert packet['repo_id'] == repo
     assert packet['copies'] == {'mixed.safetensors': 'mixed.safetensors'}
@@ -519,6 +528,8 @@ def publisher_fixture(tmp_path, monkeypatch):
     import huggingface_hub
     args = fixture(tmp_path, monkeypatch)
     package.assemble(**args)
+    # Legacy seed fixture inherits a mixed parent shard; these tests cover upload mechanics.
+    monkeypatch.setattr(mc_publish.file_layout, 'require_snapshot_layout', lambda *a, **k: None)
     packet = mc_publish.publication_inventory(args['output'])
     api = FakePublishApi(packet)
     monkeypatch.setattr(huggingface_hub, 'HfApi', lambda **kwargs: api)

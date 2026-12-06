@@ -19,6 +19,7 @@ import struct
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts/lib'))
 import mc_manifest
+import file_layout
 from core_export import CODEBOOK_MULTIPLIERS, MCG, MUL1, SUFFIXES, packed_specs
 from kimi_k3.uniform_k2.storage import (
     assemble_shard, atomic_json, canonical, file_identity, fsync_directory, read_header, sha256_file, verify_receipt,
@@ -841,6 +842,9 @@ def validate(output, *, verification='full'):
                       for filename in state['new_shards'])
         if payload != state['direct_payload_bytes']:
             raise ValueError('direct physical payload differs from committed inventory')
+        maps = state['direct_expected_mappings']
+        file_layout.require_layout(file_layout.files_of(maps.values()), file_layout.mc_tensor_stacks(maps),
+                                   what='MC package')
     if family != 'ml4':
         manifest = mc_manifest.validate(load_json(output / mc_manifest.MANIFEST), output)
         _validate_direct_engram(output, manifest, state)

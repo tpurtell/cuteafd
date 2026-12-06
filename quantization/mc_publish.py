@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from hub_requirements import require_qualified_hub
+import file_layout
 import hub_lfs
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file, verify_receipt
 
@@ -38,6 +39,7 @@ def publication_inventory(output):
     if validation['identity'] != state['identity']:
         raise ValueError('validation identity differs from package')
     family = state['identity']['family']
+    file_layout.require_snapshot_layout(output, what='publication')
     new = sorted(state['new_files'] + ['package-validation.json', 'package-provenance.json'])
     expected_hashes = validation['new_file_sha256']
     receipts = state.get('new_shards', {})

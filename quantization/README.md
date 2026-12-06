@@ -11,6 +11,17 @@ It is now public as
 revision `04cada4d3f38584f069e0a7debc53720832d738e`, with a complete hardlinked
 standard HF cache. No base weights were re-uploaded.
 
+## Output file layout (every quant)
+
+Published weights follow TJ's file rule (item 392). Routed experts use at most one file
+per layer, and so does core. Files hold whole layers and aim for 2–5 GB. Shared experts,
+shared native core, original core, each K8/K6 core and PLE/Engram tables each keep
+separate files. `file_layout.py` plans the files, the MC writer and `export_layout.py`
+use it, and the validators and publishers refuse any other layout.
+`repack_layout.py` rewrites an existing snapshot into this layout without changing its
+tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weight and
+scale tables keep their own files.
+
 ## Completed v1 artifact
 
 Public model: https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-v1

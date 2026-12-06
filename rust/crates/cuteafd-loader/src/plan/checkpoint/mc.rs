@@ -179,9 +179,11 @@ impl EngramFp8 {
     fn check_index(&self, weights: &BTreeMap<String, String>, core: &BTreeSet<&str>) -> Result<()> {
         let shards: BTreeSet<&str> = weights.values().map(String::as_str).collect();
         for layer in &self.layers {
-            let number = parse_engram_layer(&layer.tensor)?;
-            let filename = format!("engram-bf16-layer-{number:02}.safetensors");
-            ensure!(weights.get(&layer.tensor).is_some_and(|shard| shard == &filename)
+            parse_engram_layer(&layer.tensor)?;
+            // Found through the index under any shard name; the table owns its shard.
+            let shard = weights.get(&layer.tensor);
+            ensure!(shard.is_some_and(|shard| weights.iter()
+                    .all(|(name, other)| name == &layer.tensor || other != shard))
                 && !core.contains(layer.tensor.as_str()),
                 "BF16 Engram table missing from shared index");
             for part in &layer.parts {
@@ -891,7 +893,8 @@ mod family_tests {
         let dir = tests::copy_fixture();
         // Add a shared BF16 engram entry into every variant index and recompute shared digest & fingerprints.
         let bf16_tensor = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
-        let bf16_shard = "engram-bf16-layer-01.safetensors";
+        // Any shard name: the loader finds the table through the index (packed layout).
+        let bf16_shard = "tables-00001-of-00004.safetensors";
         let fp8_part_tensor = "model.layers.1.engram_layer.multi_head_embedding.embedding.strided_00000";
         let fp8_part_file = "engram-fp8-layer-01-part-00000.safetensors";
         let manifest_path = dir.path().join(MC_MANIFEST);

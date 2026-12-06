@@ -91,6 +91,40 @@ def test_direct_views_mtp_byte_proof_and_retired_encode_resume(tmp_path, monkeyp
     assert writer.finalize(**final)['views'] == receipt['views']
 
 
+def test_expert_blocks_publish_as_one_file_per_layer_and_stack(tmp_path):
+    """Item 392: groups seal experts in blocks; finalize packs whole layers per stack."""
+    import file_layout
+    args, entries, final = fixture(tmp_path)
+    writer = DirectMCWriter(**args)
+    writer.write_group('layer-000', **entries)
+    blocks = {}
+    for block in range(2):
+        path = tmp_path / 'inputs' / f'experts-{block}.safetensors'
+        names = {f'model.layers.1.mlp.experts.{block}.{leaf}': torch.full((64,), block, dtype=torch.int16)
+                 for leaf in ('trellis', 'suh')}
+        save_file(names, path)
+        blocks[block] = {name: (path, name) for name in names}
+        writer.write_group(f'layer-001-experts-{block:03d}-{block + 1:03d}', shared=blocks[block])
+    grouped = {s['filename'] for g in writer.state['groups'].values() for s in g['shards']}
+    receipt = writer.finalize(**final)
+    assert receipt['status'] == 'validated-headers-and-byte-exactness'
+    output = args['output']
+    assert file_layout.require_snapshot_layout(output)['files'] == len(list(output.glob('*.safetensors')))
+    maps = {v: package.inventory(output, package.mc_manifest.FILES[v][0])['mapping'] for v in VIEWS}
+    expert_files = {maps['original'][n] for b in blocks.values() for n in b}
+    assert len(expert_files) == 1 and expert_files.pop().startswith('experts-')
+    assert maps['k8-compact']['model.layers.0.self_attn.q_proj.trellis'].startswith('k8-compact-')
+    assert maps['k6-compact']['model.layers.0.self_attn.q_proj.trellis'].startswith('k6-compact-')
+    # Sealed groups move aside (never deleted) and stay verifiable for a rerun.
+    assert not grouped & {p.name for p in output.iterdir()}
+    assert grouped <= {p.name for p in writer.group_root.iterdir()}
+    for block in blocks.values():
+        for name, (path, _) in block.items():
+            loaded = package.read_header(output / maps['original'][name])[0][name]
+            assert loaded['shape'] == [64]
+    assert writer.finalize(**final)['views'] == receipt['views']
+
+
 def test_nested_tokenizer_asset_preserved_without_escaping_output(tmp_path):
     args, entries, final = fixture(tmp_path)
     tokenizer = tmp_path/'tokenizer.model'

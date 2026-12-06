@@ -98,8 +98,11 @@ def _check_engram_index(engram, weights, core):
     core = set(core)
     for layer in engram["layers"]:
         name = layer["tensor"]
-        filename = f"engram-bf16-layer-{engram_layer(name):02d}.safetensors"
-        _require(weights.get(name) == filename and name not in core,
+        engram_layer(name)
+        # Found through the index under any shard name; the table owns its shard.
+        filename = weights.get(name)
+        _require(filename is not None and name not in core
+                 and all(shard != filename for other, shard in weights.items() if other != name),
                  "BF16 Engram table missing from shared index")
         _require(all(part["tensor"] not in weights and part["file"] not in shards
                      for part in layer["parts"]), "FP8 Engram part leaked into standard index")

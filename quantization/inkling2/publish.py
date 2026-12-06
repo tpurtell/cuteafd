@@ -17,6 +17,7 @@ import tempfile
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import file_layout
 import hub_lfs
 from hub_requirements import require_qualified_hub
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, file_identity, fsync_directory, verify_receipt
@@ -87,6 +88,7 @@ def _validated_package(output, target):
             or state.get('identity', {}).get('family') != target.family or 'direct_core_selection' not in state
             or validation.get('status') != 'validated-headers-and-byte-exactness'):
         raise ValueError('publication requires a validated independent MC package')
+    file_layout.require_snapshot_layout(output, what='publication')
     if target.validate is not None:
         target.validate(output, state, validation)
     return state, validation

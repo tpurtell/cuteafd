@@ -11,6 +11,7 @@ from export_assets import asset_target
 from export_config import model_metadata
 from export_inventory import source_entries
 from export_layout import tensor_group
+import file_layout
 from mixed_recipe import validate_source_tiers
 from write_export import verify_shard
 
@@ -53,6 +54,7 @@ def verify_files(output, plan):
     index_path = asset_target(output, "model.safetensors.index.json")
     if json.loads(index_path.read_text()) != layout["index"]:
         raise ValueError("export index differs from frozen plan")
+    file_layout.require_layout(layout["files"], file_layout.plain_tensor_stacks(layout["index"]["weight_map"]))
     covered, payload = set(), 0
     for filename, names in layout["files"].items():
         path = asset_target(output, filename)

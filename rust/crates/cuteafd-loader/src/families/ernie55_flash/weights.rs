@@ -27,7 +27,7 @@ pub struct Entry {
 pub const HEAD_STEM: &str = "lm_head";
 pub const EMBED_STEM: &str = "model.embed_tokens";
 pub const MTP_PREFIX: &str = "model.mtp.";
-/// Opt-in FlashIndexer tensors (`native-flashindexer-*.safetensors`): exact
+/// Opt-in FlashIndexer tensors (found by leaf name through the index): exact
 /// 64-head DSA is the default, so they are never resident unless enabled.
 pub const FLASHINDEXER_LEAVES: [&str; 2] = ["indexer.linear_gate", "indexer.flashindexer_bias"];
 

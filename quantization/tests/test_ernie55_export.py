@@ -85,7 +85,7 @@ def test_direct_package_with_bare_parameter_and_auxiliary_source(tmp_path):
     for view in export.VIEWS:
         index, config_file, qfile, bits = mc.mc_manifest.FILES[view]
         mapping = json.loads((out / index).read_text())["weight_map"]
-        assert mapping[flash].startswith("native-flashindexer-")
+        assert mapping[flash].startswith("native-")  # shared native stack (item 392 layout)
         assert json.loads((out / config_file).read_text())["quantization_config"]["safetensors_index"] == index
         q = json.loads((out / qfile).read_text())
         assert all(any(re.fullmatch(p, m) for p in q["module_include"]) for m in q["tensor_storage"])
