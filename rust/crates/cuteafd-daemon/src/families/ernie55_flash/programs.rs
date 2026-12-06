@@ -92,20 +92,7 @@ pub(super) fn validate_live_variant(
     base: &cuteafd_ffi::programs::ProgramSpec,
     live: &cuteafd_ffi::programs::ProgramSpec,
 ) -> Result<()> {
-    use anyhow::ensure;
-    ensure!(live.name == format!("{}_live", base.name)
-        && live.pointers.len() == base.pointers.len() + 1
-        && live.pointers[..base.pointers.len()] == base.pointers[..]
-        && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
-        && live.scalar_kinds == base.scalar_kinds
-        && live.capacity_rows == base.capacity_rows
-        && live.scratch == base.scratch
-        && live.geometry["live_rows"] == true,
-        "{}: incompatible live-row ABI", base.name);
-    ensure!(base.geometry.as_object().is_some_and(|fields|
-        fields.iter().all(|(key, value)| live.geometry.get(key) == Some(value))),
-        "{}: live-row geometry changed", base.name);
-    Ok(())
+    cuteafd_ffi::validate_live_twin(base, live, &[])
 }
 
 /// Exact ABI probe without binding or launching a module.

@@ -410,9 +410,18 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
             let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
             let available: BTreeSet<&str> = entries.iter()
                 .filter_map(|entry| entry["name"].as_str()).collect();
-            let live: Vec<_> = target_names.iter().map(|name| format!("{name}_live"))
-                .filter(|name| available.contains(name.as_str())).collect();
-            names.extend(live);
+            for name in &target_names {
+                let live = cuteafd_ffi::live_program_name(name);
+                if !available.contains(live.as_str()) { continue; }
+                // Native family variants are exact ABI twins; shared projections
+                // use their own route-specific (including limited-row) validation
+                // at bind. Never admit a malformed native twin into the inventory.
+                if name.starts_with("ernie55f_") || name.starts_with("ernie55_") {
+                    cuteafd_ffi::validate_live_twin(&selected_spec(&manifest, name)?,
+                        &selected_spec(&manifest, &live)?, &[])?;
+                }
+                names.insert(live);
+            }
         }
         // Scratch is already priced by exact target/draft workspace owners.
         // ProgramSet provides only the shared estimated module residency here.
