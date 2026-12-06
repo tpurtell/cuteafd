@@ -315,14 +315,22 @@ impl<'a> KimiMla<'a> {
         Ok(())
     }
 
-    pub fn attention_live(&self, b: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::attention`].
+    ///
+    /// # Safety
+    /// As [`Self::attention`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn attention_live(&self, b: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.attention(b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let attention = self.attention_live.as_ref()
             .ok_or(KimiMlaError::Invalid("dense MLA *_live program missing"))?;
         validate_projected_attention(b, self.heads, self.rows, self.context, self.splits, self.scratch[1],
             self.cache_format.record_bytes())?;
-        // SAFETY: validated live program, aligned live_rows_ptr, and disjoint extents.
+        // SAFETY: validated live program, disjoint extents, and caller-guaranteed
+        // live readable device `u32` storage for `live_rows_ptr` through replay.
         unsafe { attention.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
             b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.attention_scratch.ptr, live_ptr],
             &[Scalar::I32(b.rows as i32), Scalar::I32(b.requests as i32), Scalar::I64(b.page_table_width as i64),
@@ -340,11 +348,18 @@ impl<'a> KimiMla<'a> {
         Ok(())
     }
 
-    pub fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::produce`].
+    ///
+    /// # Safety
+    /// As [`Self::produce`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/cache/scratch) that remains valid through asynchronous execution and every
+    /// CUDA graph replay referencing this launch.
+    pub unsafe fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.produce(weights, b, stream); }
         validate_producer(weights, b, self.heads, self.rows, self.scratch[0], self.cache_format.record_bytes())?;
-        // SAFETY: validated producer extents, aligned live_rows_ptr and live twins.
+        // SAFETY: validated producer extents and caller-guaranteed live `live_rows_ptr` through replay.
         unsafe { self.producer.launch_live(weights, b, live_rows_ptr, stream)?; }
         Ok(())
     }
@@ -360,14 +375,21 @@ impl<'a> KimiMla<'a> {
         Ok(())
     }
 
-    pub fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::output`].
+    ///
+    /// # Safety
+    /// As [`Self::output`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable output/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.output(weights, b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let output = self.output_live.as_ref()
             .ok_or(KimiMlaError::Invalid("MLA output *_live program missing"))?;
         validate_output(weights, b, self.heads, self.rows, self.scratch[2])?;
-        // SAFETY: validated output operands, aligned live_rows_ptr and live twin.
+        // SAFETY: validated output operands and caller-guaranteed live `live_rows_ptr` through replay.
         unsafe { output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
             weights.output.ptr, b.output.ptr, b.output_scratch.ptr, live_ptr],
             &[Scalar::I32(b.rows as i32)], stream)?; }
@@ -416,7 +438,14 @@ impl<'a> KimiMla<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// all writable outputs/cache/scratch) that remains valid through asynchronous execution and
+    /// every CUDA graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -522,12 +551,19 @@ impl<'a> KimiMlaProjection<'a> {
         Ok(())
     }
 
-    pub fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::produce`].
+    ///
+    /// # Safety
+    /// As [`Self::produce`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/cache/scratch) that remains valid through asynchronous execution and every
+    /// CUDA graph replay referencing this launch.
+    pub unsafe fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.produce(weights, b, stream); }
         validate_producer(weights, b, self.heads, self.rows,
             Self::scratch_bytes_for(b.rows, self.heads)?[0], self.cache_format.record_bytes())?;
-        // SAFETY: validated native operands, aligned live_rows_ptr and live twins.
+        // SAFETY: validated native operands and caller-guaranteed live `live_rows_ptr` through replay.
         unsafe { self.producer.launch_live(weights, b, live_rows_ptr, stream)?; }
         Ok(())
     }
@@ -541,14 +577,21 @@ impl<'a> KimiMlaProjection<'a> {
         Ok(())
     }
 
-    pub fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::output`].
+    ///
+    /// # Safety
+    /// As [`Self::output`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable output/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.output(weights, b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let output = self.output_live.as_ref()
             .ok_or(KimiMlaError::Invalid("K3.1 MLA output *_live program missing"))?;
         validate_output(weights, b, self.heads, self.rows, Self::scratch_bytes_for(b.rows, self.heads)?[1])?;
-        // SAFETY: validated output phase, aligned live_rows_ptr and live twin.
+        // SAFETY: validated output phase and caller-guaranteed live `live_rows_ptr` through replay.
         unsafe { output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
             weights.output.ptr, b.output.ptr, b.output_scratch.ptr, live_ptr],
             &[Scalar::I32(b.rows as i32)], stream)?; }
@@ -643,7 +686,14 @@ impl<'a> KimiIndexProducer<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, weights: KimiIndexWeights, b: KimiIndexBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable cache/outputs/scratch) that remains valid through asynchronous execution and every
+    /// CUDA graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, weights: KimiIndexWeights, b: KimiIndexBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -778,16 +828,25 @@ impl<'a> KimiIndexTopK<'a> {
     /// Table entries and causal frontiers are device metadata owned by the lane.
     /// Scratch is zero-initialized once by its admitted owner, before capture.
     pub fn launch(&self, b: KimiIndexSelection, stream: *mut c_void) -> Result<()> {
-        self.launch_inner(b, std::ptr::null(), stream)
+        // SAFETY: `live_rows_ptr` is null, so the non-live program is launched.
+        unsafe { self.launch_inner(b, std::ptr::null(), stream) }
     }
 
-    pub fn launch_live(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
-        self.launch_inner(b, live_rows_ptr, stream)
+        // SAFETY: caller upholds device, extent, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe { self.launch_inner(b, live_rows_ptr, stream) }
     }
 
-    fn launch_inner(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
+    unsafe fn launch_inner(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         validate_topk_batch(b, self.rows, self.pages, self.mode, self.scored, self.scratch_bytes())?;
         let live_ptr = if live_rows_ptr.is_null() { None } else { Some(check_live_rows_ptr(live_rows_ptr)?) };
@@ -925,7 +984,14 @@ impl<'a> KimiCandidateMerge<'a> {
             &[Scalar::I32(b.rows as i32), Scalar::I32(b.table_stride as i32), Scalar::I32(b.rank as i32)], stream)?; }
         Ok(())
     }
-    pub fn launch_live(&self, b: KimiCandidateBatch, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs) that remains valid through asynchronous execution and every CUDA graph
+    /// replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiCandidateBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -1056,7 +1122,14 @@ impl<'a> KimiSparseMla<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, b: KimiSparseBatch, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiSparseBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -1289,7 +1362,13 @@ impl<'a> KimiMlaPartial<'a> {
 
     /// Zero-waste `*live_rows_ptr` launch preserving exact pointer order
     /// (`active_splits` at index 8 before `live_rows_ptr` at index 9).
-    pub fn launch_live(&self, b: KimiMlaPartialBatch, live_rows_ptr: *const u32,
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiMlaPartialBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -1529,7 +1608,14 @@ impl<'a> KimiResidual<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, b: KimiResidualBatch, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `arena` and `output`) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiResidualBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -1598,7 +1684,13 @@ impl<'a> KimiSitu<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, rows: usize, gate_up: Buffer, output: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `output`) that remains valid through asynchronous execution and every CUDA graph replay.
+    pub unsafe fn launch_live(&self, rows: usize, gate_up: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(rows, gate_up, output, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -1668,20 +1760,26 @@ impl<'a> KimiFfn<'a> {
         mode.validate(gate_up.spec())?;
         validate_projection_manifest(down.spec(), intermediate, 7168)?;
         KimiFfnMode::Direct.validate(down.spec())?;
+        let rows = situ.rows.min(gate_up.spec().capacity_rows as usize).min(down.spec().capacity_rows as usize);
         let live_names = [format!("{gate_up_name}_live"), format!("{down_name}_live")];
         let gate_up_live = if let Some(_spec) = programs.spec_optional(&live_names[0])? {
             let p = programs.program(&live_names[0], PROJECTION_LIVE)?;
             validate_projection_manifest_with_live(p.spec(), 7168, 2 * intermediate, true)?;
             mode.validate(p.spec())?;
+            if (p.spec().capacity_rows as usize) < rows {
+                return Err(KimiW8Error::Invalid("FFN gate_up *_live capacity"));
+            }
             Some(p)
         } else { None };
         let down_live = if let Some(_spec) = programs.spec_optional(&live_names[1])? {
             let p = programs.program(&live_names[1], PROJECTION_LIVE)?;
             validate_projection_manifest_with_live(p.spec(), intermediate, 7168, true)?;
             KimiFfnMode::Direct.validate(p.spec())?;
+            if (p.spec().capacity_rows as usize) < rows {
+                return Err(KimiW8Error::Invalid("FFN down *_live capacity"));
+            }
             Some(p)
         } else { None };
-        let rows = situ.rows.min(gate_up.spec().capacity_rows as usize).min(down.spec().capacity_rows as usize);
         Ok(Self { gate_up, situ, down, gate_up_live, down_live, live_names, rows, width: intermediate })
     }
 
@@ -1752,7 +1850,14 @@ impl<'a> KimiFfn<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, b: KimiFfnBatch, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `gate_up`, `activated`, and `output`) that remains valid through asynchronous execution and
+    /// every CUDA graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, b: KimiFfnBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -1763,14 +1868,11 @@ impl<'a> KimiFfn<'a> {
             return Err(KimiW8Error::Invalid("FFN Situ *_live program missing"));
         }
         self.validate_batch(b)?;
-        // SAFETY: validated live twins, aligned live_rows_ptr and disjoint operands.
+        // SAFETY: validated live twins, disjoint operands, and caller-guaranteed live `live_rows_ptr`.
         unsafe {
             gate_up.launch(&[b.input.ptr, b.gate_up_weight.ptr, b.gate_up.ptr, live_ptr],
                 &[Scalar::I32(b.rows as i32)], stream)?;
-        }
-        self.situ.launch_live(b.rows, b.gate_up, b.activated, live_rows_ptr, stream)?;
-        // SAFETY: validated down-projection live twin and ordered dependency on Situ.
-        unsafe {
+            self.situ.launch_live(b.rows, b.gate_up, b.activated, live_rows_ptr, stream)?;
             down.launch(&[b.activated.ptr, b.down_weight.ptr, b.output.ptr, live_ptr],
                 &[Scalar::I32(b.rows as i32)], stream)?;
         }
@@ -1945,7 +2047,14 @@ impl<'a> KimiKda<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, weights: KimiKdaWeights, b: KimiKdaBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable state/normalized/output/replay/scratch buffers) that remains valid through
+    /// asynchronous execution and every CUDA graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, weights: KimiKdaWeights, b: KimiKdaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -2173,8 +2282,9 @@ impl<'a> KimiRmsNorm<'a> {
         let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
             let p = programs.program(&live_name, RMSNORM_LIVE)?;
             validate_norm_manifest(p.spec(), hidden)?;
-            if p.spec().geometry["live_rows"].as_bool() != Some(true) {
-                return Err(KimiW8Error::Invalid("native RMSNorm *_live geometry"));
+            if p.spec().geometry["live_rows"].as_bool() != Some(true)
+                || (p.spec().capacity_rows as usize) < rows {
+                return Err(KimiW8Error::Invalid("native RMSNorm *_live geometry/capacity"));
             }
             Some(p)
         } else { None };
@@ -2195,7 +2305,13 @@ impl<'a> KimiRmsNorm<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `output`) that remains valid through asynchronous execution and every CUDA graph replay.
+    pub unsafe fn launch_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(rows, input, weight, output, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -2224,18 +2340,24 @@ impl<'a> KimiLatent<'a> {
         let up = programs.program("kimik3_latent_up", PROJECTION)?;
         validate_projection_manifest(down.spec(), 7168, 3584)?;
         validate_projection_manifest(up.spec(), 3584, 7168)?;
+        let norm = KimiRmsNorm::load(programs, 3584)?;
+        let rows = norm.rows.min(down.spec().capacity_rows as usize).min(up.spec().capacity_rows as usize);
         let down_live = if let Some(_spec) = programs.spec_optional("kimik3_latent_down_live")? {
             let p = programs.program("kimik3_latent_down_live", PROJECTION_LIVE)?;
             validate_projection_manifest_with_live(p.spec(), 7168, 3584, true)?;
+            if (p.spec().capacity_rows as usize) < rows {
+                return Err(KimiW8Error::Invalid("latent down *_live capacity"));
+            }
             Some(p)
         } else { None };
         let up_live = if let Some(_spec) = programs.spec_optional("kimik3_latent_up_live")? {
             let p = programs.program("kimik3_latent_up_live", PROJECTION_LIVE)?;
             validate_projection_manifest_with_live(p.spec(), 3584, 7168, true)?;
+            if (p.spec().capacity_rows as usize) < rows {
+                return Err(KimiW8Error::Invalid("latent up *_live capacity"));
+            }
             Some(p)
         } else { None };
-        let norm = KimiRmsNorm::load(programs, 3584)?;
-        let rows = norm.rows.min(down.spec().capacity_rows as usize).min(up.spec().capacity_rows as usize);
         Ok(Self { down, down_live, norm, up, up_live, rows })
     }
 
@@ -2251,7 +2373,13 @@ impl<'a> KimiLatent<'a> {
         Ok(())
     }
 
-    pub fn down_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::down`].
+    ///
+    /// # Safety
+    /// As [`Self::down`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `output`) that remains valid through asynchronous execution and every CUDA graph replay.
+    pub unsafe fn down_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.down(rows, input, weight, output, stream); }
         let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
@@ -2285,7 +2413,14 @@ impl<'a> KimiLatent<'a> {
         Ok(())
     }
 
-    pub fn up_live(&self, rows: usize, combined: Buffer, norm_weight: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::up`].
+    ///
+    /// # Safety
+    /// As [`Self::up`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `normalized` and `output`) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn up_live(&self, rows: usize, combined: Buffer, norm_weight: Buffer,
         normalized: Buffer, up_weight: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() {
@@ -2302,10 +2437,12 @@ impl<'a> KimiLatent<'a> {
                 if writer != other { reject_overlap(buffers[writer], buffers[other])?; }
             }
         }
-        self.norm.launch_live(rows, combined, norm_weight, normalized, live_rows_ptr, stream)?;
-        // SAFETY: validated live program, aligned live_rows_ptr and ordered dependency on norm.
-        unsafe { up.launch(&[normalized.ptr, up_weight.ptr, output.ptr, live_ptr],
-            &[Scalar::I32(rows as i32)], stream)?; }
+        // SAFETY: validated live program, disjoint buffers, and caller-guaranteed live `live_rows_ptr`.
+        unsafe {
+            self.norm.launch_live(rows, combined, norm_weight, normalized, live_rows_ptr, stream)?;
+            up.launch(&[normalized.ptr, up_weight.ptr, output.ptr, live_ptr],
+                &[Scalar::I32(rows as i32)], stream)?;
+        }
         Ok(())
     }
 }
@@ -3608,5 +3745,85 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(&err, KimiW8Error::Program(e) if e.to_string().contains("corrupt kimi situ live record")), "{err}");
+    }
+
+    #[test]
+    fn ffn_and_latent_live_loaders_reject_capacity_below_common_capacity() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let ptrs = |names: &[&str]| names.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>();
+        let proj = |name: &str, width: usize, outputs: usize, cap: u32, live: bool| {
+            let mut geom = serde_json::json!({
+                "width": width, "outputs": outputs,
+                "output_dtype": "torch.bfloat16", "skinny_rows": 0,
+            });
+            if live { geom["live_rows"] = serde_json::json!(true); }
+            serde_json::json!({
+                "name": name, "capacity_rows": cap,
+                "pointers": ptrs(if live { PROJECTION_LIVE } else { PROJECTION }),
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom,
+            })
+        };
+        let situ = |cap: u32, live: bool| {
+            let mut geom = serde_json::json!({"intermediate": 3072});
+            if live { geom["live_rows"] = serde_json::json!(true); }
+            serde_json::json!({
+                "name": if live { "kimik3_situ_i3072_live" } else { "kimik3_situ_i3072" },
+                "capacity_rows": cap,
+                "pointers": ptrs(if live { SITU_LIVE } else { SITU }),
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom,
+            })
+        };
+        let load_ffn = |gate_up_live_cap: u32, down_live_cap: u32| {
+            let entries = vec![
+                situ(128, false), situ(128, true),
+                proj("kimik3_ffn_gate_up_i3072", 7168, 6144, 128, false),
+                proj("kimik3_ffn_down_i3072", 3072, 7168, 128, false),
+                proj("kimik3_ffn_gate_up_i3072_live", 7168, 6144, gate_up_live_cap, true),
+                proj("kimik3_ffn_down_i3072_live", 3072, 7168, down_live_cap, true),
+            ];
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap()
+                .with_manifest_value(serde_json::json!({"programs": entries})).unwrap();
+            KimiFfn::load(&programs, 3072, KimiFfnMode::Direct).map(|f| f.has_live())
+        };
+        assert_eq!(load_ffn(128, 128).unwrap(), true);
+        assert_eq!(load_ffn(256, 256).unwrap(), true);
+        assert!(matches!(load_ffn(64, 128), Err(KimiW8Error::Invalid("FFN gate_up *_live capacity"))));
+        assert!(matches!(load_ffn(128, 64), Err(KimiW8Error::Invalid("FFN down *_live capacity"))));
+
+        let norm = |cap: u32, live: bool| {
+            let mut geom = serde_json::json!({"hidden": 3584});
+            if live { geom["live_rows"] = serde_json::json!(true); }
+            serde_json::json!({
+                "name": if live { "kimik3_rmsnorm_h3584_live" } else { "kimik3_rmsnorm_h3584" },
+                "capacity_rows": cap,
+                "pointers": ptrs(if live { RMSNORM_LIVE } else { RMSNORM }),
+                "scalars": [{"type": "int32"}, {"type": "float32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom,
+            })
+        };
+        let load_latent = |norm_live_cap: u32, down_live_cap: u32, up_live_cap: u32| {
+            let entries = vec![
+                norm(128, false), norm(norm_live_cap, true),
+                proj("kimik3_latent_down", 7168, 3584, 128, false),
+                proj("kimik3_latent_up", 3584, 7168, 128, false),
+                proj("kimik3_latent_down_live", 7168, 3584, down_live_cap, true),
+                proj("kimik3_latent_up_live", 3584, 7168, up_live_cap, true),
+            ];
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap()
+                .with_manifest_value(serde_json::json!({"programs": entries})).unwrap();
+            KimiLatent::load(&programs).map(|l| l.has_live())
+        };
+        assert_eq!(load_latent(128, 128, 128).unwrap(), true);
+        assert!(matches!(load_latent(64, 128, 128), Err(KimiW8Error::Invalid("native RMSNorm *_live geometry/capacity"))));
+        assert!(matches!(load_latent(128, 64, 128), Err(KimiW8Error::Invalid("latent down *_live capacity"))));
+        assert!(matches!(load_latent(128, 128, 64), Err(KimiW8Error::Invalid("latent up *_live capacity"))));
     }
 }

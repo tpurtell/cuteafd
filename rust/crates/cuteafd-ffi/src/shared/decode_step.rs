@@ -69,11 +69,13 @@ pub enum LiveDecodeAbiSymbol {
     LoadNarrowF32Bf16,
     /// `cuteafd_bf16_f32_add_live_async` (BF16 + F32 -> F32 fused add).
     Bf16F32Add,
+    /// `cuteafd_peer_copy_rows_live_async` (pitched row copy / BF16 gate-up interleave).
+    PeerCopyRows,
 }
 
 impl LiveDecodeAbiSymbol {
     /// Every shared zero-waste `*live_rows_ptr` native ABI symbol exported by `libcuteafd_native.so`.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::RouterSelect,
         Self::RouterSelectSoftmax,
         Self::EmbedGatherBf16,
@@ -85,6 +87,7 @@ impl LiveDecodeAbiSymbol {
         Self::PeerAddBf16,
         Self::LoadNarrowF32Bf16,
         Self::Bf16F32Add,
+        Self::PeerCopyRows,
     ];
 
     /// Exact C symbol name exported by `libcuteafd_native.so`.
@@ -101,6 +104,7 @@ impl LiveDecodeAbiSymbol {
             Self::PeerAddBf16 => "cuteafd_peer_add_bf16_live_async",
             Self::LoadNarrowF32Bf16 => "cuteafd_load_narrow_f32_bf16_live",
             Self::Bf16F32Add => "cuteafd_bf16_f32_add_live_async",
+            Self::PeerCopyRows => "cuteafd_peer_copy_rows_live_async",
         }
     }
 
@@ -125,6 +129,7 @@ pub struct LiveDecodeAbiRequirements {
     pub peer_add_bf16: bool,
     pub load_narrow_f32_bf16: bool,
     pub bf16_f32_add: bool,
+    pub peer_copy_rows: bool,
 }
 
 impl LiveDecodeAbiRequirements {
@@ -142,6 +147,7 @@ impl LiveDecodeAbiRequirements {
             peer_add_bf16: true,
             load_narrow_f32_bf16: true,
             bf16_f32_add: true,
+            peer_copy_rows: true,
         }
     }
 
@@ -159,6 +165,7 @@ impl LiveDecodeAbiRequirements {
             (self.peer_add_bf16, LiveDecodeAbiSymbol::PeerAddBf16),
             (self.load_narrow_f32_bf16, LiveDecodeAbiSymbol::LoadNarrowF32Bf16),
             (self.bf16_f32_add, LiveDecodeAbiSymbol::Bf16F32Add),
+            (self.peer_copy_rows, LiveDecodeAbiSymbol::PeerCopyRows),
         ];
         pairs.into_iter().filter_map(|(enabled, sym)| enabled.then_some(sym)).collect()
     }
@@ -327,7 +334,7 @@ mod tests {
         // Verify each individual requirement flag yields exactly its matching symbol,
         // explicitly including the 3 symbols previously omitted from the fixed probe
         // (`vocab_head_rows`, `logits_greedy_f32`, `router_select_softmax`) and `rtx_tp2_sum`.
-        let cases: [(LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, &str); 11] = [
+        let cases: [(LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, &str); 12] = [
             (
                 LiveDecodeAbiRequirements { router_select: true, ..Default::default() },
                 LiveDecodeAbiSymbol::RouterSelect,
@@ -382,6 +389,11 @@ mod tests {
                 LiveDecodeAbiRequirements { bf16_f32_add: true, ..Default::default() },
                 LiveDecodeAbiSymbol::Bf16F32Add,
                 "cuteafd_bf16_f32_add_live_async",
+            ),
+            (
+                LiveDecodeAbiRequirements { peer_copy_rows: true, ..Default::default() },
+                LiveDecodeAbiSymbol::PeerCopyRows,
+                "cuteafd_peer_copy_rows_live_async",
             ),
         ];
         for (req, sym, expected_name) in cases {

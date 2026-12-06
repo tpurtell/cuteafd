@@ -178,7 +178,7 @@ pub(crate) fn row_bucket(rows: usize) -> usize {
 /// imported directly from `cuteafd-loader` so loader admission and daemon
 /// capture share a single source of truth.
 pub(crate) use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-    zero_waste_row_bucket, zero_waste_row_buckets,
+    effective_zero_waste_row_buckets, zero_waste_row_bucket, zero_waste_row_buckets,
 };
 
 /// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
