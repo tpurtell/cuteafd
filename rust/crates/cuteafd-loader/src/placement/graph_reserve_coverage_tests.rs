@@ -118,13 +118,30 @@ fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
             (134 << 20, Some(4 << 20), 138 << 20, "working-set reserve"));
         assert_ne!(moe.bytes, flash.bytes);
 
-        // Uncalibrated shapes (SingleSparks, Dual0Spark, DualSparks) and out-of-range
-        // ranks continue failing closed without borrowing FlashNext or Single0Spark.
+        // Dual0Spark ranks 0 and 1 are calibrated from qwen324-dual-census-run1 and stay
+        // strictly distinct from FlashNext's 48-layer EXL3 Dual0Spark working set.
+        for (rank, expected_soft, expected_headroom, expected_hard) in [
+            (0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
+            (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20),
+        ] {
+            let dual_ws = qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, rank)
+                .expect("Dual0Spark rank calibrated");
+            assert_ne!(dual_ws, qwen_working_set(QwenGraphShapeKey::Dual0Spark, rank).unwrap());
+            let dual_moe = qwen4_moe_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
+            let dual_flash = qwen_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
+            assert_eq!(
+                (dual_moe.base_bytes, dual_moe.growth_headroom, dual_moe.bytes, dual_moe.source),
+                (expected_soft, Some(expected_headroom), expected_hard, "working-set reserve"),
+            );
+            assert_ne!(dual_moe.bytes, dual_flash.bytes);
+        }
+
+        // Uncalibrated Spark shapes (SingleSparks, DualSparks) and out-of-range
+        // ranks continue failing closed without borrowing FlashNext or 0-Spark calibrations.
         for (key, rank) in [
             (QwenGraphShapeKey::Single0Spark, 1),
+            (QwenGraphShapeKey::Dual0Spark, 2),
             (QwenGraphShapeKey::SingleSparks, 0),
-            (QwenGraphShapeKey::Dual0Spark, 0),
-            (QwenGraphShapeKey::Dual0Spark, 1),
             (QwenGraphShapeKey::DualSparks, 0),
             (QwenGraphShapeKey::DualSparks, 1),
         ] {

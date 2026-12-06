@@ -115,10 +115,9 @@ pub fn qwen_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
 /// W8A8 FP8 experts, empty startup prewarm and empty pins, lazy capture under
 /// the shared default donor rule).
 ///
-/// Calibrated from the bounded physical 1-RTX census (`qwen324-census-run1`,
-/// `5457bca534`, `gpu0` NVIDIA RTX PRO 6000 Blackwell SM120, `3/3` runs
-/// bit-identical, `0 B` closure discrepancy, `<= 4 GiB` trial cap):
-/// - `Single0Spark` rank 0 (`Qwen/Qwen4-35B-A3B-FP8@7e689cc8`, 1 RTX / 0 Sparks):
+/// Calibrated from bounded physical SM120 RTX PRO 6000 Blackwell censuses:
+/// - `Single0Spark` rank 0 (`qwen324-census-run1`, `5457bca534`, `gpu0`, `3/3`
+///   runs bit-identical, `0 B` closure discrepancy, `<= 4 GiB` trial cap):
 ///   * `W1Base` (`rows 1..=4`, `ps=64`, 204 execs, 3,540 nodes): 26.00 MiB (27,262,976 B).
 ///   * `W1Full` (`W1Base + W1QsaStrides`, `ps=64,128`, 284 execs, 5,100 nodes):
 ///     38.00 MiB (39,845,888 B).
@@ -128,23 +127,54 @@ pub fn qwen_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
 ///     capture across 872 captures: 2.00 MiB (2,097,152 B).
 ///   * Resolved: `soft = 134 MiB` (140,509,184 B), `growth_headroom = 4 MiB`
 ///     (4,194,304 B), `hard = 138 MiB` (144,703,488 B).
+/// - `Dual0Spark` ranks 0 & 1 (`qwen324-dual-census-run1`, job `#6820`, `922215d450`,
+///   `gpu0+gpu1`, solved whole-layer split `12/28` layers -> `13/28` segments, `3/3`
+///   runs bit-identical, `0 B` closure discrepancy, byte-identical isolated vs
+///   unisolated, `<= 4 GiB/rank` trial cap):
+///   * Rank 0 (`13` segments): `W1Full` (`88` execs) = 8.00 MiB (8,388,608 B),
+///     max complete-step growth = 4.00 MiB (4,194,304 B), largest isolated single
+///     capture = 2.00 MiB (2,097,152 B), Run 3 ext (`182` execs) = 24.00 MiB
+///     (25,165,824 B; 80 MiB below soft cap).
+///     Resolved: `soft = 104 MiB` (109,051,904 B), `growth_headroom = 4 MiB`
+///     (4,194,304 B), `hard = 108 MiB` (113,246,208 B).
+///   * Rank 1 (`28` segments): `W1Full` (`196` execs) = 26.00 MiB (27,262,976 B),
+///     max complete-step growth = 8.00 MiB (8,388,608 B; W1 step = 4.00 MiB),
+///     largest isolated single capture = 4.00 MiB (4,194,304 B; W1 = 2.00 MiB),
+///     Run 3 ext (`406` execs) = 56.00 MiB (58,720,256 B; 66 MiB below soft cap).
+///     Resolved: `soft = 122 MiB` (127,926,272 B), `growth_headroom = 8 MiB`
+///     (8,388,608 B), `hard = 130 MiB` (136,314,880 B).
 const MOE_SINGLE_WORKING_SET: crate::placement::graph_reserve::WorkingSet =
     crate::placement::graph_reserve::WorkingSet {
         w1: 39_845_888,
         step_growth: 8_388_608,
         capture_growth: 2_097_152,
     };
+const MOE_DUAL_WORKING_SET: [crate::placement::graph_reserve::WorkingSet; 2] = [
+    crate::placement::graph_reserve::WorkingSet {
+        w1: 8_388_608,
+        step_growth: 4_194_304,
+        capture_growth: 2_097_152,
+    },
+    crate::placement::graph_reserve::WorkingSet {
+        w1: 27_262_976,
+        step_growth: 8_388_608,
+        capture_growth: 4_194_304,
+    },
+];
 
 /// Measured exact-row C1 working-set census inputs for `qwen4_moe` (40 layers /
-/// 41 segments, BF16 core + W8A8 experts). Only `(Single0Spark, 0)` is
-/// calibrated (`qwen324-census-run1`, SM120 RTX PRO 6000); `Dual0Spark`,
-/// `SingleSparks`, and `DualSparks` remain `None` until their own physical
-/// censuses are measured. Never silently aliases FlashNext's 48-layer/49-segment
-/// EXL3 working sets (`SINGLE_WORKING_SET` / `DUAL_WORKING_SET`).
+/// 41 segments, BF16 core + W8A8 experts). `(Single0Spark, 0)` (`qwen324-census-run1`)
+/// and `(Dual0Spark, 0 | 1)` (`qwen324-dual-census-run1`) are calibrated on SM120
+/// RTX PRO 6000; `SingleSparks` and `DualSparks` remain `None` until their own
+/// Spark-connected physical censuses are measured. Never silently aliases
+/// FlashNext's 48-layer/49-segment EXL3 working sets (`SINGLE_WORKING_SET` /
+/// `DUAL_WORKING_SET`).
 pub fn qwen4_moe_working_set(key: QwenGraphShapeKey, rank: usize)
     -> Option<crate::placement::graph_reserve::WorkingSet> {
     match (key, rank) {
         (QwenGraphShapeKey::Single0Spark, 0) => Some(MOE_SINGLE_WORKING_SET),
+        (QwenGraphShapeKey::Dual0Spark, 0) => Some(MOE_DUAL_WORKING_SET[0]),
+        (QwenGraphShapeKey::Dual0Spark, 1) => Some(MOE_DUAL_WORKING_SET[1]),
         _ => None,
     }
 }
@@ -155,10 +185,11 @@ pub fn qwen4_moe_working_set(key: QwenGraphShapeKey, rank: usize)
 pub const QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX: u64 = 4 << 30;
 
 /// Fail-closed working-set resolver for `qwen4_moe`. Calibrated shapes
-/// (`Single0Spark` rank 0) resolve through `graph_reserve::current_working_set`;
-/// uncalibrated shapes (`Dual0Spark`, `SingleSparks`, `DualSparks`, or invalid
-/// rank) fail closed with `GraphCensusError::Uncalibrated`, which `QwenMoe`
-/// maps to a typed `Refusal::Unqualified`.
+/// (`Single0Spark` rank 0 and `Dual0Spark` ranks 0..=1) resolve through
+/// `graph_reserve::current_working_set`; uncalibrated shapes (`SingleSparks`,
+/// `DualSparks`, or invalid rank) fail closed with
+/// `GraphCensusError::Uncalibrated`, which `QwenMoe` maps to a typed
+/// `Refusal::Unqualified`.
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
     -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
     let measured = qwen4_moe_working_set(key, rank).ok_or(GraphCensusError::Uncalibrated { key, rank })?;
@@ -371,13 +402,38 @@ mod owner_graph_tests {
             Err(ReserveError::WorkingSetExtra { key: "GPU_GRAPH_RESERVE_EXTRA" }),
         );
 
-        // Out-of-range rank on Single0Spark and every uncalibrated shape (SingleSparks,
-        // Dual0Spark, DualSparks) still fail closed and never borrow FlashNext or Single0Spark.
+        // Dual0Spark ranks 0 and 1 are calibrated from qwen324-dual-census-run1 and stay
+        // distinct from FlashNext's DUAL_WORKING_SET (112/4/116 MiB and 112/8/120 MiB).
+        for (rank, expected_soft, expected_headroom, expected_hard) in [
+            (0usize, 104u64 << 20, 4u64 << 20, 108u64 << 20),
+            (1usize, 122u64 << 20, 8u64 << 20, 130u64 << 20),
+        ] {
+            let dual_ws = qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, rank)
+                .expect("Dual0Spark rank must be calibrated");
+            assert_eq!(dual_ws, MOE_DUAL_WORKING_SET[rank]);
+            assert_ne!(dual_ws, qwen_working_set(QwenGraphShapeKey::Dual0Spark, rank).unwrap());
+            let dual_res = resolve_working_set(None, None, None, rank, dual_ws).unwrap();
+            assert_eq!(
+                (dual_res.base_bytes, dual_res.growth_headroom, dual_res.bytes, dual_res.source),
+                (expected_soft, Some(expected_headroom), expected_hard, "working-set reserve"),
+            );
+            cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+                let live = qwen4_moe_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
+                assert_eq!(live, dual_res);
+                let flash = qwen_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank).unwrap();
+                assert_ne!(
+                    (live.base_bytes, live.growth_headroom, live.bytes),
+                    (flash.base_bytes, flash.growth_headroom, flash.bytes),
+                );
+            });
+        }
+
+        // Out-of-range ranks and every uncalibrated Spark shape (SingleSparks,
+        // DualSparks) still fail closed and never borrow FlashNext or 0-Spark calibrations.
         for (key, rank) in [
             (QwenGraphShapeKey::Single0Spark, 1),
+            (QwenGraphShapeKey::Dual0Spark, 2),
             (QwenGraphShapeKey::SingleSparks, 0),
-            (QwenGraphShapeKey::Dual0Spark, 0),
-            (QwenGraphShapeKey::Dual0Spark, 1),
             (QwenGraphShapeKey::DualSparks, 0),
             (QwenGraphShapeKey::DualSparks, 1),
         ] {
@@ -406,12 +462,12 @@ mod owner_graph_tests {
                 assert_eq!(resolved.effective_extra_bytes, 0, "{key:?} rank {rank}");
                 assert_eq!(resolved.growth_headroom, None, "{key:?} rank {rank}");
                 assert_eq!(resolved.source, "golden graph-census trial cap", "{key:?} rank {rank}");
-                // Trial cap never mutates the calibrated table or lifts uncalibrated shape refusals.
+                // Trial cap never mutates the calibrated table or lifts uncalibrated Spark refusals.
                 assert_eq!(qwen4_moe_working_set(QwenGraphShapeKey::Single0Spark, 0), Some(MOE_SINGLE_WORKING_SET));
+                assert_eq!(qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, 0), Some(MOE_DUAL_WORKING_SET[0]));
+                assert_eq!(qwen4_moe_working_set(QwenGraphShapeKey::Dual0Spark, 1), Some(MOE_DUAL_WORKING_SET[1]));
                 for (uncal_key, uncal_rank) in [
                     (QwenGraphShapeKey::SingleSparks, 0),
-                    (QwenGraphShapeKey::Dual0Spark, 0),
-                    (QwenGraphShapeKey::Dual0Spark, 1),
                     (QwenGraphShapeKey::DualSparks, 0),
                     (QwenGraphShapeKey::DualSparks, 1),
                 ] {

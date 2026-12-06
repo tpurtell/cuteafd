@@ -347,14 +347,55 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         assert!(!report.executable(), "Planned qwen4_moe must never be release-executable yet");
     }
 
-    // 4. Uncalibrated Dual0Spark with decode_graphs=true must fail closed even with a sealed ProgramKit.
-    let dual_uncal = input
-        .plan(&make_options(2, true, Some(manifest_path.clone()), MediaMode::Off))
-        .unwrap();
-    assert!(!dual_uncal.fits && !dual_uncal.placement_supported);
-    assert!(!dual_uncal.native_serving_admitted && !dual_uncal.wip_launchable() && !dual_uncal.executable());
+    // 4. Calibrated Dual0Spark (graphs ON and OFF) admits WIP serving while staying Planned.
+    for decode_graphs in [true, false] {
+        let dual_report = input
+            .plan(&make_options(2, decode_graphs, Some(manifest_path.clone()), MediaMode::Off))
+            .unwrap();
+        assert_eq!(dual_report.runtime, Some(RuntimeStatus::Planned));
+        assert!(
+            dual_report.fits && dual_report.placement_supported && dual_report.native_serving_admitted,
+            "Dual0Spark graphs={decode_graphs} should admit WIP serving: {:?}",
+            dual_report.hints
+        );
+        assert!(dual_report.wip_launchable(), "Dual0Spark graphs={decode_graphs} must be wip_launchable");
+        assert!(!dual_report.executable(), "Planned qwen4_moe must never be release-executable yet");
+    }
 
-    // 5. Unqualified bundled vision must fail closed even on calibrated Single0Spark.
+    // 5. Uncalibrated SingleSparks with decode_graphs=true must fail closed even with a Spark-attached ProgramKit,
+    //    while decode_graphs=false solves cleanly on the same Spark-attached ProgramKit.
+    let spark_kit_dir = tempfile::tempdir().unwrap();
+    let (spark_manifest_path, _spark_lib_path) = build_union_program_kit(spark_kit_dir.path(), true).unwrap();
+    let mut single_sparks_opts = make_options(1, true, Some(spark_manifest_path.clone()), MediaMode::Off);
+    single_sparks_opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+    single_sparks_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+    single_sparks_opts.layout.as_mut().unwrap().prefill_rows = 2048;
+    let sparks_uncal = input.plan(&single_sparks_opts).unwrap();
+    assert!(!sparks_uncal.fits && !sparks_uncal.placement_supported);
+    assert!(!sparks_uncal.native_serving_admitted && !sparks_uncal.wip_launchable() && !sparks_uncal.executable());
+    assert!(
+        sparks_uncal.hints.iter().any(|h| h.what.contains("decode-graph working set is uncalibrated")),
+        "SingleSparks decode_graphs=true should refuse specifically for uncalibrated graphs: {:?}",
+        sparks_uncal.hints
+    );
+    let mut single_sparks_nograph = make_options(1, false, Some(spark_manifest_path), MediaMode::Off);
+    single_sparks_nograph.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+    single_sparks_nograph.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+    single_sparks_nograph.layout.as_mut().unwrap().prefill_rows = 2048;
+    let sparks_ok = input.plan(&single_sparks_nograph).unwrap();
+    assert!(
+        sparks_ok.native_serving_admitted,
+        "SingleSparks decode_graphs=false should solve QwenMoe placement cleanly: {:?}",
+        sparks_ok.hints
+    );
+    assert!(
+        !sparks_ok.hints.iter().any(|h| h.what.contains("Qwen4 MoE placement refused") || h.what.contains("decode-graph working set is uncalibrated")),
+        "SingleSparks decode_graphs=false must not hit QwenMoe placement or graph refusal: {:?}",
+        sparks_ok.hints
+    );
+    assert!(!sparks_ok.executable());
+
+    // 6. Unqualified bundled vision must fail closed even on calibrated Single0Spark.
     let vision = input
         .plan(&make_options(1, true, Some(manifest_path), MediaMode::Auto))
         .unwrap();
