@@ -22,7 +22,7 @@ pub(crate) enum Section {
     DraftFusion,
     DraftLayer,
     DraftCorrection,
-    /// TP1 local SWA layer: optional prev-FFN finish + optional Engram compute + MLA SWA + post-attn + Dense/MoE+EXL3+post-FFN.
+    /// TP1 local SWA layer: optional prev-FFN finish + optional Engram compute + MLA SWA + post-attn + Dense/MoE frontend.
     SwaLocal,
     /// TP1 Spark-routed SWA layer: optional prev-FFN finish + optional Engram compute + MLA SWA + post-attn + router.
     SwaSpark,
@@ -32,11 +32,11 @@ pub(crate) enum Section {
     DsaPre,
     /// TP1 Spark-routed DSA pre-indexer at >2048 context: `DsaPre` + `dsa_index_q` (eliminates separate `DsaIndexQ` launch).
     DsaPreScored,
-    /// TP1 local DSA post-indexer: `mla_dsa_decode` + sink/UV + o_proj + post-attn + MoE+EXL3+post-FFN.
+    /// TP1 local DSA post-indexer: `mla_dsa_decode` + sink/UV + o_proj + post-attn + MoE frontend.
     DsaLocalPost,
     /// TP1 Spark-routed DSA post-indexer: `mla_dsa_decode` + sink/UV + o_proj + post-attn + router.
     DsaSparkPost,
-    /// Post-attn iHC + Dense/MoE frontend (TP2 local/dense; includes TP2 local EXL3 when onboarded).
+    /// Post-attn iHC + Dense/MoE frontend (TP2 local/dense; the local experts follow eagerly).
     FfnFrontend,
     /// Spark-routed post-attention + router on rank 0, or post-attention + shared FFN on rank 1 (TP2).
     SparkRouter,
