@@ -5,6 +5,8 @@ pub(crate) mod admission;
 mod packed_check;
 #[cfg(test)]
 mod placement_tests;
+#[cfg(test)]
+mod row_invariance_tests;
 pub(crate) mod local;
 pub(crate) mod metadata;
 pub(crate) mod pool;
