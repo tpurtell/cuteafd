@@ -215,6 +215,11 @@
       "model": "Amazon-FMR/Ergo",
       "revision": "746d7568105afa62f08e88f7632cef007897e1be",
       "family": "ergo"
+    },
+    {
+      "model": "Qwen/Qwen4-35B-A3B-FP8",
+      "revision": "7e689cc8aa1658cac9c3186dacd502852f312385",
+      "family": "qwen4_moe"
     }
   ],
   "not_installed": [
