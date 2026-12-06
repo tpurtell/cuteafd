@@ -251,14 +251,16 @@ impl CacheLayout {
 
 /// Metadata uploaded to each rank before it consumes a wave. One pinned
 /// source backs both ranks, with the same capacities as the device views.
-pub const WAVE_METADATA: [&str; 12] = [
+pub const WAVE_METADATA: [&str; 13] = [
+    "step_header",
     "positions_i64", "positions_i32", "dsa_slots_i64", "swa_slots_i64",
     "dsa_page_table", "swa_page_table", "dsa_cu_seqlens", "swa_cu_seqlens",
     "swa_seqlens", "idx_limits", "idx_group_pos", "idx_group_slots",
 ];
 
 /// Wave metadata planes when `context_split == true` (adds gathered prefill tables).
-pub const WAVE_METADATA_CONTEXT: [&str; 14] = [
+pub const WAVE_METADATA_CONTEXT: [&str; 15] = [
+    "step_header",
     "positions_i64", "positions_i32", "dsa_slots_i64", "swa_slots_i64",
     "dsa_page_table", "swa_page_table", "dsa_cu_seqlens", "swa_cu_seqlens",
     "swa_seqlens", "idx_limits", "idx_group_pos", "idx_group_slots",
@@ -335,6 +337,7 @@ impl WaveScratchLayout {
         let engram_concat = cfg.engram_concat_width();
 
         let mut views: Vec<(String, usize)> = vec![
+            ("step_header".into(), 16),
             ("positions_i64".into(), (max_rows * 24).max(256)),
             ("positions_i32".into(), (max_rows * 4).max(256)),
             ("dsa_slots_i64".into(), (max_rows * 8).max(256)),

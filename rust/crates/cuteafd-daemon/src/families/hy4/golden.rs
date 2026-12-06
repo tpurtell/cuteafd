@@ -76,6 +76,9 @@ pub(crate) struct GoldenArgs {
     /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at` verification.
     #[arg(long)]
     pub(crate) decode_graphs: bool,
+    /// Match the target attention capture mode used by serving.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Save FP32 logits (`logits.bin`) to this directory.
     #[arg(long, hide = true)]
     pub(crate) save_logits: Option<PathBuf>,
@@ -495,6 +498,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             .collect::<std::result::Result<_, _>>()?;
         engine.configure_graphs(&policies)?;
     }
+    engine.configure_live_buckets(args.decode_graph_buckets, &programs)?;
 
     if args.verify_waves {
         ensure!(prefill_waves >= 2, "--verify-waves requires --prefill-waves >= 2");
@@ -818,7 +822,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let together = engine.draft_batch(&members)?;
-                        if args.decode_graphs {
+                        if engine.draft_graphs_active() {
                             let eager = engine.without_graphs(|e| e.draft_batch(&members))?;
                             for _ in 0..2 {
                                 engine.graph_completed()?;

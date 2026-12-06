@@ -300,7 +300,8 @@ impl ContextStagingLayout {
 }
 
 /// Metadata uploaded to each rank before it consumes a wave.
-pub const WAVE_METADATA: [&str; 7] = [
+pub const WAVE_METADATA: [&str; 8] = [
+    "step_header",
     "positions_i64",
     "positions_i32",
     "dsa_slots_i64",
@@ -311,7 +312,8 @@ pub const WAVE_METADATA: [&str; 7] = [
 ];
 
 /// Additional wave metadata planes uploaded when `context_split == true` (gathered prefill).
-pub const WAVE_METADATA_CONTEXT: [&str; 9] = [
+pub const WAVE_METADATA_CONTEXT: [&str; 10] = [
+    "step_header",
     "positions_i64",
     "positions_i32",
     "dsa_slots_i64",
@@ -404,6 +406,7 @@ impl WaveScratchLayout {
         let tp2_f32_bytes = if tp == 2 { max_rows * h * 4 } else { 256 };
 
         let mut views: Vec<(String, usize)> = vec![
+            ("step_header".into(), 16),
             ("positions_i64".into(), (max_rows * 24).max(256)),
             ("positions_i32".into(), (max_rows * 4).max(256)),
             ("dsa_slots_i64".into(), (max_rows * 8).max(256)),
