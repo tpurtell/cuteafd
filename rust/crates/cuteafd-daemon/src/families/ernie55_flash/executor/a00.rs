@@ -82,7 +82,6 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         state_slots: usize::try_from(capacity.state_slots()?)?,
         pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
-        rtx_expert_spread: false,
         decode_rows: 64,
         prefill_waves: 1,
         stage_rows: 4096,

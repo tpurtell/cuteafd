@@ -96,15 +96,6 @@ pub enum Variable {
         destination: Vec<u8>,
         counts: Vec<usize>,
     },
-    /// Explicit local layer sets, one per option, for a family that spreads
-    /// its RTX expert layers through the routed stack (`RTX_EXPERT_SPREAD`,
-    /// `rtx_onboard::onboard_layers`) instead of taking a prefix. Each set is
-    /// ascending and strictly larger than the previous one; option i owns
-    /// `sets[i]` and the family prices exactly that set.
-    OnboardSets {
-        sets: Vec<Vec<usize>>,
-        destination: Vec<u8>,
-    },
 }
 impl Variable {
     pub(super) fn len(&self) -> usize {
@@ -119,13 +110,11 @@ impl Variable {
             Self::Encoder(values) => values.len(),
             Self::ExpertHome { rank_sets, .. } => rank_sets.len(),
             Self::Onboard { counts, .. } => counts.len(),
-            Self::OnboardSets { sets, .. } => sets.len(),
         }
     }
     pub(super) fn onboard(&self, option: usize) -> u64 {
         match self {
             Self::Onboard { counts, .. } => counts[option] as u64,
-            Self::OnboardSets { sets, .. } => sets[option].len() as u64,
             _ => 0,
         }
     }
@@ -135,7 +124,6 @@ impl Variable {
     pub(super) fn onboard_layers(&self, option: usize) -> &[usize] {
         match self {
             Self::Onboard { layers, counts, .. } => &layers[..counts[option]],
-            Self::OnboardSets { sets, .. } => &sets[option],
             _ => &[],
         }
     }
@@ -672,7 +660,7 @@ impl Contract {
                         }
                     }
                 }
-                Variable::Onboard { destination, .. } | Variable::OnboardSets { destination, .. } => {
+                Variable::Onboard { destination, .. } => {
                     let layers = variable.onboard_layers(option);
                     for &layer in layers {
                         if expert_homes.insert(layer, ExpertDestination::Coordinator {
@@ -749,7 +737,7 @@ impl Contract {
                         return Err(Refusal::InvalidFact("expert rank has no physical budget".into()));
                     }
                 }
-                Variable::Onboard { destination, .. } | Variable::OnboardSets { destination, .. } => {
+                Variable::Onboard { destination, .. } => {
                     if destination.iter().any(|&gpu| !covered(Location::coordinator(gpu))) {
                         return Err(Refusal::InvalidFact("local expert home has no physical budget".into()));
                     }
@@ -876,17 +864,6 @@ impl Contract {
                         || counts.windows(2).any(|pair| pair[0] >= pair[1])
                     {
                         return Err(Refusal::InvalidFact("invalid onboard count profile".into()));
-                    }
-                }
-                Variable::OnboardSets { sets, destination } => {
-                    if sets.is_empty()
-                        || sets.iter().any(|set| set.windows(2).any(|pair| pair[0] >= pair[1]))
-                        || sets.windows(2).any(|pair| pair[0].len() >= pair[1].len())
-                        || destination.is_empty()
-                        || destination.iter().any(|&g| usize::from(g) >= self.gpus)
-                        || destination.windows(2).any(|pair| pair[0] >= pair[1])
-                    {
-                        return Err(Refusal::InvalidFact("invalid onboard set profile".into()));
                     }
                 }
             }

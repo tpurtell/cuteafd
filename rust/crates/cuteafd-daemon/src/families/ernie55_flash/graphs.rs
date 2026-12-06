@@ -622,17 +622,13 @@ mod tests {
         Ok(())
     }
 
-    /// #291 `RTX_EXPERT_SPREAD`: the decode keys a spread layout runs, from
-    /// the executor's own walk (`unit_graph_keys`). Every layer keeps one
-    /// attention section of its own placement; the deferred FFN bit and the
-    /// dSpark-tap landings follow the placement, so a spread runs fewer tap
-    /// landings than the prefix (whose Spark suffix covers every tap) and never
-    /// more keys. The byte census was measured on the prefix only, so a spread
-    /// layout takes the family envelope (`FitRequest::graph_layout`).
+    /// The decode keys an RTX expert prefix runs, from the executor's own walk
+    /// (`unit_graph_keys`). Every layer keeps one attention section of its own
+    /// placement; the deferred FFN bit and the dSpark-tap landings follow the
+    /// placement.
     #[test]
-    fn spread_layouts_run_their_own_sections_and_tap_landings() -> Result<()> {
+    fn decode_keys_follow_the_executor_walk() -> Result<()> {
         use super::super::executor::spark::{SparkExecutor, unit_ffns};
-        use cuteafd_loader::placement::rtx_onboard::onboard_layers;
         let cfg = cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::from_hf(
             &serde_json::from_str(include_str!(
                 "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
@@ -644,58 +640,46 @@ mod tests {
         let count_of = |keys: &[Key], sections: &[Section]| keys.iter().filter(|k| sections.contains(&k.section)).count();
         for deferred in [true, false] {
             for count in [0, 9, 18, 30, 41] {
-                let mut sizes = Vec::new();
-                for spread in [false, true] {
-                    let local = onboard_layers(&routed, count, spread);
-                    let keys = SparkExecutor::unit_graph_keys(&cfg, |layer| local.contains(&layer), true, deferred, 8);
-                    for &key in &keys { limits.validate(key)?; }
-                    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len(), "a key runs once per step");
-                    // One attention section per layer, of the layer's own placement.
-                    for layer in 0..cfg.layers {
-                        let spark = layer >= cfg.first_dense && !local.contains(&layer);
-                        let own: Vec<_> = keys.iter().filter(|k| k.layer == layer && k.section != Section::FfnLand
-                            && k.section != Section::Tail).map(|k| k.section).collect();
-                        let expected = match (cfg.mla_owner(layer, 1).is_some(), deferred, spark) {
-                            (true, _, false) => vec![Section::MlaPre, Section::MlaPostLocal],
-                            (true, _, true) => vec![Section::MlaPre, Section::MlaPostSpark],
-                            (false, true, false) => vec![Section::HcaLocal],
-                            (false, true, true) => vec![Section::HcaSpark],
-                            (false, false, false) => vec![Section::HcaPre, Section::HcaPostLocal],
-                            (false, false, true) => vec![Section::HcaPre, Section::HcaPostSpark],
-                        };
-                        assert_eq!(own, expected, "layer {layer} count {count} spread {spread}");
-                    }
-                    let spark_sections = [Section::MlaPostSpark, Section::HcaSpark, Section::HcaPostSpark];
-                    let local_sections = [Section::MlaPostLocal, Section::HcaLocal, Section::HcaPostLocal];
-                    assert_eq!(count_of(&keys, &spark_sections), routed.len() - count);
-                    assert_eq!(count_of(&keys, &local_sections), cfg.first_dense + count);
-                    // Landings: exactly the taps whose FFN went to a Spark.
-                    let lands: Vec<_> = keys.iter().filter(|k| k.section == Section::FfnLand).map(|k| k.layer).collect();
-                    let remote_taps: Vec<_> = taps.clone().filter(|tap| !local.contains(tap)).collect();
-                    assert_eq!(lands, remote_taps, "count {count} spread {spread}");
-                    // The deferred FFN bit: set after a Spark (or dense) layer unless a tap landed it.
-                    let (walk, tail) = unit_ffns(cfg.layers, cfg.first_dense, |layer| local.contains(&layer), true);
-                    for layer in 1..cfg.layers {
-                        let before = layer - 1;
-                        let pending = (before < cfg.first_dense || !local.contains(&before)) && !taps.contains(&before);
-                        assert_eq!(walk[layer].prev.is_some(), pending, "layer {layer} count {count} spread {spread}");
-                    }
-                    // The last layer is a tap: the tail never finishes a deferred FFN.
-                    assert!(tail.is_none() && keys.last() == Some(&Key::new(0, 8, Section::Tail, false)));
-                    sizes.push((keys.len(), lands.len()));
+                let local = &routed[..count];
+                let keys = SparkExecutor::unit_graph_keys(&cfg, |layer| local.contains(&layer), true, deferred, 8);
+                for &key in &keys { limits.validate(key)?; }
+                assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len(), "a key runs once per step");
+                // One attention section per layer, of the layer's own placement.
+                for layer in 0..cfg.layers {
+                    let spark = layer >= cfg.first_dense && !local.contains(&layer);
+                    let own: Vec<_> = keys.iter().filter(|k| k.layer == layer && k.section != Section::FfnLand
+                        && k.section != Section::Tail).map(|k| k.section).collect();
+                    let expected = match (cfg.mla_owner(layer, 1).is_some(), deferred, spark) {
+                        (true, _, false) => vec![Section::MlaPre, Section::MlaPostLocal],
+                        (true, _, true) => vec![Section::MlaPre, Section::MlaPostSpark],
+                        (false, true, false) => vec![Section::HcaLocal],
+                        (false, true, true) => vec![Section::HcaSpark],
+                        (false, false, false) => vec![Section::HcaPre, Section::HcaPostLocal],
+                        (false, false, true) => vec![Section::HcaPre, Section::HcaPostSpark],
+                    };
+                    assert_eq!(own, expected, "layer {layer} count {count}");
                 }
-                let [(prefix_keys, prefix_lands), (spread_keys, spread_lands)] = sizes[..] else { unreachable!() };
-                assert!(spread_lands <= prefix_lands && spread_keys == prefix_keys - (prefix_lands - spread_lands));
+                let spark_sections = [Section::MlaPostSpark, Section::HcaSpark, Section::HcaPostSpark];
+                let local_sections = [Section::MlaPostLocal, Section::HcaLocal, Section::HcaPostLocal];
+                assert_eq!(count_of(&keys, &spark_sections), routed.len() - count);
+                assert_eq!(count_of(&keys, &local_sections), cfg.first_dense + count);
+                // Landings: exactly the taps whose FFN went to a Spark.
+                let lands: Vec<_> = keys.iter().filter(|k| k.section == Section::FfnLand).map(|k| k.layer).collect();
+                let remote_taps: Vec<_> = taps.clone().filter(|tap| !local.contains(tap)).collect();
+                assert_eq!(lands, remote_taps, "count {count}");
+                // The deferred FFN bit: set after a Spark (or dense) layer unless a tap landed it.
+                let (walk, tail) = unit_ffns(cfg.layers, cfg.first_dense, |layer| local.contains(&layer), true);
+                for layer in 1..cfg.layers {
+                    let before = layer - 1;
+                    let pending = (before < cfg.first_dense || !local.contains(&before)) && !taps.contains(&before);
+                    assert_eq!(walk[layer].prev.is_some(), pending, "layer {layer} count {count}");
+                }
+                // The last layer is a tap: the tail never finishes a deferred FFN.
+                assert!(tail.is_none() && keys.last() == Some(&Key::new(0, 8, Section::Tail, false)));
             }
         }
-        // #834's example: 18 RTX expert layers put taps 40 and 42 on RTX.
-        let spread18 = onboard_layers(&routed, 18, true);
-        let lands = |local: &[usize]| SparkExecutor::unit_graph_keys(&cfg, |l| local.contains(&l), true, true, 8)
-            .into_iter().filter(|k| k.section == Section::FfnLand).map(|k| k.layer).collect::<Vec<_>>();
-        assert_eq!(lands(&spread18), [41]);
-        assert_eq!(lands(&onboard_layers(&routed, 18, false)), [40, 41, 42]);
         // No draft, no tap landings.
-        assert!(SparkExecutor::unit_graph_keys(&cfg, |l| spread18.contains(&l), false, true, 8)
+        assert!(SparkExecutor::unit_graph_keys(&cfg, |l| routed[..18].contains(&l), false, true, 8)
             .iter().all(|k| k.section != Section::FfnLand));
         Ok(())
     }

@@ -3860,29 +3860,3 @@ fn memory_domain_bounds_exact_growth_without_changing_target_onboarding() {
         assert_eq!(capped.decisions.onboard(), baseline.decisions.onboard());
     }
 }
-
-/// #291 `RTX_EXPERT_SPREAD`: an explicit per-option set is placed exactly,
-/// gaps included, and malformed set profiles are refused.
-#[test]
-fn onboard_sets_place_exactly_the_selected_spread_layers() {
-    let (mut contract, budgets) = home_contract();
-    contract.add_driver_page_tables();
-    let local = contract.variables.iter().position(|v| matches!(v, Variable::Onboard { .. })).unwrap();
-    let spread = |sets: Vec<Vec<usize>>| Variable::OnboardSets { sets, destination: vec![0, 1] };
-    contract.variables[local] = spread(vec![vec![], vec![5], vec![4, 6], vec![4, 5, 6]]);
-    let resolved = solve(Request { onboard: Pin::Exact(2), ..request() }, budgets.clone(),
-        &Prepared(contract.clone())).unwrap();
-    assert_eq!(resolved.decisions.onboard_layers, vec![vec![4, 6]; 2]);
-    for layer in [4, 6] {
-        assert_eq!(resolved.decisions.expert_homes.get(&layer),
-            Some(&ExpertDestination::Coordinator { gpus: vec![0, 1] }));
-    }
-    for layer in [3, 5] {
-        assert!(matches!(resolved.decisions.expert_homes.get(&layer), Some(ExpertDestination::Sparks { .. })));
-    }
-    for bad in [vec![vec![], vec![5], vec![6, 4], vec![4, 5, 6]], vec![vec![], vec![5], vec![4], vec![4, 5, 6]]] {
-        let mut invalid = contract.clone();
-        invalid.variables[local] = spread(bad);
-        assert!(solve(Request { onboard: Pin::Exact(1), ..request() }, budgets.clone(), &Prepared(invalid)).is_err());
-    }
-}

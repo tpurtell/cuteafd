@@ -24,8 +24,6 @@ pub(crate) struct ServeArgs {
     #[arg(long)] pub pool_tokens: Option<u64>,
     #[arg(long="max-context-tokens", value_parser=crate::shared::context::parse_tokens::<usize>)] pub max_context: Option<usize>,
     #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
-    /// RTX expert layers spread through the routed stack, not its prefix (`RTX_EXPERT_SPREAD`).
-    #[arg(long)] pub rtx_expert_spread: bool,
     #[arg(long, default_value_t=16)] pub max_sequences: usize,
     #[arg(long, default_value_t=cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)] pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)] pub prefill_rows: Option<usize>,
@@ -138,7 +136,7 @@ impl ServeArgs {
             mimo_prefix_entries: prefix.prefix_cache_entries as u64,
             mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
             context_tokens: self.max_context.unwrap_or(0) as u64, pool_tokens: self.pool_tokens,
-            onboard: Some(self.rtx_expert_layers), rtx_expert_spread: self.rtx_expert_spread, ..Default::default() };
+            onboard: Some(self.rtx_expert_layers), ..Default::default() };
         Ok((fit::eager_request_from_layout(cfg, view, &layout, self.peers.len(), decode_rows, prefill, formats, attention)?, prefill))
     }
 }

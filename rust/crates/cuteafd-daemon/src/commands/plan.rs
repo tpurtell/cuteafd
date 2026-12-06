@@ -23,10 +23,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
-    // The spread lives in LayoutOptions: a placement-only plan would report the prefix.
-    if !args.layout && args.rtx_expert_spread {
-        return Err(PlanError::InvalidOption { option: "--rtx-expert-spread", reason: "requires --layout, --deployment or --spark-range to place the spread".into() });
-    }
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
@@ -78,7 +74,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 host_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Host),
                 force_gpu_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Gpu),
                 onboard: args.rtx_expert_layers,
-                rtx_expert_spread: args.rtx_expert_spread,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 prefill_rows: args.prefill_rows,
@@ -766,13 +761,6 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
-    if !args.rtx_expert_spread {
-        args.rtx_expert_spread = match get("RTX_EXPERT_SPREAD").map(String::as_str) {
-            None | Some("off") => false,
-            Some("on") => true,
-            Some(other) => anyhow::bail!("RTX_EXPERT_SPREAD must be on or off, not {other}"),
-        };
-    }
     Ok(())
 }
 
@@ -1111,8 +1099,6 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     anyhow::ensure!(args.ernie_draft_qualification.is_none() || family == "ernie55_flash",
         "private dSpark qualification bundle is valid only for ERNIE");
-    anyhow::ensure!(!args.rtx_expert_spread || family == "ernie55_flash",
-        "RTX_EXPERT_SPREAD is implemented only for ERNIE (#291 phase 1)");
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
         anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
@@ -2557,30 +2543,6 @@ mod tests {
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "model", "--exlr8-prefill-activations", "a8"]).unwrap();
         let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan command") };
         assert!(options(&args).unwrap_err().to_string().contains("--layout"));
-    }
-
-    #[test]
-    fn rtx_expert_spread_requires_a_layout_plan() {
-        use clap::Parser;
-        // #834: a placement-only plan has no LayoutOptions to carry the spread, so it
-        // must refuse the flag (or RTX_EXPERT_SPREAD=on from --config) instead of
-        // silently reporting the prefix.
-        let parse = |extra: &[&str]| {
-            let cli = crate::cli::Cli::try_parse_from(
-                ["cuteafd", "plan", "model", "--rtx-expert-spread"].iter().chain(extra)).unwrap();
-            let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan command") };
-            args
-        };
-        let error = options(&parse(&[])).unwrap_err().to_string();
-        assert!(error.contains("--rtx-expert-spread") && error.contains("--layout"), "{error}");
-        assert!(options(&parse(&["--layout"])).unwrap().layout.unwrap().rtx_expert_spread);
-        let mut configured = parse(&[]);
-        configured.rtx_expert_spread = false;
-        let cfg = std::collections::BTreeMap::from([("RTX_EXPERT_SPREAD".to_string(), "on".to_string())]);
-        resolve_config(&mut configured, &cfg).unwrap();
-        assert!(configured.rtx_expert_spread && options(&configured).is_err());
-        configured.layout = true;
-        assert!(options(&configured).unwrap().layout.unwrap().rtx_expert_spread);
     }
 
     #[test]
@@ -5140,7 +5102,6 @@ mod tests {
             draft_head: crate::shared::speculation::dflash::DraftHead::Exact,
             drafter_gib: 0.0,
             rtx_expert_layers: None,
-            rtx_expert_spread: false,
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),

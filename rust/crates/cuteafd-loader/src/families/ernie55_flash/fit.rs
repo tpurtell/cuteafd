@@ -487,9 +487,6 @@ pub struct FitRequest {
     /// solver supplies each GPU's memory to the shared pool policy.
     pub pool: crate::placement::PoolFacts,
     pub onboard: Onboard,
-    /// `RTX_EXPERT_SPREAD`: the onboarded layers spread through the routed
-    /// stack (`rtx_onboard::onboard_layers`) instead of the routed prefix.
-    pub rtx_expert_spread: bool,
     /// Verify rows the F32 head scores per step.
     pub decode_rows: u32,
     /// Live sequence slots, independent of verify rows, marks and intake waves.
@@ -680,9 +677,7 @@ impl FitRequest {
             || self.formats.draft != DsparkRingKvLayout::Fp8
             || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
             || self.state_slots != SLOT_CAPACITY as usize
-            || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7
-            // The census ran on the prefix: a spread runs other sections and tap landings.
-            || self.rtx_expert_spread {
+            || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
         crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(
@@ -805,7 +800,6 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         formats,
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
-        rtx_expert_spread: opts.rtx_expert_spread,
         decode_rows,
         state_slots: usize::try_from(opts.resolved_state_slots("ernie55_flash"))?,
         device_sampling: None,
@@ -1256,14 +1250,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let exl3 = catalog.exl3().context("ERNIE resident experts need EXL3")?;
         // Each native layer region ends on a 2 MiB boundary in the rank's
         // packed weight arena. This includes both tiers' vectors and descriptors.
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
+        let resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
             crate::V41Exl3Layer::Backbone(layer), gpus, false)).collect::<Result<Vec<_>>>()?;
-        #[cfg(test)]
-        if let Some((layer, extra)) = EXTRA_RESIDENT.get() {
-            let index = routed.iter().position(|&routed| routed == layer).context("extra arena layer is not routed")?;
-            resident[index].iter_mut().for_each(|bytes| *bytes += extra);
-        }
         let workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
             request.stage_rows as u64, gpus)?;
         (resident, workspace)
@@ -1271,13 +1259,6 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     Ok(PreparedFit { routed, programs, host_geometry, kv, deferred_ranks, devices,
         target_ranks, draft_ranks, transport, selector, spark, physical_backings,
         target_pinned, resident, expert_workspace })
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests only: extra RTX arena bytes for one routed layer, so layer costs differ
-    /// (ERNIE's checkpoint is uniformly K4, so a fixture cannot vary them).
-    pub(crate) static EXTRA_RESIDENT: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A prepared-but-unselected Spark endpoint must not price a zero-weight
@@ -1360,14 +1341,13 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         mut devices, mut target_ranks, draft_ranks, transport, selector, mut spark,
         mut physical_backings, target_pinned, resident, expert_workspace, .. } = prepared;
     let onboarded = decision.onboarded;
-    let local = decision.local.clone();
-    ensure!(local.len() == onboarded, "ERNIE admitted local expert set differs from its count");
     let pool_tokens = decision.solved.pool_tokens;
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
     use crate::placement::planner::Location;
     if let Some(spark) = &mut spark {
-        spark.working.rtx_layers.extend_from_slice(&local);
-        spark.working.spark_layers.extend(routed.iter().copied().filter(|layer| !local.contains(layer)));
+        let (local, remote) = routed.split_at(onboarded);
+        spark.working.rtx_layers.extend_from_slice(local);
+        spark.working.spark_layers.extend_from_slice(remote);
         let (bytes, tail) = decision.link;
         if tail > 0 { devices[0].items.push(granularity_item(tail)); }
         devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates", bytes, Basis::Formula));
@@ -1375,10 +1355,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {
-            let weights = routed.iter().zip(&resident).filter(|(layer, _)| local.contains(layer))
-                .map(|(_, bytes)| bytes[gpu]).sum::<u64>();
+            let weights = resident[..onboarded].iter().map(|bytes| bytes[gpu]).sum::<u64>();
             resident_experts.push(ResidentExpertRank {
-                rank: gpu, ranks: gpus, rows: request.stage_rows, layers: local.clone(),
+                rank: gpu, ranks: gpus, rows: request.stage_rows, layers: routed[..onboarded].to_vec(),
                 weights, workspace: expert_workspace.clone(),
             });
             // Native resident arena is already aligned; record it once, not each layer.
@@ -1607,7 +1586,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, rtx_expert_spread: false, decode_rows: 64, state_slots: 16, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
         preweight: None, graph_reserve: vec![],
     };
@@ -1641,7 +1620,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, rtx_expert_spread: false, decode_rows: 64, state_slots: 16, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
         preweight: None, graph_reserve: vec![],
     };
@@ -1878,12 +1857,6 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         // verify graphs capture no host offload. Pool and layers stay automatic.
         let host_graph_opts = EagerServing { host_cache_enabled: true, ..graph_opts };
         assert_eq!(FitRequest { host_cache_enabled: true, ..measured.clone() }.graph_layout(&cfg, CoreView::K8Compact), layout);
-        // #291: an RTX_EXPERT_SPREAD layout is unmeasured and takes the family envelope.
-        let spread = FitRequest { rtx_expert_spread: true, graph_reserve: Vec::new(), ..measured.clone() };
-        assert!(layout.is_some() && spread.graph_layout(&cfg, CoreView::K8Compact).is_none());
-        let spread = spread.resolve_eager(&cfg, CoreView::K8Compact, graph_opts, true)?;
-        assert!(spread.graph_reserve.iter().enumerate().all(|(rank, policy)| *policy
-            == crate::serving_capacity::ernie55_graphs::reserve_policy(None, spread.gpu_bytes.len(), rank, true).unwrap()));
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
         assert!(admitted.host_cache_enabled && admitted.graph_reserve == measured.graph_reserve);
         assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);

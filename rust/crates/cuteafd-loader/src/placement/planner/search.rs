@@ -628,7 +628,7 @@ fn branch(contract: &Contract, domains: &[Vec<usize>]) -> Option<usize> {
         .filter(|&i| domains[i].len() > 1)
         .min_by_key(|&i| {
             (
-                matches!(contract.variables[i], Variable::Onboard { .. } | Variable::OnboardSets { .. }),
+                matches!(contract.variables[i], Variable::Onboard { .. }),
                 domains[i].len(),
                 i,
             )

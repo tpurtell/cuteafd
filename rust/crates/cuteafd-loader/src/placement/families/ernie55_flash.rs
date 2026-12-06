@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 pub(crate) struct Admitted {
     pub solved: ResolvedPlan,
     pub onboarded: usize,
-    /// The admitted RTX expert layers, ascending (a prefix unless spread).
-    pub local: Vec<usize>,
     pub spark_devices: Vec<DeviceLayout>,
     pub link: (u64, u64),
 }
@@ -194,15 +192,6 @@ pub(crate) fn admit(
     } else {
         (0..routed.len()).collect()
     };
-    // Each count's exact local set; the planner prices and returns one of them.
-    let sets: Vec<Vec<usize>> = counts.iter()
-        .map(|&count| crate::placement::rtx_onboard::onboard_layers(routed, count, source.rtx_expert_spread))
-        .collect();
-    let onboard = if source.rtx_expert_spread {
-        Variable::OnboardSets { sets: sets.clone(), destination: (0..gpus as u8).collect() }
-    } else {
-        Variable::Onboard { layers: routed.clone(), destination: (0..gpus as u8).collect(), counts: counts.clone() }
-    };
     let mut contract = Contract {
         phase_order: PhaseOrder::TARGET_THEN_DRAFT,
         resident_weight_limit: request.resident_weight_limit,
@@ -212,7 +201,11 @@ pub(crate) fn admit(
         pool_page_multiple: 1,
         gpus,
         variables: vec![
-            onboard,
+            Variable::Onboard {
+                layers: routed.clone(),
+                destination: (0..gpus as u8).collect(),
+                counts: counts.clone(),
+            },
             Variable::AttentionProfiles {
                 layers: (0..cfg.layers).collect(),
                 values: vec![modes(cfg, source)],
@@ -326,10 +319,9 @@ pub(crate) fn admit(
             )?);
         }
         for (option, &count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
-            let bytes = routed.iter().zip(&prepared.resident).filter(|(layer, _)| sets[option].contains(layer))
-                .try_fold(0u64, |sum, (_, layer)| {
-                    sum.checked_add(layer[rank]).context("ERNIE packed expert arena overflow")
-                })?;
+            let bytes = prepared.resident[..count].iter().try_fold(0u64, |sum, layer| {
+                sum.checked_add(layer[rank]).context("ERNIE packed expert arena overflow")
+            })?;
             let id = format!("ernie.gpu{rank}.experts.{count}");
             let mut owner =
                 allocation(location, &id, Category::Experts, "routed expert arena", fixed(bytes), maximum)?;
@@ -360,7 +352,7 @@ pub(crate) fn admit(
         }
     }
     let mut workers =
-        spark_suffixes(input, source, prepared.spark.as_ref(), routed, &sets, &mut contract, &mut budgets)?;
+        spark_suffixes(input, source, prepared.spark.as_ref(), routed, &counts, &mut contract, &mut budgets)?;
     if let Some(available) = source.host_mapping.host_capacity {
         let quota = source.host_quota.context("missing staged host quota")?;
         let payload = step_curve(maximum, |pages| quota.payload(prepared.host_geometry,
@@ -377,10 +369,10 @@ pub(crate) fn admit(
     // the sample they describe becomes one named owner per rank here.
     crate::placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "ERNIE")?;
     let solved = solve_prepared(request, budgets, &NativeContract(contract), &policy)?;
-    let local = solved.decisions.onboard_layers[0].clone();
+    let local = &solved.decisions.onboard_layers[0];
     let onboarded = local.len();
     ensure!(
-        sets.contains(&local) && solved.decisions.onboard_layers.iter().all(|layers| *layers == local),
+        routed.starts_with(local) && solved.decisions.onboard_layers.iter().all(|layers| layers == local),
         "ERNIE shared planner returned incompatible local expert homes"
     );
     let spark_devices = if sparks == 0 {
@@ -388,18 +380,17 @@ pub(crate) fn admit(
     } else {
         workers.remove(&onboarded).context("ERNIE missing admitted Spark suffix")?
     };
-    Ok(Admitted { solved, onboarded, local, spark_devices, link })
+    Ok(Admitted { solved, onboarded, spark_devices, link })
 }
 
-/// Price every executable remote set (the routed layers outside each option's
-/// local set) before the common solver picks one; an undersized Spark can force
-/// additional local layers or refuse the layout.
+/// Price every executable remote suffix before the common solver picks a prefix;
+/// an undersized Spark can force additional local layers or refuse the layout.
 fn spark_suffixes(
     input: &crate::plan::PlanInput,
     source: &FitRequest,
     spark: Option<&TargetSpark>,
     routed: &[usize],
-    sets: &[Vec<usize>],
+    counts: &[usize],
     contract: &mut Contract,
     budgets: &mut Vec<Budget>,
 ) -> Result<BTreeMap<usize, Vec<DeviceLayout>>> {
@@ -413,13 +404,11 @@ fn spark_suffixes(
             .map(|&layer| catalog.exl3_spark_arena_bytes(layer, sparks))
             .collect::<Result<Vec<_>>>()?;
         let mut shared = BTreeMap::<(usize, usize, String, u64), (Item, Activation)>::new();
-        for (option, local) in sets.iter().enumerate() {
+        for (option, &count) in counts.iter().enumerate() {
             let mut spark = base.clone();
-            spark.working.rtx_layers = local.clone();
-            let (remote, remote_regions): (Vec<usize>, Vec<_>) = routed.iter().zip(&regions)
-                .filter(|(layer, _)| !local.contains(layer)).map(|(&layer, region)| (layer, region.clone())).unzip();
-            spark.working.spark_layers = remote;
-            let devices = fit::spark_devices(source, &spark, &remote_regions)?;
+            spark.working.rtx_layers = routed[..count].to_vec();
+            spark.working.spark_layers = routed[count..].to_vec();
+            let devices = fit::spark_devices(source, &spark, &regions[count..])?;
             for (rank, device) in devices.iter().enumerate() {
                 for (index, item) in device.items.iter().enumerate() {
                     if item.group == "SPARK_RESERVE" {
@@ -433,7 +422,7 @@ fn spark_suffixes(
                         .push(vec![Choice { variable: 0, option }]);
                 }
             }
-            workers.insert(local.len(), devices);
+            workers.insert(count, devices);
         }
         for (rank, &capacity) in source.spark_bytes.iter().enumerate() {
             let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };

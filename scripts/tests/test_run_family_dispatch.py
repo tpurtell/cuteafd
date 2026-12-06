@@ -1812,9 +1812,6 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                 intercept += ('case "$*" in *"python3"*"/opt/cuteafd/lib/libcuteafd_native.so RELEASE"*) '
                               'while [[ $1 != /opt/cuteafd/lib/libcuteafd_native.so ]]; do shift; done; shift; '
                               f'exec python3 - {shlex.quote(str(native_fixture))} "$@" ;; esac\n')
-            # A coordinator that predates --rtx-expert-spread rejects it before --help.
-            intercept += ('case "$*" in *"--rtx-expert-spread --help"*) '
-                          '[[ -z "${STUB_SPREAD_PROBE_FAILS:-}" ]] || exit 2 ;; esac\n')
             if probe_fails:
                 # A slot binary that predates the family's serve command rejects it.
                 intercept += 'case "$*" in *"/opt/cuteafd-serve-probe"*) exit 2 ;; esac\n'
@@ -8456,60 +8453,6 @@ def test_ernie_mla_default_and_explicit_records_reach_plan_and_serve(tmp_path, s
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
     assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
-
-
-@pytest.mark.parametrize("setting,spread", [("", False), ("off", False), ("on", True)])
-def test_ernie_rtx_expert_spread_reaches_plan_and_serve(tmp_path, setting, spread):
-    # #291: plan and serve resolve the same spread placement, or neither does.
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
-    extra = f"RTX_EXPERT_SPREAD={setting}\n" if setting else ""
-    result = _family_launch_result(tmp_path, config, "test/ernie",
-        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
-    assert result.returncode == 0, result.stderr
-    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line))
-    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line))
-    assert ("--rtx-expert-spread" in serve) == ("--rtx-expert-spread" in plan) == spread
-
-
-@pytest.mark.parametrize("wip", [False, True])
-def test_ernie_rtx_expert_spread_refuses_a_coordinator_without_the_flag_before_restart(tmp_path, wip):
-    # #834: probe plan and serve-ernie55f before --restart stops anything.
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
-    keys = "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\nRTX_EXPERT_SPREAD=on\n"
-    probes = []
-    for fails in (False, True):
-        root = tmp_path / f"{int(fails)}"
-        root.mkdir()
-        result = _family_launch_result(root, config, "test/ernie", keys, restart=True,
-            extra_args=("--wip", "e1") if wip else (),
-            extra_env={"STUB_SPREAD_PROBE_FAILS": "1"} if fails else None)
-        probes.append([line for line in result.stderr.splitlines() if "--rtx-expert-spread --help" in line])
-        deployment = [line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line]
-        if not fails:
-            assert result.returncode == 0, result.stderr
-            # The restart teardown and the deployment plan both follow the probe.
-            assert "docker rm -f" in result.stderr and deployment
-            assert "serve-ernie55f --snapshot" in result.stderr
-            continue
-        assert result.returncode == 2, result.stderr
-        assert "needs a coordinator whose 'plan' takes --rtx-expert-spread; nothing was stopped" in result.stderr
-        assert "docker rm -f" not in result.stderr and not deployment
-        assert "serve-ernie55f --snapshot" not in result.stderr and "docker run -d" not in result.stderr
-    assert [len(lines) for lines in probes] == [2, 1]
-    assert all(("/opt/cuteafd-spread-probe" in line) == wip for lines in probes for line in lines)
-
-
-def test_ernie_rtx_expert_spread_refuses_other_values_and_families(tmp_path):
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
-    (tmp_path / "ernie").mkdir()
-    (tmp_path / "glm").mkdir()
-    result = _family_launch_result(tmp_path / "ernie", config, "test/ernie",
-        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\nRTX_EXPERT_SPREAD=yes\n")
-    assert result.returncode == 2 and "RTX_EXPERT_SPREAD must be on or off" in result.stderr, result.stderr
-    assert "serve-ernie55f --snapshot" not in result.stderr
-    glm = {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
-    result = _family_launch_result(tmp_path / "glm", glm, "test/glm", "RTX_EXPERT_SPREAD=on\n")
-    assert result.returncode == 2 and "unused configuration key: RTX_EXPERT_SPREAD" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("sparks", [1, 3, 4, 6, 8])
