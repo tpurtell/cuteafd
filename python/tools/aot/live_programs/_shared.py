@@ -79,6 +79,18 @@ def compile_trellis_output_live(**params):
     return compile_trellis_output_aot(**params)
 
 
+def compile_dense_mxfp8_live(**params):
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_aot
+    return compile_dense_mxfp8_aot(**params)
+
+
+def compile_dense_mxfp8_quant_live(**params):
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_quant_aot
+    return compile_dense_mxfp8_quant_aot(**params)
+
+
 def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], stem: str) -> str | None:
     """Mirror of ``b12x.gemm.trellis_linear._native.live_rows_unsupported`` on export params."""
     if params.get("groups", 1) != 1:
