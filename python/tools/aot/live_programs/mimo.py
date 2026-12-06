@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
+import sys
 
 from . import LiveExportContext
 
@@ -9,6 +11,10 @@ from . import LiveExportContext
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
     if not {"mimop", "mimop2"}.intersection(ctx.geometries):
         return
+    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
+    if tools_lib not in sys.path:
+        sys.path.insert(0, tools_lib)
+    import _pinned_sparkinfer  # noqa: F401
     from b12x.integration.cuteafd import MIMO_V26_PRO, mimo_attention, mimo_ffn
 
     g = MIMO_V26_PRO
