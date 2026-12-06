@@ -642,18 +642,17 @@ impl<'a> RoutedFfn<'a> {
         stream.device.run(|| {
             // SAFETY: disjoint admitted logits planes and routes remain live through the stream drain.
             unsafe {
-                stream.device.library.copy_d2d_async(
-                    self.plane(SELECT_LOGITS),
-                    self.plane(LOGITS),
-                    rows * E * 4,
-                    stream.raw,
-                )?;
                 if live_rows.is_null() {
+                    stream.device.library.copy_d2d_async(self.plane(SELECT_LOGITS), self.plane(LOGITS),
+                        rows * E * 4, stream.raw)?;
                     stream.device.library.router_select(p(SELECT_LOGITS), w(2), std::ptr::null(), std::ptr::null(),
                         p(IDS), p(ROUTES), rows, E, K, 3.0, true, stream.raw)
                 } else {
-                    // Bucketed capture: padded rows get ids UINT32_MAX and weight 0
-                    // and never read their stale logits; the header outlives replays.
+                    // Bucketed capture: only live rows are copied; padded rows get ids
+                    // UINT32_MAX and weight 0 and never read their stale logits; the
+                    // header outlives replays.
+                    stream.device.library.copy_rows_live_async(self.plane(SELECT_LOGITS), self.plane(LOGITS),
+                        E * 4, rows, live_rows, stream.raw)?;
                     stream.device.library.router_select_live(p(SELECT_LOGITS), w(2), std::ptr::null(),
                         std::ptr::null(), p(IDS), p(ROUTES), rows, E, K, 3.0, true, live_rows, stream.raw)
                 }
@@ -701,10 +700,17 @@ impl<'a> RoutedFfn<'a> {
     pub fn finish_on(&self, rows: usize, stream: &Stream<'a>) -> Result<()> {
         self.check_stream(rows, stream)?;
         let p = |i: usize| self.plane(i).ptr;
+        let live_rows = super::live_rows::current();
         stream.device.run(|| {
-            // SAFETY: the reused zero plane is disjoint and ordered before its consumer.
-            unsafe { stream.device.library.cuda_zero_bytes_async(self.plane(ZERO),
-                rows * H * 4, stream.raw) }
+            // SAFETY: the reused zero plane is disjoint and ordered before its consumer;
+            // inside a bucketed capture the live header outlives every replay.
+            unsafe {
+                if live_rows.is_null() {
+                    stream.device.library.cuda_zero_bytes_async(self.plane(ZERO), rows * H * 4, stream.raw)
+                } else {
+                    stream.device.library.zero_rows_live_async(self.plane(ZERO), H * 4, rows, live_rows, stream.raw)
+                }
+            }
         })?;
         // Match residual + (float(routed) + float(shared)), not (residual + routed) + shared.
         self.launch(6, &[p(ZERO), p(ROUTED), p(WIDE)], rows, stream)?;
