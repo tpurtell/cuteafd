@@ -8436,6 +8436,8 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # (max 2048 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 2048, 1, True),
+    ("max", 2, 0, "DECODE_GRAPH_BUCKETS=on\n", 2048, 1, True),
+    ("max", 2, 0, "DECODE_GRAPH_BUCKETS=off\n", 2048, 1, True),
     ("max", 2, 0, "ATTENTION_PLACEMENT=context\n", 2048, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\nCONSOLE_TEXT=off\n", 128, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=1024\n", 1024, 1, True),
@@ -8468,6 +8470,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     flags = ("true", "on") if graphs else ("false", "off")
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
+    if "DECODE_GRAPH_BUCKETS=" in extra:
+        assert _kv_flag(serve, "--decode-graph-buckets") == extra.split("DECODE_GRAPH_BUCKETS=")[1].splitlines()[0]
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve
     capacity = int(_kv_flag(plan, "--gpu-memory-cap")) if "--gpu-memory-cap" in plan else 96 << 30
