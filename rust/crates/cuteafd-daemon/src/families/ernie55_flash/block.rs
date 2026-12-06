@@ -66,11 +66,48 @@ pub(super) fn mhc_weight_keys(namespace: &str, layer: usize, ffn: bool) -> (Stri
     (format!("{namespace}.{layer}.{tag}"), format!("{namespace}.{layer}.{norm}.weight"))
 }
 
+/// Live-row target-only query/rowwise binding. dSpark keeps the ordinary
+/// path and never inherits target metadata; draft graph qualification is separate.
+pub(super) struct LiveBlock<'a> {
+    query: super::programs::LivePrograms<'a>,
+    rowwise: std::cell::RefCell<Option<cuteafd_ffi::ernie55_flash::ErnieTargetOpsLive<'a>>>,
+    header: std::cell::Cell<Option<Buffer>>,
+}
+
+impl<'a> LiveBlock<'a> {
+    pub(super) fn new() -> Self {
+        Self { query: super::programs::LivePrograms::new(), rowwise: Default::default(),
+            header: std::cell::Cell::new(None) }
+    }
+
+    pub(super) fn bind(&self, programs: &Programs<'a>, ranks: usize) -> Result<()> {
+        let contract = cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+        self.query.bind(programs, [contract.name.as_str()])?;
+        *self.rowwise.borrow_mut() = Some(programs.library().ernie_target_ops_live()?);
+        Ok(())
+    }
+
+    /// # Safety
+    /// Header is a persistent device owner and uploaded before this launch.
+    pub(super) unsafe fn scoped<T>(&self, header: Buffer, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        ensure!(self.header.get().is_none() && self.rowwise.borrow().is_some(),
+            "ERNIE live block scope not admitted");
+        struct Reset<'b>(&'b std::cell::Cell<Option<Buffer>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(None); }
+        }
+        self.header.set(Some(header));
+        let _reset = Reset(&self.header);
+        unsafe { self.query.scoped(header.ptr.cast::<u32>().cast_const(), work) }
+    }
+}
+
 pub(super) struct BlockOps<'r, 'a> {
     pub weights: &'r RankProjections<'a>,
     pub native: &'r NativeTarget<'a>,
     pub device: Device<'a>,
     pub rowwise: &'r ErnieTargetOps<'a>,
+    pub live: Option<&'r LiveBlock<'a>>,
     pub query: &'r BoundProgram<'a>,
     pub rank: usize,
     pub ranks: usize,
@@ -128,11 +165,14 @@ impl BlockOps<'_, '_> {
                 scratch,
                 stream,
             )?;
-            self.query.launch(
-                &[raw.ptr, positions.ptr, phase.ptr, output.ptr],
-                &[cuteafd_ffi::programs::Scalar::I32(i32::try_from(rows)?)],
-                stream.raw,
-            )?;
+            let operands = [raw.ptr, positions.ptr, phase.ptr, output.ptr];
+            let scalars = [cuteafd_ffi::programs::Scalar::I32(i32::try_from(rows)?)];
+            if let Some(live) = self.live {
+                let name = format!("ernie55_hca_query_h{}", 64 / self.ranks);
+                live.query.launch(&name, self.query, &operands, &scalars, stream.raw)?;
+            } else {
+                self.query.launch(&operands, &scalars, stream.raw)?;
+            }
             Ok(())
         })
     }
@@ -376,8 +416,12 @@ impl BlockOps<'_, '_> {
                 .project(&format!("{base}.{gate}"), rows, x, b.gate, scratch, stream)?;
             self.weights
                 .project(&format!("{base}.{up}"), rows, x, b.up, scratch, stream)?;
-            self.rowwise
-                .situ(b.gate, b.up, b.activated, rows, width, stream.raw)?;
+            if let Some((live, header)) = self.live.and_then(|live| live.header.get().map(|h| (live, h))) {
+                live.rowwise.borrow().as_ref().ok_or_else(|| anyhow::anyhow!("ERNIE missing live rowwise binding"))?
+                    .situ(b.gate, b.up, b.activated, rows, width, header, stream.raw)?;
+            } else {
+                self.rowwise.situ(b.gate, b.up, b.activated, rows, width, stream.raw)?;
+            }
             self.weights.project(
                 &format!("{base}.{down}"),
                 rows,
@@ -454,7 +498,12 @@ impl BlockOps<'_, '_> {
             "ERNIE MoE post geometry"
         );
         self.device.run(|| unsafe {
-            self.rowwise.moe_post(routed, shared, residual, post, comb, out, rows, stream.raw)
+            if let Some((live, header)) = self.live.and_then(|live| live.header.get().map(|h| (live, h))) {
+                live.rowwise.borrow().as_ref().ok_or_else(|| anyhow::anyhow!("ERNIE missing live rowwise binding"))?
+                    .moe_post(routed, shared, residual, post, comb, out, rows, header, stream.raw)
+            } else {
+                self.rowwise.moe_post(routed, shared, residual, post, comb, out, rows, stream.raw)
+            }
         })
     }
 
@@ -475,8 +524,12 @@ impl BlockOps<'_, '_> {
         let p = format!("{namespace}.{layer}.block_sparse_moe");
         let weight = self.weights.tensor(&format!("{p}.latent_norm.weight"))?;
         self.device.run(|| unsafe {
-            self.rowwise
-                .latent_norm(routed_sum, weight, normalized, rows, stream.raw)?;
+            if let Some((live, header)) = self.live.and_then(|live| live.header.get().map(|h| (live, h))) {
+                live.rowwise.borrow().as_ref().ok_or_else(|| anyhow::anyhow!("ERNIE missing live rowwise binding"))?
+                    .latent_norm(routed_sum, weight, normalized, rows, header, stream.raw)?;
+            } else {
+                self.rowwise.latent_norm(routed_sum, weight, normalized, rows, stream.raw)?;
+            }
             self.weights.project(
                 &format!("{p}.fc2_latent_proj"),
                 rows,

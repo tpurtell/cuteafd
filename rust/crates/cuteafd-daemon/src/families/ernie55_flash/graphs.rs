@@ -166,6 +166,34 @@ pub(crate) fn validate_target_buckets(
     Ok(buckets)
 }
 
+/// W0 live mode uses the shared ladder, not ERNIE's legacy expanded
+/// projection/EXL3 ladder. Resident experts execute outside captures. The
+/// native HCA exact-row dispatch uses its decode route through row 64;
+/// wider ERNIE decode remains unqualified until the strict route audit passes.
+pub(crate) fn validate_live_target_buckets(
+    head_rows: usize, linear_thresholds: &[usize],
+) -> Result<Vec<usize>> {
+    ensure!((1..=64).contains(&head_rows), "ERNIE live decode capacity exceeds the exact HCA decode route");
+    let buckets: Vec<usize> = crate::shared::decode_graph::zero_waste_row_buckets(head_rows)
+        .iter().copied().filter(|&rows| rows < head_rows)
+        .chain(std::iter::once(head_rows)).collect();
+    let checks: Vec<_> = linear_thresholds.iter().copied()
+        .filter(|&skinny_rows| skinny_rows > 0 && skinny_rows < head_rows)
+        .map(|skinny_rows| ProjectionThreshold { name: "ernie55.linear", skinny_rows })
+        .collect();
+    check_bucket_thresholds(&buckets, &checks)?;
+    Ok(buckets)
+}
+
+#[test]
+fn live_target_buckets_use_shared_ladder_and_reject_straddled_routes() {
+    assert_eq!(validate_live_target_buckets(64, &[1, 8, 16, 32, 48]).unwrap(),
+        [1, 4, 8, 16, 32, 48, 64]);
+    assert_eq!(validate_live_target_buckets(17, &[8, 16]).unwrap(), [1, 4, 8, 16, 17]);
+    assert!(validate_live_target_buckets(64, &[17]).is_err());
+    assert!(validate_live_target_buckets(65, &[]).is_err());
+}
+
 pub(crate) fn bucket_rows(rows: usize, buckets: &[usize]) -> usize {
     buckets.iter().copied().find(|&b| b >= rows).unwrap_or(rows)
 }
