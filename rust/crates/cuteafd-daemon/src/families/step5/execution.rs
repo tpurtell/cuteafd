@@ -1448,11 +1448,13 @@ fn copy_post_to_ffn<'a>(local: &Layer<'a>, rows: usize, stream: &Stream<'a>) -> 
         && src.bytes >= rows * H * 4 && dst.bytes >= rows * H * 4,
         "Step-5 FFN residual copy live rank extent");
     if src.ptr == dst.ptr { return Ok(()); }
+    let live_rows = super::live_rows::current();
     stream.device.run(|| {
-        // SAFETY: `local.post()` and `local.ffn_input()` are persistent same-device planes owned by `execution`.
+        // SAFETY: `local.post()` and `local.ffn_input()` are persistent same-device planes owned by `execution`;
+        // inside a bucketed capture the live header outlives every replay.
         unsafe {
-            crate::shared::memory::device::copy_device_ordered(
-                stream.device.library, dst, src, rows * H * 4, stream.raw,
+            crate::shared::memory::device::copy_device_rows_ordered(
+                stream.device.library, dst, src, H * 4, rows, live_rows, stream.raw,
             )
         }
     })
@@ -1726,11 +1728,13 @@ impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
                 let src = prev_local.output();
                 let dst = owner.input();
                 if src.ptr != dst.ptr {
+                    let live_rows = super::live_rows::current();
                     stream.device.run(|| {
-                        // SAFETY: both internal layer planes belong to `execution` and survive stream drainage.
+                        // SAFETY: both internal layer planes belong to `execution` and survive stream drainage;
+                        // inside a bucketed capture the live header outlives every replay.
                         unsafe {
-                            crate::shared::memory::device::copy_device_ordered(
-                                stream.device.library, dst, src, rows * H * 4, stream.raw,
+                            crate::shared::memory::device::copy_device_rows_ordered(
+                                stream.device.library, dst, src, H * 4, rows, live_rows, stream.raw,
                             )
                         }
                     })?;
