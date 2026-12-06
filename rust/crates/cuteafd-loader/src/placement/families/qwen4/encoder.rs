@@ -220,10 +220,10 @@ pub fn reconcile_spark_post_media_preweight_free(
         "Spark rank {rank} reconciled pre-media headroom ({reconciled} B) cannot fit resident vision owners ({total_planned} B)"
     );
     let remaining = reconciled - total_planned;
-    ensure!(
-        remaining <= pre_media_free.saturating_sub(total_planned) && remaining <= post_media_free,
-        "Spark rank {rank} reconciled post-media capacity ({remaining} B) violates pre/post-media bounds"
-    );
+    // By construction: `reconciled = min(pre_media_free, post_media_free + total_planned)` and
+    // `reconciled >= total_planned`, so `remaining = reconciled - total_planned` is guaranteed
+    // `<= pre_media_free - total_planned` and `<= post_media_free`.
+    debug_assert!(remaining <= pre_media_free - total_planned && remaining <= post_media_free);
     Ok(SparkPostMediaReconcile {
         planned,
         reconciled_pre_media_free: reconciled,

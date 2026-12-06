@@ -223,9 +223,18 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let encoders = match qwen_layout::qwen_encoders(report, opts, &spark_layouts, gpus) {
         Ok(encoders) => encoders,
         Err(error) => {
-            let empty = crate::placement::families::qwen4::QwenEncoders::default();
-            qwen_layout::refused_encoder(report, &empty);
-            return refused(report, format!("Qwen4 MoE vision: {error:#}"),
+            let reason = format!("{error:#}");
+            if report.encoder.is_none() {
+                report.encoder = Some(crate::plan::encoder::EncoderPlacement {
+                    kind: crate::plan::encoder::EncoderKind::Off,
+                    weights: 0,
+                    scratch: 0,
+                    replicas: Vec::new(),
+                    reason: reason.clone(),
+                    shortfall: 0,
+                });
+            }
+            return refused(report, format!("Qwen4 MoE vision: {reason}"),
                 "Use the bundled tower or --vision=off.");
         }
     };

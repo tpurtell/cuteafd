@@ -195,6 +195,38 @@ def bound_panel_document(panel, sidecar):
     return result, None
 
 
+def check_qualification_report(qualification):
+    """Fail-closed validation of a serialized Rust `reconcile::QualificationReport`."""
+    if not isinstance(qualification, dict):
+        raise ValueError("/v1/stats memory_reconciliation missing qualification report")
+    passed = qualification.get("passed")
+    violations = qualification.get("violations")
+    bound = qualification.get("spark_bound_bytes")
+    require_first = qualification.get("require_first_request")
+    if (not isinstance(passed, bool)
+            or not isinstance(violations, list)
+            or isinstance(bound, bool) or not isinstance(bound, int) or bound <= 0
+            or not isinstance(require_first, bool)
+            or not isinstance(qualification.get("rtx_ready_deltas"), list)
+            or not isinstance(qualification.get("rtx_first_request_deltas"), list)
+            or not isinstance(qualification.get("spark_ranks"), list)):
+        raise ValueError("/v1/stats memory_reconciliation.qualification schema invalid")
+    if not passed or violations:
+        detail = "; ".join(str(v) for v in violations) if violations else "passed=false"
+        raise ValueError(f"memory reconciliation qualification failed: {detail}")
+    return qualification
+
+
+def check_reconciliation_qualification(stats):
+    """Fail-closed check on /v1/stats memory_reconciliation.qualification."""
+    if not isinstance(stats, dict):
+        raise ValueError("/v1/stats response must be a JSON object")
+    reconcile = stats.get("memory_reconciliation")
+    if not isinstance(reconcile, dict):
+        raise ValueError("/v1/stats missing memory_reconciliation object")
+    return check_qualification_report(reconcile.get("qualification"))
+
+
 def capture(a):
     a.bench_token = probe_token(a.bench_token, getattr(a, "bench_token_file", None))
     panel, binding = bound_panel(load_panel(a), getattr(a, "input_binding", None))
@@ -261,10 +293,16 @@ def capture(a):
                         "manifest_sha256": hashlib.sha256((a.host_dump / leaf / "manifest.jsonl").read_bytes()).hexdigest(),
                         "files": [{"position": pos, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                                   for pos, path in rows.items()]})
-    write_new(a.out / "capture.json", {"schema": "cuteafd.media.paired.capture/1", "mode": a.mode,
+    capture_record = {"schema": "cuteafd.media.paired.capture/1", "mode": a.mode,
         "set_sha256": panel["set_sha256"], "checkpoint": panel["checkpoint"], "server": server,
         "input_binding": binding,
-        "quick": a.quick, "seconds": time.monotonic() - started, "windows": entries})
+        "quick": a.quick, "seconds": time.monotonic() - started, "windows": entries}
+    if getattr(a, "verify_reconcile", False):
+        stats = http(a.url.rstrip("/") + "/v1/stats", a.bench_token, timeout=a.timeout)
+        # Retain reconciliation telemetry even on failure as evidence of a failed live gate.
+        write_new(a.out / "reconciliation.json", stats.get("memory_reconciliation") if isinstance(stats, dict) else stats)
+        capture_record["memory_reconciliation_qualification"] = check_reconciliation_qualification(stats)
+    write_new(a.out / "capture.json", capture_record)
 
 
 def dump_rows(root, window, vocab):
@@ -388,6 +426,8 @@ def compare_towers(a):
                 or capture.get("set_sha256") != panel["set_sha256"]
                 or capture.get("checkpoint") != panel["checkpoint"] or capture.get("quick") is not False):
             raise ValueError("tower capture identity/completeness differs")
+        if "memory_reconciliation_qualification" in capture:
+            check_qualification_report(capture["memory_reconciliation_qualification"])
         entries = {w["id"]: w for w in capture["windows"]}
         if set(entries) != expected or len(entries) != len(capture["windows"]):
             raise ValueError("arms score different/incomplete windows")
@@ -481,6 +521,8 @@ def compare(a):
                 or capture_record["set_sha256"] != panel["set_sha256"]
                 or capture_record["checkpoint"] != panel["checkpoint"]):
             raise ValueError("arm capture identity differs")
+        if "memory_reconciliation_qualification" in capture_record:
+            check_qualification_report(capture_record["memory_reconciliation_qualification"])
         binding = capture_record.get("input_binding")
         identity_panel = panel
         if binding is not None:
@@ -633,6 +675,11 @@ def main():
     auth.add_argument("--bench-token-file", type=Path)
     capture_parser.add_argument("--timeout", type=float, default=240)
     capture_parser.add_argument("--quick", action="store_true")
+    capture_parser.add_argument(
+        "--verify-reconcile",
+        action="store_true",
+        help="fetch /v1/stats after capture and fail closed unless memory_reconciliation.qualification passed",
+    )
     seal_parser = actions.add_parser("seal")
     for flag in ("windows", "golden", "out"):
         seal_parser.add_argument("--" + flag, type=Path, required=True)

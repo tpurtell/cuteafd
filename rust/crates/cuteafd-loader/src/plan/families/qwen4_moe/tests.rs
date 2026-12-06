@@ -440,7 +440,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
     assert_eq!(enc_1rtx.scratch, 438_340_864);
 
     let vision_2rtx = input
-        .plan(&make_options(2, false, Some(manifest_path), MediaMode::Auto))
+        .plan(&make_options(2, false, Some(manifest_path.clone()), MediaMode::Auto))
         .unwrap();
     assert!(vision_2rtx.fits && vision_2rtx.placement_supported && vision_2rtx.native_serving_admitted);
     assert!(matches!(
@@ -511,6 +511,38 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                 report.hints
             );
         }
+    });
+
+    // 8. Explicit `VISION=spark` refusal when `qwen_encoders` itself fails must publish the
+    //    truthful error reason in `report.encoder` rather than the generic fallback message.
+    let no_spark_vision = input
+        .plan(&make_options(1, false, Some(manifest_path), MediaMode::Spark(None)))
+        .unwrap();
+    assert!(!no_spark_vision.fits && !no_spark_vision.placement_supported && !no_spark_vision.native_serving_admitted);
+    let no_spark_enc = no_spark_vision.encoder.as_ref().expect("refused encoder report");
+    assert_eq!(no_spark_enc.kind, EncoderKind::Off);
+    assert!(
+        no_spark_enc.reason.contains("vision-only Spark workers are not supported"),
+        "unexpected encoder refusal reason: {}",
+        no_spark_enc.reason
+    );
+    assert!(!no_spark_enc.reason.contains("admission refused before an encoder was chosen"));
+
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+        let mut bad_rank = make_options(1, false, Some(spark_manifest_path), MediaMode::Spark(Some(5)));
+        bad_rank.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+        bad_rank.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+        bad_rank.layout.as_mut().unwrap().prefill_rows = 2048;
+        let report = input.plan(&bad_rank).unwrap();
+        assert!(!report.fits && !report.placement_supported && !report.native_serving_admitted);
+        let enc = report.encoder.as_ref().expect("refused out-of-range Spark encoder report");
+        assert_eq!(enc.kind, EncoderKind::Off);
+        assert!(
+            enc.reason.contains("no executable device"),
+            "unexpected out-of-range encoder refusal reason: {}",
+            enc.reason
+        );
+        assert!(!enc.reason.contains("admission refused before an encoder was chosen"));
     });
 }
 

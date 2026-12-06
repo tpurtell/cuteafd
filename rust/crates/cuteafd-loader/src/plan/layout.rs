@@ -1453,8 +1453,9 @@ pub fn mimo_towers(report: &PlanReport, checkpoint: &super::Checkpoint, hidden: 
     } else { (0, 512 * MIB) }), v41: false, audio: fp32_audio_tower(checkpoint) }
 }
 
-/// Qwen's resident tower at its image-token capacity (`2048` for `qwen4_moe`,
-/// `2560` for `qwen4` FlashNext), derived from the single shared Qwen encoder pricing.
+/// Qwen's resident tower at its image-token capacity (`QWEN_MAX_IMAGE_TOKENS` = 1024 for both
+/// families), priced at each family's merger output width (`2048` for `qwen4_moe`, `2560` for
+/// `qwen4` FlashNext) via the single shared Qwen encoder pricing.
 pub fn qwen_towers(report: &PlanReport) -> Towers {
     use crate::placement::families::qwen4::encoder::{
         qwen_vision_scratch_bytes, qwen_vision_weight_bytes,
