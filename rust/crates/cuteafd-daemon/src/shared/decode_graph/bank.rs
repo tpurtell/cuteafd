@@ -134,7 +134,9 @@ impl CaptureTicket {
                 drop(cache);
                 // SAFETY: `exec` is exclusively owned by this ticket and `stream`
                 // is the caller's launch stream.
-                if let Err(error) = unsafe { library.cuda_graph_upload(exec as *mut _, stream) } {
+                // SAFETY: as above; startup then waits for this upload on `stream`.
+                if let Err(error) = unsafe { library.cuda_graph_upload(exec as *mut _, stream)
+                    .and_then(|()| super::sites::settle_startup_upload(library, stream)) } {
                     // SAFETY: `exec` has never been committed or launched; destroy
                     // it so the transferred executable does not leak while
                     // capture_result/Drop removes this ticket's cache metadata.
@@ -162,6 +164,12 @@ impl CaptureTicket {
         crate::shared::decode_graph::stats::GLOBAL
             .record_graph_instantiate(instantiate_started.elapsed().as_nanos() as u64);
         let exec = exec?;
+        // SAFETY: `stream` is the caller's capturing stream on this device.
+        if let Err(error) = unsafe { super::sites::settle_startup_upload(library, stream) } {
+            // SAFETY: never committed or launched.
+            let _ = unsafe { library.cuda_graph_exec_destroy(exec) };
+            return Err(error);
+        }
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
             .register_native(self.id, exec as usize, source.signature.clone());
         Ok((exec, source.nodes, source.width, source.spans_devices, inspection_error))
@@ -862,6 +870,44 @@ mod device_tests {
         }
         drop(donor);
         drop(receiver);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_prewarm_waits_for_each_upload_before_the_next_capture() -> anyhow::Result<()> {
+        use super::super::GraphOwner;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory_usage(&library, 0, 128 << 20, 0)?;
+        let mut bank = GraphBank::new();
+        bank.attach_device_for_test(-164_409, 100, site())?;
+        fn capture<'l>(library: &'l cuteafd_ffi::NativeLibrary, bank: &mut GraphBank<u32, GraphOwner<'l, ()>>,
+            key: u32) -> anyhow::Result<()> {
+            let stream = 0x3000usize as *mut std::ffi::c_void;
+            let mut ticket = bank.cache_ticket(&key, false, None).expect("a new key captures");
+            // SAFETY: CPU fixture records no device work or captured allocations.
+            let source = unsafe { library.cuda_graph_capture_source(stream)? };
+            let (raw, nodes, width, spans, _) = ticket.complete_source(library, source, stream)?;
+            // SAFETY: fixture graph has no device operands.
+            let owner = unsafe { GraphOwner::new(library, 0, raw, ())? };
+            bank.cache_commit(key, owner, ticket, nodes as u64, width, spans);
+            bank.cache_measured(10);
+            Ok(())
+        }
+        // Serving: the upload stays asynchronous ahead of the first launch.
+        capture(&library, &mut bank, 1)?;
+        assert_eq!(fixture.events()?, "Gu");
+        // Startup prewarm: the stream is idle again (S) before the next capture
+        // can rebind it, for every prewarm capture.
+        {
+            let _startup = super::super::sites::startup(true).expect("spanning startup always prewarms");
+            capture(&library, &mut bank, 2)?;
+            capture(&library, &mut bank, 3)?;
+        }
+        assert_eq!(fixture.events()?, "GuGuSGuS", "each startup upload completes before the next capture");
+        capture(&library, &mut bank, 4)?;
+        assert_eq!(fixture.events()?, "GuGuSGuSGu", "leaving startup restores asynchronous upload");
+        drop(bank);
         Ok(())
     }
 

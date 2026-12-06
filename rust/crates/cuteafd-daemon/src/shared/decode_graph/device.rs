@@ -711,12 +711,17 @@ pub(crate) fn set_reserve_policy(device: i32, policy: cuteafd_loader::placement:
     Ok(())
 }
 
-/// The graph cache's measured charge (charged plus pending capture bytes) and
-/// its admitted reserve on `device`, or `None` when the device has no cache.
-pub(crate) fn charge(device: i32) -> Option<(u64, u64)> {
+/// One device graph cache's measured charge (charged plus pending capture
+/// bytes), admitted reserve and cumulative capture count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Charge { pub bytes: u64, pub reserve: u64, pub captures: u64 }
+
+/// The graph cache's [`Charge`] on `device`, or `None` when it has no cache.
+pub(crate) fn charge(device: i32) -> Option<Charge> {
     let cache = existing_cache(device)?;
     let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    Some((cache.charged.saturating_add(cache.pending_bytes), cache.reserve))
+    Some(Charge { bytes: cache.charged.saturating_add(cache.pending_bytes), reserve: cache.reserve,
+        captures: cache.counters.values().map(|counters| counters.captures).sum() })
 }
 
 /// One cache's snapshot, independent of which test thread created it.

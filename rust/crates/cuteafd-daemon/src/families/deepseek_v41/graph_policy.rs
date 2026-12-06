@@ -161,10 +161,10 @@ fn decode_prewarm_plan(active: bool, max_decode: usize, traced: Vec<usize>) -> D
 /// never refuses startup (measure, don't block).
 pub(crate) fn warm_extension(devices: &[i32], plan: &DecodePrewarm,
     mut capture: impl FnMut(&[usize]) -> Result<()>) -> Result<()> {
+    use crate::shared::decode_graph::device::{charge, Charge};
     let mut extension = plan.extension.clone();
     let Some(probe) = extension.pop() else { return Ok(()) };
-    let charges = || devices.iter().map(|&device| crate::shared::decode_graph::device::charge(device))
-        .collect::<Option<Vec<_>>>();
+    let charges = || devices.iter().map(|&device| charge(device)).collect::<Option<Vec<Charge>>>();
     let Some(before) = charges() else {
         tracing::warn!(?devices, "V4.1 full exact-row startup warm skipped: no graph cache to measure; \
             trace-qualified rows only");
@@ -172,18 +172,29 @@ pub(crate) fn warm_extension(devices: &[i32], plan: &DecodePrewarm,
     };
     capture(&[probe])?;
     let after = charges().unwrap_or_default();
-    match extension_fit(&before, &after, extension.len()) {
+    let bytes = |charges: &[Charge]| charges.iter().map(|c| (c.bytes, c.reserve)).collect::<Vec<_>>();
+    match extension_fit(&bytes(&before), &bytes(&after), extension.len()) {
         Ok(projected) => {
+            capture(&extension)?;
+            let done = charges().unwrap_or_default();
+            let (captures, grown) = growth(&before, &done);
             tracing::info!(?devices, traced = plan.traced.len(), extension = plan.extension.len(), probe,
-                ?projected, "V4.1 full exact-row startup warm fits the admitted graph reserve");
-            capture(&extension)
+                ?projected, ?captures, ?grown, "V4.1 full exact-row startup warm fits the admitted graph reserve");
+            Ok(())
         }
         Err(reason) => {
-            tracing::warn!(?devices, traced = plan.traced.len(), probe, %reason,
+            let (captures, grown) = growth(&before, &after);
+            tracing::warn!(?devices, traced = plan.traced.len(), probe, %reason, ?captures, ?grown,
                 "V4.1 full exact-row startup warm skipped; trace-qualified rows only");
             Ok(())
         }
     }
+}
+
+/// Measured extension cost per device: captures and charged bytes added since `before`.
+fn growth(before: &[crate::shared::decode_graph::device::Charge],
+    after: &[crate::shared::decode_graph::device::Charge]) -> (Vec<u64>, Vec<u64>) {
+    before.iter().zip(after).map(|(b, a)| (a.captures.saturating_sub(b.captures), a.bytes.saturating_sub(b.bytes))).unzip()
 }
 
 /// Projected charge per device after the remaining extension rows, from the
@@ -462,6 +473,11 @@ mod tests {
         assert!(error.starts_with("device #1:"), "{error}");
         assert!(extension_fit(&before, &after[..1], 1).is_err(), "a changed cache set is not measurable");
         assert_eq!(extension_fit(&[(MIB, 2 * MIB)], &[(2 * MIB, 2 * MIB)], 0), Ok(vec![2 * MIB]));
+        // The warm log reports measured captures and charged bytes per device.
+        use crate::shared::decode_graph::device::Charge;
+        let start = [Charge { bytes: 10, reserve: 100, captures: 3 }, Charge { bytes: 7, reserve: 90, captures: 0 }];
+        let end = [Charge { bytes: 25, reserve: 100, captures: 8 }, Charge { bytes: 7, reserve: 90, captures: 2 }];
+        assert_eq!(growth(&start, &end), (vec![5, 2], vec![15, 0]));
 
         // The shared driver: a fitting plan captures the probe, then the rest;
         // an unmeasurable or over-reserve plan stops after at most the probe.

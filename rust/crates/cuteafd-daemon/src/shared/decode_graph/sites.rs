@@ -57,6 +57,22 @@ pub(crate) fn deferring() -> bool {
 }
 pub(crate) fn defers(spans_devices: bool) -> bool { !spans_devices && deferring() }
 
+/// Startup prewarm sequencing: finish a new executable's upload before the
+/// next capture. Instantiation uploads on the capturing owner's stream
+/// (`cudaGraphUpload` is asynchronous), and the next startup capture on that
+/// stream, or a rebind of its owner, requires an idle stream
+/// (`LoadStream::require_complete`), so startup otherwise races the upload.
+/// Serving keeps the upload asynchronous ahead of the first launch.
+///
+/// # Safety
+/// `stream` is the live capturing stream (or null for stream 0) on the current device.
+pub(crate) unsafe fn settle_startup_upload(library: &cuteafd_ffi::NativeLibrary,
+    stream: *mut std::ffi::c_void) -> anyhow::Result<()> {
+    if STARTUP.with(|depth| depth.get() == 0) { return Ok(()) }
+    // SAFETY: forwarded live-stream contract.
+    unsafe { library.cuda_stream_synchronize(stream) }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{Scope, Table};
