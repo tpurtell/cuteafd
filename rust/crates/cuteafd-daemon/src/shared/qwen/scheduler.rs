@@ -393,9 +393,8 @@ pub(crate) fn trim_copy_rows(sequences: &mut [Vec<u32>], limit: usize) {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum PrefillFailure {
-    #[default]
     Local,
     Cancelled,
     FailedPass,
@@ -436,7 +435,7 @@ struct Prefill<'a, P, D> {
     ticket: console::Ticket,
 }
 
-impl<P, D> Prefill<'_, P, D> {
+impl<P: Placement, D> Prefill<'_, P, D> {
     fn commit_chunk(&mut self, end: usize, outcome: Result<()>) -> Result<()> {
         outcome?;
         self.done = end;
@@ -448,9 +447,7 @@ impl<P, D> Prefill<'_, P, D> {
         }
         Ok(())
     }
-}
 
-impl<P: Placement, D> Prefill<'_, P, D> {
     fn retire<M: Clone + Default, F: PrefixFamily<M, Placement = P>, E: cuteafd_hostcache::copy::CopyEngine>(
         &mut self, family: &F, cache: &mut PrefixCache<E, M>, slots: &mut Vec<i32>, name: &str,
         error: &anyhow::Error, cancel: impl FnOnce() -> Result<()>,
@@ -1300,7 +1297,10 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     if group.len() > 1 {
                         if let Err(error) = offer() {
                             let reason = error.to_string();
-                            return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
+                            return group.iter_mut().map(|p| {
+                                p.failure = PrefillFailure::FailedPass;
+                                Err(anyhow::anyhow!(reason.clone()))
+                            }).collect();
                         }
                         return prefill_group(engine, &family, &mut cache, &mut selector, group, neural);
                     }
@@ -1310,7 +1310,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     anyhow::bail!("client went away");
                 }
                 if p.done == p.tokens.len() { return Ok(Chunk::Done); }
-                offer()?;
+                offer().inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
                 let timer = Instant::now();
                 crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
                 let end = p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len());
@@ -2439,6 +2439,7 @@ mod probed_decode_tests {
         profile: RefCell<[f64; 2]>,
         served: Cell<usize>,
         eager: Cell<usize>,
+        packed: RefCell<Option<Result<Vec<Result<()>>>>>,
     }
 
     /// Row logits: greedy argmax `(slot + position) % VOCAB`, every row distinct.
@@ -2492,7 +2493,7 @@ mod probed_decode_tests {
             for member in sequences {
                 member.placement.len += member.tokens.len();
             }
-            anyhow::bail!("injected head failure after target advance")
+            self.packed.take().expect("missing packed fixture outcome")
         }
         fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool,
             _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
@@ -2540,38 +2541,61 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0) };
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default() };
         let dir = super::loop_abort_tests::byte_tokenizer();
-        let family = Family::default();
-        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
-            entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
-        let mut receivers = Vec::new();
-        let mut group = Vec::new();
-        for slot in 0..2 {
-            let (active, rx) = request(&dir, slot, None);
-            if slot == 1 { receivers.push(rx); }
-            let tokens = vec![1; 64];
-            let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 4, slot })?.placement;
-            let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
-            group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
-                plan: PointPlan { chunks: vec![64], points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
-                placement, capacity: active.capacity, lease: active.lease, seq: Draft,
-                logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
-                busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
+        for (pass, failed) in [
+            (Err(anyhow::anyhow!("head failure after target advance")), true),
+            (Ok(vec![Ok(())]), true), // invalid backend cardinality
+            (Ok(vec![Ok(()), Err(anyhow::anyhow!("local completion")), Ok(())]), false),
+        ] {
+            engine.packed.replace(Some(pass));
+            let family = Family::default();
+            let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+                entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+            let mut receivers = Vec::new();
+            let mut group = Vec::new();
+            for slot in 0..3 {
+                let (active, rx) = request(&dir, slot, None);
+                if slot != 0 { receivers.push(rx); }
+                let tokens = vec![1 + slot as u32; 72];
+                let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 4, slot })?.placement;
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
+                    plan: PointPlan { chunks: vec![64], points: vec![] }, chunks: 0, failure: PrefillFailure::Local,
+                    placement, capacity: active.capacity, lease: active.lease, seq: Draft,
+                    logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
+                    busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
+            }
+            let outcomes = prefill_group(&engine, &family, &mut cache, &mut selector, &mut group, false);
+            assert_eq!(group[0].placement.len, 64);
+            let mut slots = Vec::new();
+            if failed {
+                assert!(outcomes.iter().all(Result::is_err));
+                assert!(group.iter().all(|p| p.failure == PrefillFailure::FailedPass && p.done == p.resume));
+            } else {
+                // The backend produced no heads for these intermediate members.
+                assert_eq!(group[0].failure, PrefillFailure::Cancelled);
+                assert_eq!(group[0].done, 64);
+                assert_eq!(group[1].failure, PrefillFailure::Local);
+                assert!(outcomes[1].is_err());
+                assert!(outcomes[2].is_ok());
+            }
+            for (member, outcome) in group.iter_mut().zip(outcomes) {
+                if let Err(error) = outcome {
+                    member.retire(&family, &mut cache, &mut slots, "fixture", &error, || Ok(()));
+                }
+            }
+            if failed {
+                assert_eq!(cache.stats().parked, 0);
+                assert_eq!(family.drains.get(), 3);
+                assert_eq!(cache.pool().free(), 4);
+                assert_eq!(slots, [0, 1, 2]);
+            } else {
+                assert_eq!(cache.stats().parked, 1);
+                assert_eq!(slots, [0, 1]);
+                assert_eq!(cache.pool().free(), 2); // parked member and running sibling
+            }
         }
-        let outcomes = prefill_group(&engine, &family, &mut cache, &mut selector, &mut group, false);
-        assert!(outcomes.iter().all(Result::is_err));
-        assert_eq!(group[0].placement.len, 64);
-        assert!(group.iter().all(|p| p.failure == PrefillFailure::FailedPass), "failed device state eligible for parking");
-        assert!(group.iter().all(|member| member.done == member.resume));
-        let mut slots = Vec::new();
-        for (member, outcome) in group.iter_mut().zip(outcomes) {
-            member.retire(&family, &mut cache, &mut slots, "fixture", &outcome.err().unwrap(), || Ok(()));
-        }
-        assert_eq!(cache.stats().parked, 0);
-        assert_eq!(family.drains.get(), 2);
-        assert_eq!(cache.pool().free(), 4);
-        assert_eq!(slots, [0, 1]);
         Ok(())
     }
 
@@ -2585,7 +2609,7 @@ mod probed_decode_tests {
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0) };
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default() };
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
         let family = Family::default();
