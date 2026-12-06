@@ -340,8 +340,10 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
     if let Some(exact) = name.strip_suffix("_live") {
         ensure!(stem != "rope_tables_live", "{name}: LFM3 RoPE tables have no live twin");
         let mut base = entry.clone();
-        let pointers = base["pointers"]
-            .as_array_mut()
+        // `get_mut`, not `IndexMut`: a non-object entry must be an error, not a panic.
+        let pointers = base
+            .get_mut("pointers")
+            .and_then(Value::as_array_mut)
             .with_context(|| format!("{name}: missing pointer table"))?;
         let live = pointers
             .pop()
@@ -354,8 +356,9 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
             "{name}: the trailing pointer must be {} (int32 [1] in)",
             crate::LIVE_ROWS_POINTER
         );
-        let geometry = base["geometry"]
-            .as_object_mut()
+        let geometry = base
+            .get_mut("geometry")
+            .and_then(Value::as_object_mut)
             .with_context(|| format!("{name}: geometry must be an object"))?;
         ensure!(
             geometry.remove("live_rows") == Some(Value::Bool(true)),
@@ -950,5 +953,28 @@ mod tests {
             assert!(validate_record_entry(entry["name"].as_str().unwrap(), &live).is_err(), "{name} as exact");
         }
         Ok(())
+    }
+
+    #[test]
+    fn malformed_live_twins_fail_closed_without_panicking() {
+        let (name, live) = fused_entries(4096)
+            .iter()
+            .map(live_twin)
+            .find(|(name, _)| name != "lfm3_rope_tables_live")
+            .expect("a live-capable LFM3 record");
+        let mut malformed = vec![json!(null), json!([]), json!("record"), json!(7)];
+        for (field, value) in [("pointers", json!(null)), ("pointers", json!({})), ("geometry", json!(null)), ("geometry", json!([]))] {
+            let mut mutant = live.clone();
+            mutant[field] = value;
+            malformed.push(mutant);
+        }
+        for field in ["pointers", "geometry"] {
+            let mut mutant = live.clone();
+            mutant.as_object_mut().unwrap().remove(field);
+            malformed.push(mutant);
+        }
+        for entry in malformed {
+            assert!(validate_record_entry(&name, &entry).is_err(), "{name}: {entry}");
+        }
     }
 }

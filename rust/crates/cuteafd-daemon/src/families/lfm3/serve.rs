@@ -413,10 +413,13 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     devices[1]
                 );
             }
-            // Resolved before the pre-weight measure, which then also loads the twins.
+            // Resolved before the pre-weight measure, which then also loads the
+            // twins, and against the reserve the graphs attach with: a zero
+            // reserve (`Graphs::new` returns None) runs decode eagerly.
+            let graph_policy = super::graphs::reserve(devices.len(), boot.decode_graphs)?;
             let live = super::live_rows::resolve_launch(
                 boot.decode_graph_buckets,
-                boot.decode_graphs,
+                crate::shared::decode_graph::DecodeGraphState::effective(boot.decode_graphs, graph_policy.iter().copied()),
                 &programs,
                 devices.len(),
                 formats,
@@ -455,7 +458,6 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 .iter()
                 .map(|g| (g.free_bytes, g.total_bytes))
                 .collect();
-            let graph_policy = super::graphs::reserve(devices.len(), boot.decode_graphs)?;
             let admitted = admission::solve(
                 &checkpoint,
                 admission::Settings {
