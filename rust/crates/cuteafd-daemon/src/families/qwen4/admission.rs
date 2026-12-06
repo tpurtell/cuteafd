@@ -282,16 +282,19 @@ pub(super) fn publish_reconciliation_for_family(family: &str, args: &EngineArgs,
         solved,
         spark_world,
         (spark_world == 0).then_some(&[][..]),
+        (spark_world == 0).then_some(&[][..]),
         args.serving_encoder.as_ref(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_reconciliation_for_family_with_witness(
     family: &str,
     args: &EngineArgs,
     devices: &[RuntimeSample],
     solved: &cuteafd_loader::placement::planner::ResolvedPlan,
     spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
     spark_preweight: &[crate::shared::placement::preweight::PreweightRankWitness],
     serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>,
 ) -> Result<()> {
@@ -301,20 +304,23 @@ pub(super) fn publish_reconciliation_for_family_with_witness(
         devices,
         solved,
         spark_world,
+        bound_spark_sessions,
         Some(spark_preweight),
         serving_encoder,
     )
 }
 
-fn publish_reconciliation_inner(
+#[allow(clippy::too_many_arguments)]
+fn build_reconciliation_provenance(
     family: &str,
     args: &EngineArgs,
     devices: &[RuntimeSample],
     solved: &cuteafd_loader::placement::planner::ResolvedPlan,
     spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
     spark_preweight: Option<&[crate::shared::placement::preweight::PreweightRankWitness]>,
     serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
         let mut file = std::fs::File::open(path)?;
@@ -325,12 +331,31 @@ fn publish_reconciliation_inner(
     let layout = format!("snapshot/{}; context/{}; slots/{}; kv/{:?}; prefill/{}x{} rows",
         args.snapshot.display(), args.max_context, args.slots, args.kv_format,
         solved.decisions.prefill.rows, solved.decisions.prefill.waves);
+    Ok(reconciliation_provenance_for_family(
+        family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
+        &solved.decisions.onboard_layers, solved.decisions.prefill,
+        bound_spark_sessions, spark_preweight, serving_encoder,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_reconciliation_inner(
+    family: &str,
+    args: &EngineArgs,
+    devices: &[RuntimeSample],
+    solved: &cuteafd_loader::placement::planner::ResolvedPlan,
+    spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
+    spark_preweight: Option<&[crate::shared::placement::preweight::PreweightRankWitness]>,
+    serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>,
+) -> Result<()> {
+    let provenance = build_reconciliation_provenance(
+        family, args, devices, solved, spark_world,
+        bound_spark_sessions, spark_preweight, serving_encoder,
+    )?;
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
-        "memory_reconciliation_provenance": reconciliation_provenance_for_family(
-            family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
-            &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
-            &solved.decisions.onboard_layers, solved.decisions.prefill,
-            spark_preweight, serving_encoder)
+        "memory_reconciliation_provenance": provenance
     }));
     Ok(())
 }
@@ -343,7 +368,7 @@ fn reconciliation_provenance(source_commit: &str, source_dirty: &str, toolchain:
     prefill: cuteafd_loader::placement::planner::PrefillShape) -> serde_json::Value {
     reconciliation_provenance_for_family("qwen4", source_commit, source_dirty, toolchain,
         native_sha256, programs_sha256, layout, devices, spark_world, onboard_layers, prefill,
-        (spark_world == 0).then_some(&[][..]), None)
+        (spark_world == 0).then_some(&[][..]), (spark_world == 0).then_some(&[][..]), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,6 +376,7 @@ fn reconciliation_provenance_for_family(family: &str, source_commit: &str, sourc
     native_sha256: &str, programs_sha256: &str, layout: &str, devices: &[RuntimeSample],
     spark_world: usize, onboard_layers: &[Vec<usize>],
     prefill: cuteafd_loader::placement::planner::PrefillShape,
+    bound_spark_sessions: Option<&[u64]>,
     spark_preweight: Option<&[crate::shared::placement::preweight::PreweightRankWitness]>,
     serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>) -> serde_json::Value {
     serde_json::json!({
@@ -359,6 +385,7 @@ fn reconciliation_provenance_for_family(family: &str, source_commit: &str, sourc
         "native_sha256": native_sha256, "programs_sha256": programs_sha256,
         "layout": layout, "devices": devices, "spark_world": spark_world,
         "onboard_layers": onboard_layers, "prefill": prefill,
+        "bound_spark_sessions": bound_spark_sessions,
         "spark_preweight": spark_preweight,
         "serving_encoder": serving_encoder.map(|enc| serde_json::json!({
             "kind": &enc.kind,
@@ -668,7 +695,6 @@ mod tests {
             other_bytes: 0, reserve_overridden: false,
             reserve: vec![cuteafd_core::memory_policy::ReserveComponent {
                 name: "graph reserve".into(), bytes: 212 << 20 }] };
-        let _guard = RECONCILE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::shared::memory_report::reconcile;
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": provenance, "device.rtx0": owners }));
@@ -684,8 +710,6 @@ mod tests {
         assert!(row.get("graph_reserve_slack").is_some());
         Ok(())
     }
-
-    static RECONCILE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn reconciliation_provenance_serializes_serving_encoder_kind_as_stable_serde_json() {
@@ -706,8 +730,9 @@ mod tests {
             "qwen4_moe", "commit", "false", "toolchain", "native", "programs", "layout",
             &[sample.clone()], 3, &[vec![0]],
             cuteafd_loader::placement::planner::PrefillShape { rows: 2048, waves: 1 },
-            Some(&[]), Some(&spark_enc),
+            Some(&[0x11, 0x22, 0x33]), Some(&[]), Some(&spark_enc),
         );
+        assert_eq!(spark_prov["bound_spark_sessions"], serde_json::json!([0x11, 0x22, 0x33]));
         assert_eq!(spark_prov["serving_encoder"]["kind"], serde_json::json!({"kind": "spark", "rank": 2}));
         assert_eq!(spark_prov["serving_encoder"]["spark_ranks"], serde_json::json!([2]));
         assert_eq!(spark_prov["serving_encoder"]["weights"], 893_960_264);
@@ -725,8 +750,9 @@ mod tests {
             "qwen4_moe", "commit", "false", "toolchain", "native", "programs", "layout",
             &[sample], 0, &[vec![0]],
             cuteafd_loader::placement::planner::PrefillShape { rows: 2048, waves: 1 },
-            Some(&[]), Some(&rtx_enc),
+            None, Some(&[]), Some(&rtx_enc),
         );
+        assert!(rtx_prov["bound_spark_sessions"].is_null());
         assert_eq!(rtx_prov["serving_encoder"]["kind"], serde_json::json!({"kind": "rtx", "gpu": 0}));
         assert_eq!(rtx_prov["serving_encoder"]["spark_ranks"], serde_json::json!([]));
     }
@@ -783,9 +809,10 @@ mod tests {
         let pre1 = 121u64 << 30;
         let post1 = pre1 - native;
         let admitted1 = pre1.min(post1.saturating_add(m_plan));
+        let bound_sessions = [0x3001u64, 0x3002u64];
         let witnesses = vec![
             PreweightRankWitness {
-                rank: 0, session_id: 0x3001, arch: "sm_121".into(),
+                rank: 0, session_id: bound_sessions[0], arch: "sm_121".into(),
                 physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
                 phase: "pre_media_preweight".into(),
                 admitted_free_bytes: pre0, sampled_free_bytes: pre0,
@@ -794,7 +821,7 @@ mod tests {
                 source: "spark0".into(),
             },
             PreweightRankWitness {
-                rank: 1, session_id: 0x3002, arch: "sm_121".into(),
+                rank: 1, session_id: bound_sessions[1], arch: "sm_121".into(),
                 physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
                 phase: "post_media_preweight".into(),
                 admitted_free_bytes: admitted1, sampled_free_bytes: post1,
@@ -820,57 +847,65 @@ mod tests {
             reserve_overridden: false, reserve: vec![],
         };
 
-        let _guard = RECONCILE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::publish_reconciliation_for_family_with_witness(
-            "qwen4_moe",
-            &args,
-            &[gpu0.clone()],
-            &solved,
-            2,
-            &witnesses,
-            Some(&placement),
-        )?;
-        cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
-            "device.rtx0": rtx_owners,
-            "device.spark0": spark_owner(0),
-            "device.spark1": spark_owner(1),
-        }));
-        let published_inputs = cuteafd_ffi::memory_ledger::fault::inputs();
+        // Build test-local inputs directly via `build_reconciliation_provenance` (the exact
+        // production payload builder called by `publish_reconciliation_for_family_with_witness`)
+        // so parallel `cargo test` runs never race on process-global `fault::inputs()`.
+        let local_inputs = |sessions: Option<&[u64]>,
+                            w: &[PreweightRankWitness],
+                            enc: Option<&EncoderPlacement>| -> anyhow::Result<serde_json::Value> {
+            let provenance = super::build_reconciliation_provenance(
+                "qwen4_moe",
+                &args,
+                &[gpu0.clone()],
+                &solved,
+                2,
+                sessions,
+                Some(w),
+                enc,
+            )?;
+            Ok(serde_json::json!({
+                "memory_reconciliation_provenance": provenance,
+                "device.rtx0": rtx_owners,
+                "device.spark0": spark_owner(0),
+                "device.spark1": spark_owner(1),
+            }))
+        };
+        let published_inputs = local_inputs(Some(&bound_sessions), &witnesses, Some(&placement))?;
 
-        // 1. Live `reconcile::capture("ready")` runs diagnostically (never crashes serving)
-        //    and publishes a deserializable `QualificationReport` at `snapshot["qualification"]`.
-        reconcile::capture("ready");
-        let live_snapshot = reconcile::snapshot();
-        assert!(!live_snapshot["qualification"].is_null(), "capture() must attach qualification report");
-        let live_report: QualificationReport = serde_json::from_value(live_snapshot["qualification"].clone())?;
-        assert!(!live_report.require_first_request);
-        assert_eq!(live_report.spark_bound_bytes, reconcile::DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES);
-
-        // 2. Full runtime schema check over the exact `published_inputs` produced by
-        //    `publish_reconciliation_for_family_with_witness` with realistic RTX + Spark samples
-        //    (including an unresolved #1568 launch-relative Spark residual > 50 MiB with
-        //    `drift_flag_eligible: false`): PASSES cleanly at `ready` and `first_request`.
-        let mut worker_samples = BTreeMap::new();
-        for (rank, base, expert_residual) in [(0u32, pre0, 0i128), (1u32, post1, 128i128 << 20)] {
-            let owners = spark_owner(rank as usize);
-            let expert_used = (11i128 << 30) + expert_residual;
-            let ready_free = (i128::from(base) - expert_used) as u64;
-            worker_samples.insert(rank, serde_json::json!({
-                "owners": owners,
-                "owner_ledger": {"mapped_ring_bytes": 0},
-                "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
-                "physical_sample": {
+        let build_workers = |live_sessions: [Option<u64>; 2]| {
+            let mut worker_samples = BTreeMap::new();
+            for (rank, base, expert_residual) in [(0u32, pre0, 0i128), (1u32, post1, 128i128 << 20)] {
+                let owners = spark_owner(rank as usize);
+                let expert_used = (11i128 << 30) + expert_residual;
+                let ready_free = (i128::from(base) - expert_used) as u64;
+                let mut phys = serde_json::json!({
                     "cuda_used_bytes": gb10 - ready_free,
                     "baseline_allocatable_free_bytes": base,
                     "endpoint_rings_allocated": true,
+                });
+                if let Some(sid) = live_sessions[rank as usize] {
+                    phys["worker_session_id"] = serde_json::json!(sid);
                 }
-            }));
-        }
+                worker_samples.insert(rank, serde_json::json!({
+                    "owners": owners,
+                    "owner_ledger": {"mapped_ring_bytes": 0},
+                    "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                    "physical_sample": phys,
+                }));
+            }
+            worker_samples
+        };
+        let worker_samples = build_workers([Some(bound_sessions[0]), Some(bound_sessions[1])]);
+
         let rtx_used = (22u64 << 30) + (100 << 20);
         let rtx_free = ((96u64 << 30) - rtx_used) as usize;
         let mut snap = serde_json::json!({
             "schema_version": 1, "ready": null, "first_request": null, "qualification": null
         });
+
+        // 1. Full runtime schema check over the exact provenance payload with realistic RTX + Spark
+        //    samples (including an unresolved #1568 launch-relative Spark residual > 50 MiB with
+        //    `drift_flag_eligible: false`): PASSES cleanly at `ready` and `first_request`.
         let ready_report = reconcile::capture_and_qualify_with(
             &mut snap,
             "ready",
@@ -880,6 +915,8 @@ mod tests {
             &|_, _| Some((100 << 20, 100 << 20)),
         ).expect("ready qualification report");
         assert!(ready_report.passed, "expected ready pass, got violations: {:?}", ready_report.violations);
+        assert!(!ready_report.require_first_request);
+        assert_eq!(ready_report.spark_bound_bytes, reconcile::DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES);
         assert_eq!(ready_report.spark_ranks.len(), 2);
         assert!(ready_report.spark_ranks[1].post_media);
         assert_eq!(ready_report.spark_ranks[1].interval1_media_consumed_bytes, Some(i128::from(native)));
@@ -900,18 +937,9 @@ mod tests {
         assert!(first_report.passed && first_report.require_first_request);
         assert_eq!(first_report.rtx_first_request_deltas, vec![("rtx0".into(), 0)]);
 
-        // 3. Regression check: accidentally dropping Spark witnesses while `spark_world == 2`
+        // 2. Regression check: accidentally dropping Spark witnesses while `spark_world == 2`
         //    MUST fail closed in `snapshot["qualification"]`.
-        super::publish_reconciliation_for_family_with_witness(
-            "qwen4_moe",
-            &args,
-            &[gpu0],
-            &solved,
-            2,
-            &[],
-            Some(&placement),
-        )?;
-        let broken_inputs = cuteafd_ffi::memory_ledger::fault::inputs();
+        let broken_inputs = local_inputs(Some(&bound_sessions), &[], Some(&placement))?;
         let failed = reconcile::capture_and_qualify_with(
             &mut snap,
             "ready",
@@ -925,6 +953,66 @@ mod tests {
             failed.violations.iter().any(|v| v.contains("spark_preweight witness count")),
             "expected witness-count violation, got {:?}",
             failed.violations
+        );
+
+        // 3. Cross-source check: stale pre-weight witness session_id differing from independent
+        //    `bound_spark_sessions` MUST fail closed on the live provenance path.
+        let mut stale_witnesses = witnesses.clone();
+        stale_witnesses[1].session_id = 0x9999;
+        let stale_inputs = local_inputs(Some(&bound_sessions), &stale_witnesses, Some(&placement))?;
+        let stale_report = reconcile::capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &stale_inputs,
+            &worker_samples,
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("stale witness qualification report");
+        assert!(!stale_report.passed);
+        assert!(
+            stale_report.violations.iter().any(|v| v.contains("witness session") && v.contains("differs from expected")),
+            "expected witness/bound session mismatch violation, got {:?}",
+            stale_report.violations
+        );
+
+        // 4. Cross-source check: Spark worker restarted between pre-weight probe and ready
+        //    (`worker_session_id` differs from bound/pre-weight session) MUST fail closed.
+        let restarted_workers = build_workers([Some(bound_sessions[0]), Some(0x4444)]);
+        let restarted_report = reconcile::capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &published_inputs,
+            &restarted_workers,
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("restarted worker qualification report");
+        assert!(!restarted_report.passed);
+        assert!(
+            restarted_report.violations.iter().any(|v| v.contains("worker_session_id")),
+            "expected live worker_session_id mismatch violation, got {:?}",
+            restarted_report.violations
+        );
+
+        // 5. Cross-source check: `serving_encoder.spark_ranks` disagreeing with `spark_preweight`
+        //    `post_media_preweight` ranks MUST fail closed.
+        let wrong_rank_placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 0 },
+            ..placement.clone()
+        };
+        let wrong_enc_inputs = local_inputs(Some(&bound_sessions), &witnesses, Some(&wrong_rank_placement))?;
+        let wrong_enc_report = reconcile::capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &wrong_enc_inputs,
+            &worker_samples,
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("mismatched serving_encoder qualification report");
+        assert!(!wrong_enc_report.passed);
+        assert!(
+            wrong_enc_report.violations.iter().any(|v| v.contains("serving_encoder spark_ranks")),
+            "expected serving_encoder vs post_media_preweight mismatch violation, got {:?}",
+            wrong_enc_report.violations
         );
         Ok(())
     }

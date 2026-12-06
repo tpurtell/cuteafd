@@ -99,13 +99,13 @@ impl SparkPreweight {
     /// One `Phase::Load` sampled budget per rank. `cap` is `SPARK_MEMORY_CAP`,
     /// `reserve` the named Spark reserve. Every rank named in `media` must carry a
     /// `PostMediaPreweight` sample, and every other rank must carry `PreMediaPreweight`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn budgets(&self, ranks: usize, media: &[MediaOwner<'_>], cap: Option<u64>, reserve: u64)
         -> Result<Vec<Budget>> {
         Ok(self.budgets_with_witness(ranks, media, cap, reserve)?.0)
     }
 
-    /// Same strict per-rank budget construction as [`Self::budgets`], also returning the
+    /// Strict per-rank `Phase::Load` sampled budget construction, also returning the
     /// session-bound [`PreweightRankWitness`] records for reconciliation provenance.
     pub(crate) fn budgets_with_witness(
         &self,

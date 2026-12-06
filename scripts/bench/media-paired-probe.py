@@ -195,7 +195,7 @@ def bound_panel_document(panel, sidecar):
     return result, None
 
 
-def check_qualification_report(qualification):
+def check_qualification_report(qualification, require_first_request: bool = True):
     """Fail-closed validation of a serialized Rust `reconcile::QualificationReport`."""
     if not isinstance(qualification, dict):
         raise ValueError("/v1/stats memory_reconciliation missing qualification report")
@@ -203,28 +203,38 @@ def check_qualification_report(qualification):
     violations = qualification.get("violations")
     bound = qualification.get("spark_bound_bytes")
     require_first = qualification.get("require_first_request")
+    rtx_ready_deltas = qualification.get("rtx_ready_deltas")
+    rtx_first_request_deltas = qualification.get("rtx_first_request_deltas")
     if (not isinstance(passed, bool)
             or not isinstance(violations, list)
             or isinstance(bound, bool) or not isinstance(bound, int) or bound <= 0
             or not isinstance(require_first, bool)
-            or not isinstance(qualification.get("rtx_ready_deltas"), list)
-            or not isinstance(qualification.get("rtx_first_request_deltas"), list)
+            or not isinstance(rtx_ready_deltas, list)
+            or not isinstance(rtx_first_request_deltas, list)
             or not isinstance(qualification.get("spark_ranks"), list)):
         raise ValueError("/v1/stats memory_reconciliation.qualification schema invalid")
     if not passed or violations:
         detail = "; ".join(str(v) for v in violations) if violations else "passed=false"
         raise ValueError(f"memory reconciliation qualification failed: {detail}")
+    if require_first_request:
+        if require_first is not True:
+            raise ValueError("memory reconciliation qualification did not cover first_request stage")
+        if len(rtx_first_request_deltas) == 0:
+            raise ValueError("memory reconciliation qualification missing rtx_first_request_deltas")
     return qualification
 
 
-def check_reconciliation_qualification(stats):
+def check_reconciliation_qualification(stats, require_first_request: bool = True):
     """Fail-closed check on /v1/stats memory_reconciliation.qualification."""
     if not isinstance(stats, dict):
         raise ValueError("/v1/stats response must be a JSON object")
     reconcile = stats.get("memory_reconciliation")
     if not isinstance(reconcile, dict):
         raise ValueError("/v1/stats missing memory_reconciliation object")
-    return check_qualification_report(reconcile.get("qualification"))
+    return check_qualification_report(
+        reconcile.get("qualification"),
+        require_first_request=require_first_request,
+    )
 
 
 def capture(a):
@@ -419,6 +429,7 @@ def compare_towers(a):
         server.get("build", {}).pop("image", None)
     if servers[0] != servers[1]:
         raise ValueError("arms have different builds or non-encoder settings")
+    require_reconcile = getattr(a, "require_reconcile", False)
     expected = {w["id"] for w in panel["windows"]}
     maps, identities = [], []
     for capture, mode in zip(captures, ("native", "reference")):
@@ -426,8 +437,13 @@ def compare_towers(a):
                 or capture.get("set_sha256") != panel["set_sha256"]
                 or capture.get("checkpoint") != panel["checkpoint"] or capture.get("quick") is not False):
             raise ValueError("tower capture identity/completeness differs")
+        if require_reconcile and "memory_reconciliation_qualification" not in capture:
+            raise ValueError(f"{mode} capture missing required memory_reconciliation_qualification")
         if "memory_reconciliation_qualification" in capture:
-            check_qualification_report(capture["memory_reconciliation_qualification"])
+            check_qualification_report(
+                capture["memory_reconciliation_qualification"],
+                require_first_request=True,
+            )
         entries = {w["id"]: w for w in capture["windows"]}
         if set(entries) != expected or len(entries) != len(capture["windows"]):
             raise ValueError("arms score different/incomplete windows")
@@ -514,6 +530,7 @@ def compare(a):
     validate_reference(meta, panel)
     if meta["set_sha256"] != panel["set_sha256"] or meta["checkpoint"] != panel["checkpoint"]:
         raise ValueError("golden provenance differs")
+    require_reconcile = getattr(a, "require_reconcile", False)
     captures = [json.loads((root / "capture.json").read_text()) for root in roots]
     identity_panels = []
     for capture_record, mode in zip(captures, ("native", "reference")):
@@ -521,8 +538,13 @@ def compare(a):
                 or capture_record["set_sha256"] != panel["set_sha256"]
                 or capture_record["checkpoint"] != panel["checkpoint"]):
             raise ValueError("arm capture identity differs")
+        if require_reconcile and "memory_reconciliation_qualification" not in capture_record:
+            raise ValueError(f"{mode} capture missing required memory_reconciliation_qualification")
         if "memory_reconciliation_qualification" in capture_record:
-            check_qualification_report(capture_record["memory_reconciliation_qualification"])
+            check_qualification_report(
+                capture_record["memory_reconciliation_qualification"],
+                require_first_request=True,
+            )
         binding = capture_record.get("input_binding")
         identity_panel = panel
         if binding is not None:
@@ -695,6 +717,11 @@ def main():
                                 help="checkpoint routed-expert bpw; required for native-only fidelity gate")
     compare_parser.add_argument("--bootstrap", type=int, default=5000)
     compare_parser.add_argument("--seed", type=int, default=20260829)
+    compare_parser.add_argument(
+        "--require-reconcile",
+        action="store_true",
+        help="fail closed unless every compared capture carries a passing memory_reconciliation_qualification covering first_request",
+    )
     for command in (capture_parser, seal_parser, compare_parser):
         command.add_argument("--family", choices=FAMILIES, default="mimo_v2",
                              help="require this family in the pinned set and probe responses")
