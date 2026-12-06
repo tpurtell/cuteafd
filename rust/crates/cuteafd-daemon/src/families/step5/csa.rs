@@ -11,8 +11,9 @@ use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
+use super::live_rows::LiveProgram;
 use cuteafd_ffi::{
-    programs::{Program, Programs, Scalar},
+    programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
 use cuteafd_loader::plan::{
@@ -183,8 +184,8 @@ struct CsaWeights<'a> {
     layer: usize,
     /// Native q/k/v/o slots (1, 2, 3, 7) hold no BF16 allocation.
     weights: Vec<Option<Allocation<'a>>>,
-    programs: Vec<Program<'a>>,
-    residual: Program<'a>,
+    programs: Vec<LiveProgram<'a>>,
+    residual: LiveProgram<'a>,
     epsilon: f32,
     native: Option<super::native::NativeAttention<'a>>,
     native_output: Option<super::native::OutputProjection<'a>>,
@@ -524,10 +525,10 @@ impl<'a> CsaLayer<'a> {
         } else { None };
         let resolved = DEFS
             .iter()
-            .map(|(name, pointers, _)| device.run(|| programs.program(&selected_name(name), pointers)))
+            .map(|(name, pointers, _)| device.run(|| LiveProgram::load(programs, &selected_name(name), pointers)))
             .collect::<Result<Vec<_>>>()?;
         let residual = device
-            .run(|| programs.program("step5_residual_bf16", &["residual", "delta", "out"]))?;
+            .run(|| LiveProgram::load(programs, "step5_residual_bf16", &["residual", "delta", "out"]))?;
         let rope = match rope {
             Some(rope) => rope,
             None => std::rc::Rc::new(TargetTables::load(
@@ -828,6 +829,19 @@ impl<'a> CsaLayer<'a> {
         step.attend(rank, self.immutable.layer, self, |layer, read| layer.read_attention_on(read))
     }
 
+    /// Twins the bucketed projection and attention sections up to `rows` lack
+    /// (with an embedded dense FFN), and their route edges.
+    pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+        let weights = &self.immutable;
+        super::live_rows::audit(weights.programs.iter().chain([&weights.residual]), rows, missing, edges);
+        if let Some(native) = &weights.native { missing.extend(native.missing_live(rows)); }
+        if let Some(output) = &weights.native_output {
+            missing.extend(output.missing_live());
+            edges.extend(output.decode_route_thresholds(rows));
+        }
+        if let Some(ffn) = &self.ffn { ffn.live_audit(rows, missing, edges); }
+    }
+
     pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
         self.immutable.native.as_ref().map_or_else(|| Ok(Vec::new()), |native| native.decode_route_thresholds(max_rows))
     }
@@ -843,19 +857,18 @@ impl<'a> CsaLayer<'a> {
         step.project(rank, self.immutable.layer, self, |layer, input| {
             layer.check_input(&input)?;
             graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection, prev_finish },
-                input.stream, || {
-                    pre_project(input.rows, input.stream)?;
-                    layer.project_on(input.rows, input.positions, input.stream)
+                input.stream, |rows| {
+                    pre_project(rows, input.stream)?;
+                    layer.project_on(rows, input.positions, input.stream)
                 })
         })?;
         step.stage(rank, self.immutable.layer, &self.planes[KEY], &self.planes[VALUE],
             Some((&self.planes[IK], &self.planes[IZ])))?;
         let batched = step.attend_batched(rank, self.immutable.layer, self, |layer, read| {
-            let rows = read.inputs.rows;
             let stream = read.inputs.stream;
-            graphs.run(Key { layer: self.immutable.layer, rows, section: Section::Attention, prev_finish: false },
-                stream, || {
-                    layer.read_attention_on(read.clone())?;
+            graphs.run(Key { layer: self.immutable.layer, rows: read.inputs.rows, section: Section::Attention, prev_finish: false },
+                stream, |rows| {
+                    layer.read_attention_on(read.at_rows(rows))?;
                     post_attention(rows, stream)
                 })
         })?;
@@ -894,6 +907,8 @@ impl<'a> CsaLayer<'a> {
         for local in (0..read.inputs.rows).step_by(TILE) {
             let start = read.start + local;
             let count = (read.inputs.rows - local).min(TILE);
+            // The live header bounds rows from zero; a bucketed capture is one tile.
+            super::live_rows::require_row_zero(start)?;
             self.score_select_on(
                 start,
                 count,
