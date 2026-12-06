@@ -3501,10 +3501,12 @@ pub(super) mod tests {
 
         // Retain exact physical-owner checks for the qualified 59-layer prefix;
         // the independent prefix search above follows the current scratch plan.
-        assert_eq!(total_bytes(&admitted_decode_eager), 93_338_386_988);
-        assert_eq!(total_bytes(&admitted_prefill), 93_338_452_524);
-        assert_eq!(total_bytes(&admitted_decode), 94_371_063_596);
-        assert_eq!(total_bytes(&admitted_verify), 94_371_063_596);
+        // Totals include 131,072 B of page tables for the 64 MiB portable
+        // H2D staging allowance.
+        assert_eq!(total_bytes(&admitted_decode_eager), 93_338_518_060);
+        assert_eq!(total_bytes(&admitted_prefill), 93_338_583_596);
+        assert_eq!(total_bytes(&admitted_decode), 94_371_194_668);
+        assert_eq!(total_bytes(&admitted_verify), 94_371_194_668);
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager
         // is owned 100% by CONTEXT_MEASURED ("CUDA context and loaded modules"),

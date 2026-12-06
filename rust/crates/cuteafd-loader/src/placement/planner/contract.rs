@@ -479,6 +479,9 @@ impl Contract {
     }
     /// Portable CUDA host backings map into every coordinator context. Aliases
     /// do not register storage again; Spark arena page tables have their own row.
+    /// A pinned allowance (a probe-selected Spark link envelope: its endpoint
+    /// rings are cudaHostAlloc Portable|Mapped) maps like an owner, keyed by
+    /// its source, so its page tables are charged before the link exists.
     pub fn add_driver_page_tables(&mut self) {
         self.components.retain(|component| !matches!(component.kind,
             ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm120Portable, .. }));
@@ -491,6 +494,8 @@ impl Contract {
                 ComponentKind::Sequential(group) if group.members.first()
                     .is_some_and(|member| member.location == Location::PINNED) =>
                     Some((group.id.clone(), group.members[0].lifetime)),
+                ComponentKind::Allowance(allowance) if allowance.location == Location::PINNED =>
+                    Some((allowance.source.clone(), allowance.lifetime)),
                 _ => None,
             };
             if let Some((backing, lifetime)) = owner {

@@ -2340,6 +2340,43 @@ mod tests {
                 .any(|item| item.group == "Spark intake" && item.bytes > 0),
             "partial Spark placement must charge Spark partial reply planes"
         );
+        // Default BF16 prefill replies land 8 expert partials of 8192 BF16
+        // values per row: one rank plane each on GPU 0, sized by that format.
+        let device_bytes = |gpu: u8, group: &str| partial.solved.items(Location::coordinator(gpu)).unwrap()
+            .iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
+        let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 8 * 8192 * 2).unwrap();
+        assert_eq!((device_bytes(0, "Spark intake"), device_bytes(1, "Spark intake")), (4 * plane, 0));
+        // F32 cos and sin planes [262144, 64] on every rank.
+        for gpu in 0..2 {
+            assert_eq!(device_bytes(gpu, "Ergo RoPE tables"), 2 * 262_144 * 64 * 4);
+        }
+        // The link envelope's endpoint rings are cudaHostAlloc Portable|Mapped:
+        // every coordinator context pays SM120 page tables for them, inside its
+        // Ready bound. BF16 replies grew the r11 rings to 6.1 GB, whose ~12 MB
+        // of uncharged page tables overran the measured Ready check on rtx0.
+        let facts = &partial.solved.facts;
+        let link = facts.allowances.iter().find(|allowance| allowance.location == Location::PINNED
+            && allowance.source.starts_with("ergo.spark-link:")).expect("pinned Spark link envelope");
+        for gpu in 0..2u8 {
+            let mapping = facts.driver_page_tables.iter().find(|mapping|
+                mapping.backing == link.source && mapping.location == Location::coordinator(gpu))
+                .expect("Spark link envelope page tables on every coordinator GPU");
+            assert_eq!(mapping.mapped_bytes, link.bytes);
+            assert_eq!(mapping.bytes(), crate::placement::planner::driver_page_table_bytes(link.bytes));
+            assert!(mapping.bytes() >= link.bytes / 512 && mapping.bytes() > 0);
+            assert!(mapping.lifetime.contains(Phase::Ready, facts.phase_order));
+            let ready = partial.solved.phases.iter().find(|row|
+                row.budget == format!("rtx{gpu}") && row.phase == Phase::Ready).unwrap();
+            let rest = facts.allowances.iter().filter(|allowance| allowance.location == Location::coordinator(gpu)
+                    && allowance.lifetime.contains(Phase::Ready, facts.phase_order)).map(|allowance| allowance.bytes)
+                .chain(facts.driver_page_tables.iter().filter(|other| other.location == Location::coordinator(gpu)
+                    && other.backing != link.source && other.lifetime.contains(Phase::Ready, facts.phase_order))
+                    .map(|other| other.bytes()))
+                .chain(facts.allocation_granularity.iter().filter(|tail| tail.location == Location::coordinator(gpu)
+                    && tail.lifetime.contains(Phase::Ready, facts.phase_order)).map(|tail| tail.bytes().unwrap()))
+                .sum::<u64>();
+            assert_eq!(ready.opaque, rest + mapping.bytes(), "rtx{gpu} Ready bound must include the link page tables");
+        }
         // The same accepted plan feeds the runtime's shared dashboard adapter.
         // Check exact typed owner projection (not a second solve or live sample).
         crate::placement::reserve::log_plan(&partial.solved, "ergo");

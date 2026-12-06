@@ -923,7 +923,10 @@ fn validate_owners(facts: &Facts) -> Result<(), Refusal> {
         let backing = ids.get(&mapping.backing).filter(|owner| owner.view.is_none())
             .map(|owner| (owner.location, owner.bytes, owner.lifetime))
             .or_else(|| facts.sequential.iter().find(|group| group.id == mapping.backing)
-                .map(|group| (group.members[0].location, group.peak(), group.members[0].lifetime)));
+                .map(|group| (group.members[0].location, group.peak(), group.members[0].lifetime)))
+            .or_else(|| facts.allowances.iter().find(|allowance| allowance.location == Location::PINNED
+                    && allowance.source == mapping.backing)
+                .map(|allowance| (allowance.location, allowance.bytes, allowance.lifetime)));
         let backing_location = match (mapping.model, mapping.location) {
             (DriverPageTableModel::Sm120Portable,
                 Location { device: Device::Coordinator(_), domain: Domain::Device }) => Some(Location::PINNED),
