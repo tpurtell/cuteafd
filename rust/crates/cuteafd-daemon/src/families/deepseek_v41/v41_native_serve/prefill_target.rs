@@ -52,7 +52,6 @@ pub(crate) struct V41Prefill<S> {
 enum PrefillState<S> {
     Start,
     Encoder { suffix: S, next: usize, replay_end: usize, streamed: bool },
-    Replay { suffix: S },
     Continuation { next: usize },
     Done,
 }
@@ -113,6 +112,149 @@ impl V41Unit {
             Self::Continuation(_) => 4,
         }
     }
+}
+
+/// Whether `rows` uncached prompt rows run as streamed units on the shared
+/// executor (more than one unit).
+fn streams_encoder(rows: usize, chunk_rows: usize) -> bool {
+    rows.div_ceil(chunk_rows.max(1)) > 1
+}
+
+/// Whether a finishing encoder unit runs its `DecoderReplay` inline in the same
+/// `PrefillQueue` turn instead of rotating back for a second turn.
+///
+/// Every encoder unit reaching `tokens` (`Single`, a 0-new-token `ReplayChunk`,
+/// or `Stream`'s final call) has already committed and drained all encoder rows
+/// and populated the retained suffix. Running the <=128-row decoder replay
+/// inline eliminates a full `PrefillQueue` rotation (+3.4–5.4 s TTFT behind
+/// large queued cold prefills for ~74 ms of replay work), frees the suffix
+/// arena immediately, and matches every other family's final-chunk semantics.
+pub(crate) fn encoder_finalizes_inline(work: &V41Unit, tokens: usize) -> bool {
+    match work {
+        V41Unit::Single(range) | V41Unit::ReplayChunk(range) => range.end == tokens,
+        V41Unit::Stream(ranges) => ranges.last().is_some_and(|range| range.end == tokens),
+        V41Unit::DecoderReplay | V41Unit::Continuation(_) => false,
+    }
+}
+
+fn unit_finalizes(work: &V41Unit, tokens: usize) -> bool {
+    match work {
+        V41Unit::DecoderReplay => true,
+        V41Unit::Continuation(range) => range.end == tokens,
+        _ => encoder_finalizes_inline(work, tokens),
+    }
+}
+
+/// Initial cache state observed when a prompt leaves `PrefillState::Start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartPlan {
+    cached: usize,
+    stage: CacheStage,
+    history_end: usize,
+}
+
+fn plan_v41_unit<S>(
+    cursor: &V41Prefill<S>,
+    tokens: usize,
+    chunk_rows: usize,
+    waves: usize,
+    times: &V41PrefillTimes,
+    budget: ChunkBudget,
+    start: impl FnOnce() -> Result<StartPlan>,
+) -> Result<PrefillUnit<V41Unit>> {
+    ensure!(chunk_rows > 0, "prefill chunk rows must be positive");
+    let continuation = |next: usize| {
+        let whole = budget.target.is_none() && budget.row_cap == usize::MAX;
+        V41Unit::Continuation(next..if whole { tokens } else { (next + chunk_rows).min(tokens) })
+    };
+    let work = match &cursor.state {
+        PrefillState::Start => {
+            let StartPlan { cached, stage, history_end } = start()?;
+            if cached > 0 && stage == CacheStage::Full {
+                continuation(cached)
+            } else {
+                let next = if stage == CacheStage::EncoderReplay { history_end } else { cached };
+                let streamed = streams_encoder(tokens.saturating_sub(cached), chunk_rows);
+                times.encoder_unit(tokens, chunk_rows, waves, next, cached, streamed, budget)
+            }
+        }
+        PrefillState::Encoder { next, replay_end, streamed, .. } =>
+            times.encoder_unit(tokens, chunk_rows, waves, *next, *replay_end, *streamed, budget),
+        PrefillState::Continuation { next } => continuation(*next),
+        PrefillState::Done => anyhow::bail!("prefill already finished"),
+    };
+    let rows = match &work {
+        V41Unit::ReplayChunk(range) | V41Unit::Single(range) | V41Unit::Continuation(range) => range.len(),
+        V41Unit::Stream(chunks) => chunks.iter().map(|range| range.len()).sum(),
+        V41Unit::DecoderReplay => tokens.min(128),
+    };
+    let finalizes = unit_finalizes(&work, tokens);
+    let estimate = times.estimate(work.kind(), rows);
+    Ok(PrefillUnit { work, rows, estimate, finalizes })
+}
+
+/// Execution hooks for [`execute_v41_unit`], implemented by [`V41PrefillStep`]
+/// for serving and by CPU queue tests to drive the exact same state machine.
+trait V41Executor {
+    type Suffix;
+    type Output;
+    fn tokens_len(&self) -> usize;
+    fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()>;
+    fn before_unit(&mut self, unit: &V41Unit) -> Result<()>;
+    fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, suffix: &mut Self::Suffix) -> Result<()>;
+    fn run_encoder_stream(&mut self, ranges: &[Range<usize>], suffix: &mut Self::Suffix) -> Result<()>;
+    fn run_decoder_replay(&mut self, suffix: &Self::Suffix) -> Result<Self::Output>;
+    fn run_continuation(&mut self, range: &Range<usize>) -> Result<Self::Output>;
+    fn tick_inline_replay(&mut self) {}
+}
+
+fn execute_v41_unit<E: V41Executor>(
+    exec: &mut E,
+    cursor: &mut V41Prefill<E::Suffix>,
+    unit: &PrefillUnit<V41Unit>,
+) -> Result<Option<E::Output>> {
+    exec.initialize(cursor)?;
+    exec.before_unit(&unit.work)?;
+    let tokens = exec.tokens_len();
+    match (&unit.work, &mut cursor.state) {
+        (V41Unit::ReplayChunk(range) | V41Unit::Single(range), PrefillState::Encoder { suffix, next, .. }) => {
+            exec.run_encoder_part(range, matches!(unit.work, V41Unit::ReplayChunk(_)), suffix)?;
+            *next = range.end;
+        }
+        (V41Unit::Stream(ranges), PrefillState::Encoder { suffix, next, .. }) => {
+            let span = ranges.first().context("empty encoder units")?.start
+                ..ranges.last().context("empty encoder units")?.end;
+            exec.run_encoder_stream(ranges, suffix)?;
+            *next = span.end;
+        }
+        (V41Unit::DecoderReplay, PrefillState::Encoder { .. }) => {
+            let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) else {
+                unreachable!();
+            };
+            let scores = exec.run_decoder_replay(&suffix)?;
+            return Ok(Some(scores));
+        }
+        (V41Unit::Continuation(range), PrefillState::Continuation { next }) => {
+            let scores = exec.run_continuation(range)?;
+            *next = range.end;
+            if range.end == tokens {
+                cursor.state = PrefillState::Done;
+                return Ok(Some(scores));
+            }
+        }
+        _ => anyhow::bail!("prefill unit does not match cursor"),
+    }
+    if matches!(cursor.state, PrefillState::Encoder { next, .. } if next == tokens) {
+        if let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) {
+            if encoder_finalizes_inline(&unit.work, tokens) {
+                exec.tick_inline_replay();
+                let scores = exec.run_decoder_replay(&suffix)?;
+                return Ok(Some(scores));
+            }
+            cursor.state = PrefillState::Encoder { suffix, next: tokens, replay_end: tokens, streamed: false };
+        }
+    }
+    Ok(None)
 }
 
 /// Critical-path microseconds per row, retained across requests by the scheduler.
@@ -220,14 +362,6 @@ pub(crate) struct V41PrefillStep<'s, 'w, 'a, P: PrefillTarget<'a>, C: DraftChain
 pub(crate) static PREFETCH_WAVES_CANCELLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, C> {
-    /// Whether `rows` uncached prompt rows run as units on the shared
-    /// executor: more than one unit.
-    fn streams(&self, rows: usize) -> bool { rows.div_ceil(self.chunk_rows.max(1)) > 1 }
-    fn encoder_unit(&self, next: usize, replay_end: usize, streamed: bool,
-        budget: ChunkBudget) -> V41Unit {
-        self.times.encoder_unit(self.tokens.len(), self.chunk_rows, self.waves, next, replay_end, streamed, budget)
-    }
-
     fn initialize(&mut self, cursor: &mut V41Prefill<P::Suffix>) -> Result<()> {
         if !matches!(cursor.state, PrefillState::Start) { return Ok(()); }
         // The whole uncached prompt is known: read its Engram rows into the row
@@ -257,7 +391,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
             cached
         };
         cursor.state = PrefillState::Encoder { suffix, next, replay_end: cached,
-            streamed: self.streams(self.tokens.len().saturating_sub(cached)) };
+            streamed: streams_encoder(self.tokens.len().saturating_sub(cached), self.chunk_rows) };
         Ok(())
     }
 }
@@ -268,42 +402,16 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> PrefillDriver for V41PrefillSt
     type Output = RetainedScores;
 
     fn plan(&self, cursor: &Self::Cursor, budget: ChunkBudget) -> Result<PrefillUnit<V41Unit>> {
-        ensure!(self.chunk_rows > 0, "prefill chunk rows must be positive");
-        let continuation = |next: usize| {
-            let whole = budget.target.is_none() && budget.row_cap == usize::MAX;
-            V41Unit::Continuation(next..if whole { self.tokens.len() }
-                else { (next + self.chunk_rows).min(self.tokens.len()) })
-        };
-        let work = match &cursor.state {
-            PrefillState::Start => {
-                let cached = self.requests.cache().committed_end(self.lease)? as usize;
-                let stage = self.requests.cache().stage(self.lease)?;
-                if cached > 0 && stage == CacheStage::Full { continuation(cached) }
-                else {
-                    let next = if stage == CacheStage::EncoderReplay {
-                        self.requests.cache().history_end(self.lease)? as usize
-                    } else { cached };
-                    self.encoder_unit(next, cached, self.streams(self.tokens.len().saturating_sub(cached)), budget)
-                }
-            }
-            PrefillState::Encoder { next, replay_end, streamed, .. } =>
-                self.encoder_unit(*next, *replay_end, *streamed, budget),
-            PrefillState::Replay { .. } => V41Unit::DecoderReplay,
-            PrefillState::Continuation { next } => continuation(*next),
-            PrefillState::Done => anyhow::bail!("prefill already finished"),
-        };
-        let rows = match &work {
-            V41Unit::ReplayChunk(range) | V41Unit::Single(range) | V41Unit::Continuation(range) => range.len(),
-            V41Unit::Stream(chunks) => chunks.iter().map(|range| range.len()).sum(),
-            V41Unit::DecoderReplay => self.tokens.len().min(128),
-        };
-        let finalizes = match &work {
-            V41Unit::DecoderReplay => true,
-            V41Unit::Continuation(range) => range.end == self.tokens.len(),
-            _ => false,
-        };
-        let estimate = self.times.estimate(work.kind(), rows);
-        Ok(PrefillUnit { work, rows, estimate, finalizes })
+        plan_v41_unit(cursor, self.tokens.len(), self.chunk_rows, self.waves, self.times, budget, || {
+            let cached = self.requests.cache().committed_end(self.lease)? as usize;
+            let stage = self.requests.cache().stage(self.lease)?;
+            let history_end = if stage == CacheStage::EncoderReplay {
+                self.requests.cache().history_end(self.lease)? as usize
+            } else {
+                cached
+            };
+            Ok(StartPlan { cached, stage, history_end })
+        })
     }
 
     fn execute(&mut self, cursor: &mut Self::Cursor, unit: &PrefillUnit<V41Unit>) -> Result<Option<RetainedScores>> {
@@ -351,135 +459,147 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
                 Ok(())
             })?;
         super::scheduler::stall::tick();
+        execute_v41_unit(self, cursor, unit)
+    }
+
+    /// The `DecoderReplay` body, shared by the standalone `DecoderReplay` arm
+    /// and the inline path taken whenever an encoder unit reaches the prompt's
+    /// end: every encoder unit has committed and drained.
+    fn run_decoder_replay(&mut self, suffix: &P::Suffix) -> Result<RetainedScores> {
         use crate::families::deepseek_v41::v41_backbone_cache::CacheWork;
-        self.initialize(cursor)?;
-        if self.interleaved && unit.work.uses_encoder_staging() {
+        // Every encoder unit committed: a drained boundary.
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
+        let start = self.requests.begin_decoder_replay(self.lease)?;
+        let rows = (self.tokens.len() as u64 - start) as u32;
+        let mut batch = self.requests.prepare_replay(&[CacheWork { lease: self.lease, tokens: rows, kind: ExpertV2SourceKind::Prefill }])?;
+        let started = Instant::now();
+        let (pass, transport) = self.prefill.slot0();
+        let result = (|| -> Result<RetainedScores> {
+            // SAFETY: all encoder rows committed and the retained suffix matches this replay.
+            let bytes = self.runtime.block_on(unsafe { pass.prefill_logits(self.lib, self.requests,
+                &mut batch, transport, &[rows as usize - 1], Some(suffix)) })?;
+            let scores = RetainedScores::new(scores::VOCAB, bytes)?;
+            self.runtime.block_on(pass.commit_prefill(self.requests, &mut batch, self.draft.as_deref_mut(), rows))?;
+            Ok(scores)
+        })();
+        if result.is_err() { pass.discard(&mut batch)?; }
+        console::Prefill::done(console::PrefillKind::Replay, 0, 0, 1, rows as usize, started);
+        tracing::debug!(target: "cuteafd::timing", rows, total_us=started.elapsed().as_micros() as u64, "target decoder replay");
+        let scores = result?;
+        // Committed: a client that left during the replay is answered
+        // here, at a drained boundary, rather than admitted.
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
+        Ok(scores)
+    }
+}
+
+impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep<'_, '_, 'a, P, C> {
+    type Suffix = P::Suffix;
+    type Output = RetainedScores;
+
+    fn tokens_len(&self) -> usize { self.tokens.len() }
+
+    fn initialize(&mut self, cursor: &mut V41Prefill<P::Suffix>) -> Result<()> {
+        V41PrefillStep::initialize(self, cursor)
+    }
+
+    fn before_unit(&mut self, unit: &V41Unit) -> Result<()> {
+        if self.interleaved && unit.uses_encoder_staging() {
             // Another prompt's held prefetch waves would hold the pinned prefill
             // staging this call's units gather into.
             let cancelled = self.requests.cancel_foreign_prefetch(self.lease);
             PREFETCH_WAVES_CANCELLED.fetch_add(cancelled as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        match (&unit.work, &mut cursor.state) {
-            (V41Unit::ReplayChunk(range) | V41Unit::Single(range), PrefillState::Encoder { suffix, next, .. }) => {
-                let chunk = &self.tokens[range.clone()];
-                // Every earlier unit committed: a drained boundary.
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
-                prefill_hold(self.hold);
-                let mut batch = self.requests.prepare(&[RequestTokens { lease: self.lease, tokens: chunk,
-                    image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
-                let started = Instant::now();
-                let (pass, transport) = self.prefill.slot0();
-                let result = (|| -> Result<()> {
-                    // SAFETY: the live request owns the batch/suffix until execution and commit drain.
-                    self.runtime.block_on(unsafe { pass.encoder_part(self.requests, &mut batch, transport, suffix) })?;
-                    // A client that left during the pass is answered at the next
-                    // unit's boundary, after this commit.
-                    self.runtime.block_on(pass.commit_prefill::<C>(self.requests, &mut batch, None, chunk.len() as u32))
-                })();
-                if result.is_err() { pass.discard(&mut batch)?; }
-                result?;
-                let kind = if matches!(unit.work, V41Unit::ReplayChunk(_)) { console::PrefillKind::Replay }
-                    else { console::PrefillKind::Single };
-                console::totals::prefill(chunk.len());
-                console::Prefill::done(kind, 0, 0, 1, chunk.len(), started);
-                tracing::debug!(target: "cuteafd::timing", rows=chunk.len(), total_us=started.elapsed().as_micros() as u64, "target encoder step");
-                *next = range.end;
-            }
-            (V41Unit::Stream(ranges), PrefillState::Encoder { suffix, next, .. }) => {
-                let span = ranges.first().context("empty encoder units")?.start..ranges.last().context("empty encoder units")?.end;
-                let started = Instant::now();
-                let hold = RefCell::new(&mut *self.hold);
-                let before_unit = || -> Result<()> { prefill_hold(&mut *hold.borrow_mut()); Ok(()) };
-                // Slot 0 lends the prefill link to the span's calls; every
-                // slot's waves go out on it. Nothing fallible runs between the
-                // take and the loop, and every error inside the loop lands in
-                // `result`, so the link returns on every exit (D1).
-                let mut link = P::take_link(&mut self.prefill.slots[0].1)?;
-                let mut result = Ok(());
-                let mut at = span.start;
-                let (waves, call_rows) = (self.waves, self.waves * self.chunk_rows);
-                // One call per window cycle: `waves` units of `chunk_rows` rows.
-                while at < span.end && result.is_ok() {
-                    let rows = (span.end - at).min(call_rows);
-                    result = (|| -> Result<()> {
-                        // Between calls every unit of the last one landed its waves,
-                        // committed and drained: a drained boundary. A client that
-                        // leaves inside a call is not observed until the call
-                        // completes, so a disconnect never drops a wave unlanded
-                        // (which would force a reset of every expert lane).
-                        ensure!(!self.job.events.is_closed(), super::ClientGone);
-                        ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
-                            self.prefill.slots.len());
-                        let unit_rows = stream_units(rows, self.chunk_rows, waves)?;
-                        let chunks: Vec<_> = unit_rows.iter().map(|range| &self.tokens[at + range.start..at + range.end]).collect();
-                        // The next call's first units, cut as that call will cut them
-                        // (it may run in a later round: its span is the prompt's rest).
-                        let ahead: Vec<&[u32]> = lookahead(at + rows..self.tokens.len(), self.chunk_rows, waves)?
-                            .into_iter().map(|range| &self.tokens[range]).collect();
-                        let mut slots: Vec<(&mut P, &mut P::Transport)> = self.prefill.slots.iter_mut()
-                            .map(|(pass, transport)| (pass, transport)).collect();
-                        slots.truncate(waves);
-                        // SAFETY: every slot's pass and the link retain the request
-                        // and suffix through drained completion or cancellation.
-                        self.runtime.block_on(unsafe { P::encoder_units(slots, &mut link, self.requests,
-                            self.lease, &chunks, suffix, &ahead, &before_unit) })?;
-                        tracing::debug!(target: "cuteafd::timing", rows, units=chunks.len(), waves,
-                            total_us=started.elapsed().as_micros() as u64, "target encoder units");
-                        Ok(())
-                    })();
-                    at += rows;
-                }
-                P::restore_link(&mut self.prefill.slots[0].1, link)?;
-                result?;
-                *next = span.end;
-            }
-            (V41Unit::DecoderReplay, PrefillState::Replay { suffix } | PrefillState::Encoder { suffix, .. }) => {
-                // Every encoder unit committed: a drained boundary.
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
-                let start = self.requests.begin_decoder_replay(self.lease)?;
-                let rows = (self.tokens.len() as u64 - start) as u32;
-                let mut batch = self.requests.prepare_replay(&[CacheWork { lease: self.lease, tokens: rows, kind: ExpertV2SourceKind::Prefill }])?;
-                let started = Instant::now();
-                let (pass, transport) = self.prefill.slot0();
-                let result = (|| -> Result<RetainedScores> {
-                    // SAFETY: all encoder rows committed and the retained suffix matches this replay.
-                    let bytes = self.runtime.block_on(unsafe { pass.prefill_logits(self.lib, self.requests,
-                        &mut batch, transport, &[rows as usize - 1], Some(suffix)) })?;
-                    let scores = RetainedScores::new(scores::VOCAB, bytes)?;
-                    self.runtime.block_on(pass.commit_prefill(self.requests, &mut batch, self.draft.as_deref_mut(), rows))?;
-                    Ok(scores)
-                })();
-                if result.is_err() { pass.discard(&mut batch)?; }
-                console::Prefill::done(console::PrefillKind::Replay, 0, 0, 1, rows as usize, started);
-                tracing::debug!(target: "cuteafd::timing", rows, total_us=started.elapsed().as_micros() as u64, "target decoder replay");
-                let scores = result?;
-                // Committed: a client that left during the replay is answered
-                // here, at a drained boundary, rather than admitted.
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
-                cursor.state = PrefillState::Done;
-                return Ok(Some(scores));
-            }
-            (V41Unit::Continuation(range), PrefillState::Continuation { next }) => {
-                let (pass, transport) = self.prefill.slot0();
-                let scores = super::prefill_continuation(self.lib, self.runtime, pass, self.requests,
-                    transport, self.lease, &self.tokens[range.clone()], self.chunk_rows, self.job,
-                    self.draft.as_deref_mut(), self.hold)?;
-                *next = range.end;
-                if range.end == self.tokens.len() {
-                    cursor.state = PrefillState::Done;
-                    return Ok(Some(scores));
-                }
-            }
-            _ => anyhow::bail!("prefill unit does not match cursor"),
-        }
-        if matches!(cursor.state, PrefillState::Encoder { next, .. } if next == self.tokens.len()) {
-            if let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) {
-                cursor.state = PrefillState::Replay { suffix };
-            }
-        }
-        Ok(None)
+        Ok(())
     }
 
+    fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, suffix: &mut P::Suffix) -> Result<()> {
+        let chunk = &self.tokens[range.clone()];
+        // Every earlier unit committed: a drained boundary.
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
+        prefill_hold(self.hold);
+        let mut batch = self.requests.prepare(&[RequestTokens { lease: self.lease, tokens: chunk,
+            image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
+        let started = Instant::now();
+        let (pass, transport) = self.prefill.slot0();
+        let result = (|| -> Result<()> {
+            // SAFETY: the live request owns the batch/suffix until execution and commit drain.
+            self.runtime.block_on(unsafe { pass.encoder_part(self.requests, &mut batch, transport, suffix) })?;
+            // A client that left during the pass is answered at the next
+            // unit's boundary, after this commit.
+            self.runtime.block_on(pass.commit_prefill::<C>(self.requests, &mut batch, None, chunk.len() as u32))
+        })();
+        if result.is_err() { pass.discard(&mut batch)?; }
+        result?;
+        let kind = if replay_chunk { console::PrefillKind::Replay } else { console::PrefillKind::Single };
+        console::totals::prefill(chunk.len());
+        console::Prefill::done(kind, 0, 0, 1, chunk.len(), started);
+        tracing::debug!(target: "cuteafd::timing", rows=chunk.len(), total_us=started.elapsed().as_micros() as u64, "target encoder step");
+        Ok(())
+    }
+
+    fn run_encoder_stream(&mut self, ranges: &[Range<usize>], suffix: &mut P::Suffix) -> Result<()> {
+        let span = ranges.first().context("empty encoder units")?.start..ranges.last().context("empty encoder units")?.end;
+        let started = Instant::now();
+        let hold = RefCell::new(&mut *self.hold);
+        let before_unit = || -> Result<()> { prefill_hold(&mut *hold.borrow_mut()); Ok(()) };
+        // Slot 0 lends the prefill link to the span's calls; every
+        // slot's waves go out on it. Nothing fallible runs between the
+        // take and the loop, and every error inside the loop lands in
+        // `result`, so the link returns on every exit (D1).
+        let mut link = P::take_link(&mut self.prefill.slots[0].1)?;
+        let mut result = Ok(());
+        let mut at = span.start;
+        let (waves, call_rows) = (self.waves, self.waves * self.chunk_rows);
+        // One call per window cycle: `waves` units of `chunk_rows` rows.
+        while at < span.end && result.is_ok() {
+            let rows = (span.end - at).min(call_rows);
+            result = (|| -> Result<()> {
+                // Between calls every unit of the last one landed its waves,
+                // committed and drained: a drained boundary. A client that
+                // leaves inside a call is not observed until the call
+                // completes, so a disconnect never drops a wave unlanded
+                // (which would force a reset of every expert lane).
+                ensure!(!self.job.events.is_closed(), super::ClientGone);
+                ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
+                    self.prefill.slots.len());
+                let unit_rows = stream_units(rows, self.chunk_rows, waves)?;
+                let chunks: Vec<_> = unit_rows.iter().map(|range| &self.tokens[at + range.start..at + range.end]).collect();
+                // The next call's first units, cut as that call will cut them
+                // (it may run in a later round: its span is the prompt's rest).
+                let ahead: Vec<&[u32]> = lookahead(at + rows..self.tokens.len(), self.chunk_rows, waves)?
+                    .into_iter().map(|range| &self.tokens[range]).collect();
+                let mut slots: Vec<(&mut P, &mut P::Transport)> = self.prefill.slots.iter_mut()
+                    .map(|(pass, transport)| (pass, transport)).collect();
+                slots.truncate(waves);
+                // SAFETY: every slot's pass and the link retain the request
+                // and suffix through drained completion or cancellation.
+                self.runtime.block_on(unsafe { P::encoder_units(slots, &mut link, self.requests,
+                    self.lease, &chunks, suffix, &ahead, &before_unit) })?;
+                tracing::debug!(target: "cuteafd::timing", rows, units=chunks.len(), waves,
+                    total_us=started.elapsed().as_micros() as u64, "target encoder units");
+                Ok(())
+            })();
+            at += rows;
+        }
+        P::restore_link(&mut self.prefill.slots[0].1, link)?;
+        result
+    }
+
+    fn run_decoder_replay(&mut self, suffix: &P::Suffix) -> Result<RetainedScores> {
+        V41PrefillStep::run_decoder_replay(self, suffix)
+    }
+
+    fn run_continuation(&mut self, range: &Range<usize>) -> Result<RetainedScores> {
+        let (pass, transport) = self.prefill.slot0();
+        super::prefill_continuation(self.lib, self.runtime, pass, self.requests,
+            transport, self.lease, &self.tokens[range.clone()], self.chunk_rows, self.job,
+            self.draft.as_deref_mut(), self.hold)
+    }
+
+    fn tick_inline_replay(&mut self) {
+        super::scheduler::stall::tick();
+    }
 }
 
 /// The prefill slots (PLAN "Prefill contract"), apart from the decode lanes:
@@ -862,6 +982,369 @@ mod prefill_tests {
         times.observe(2, 0, Duration::from_secs(1));
         assert_eq!(times.estimate(2, 100), Duration::from_micros(120));
         assert_eq!(times.estimate(3, 100), Duration::from_millis(10));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedOp {
+        ReplayChunk(Range<usize>),
+        Single(Range<usize>),
+        Stream(Range<usize>),
+        DecoderReplay,
+        Continuation(Range<usize>),
+    }
+
+    /// Test prompt configuration matching the exact cache states `V41PrefillStep`
+    /// observes from `BackboneCache`.
+    struct TestPrompt {
+        id: usize,
+        tokens: usize,
+        start: StartPlan,
+        chunk_rows: usize,
+        waves: usize,
+        times: V41PrefillTimes,
+        suffix_pool: std::rc::Rc<()>,
+        closed: std::cell::Cell<bool>,
+        disconnect_after_encoder: bool,
+        inline_ticks: usize,
+        ops: Vec<RecordedOp>,
+    }
+
+    impl TestPrompt {
+        fn new(id: usize, tokens: usize, cached: usize, stage: CacheStage, history_end: usize) -> Self {
+            Self {
+                id,
+                tokens,
+                start: StartPlan { cached, stage, history_end },
+                chunk_rows: 2752,
+                waves: 3,
+                times: V41PrefillTimes::default(),
+                suffix_pool: std::rc::Rc::new(()),
+                closed: std::cell::Cell::new(false),
+                disconnect_after_encoder: false,
+                inline_ticks: 0,
+                ops: Vec::new(),
+            }
+        }
+        fn cold(id: usize, tokens: usize) -> Self {
+            Self::new(id, tokens, 0, CacheStage::Full, 0)
+        }
+        fn encoder_hit(id: usize, tokens: usize, cached: usize) -> Self {
+            Self::new(id, tokens, cached, CacheStage::Encoder, cached)
+        }
+        fn replay_hit(id: usize, tokens: usize, cached: usize, history_end: usize) -> Self {
+            Self::new(id, tokens, cached, CacheStage::EncoderReplay, history_end)
+        }
+        fn continuation_hit(id: usize, tokens: usize, cached: usize) -> Self {
+            Self::new(id, tokens, cached, CacheStage::Full, cached)
+        }
+        fn suffix_held(&self) -> bool {
+            std::rc::Rc::strong_count(&self.suffix_pool) > 1
+        }
+    }
+
+    impl V41Executor for TestPrompt {
+        type Suffix = std::rc::Rc<()>;
+        type Output = usize;
+
+        fn tokens_len(&self) -> usize { self.tokens }
+
+        fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()> {
+            if !matches!(cursor.state, PrefillState::Start) { return Ok(()); }
+            let StartPlan { cached, stage, history_end } = self.start;
+            if cached > 0 && stage == CacheStage::Full {
+                cursor.state = PrefillState::Continuation { next: cached };
+                return Ok(());
+            }
+            let suffix = self.suffix_pool.clone();
+            let next = if stage == CacheStage::EncoderReplay {
+                ensure!(history_end < cached, "invalid encoder replay extent");
+                history_end
+            } else {
+                cached
+            };
+            cursor.state = PrefillState::Encoder {
+                suffix,
+                next,
+                replay_end: cached,
+                streamed: streams_encoder(self.tokens.saturating_sub(cached), self.chunk_rows),
+            };
+            Ok(())
+        }
+
+        fn before_unit(&mut self, _unit: &V41Unit) -> Result<()> { Ok(()) }
+
+        fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, _suffix: &mut Self::Suffix) -> Result<()> {
+            ensure!(!self.closed.get(), super::ClientGone);
+            self.ops.push(if replay_chunk { RecordedOp::ReplayChunk(range.clone()) } else { RecordedOp::Single(range.clone()) });
+            if self.disconnect_after_encoder { self.closed.set(true); }
+            Ok(())
+        }
+
+        fn run_encoder_stream(&mut self, ranges: &[Range<usize>], _suffix: &mut Self::Suffix) -> Result<()> {
+            ensure!(!self.closed.get(), super::ClientGone);
+            let span = ranges.first().unwrap().start..ranges.last().unwrap().end;
+            self.ops.push(RecordedOp::Stream(span));
+            if self.disconnect_after_encoder { self.closed.set(true); }
+            Ok(())
+        }
+
+        fn run_decoder_replay(&mut self, _suffix: &Self::Suffix) -> Result<usize> {
+            ensure!(!self.closed.get(), super::ClientGone);
+            self.ops.push(RecordedOp::DecoderReplay);
+            ensure!(!self.closed.get(), super::ClientGone);
+            Ok(self.id)
+        }
+
+        fn run_continuation(&mut self, range: &Range<usize>) -> Result<usize> {
+            ensure!(!self.closed.get(), super::ClientGone);
+            self.ops.push(RecordedOp::Continuation(range.clone()));
+            Ok(self.id)
+        }
+
+        fn tick_inline_replay(&mut self) {
+            self.inline_ticks += 1;
+        }
+    }
+
+    impl PrefillDriver for TestPrompt {
+        type Cursor = V41Prefill<std::rc::Rc<()>>;
+        type Unit = V41Unit;
+        type Output = usize;
+
+        fn plan(&self, cursor: &Self::Cursor, budget: ChunkBudget) -> Result<PrefillUnit<V41Unit>> {
+            plan_v41_unit(cursor, self.tokens, self.chunk_rows, self.waves, &self.times, budget, || Ok(self.start))
+        }
+
+        fn execute(&mut self, cursor: &mut Self::Cursor, unit: &PrefillUnit<V41Unit>) -> Result<Option<usize>> {
+            let out = execute_v41_unit(self, cursor, unit)?;
+            assert_eq!(unit.finalizes, out.is_some(),
+                "prompt {} unit {:?} finalizes={} disagreed with execute outcome {:?}",
+                self.id, unit.work, unit.finalizes, out.is_some());
+            Ok(out)
+        }
+
+        fn observe(&mut self, unit: &PrefillUnit<V41Unit>, took: Duration) {
+            self.times.observe(unit.work.kind(), unit.rows, took);
+        }
+
+        fn abort_and_drain(&mut self, _cursor: &mut Self::Cursor) -> Result<()> { Ok(()) }
+    }
+
+    struct QueuedTestPrompt {
+        driver: TestPrompt,
+        cursor: V41Prefill<std::rc::Rc<()>>,
+    }
+
+    fn run_queue_to_empty(
+        prompts: Vec<TestPrompt>,
+        one_wave: bool,
+    ) -> (Vec<Option<usize>>, Vec<(usize, Vec<RecordedOp>)>, Vec<bool>) {
+        use crate::shared::prefill_share::{run_unit, Chunk, PrefillQueue};
+        let count = prompts.len();
+        let mut queue = PrefillQueue::new(0.2);
+        if one_wave { queue = queue.one_wave_rounds(); }
+        for driver in prompts {
+            queue.push(QueuedTestPrompt { driver, cursor: V41Prefill::new() });
+        }
+        let mut finish_round = vec![None; count];
+        let mut ops = vec![Vec::new(); count];
+        let mut suffix_held_after = vec![true; count];
+        let mut rounds = 0;
+        while !queue.is_empty() {
+            rounds += 1;
+            let finished = queue.round(|prompt| match run_unit(&mut prompt.driver, &mut prompt.cursor, ONE_CALL)? {
+                Some(id) => {
+                    assert_eq!(id, prompt.driver.id);
+                    Ok(Chunk::Done)
+                }
+                None => Ok(Chunk::More),
+            });
+            for (prompt, result) in finished {
+                result.unwrap();
+                let id = prompt.driver.id;
+                finish_round[id] = Some(rounds);
+                ops[id] = prompt.driver.ops.clone();
+                suffix_held_after[id] = prompt.driver.suffix_held();
+            }
+            queue.settle(false);
+        }
+        (finish_round, ops.into_iter().enumerate().collect(), suffix_held_after)
+    }
+
+    /// A 1-unit `>= 128`-token cached suffix (`V41Unit::Single`) queued behind
+    /// a huge cold prompt finalizes in ONE `PrefillQueue` turn, running
+    /// `DecoderReplay` inline and freeing its suffix arena immediately.
+    #[test]
+    fn a_single_unit_finishing_the_encoder_finalizes_in_one_queue_turn() {
+        let (rounds, ops, suffix_held) = run_queue_to_empty(vec![
+            TestPrompt::cold(0, 20_000),
+            TestPrompt::encoder_hit(1, 127_139, 126_919),
+        ], false);
+        assert_eq!(rounds[1], Some(1),
+            "a 1-unit >=128-token cached suffix must finalize in its first queue turn");
+        assert_eq!(ops[1].1, [
+            RecordedOp::Single(126_919..127_139),
+            RecordedOp::DecoderReplay,
+        ]);
+        assert!(!suffix_held[1], "inline replay must release the prompt suffix arena immediately");
+        assert_eq!(rounds[0], Some(3), "20k cold prompt finishes on its 3rd (final) stream turn");
+        assert!(!suffix_held[0]);
+    }
+
+    /// Positive/negative control: reproduce the pre-fix behavior where a
+    /// finishing `Single` unit defers `DecoderReplay` to a second queue turn
+    /// (`Ok(None)` -> `Chunk::More`). Verify that under the exact same
+    /// `PrefillQueue`, deferred replay rotates the 220-token hit behind the
+    /// cold prompt for 2 turns (and behind the cold prompt's second chunk when
+    /// `one_wave_rounds` models a cold chunk exceeding `ROUND_S`).
+    #[test]
+    fn negative_control_deferred_replay_rotates_behind_cold_prefill_for_two_turns() {
+        use crate::shared::prefill_share::{Chunk, PrefillQueue};
+        for one_wave in [false, true] {
+            let mut queue = PrefillQueue::new(0.2);
+            if one_wave { queue = queue.one_wave_rounds(); }
+            queue.push(QueuedTestPrompt { driver: TestPrompt::cold(0, 20_000), cursor: V41Prefill::new() });
+            queue.push(QueuedTestPrompt {
+                driver: TestPrompt::encoder_hit(1, 127_139, 126_919),
+                cursor: V41Prefill::new(),
+            });
+            let mut turn_order = Vec::new();
+            let mut hit_done_round = None;
+            let mut rounds = 0;
+            while !queue.is_empty() {
+                rounds += 1;
+                let finished = queue.round(|prompt| {
+                    let unit = prompt.driver.plan(&prompt.cursor, ONE_CALL)?;
+                    prompt.driver.initialize(&mut prompt.cursor)?;
+                    turn_order.push((rounds, prompt.driver.id, unit.work.kind()));
+                    match (&unit.work, &mut prompt.cursor.state) {
+                        (V41Unit::Single(range), PrefillState::Encoder { next, .. }) => {
+                            *next = range.end;
+                            // Pre-fix bug: defer DecoderReplay to the next queue turn.
+                            Ok(Chunk::More)
+                        }
+                        (V41Unit::Stream(ranges), PrefillState::Encoder { next, .. }) => {
+                            *next = ranges.last().unwrap().end;
+                            Ok(Chunk::More)
+                        }
+                        (V41Unit::DecoderReplay, PrefillState::Encoder { .. }) => {
+                            prompt.cursor.state = PrefillState::Done;
+                            Ok(Chunk::Done)
+                        }
+                        _ => anyhow::bail!("unexpected unit {:?}", unit.work),
+                    }
+                });
+                for (prompt, result) in finished {
+                    result.unwrap();
+                    if prompt.driver.id == 1 { hit_done_round = Some(rounds); }
+                }
+                queue.settle(false);
+            }
+            if one_wave {
+                // Round 1: cold chunk 1; Round 2: hit Single (rotates behind cold!);
+                // Round 3: cold chunk 2; Round 4: hit DecoderReplay.
+                assert_eq!(hit_done_round, Some(4));
+                assert_eq!(turn_order[..4], [(1, 0, 2), (2, 1, 1), (3, 0, 2), (4, 1, 3)]);
+            } else {
+                // Round 1: cold chunk 1, hit Single; Round 2: cold chunk 2, hit DecoderReplay.
+                assert_eq!(hit_done_round, Some(2));
+                assert_eq!(turn_order[..4], [(1, 0, 2), (1, 1, 1), (2, 0, 2), (2, 1, 3)]);
+            }
+        }
+    }
+
+    /// Every finishing encoder path (`ReplayChunk` with 0 new tokens, `Single`
+    /// after a partial `ReplayChunk`, 1-call `Stream` suffix > `chunk_rows`,
+    /// and multi-call `Stream`'s final call) runs `DecoderReplay` inline while
+    /// non-final chunks still yield cleanly to `PrefillQueue`.
+    #[test]
+    fn finishing_replay_chunk_and_stream_units_finalize_inline() {
+        let (rounds, ops, suffix_held) = run_queue_to_empty(vec![
+            // 0: large cold prompt (20k -> 3 stream calls: 0..8256, 8256..16512, 16512..20000+replay)
+            TestPrompt::cold(0, 20_000),
+            // 1: 0-new-token partial prefix hit (prefix of a longer cached snapshot: 128-row ReplayChunk)
+            TestPrompt::replay_hit(1, 10_000, 10_000, 9_872),
+            // 2: partial prefix hit with 220 new tokens (Turn 1 ReplayChunk, Turn 2 Single+replay)
+            TestPrompt::replay_hit(2, 10_220, 10_000, 9_872),
+            // 3: 1-call Stream cached suffix (3000 uncached rows: > 2752 chunk_rows, <= 8256 call_rows)
+            TestPrompt::encoder_hit(3, 123_000, 120_000),
+        ], false);
+
+        assert_eq!(rounds[1], Some(1), "0-new-token ReplayChunk must finalize in 1 turn");
+        assert_eq!(ops[1].1, [RecordedOp::ReplayChunk(9_872..10_000), RecordedOp::DecoderReplay]);
+        assert!(!suffix_held[1]);
+
+        assert_eq!(rounds[2], Some(2), "ReplayChunk + Single must finalize in 2 turns, not 3");
+        assert_eq!(ops[2].1, [
+            RecordedOp::ReplayChunk(9_872..10_000),
+            RecordedOp::Single(10_000..10_220),
+            RecordedOp::DecoderReplay,
+        ]);
+        assert!(!suffix_held[2]);
+
+        assert_eq!(rounds[3], Some(1), "1-call Stream suffix (>chunk_rows, <=call_rows) must finalize in 1 turn");
+        assert_eq!(ops[3].1, [RecordedOp::Stream(120_000..123_000), RecordedOp::DecoderReplay]);
+        assert!(!suffix_held[3]);
+
+        assert_eq!(rounds[0], Some(3), "20k cold prompt must finalize on its 3rd (final) stream turn, not 4th");
+        assert_eq!(ops[0].1, [
+            RecordedOp::Stream(0..8_256),
+            RecordedOp::Stream(8_256..16_512),
+            RecordedOp::Stream(16_512..20_000),
+            RecordedOp::DecoderReplay,
+        ]);
+        assert!(!suffix_held[0]);
+    }
+
+    /// `< 128`-token `Continuation` hits stay 1-turn without `DecoderReplay`,
+    /// multi-chunk continuations still yield between chunks, `run_to_end` works
+    /// in a single call, and a client disconnecting during a finishing encoder
+    /// unit aborts with `ClientGone` before running inline replay while freeing
+    /// the suffix arena.
+    #[test]
+    fn continuation_whole_mode_and_cancellation_before_inline_replay() {
+        use crate::shared::prefill_share::run_to_end;
+        // 1) Short and multi-chunk Continuation through PrefillQueue.
+        let (rounds, ops, suffix_held) = run_queue_to_empty(vec![
+            TestPrompt::cold(0, 20_000),
+            TestPrompt::continuation_hit(1, 149_992, 149_920),
+            TestPrompt::continuation_hit(2, 10_000, 4_000),
+        ], false);
+        assert_eq!(rounds[1], Some(1));
+        assert_eq!(ops[1].1, [RecordedOp::Continuation(149_920..149_992)]);
+        assert!(!suffix_held[1]);
+        assert_eq!(rounds[2], Some(3), "6000-row continuation at chunk_rows 2752 takes 3 turns");
+        assert_eq!(ops[2].1, [
+            RecordedOp::Continuation(4_000..6_752),
+            RecordedOp::Continuation(6_752..9_504),
+            RecordedOp::Continuation(9_504..10_000),
+        ]);
+
+        // 2) Client disconnect during finishing Single / ReplayChunk / Stream aborts
+        //    at the drained boundary before DecoderReplay and drops the suffix arena.
+        for mut driver in [
+            TestPrompt::encoder_hit(10, 127_139, 126_919),
+            TestPrompt::replay_hit(11, 10_000, 10_000, 9_872),
+            TestPrompt::encoder_hit(12, 123_000, 120_000),
+        ] {
+            driver.disconnect_after_encoder = true;
+            let mut cursor = V41Prefill::new();
+            let err = crate::shared::prefill_share::run_unit(&mut driver, &mut cursor, ONE_CALL).unwrap_err();
+            assert!(err.downcast_ref::<super::ClientGone>().is_some(), "expected ClientGone, got {err:#}");
+            assert!(!driver.ops.contains(&RecordedOp::DecoderReplay),
+                "cancelled client must not run inline DecoderReplay: {:?}", driver.ops);
+            assert_eq!(driver.ops.len(), 1, "encoder unit completed and drained before abort");
+            assert!(!driver.suffix_held(), "suffix arena must drop on inline-replay cancellation");
+            assert!(matches!(cursor.state, PrefillState::Done));
+        }
+
+        // 3) Whole-prompt mode (`run_to_end` / `--decode-share 0`) finishes cleanly.
+        let mut driver = TestPrompt::cold(20, 20_000);
+        let mut cursor = V41Prefill::new();
+        assert_eq!(run_to_end(&mut driver, &mut cursor).unwrap(), 20);
+        assert_eq!(driver.ops, [RecordedOp::Stream(0..20_000), RecordedOp::DecoderReplay]);
+        assert_eq!(driver.inline_ticks, 1);
+        assert!(!driver.suffix_held());
     }
 }
 

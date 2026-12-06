@@ -4,8 +4,9 @@
 //! [`PrefillQueue`] holding its request slot. Each round runs one chunk of
 //! every waiting prompt: with `--decode-share 0` the whole prompt (the
 //! previous rule, `run_to_end`), otherwise one call of the prefill driver
-//! (`prefill_target::ONE_CALL`: one replay window, single unit, stream call or
-//! the decoder replay, the boundaries `prompt_units` cuts). A prompt that
+//! (`prefill_target::ONE_CALL`: one replay window, single unit, or stream call,
+//! the boundaries `prompt_units` cuts, with the finishing encoder call running
+//! its `DecoderReplay` inline). A prompt that
 //! finishes joins the running requests in its own chunk; one that fails or
 //! whose client left is answered and released in its own chunk, so the next
 //! prompt's call starts on reset connections, as before.
