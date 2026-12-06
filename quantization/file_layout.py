@@ -32,9 +32,11 @@ MC_MANIFEST = 'cuteafd-mc.json'
 # vision `blocks`, GPT-style `h`, and drafter `mtp`/`mtp_layers` containers.
 _LAYER = re.compile(r'(?:^|\.)((?:[a-z_]*layers?|[a-z_]*blocks?|h|mtp[a-z_]*)\.(\d+))\.')
 _EXPERT = re.compile(r'\.experts\.')
-# Per-layer lookup tables (V4.1 PLE, Hy4 Engram) are whole tensors that serve
-# from their own mapping; each may sit in its own file.
-_TABLE = re.compile(r'\.engram(?:_layer)?\.')
+# Per-layer embedding lookup tables (V4.1 PLE, Hy4 Engram, Qwen PLE n-gram
+# shards) are huge whole tensors that serve from their own mapping; each may sit
+# in its own file. Their projections and norms are ordinary core.
+_TABLE = re.compile(r'\.(?:engram\.embed|engram_layer\.multi_head_embedding\.embedding'
+                    r'|ple_embedding\.ngram_embedding)\.')
 _SAFE_STACK = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 
 

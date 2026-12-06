@@ -66,6 +66,9 @@ def test_layer_units_cover_decoder_drafter_and_tables():
     assert not file_layout.is_expert('layers.3.mlp.shared_experts.up_proj.weight')
     assert file_layout.is_table('model.layers.1.engram_layer.multi_head_embedding.embedding.weight')
     assert file_layout.is_table('layers.14.engram.embed.scale')
+    assert file_layout.is_table('model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_7.weight')
+    assert not file_layout.is_table('model.layers.1.engram_layer.key_projs.0.weight')
+    assert not file_layout.is_table('layers.1.engram.wkv.weight')
 
 
 def mc_maps():
