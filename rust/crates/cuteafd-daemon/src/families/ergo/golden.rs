@@ -114,6 +114,9 @@ pub(crate) struct GoldenArgs {
     /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at`.
     #[arg(long = "decode-graphs", action = clap::ArgAction::Set)]
     pub(crate) decode_graphs: Option<bool>,
+    /// Zero-waste `*d_live_rows` decode graph buckets (`auto`, `on`, `off`), as `serve-ergo`.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Exact prefix-restore gate at prefix lengths (`P1,P2,...`).
     #[arg(long, value_delimiter = ',')]
     pub(crate) resume_at: Vec<usize>,
@@ -846,6 +849,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         packing: Default::default(),
         kv,
         decode_graphs: args.decode_graphs(),
+        decode_graph_buckets: args.decode_graph_buckets,
         prefix: &prefix,
         embed_placement: args.embed_placement,
         mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),
