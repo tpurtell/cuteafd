@@ -511,6 +511,62 @@ __global__ void __launch_bounds__(512) softmax_select_live_kernel(const float* l
     routing[row*topk+tid]=weight*scale;
   }
 }
+// `select_ergo_kernel` for bucketed decode graphs: rows at or above
+// `*live_rows_ptr` get ids = UINT32_MAX and routing = 0 before reading logits
+// or bias. Live rows run the identical arithmetic, so their bits match.
+__global__ void __launch_bounds__(512) select_ergo_live_kernel(float* scores,const float* bias,
+    uint32_t* ids,float* routing,const uint32_t* live_rows_ptr) {
+  constexpr int experts=256,topk=8;
+  constexpr float scale=2.8284271247461903f;
+  const uint64_t row=blockIdx.x;const int tid=threadIdx.x;const int lane=tid&31,warp=tid>>5;
+  if(inactive_live_row(row,tid,topk,live_rows_ptr,ids,routing)) return;
+  if(tid<experts) {
+    const float logit=scores[row*experts+tid];
+    scores[row*experts+tid]=1.0f/(1.0f+expf(-logit));
+  }
+  __syncthreads();
+  const float* correction=bias;
+  float candidate=tid<experts?scores[row*experts+tid]+correction[tid]:-CUDART_INF_F;
+  __shared__ float warp_value[16],selected[8];__shared__ uint32_t warp_index[16],winner_index;
+  for(int rank=0;rank<topk;++rank) {
+    float v=candidate;uint32_t i=tid<experts?uint32_t(tid):UINT32_MAX;
+    warp_argmax_reduce(v,i);
+    if(lane==0) {warp_value[warp]=v;warp_index[warp]=i;}
+    __syncthreads();
+    if(warp==0) {
+      v=lane<16?warp_value[lane]:-CUDART_INF_F;i=lane<16?warp_index[lane]:UINT32_MAX;
+      warp_argmax_reduce(v,i);
+      if(lane==0) {winner_index=i;ids[row*topk+rank]=i;selected[rank]=scores[row*experts+i];}
+    }
+    __syncthreads();
+    if(uint32_t(tid)==winner_index) candidate=-CUDART_INF_F;
+  }
+  __syncthreads();
+  if(tid<topk) {
+    // CUDA torch.topk(sorted=false) order, as in `select_ergo_kernel`.
+    constexpr unsigned mask = 0xff;
+    const uint32_t id = ids[row*8+tid];
+    const float score = selected[tid];
+    const float corrected = score + correction[id];
+    const float kth = __shfl_sync(mask, corrected, 7);
+    const bool tie = corrected == kth;
+    unsigned slot = 0;
+    for (int j=0; j<8; ++j) {
+      const unsigned other_id = __shfl_sync(mask, id, j);
+      const bool other_tie = __shfl_sync(mask, int(tie), j);
+      slot += (tie && !other_tie) || (tie == other_tie && other_id < id);
+    }
+    __syncwarp(mask);
+    selected[slot] = score;
+    ids[row*8+slot] = id;
+    __syncwarp(mask);
+    float sum = selected[tid];
+    for (int offset=4; offset>0; offset>>=1) sum += __shfl_down_sync(mask, sum, offset, 8);
+    const float total = __shfl_sync(mask, sum, 0);
+    const float weight = (score/(total+1e-20f))*scale;
+    routing[row*8+slot] = __bfloat162float(__float2bfloat16_rn(weight));
+  }
+}
 bool valid_live_router_buffers(const void* logits,const void* ids,const void* routing,
     int32_t rows,int32_t experts,int32_t topk,const uint32_t* live_rows_ptr) {
   if(!span(live_rows_ptr,4,4)) return false;
@@ -559,5 +615,13 @@ extern "C" int32_t cuteafd_router_select_softmax_live(const float* logits,uint32
     return cudaErrorInvalidValue;
   softmax_select_live_kernel<<<rows,512,0,reinterpret_cast<cudaStream_t>(stream)>>>(logits,ids,routing,experts,topk,
       route_scale,round_bf16,live_rows_ptr);
+  return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_ergo_router_select_live(float* logits,const float* bias,uint32_t* ids,
+    float* weights,int32_t rows,const uint32_t* live_rows_ptr,void* stream) {
+  if(!live_rows_ptr) return cuteafd_ergo_router_select(logits,bias,ids,weights,rows,stream);
+  if(!bias || rows<=0 || rows>4096 || !valid_live_router_buffers(logits,ids,weights,rows,256,8,live_rows_ptr))
+    return cudaErrorInvalidValue;
+  select_ergo_live_kernel<<<rows,512,0,reinterpret_cast<cudaStream_t>(stream)>>>(logits,bias,ids,weights,live_rows_ptr);
   return cudaGetLastError();
 }

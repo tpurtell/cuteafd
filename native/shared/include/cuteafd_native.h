@@ -697,6 +697,12 @@ cuteafd_status_t cuteafd_cuda_silu_gated_mlp_rows_bf16_async(
 // Apply BF16 max(x,0)^2 to the BF16 up-projection result in place.
 cuteafd_status_t cuteafd_cuda_relu_squared_bf16_inplace_async(uint16_t* values, size_t count,
                                                              void* cuda_stream);
+// Zero-waste bucketed-graph twin over [rows,width]: rows at or above
+// `*live_rows_ptr` are untouched; a null pointer is the exact-row entry point.
+cuteafd_status_t cuteafd_cuda_relu_squared_bf16_inplace_live_async(uint16_t* values, uint32_t rows,
+                                                                  uint32_t width,
+                                                                  const uint32_t* live_rows_ptr,
+                                                                  void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_silu_mul_bf16_async(const uint16_t* gate_up, uint16_t* out,
                                               size_t rows, size_t intermediate,
                                               void* cuda_stream);
@@ -792,6 +798,11 @@ cuteafd_status_t cuteafd_cuda_residual_add_f32(const float* residual, const floa
                                            float* out, size_t count);
 cuteafd_status_t cuteafd_cuda_residual_add_f32_async(const float* residual, const float* delta,
                                                  float* out, size_t count, void* cuda_stream);
+// Zero-waste bucketed-graph twin over [rows,width]: rows at or above
+// `*live_rows_ptr` are untouched; a null pointer is the exact-row entry point.
+cuteafd_status_t cuteafd_cuda_residual_add_f32_live_async(const float* residual, const float* delta,
+                                                      float* out, uint32_t rows, uint32_t width,
+                                                      const uint32_t* live_rows_ptr, void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_residual_add_bf16(const uint16_t* residual, const uint16_t* delta,
                                             uint16_t* out, size_t count);
 cuteafd_status_t cuteafd_cuda_residual_add_bf16_async(const uint16_t* residual, const uint16_t* delta,

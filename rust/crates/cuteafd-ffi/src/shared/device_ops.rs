@@ -48,12 +48,14 @@ impl Bf16Add<'_> {
 }
 
 type F32AddFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, *mut c_void) -> i32;
-pub struct F32Add<'a> { _library: &'a NativeLibrary, launch: F32AddFn }
+type F32AddLiveFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32, u32, u32, *const u32, *mut c_void) -> i32;
+pub struct F32Add<'a> { _library: &'a NativeLibrary, launch: F32AddFn, launch_live: Option<F32AddLiveFn> }
 impl NativeLibrary {
     pub fn f32_add(&self) -> Result<F32Add<'_>> {
-        // SAFETY: the symbol has the native header's F32 residual-add signature.
+        // SAFETY: the symbols have the native header's F32 residual-add signatures.
         Ok(F32Add { _library: self,
-            launch: unsafe { *self.lib.get(b"cuteafd_cuda_residual_add_f32_async")? } })
+            launch: unsafe { *self.lib.get(b"cuteafd_cuda_residual_add_f32_async")? },
+            launch_live: unsafe { self.lib.get::<F32AddLiveFn>(b"cuteafd_cuda_residual_add_f32_live_async").ok().map(|s| *s) } })
     }
 }
 impl F32Add<'_> {
@@ -66,6 +68,32 @@ impl F32Add<'_> {
         // SAFETY: validated F32 extents/devices; caller owns stream/lifetimes.
         let status = unsafe { (self.launch)(a.ptr.cast(),b.ptr.cast(),output.ptr.cast(),count,stream) };
         ensure!(status == 0, "shared F32 addition failed with CUDA status {status}");
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`] over `rows` x `width`
+    /// elements; a null `live_rows_ptr` is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` points to a live 4-byte aligned `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, a: CuteafdDeviceBuffer, b: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer, rows: usize, width: usize, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        let count = rows.checked_mul(width).context("live F32 addition extent overflow")?;
+        if live_rows_ptr.is_null() {
+            // SAFETY: forwarded caller contract.
+            return unsafe { self.launch(a, b, output, count, stream) };
+        }
+        let launch = self.launch_live.context("native library lacks cuteafd_cuda_residual_add_f32_live_async")?;
+        validate_f32_add_buffers(a, b, output, count)?;
+        ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for F32 addition");
+        // SAFETY: validated F32 extents/devices; caller owns stream, lifetimes and the live word.
+        let status = unsafe {
+            launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
+                u32::try_from(width)?, live_rows_ptr, stream)
+        };
+        ensure!(status == 0, "live shared F32 addition failed with CUDA status {status}");
         Ok(())
     }
 }
