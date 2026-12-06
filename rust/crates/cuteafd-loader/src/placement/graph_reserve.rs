@@ -99,7 +99,9 @@ const MIB: u64 = 1 << 20;
 /// - ERNIE 5.5 Flash: exact K8/FP8/bundled dSpark census (1x+2 Sparks and
 ///   2x+0 Sparks); unmeasured checkpoints, KV formats, or options fall back to
 ///   this envelope.
-/// - LFM3: provisional bootstrap reserve pending hardware graph census.
+/// - LFM3: RTX SM120 graph census (2026-12-06, LFM3-1.7B NVFP4), the max of
+///   the 32K and native-context launches per TP; each row is the working-set
+///   hard cap per rank (`lfm3_graphs`).
 /// - Ergo: provisional pre-census planning envelope (`ergo_graphs`), until GPU
 ///   `W1` trace measurements establish a hardware census.
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
@@ -135,8 +137,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),
     (GraphFamily::Ernie55Flash, 1, &[188 * MIB]),
     (GraphFamily::Ernie55Flash, 2, &[282 * MIB, 280 * MIB]),
-    (GraphFamily::Lfm3, 1, &[232 * MIB]),
-    (GraphFamily::Lfm3, 2, &[296 * MIB, 296 * MIB]),
+    (GraphFamily::Lfm3, 1, &[122 * MIB]),
+    (GraphFamily::Lfm3, 2, &[130 * MIB, 130 * MIB]),
     (GraphFamily::Ergo, 1, &crate::serving_capacity::ergo_graphs::PROVISIONAL_1X),
     (GraphFamily::Ergo, 2, &crate::serving_capacity::ergo_graphs::PROVISIONAL_2X),
 ];
