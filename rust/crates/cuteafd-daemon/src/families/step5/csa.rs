@@ -833,7 +833,11 @@ impl<'a> CsaLayer<'a> {
     /// (with an embedded dense FFN), and their route edges.
     pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
         let weights = &self.immutable;
-        super::live_rows::audit(weights.programs.iter().chain([&weights.residual]), rows, missing, edges);
+        let native_qkv = weights.native.as_ref().is_some_and(|native| native.qkv.is_some());
+        let native_o = weights.native.as_ref().is_some_and(|native| native.o.is_some()) || weights.native_output.is_some();
+        let captured = (0..weights.programs.len()).filter(|&slot| captured_slot(slot, native_qkv, native_o));
+        super::live_rows::audit(captured.map(|slot| &weights.programs[slot]).chain([&weights.residual]),
+            rows, missing, edges);
         if let Some(native) = &weights.native { missing.extend(native.missing_live(rows)); }
         if let Some(output) = &weights.native_output {
             missing.extend(output.missing_live());
@@ -1196,8 +1200,40 @@ impl<'a> CsaLayer<'a> {
     }
 }
 
+/// Whether a captured CSA projection or attention section launches program
+/// `slot`: BF16 Q/K/V (1, 2) only without native QKV, the BF16 O projection
+/// (16) only when `finish_on` selects neither native output path, and never
+/// the region compressor (11), which runs in eager staging (`compress`, from
+/// the standalone `enqueue` only).
+fn captured_slot(slot: usize, native_qkv: bool, native_o: bool) -> bool {
+    match slot {
+        1 | 2 => !native_qkv,
+        11 => false,
+        16 => !native_o,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_audit_covers_only_programs_captured_sections_launch() {
+        use super::captured_slot;
+        let slots = |qkv, o| (0..17).filter(|&slot| captured_slot(slot, qkv, o)).collect::<Vec<_>>();
+        assert_eq!(slots(false, false), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16]);
+        assert_eq!(slots(true, true), [0, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15]);
+        let source = include_str!("csa.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        // Slot 11 launches only from `compress`, which only the standalone `enqueue` calls.
+        assert_eq!(production.matches("self.compress(").count(), 1);
+        let enqueue = &production[production.find("pub fn enqueue(").unwrap()..production.find("pub(super) fn project_on(").unwrap()];
+        assert!(enqueue.contains("self.compress(rows)?;"));
+        let finish = &production[production.find("fn finish_on(").unwrap()..];
+        let typed = finish.find("else if let Some(output) = &self.immutable.native_output").unwrap();
+        let bf16 = finish.find("16,").unwrap();
+        assert!(typed < bf16 && finish[typed..bf16].contains("} else {"));
+    }
+
     use super::*;
     fn fixture(root: &std::path::Path, manifest: &serde_json::Value, key: &str) -> Result<Vec<u8>> {
         use sha2::{Digest, Sha256};
