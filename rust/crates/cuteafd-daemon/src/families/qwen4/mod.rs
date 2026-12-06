@@ -885,6 +885,20 @@ mod weight_representation_tests {
     }
 
     #[test]
+    fn moe_exact_kit_accepts_auto_and_off_and_refuses_forced_buckets() -> Result<()> {
+        for mode in ["auto", "off", "on"] {
+            let args = args(&["--local-experts", "--decode-graph-buckets", mode])?;
+            let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe);
+            if mode == "on" {
+                assert!(prefill.unwrap_err().to_string().contains("live core program inventory"));
+            } else {
+                prefill?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn moe_startup_validation_and_vision_boundary_are_fail_closed() -> Result<()> {
         use cuteafd_loader::plan::MediaMode;
         use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
@@ -1226,12 +1240,12 @@ impl Opened {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let with_mtp = args.mtp > 0 && layers == self.cfg.layers;
         let attention_plan = attention_plan(args, with_mtp)?;
-        let programs = programs.with_attention_plan(attention_plan, |name| programs::selected(self.cfg.architecture, name, args.kv_format))?;
+        let programs = programs::with_attention_plan(programs, attention_plan, self.cfg.architecture, args.kv_format)?;
         if let Some(manifest) = &mut manifest_json {
             cuteafd_loader::families::qwen4::select_record_manifest(manifest, args.kv_format);
             if let Some(entries) = manifest["programs"].as_array_mut() {
                 for entry in entries {
-                    if !entry["name"].as_str().is_some_and(|name| selected(name)) { continue; }
+                    if !entry["name"].as_str().is_some_and(|name| programs::selected(self.cfg.architecture, name, args.kv_format)) { continue; }
                     if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(
                         &entry["geometry"], attention_plan)? {
                         entry["scratch_bytes_at_capacity"]["scratch"] = bytes.into();

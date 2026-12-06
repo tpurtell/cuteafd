@@ -23,8 +23,8 @@ impl Opened {
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {
-            programs.push(device.run(|| self.library.programs()?.with_manifest(&args.manifest)?
-                .with_attention_plan(plan, |name| selected(name)))?);
+            programs.push(device.run(|| super::programs::with_attention_plan(
+                self.library.programs()?.with_manifest(&args.manifest)?, plan, self.cfg.architecture, args.kv_format))?);
         }
         for program in &programs {
             program.capacities().require_context("qwen4", args.max_context)?;

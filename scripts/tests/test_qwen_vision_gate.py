@@ -382,6 +382,11 @@ def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
     assert "fn verify_explore_bucket(" not in family
     assert '"by_real_rows"' in serve and '"by_bucket"' in serve
 
+    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    verify = engine.split("    fn verify_step(", 1)[1].split("\n    fn ", 1)[0]
+    assert verify.index("self.last_verify_bucket.set(rows)") < verify.index("?")
+    assert verify.index("tables.pad_decode(") < verify.index("self.last_verify_bucket.set(tables.positions.len())")
+
 
 def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():
     serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
