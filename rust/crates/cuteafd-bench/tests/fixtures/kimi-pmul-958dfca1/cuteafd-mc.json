@@ -1,0 +1,66 @@
+{
+  "exl3_codebook": {
+    "multiplier": 3417055213,
+    "name": "mcg"
+  },
+  "original_core_dtype": "BF16",
+  "required_features": [
+    "exlr8-pmul1x-f16-k1p5"
+  ],
+  "schema": "cuteafd-mc-v1",
+  "shared_inventory_sha256": "ef12be5b2a7f8cab606e717076bae7b31a963a1236d24cc06a24bb197eff60aa",
+  "source": {
+    "repo": "moonshotai/Kimi-K3.1-Pro",
+    "revision": "6d0a0202956796543364d666ab19c6ad1a494ee1"
+  },
+  "variants": [
+    {
+      "config": "config.k6.json",
+      "core_bits": 6,
+      "core_tensors": [
+        "language_model.lm_head.mcg"
+      ],
+      "fingerprint": "0b3e29b4ad7c5c8106c601fb615b7dd89e942e6829169572f9c92dac7f55d3a3",
+      "index": "model.k6.safetensors.index.json",
+      "metadata_sha256": {
+        "config.k6.json": "3b2f3e13219560c749b1226d5e69ef052b3a58683621736dac16b92964ff119d",
+        "model.k6.safetensors.index.json": "034b20e049404e9b5d55b6fed2d4f4b2b1d1d8beed6fcef91e4794c61c084b08",
+        "quantize_config.k6.json": "66753a9bc1c4ec3c76cc6a185ea7705cd5587eee607160dc3be4b1ee19cddf8b"
+      },
+      "name": "k6-compact",
+      "quantize": "quantize_config.k6.json"
+    },
+    {
+      "config": "config.k8.json",
+      "core_bits": 8,
+      "core_tensors": [
+        "language_model.lm_head.mcg"
+      ],
+      "fingerprint": "16650024aaf745aed374a053e5734f9f89d96f876a9ae23ffcb6e8ac740c0ea1",
+      "index": "model.k8.safetensors.index.json",
+      "metadata_sha256": {
+        "config.k8.json": "f4eec1b49b29a0e1fc084d51ee112839673ebaaa58b4c44baa677f2fc253d2ed",
+        "model.k8.safetensors.index.json": "8886164fa7d9f2ac4c071de1214a2b70ba940fc635ada068352209bb238b13e4",
+        "quantize_config.k8.json": "e1cfdbce30fa8bd49338597645a35580a0cebe8ee5076bf35e1f35f75fab02e8"
+      },
+      "name": "k8-compact",
+      "quantize": "quantize_config.k8.json"
+    },
+    {
+      "config": "config.json",
+      "core_bits": 16,
+      "core_tensors": [
+        "language_model.lm_head.weight"
+      ],
+      "fingerprint": "7c81d6d510ea5d549114bd2437256fd53c6e46d6dcff0b7d039bf8a0be921f85",
+      "index": "model.safetensors.index.json",
+      "metadata_sha256": {
+        "config.json": "7228c54f0c19533747d732517387d17ea2ad84498ea2e6e673cec072a4e0e805",
+        "model.safetensors.index.json": "0af943cfb03ae87ca06738bc121bc5dceb12431f3377bbf19d989766344e9897",
+        "quantize_config.json": "b52f6fc0d65dc1dc681e6d3341ba433f5303c64967b55aee538cf3c5f0366209"
+      },
+      "name": "original",
+      "quantize": "quantize_config.json"
+    }
+  ]
+}

@@ -410,8 +410,29 @@ fn resolve_in(
         .map(Path::to_path_buf)
         .or_else(|| crate::fidelity_match::local_snapshot(hub, model))
         .ok_or_else(|| Error::Invalid(format!("no checkpoint config available for {model}")))?;
-    let config: Value = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-    let mut p = if let Some(name) = selected_manifest(settings) {
+    use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView, Exlr8Codec, mc::MC_MANIFEST};
+    let mut view = CoreView::Original;
+    if path.join(MC_MANIFEST).is_file() {
+        if let Some(value) = settings.as_array().into_iter().flatten()
+            .find(|s| s["name"] == "core-view").and_then(|s| s["value"].as_str()) {
+            view = value.parse().map_err(|e: anyhow::Error| Error::Invalid(e.to_string()))?;
+        }
+    }
+    let (selected_config, codec) = CheckpointView::select_config_with_codec(&path, view)
+        .map_err(|e| Error::Invalid(format!("{e:#}")))?;
+    let config = if view == CoreView::Original || codec.is_some() {
+        selected_config
+    } else {
+        // Legacy MC compact metadata describes the core. Its routed storage is in the original config.
+        serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?
+    };
+    let mut p = if codec == Some(Exlr8Codec::Pmul1xF16K1p5) {
+        if selected_manifest(settings).is_some() {
+            return Err(Error::Invalid("EXLR8-v4 routed experts cannot select a v2 manifest".into()));
+        }
+        Precision::new(1.5, "exlr8-v4/k1p5/pmul1x-f16", false,
+            "quantization_config.routed_experts (validated MC view)")?
+    } else if let Some(name) = selected_manifest(settings) {
         manifest_precision(&path, &config, name)?
     } else if path.join("manifests").is_dir() {
         return Err(Error::Invalid(
@@ -448,6 +469,54 @@ fn resolve_in(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn selected_pmul_checkpoint_uses_routed_precision_and_refuses_conflicts() {
+        use sha2::{Digest, Sha256};
+        // Published config.k8.json is byte-exact. The MC excerpt retains each original
+        // fingerprint and metadata hash, with one real core tensor name per variant.
+        let config = include_bytes!("../tests/fixtures/kimi-pmul-958dfca1/config.k8.json");
+        let manifest = include_bytes!("../tests/fixtures/kimi-pmul-958dfca1/cuteafd-mc.json");
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        std::fs::write(path.join("config.k8.json"), config).unwrap();
+        std::fs::write(path.join("cuteafd-mc.json"), manifest).unwrap();
+        let settings = json!([{"name":"core-view", "value":"k8-compact"}]);
+        let score = |settings: &Value| resolve_in("candidate", Some(path), settings, "root", None, path);
+        let precision = score(&settings).unwrap();
+        assert_eq!(precision.format, "exlr8-v4/k1p5/pmul1x-f16");
+        assert_eq!(precision.expert_bpw, 1.5);
+        assert_eq!(precision.tier, Tier::Low);
+        assert_eq!(precision.tier.bars(), (0.90, 0.08));
+        let mut legacy = settings.clone();
+        legacy.as_array_mut().unwrap().push(json!({"name":"exlr8-manifest","value":"home"}));
+        assert!(score(&legacy).unwrap_err().to_string().contains("v2 manifest"));
+
+        // Rebind the altered bytes in the MC metadata to exercise codec validation.
+        for (pointer, wrong) in [
+            ("/quantization_config/routed_experts/codebook", json!("mcg")),
+            ("/text_config/quantization_config/routed_experts/width", json!("k2")),
+            ("/text_config/quantization_config/routed_experts/bits", json!(2)),
+        ] {
+            let mut q: Value = serde_json::from_slice(config).unwrap();
+            *q.pointer_mut(pointer).unwrap() = wrong;
+            let bytes = serde_json::to_vec(&q).unwrap();
+            std::fs::write(path.join("config.k8.json"), &bytes).unwrap();
+            let mut mc: Value = serde_json::from_slice(manifest).unwrap();
+            let shared = mc["shared_inventory_sha256"].as_str().unwrap().to_owned();
+            let v = mc["variants"].as_array_mut().unwrap().iter_mut()
+                .find(|v| v["name"] == "k8-compact").unwrap();
+            v["metadata_sha256"]["config.k8.json"] = format!("{:x}", Sha256::digest(bytes)).into();
+            let mut h = Sha256::new();
+            h.update(format!("cuteafd-mc-view-v1\0k8-compact\0{shared}\0"));
+            for (name, digest) in v["metadata_sha256"].as_object().unwrap() {
+                h.update(format!("{name}\0{}\n", digest.as_str().unwrap()));
+            }
+            v["fingerprint"] = format!("{:x}", h.finalize()).into();
+            std::fs::write(path.join("cuteafd-mc.json"), serde_json::to_vec(&mc).unwrap()).unwrap();
+            assert!(score(&settings).unwrap_err().to_string().contains("unsupported EXLR8-v4 routed codec"));
+        }
+    }
 
     #[test]
     fn tier_boundaries_and_invalid_widths() {

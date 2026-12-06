@@ -68,6 +68,11 @@ impl CheckpointView {
     /// selected variant's config JSON with its declared metadata digest check), without opening
     /// weight indices, quantize configs, or tensor shards.
     pub fn select_config(snapshot: &Path, mode: CoreView) -> Result<Value> {
+        Ok(Self::select_config_with_codec(snapshot, mode)?.0)
+    }
+
+    /// Return the validated routed codec alongside the same metadata-only view.
+    pub fn select_config_with_codec(snapshot: &Path, mode: CoreView) -> Result<(Value, Option<super::Exlr8Codec>)> {
         let mc = Manifest::read(snapshot)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         ensure!(
@@ -82,8 +87,8 @@ impl CheckpointView {
         }
         let config = serde_json::from_slice(&config_bytes)
             .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
-        super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
-        Ok(config)
+        let codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
+        Ok((config, codec))
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str) -> Result<Self> {
