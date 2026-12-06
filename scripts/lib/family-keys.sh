@@ -533,11 +533,16 @@ family_supports_decode_graph_buckets() {
   esac
 }
 # Families whose serve CLI resolves DECODE_GRAPH_BUCKETS: the qualified
-# families (no family is wired but unqualified). Explicit values are
-# forwarded. Every other family accepts unset/auto/off (staying on exact-row
-# graphs) and fails closed on `on`.
+# families plus wired families under qualification (ernie55_flash: `on`
+# captures zero-waste buckets, auto keeps its padded ladder until qualified).
+# Explicit values are forwarded. Every other family accepts unset/auto/off
+# (staying on exact-row graphs) and fails closed on `on`.
 family_wires_decode_graph_buckets() {
-  family_supports_decode_graph_buckets "$1"
+  family_supports_decode_graph_buckets "$1" && return 0
+  case "$1" in
+    ernie55_flash) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 release_check_decode_graph_buckets() {
   local family="$1" decode_graphs="$2" value="$3"
@@ -546,7 +551,7 @@ release_check_decode_graph_buckets() {
     on)
       [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
       family_wires_decode_graph_buckets "$family" ||
-        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5); use auto or off"
+        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5; wired: ernie55_flash); use auto or off"
       ;;
     auto|off) ;;
     *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
