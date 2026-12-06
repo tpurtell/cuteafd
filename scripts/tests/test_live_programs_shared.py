@@ -1,0 +1,204 @@
+"""Shared zero-waste ``*_live`` twins (python/tools/aot/live_programs/_shared.py, #309) of the
+coordinator's native FP8 projections, BF16 projections and non-fused trellis chain, listed from the
+real exporter worklists without SparkInfer or a GPU, and the FP8 projection scale operand (#345)."""
+from __future__ import annotations
+
+from functools import partial
+import json
+import sys
+import types
+
+import pytest
+
+from test_glmf_wide_decode_export import EXPORTER, ROOT, _Compilers, exporter  # noqa: F401 (fixture)
+
+AOT = ROOT / "python" / "tools" / "aot"
+
+
+@pytest.fixture()
+def shared(monkeypatch):
+    monkeypatch.setattr(sys, "path", [str(AOT), *sys.path])
+    import live_programs._shared as module
+    return module
+
+
+@pytest.fixture()
+def trellis(monkeypatch):
+    """The dense trellis exporter with stub SparkInfer compilers."""
+    monkeypatch.setattr(sys, "path", [str(AOT), *sys.path])
+    for name in ("trellis_linear", "trellis_transform"):
+        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}",
+                            _Compilers(f"b12x.integration.cuteafd.{name}"))
+    import export_b12x_dense_trellis_k6_aot as module
+    return module
+
+
+def _worklist(exporter, trellis):  # noqa: F811
+    work = [("native_attention", *item) for item in exporter.native_attention_programs()]
+    work += [("native_attention", *item) for item in exporter.native_attention_prefill_programs()]
+    work.append(("native_attention", "n4096_k8192_m4096_static", "attention_projection", {"max_rows": 4096},
+                 partial(exporter.compile_native_attention_projection, 4096, 8192, 4096, "bf16", static=True)))
+    work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 4096},
+              partial(exporter.compile_draft_bf16_projection, k, n)) for k, n in sorted(exporter.draft_bf16_shapes())]
+    work.append(("draft_bf16", "k4096_n4096_f32", "bf16_projection", {"max_rows": 4096},
+                 partial(exporter.compile_draft_bf16_projection, 4096, 4096, "f32")))
+    work.append(("draft_bf16", "k4096_n4096_static", "bf16_projection", {"max_rows": 4096},
+                 partial(exporter.compile_draft_bf16_projection, 4096, 4096, static=True)))
+    work += [("dense_trellis_k6", *item) for item in trellis.programs(
+        families=("kimik3", "glmf", "hy4", "inkling2"), input_dtype="bf16")]
+    return work
+
+
+def test_shared_live_twins_cover_projections_and_trellis_chain(exporter, trellis, shared):  # noqa: F811
+    work = _worklist(exporter, trellis)
+    twins = shared.live_twins(work, lambda entry: True)
+    by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
+    exact = {f"{family}_{suffix}": (op, params) for family, suffix, op, params, _ in work}
+    assert len(by_name) == len(twins) and all(name.endswith("_live") for name in by_name)
+    assert all(params["live_rows"] is True for _, params, _ in by_name.values())
+    assert not set(by_name) & set(exact)
+
+    # Native FP8: every decode/prefill capacity of every row-tiled projection, never _a8 or _static.
+    fp8 = {name for name, (op, _) in exact.items()
+           if op == "attention_projection" and shared.NATIVE_FP8_SUFFIX.fullmatch(name.removeprefix("native_attention_"))}
+    assert fp8 and {f"{name}_live" for name in fp8} == {n for n in by_name if n.startswith("native_attention_")}
+    assert not any("_a8" in name or "_static" in name for name in by_name)
+    _, params, factory = by_name["native_attention_n7168_k6144_m64_f32_live"]
+    assert params == {"max_rows": 64, "live_rows": True}
+    assert factory.func is shared.compile_native_fp8_projection_live and factory.args == (7168, 6144, 64, "f32")
+    _, params, factory = by_name["native_attention_n16384_k2048_m4096_live"]
+    assert params["max_rows"] == 4096 and factory.args == (16384, 2048, 4096, "bf16")
+
+    # BF16: every row-tiled projection, never _static.
+    _, params, factory = by_name["draft_bf16_k4096_n4096_f32_live"]
+    assert factory.func is shared.compile_bf16_projection_live and factory.args == (4096, 4096, "f32")
+    assert params["max_rows"] == 4096
+    assert "draft_bf16_k4096_n4096_static_live" not in by_name
+    assert sum(n.startswith("draft_bf16_") for n in by_name) == sum(
+        op == "bf16_projection" and not n.endswith("_static") for n, (op, _) in exact.items())
+
+    # Non-fused trellis: ungrouped MCG/MUL1 cores at 64 rows; grouped, compact heads and fused-K8
+    # shapes get none.
+    cores = {n: p for n, (op, p, _) in by_name.items() if op == "trellis_linear"}
+    assert cores and all(p["max_rows"] == 64 and p.get("groups", 1) == 1 for p in cores.values())
+    kimi_core = "dense_trellis_k6_trellis_kda_o_tp2_mcg_live"
+    assert kimi_core in cores, sorted(cores)[:8]
+    assert by_name[kimi_core][2].keywords == {**exact[kimi_core.removesuffix("_live")][1], "max_rows": 64,
+                                               "live_rows": True}
+    assert not any("_g4" in n for n in by_name)
+    assert not any(p.get("compact_head_shard") for p in cores.values())
+    fused = {n.removesuffix("_fused") for n, (op, _) in exact.items() if op == "trellis_linear_fused"}
+    assert fused and not any(n.removesuffix("_live") in fused for n in cores)
+    # K8 shapes excluded from the fused program (Hy4's heads) keep a non-fused live core.
+    hy4_head = [n for n, p in cores.items() if p["bits"] == 8 and (p["input_features"], p["output_features"]) == (6144, 120832)]
+    assert hy4_head
+    live_out = {n for n, (o, *_) in by_name.items() if o == "trellis_output"}
+    assert live_out == {f"{n}_live" for n, (o, p) in exact.items() if o == "trellis_output" and p.get("groups", 1) == 1}
+    core_widths = {p["input_features"] for p in cores.values()}
+    live_in = {n for n, (o, *_) in by_name.items() if o == "trellis_input"}
+    assert live_in == {f"{n}_live" for n, (o, p) in exact.items()
+                       if o == "trellis_input" and p.get("groups", 1) == 1 and p["features"] in core_widths}
+
+    # Appending is idempotent and only ever adds after every exact program.
+    appended = list(work)
+    names = shared.append_live_twins(appended, lambda entry: True)
+    assert appended[:len(work)] == work and len(names) == len(twins)
+    assert shared.append_live_twins(appended, lambda entry: True) == []
+
+
+def test_shared_live_twins_follow_the_family_selection(exporter, trellis, shared):  # noqa: F811
+    work = _worklist(exporter, trellis)
+    step5 = {(4096, 12288), (4096, 6144)}
+
+    def select(entry):
+        match = shared.NATIVE_FP8_SUFFIX.fullmatch(entry[1])
+        return entry[0] == "native_attention" and match is not None and (
+            int(match.group(1)), int(match.group(2))) in step5
+
+    names = shared.append_live_twins(work, select)
+    # Step-5's o-projection (N4096, K6144) also exports the F32 split-output variant.
+    assert sorted(names) == sorted(f"native_attention_n{n}_k{k}_m{rows}{out}_live"
+                                   for n, k in step5 for rows in (64, 4096)
+                                   for out in (("", "_f32") if k == 6144 else ("",)))
+    assert shared.live_twins(work, lambda entry: False) == []
+
+
+def test_shared_live_helpers_are_private_and_hashed_for_placement(shared):
+    import live_programs
+
+    assert "_shared" not in live_programs.available_namespaces()
+    with pytest.raises(ValueError):
+        live_programs.parse_live_rows_namespaces("_shared")
+    sources = json.loads((ROOT / "scripts/build/placement-sources.json").read_text())
+    text = json.dumps(sources)
+    assert text.count("python/tools/aot/live_programs/_shared.py") == text.count(
+        "python/tools/aot/live_programs/__init__.py") >= 2
+
+
+def test_native_fp8_projection_scale_operand_reads_ceil_rows(exporter, monkeypatch):  # noqa: F811
+    """#345: the scales operand declares ceil(N/128) rows like the kernels and fp8_scale_shape."""
+    calls = {}
+
+    class Fp8Projection:
+        def __init__(self, n, k, **kwargs):
+            calls["projection"] = (n, k, kwargs)
+
+        def key(self):
+            return ("fp8", "key")
+
+        def prefill_scratch_bytes(self, rows):
+            return 1024
+
+    def fp8_scale_shape(n, k):
+        return (int(n) + 127) // 128, (int(k) + 127) // 128
+
+    weights = types.ModuleType("b12x.integration.cuteafd._fp8_weights")
+    weights.Fp8Projection, weights.fp8_scale_shape = Fp8Projection, fp8_scale_shape
+    common = types.ModuleType("b12x.integration.cuteafd._common")
+    common.Operand = lambda name, dtype, shape, *rest, **kw: (name, shape)
+    common.Scalar = lambda name: name
+    common.compile_program = lambda launch, **kw: kw
+    cute = types.ModuleType("cutlass.cute")
+    cute.jit = lambda fn: fn
+    cute.Pointer = object
+    cutlass = types.ModuleType("cutlass")
+    cutlass.cute, cutlass.BFloat16, cutlass.Float32, cutlass.Int32, cutlass.Int64 = cute, "bf16", "f32", int, int
+    torch = types.ModuleType("torch")
+    torch.bfloat16, torch.float32, torch.uint8 = "torch.bfloat16", "torch.float32", "torch.uint8"
+    driver = types.ModuleType("cuda.bindings.driver")
+    driver.CUstream = object
+    bindings = types.ModuleType("cuda.bindings")
+    bindings.driver = driver
+    for name, module in {"b12x.integration.cuteafd._fp8_weights": weights, "b12x.integration.cuteafd._common": common,
+                         "cutlass": cutlass, "cutlass.cute": cute, "torch": torch, "cuda": types.ModuleType("cuda"),
+                         "cuda.bindings": bindings, "cuda.bindings.driver": driver}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    for n, k, rows in ((2112, 4096, 64), (8192, 4096, 4096), (6144, 7168, 64)):
+        program = exporter.compile_native_attention_projection(n, k, rows)
+        operands = dict(program["operands"])
+        assert operands["scales"] == f"[{-(-n // 128)},{k // 128}]", (n, k)
+        assert operands["weight"] == f"[{n},{k}]"
+    # Masked today: every exported shape has N % 128 == 0, so ceil equals the old floor.
+    shapes = set().union(*exporter.native_attention_shapes().values(), *exporter.mc_fp8_core_shapes().values(),
+                         exporter.native_fp8_head_shapes())
+    assert all(n % 128 == 0 and k % 128 == 0 for n, k in shapes)
+
+
+def test_fused_k8_shapes_export_output_only_live_egress(trellis, shared):
+    """A fused K8 shape (here an ERNIE-like K-split) keeps its fused live route: no non-fused core
+    or input twin, but the output twin is exported for the live egress after the F32 meet."""
+    fused_only = [("dense_trellis_k6", *item) for item in trellis.programs_for_shapes(
+        (("ksplit", 4096, 8192, 2, 8),), input_dtype="bf16")]
+    assert any(op == "trellis_linear_fused" for _, _, op, *_ in fused_only)
+    names = {f"{f}_{s}" for f, s, *_ in shared.live_twins(fused_only, lambda entry: True)}
+    assert names == {f"dense_trellis_k6_{s}_live" for _, s, op, p, _ in fused_only if op == "trellis_output"}
+    assert names and all("trellis_output_" in n for n in names)
+
+    # A K6 shape of the same input width brings its core and the shared input twin, never the K8 core.
+    mixed = [("dense_trellis_k6", *item) for item in trellis.programs_for_shapes(
+        (("ksplit", 4096, 8192, 2, 8), ("dense", 4096, 1024, 1, 6)), input_dtype="bf16")]
+    names = {f"{f}_{s}" for f, s, *_ in shared.live_twins(mixed, lambda entry: True)}
+    assert "dense_trellis_k6_trellis_input_k4096_bf16_live" in names
+    assert {n for n in names if "_ksplit_" in n} == set()
+    assert {"dense_trellis_k6_trellis_dense_mcg_live", "dense_trellis_k6_trellis_dense_mul1_live"} <= names

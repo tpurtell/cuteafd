@@ -61,6 +61,8 @@ type Result<T> = std::result::Result<T, ProjectionError>;
 /// Resolves every admitted shape before capture; launch never loads programs.
 pub struct DraftProjections<'a> {
     programs: BTreeMap<(usize, usize), Program<'a>>,
+    /// Zero-waste `{name}_live` twins (#309), present only when the package exports them.
+    live: BTreeMap<(usize, usize), Program<'a>>,
     output: ProjectionOutput,
 }
 
@@ -84,14 +86,38 @@ impl<'a> DraftProjections<'a> {
             validate_scheduled_spec(spec, k, n, max_rows, output, schedule)?;
         }
         let mut loaded = BTreeMap::new();
+        let mut live = BTreeMap::new();
         for &(k, n) in shapes {
             if loaded.contains_key(&(k, n)) { continue; }
             let name = schedule.name(output, k, n);
-            let program = programs.program(&name, &["x", "w", "out"])
-                .map_err(|e| ProjectionError::Shape { k, n, reason: e.to_string() })?;
+            let shape_error = |e: anyhow::Error| ProjectionError::Shape { k, n, reason: e.to_string() };
+            let program = programs.program(&name, &["x", "w", "out"]).map_err(shape_error)?;
+            // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
+            let live_name = crate::live_program_name(&name);
+            let live_spec = if schedule == ProjectionSchedule::RowTiled {
+                programs.spec_optional(&live_name).map_err(shape_error)?
+            } else {
+                None
+            };
+            if let Some(live_spec) = live_spec {
+                crate::validate_live_twin(program.spec(), live_spec, &[]).map_err(shape_error)?;
+                live.insert((k, n), programs.program(&live_name, &["x", "w", "out", crate::LIVE_ROWS_POINTER])
+                    .map_err(shape_error)?);
+            }
             loaded.insert((k, n), program);
         }
-        Ok(Self { programs: loaded, output })
+        Ok(Self { programs: loaded, live, output })
+    }
+
+    /// Whether every admitted shape has its zero-waste `*_live` twin.
+    pub fn has_live(&self) -> bool {
+        !self.programs.is_empty() && self.programs.keys().all(|shape| self.live.contains_key(shape))
+    }
+
+    /// `*_live` program names a bucketed decode graph needs but the package lacks (sorted).
+    pub fn missing_live(&self) -> Vec<String> {
+        self.programs.iter().filter(|(shape, _)| !self.live.contains_key(shape))
+            .map(|(_, program)| crate::live_program_name(&program.spec().name)).collect()
     }
 
     pub fn output(&self) -> ProjectionOutput { self.output }
@@ -157,6 +183,35 @@ impl<'a> DraftProjections<'a> {
         require_rows(program.spec(), k, n, rows)?;
         // SAFETY: the caller retains the documented buffers and stream; shape and rows are checked.
         unsafe { program.launch(&[x.cast_mut(), weight.cast_mut(), out], &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    /// Zero-waste variant of [`Self::launch_checked`] for bucketed decode graphs: `rows` is the
+    /// bucket (it picks the row tile), `*live_rows_ptr` bounds the rows computed and stored.
+    /// A null `live_rows_ptr` is [`Self::launch_checked`]; a non-null one requires the shape's
+    /// `_live` twin and never falls back to the exact-row program.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` points to a live 4-byte aligned
+    /// `u32` on `stream`'s device holding at most `rows`, kept alive through graph replays.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, x: *const c_void, weight: *const c_void, out: CuteafdDeviceBuffer,
+        rows: usize, k: usize, n: usize, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            // SAFETY: forwarded caller contract.
+            return unsafe { self.launch_checked(x, weight, out, rows, k, n, stream) };
+        }
+        self.output.require_output(out, rows, n)?;
+        if [x, weight, out.ptr.cast_const()].iter().any(|p| p.is_null() || *p as usize % 16 != 0)
+            || live_rows_ptr as usize % 4 != 0 {
+            return Err(ProjectionError::Arguments);
+        }
+        let program = self.live.get(&(k, n)).ok_or_else(|| ProjectionError::Shape {
+            k, n, reason: "bucketed decode requires its _live twin".into() })?;
+        require_rows(program.spec(), k, n, rows)?;
+        // SAFETY: as `launch`, plus the caller keeps `live_rows_ptr` valid through every replay.
+        unsafe { program.launch(&[x.cast_mut(), weight.cast_mut(), out.ptr, live_rows_ptr.cast_mut().cast()],
+            &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
 }
@@ -267,7 +322,7 @@ mod tests {
     #[test]
     fn program_names_reports_only_loaded_programs() {
         for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
-            let registry = DraftProjections { programs: BTreeMap::new(), output };
+            let registry = DraftProjections { programs: BTreeMap::new(), live: BTreeMap::new(), output };
             assert_eq!(registry.program_names().collect::<Vec<&str>>(), Vec::<&str>::new());
         }
     }
@@ -356,7 +411,7 @@ mod tests {
 
     #[test]
     fn f32_registry_refuses_bf16_sized_output() {
-        let registry = DraftProjections { programs: BTreeMap::new(), output: ProjectionOutput::F32 };
+        let registry = DraftProjections { programs: BTreeMap::new(), live: BTreeMap::new(), output: ProjectionOutput::F32 };
         let output = CuteafdDeviceBuffer { ptr: 16usize as *mut c_void, bytes: 8 * 7168 * 2, device_id: 0, flags: 0 };
         // SAFETY: undersized output is rejected before program resolution or any pointer use.
         assert!(matches!(unsafe { registry.launch_checked(std::ptr::null(), std::ptr::null(), output,

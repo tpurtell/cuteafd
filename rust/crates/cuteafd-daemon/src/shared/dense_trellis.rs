@@ -576,17 +576,34 @@ impl<'a> Projection<'a> {
         let b=scratch.buffers(input,weights);
         self.program.local(rows,b,output,stream)?;Ok(())
     }
+    /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub(crate) fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
-        ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
+        let accumulator=scratch.buffers(input,weights).accumulator;
+        self.core_into_live(rows,input,weights,scratch,accumulator,live_rows_ptr,stream)?;
+        Ok(accumulator)
+    }
+    /// Zero-waste [`Self::core_into`]: the F32 core written straight into a caller-owned plane at
+    /// bucket `rows`, bounded by `*live_rows_ptr` (fused K8 live, else the non-fused live chain).
+    /// A null `live_rows_ptr` is [`Self::core_into`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn core_into_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        accumulator:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
             cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
-            "trellis projection and resident weight geometry/width/codebook differ");
-        let b=scratch.buffers(input,weights);
-        self.program.core_live(rows,b,live_rows_ptr,stream)?;Ok(b.accumulator)
+            && codebook(weights)==policy.codebook && weights.bits==policy.bits
+            && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
+        let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
+        self.program.core_live(rows,b,live_rows_ptr,stream)?;Ok(())
+    }
+    /// `*_live` programs a bucketed graph launching this projection's `route` at up to `rows`
+    /// lacks (empty when the fused K8 or non-fused live chain covers it).
+    #[allow(dead_code)] // Probed by the family bucket rollouts (#300 W1/W2).
+    pub(crate) fn missing_live(&self,route:cuteafd_ffi::dense_trellis::TrellisRoute,rows:usize)->Vec<String> {
+        self.program.missing_live(route,rows)
     }
     pub(crate) fn local_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
@@ -834,5 +851,28 @@ mod upload_tests {
             (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod core_into_live_tests {
+    /// `core_live` is `core_into_live` with the scratch accumulator as destination: one live
+    /// launch path, so both write identical bytes for the same inputs and live row count.
+    #[test]
+    fn core_live_is_core_into_live_into_scratch() {
+        let source = include_str!("dense_trellis.rs");
+        let body = |name: &str| {
+            let start = source.find(&format!("pub(crate) fn {name}(")).unwrap();
+            let rest = &source[start..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        };
+        let core_live = body("core_live");
+        assert!(core_live.contains("let accumulator=scratch.buffers(input,weights).accumulator;"));
+        assert!(core_live.contains("self.core_into_live(rows,input,weights,scratch,accumulator,live_rows_ptr,stream)?;"));
+        assert!(!core_live.contains("self.program."), "core_live must not launch on its own");
+        let into = body("core_into_live");
+        assert!(into.contains("DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)}"));
+        assert!(into.contains("self.program.core_live(rows,b,live_rows_ptr,stream)"));
+        assert!(into.contains("accumulator.bytes>=rows*policy.output*4"));
     }
 }

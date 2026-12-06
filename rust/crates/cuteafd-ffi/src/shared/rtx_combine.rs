@@ -39,6 +39,16 @@ pub struct RtxTp2Combine<'a> {
     sum_live: Option<SumLiveFn>,
 }
 
+#[cfg(feature = "test-support")]
+impl<'a> RtxTp2Combine<'a> {
+    /// Host functions in place of the CUDA kernels, for CPU tests of wrappers built on this
+    /// table (argument forwarding, null/live selection, missing `*_live` symbols).
+    pub fn from_host_kernels_for_tests(library: &'a NativeLibrary, partial: PartialFn, sum: SumFn,
+        partial_live: Option<PartialLiveFn>, sum_live: Option<SumLiveFn>) -> Self {
+        Self { _library: library, partial, sum, partial_live, sum_live }
+    }
+}
+
 impl NativeLibrary {
     pub fn rtx_tp2_combine(&self) -> Result<RtxTp2Combine<'_>> {
         // SAFETY: symbol types match native/shared/include/cuteafd_experts.h.
