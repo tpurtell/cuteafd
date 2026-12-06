@@ -1,5 +1,5 @@
 // Standalone Phase 1 cross-Root-Complex GPUDirect RDMA dma-buf visibility,
-// latency, and bandwidth probe (Item #390, RFC R2).
+// latency, and bandwidth probe (Item #390, RFC R2.1).
 //
 // Replicates the legacy DECODE_GRAPH_BUCKETS=off decode boundary:
 //   - N independent loopback RC QP pairs (default 8) on mlx5_0 (each RX rank
@@ -11,25 +11,35 @@
 //     followed by a captured CUDA Graph consumer (node 0 loads tail & head
 //     cache lines of every rank first, then verifies all words in the 12 KiB
 //     payload) and cuStreamWriteValue32(stream, dev_consumed[slot], seq).
-//   - Mandatory positive control proving the captured CUDA Graph verifier
-//     catches both a skipped GPU BAR1 write and a single stale tail word before
-//     any test arm runs.
-//   - 4 arms:
+//   - Mandatory controls run BEFORE any measurement arm (exit 2 on failure):
+//       1) 16-wave data-injection positive control asserting exact per-wave
+//          outcomes: 0 errors on all 14 clean waves (1..8, 11..16), exact
+//          payload_words mismatches covering word 0..tail on wave 9 (skipped
+//          BAR1 write), and exact 1 mismatch at tail word (payload_words-1)
+//          with stale (seq-1) data on wave 10.
+//       2) 64-wave early-publish timing control publishing Counter::Landed
+//          immediately after posting TX sends (BEFORE polling RX CQs) under
+//          the same 8-QP traffic + active --bg-h2d/--bg-nic load, asserting
+//          early_publish_mismatches > 0 to prove the GPU consumer races fast
+//          enough to observe real in-flight DMA stale reads.
+//   - 4 arms (default --flush-mode per-rank matching endpoint-local Phase 2
+//     design; --flush-mode single available as an exploratory option):
 //       1) ro_noflush   : RO=1 data MRs, no flush (production baseline)
 //       2) noro_noflush : RO=0 data MRs, no flush
 //       3) ro_flush     : RO=1 data MRs + strict RO=0 4B loopback BAR READ
 //       4) noro_flush   : RO=0 data MRs + strict RO=0 4B loopback BAR READ
-//   - Optional --bg-h2d concurrent pinned H2D flood saturating the GPU's
-//     PCIe/Data-Fabric link, plus 64 MiB RO=1 vs RO=0 vs pinned bandwidth probe.
+//   - Optional --bg-h2d concurrent pinned H2D flood and --bg-nic concurrent
+//     mlx5_0 loopback RDMA_WRITE P2P BAR1 flood, plus 64 MiB RO=1 vs RO=0 vs
+//     pinned bandwidth probe.
 //
 // Standalone compile (CPU-only, zero GPU locks, zero production build edits):
 //   /usr/local/cuda/bin/nvcc -std=c++17 -O2 -arch=sm_120 -Xcompiler -Wall,-Wextra,-Werror -o rdma_dmabuf_ordering_probe native/tests/rdma_dmabuf_ordering_probe.cu -libverbs -lcuda -lcudart -lpthread
 //
-// Example runs (run gpu0 and gpu1 separately, idle and with --bg-h2d):
+// Example runs (run gpu0 and gpu1 separately, idle / --bg-h2d / --bg-h2d --bg-nic):
 //   ./rdma_dmabuf_ordering_probe --device 0 --iterations 1000000
-//   ./rdma_dmabuf_ordering_probe --device 0 --iterations 1000000 --bg-h2d
+//   ./rdma_dmabuf_ordering_probe --device 0 --iterations 1000000 --bg-h2d --bg-nic
 //   ./rdma_dmabuf_ordering_probe --device 1 --iterations 1000000
-//   ./rdma_dmabuf_ordering_probe --device 1 --iterations 1000000 --bg-h2d
+//   ./rdma_dmabuf_ordering_probe --device 1 --iterations 1000000 --bg-h2d --bg-nic
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -76,18 +86,22 @@ struct Config {
   size_t header_bytes = 96;
   size_t payload_bytes = 12288;
   uint64_t iterations = 1000000;
+  uint64_t early_publish_iters = 64;
   std::string arms_csv = "ro_noflush,noro_noflush,ro_flush,noro_flush";
-  std::string flush_mode = "single";  // "single" or "per-rank"
+  std::string flush_mode = "per-rank";  // "per-rank" (endpoint-local default) or "single" (exploratory)
   std::string alloc_mode = "cudamalloc";  // "cudamalloc" or "vmm"
   bool run_positive_control = true;
   bool only_positive_control = false;
   bool bg_h2d = false;
   size_t bg_h2d_bytes = 32ull * 1024ull * 1024ull;
+  bool bg_nic = false;
+  size_t bg_nic_bytes = 1024ull * 1024ull;
   size_t bw_bytes = 64ull * 1024ull * 1024ull;
   uint32_t bw_iters = 8;
   uint32_t delay_last_rank_us = 0;
   uint32_t delay_every = 64;
   bool stop_on_mismatch = false;
+  bool fail_on_mismatch = false;
   bool json_stdout = false;
   std::string json_out_path;
 };
@@ -118,9 +132,37 @@ struct MismatchInfo {
   uint32_t rank;
   uint32_t slot;
   uint32_t word_idx;
+  uint32_t min_word_idx;
+  uint32_t max_word_idx;
   uint32_t pad;
   uint64_t expected;
   uint64_t observed;
+};
+
+struct WaveCheckResult {
+  uint32_t seq = 0;
+  uint32_t error_count = 0;
+  uint64_t error_words = 0;
+  MismatchInfo first_mismatch = {};
+};
+
+struct PositiveControlSummary {
+  bool ran = false;
+  bool pass = false;
+  bool clean_waves_ok = false;
+  bool skipped_write_ok = false;
+  bool stale_tail_ok = false;
+  bool early_publish_ok = false;
+  uint64_t mismatches = 0;
+  uint64_t mismatched_words = 0;
+  uint64_t early_publish_iters = 0;
+  uint64_t early_publish_mismatches = 0;
+  uint64_t early_publish_mismatched_words = 0;
+  bool early_publish_has_first_mismatch = false;
+  MismatchInfo early_publish_first_mismatch = {};
+  WaveCheckResult wave9 = {};
+  WaveCheckResult wave10 = {};
+  uint32_t first_bad_clean_seq = 0;
 };
 
 struct PciRoStatus {
@@ -157,6 +199,7 @@ struct BandwidthResult {
 
 struct ArmResult {
   std::string name;
+  std::string verdict;
   bool relaxed_ordering = false;
   bool do_flush = false;
   uint64_t iters_requested = 0;
@@ -174,6 +217,9 @@ struct ArmResult {
   double iter_us_p99 = 0.0;
   double elapsed_s = 0.0;
   double bg_h2d_gbps = 0.0;
+  double bg_nic_gbps = 0.0;
+  std::vector<uint64_t> last_observed_rank_counts;
+  std::vector<WaveCheckResult> per_wave_checks;
 };
 
 __host__ __device__ static inline uint64_t expected_word(uint32_t seq, uint32_t rank,
@@ -197,6 +243,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
   const uint64_t* base = ptrs.ptrs[rank];
 
   uint32_t local_bad_word = UINT32_MAX;
+  uint32_t local_min_word = UINT32_MAX;
+  uint32_t local_max_word = 0u;
   uint64_t local_bad_exp = 0;
   uint64_t local_bad_obs = 0;
   uint32_t local_bad_count = 0;
@@ -209,6 +257,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
       local_bad_word = w;
+      local_min_word = w;
+      local_max_word = w;
       local_bad_exp = exp;
       local_bad_obs = obs;
     }
@@ -218,6 +268,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
       local_bad_word = w;
+      local_min_word = w;
+      local_max_word = w;
       local_bad_exp = exp;
       local_bad_obs = obs;
     }
@@ -230,6 +282,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
       local_bad_count += 1u;
+      if (w < local_min_word) local_min_word = w;
+      if (w > local_max_word) local_max_word = w;
       if (local_bad_word == UINT32_MAX) {
         local_bad_word = w;
         local_bad_exp = exp;
@@ -240,9 +294,13 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
 
   __shared__ uint32_t s_min_bad_tid;
   __shared__ uint32_t s_block_bad_words;
+  __shared__ uint32_t s_min_bad_word;
+  __shared__ uint32_t s_max_bad_word;
   if (tid == 0) {
     s_min_bad_tid = UINT32_MAX;
     s_block_bad_words = 0u;
+    s_min_bad_word = UINT32_MAX;
+    s_max_bad_word = 0u;
   }
   __syncthreads();
 
@@ -252,6 +310,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
       local_bad_count = 1u;
     }
     atomicMin(&s_min_bad_tid, tid);
+    atomicMin(&s_min_bad_word, local_min_word);
+    atomicMax(&s_max_bad_word, local_max_word);
   }
   if (local_bad_count != 0u) {
     atomicAdd(&s_block_bad_words, local_bad_count);
@@ -264,6 +324,8 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
       d_first_mismatch->rank = rank;
       d_first_mismatch->slot = slot;
       d_first_mismatch->word_idx = local_bad_word;
+      d_first_mismatch->min_word_idx = s_min_bad_word;
+      d_first_mismatch->max_word_idx = s_max_bad_word;
       d_first_mismatch->pad = 0u;
       d_first_mismatch->expected = local_bad_exp;
       d_first_mismatch->observed = local_bad_obs;
@@ -671,6 +733,157 @@ class BackgroundH2DFlood {
   cudaEvent_t events_[2] = {nullptr, nullptr};
   std::atomic<bool> stop_flag_{false};
   std::atomic<uint64_t> bytes_copied_{0};
+  std::thread worker_;
+  bool running_ = false;
+};
+
+// Concurrent mlx5 loopback RDMA_WRITE P2P flood streaming 1 MiB frames into a
+// dedicated GPU BAR1 scratch buffer on the same GPU to stress NIC->DF->GPU P2P
+// write paths alongside decode-size traffic.
+class BackgroundNicWriteFlood {
+ public:
+  BackgroundNicWriteFlood() = default;
+  ~BackgroundNicWriteFlood() { stop(); }
+
+  void start(ibv_context* ib_ctx, const ibv_port_attr& port_attr, const ibv_gid& local_gid,
+             const Config& cfg) {
+    if (running_) return;
+    device_ = cfg.device;
+    frame_bytes_ = cfg.bg_nic_bytes;
+    const size_t total_gpu_bytes = frame_bytes_ * kDepth;
+    gpu_ = alloc_gpu_dmabuf_backing(device_, total_gpu_bytes, cfg.alloc_mode);
+    check_cuda(cudaHostAlloc(&host_buf_, frame_bytes_, cudaHostAllocPortable),
+               "bg_nic cudaHostAlloc");
+    std::memset(host_buf_, 0xA5, frame_bytes_);
+
+    pd_ = ibv_alloc_pd(ib_ctx);
+    cq_ = ibv_create_cq(ib_ctx, 32, nullptr, nullptr, 0);
+    if (pd_ == nullptr || cq_ == nullptr) die("bg_nic pd/cq setup failed");
+
+    host_mr_ = ibv_reg_mr(pd_, host_buf_, frame_bytes_, IBV_ACCESS_LOCAL_WRITE);
+    if (host_mr_ == nullptr) die("bg_nic host MR reg failed");
+    gpu_mr_ = register_gpu_dmabuf_mr(
+        pd_, gpu_.aligned_ptr, gpu_.usable_bytes,
+        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_RELAXED_ORDERING);
+
+    ibv_qp_init_attr qp_attr = {};
+    qp_attr.send_cq = cq_;
+    qp_attr.recv_cq = cq_;
+    qp_attr.qp_type = IBV_QPT_RC;
+    qp_attr.cap.max_send_wr = 16;
+    qp_attr.cap.max_recv_wr = 4;
+    qp_attr.cap.max_send_sge = 1;
+    qp_attr.cap.max_recv_sge = 1;
+    req_qp_ = ibv_create_qp(pd_, &qp_attr);
+    rsp_qp_ = ibv_create_qp(pd_, &qp_attr);
+    if (req_qp_ == nullptr || rsp_qp_ == nullptr) die("bg_nic QP create failed");
+    modify_rc_qp_loopback(req_qp_, port_attr, cfg.port, rsp_qp_->qp_num, local_gid,
+                          static_cast<uint32_t>(cfg.gid_index));
+    modify_rc_qp_loopback(rsp_qp_, port_attr, cfg.port, req_qp_->qp_num, local_gid,
+                          static_cast<uint32_t>(cfg.gid_index));
+
+    stop_flag_.store(false, std::memory_order_relaxed);
+    bytes_written_.store(0, std::memory_order_relaxed);
+    running_ = true;
+    worker_ = std::thread([this]() { run_loop(); });
+  }
+
+  void reset_counter() { bytes_written_.store(0, std::memory_order_relaxed); }
+
+  uint64_t bytes_written() const { return bytes_written_.load(std::memory_order_relaxed); }
+
+  void stop() {
+    if (!running_) return;
+    stop_flag_.store(true, std::memory_order_release);
+    if (worker_.joinable()) worker_.join();
+    if (req_qp_ != nullptr) ibv_destroy_qp(req_qp_);
+    if (rsp_qp_ != nullptr) ibv_destroy_qp(rsp_qp_);
+    if (gpu_mr_ != nullptr) ibv_dereg_mr(gpu_mr_);
+    if (host_mr_ != nullptr) ibv_dereg_mr(host_mr_);
+    if (cq_ != nullptr) ibv_destroy_cq(cq_);
+    if (pd_ != nullptr) ibv_dealloc_pd(pd_);
+    cudaSetDevice(device_);
+    free_gpu_dmabuf_backing(gpu_);
+    if (host_buf_ != nullptr) cudaFreeHost(host_buf_);
+    req_qp_ = nullptr;
+    rsp_qp_ = nullptr;
+    gpu_mr_ = nullptr;
+    host_mr_ = nullptr;
+    cq_ = nullptr;
+    pd_ = nullptr;
+    host_buf_ = nullptr;
+    running_ = false;
+  }
+
+ private:
+  static constexpr uint32_t kDepth = 4;
+
+  void post_write(uint32_t slot) {
+    ibv_sge sge = {};
+    sge.addr = reinterpret_cast<uint64_t>(host_buf_);
+    sge.length = static_cast<uint32_t>(frame_bytes_);
+    sge.lkey = host_mr_->lkey;
+    ibv_send_wr wr = {};
+    wr.wr_id = slot;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr =
+        static_cast<uint64_t>(gpu_.aligned_ptr) + static_cast<uint64_t>(slot) * frame_bytes_;
+    wr.wr.rdma.rkey = gpu_mr_->rkey;
+    ibv_send_wr* bad = nullptr;
+    if (ibv_post_send(req_qp_, &wr, &bad) != 0) {
+      die(std::string("bg_nic ibv_post_send(RDMA_WRITE) failed: ") + std::strerror(errno));
+    }
+  }
+
+  void run_loop() {
+    uint32_t inflight = 0;
+    for (uint32_t s = 0; s < kDepth; ++s) {
+      post_write(s);
+      inflight += 1u;
+    }
+    auto last_progress = std::chrono::steady_clock::now();
+    uint32_t spins = 0;
+    while (inflight > 0u) {
+      ibv_wc wcs[kDepth];
+      const int n = ibv_poll_cq(cq_, static_cast<int>(kDepth), wcs);
+      if (n < 0) die("bg_nic ibv_poll_cq failed");
+      if (n > 0) {
+        last_progress = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+          if (wcs[i].status != IBV_WC_SUCCESS) {
+            die(std::string("bg_nic WC error: ") + ibv_wc_status_str(wcs[i].status));
+          }
+          inflight -= 1u;
+          bytes_written_.fetch_add(frame_bytes_, std::memory_order_relaxed);
+          if (!stop_flag_.load(std::memory_order_relaxed)) {
+            const uint32_t slot = static_cast<uint32_t>(wcs[i].wr_id % kDepth);
+            post_write(slot);
+            inflight += 1u;
+          }
+        }
+      } else if ((++spins & 0xFFFu) == 0u) {
+        if (std::chrono::steady_clock::now() - last_progress > std::chrono::seconds(10)) {
+          die("bg_nic timed out waiting for RDMA_WRITE completions");
+        }
+      }
+    }
+  }
+
+  int device_ = 0;
+  size_t frame_bytes_ = 0;
+  GpuBuffer gpu_;
+  void* host_buf_ = nullptr;
+  ibv_pd* pd_ = nullptr;
+  ibv_cq* cq_ = nullptr;
+  ibv_mr* host_mr_ = nullptr;
+  ibv_mr* gpu_mr_ = nullptr;
+  ibv_qp* req_qp_ = nullptr;
+  ibv_qp* rsp_qp_ = nullptr;
+  std::atomic<bool> stop_flag_{false};
+  std::atomic<uint64_t> bytes_written_{0};
   std::thread worker_;
   bool running_ = false;
 };
@@ -1220,16 +1433,35 @@ void drain_tx_cq(ibv_cq* tx_cq, int expected_count, const char* context_label) {
   }
 }
 
+enum class LoopMode {
+  Normal,
+  PositiveControl,
+  EarlyPublish,
+};
+
 ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& arm,
-                           const DeviceAttrs& attrs, uint64_t total_iters,
-                           bool positive_control_mode, BackgroundH2DFlood* bg_flood) {
+                           const DeviceAttrs& attrs, uint64_t total_iters, LoopMode mode,
+                           BackgroundH2DFlood* bg_flood, BackgroundNicWriteFlood* bg_nic) {
   reset_arm_device_state(r, cfg);
 
+  const bool positive_control_mode = (mode == LoopMode::PositiveControl);
+  const bool early_publish_mode = (mode == LoopMode::EarlyPublish);
+
   ArmResult out;
-  out.name = positive_control_mode ? "positive_control" : arm.name;
+  if (positive_control_mode) {
+    out.name = "positive_control";
+  } else if (early_publish_mode) {
+    out.name = "early_publish_control";
+  } else {
+    out.name = arm.name;
+  }
   out.relaxed_ordering = arm.relaxed_ordering;
   out.do_flush = arm.do_flush;
   out.iters_requested = total_iters;
+  out.last_observed_rank_counts.assign(cfg.ranks, 0ull);
+  if (positive_control_mode) {
+    out.per_wave_checks.reserve(static_cast<size_t>(total_iters));
+  }
 
   const uint32_t ranks = cfg.ranks;
   const uint32_t slots = cfg.slots;
@@ -1241,7 +1473,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
   std::vector<double> publish_us_samples;
   std::vector<double> iter_us_samples;
   const size_t reserve_n = static_cast<size_t>(std::min<uint64_t>(total_iters, kLatencySampleCap + 16));
-  if (arm.do_flush && !positive_control_mode) flush_us_samples.reserve(reserve_n);
+  if (arm.do_flush && mode == LoopMode::Normal) flush_us_samples.reserve(reserve_n);
   publish_us_samples.reserve(reserve_n);
   iter_us_samples.reserve(reserve_n);
 
@@ -1254,6 +1486,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
   std::vector<uint8_t> rx_done(ranks, 0);
 
   if (bg_flood != nullptr) bg_flood->reset_counter();
+  if (bg_nic != nullptr) bg_nic->reset_counter();
   const auto arm_start = std::chrono::steady_clock::now();
 
   uint64_t iter = 0;
@@ -1280,7 +1513,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
           die(out.name + ": timed out waiting for GPU consumed word at seq=" + std::to_string(seq));
         }
       }
-      if (!positive_control_mode && cfg.stop_on_mismatch &&
+      if (mode == LoopMode::Normal && cfg.stop_on_mismatch &&
           host_mismatch_flag->load(std::memory_order_acquire) != 0u) {
         break;
       }
@@ -1363,11 +1596,16 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
       }
     }
 
-    // 6) Post TX SENDs in rotated rank order so every rank takes turns arriving last.
-    const uint32_t start_rank = static_cast<uint32_t>(iter % ranks);
+    // 6) Post TX SENDs in rotated rank order; when --delay-last-rank-us > 0, vary the
+    //    delayed rank across all 0..ranks via (iter / delay_every) % ranks.
     const bool apply_delay =
-        (!positive_control_mode && cfg.delay_last_rank_us > 0 && cfg.delay_every > 0 &&
+        (mode == LoopMode::Normal && cfg.delay_last_rank_us > 0 && cfg.delay_every > 0 &&
          (iter % cfg.delay_every) == 0ull);
+    uint32_t start_rank = static_cast<uint32_t>(iter % ranks);
+    if (apply_delay) {
+      const uint32_t delayed_rank = static_cast<uint32_t>((iter / cfg.delay_every) % ranks);
+      start_rank = (delayed_rank + 1u) % ranks;
+    }
     for (uint32_t k = 0; k < ranks; ++k) {
       if (apply_delay && k == ranks - 1u) {
         const auto until =
@@ -1395,15 +1633,26 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
     }
     tx_outstanding[parity] = static_cast<int>(ranks);
 
+    // Early-publish timing control: release Counter::Landed IMMEDIATELY after posting
+    // TX sends, BEFORE polling RX CQs, to prove the GPU consumer behind cuStreamWaitValue32
+    // races fast enough to observe real in-flight DMA stale reads.
+    if (early_publish_mode) {
+      host_landed->store(seq, std::memory_order_release);
+    }
+
     // 7) Poll ONLY the N independent RX CQs (never wait for TX CQEs before publishing Landed).
+    //    Rotate CQ scan starting index by (iter % ranks) so ready CQs do not always bias
+    //    last_observed_rank toward ranks - 1.
     std::fill(rx_done.begin(), rx_done.end(), static_cast<uint8_t>(0));
     uint32_t rx_completed = 0;
-    uint32_t last_arrived_rank = 0;
+    const uint32_t poll_start = static_cast<uint32_t>(iter % ranks);
+    uint32_t last_observed_rank = poll_start;
     const auto rx_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     uint32_t rx_spins = 0;
     while (rx_completed < ranks) {
       bool progressed = false;
-      for (uint32_t rank = 0; rank < ranks; ++rank) {
+      for (uint32_t k = 0; k < ranks; ++k) {
+        const uint32_t rank = (poll_start + k) % ranks;
         if (rx_done[rank]) continue;
         ibv_wc wc = {};
         const int n = ibv_poll_cq(r.rx_cq[rank], 1, &wc);
@@ -1425,7 +1674,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
           }
           rx_done[rank] = 1;
           rx_completed += 1;
-          last_arrived_rank = rank;
+          last_observed_rank = rank;
           progressed = true;
         }
       }
@@ -1435,16 +1684,17 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
         }
       }
     }
+    out.last_observed_rank_counts[last_observed_rank] += 1ull;
 
     const auto rx_done_t = std::chrono::steady_clock::now();
 
     // 8) Optional 4-byte strict RO=0 loopback BAR1 RDMA_READ flush.
-    if (arm.do_flush && !positive_control_mode) {
+    if (arm.do_flush && mode == LoopMode::Normal) {
       const auto flush_t0 = rx_done_t;
       if (cfg.flush_mode == "single") {
-        // Target the tail 4 bytes of the actual last-arriving rank's live GPU BAR1 slice.
+        // Exploratory single-flush mode: target the tail 4 bytes of last_observed_rank's slice.
         const uint64_t target_addr =
-            static_cast<uint64_t>(r.rank_gpu_base[last_arrived_rank]) +
+            static_cast<uint64_t>(r.rank_gpu_base[last_observed_rank]) +
             static_cast<uint64_t>(slot) * cfg.payload_bytes +
             static_cast<uint64_t>(cfg.payload_bytes - 4u);
         ibv_sge sge = {};
@@ -1480,7 +1730,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
           }
         }
       } else {
-        // Endpoint-local flush: post 1 4B RDMA_READ per rank on its own PD/MR/QP, then poll all.
+        // Endpoint-local flush (default): post 1 4B RDMA_READ per rank on its own PD/MR/QP, then poll all.
         for (uint32_t rank = 0; rank < ranks; ++rank) {
           const uint64_t target_addr =
               static_cast<uint64_t>(r.rank_gpu_base[rank]) +
@@ -1511,7 +1761,8 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
         uint32_t f_spins = 0;
         while (f_completed < ranks) {
           bool prog = false;
-          for (uint32_t rank = 0; rank < ranks; ++rank) {
+          for (uint32_t k = 0; k < ranks; ++k) {
+            const uint32_t rank = (poll_start + k) % ranks;
             if (f_done[rank]) continue;
             ibv_wc wc = {};
             const int n = ibv_poll_cq(r.rx_flush_cq[rank], 1, &wc);
@@ -1539,13 +1790,45 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
     }
 
     // 9) Immediately publish Counter::Landed = seq (releasing prequeued cuStreamWaitValue32!).
-    host_landed->store(seq, std::memory_order_release);
+    if (!early_publish_mode) {
+      host_landed->store(seq, std::memory_order_release);
+    }
     if (sample_this) {
       const auto pub_t = std::chrono::steady_clock::now();
       publish_us_samples.push_back(
           std::chrono::duration<double, std::micro>(pub_t - rx_done_t).count());
       iter_us_samples.push_back(
           std::chrono::duration<double, std::micro>(pub_t - iter_t0).count());
+    }
+
+    // Per-wave exact readout during the 16-wave data-injection positive control.
+    if (positive_control_mode) {
+      check_cuda(cudaStreamSynchronize(r.verify_stream), "positive control wave sync");
+      WaveCheckResult wres;
+      wres.seq = seq;
+      unsigned long long w_words = 0ull;
+      check_cuda(cudaMemcpy(&wres.error_count, r.d_error_count, sizeof(wres.error_count),
+                            cudaMemcpyDeviceToHost),
+                 "positive control read d_error_count");
+      check_cuda(cudaMemcpy(&w_words, r.d_error_words, sizeof(w_words), cudaMemcpyDeviceToHost),
+                 "positive control read d_error_words");
+      check_cuda(cudaMemcpy(&wres.first_mismatch, r.d_first_mismatch, sizeof(wres.first_mismatch),
+                            cudaMemcpyDeviceToHost),
+                 "positive control read d_first_mismatch");
+      wres.error_words = static_cast<uint64_t>(w_words);
+      out.per_wave_checks.push_back(wres);
+
+      // Reset per-wave error state while leaving d_seq intact for the next wave.
+      const uint32_t zero_u32 = 0u;
+      const unsigned long long zero_ull = 0ull;
+      MismatchInfo zero_mm = {};
+      check_cuda(cudaMemcpy(r.d_error_count, &zero_u32, sizeof(zero_u32), cudaMemcpyHostToDevice),
+                 "positive control reset d_error_count");
+      check_cuda(cudaMemcpy(r.d_error_words, &zero_ull, sizeof(zero_ull), cudaMemcpyHostToDevice),
+                 "positive control reset d_error_words");
+      check_cuda(cudaMemcpy(r.d_first_mismatch, &zero_mm, sizeof(zero_mm), cudaMemcpyHostToDevice),
+                 "positive control reset d_first_mismatch");
+      host_mismatch_flag->store(0u, std::memory_order_release);
     }
   }
 
@@ -1560,24 +1843,50 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
   const double elapsed_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - arm_start).count();
 
-  uint32_t error_count = 0;
-  unsigned long long error_words = 0;
-  MismatchInfo first_mm = {};
-  check_cuda(cudaMemcpy(&error_count, r.d_error_count, sizeof(error_count), cudaMemcpyDeviceToHost),
-             "read d_error_count");
-  check_cuda(cudaMemcpy(&error_words, r.d_error_words, sizeof(error_words), cudaMemcpyDeviceToHost),
-             "read d_error_words");
-  check_cuda(cudaMemcpy(&first_mm, r.d_first_mismatch, sizeof(first_mm), cudaMemcpyDeviceToHost),
-             "read d_first_mismatch");
-
   out.iters_completed = iter;
-  out.mismatches = error_count;
-  out.mismatched_words = error_words;
-  out.has_first_mismatch = (first_mm.recorded != 0u);
-  out.first_mismatch = first_mm;
   out.elapsed_s = elapsed_s;
+  if (positive_control_mode) {
+    uint64_t total_err = 0;
+    uint64_t total_words = 0;
+    for (const WaveCheckResult& w : out.per_wave_checks) {
+      total_err += w.error_count;
+      total_words += w.error_words;
+      if (!out.has_first_mismatch && w.first_mismatch.recorded != 0u) {
+        out.has_first_mismatch = true;
+        out.first_mismatch = w.first_mismatch;
+      }
+    }
+    out.mismatches = total_err;
+    out.mismatched_words = total_words;
+  } else {
+    uint32_t error_count = 0;
+    unsigned long long error_words = 0;
+    MismatchInfo first_mm = {};
+    check_cuda(cudaMemcpy(&error_count, r.d_error_count, sizeof(error_count), cudaMemcpyDeviceToHost),
+               "read d_error_count");
+    check_cuda(cudaMemcpy(&error_words, r.d_error_words, sizeof(error_words), cudaMemcpyDeviceToHost),
+               "read d_error_words");
+    check_cuda(cudaMemcpy(&first_mm, r.d_first_mismatch, sizeof(first_mm), cudaMemcpyDeviceToHost),
+               "read d_first_mismatch");
+    out.mismatches = error_count;
+    out.mismatched_words = error_words;
+    out.has_first_mismatch = (first_mm.recorded != 0u);
+    out.first_mismatch = first_mm;
+  }
+
+  if (out.mismatches > 0ull) {
+    out.verdict = "mismatch_reproduced";
+  } else if (out.iters_completed < out.iters_requested) {
+    out.verdict = "incomplete";
+  } else {
+    out.verdict = "clean";
+  }
+
   if (bg_flood != nullptr && elapsed_s > 0.0) {
     out.bg_h2d_gbps = static_cast<double>(bg_flood->bytes_copied()) / elapsed_s / 1e9;
+  }
+  if (bg_nic != nullptr && elapsed_s > 0.0) {
+    out.bg_nic_gbps = static_cast<double>(bg_nic->bytes_written()) / elapsed_s / 1e9;
   }
 
   if (!flush_us_samples.empty()) {
@@ -1637,32 +1946,44 @@ void print_usage(const char* argv0) {
       "Phase 1 cross-Root-Complex GPUDirect RDMA dma-buf visibility & latency probe (Item #390).\n"
       "\n"
       "Options:\n"
-      "  --device <int>            CUDA device ordinal (default: 0)\n"
-      "  --ib-dev <name>           Infiniband/RoCE device name (default: mlx5_0)\n"
-      "  --port <int>              RDMA port number (default: 1)\n"
-      "  --gid-index <int>         RoCE GID index, or -1 to auto-detect RoCE v2 (default: -1)\n"
-      "  --ranks <int>             Independent loopback RC QP pairs (1..32, default: 8)\n"
-      "  --slots <int>             Rotating GPU BAR1 landing slots (1..16, default: 4)\n"
-      "  --header-bytes <bytes>    Host DRAM header SGE size (32..4096, default: 96)\n"
-      "  --payload-bytes <bytes>   GPU BAR1 payload SGE size (mult of 128, >=256, default: 12288)\n"
-      "  --iterations <N>          Iterations per arm (default: 1000000)\n"
-      "  --arms <csv>              Comma list of ro_noflush,noro_noflush,ro_flush,noro_flush|all\n"
-      "  --flush-mode <mode>       single (1/wave) or per-rank (1/endpoint) (default: single)\n"
-      "  --alloc-mode <mode>       cudamalloc (matches production) or vmm (cuMemCreate)\n"
-      "  --positive-control        Run mandatory stale-read positive control first (default)\n"
-      "  --no-positive-control     Skip positive control (not recommended)\n"
-      "  --only-positive-control   Run positive control only and exit\n"
-      "  --bg-h2d                  Enable concurrent pinned H2D PCIe/DF saturation thread\n"
-      "  --no-bg-h2d               Disable concurrent H2D saturation (default)\n"
-      "  --bg-h2d-bytes <bytes>    Background H2D transfer size (default: 33554432 = 32 MiB)\n"
-      "  --bw-bytes <bytes>        Bandwidth probe payload size, 0 to skip (default: 67108864)\n"
-      "  --bw-iters <N>            Timed rounds for RO=1 vs RO=0 BW probe (default: 8)\n"
-      "  --delay-last-rank-us <N>  Busy-spin stagger before last rank on periodic waves (default: 0)\n"
-      "  --delay-every <N>         Period in iterations for --delay-last-rank-us (default: 64)\n"
-      "  --stop-on-mismatch        Stop an arm promptly after first detected mismatch\n"
-      "  --json                    Emit structured JSON only to stdout\n"
-      "  --json-out <path>         Also write structured JSON report to <path>\n"
-      "  --help, -h                Show this help and exit (does not touch CUDA or RDMA)\n",
+      "  --device <int>              CUDA device ordinal (default: 0)\n"
+      "  --ib-dev <name>             Infiniband/RoCE device name (default: mlx5_0)\n"
+      "  --port <int>                RDMA port number (default: 1)\n"
+      "  --gid-index <int>           RoCE GID index, or -1 to auto-detect RoCE v2 (default: -1)\n"
+      "  --ranks <int>               Independent loopback RC QP pairs (1..32, default: 8)\n"
+      "  --slots <int>               Rotating GPU BAR1 landing slots (1..16, default: 4)\n"
+      "  --header-bytes <bytes>      Host DRAM header SGE size (32..4096, default: 96)\n"
+      "  --payload-bytes <bytes>     GPU BAR1 payload SGE size (mult of 128, >=256, default: 12288)\n"
+      "  --iterations <N>            Iterations per arm (default: 1000000)\n"
+      "  --early-publish-iters <N>   Waves for mandatory early-publish timing control (default: 64)\n"
+      "  --arms <csv>                Comma list of ro_noflush,noro_noflush,ro_flush,noro_flush|all\n"
+      "  --flush-mode <mode>         per-rank (1/endpoint, default) or single (1/wave, exploratory)\n"
+      "  --alloc-mode <mode>         cudamalloc (matches production) or vmm (cuMemCreate)\n"
+      "  --positive-control          Run mandatory data-injection + early-publish controls (default)\n"
+      "  --no-positive-control       Skip positive controls (not recommended)\n"
+      "  --only-positive-control     Run data-injection + early-publish controls only and exit\n"
+      "  --bg-h2d                    Enable concurrent pinned H2D PCIe/DF saturation thread\n"
+      "  --no-bg-h2d                 Disable concurrent H2D saturation (default)\n"
+      "  --bg-h2d-bytes <bytes>      Background H2D transfer size (default: 33554432 = 32 MiB)\n"
+      "  --bg-nic                    Enable concurrent mlx5 loopback RDMA_WRITE P2P BAR1 flood\n"
+      "  --no-bg-nic                 Disable concurrent NIC P2P write flood (default)\n"
+      "  --bg-nic-bytes <bytes>      Background NIC RDMA_WRITE frame size (default: 1048576 = 1 MiB)\n"
+      "  --bw-bytes <bytes>          Bandwidth probe payload size, 0 to skip (default: 67108864)\n"
+      "  --bw-iters <N>              Timed rounds for RO=1 vs RO=0 BW probe (default: 8)\n"
+      "  --delay-last-rank-us <N>    Busy-spin stagger before rotating delayed rank (default: 0)\n"
+      "  --delay-every <N>           Period in iterations for --delay-last-rank-us (default: 64)\n"
+      "  --stop-on-mismatch          Stop an arm promptly after first detected mismatch\n"
+      "  --fail-on-mismatch          Exit with code 3 if any arm reproduces a mismatch (default: off)\n"
+      "  --no-fail-on-mismatch       Keep exit code 0 for diagnostic capture on arm mismatch (default)\n"
+      "  --json                      Emit structured JSON only to stdout\n"
+      "  --json-out <path>           Also write structured JSON report to <path>\n"
+      "  --help, -h                  Show this help and exit (does not touch CUDA or RDMA)\n"
+      "\n"
+      "Exit codes:\n"
+      "  0  Completed cleanly (controls passed; and if --fail-on-mismatch, all arms clean)\n"
+      "  1  CLI, CUDA, RDMA, or timeout error\n"
+      "  2  Mandatory positive control or early-publish timing control failed\n"
+      "  3  --fail-on-mismatch set and >= 1 measurement arm reproduced a mismatch\n",
       argv0);
 }
 
@@ -1695,6 +2016,8 @@ Config parse_args(int argc, char** argv) {
       cfg.payload_bytes = std::stoull(require_val(i, "--payload-bytes"));
     } else if (arg == "--iterations") {
       cfg.iterations = std::stoull(require_val(i, "--iterations"));
+    } else if (arg == "--early-publish-iters") {
+      cfg.early_publish_iters = std::stoull(require_val(i, "--early-publish-iters"));
     } else if (arg == "--arms") {
       cfg.arms_csv = require_val(i, "--arms");
     } else if (arg == "--flush-mode") {
@@ -1714,6 +2037,12 @@ Config parse_args(int argc, char** argv) {
       cfg.bg_h2d = false;
     } else if (arg == "--bg-h2d-bytes") {
       cfg.bg_h2d_bytes = std::stoull(require_val(i, "--bg-h2d-bytes"));
+    } else if (arg == "--bg-nic") {
+      cfg.bg_nic = true;
+    } else if (arg == "--no-bg-nic") {
+      cfg.bg_nic = false;
+    } else if (arg == "--bg-nic-bytes") {
+      cfg.bg_nic_bytes = std::stoull(require_val(i, "--bg-nic-bytes"));
     } else if (arg == "--bw-bytes") {
       cfg.bw_bytes = std::stoull(require_val(i, "--bw-bytes"));
     } else if (arg == "--bw-iters") {
@@ -1724,6 +2053,10 @@ Config parse_args(int argc, char** argv) {
       cfg.delay_every = static_cast<uint32_t>(std::stoul(require_val(i, "--delay-every")));
     } else if (arg == "--stop-on-mismatch") {
       cfg.stop_on_mismatch = true;
+    } else if (arg == "--fail-on-mismatch") {
+      cfg.fail_on_mismatch = true;
+    } else if (arg == "--no-fail-on-mismatch") {
+      cfg.fail_on_mismatch = false;
     } else if (arg == "--json") {
       cfg.json_stdout = true;
     } else if (arg == "--json-out") {
@@ -1746,8 +2079,17 @@ Config parse_args(int argc, char** argv) {
   if (cfg.iterations == 0 || cfg.iterations >= (1ull << 30)) {
     die("--iterations must be 1..1073741823 (32-bit cyclic stream wait bound)");
   }
+  if (cfg.early_publish_iters == 0 || cfg.early_publish_iters > 100000ull) {
+    die("--early-publish-iters must be 1..100000");
+  }
+  if (cfg.bg_h2d_bytes < 4096 || cfg.bg_h2d_bytes > 1024ull * 1024ull * 1024ull) {
+    die("--bg-h2d-bytes must be 4096..1073741824");
+  }
+  if (cfg.bg_nic_bytes < 4096 || cfg.bg_nic_bytes > 64ull * 1024ull * 1024ull) {
+    die("--bg-nic-bytes must be 4096..67108864");
+  }
   if (cfg.flush_mode != "single" && cfg.flush_mode != "per-rank") {
-    die("--flush-mode must be 'single' or 'per-rank'");
+    die("--flush-mode must be 'per-rank' or 'single'");
   }
   if (cfg.alloc_mode != "cudamalloc" && cfg.alloc_mode != "vmm") {
     die("--alloc-mode must be 'cudamalloc' or 'vmm'");
@@ -1785,8 +2127,29 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
                               const PciRoStatus& nic_pci, const PciRoStatus& gpu_pci,
                               const std::string& hca_type, const std::string& fw_ver,
                               const std::string& gid_str, bool same_rc,
-                              const BandwidthResult& bw, bool pos_ran, bool pos_pass,
-                              const ArmResult& pos_res, const std::vector<ArmResult>& arms) {
+                              const BandwidthResult& bw, const PositiveControlSummary& pos,
+                              const std::vector<ArmResult>& arms) {
+  uint64_t total_completed_iterations = 0;
+  bool all_arms_completed = true;
+  bool any_arm_mismatch = false;
+  for (const ArmResult& a : arms) {
+    total_completed_iterations += a.iters_completed;
+    if (a.iters_completed < a.iters_requested) all_arms_completed = false;
+    if (a.mismatches > 0ull) any_arm_mismatch = true;
+  }
+  std::string overall_verdict;
+  if (pos.ran && !pos.pass) {
+    overall_verdict = "control_failed";
+  } else if (arms.empty()) {
+    overall_verdict = "controls_only_pass";
+  } else if (any_arm_mismatch) {
+    overall_verdict = "mismatch_reproduced";
+  } else if (!all_arms_completed) {
+    overall_verdict = "incomplete";
+  } else {
+    overall_verdict = "all_arms_clean";
+  }
+
   std::ostringstream os;
   os << std::fixed << std::setprecision(3);
   os << "{\n";
@@ -1801,12 +2164,17 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
      << "    \"header_bytes\": " << cfg.header_bytes << ",\n"
      << "    \"payload_bytes\": " << cfg.payload_bytes << ",\n"
      << "    \"iterations\": " << cfg.iterations << ",\n"
+     << "    \"early_publish_iters\": " << cfg.early_publish_iters << ",\n"
      << "    \"flush_mode\": \"" << json_escape(cfg.flush_mode) << "\",\n"
      << "    \"alloc_mode\": \"" << json_escape(cfg.alloc_mode) << "\",\n"
      << "    \"bg_h2d\": " << (cfg.bg_h2d ? "true" : "false") << ",\n"
      << "    \"bg_h2d_bytes\": " << cfg.bg_h2d_bytes << ",\n"
+     << "    \"bg_nic\": " << (cfg.bg_nic ? "true" : "false") << ",\n"
+     << "    \"bg_nic_bytes\": " << cfg.bg_nic_bytes << ",\n"
      << "    \"delay_last_rank_us\": " << cfg.delay_last_rank_us << ",\n"
-     << "    \"stop_on_mismatch\": " << (cfg.stop_on_mismatch ? "true" : "false") << "\n"
+     << "    \"delay_every\": " << cfg.delay_every << ",\n"
+     << "    \"stop_on_mismatch\": " << (cfg.stop_on_mismatch ? "true" : "false") << ",\n"
+     << "    \"fail_on_mismatch\": " << (cfg.fail_on_mismatch ? "true" : "false") << "\n"
      << "  },\n";
 
   os << "  \"topology_and_attrs\": {\n"
@@ -1844,17 +2212,45 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
      << "  },\n";
 
   os << "  \"positive_control\": {\n"
-     << "    \"ran\": " << (pos_ran ? "true" : "false") << ",\n"
-     << "    \"pass\": " << (pos_pass ? "true" : "false") << ",\n"
-     << "    \"mismatches\": " << pos_res.mismatches << ",\n"
-     << "    \"mismatched_words\": " << pos_res.mismatched_words << "\n"
+     << "    \"ran\": " << (pos.ran ? "true" : "false") << ",\n"
+     << "    \"pass\": " << (pos.pass ? "true" : "false") << ",\n"
+     << "    \"clean_waves_ok\": " << (pos.clean_waves_ok ? "true" : "false") << ",\n"
+     << "    \"skipped_write_ok\": " << (pos.skipped_write_ok ? "true" : "false") << ",\n"
+     << "    \"stale_tail_ok\": " << (pos.stale_tail_ok ? "true" : "false") << ",\n"
+     << "    \"early_publish_ok\": " << (pos.early_publish_ok ? "true" : "false") << ",\n"
+     << "    \"mismatches\": " << pos.mismatches << ",\n"
+     << "    \"mismatched_words\": " << pos.mismatched_words << ",\n"
+     << "    \"early_publish_iters\": " << pos.early_publish_iters << ",\n"
+     << "    \"early_publish_mismatches\": " << pos.early_publish_mismatches << ",\n"
+     << "    \"early_publish_mismatched_words\": " << pos.early_publish_mismatched_words << ",\n"
+     << "    \"wave9\": {\n"
+     << "      \"error_count\": " << pos.wave9.error_count << ",\n"
+     << "      \"error_words\": " << pos.wave9.error_words << ",\n"
+     << "      \"rank\": " << pos.wave9.first_mismatch.rank << ",\n"
+     << "      \"slot\": " << pos.wave9.first_mismatch.slot << ",\n"
+     << "      \"min_word_idx\": " << pos.wave9.first_mismatch.min_word_idx << ",\n"
+     << "      \"max_word_idx\": " << pos.wave9.first_mismatch.max_word_idx << "\n"
+     << "    },\n"
+     << "    \"wave10\": {\n"
+     << "      \"error_count\": " << pos.wave10.error_count << ",\n"
+     << "      \"error_words\": " << pos.wave10.error_words << ",\n"
+     << "      \"rank\": " << pos.wave10.first_mismatch.rank << ",\n"
+     << "      \"slot\": " << pos.wave10.first_mismatch.slot << ",\n"
+     << "      \"word_idx\": " << pos.wave10.first_mismatch.word_idx << "\n"
+     << "    }\n"
      << "  },\n";
+
+  os << "  \"completed_iterations\": " << total_completed_iterations << ",\n"
+     << "  \"all_arms_completed\": " << (all_arms_completed ? "true" : "false") << ",\n"
+     << "  \"any_arm_mismatch\": " << (any_arm_mismatch ? "true" : "false") << ",\n"
+     << "  \"overall_verdict\": \"" << json_escape(overall_verdict) << "\",\n";
 
   os << "  \"arms\": [\n";
   for (size_t i = 0; i < arms.size(); ++i) {
     const ArmResult& a = arms[i];
     os << "    {\n"
        << "      \"name\": \"" << json_escape(a.name) << "\",\n"
+       << "      \"verdict\": \"" << json_escape(a.verdict) << "\",\n"
        << "      \"relaxed_ordering\": " << (a.relaxed_ordering ? "true" : "false") << ",\n"
        << "      \"do_flush\": " << (a.do_flush ? "true" : "false") << ",\n"
        << "      \"iters_requested\": " << a.iters_requested << ",\n"
@@ -1869,13 +2265,22 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
        << "      \"iter_us_p50\": " << a.iter_us_p50 << ",\n"
        << "      \"iter_us_p99\": " << a.iter_us_p99 << ",\n"
        << "      \"elapsed_s\": " << a.elapsed_s << ",\n"
-       << "      \"bg_h2d_gbps\": " << a.bg_h2d_gbps;
+       << "      \"bg_h2d_gbps\": " << a.bg_h2d_gbps << ",\n"
+       << "      \"bg_nic_gbps\": " << a.bg_nic_gbps << ",\n"
+       << "      \"last_observed_rank_counts\": [";
+    for (size_t r = 0; r < a.last_observed_rank_counts.size(); ++r) {
+      if (r > 0) os << ", ";
+      os << a.last_observed_rank_counts[r];
+    }
+    os << "]";
     if (a.has_first_mismatch) {
       os << ",\n      \"first_mismatch\": {\n"
          << "        \"seq\": " << a.first_mismatch.seq << ",\n"
          << "        \"rank\": " << a.first_mismatch.rank << ",\n"
          << "        \"slot\": " << a.first_mismatch.slot << ",\n"
          << "        \"word_idx\": " << a.first_mismatch.word_idx << ",\n"
+         << "        \"min_word_idx\": " << a.first_mismatch.min_word_idx << ",\n"
+         << "        \"max_word_idx\": " << a.first_mismatch.max_word_idx << ",\n"
          << "        \"expected\": \"" << hex_u64(a.first_mismatch.expected) << "\",\n"
          << "        \"observed\": \"" << hex_u64(a.first_mismatch.observed) << "\"\n"
          << "      }\n";
@@ -1894,6 +2299,9 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
 int main(int argc, char** argv) {
   Config cfg = parse_args(argc, argv);
   const std::vector<ArmSpec> arm_specs = parse_arms(cfg.arms_csv);
+  if (!cfg.only_positive_control && arm_specs.empty()) {
+    die("--arms produced an empty arm list");
+  }
 
   // Initialize CUDA driver + runtime context on requested device.
   check_cu(cuInit(0), "cuInit");
@@ -1988,66 +2396,171 @@ int main(int argc, char** argv) {
     bw = run_bandwidth_probe(ib_ctx, port_attr, local_gid, cfg);
   }
 
-  // 2) Mandatory positive control (runs BEFORE any stress arm).
-  bool pos_pass = true;
-  ArmResult pos_res;
+  // 2) Mandatory controls (run BEFORE any measurement arm; exit 2 on failure).
+  PositiveControlSummary pos_summary;
+  std::vector<ArmResult> arm_results;
+  auto write_json_if_requested = [&](const std::string& json_report) {
+    if (!cfg.json_out_path.empty()) {
+      std::ofstream out_f(cfg.json_out_path);
+      if (!out_f.is_open()) die("Failed to open --json-out path: " + cfg.json_out_path);
+      out_f << json_report;
+    }
+  };
+
+  BackgroundH2DFlood bg_flood;
+  BackgroundNicWriteFlood bg_nic;
+
   if (cfg.run_positive_control) {
+    pos_summary.ran = true;
+
+    // 2a) 16-wave data-injection positive control with exact per-wave assertions.
     ArmSpec pos_spec = {"positive_control", true, false};
     ArmResources pos_r = build_arm_resources(ib_ctx, port_attr, local_gid, cfg, pos_spec);
-    pos_res = execute_arm_loop(pos_r, cfg, pos_spec, attrs, 16ull, true, nullptr);
+    ArmResult pos_res = execute_arm_loop(pos_r, cfg, pos_spec, attrs, 16ull,
+                                         LoopMode::PositiveControl, nullptr, nullptr);
     pos_r.destroy();
 
     const uint32_t payload_words = static_cast<uint32_t>(cfg.payload_bytes / sizeof(uint64_t));
     const uint32_t last_word = payload_words - 1u;
-    pos_pass = (pos_res.mismatches == 2ull &&
-                pos_res.mismatched_words == static_cast<uint64_t>(payload_words) + 1ull &&
-                pos_res.has_first_mismatch &&
-                pos_res.first_mismatch.seq == 9u &&
-                pos_res.first_mismatch.rank == cfg.ranks - 1u &&
-                pos_res.first_mismatch.word_idx == last_word);
-    if (!pos_pass) {
+    const uint32_t injected_rank = cfg.ranks - 1u;
+
+    pos_summary.mismatches = pos_res.mismatches;
+    pos_summary.mismatched_words = pos_res.mismatched_words;
+
+    bool clean_ok = (pos_res.per_wave_checks.size() == 16u);
+    for (uint32_t w = 0; w < pos_res.per_wave_checks.size() && clean_ok; ++w) {
+      const WaveCheckResult& wr = pos_res.per_wave_checks[w];
+      if (wr.seq == 9u || wr.seq == 10u) continue;
+      if (wr.error_count != 0u || wr.error_words != 0ull || wr.first_mismatch.recorded != 0u) {
+        clean_ok = false;
+        pos_summary.first_bad_clean_seq = wr.seq;
+      }
+    }
+    pos_summary.clean_waves_ok = clean_ok;
+
+    if (pos_res.per_wave_checks.size() >= 10u) {
+      pos_summary.wave9 = pos_res.per_wave_checks[8];
+      pos_summary.wave10 = pos_res.per_wave_checks[9];
+    }
+
+    const WaveCheckResult& w9 = pos_summary.wave9;
+    pos_summary.skipped_write_ok =
+        (w9.seq == 9u && w9.error_count == 1u &&
+         w9.error_words == static_cast<uint64_t>(payload_words) &&
+         w9.first_mismatch.recorded != 0u && w9.first_mismatch.seq == 9u &&
+         w9.first_mismatch.rank == injected_rank &&
+         w9.first_mismatch.slot == (8u % cfg.slots) &&
+         w9.first_mismatch.min_word_idx == 0u &&
+         w9.first_mismatch.max_word_idx == last_word);
+
+    const WaveCheckResult& w10 = pos_summary.wave10;
+    pos_summary.stale_tail_ok =
+        (w10.seq == 10u && w10.error_count == 1u && w10.error_words == 1ull &&
+         w10.first_mismatch.recorded != 0u && w10.first_mismatch.seq == 10u &&
+         w10.first_mismatch.rank == injected_rank &&
+         w10.first_mismatch.slot == (9u % cfg.slots) &&
+         w10.first_mismatch.word_idx == last_word &&
+         w10.first_mismatch.min_word_idx == last_word &&
+         w10.first_mismatch.max_word_idx == last_word &&
+         w10.first_mismatch.expected == expected_word(10u, injected_rank, last_word) &&
+         w10.first_mismatch.observed == expected_word(9u, injected_rank, last_word));
+
+    if (!(pos_summary.clean_waves_ok && pos_summary.skipped_write_ok && pos_summary.stale_tail_ok)) {
+      pos_summary.pass = false;
+      const std::string json_report = build_json_report(
+          cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw, pos_summary,
+          arm_results);
+      write_json_if_requested(json_report);
+      if (cfg.json_stdout) std::cout << json_report;
       std::fprintf(stderr,
-                   "FATAL: positive control FAILED (expected 2 mismatches starting at seq=9 "
-                   "rank=%u word=%u; got mismatches=%llu seq=%u rank=%u word=%u)\n",
-                   cfg.ranks - 1u, last_word, static_cast<unsigned long long>(pos_res.mismatches),
-                   pos_res.first_mismatch.seq, pos_res.first_mismatch.rank,
-                   pos_res.first_mismatch.word_idx);
+                   "FATAL: data-injection positive control FAILED "
+                   "(clean_waves_ok=%d[first_bad=%u] skipped_write_ok=%d[err=%u words=%llu "
+                   "rank=%u min_w=%u max_w=%u] stale_tail_ok=%d[err=%u words=%llu rank=%u w=%u])\n",
+                   pos_summary.clean_waves_ok ? 1 : 0, pos_summary.first_bad_clean_seq,
+                   pos_summary.skipped_write_ok ? 1 : 0, w9.error_count,
+                   static_cast<unsigned long long>(w9.error_words), w9.first_mismatch.rank,
+                   w9.first_mismatch.min_word_idx, w9.first_mismatch.max_word_idx,
+                   pos_summary.stale_tail_ok ? 1 : 0, w10.error_count,
+                   static_cast<unsigned long long>(w10.error_words), w10.first_mismatch.rank,
+                   w10.first_mismatch.word_idx);
       ibv_close_device(ib_ctx);
       return 2;
     }
   }
 
-  // 3) Run requested stress arms (with optional concurrent H2D saturation).
-  std::vector<ArmResult> arm_results;
-  if (!cfg.only_positive_control) {
-    BackgroundH2DFlood bg_flood;
-    if (cfg.bg_h2d) {
-      bg_flood.start(cfg.device, cfg.bg_h2d_bytes);
+  // Start optional background PCIe/Data-Fabric stressors BEFORE early-publish timing control
+  // and keep them active throughout all measurement arms.
+  if (cfg.bg_h2d) {
+    bg_flood.start(cfg.device, cfg.bg_h2d_bytes);
+  }
+  if (cfg.bg_nic) {
+    bg_nic.start(ib_ctx, port_attr, local_gid, cfg);
+  }
+
+  // 2b) Mandatory early-publish timing control (publishes Counter::Landed immediately after
+  //     posting TX sends, BEFORE polling RX CQs, under identical traffic + bg load).
+  if (cfg.run_positive_control) {
+    ArmSpec ep_spec = {"early_publish_control", true, false};
+    ArmResources ep_r = build_arm_resources(ib_ctx, port_attr, local_gid, cfg, ep_spec);
+    ArmResult ep_res = execute_arm_loop(ep_r, cfg, ep_spec, attrs, cfg.early_publish_iters,
+                                        LoopMode::EarlyPublish,
+                                        cfg.bg_h2d ? &bg_flood : nullptr,
+                                        cfg.bg_nic ? &bg_nic : nullptr);
+    ep_r.destroy();
+
+    pos_summary.early_publish_iters = ep_res.iters_completed;
+    pos_summary.early_publish_mismatches = ep_res.mismatches;
+    pos_summary.early_publish_mismatched_words = ep_res.mismatched_words;
+    pos_summary.early_publish_has_first_mismatch = ep_res.has_first_mismatch;
+    pos_summary.early_publish_first_mismatch = ep_res.first_mismatch;
+    pos_summary.early_publish_ok = (ep_res.mismatches > 0ull);
+    pos_summary.pass = (pos_summary.clean_waves_ok && pos_summary.skipped_write_ok &&
+                        pos_summary.stale_tail_ok && pos_summary.early_publish_ok);
+
+    if (!pos_summary.early_publish_ok) {
+      if (cfg.bg_nic) bg_nic.stop();
+      if (cfg.bg_h2d) bg_flood.stop();
+      const std::string json_report = build_json_report(
+          cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw, pos_summary,
+          arm_results);
+      write_json_if_requested(json_report);
+      if (cfg.json_stdout) std::cout << json_report;
+      std::fprintf(stderr,
+                   "FATAL: early-publish timing control FAILED (0 mismatches across %llu waves; "
+                   "GPU graph consumer behind cuStreamWaitValue32 did not race fast enough to "
+                   "observe in-flight DMA stale reads)\n",
+                   static_cast<unsigned long long>(pos_summary.early_publish_iters));
+      ibv_close_device(ib_ctx);
+      return 2;
     }
+  }
+
+  // 3) Run requested measurement arms (with active background stressors if enabled).
+  if (!cfg.only_positive_control) {
     for (const ArmSpec& spec : arm_specs) {
       ArmResources r = build_arm_resources(ib_ctx, port_attr, local_gid, cfg, spec);
-      ArmResult ar = execute_arm_loop(r, cfg, spec, attrs, cfg.iterations, false,
-                                      cfg.bg_h2d ? &bg_flood : nullptr);
+      ArmResult ar = execute_arm_loop(r, cfg, spec, attrs, cfg.iterations, LoopMode::Normal,
+                                      cfg.bg_h2d ? &bg_flood : nullptr,
+                                      cfg.bg_nic ? &bg_nic : nullptr);
       r.destroy();
       arm_results.push_back(ar);
     }
-    if (cfg.bg_h2d) {
-      bg_flood.stop();
-    }
   }
 
+  if (cfg.bg_nic) bg_nic.stop();
+  if (cfg.bg_h2d) bg_flood.stop();
   ibv_close_device(ib_ctx);
+
+  bool any_arm_mismatch = false;
+  for (const ArmResult& a : arm_results) {
+    if (a.mismatches > 0ull) any_arm_mismatch = true;
+  }
 
   // 4) Emit JSON and/or human-readable report.
   const std::string json_report = build_json_report(
-      cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw,
-      cfg.run_positive_control, pos_pass, pos_res, arm_results);
-
-  if (!cfg.json_out_path.empty()) {
-    std::ofstream out_f(cfg.json_out_path);
-    if (!out_f.is_open()) die("Failed to open --json-out path: " + cfg.json_out_path);
-    out_f << json_report;
-  }
+      cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw, pos_summary,
+      arm_results);
+  write_json_if_requested(json_report);
 
   if (cfg.json_stdout) {
     std::cout << json_report;
@@ -2063,10 +2576,10 @@ int main(int argc, char** argv) {
     }
     std::printf("\n");
     std::printf("RoCE: port=%u gid_index=%d gid=%s | ranks=%u slots=%u hdr=%zuB payload=%zuB "
-                "flush_mode=%s alloc=%s bg_h2d=%s\n",
+                "flush_mode=%s alloc=%s bg_h2d=%s bg_nic=%s\n",
                 cfg.port, cfg.gid_index, gid_str.c_str(), cfg.ranks, cfg.slots, cfg.header_bytes,
                 cfg.payload_bytes, cfg.flush_mode.c_str(), cfg.alloc_mode.c_str(),
-                cfg.bg_h2d ? "ON" : "OFF");
+                cfg.bg_h2d ? "ON" : "OFF", cfg.bg_nic ? "ON" : "OFF");
     std::printf("CUDA attrs: DMA_BUF=%d GDR=%d WRITES_ORDERING=%d CAN_FLUSH_REMOTE=%d "
                 "FLUSH_OPTS=0x%x wait_flags=0x%x\n",
                 attrs.dma_buf_supported, attrs.gpudirect_rdma_supported, attrs.writes_ordering,
@@ -2077,34 +2590,52 @@ int main(int argc, char** argv) {
                   bw.bytes / (1024u * 1024u), bw.iters, bw.host_gbps, bw.h2d_gbps,
                   bw.pinned_path_gbps, bw.gpu_ro1_gbps, bw.gpu_ro0_gbps);
     }
-    if (cfg.run_positive_control) {
-      std::printf("Positive control: %s (mismatches=%llu, words=%llu)\n",
-                  pos_pass ? "PASS" : "FAIL",
-                  static_cast<unsigned long long>(pos_res.mismatches),
-                  static_cast<unsigned long long>(pos_res.mismatched_words));
+    if (pos_summary.ran) {
+      std::printf("Controls: %s | clean_waves=%s skipped_write=%s stale_tail=%s "
+                  "early_publish=%s (%llu mismatches / %llu words across %llu waves)\n",
+                  pos_summary.pass ? "PASS" : "FAIL",
+                  pos_summary.clean_waves_ok ? "ok" : "FAIL",
+                  pos_summary.skipped_write_ok ? "ok" : "FAIL",
+                  pos_summary.stale_tail_ok ? "ok" : "FAIL",
+                  pos_summary.early_publish_ok ? "ok" : "FAIL",
+                  static_cast<unsigned long long>(pos_summary.early_publish_mismatches),
+                  static_cast<unsigned long long>(pos_summary.early_publish_mismatched_words),
+                  static_cast<unsigned long long>(pos_summary.early_publish_iters));
     }
     if (!arm_results.empty()) {
-      std::printf("\n%-14s %10s %10s %9s %9s %9s %9s %9s %8s %8s\n",
-                  "arm", "iters", "mismatch", "flush_p50", "flush_p99", "pub_p50", "pub_p99",
-                  "iter_p50", "bg_gbps", "wall_s");
-      std::printf("%-14s %10s %10s %9s %9s %9s %9s %9s %8s %8s\n",
-                  "--------------", "----------", "----------", "---------", "---------",
-                  "---------", "---------", "---------", "--------", "--------");
+      std::printf("\n%-14s %-19s %10s %10s %9s %9s %9s %9s %8s %8s %8s\n",
+                  "arm", "verdict", "iters", "mismatch", "flush_p50", "flush_p99", "pub_p50",
+                  "iter_p50", "bg_h2d", "bg_nic", "wall_s");
+      std::printf("%-14s %-19s %10s %10s %9s %9s %9s %9s %8s %8s %8s\n",
+                  "--------------", "-------------------", "----------", "----------", "---------",
+                  "---------", "---------", "---------", "--------", "--------", "--------");
       for (const ArmResult& a : arm_results) {
-        std::printf("%-14s %10llu %10llu %7.2fus %7.2fus %7.2fus %7.2fus %7.2fus %8.2f %7.2fs\n",
-                    a.name.c_str(), static_cast<unsigned long long>(a.iters_completed),
+        std::printf("%-14s %-19s %10llu %10llu %7.2fus %7.2fus %7.2fus %7.2fus %8.2f %8.2f %7.2fs\n",
+                    a.name.c_str(), a.verdict.c_str(),
+                    static_cast<unsigned long long>(a.iters_completed),
                     static_cast<unsigned long long>(a.mismatches), a.flush_us_p50, a.flush_us_p99,
-                    a.publish_delay_us_p50, a.publish_delay_us_p99, a.iter_us_p50, a.bg_h2d_gbps,
+                    a.publish_delay_us_p50, a.iter_us_p50, a.bg_h2d_gbps, a.bg_nic_gbps,
                     a.elapsed_s);
+        std::printf("  last_observed_rank_counts: [");
+        for (size_t r = 0; r < a.last_observed_rank_counts.size(); ++r) {
+          if (r > 0) std::printf(", ");
+          std::printf("%llu", static_cast<unsigned long long>(a.last_observed_rank_counts[r]));
+        }
+        std::printf("]\n");
         if (a.has_first_mismatch) {
-          std::printf("  first_mismatch: seq=%u rank=%u slot=%u word_idx=%u expected=%s observed=%s\n",
+          std::printf("  first_mismatch: seq=%u rank=%u slot=%u word_idx=%u (min=%u max=%u) "
+                      "expected=%s observed=%s\n",
                       a.first_mismatch.seq, a.first_mismatch.rank, a.first_mismatch.slot,
-                      a.first_mismatch.word_idx, hex_u64(a.first_mismatch.expected).c_str(),
+                      a.first_mismatch.word_idx, a.first_mismatch.min_word_idx,
+                      a.first_mismatch.max_word_idx, hex_u64(a.first_mismatch.expected).c_str(),
                       hex_u64(a.first_mismatch.observed).c_str());
         }
       }
     }
   }
 
+  if (cfg.fail_on_mismatch && any_arm_mismatch) {
+    return 3;
+  }
   return 0;
 }
