@@ -11,9 +11,7 @@ while publication requires `all` and complete image inventories.
 
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep
-`CUTEAFD_WIP_LFM3_AOT` off unless selected. The family stays Planned, served from a
-matching WIP slot, until its 2-RTX and long-context qualifications finish
-([LFM3](models/lfm3.md)).
+`CUTEAFD_WIP_LFM3_AOT` off unless selected ([LFM3](models/lfm3.md)).
 Its `serve-lfm3` (`lfm3-serve`) command listens on `0.0.0.0:8000` by default and accepts a
 local `--snapshot`, `--device`, optional `--split-device`, `--attention-placement auto|heads`,
 `--prefill-rows`, `--prefill-waves` (`1`), `--decode-rows`, `--decode-graphs` (default `true`),

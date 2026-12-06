@@ -7,12 +7,9 @@ hybrid of short causal convolutions and gated GQA attention (full layers plus
 a 256-token sliding window), with ModelOpt NVFP4 W4A4 dense FFNs. There is no
 media tower and no speculator, so `SPECULATOR` stays `off`.
 
-**Status: release exports are included; serving is not yet promoted.**
 Complete release builds carry the LFM3 coordinator programs
-(`CUTEAFD_RELEASE_LFM3_AOT=ON`). The family stays Planned until the 2-RTX
-hardware qualification and the long-context qualification are done. Until
-then, launch it from a matching WIP slot. Options and limits:
-[options](../options.md).
+(`CUTEAFD_RELEASE_LFM3_AOT=ON`), and `serve-lfm3` serves from the release
+image. Options and limits: [options](../options.md).
 
 | Layout | Starting config |
 |---|---|

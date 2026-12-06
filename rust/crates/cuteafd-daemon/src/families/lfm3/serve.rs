@@ -682,7 +682,7 @@ mod tests {
                 assert!(bad_args.validate_cpu().is_err(), "{full:?}");
             }
         }
-        assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+        assert_eq!(LFM3.runtime(), RuntimeStatus::Serving);
 
         let parse = |extra: &[&str]| -> Result<Args> {
             let crate::cli::Commands::ServeLfm3(args) =

@@ -253,10 +253,10 @@ pub(crate) enum Commands {
     /// Run GLM 5.x layers through the exported programs and compare with golden.py outputs.
     #[command(hide = true)]
     GlmGolden(crate::families::glm5::GoldenArgs),
-    /// Run the private LFM3 RTX development coordinator.
-    #[command(hide = true, name = "serve-lfm3", alias = "lfm3-serve")]
+    /// Serve LFM3 text on one RTX or two RTX (heads split) through the shared scheduler.
+    #[command(name = "serve-lfm3", alias = "lfm3-serve")]
     ServeLfm3(crate::families::lfm3::serve::Args),
-    /// Score a private LFM3 RTX target on exact vendor-generated positions.
+    /// Score an LFM3 RTX target on exact vendor-generated positions.
     #[command(hide = true)]
     Lfm3Golden(crate::families::lfm3::golden::Args),
     /// Compare the MiMo V2 coordinator programs layer by layer with python/reference/families/mimo_v2/mimo_v2/golden.py outputs.
