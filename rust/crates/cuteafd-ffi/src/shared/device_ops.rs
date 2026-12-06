@@ -393,4 +393,62 @@ mod draft_failure_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn f32_bf16_narrow_live_narrows_only_active_rows_and_fails_closed_without_symbol() -> Result<()> {
+        let library = crate::tests::draft_failure_library()?;
+        unsafe extern "C" fn base_narrow(_: *const c_void, _: *mut c_void, _: i64, _: i32, _: *mut c_void) -> i32 {
+            panic!("launch_live must never fall back to full-bucket narrow");
+        }
+        unsafe extern "C" fn live_narrow(
+            src: *const c_void,
+            dst: *mut c_void,
+            rows: u32,
+            width: u32,
+            sms: i32,
+            live_rows_ptr: *const u32,
+            _: *mut c_void,
+        ) -> i32 {
+            assert_eq!(sms, 4);
+            let live = if live_rows_ptr.is_null() { rows } else { rows.min(unsafe { *live_rows_ptr }) };
+            let src = src.cast::<u32>();
+            let dst = dst.cast::<u16>();
+            for i in 0..(live as usize * width as usize) {
+                let bits = unsafe { *src.add(i) };
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                unsafe { *dst.add(i) = (rounded >> 16) as u16 };
+            }
+            0
+        }
+        let missing_live = F32Bf16Narrow { _library: &library, launch: base_narrow, launch_live: None, sms: 4 };
+        let live_word = 2u32;
+        let src = [1.0f32, 2.0, 3.0, 4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        let mut dst = [0xBEEFu16; 8];
+        // SAFETY: host test buffers stay live across the synchronous mock callback.
+        let err = unsafe {
+            missing_live.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 2, &live_word, std::ptr::null_mut())
+        }.unwrap_err();
+        assert!(err.to_string().contains("cuteafd_load_narrow_f32_bf16_live"), "{err:#}");
+
+        let narrow = F32Bf16Narrow {
+            _library: &library,
+            launch: base_narrow,
+            launch_live: Some(live_narrow),
+            sms: 4,
+        };
+        // SAFETY: host test buffers stay live; only rows 0..2 are narrowed, leaving rows 2..4 untouched.
+        unsafe {
+            narrow.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 2, &live_word, std::ptr::null_mut())?;
+        }
+        assert_eq!(&dst[..4], &[0x3f80u16, 0x4000, 0x4040, 0x4080]);
+        assert_eq!(&dst[4..], &[0xBEEFu16; 4], "inactive padded rows must not be written");
+        // Zero rows or width are rejected before launching.
+        assert!(unsafe {
+            narrow.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 0, 2, &live_word, std::ptr::null_mut())
+        }.is_err());
+        assert!(unsafe {
+            narrow.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 0, &live_word, std::ptr::null_mut())
+        }.is_err());
+        Ok(())
+    }
 }

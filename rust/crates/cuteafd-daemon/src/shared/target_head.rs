@@ -131,7 +131,7 @@ pub(crate) struct BlockFp8Head<'a> {
 impl<'a> BlockFp8Head<'a> {
     pub(crate) fn load(programs: &'a Programs<'a>, shape: [usize; 2]) -> Result<Self> {
         let [n, k] = shape;
-        Ok(Self { registry: cuteafd_ffi::native_attention::Fp8Projections::load(programs,
+        Ok(Self { registry: cuteafd_ffi::native_attention::Fp8Projections::load_base_only(programs,
             &[(k,n)], 64, cuteafd_ffi::draft_projection::ProjectionOutput::F32)?, shape })
     }
 

@@ -1217,6 +1217,11 @@ impl<'a> GlmEngine<'a> {
         self.decode_graph_buckets = mode;
         let buckets = zero_waste_row_buckets(DECODE_ROWS);
         let family = self.cfg.family_id();
+        // Base projection thresholds depend only on already-loaded base specs; collecting them
+        // upfront (only when buckets may activate) lets `live_decode_requirements` mutably bind
+        // per-rank typed `*_live` handles inside `resolve_decode_graph_buckets`.
+        let core_thresholds = (mode != DecodeGraphBuckets::Off && self.use_graphs)
+            .then(|| self.collect_core_projection_thresholds());
         let active = resolve_decode_graph_buckets(
             family,
             mode,
@@ -1225,10 +1230,8 @@ impl<'a> GlmEngine<'a> {
             || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = super::core_runtime::glm_projection_thresholds();
-                for core_rank in self.core_programs.iter().flatten() {
-                    for projection in core_rank.projections_thresholds(DECODE_ROWS)? {
-                        thresholds.push(projection);
-                    }
+                if let Some(core_thresholds) = core_thresholds {
+                    thresholds.extend(core_thresholds?);
                 }
                 check_bucket_thresholds(buckets, &thresholds)
             },
@@ -1238,6 +1241,16 @@ impl<'a> GlmEngine<'a> {
         }
         self.decode_buckets_active.set(active);
         Ok(active)
+    }
+
+    fn collect_core_projection_thresholds(
+        &self,
+    ) -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+        let mut thresholds = Vec::new();
+        for core_rank in self.core_programs.iter().flatten() {
+            thresholds.extend(core_rank.projections_thresholds(DECODE_ROWS)?);
+        }
+        Ok(thresholds)
     }
 
     pub(crate) fn decode_buckets_active(&self) -> bool {
@@ -1253,7 +1266,7 @@ impl<'a> GlmEngine<'a> {
         LiveRowsScope { engine: self, rank, previous }
     }
 
-    fn live_decode_requirements(&self) -> LiveDecodeRequirements {
+    fn live_decode_requirements(&mut self) -> LiveDecodeRequirements {
         if self.layer_execution.is_some() {
             return LiveDecodeRequirements::ineligible(
                 "requires rank-local decode graphs (not per-layer execution)",
@@ -1304,21 +1317,37 @@ impl<'a> GlmEngine<'a> {
             context_partials: context_partials.into_iter().collect(),
             needs_fp8_expert_input,
         };
-        let core_reqs = self.core_programs.iter().flatten()
-            .map(|core| core.live_decode_requirements());
+        let library = self.library;
+        let programs = self.programs;
+        let ranks = self.ranks();
+        let rank_devices = [
+            self.device,
+            self.peer.as_ref().map_or(self.device, |peer| peer.device),
+        ];
+        let core_programs = &mut self.core_programs;
         evaluate_glm_live_decode_requirements(
             &caps,
             &specs,
             |name| {
                 probe_and_load_glm_live_program(
-                    self.programs,
+                    programs,
                     name,
-                    self.ranks(),
-                    |rank, body| self.on(rank, || Ok(body())),
+                    ranks,
+                    |rank, body| {
+                        crate::shared::peer_split::on_device(library, rank_devices[rank], || Ok(body()))
+                    },
                     |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
                 )
             },
-            core_reqs,
+            || {
+                bind_core_programs_live_per_rank(
+                    core_programs,
+                    programs,
+                    |rank, body| {
+                        crate::shared::peer_split::on_device(library, rank_devices[rank], || Ok(body()))
+                    },
+                )
+            },
         )
     }
 
@@ -4000,11 +4029,37 @@ where
     Ok(())
 }
 
+/// Validates and loads typed `CorePrograms` `*_live` handles (Trellis, FP8 decode, BF16)
+/// on every participating rank during bucket admission. Any missing export, ABI mismatch,
+/// CUDA load error, or device-switch error is returned via [`LiveDecodeRequirements::missing`]
+/// so `Auto` falls back cleanly and `On` fails closed with per-rank diagnostics.
+fn bind_core_programs_live_per_rank<'a, F>(
+    core_programs: &mut [Option<super::core_runtime::CorePrograms<'a>>],
+    programs: &'a Programs<'a>,
+    mut on_rank: F,
+) -> Vec<LiveDecodeRequirements>
+where
+    F: FnMut(usize, &mut dyn FnMut() -> LiveDecodeRequirements) -> Result<LiveDecodeRequirements>,
+{
+    let mut out = Vec::new();
+    for (rank, slot) in core_programs.iter_mut().enumerate() {
+        let Some(core) = slot.as_mut() else { continue; };
+        match on_rank(rank, &mut || core.bind_live_decode(programs, rank)) {
+            Ok(req) => out.push(req),
+            Err(err) => out.push(LiveDecodeRequirements::checked(
+                Vec::new(),
+                vec![format!("core_programs (rank {rank} device switch failed: {err:#})")],
+            )),
+        }
+    }
+    out
+}
+
 fn evaluate_glm_live_decode_requirements(
     caps: &GlmLiveDecodeCaps,
     layers: &[GlmLayerLiveSpec],
     mut check_program: impl FnMut(&str) -> std::result::Result<(), String>,
-    core_requirements: impl IntoIterator<Item = LiveDecodeRequirements>,
+    bind_core_live: impl FnOnce() -> Vec<LiveDecodeRequirements>,
 ) -> LiveDecodeRequirements {
     let mut missing_set = std::collections::BTreeSet::new();
     let mut ineligible = std::collections::BTreeSet::new();
@@ -4037,9 +4092,11 @@ fn evaluate_glm_live_decode_requirements(
     for layer in layers {
         collect_glm_layer_live_decode_requirements(layer, caps, &mut ineligible, &mut required);
     }
-    for core_req in core_requirements {
-        ineligible.extend(core_req.ineligible);
-        missing_set.extend(core_req.missing);
+    if ineligible.is_empty() {
+        for core_req in bind_core_live() {
+            ineligible.extend(core_req.ineligible);
+            missing_set.extend(core_req.missing);
+        }
     }
     if ineligible.is_empty() {
         for name in required {
@@ -4632,7 +4689,7 @@ mod live_bucket_tests {
             "glm_ffn_i12288_m64_live",
             "glm_ffn_i2048_m64_live",
         ].into_iter().collect();
-        let req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, none_present, std::iter::empty());
+        let req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, none_present, Vec::new);
         assert!(req.ineligible.is_empty());
         assert_eq!(req.missing.iter().map(String::as_str).collect::<BTreeSet<_>>(), glm_1x_expected);
         assert!(resolve_decode_graph_buckets(
@@ -4641,7 +4698,7 @@ mod live_bucket_tests {
                 &glm_1x_caps,
                 &glm_1x_layers,
                 |n| glm_1x_expected.contains(n).then_some(()).ok_or_else(|| n.to_owned()),
-                std::iter::empty(),
+                Vec::new,
             ),
             aligned,
         )?);
@@ -4650,12 +4707,12 @@ mod live_bucket_tests {
             .then_some(()).ok_or_else(|| n.to_owned());
         assert!(!resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::Auto, true, buckets,
-            || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, one_missing, std::iter::empty()),
+            || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, one_missing, Vec::new),
             aligned,
         )?);
         let err = resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::On, true, buckets,
-            || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, one_missing, std::iter::empty()),
+            || evaluate_glm_live_decode_requirements(&glm_1x_caps, &glm_1x_layers, one_missing, Vec::new),
             aligned,
         ).unwrap_err();
         assert!(err.to_string().contains("glm_o_m64_live"), "{err:#}");
@@ -4679,7 +4736,7 @@ mod live_bucket_tests {
         let mut bf16_moe = bf16_dense.clone();
         bf16_moe.dense = false;
         let req_ctx = evaluate_glm_live_decode_requirements(
-            &glm_2x_ctx_caps, &[bf16_dense, bf16_moe], none_present, std::iter::empty(),
+            &glm_2x_ctx_caps, &[bf16_dense, bf16_moe], none_present, Vec::new,
         );
         let ctx_missing: BTreeSet<&str> = req_ctx.missing.iter().map(String::as_str).collect();
         for expected in [
@@ -4698,7 +4755,7 @@ mod live_bucket_tests {
         // 3. ModelOpt static W8A8 dense FFN fails closed in On and falls back in Auto.
         let mut w8a8 = base_layer(true, true, true, false);
         w8a8.w8a8_mlp = true;
-        let w8a8_req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &[w8a8], all_present, std::iter::empty());
+        let w8a8_req = evaluate_glm_live_decode_requirements(&glm_1x_caps, &[w8a8], all_present, Vec::new);
         assert!(w8a8_req.ineligible.iter().any(|r| r.contains("W8A8")));
         assert!(!resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::Auto, true, buckets, || w8a8_req, aligned)?);
 
@@ -4727,7 +4784,7 @@ mod live_bucket_tests {
         ml4_nope_shared.core_gate = true;
         ml4_nope_shared.core_gate_inter = Some(3072);
         let ml4_req = evaluate_glm_live_decode_requirements(
-            &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], none_present, std::iter::empty(),
+            &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], none_present, Vec::new,
         );
         assert!(ml4_req.ineligible.is_empty());
         let ml4_missing: BTreeSet<&str> = ml4_req.missing.iter().map(String::as_str).collect();
@@ -4758,7 +4815,7 @@ mod live_bucket_tests {
             let eval = || {
                 let core_req = LiveDecodeRequirements::checked(Vec::new(), vec![missing_twin.to_string()]);
                 evaluate_glm_live_decode_requirements(
-                    &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, [core_req],
+                    &ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, || vec![core_req],
                 )
             };
             let r = eval();
@@ -4771,7 +4828,7 @@ mod live_bucket_tests {
         // When all ML4 + shared core live twins are present, On succeeds with zero ineligibility.
         assert!(resolve_decode_graph_buckets(
             "mistral_large4", DecodeGraphBuckets::On, true, buckets,
-            || evaluate_glm_live_decode_requirements(&ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, std::iter::empty()),
+            || evaluate_glm_live_decode_requirements(&ml4_caps, &[ml4_rope.clone(), ml4_nope_shared.clone()], all_present, Vec::new),
             aligned,
         )?);
 
@@ -4856,7 +4913,7 @@ mod live_bucket_tests {
                         |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
                     )
                 },
-                std::iter::empty(),
+                Vec::new,
             );
             let req = eval();
             let auto = resolve_decode_graph_buckets("glm5", DecodeGraphBuckets::Auto, true, buckets, eval, aligned)?;
@@ -5151,7 +5208,7 @@ mod live_bucket_tests {
                             },
                         )
                     },
-                    std::iter::empty(),
+                    Vec::new,
                 )
             },
             aligned,
@@ -5186,7 +5243,7 @@ mod live_bucket_tests {
                         },
                     )
                 },
-                std::iter::empty(),
+                Vec::new,
             )
         };
         assert!(!resolve_decode_graph_buckets(
@@ -5220,7 +5277,7 @@ mod live_bucket_tests {
                         |programs, live_name, pointers| programs.program(live_name, pointers).map(|_| ()),
                     )
                 },
-                std::iter::empty(),
+                Vec::new,
             )
         };
         assert!(!resolve_decode_graph_buckets(
@@ -5231,19 +5288,21 @@ mod live_bucket_tests {
         ).unwrap_err();
         assert!(err.to_string().contains("rank 1 device switch failed"), "{err:#}");
 
-        // 6. An ineligible launch (e.g. static W8A8 dense FFN) must not invoke the live loader.
+        // 6. An ineligible launch (e.g. static W8A8 dense FFN) must not invoke either the
+        //    GLM/ML4 live loader or typed `CorePrograms` live binding.
         let mut w8a8 = base_layer(true, true, true, true);
         w8a8.w8a8_mlp = true;
         let ineligible_req = evaluate_glm_live_decode_requirements(
             &caps,
             &[w8a8],
             |name| panic!("ineligible launch must not load live program {name}"),
-            std::iter::empty(),
+            || panic!("ineligible launch must not bind typed CorePrograms live twins"),
         );
         assert!(ineligible_req.ineligible.iter().any(|r| r.contains("W8A8")));
 
         // 7. Structural guard: `bind_core` and `attach_peer_with_exchange` use base-only
-        //    loading helpers, never eagerly matching `*_live` twins at startup.
+        //    loading helpers, never eagerly matching `*_live` twins at startup, and
+        //    `live_decode_requirements` binds typed `CorePrograms` live twins per rank.
         let source = include_str!("engine.rs");
         let bind_core_body = source.split("fn bind_core(").nth(1).unwrap()
             .split("fn bind_draft_core_head(").next().unwrap();
@@ -5252,6 +5311,124 @@ mod live_bucket_tests {
         let attach_body = source.split("fn attach_peer_with_exchange(").nth(1).unwrap()
             .split("pub fn context_kv(").next().unwrap();
         assert!(attach_body.contains("startup_base_program(selected, name)"));
+        let live_reqs_body = source.split("fn live_decode_requirements(").nth(1).unwrap()
+            .split("fn run_on(").next().unwrap();
+        assert!(live_reqs_body.contains("bind_core_programs_live_per_rank("));
+        Ok(())
+    }
+
+    #[test]
+    fn bind_core_programs_live_per_rank_isolates_rank1_load_and_switch_failures() -> Result<()> {
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let (k, n) = (128usize, 256usize);
+        let fp8_base = format!("native_attention_n{n}_k{k}_m64");
+        let fp8_live = format!("{fp8_base}_live");
+        let bf16_base = format!("draft_bf16_k{k}_n{n}");
+        let bf16_live = format!("{bf16_base}_live");
+        let entries = vec![
+            json!({"name": fp8_base, "capacity_rows": 64,
+                "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {"scratch": 256},
+                "geometry": {"input_features": k, "output_features": n, "output_dtype": "torch.bfloat16",
+                    "max_rows": 64, "decode_rows": 64, "scale_block": 128, "storage": "row_major_e4m3",
+                    "reduction": "canonical_fp8_gemv64_w8a16"}}),
+            json!({"name": fp8_live, "capacity_rows": 64,
+                "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {"scratch": 256},
+                "geometry": {"input_features": k, "output_features": n, "output_dtype": "torch.bfloat16",
+                    "max_rows": 64, "decode_rows": 64, "scale_block": 128, "storage": "row_major_e4m3",
+                    "reduction": "canonical_fp8_gemv64_w8a16", "live_rows": true}}),
+            json!({"name": bf16_base, "capacity_rows": 4096,
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]}}),
+            json!({"name": bf16_live, "capacity_rows": 4096,
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]], "live_rows": true}}),
+        ];
+        fixture.register_programs(&library, &entries)?;
+        // Fail FP8 live load ONLY on device 1 (rank 1), while device 0 (rank 0) succeeds.
+        fixture.fail_program_load(&library, &entries, &fp8_live, Some(1), 209)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+
+        let rank_devices = [0i32, 1i32];
+        let mut core_programs = vec![
+            Some(crate::shared::peer_split::on_device(&library, 0, || {
+                super::super::core_runtime::CorePrograms::for_live_bind_test(&programs, &[(k, n)], &[(k, n)])
+            })?),
+            Some(crate::shared::peer_split::on_device(&library, 1, || {
+                super::super::core_runtime::CorePrograms::for_live_bind_test(&programs, &[(k, n)], &[(k, n)])
+            })?),
+        ];
+        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let caps = GlmLiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            is_ml4: false,
+            ranks: 2,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            context_split: false,
+            context_partials: Vec::new(),
+            needs_fp8_expert_input: false,
+        };
+        let all_ok = |_: &str| Ok(());
+
+        // Rank 1 FP8 live CUDA load failure -> Auto falls back, On fails closed naming rank 1 + CUDA 209.
+        let auto = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::Auto, true, buckets,
+            || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                    crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
+                })
+            }),
+            aligned,
+        )?;
+        assert!(!auto);
+        let err = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::On, true, buckets,
+            || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                    crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
+                })
+            }),
+            aligned,
+        ).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&fp8_live) && msg.contains("rank 1:") && msg.contains("CUDA status 209"), "{msg}");
+
+        // Device-switch failure on rank 1 -> Auto falls back, On fails closed naming rank 1 switch failure.
+        let err = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::On, true, buckets,
+            || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                    if rank == 1 { anyhow::bail!("cudaSetDevice(1) failed"); }
+                    crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
+                })
+            }),
+            aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("rank 1 device switch failed"), "{err:#}");
+
+        // Clearing the rank 1 fault lets both ranks bind cleanly and activate in On.
+        fixture.fail_program_load(&library, &entries, &fp8_live, Some(1), 0)?;
+        let active = resolve_decode_graph_buckets(
+            "glm5", DecodeGraphBuckets::On, true, buckets,
+            || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                    crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
+                })
+            }),
+            aligned,
+        )?;
+        assert!(active);
         Ok(())
     }
 }

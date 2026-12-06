@@ -311,6 +311,21 @@ impl Fixture {
         }).collect()
     }
 
+    /// Inject a CUDA load failure status (`status != 0`) for the registered program named `name`
+    /// (on `device` when `Some(d)`, or on every device when `None`; pass `status = 0` to clear).
+    pub fn fail_program_load(&self, library: &NativeLibrary, entries: &[serde_json::Value],
+        name: &str, device: Option<i32>, status: i32) -> Result<()> {
+        let index = entries.iter().position(|entry| entry["name"].as_str() == Some(name))
+            .with_context(|| format!("fixture program {name} not registered"))?;
+        // SAFETY: the export bounds-checks `index` and updates fixture-owned fault state.
+        let rc = unsafe {
+            library.lib.get::<unsafe extern "C" fn(u32, i32, i32) -> i32>(
+                b"fixture_fail_program_load")?(u32::try_from(index)?, device.unwrap_or(-1), status)
+        };
+        anyhow::ensure!(rc == 0, "fixture rejected load fault for {name}");
+        Ok(())
+    }
+
     /// Attach an explicit readiness check and dispatch marker to a registered reply program.
     pub fn register_reply(&self, library: &NativeLibrary, index: u32, ready: u32, event: u8) -> Result<()> {
         // SAFETY: the fixture validates the index and copies these scalar values.

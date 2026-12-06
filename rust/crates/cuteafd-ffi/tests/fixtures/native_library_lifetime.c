@@ -126,11 +126,19 @@ static uint32_t draft_program_count;
 /* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
 static int record_program_loads;
 static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
+static int program_load_fail_status[FIXTURE_PROGRAM_CAPACITY];
+static int program_load_fail_device[FIXTURE_PROGRAM_CAPACITY];
 void fixture_record_program_loads(void) {
     record_program_loads = 1;
     memset(program_loaded, 0, sizeof(program_loaded));
 }
 int fixture_program_loaded(uint32_t index) { return index < draft_program_count && program_loaded[index]; }
+int fixture_fail_program_load(uint32_t index, int device, int status) {
+    if (index >= FIXTURE_PROGRAM_CAPACITY) return 1;
+    program_load_fail_device[index] = device;
+    program_load_fail_status[index] = status;
+    return 0;
+}
 static void event(char value);
 int fixture_register_program(uint32_t index, const char *name, uint32_t pointers,
                              const char *scalar_kinds, uint32_t scalars) {
@@ -138,6 +146,8 @@ int fixture_register_program(uint32_t index, const char *name, uint32_t pointers
     struct fixture_program_info *info = &draft_programs[index];
     memset(info, 0, sizeof(*info));
     memset(&program_replies[index], 0, sizeof(program_replies[index]));
+    program_load_fail_status[index] = 0;
+    program_load_fail_device[index] = -1;
     memcpy(info->name, name, strlen(name));
     info->pointers = pointers; info->scalars = scalars;
     memcpy(info->scalar_kinds, scalar_kinds, scalars);
@@ -160,6 +170,10 @@ int cuteafd_dsv4_program_info(uint32_t index, void *out) {
 }
 int cuteafd_dsv4_program_load(uint32_t index) {
     if (index >= draft_program_count) return 1;
+    if (program_load_fail_status[index] != 0
+            && (program_load_fail_device[index] < 0 || program_load_fail_device[index] == current_device)) {
+        return program_load_fail_status[index];
+    }
     if (record_program_loads) program_loaded[index] = 1;
     return 0;
 }

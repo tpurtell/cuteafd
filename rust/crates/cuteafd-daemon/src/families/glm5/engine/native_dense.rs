@@ -260,7 +260,13 @@ impl<'a> GlmEngine<'a> {
             let core = &w.core_rows.as_ref().context("GLM K6 retained core rows")?[usize::from(key == "down")];
             let dst = self.core_received(1 - rank, at, rows, 2)?;
             if layer.attention_native.contains_key(key) {
-                self.exchange()?.push_partial_to(rank, at, core.buffer, w.delta.buffer, dst.ptr, rows * self.cfg.hidden)
+                let live_ptr = self.active_live_rows(rank);
+                if !live_ptr.is_null() {
+                    self.exchange()?.push_partial_to_live(rank, at, core.buffer, w.delta.buffer, dst.ptr,
+                        rows, self.cfg.hidden, live_ptr)
+                } else {
+                    self.exchange()?.push_partial_to(rank, at, core.buffer, w.delta.buffer, dst.ptr, rows * self.cfg.hidden)
+                }
             } else {
                 self.exchange()?.push_to(rank, at, core.buffer.ptr, dst.ptr, rows * self.cfg.hidden * 2)
             }
