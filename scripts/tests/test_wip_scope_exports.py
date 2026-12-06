@@ -90,6 +90,7 @@ def test_v41_scope_requests_v41_exports_only(count, roles):
 
 
 @pytest.mark.parametrize('family,model', [('glm5_flash', 'GLM-5.3-Flash-NVFP4'), ('qwen4', 'Qwen3.8-Flash-Next-EXL3'),
+                                          ('qwen4_moe', 'Qwen/Qwen4-35B-A3B-FP8'),
                                           ('muse_spark', 'Muse-Spark-Open-EXL3-K4-Core-K6'),
                                           ('mistral_large4', 'Mistral-Large-4-EXL3-K4'),
                                           ('minimax_m3', 'MiniMax-M3.1-Flash'), ('kimi_k3', 'Kimi-K3-EXL3-K2'),
@@ -494,7 +495,8 @@ def test_qwen4_moe_dual_role_aot_scope_and_manifest_contract(tmp_path):
         assert 'CUTEAFD_WIP_QWEN4_AOT' not in derived
         assert derived['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
         assert derived['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == ''
-        assert 'CUTEAFD_WIP_VISION_ATTENTION_AOT' not in derived
+        assert derived['CUTEAFD_WIP_VISION_ATTENTION_AOT'] == 'ON'
+        assert 'CUTEAFD_WIP_VISION_ATTENTION_AOT' not in scopes('qwen4_moe', 'Qwen/Qwen4-35B-A3B-FP8', count, VISION='off')
         assert cmake_flags('coordinator', derived)['CUTEAFD_ENABLE_QWEN4_MOE_AOT'] == 'ON'
         assert cmake_flags('coordinator', derived)['CUTEAFD_ENABLE_QWEN4_AOT'] == 'OFF'
         assert cmake_flags('expert', derived)['CUTEAFD_ENABLE_QWEN4_MOE_AOT'] == 'ON'
@@ -626,8 +628,8 @@ def test_vision_scope_matches_every_shared_tower_family():
     body = source[source.index('let family = match self.image_family() {'):]
     body = body[:body.index('};')]
     towers = set(re.findall(r'ImageFamily::\w+ => "(\w+)"', body)) - {'mimo_v2'}
-    # inkling2_mini shares ImageFamily::Inkling2 ("inkling2") in vision.rs.
-    expected = towers | {'inkling2_mini'}
+    # inkling2_mini shares ImageFamily::Inkling2 and qwen4_moe shares ImageFamily::Qwen ("qwen4") in vision.rs.
+    expected = towers | {'inkling2_mini', 'qwen4_moe'}
     assert towers and expected == aot.VISION_ATTENTION_FAMILIES
     launcher = (ROOT / 'scripts/launch/run-family.sh').read_text()
     case = re.search(r'\n\s*([\w|]+)\) media_caps\+=\(vision\) ;;', launcher)

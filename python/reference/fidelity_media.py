@@ -13,7 +13,7 @@ import secrets
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 
 # Existing adapters predate the <family>_media module convention.
-MEDIA_MODULES = {"mimo_v2": "mimo_media", "qwen4": "qwen_media", "glm5_flash": "glm_flash_media"}
+MEDIA_MODULES = {"mimo_v2": "mimo_media", "qwen4": "qwen_media", "qwen4_moe": "qwen_media", "glm5_flash": "glm_flash_media"}
 
 
 def media_adapter_name(family):
@@ -29,10 +29,11 @@ def has_media_adapter(family):
 
 
 def media_families():
-    aliases = {module: family for family, module in MEDIA_MODULES.items()}
-    return tuple(sorted({aliases.get(path.stem, path.stem[:-6])
-        for path in Path(__file__).parent.glob("*_media.py")
-        if path.stem not in ("fidelity_media", "golden_media")}))
+    aliases = set(MEDIA_MODULES.values())
+    families = {family for family in MEDIA_MODULES if has_media_adapter(family)}
+    families.update(path.stem[:-6] for path in Path(__file__).parent.glob("*_media.py")
+                    if path.stem not in aliases | {"fidelity_media", "golden_media"})
+    return tuple(sorted(families))
 
 
 def official_media_adapter(family):

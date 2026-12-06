@@ -1396,7 +1396,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             }
         }
     }
-    if family.id() == "qwen4" && checkpoint.config.get("vision_config").is_some() {
+    if matches!(family.id(), "qwen4" | "qwen4_moe") && checkpoint.config.get("vision_config").is_some() {
         report.max_image_tokens = Some(crate::media::QWEN_MAX_IMAGE_TOKENS);
     }
     // Mistral Large 4: its processor's span cap (merged rows plus one marker row each),

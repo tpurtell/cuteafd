@@ -1,6 +1,9 @@
 //! Signed observer-excluded use versus admission-owner reconciliation. Samples are
 //! diagnostic: never turn a missing sample or a positive delta into refusal.
 use super::*;
+use crate::shared::placement::preweight::PreweightRankWitness;
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
 fn records() -> &'static Mutex<Value> {
@@ -212,6 +215,420 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
         }
     }
     Some(json!({"stage": stage, "devices": rows}))
+}
+
+/// Qualification expectations for [`qualify_snapshot`], covering both RTX (`ready` and
+/// optional `first_request`) and Spark (`ready`) rows using the shared two-interval
+/// contract for selected `post_media_preweight` Spark ranks (RFC I1 / #335 §11.1).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QualificationExpectation {
+    pub rtx_ranks: usize,
+    pub spark_ranks: usize,
+    pub media_spark_ranks: BTreeSet<usize>,
+    /// Optional expected Spark worker session IDs (`0..spark_ranks`) from `SparkPreweight::sessions()`.
+    pub expected_spark_sessions: Option<Vec<u64>>,
+    /// Require `first_request` stage RTX rows to be present and reconciled alongside `ready`.
+    pub require_first_request: bool,
+    /// Optional explicit documented Spark interval bound; `None` uses each rank's
+    /// `witness.reserve_bytes` (`SPARK_RESERVE`) with zero invented margin.
+    pub spark_interval_bound_bytes: Option<u64>,
+}
+
+/// Verified two-interval summary for one physical Spark rank.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SparkRankQualification {
+    pub rank: usize,
+    pub session_id: u64,
+    pub post_media: bool,
+    /// Interval 1 (selected media ranks only): observed `pre_media_free - post_media_free`.
+    pub interval1_media_consumed_bytes: Option<i128>,
+    /// Interval 1 (selected media ranks only): exact `QwenEncoders` planned media bytes.
+    pub interval1_planned_vision_bytes: Option<u64>,
+    /// Interval 1 (selected media ranks only): `admitted_free_bytes - planned_vision_bytes`.
+    pub interval1_effective_expert_free_bytes: Option<u64>,
+    /// Interval 2 (all Spark ranks): launch-relative post-baseline `delta_vs_measured`.
+    pub interval2_expert_delta_bytes: i128,
+}
+
+/// Verified qualification report returned by [`qualify_snapshot`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QualificationReport {
+    pub rtx_ready_deltas: Vec<(String, i128)>,
+    pub rtx_first_request_deltas: Vec<(String, i128)>,
+    pub spark_ranks: Vec<SparkRankQualification>,
+}
+
+#[allow(dead_code)]
+fn qualify_rtx_stage(snapshot: &Value, stage: &str, rtx_ranks: usize) -> Result<Vec<(String, i128)>> {
+    let stage_obj = snapshot
+        .get(stage)
+        .filter(|value| !value.is_null())
+        .with_context(|| format!("memory reconciliation snapshot missing stage {stage:?}"))?;
+    let rows = stage_obj["devices"]
+        .as_array()
+        .with_context(|| format!("memory reconciliation stage {stage:?} missing devices array"))?;
+    let mut seen = BTreeSet::new();
+    let mut by_rank: BTreeMap<usize, &Value> = BTreeMap::new();
+    for row in rows {
+        let Some(name) = row["device"].as_str() else { continue };
+        let Some(rank) = name.strip_prefix("rtx").and_then(|n| n.parse::<usize>().ok()) else { continue };
+        ensure!(rank < rtx_ranks, "unexpected RTX row {name} outside expected 0..{rtx_ranks} in stage {stage}");
+        ensure!(seen.insert(rank), "duplicate RTX row {name} in stage {stage}");
+        by_rank.insert(rank, row);
+    }
+    let mut deltas = Vec::with_capacity(rtx_ranks);
+    for rank in 0..rtx_ranks {
+        let name = format!("rtx{rank}");
+        let row = by_rank
+            .get(&rank)
+            .copied()
+            .with_context(|| format!("missing RTX row {name} in stage {stage}"))?;
+        ensure!(
+            row["unavailable_reason"].is_null(),
+            "{name} stage {stage} unavailable: {}",
+            row["unavailable_reason"]
+        );
+        ensure!(
+            row["graph_measurement_unavailable_reason"].is_null(),
+            "{name} stage {stage} missing graph measurement: {}",
+            row["graph_measurement_unavailable_reason"]
+        );
+        let other = row["owners"]["other_bytes"]
+            .as_u64()
+            .with_context(|| format!("{name} stage {stage} missing owners.other_bytes"))?;
+        ensure!(other == 0, "{name} stage {stage} carries forbidden nonzero other_bytes ({other})");
+        let delta = row["delta_vs_measured"]
+            .as_i64()
+            .map(i128::from)
+            .with_context(|| format!("{name} stage {stage} missing delta_vs_measured"))?;
+        ensure!(
+            row["beyond_half_padding"].as_bool() == Some(false),
+            "{name} stage {stage} failed drift check (beyond_half_padding={:?}, delta={delta})",
+            row["beyond_half_padding"]
+        );
+        deltas.push((name, delta));
+    }
+    Ok(deltas)
+}
+
+/// Fail-closed qualification checker over the shared diagnostic `memory_reconciliation`
+/// snapshot (`reconcile::snapshot()`).
+///
+/// - Runtime `capture()` remains purely diagnostic (never refuses serving).
+/// - RTX rows (`ready` and optional `first_request`) enforce zero `other_bytes`, finite
+///   `delta_vs_measured`, measured graph level, and `beyond_half_padding == false`.
+/// - Ordinary `pre_media_preweight` Spark rows enforce the `#335` §11.1 single-interval
+///   check against `witness.admitted_free_bytes == witness.sampled_free_bytes`.
+/// - Selected `post_media_preweight` Spark rows enforce the two-interval check (RFC I1):
+///   - **Interval 1 (pre-media -> post-media)**: exact `F_admit = min(F_pre, F_post + M_plan)`,
+///     effective expert free `F_admit - M_plan <= min(F_pre - M_plan, F_post)`, native
+///     `media_reserved_bytes` within `[planned_native, M_plan]`, and observed drop
+///     `F_pre - F_post` reconciled against named media owners within the documented bound.
+///   - **Interval 2 (post-media worker baseline -> ready)**: compares like phase to like
+///     phase (`worker_baseline` vs `post_media_free`, never vs pre-media `F_admit`), enforces
+///     zero `other_bytes`, retained media occupancy at `ready`, and launch-relative expert
+///     `delta_vs_measured` within the documented bound.
+#[allow(dead_code)]
+pub(crate) fn qualify_snapshot(
+    snapshot: &Value,
+    expected: &QualificationExpectation,
+) -> Result<QualificationReport> {
+    for &rank in &expected.media_spark_ranks {
+        ensure!(
+            rank < expected.spark_ranks,
+            "media Spark rank {rank} outside expected spark_ranks {}",
+            expected.spark_ranks
+        );
+    }
+    if let Some(sessions) = &expected.expected_spark_sessions {
+        ensure!(
+            sessions.len() == expected.spark_ranks,
+            "expected_spark_sessions length {} differs from spark_ranks {}",
+            sessions.len(),
+            expected.spark_ranks
+        );
+        let unique: BTreeSet<u64> = sessions.iter().copied().collect();
+        ensure!(
+            unique.len() == sessions.len() && sessions.iter().all(|&id| id != 0),
+            "expected_spark_sessions must be nonzero and distinct"
+        );
+    }
+
+    let rtx_ready_deltas = qualify_rtx_stage(snapshot, "ready", expected.rtx_ranks)?;
+    let rtx_first_request_deltas = if expected.require_first_request {
+        qualify_rtx_stage(snapshot, "first_request", expected.rtx_ranks)?
+    } else {
+        Vec::new()
+    };
+
+    let ready_rows = snapshot["ready"]["devices"]
+        .as_array()
+        .context("memory reconciliation stage \"ready\" missing devices array")?;
+    let mut spark_by_rank: BTreeMap<usize, &Value> = BTreeMap::new();
+    for row in ready_rows {
+        let Some(name) = row["device"].as_str() else { continue };
+        let Some(rank) = name.strip_prefix("spark").and_then(|n| n.trim_start_matches('.').parse::<usize>().ok()) else {
+            continue;
+        };
+        ensure!(
+            rank < expected.spark_ranks,
+            "unexpected Spark row {name} outside expected 0..{}",
+            expected.spark_ranks
+        );
+        ensure!(spark_by_rank.insert(rank, row).is_none(), "duplicate Spark row {name} in stage ready");
+    }
+
+    if expected.spark_ranks == 0 {
+        return Ok(QualificationReport {
+            rtx_ready_deltas,
+            rtx_first_request_deltas,
+            spark_ranks: Vec::new(),
+        });
+    }
+
+    let first_spark = spark_by_rank
+        .get(&0)
+        .copied()
+        .context("missing spark0 row in stage ready")?;
+    let coord_prov = &first_spark["provenance"]["coordinator"];
+    let witness_array = coord_prov["spark_preweight"]
+        .as_array()
+        .context("missing coordinator spark_preweight witnesses in reconciliation provenance")?;
+    let witnesses: Vec<PreweightRankWitness> = witness_array
+        .iter()
+        .map(|item| serde_json::from_value(item.clone()).context("invalid PreweightRankWitness entry"))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        witnesses.len() == expected.spark_ranks,
+        "spark_preweight witness count {} differs from expected spark_ranks {}",
+        witnesses.len(),
+        expected.spark_ranks
+    );
+    let mut witness_by_rank: BTreeMap<usize, &PreweightRankWitness> = BTreeMap::new();
+    let mut seen_sessions = BTreeSet::new();
+    for witness in &witnesses {
+        ensure!(
+            witness.rank < expected.spark_ranks,
+            "spark_preweight witness rank {} outside 0..{}",
+            witness.rank,
+            expected.spark_ranks
+        );
+        ensure!(
+            witness_by_rank.insert(witness.rank, witness).is_none(),
+            "duplicate spark_preweight witness for rank {}",
+            witness.rank
+        );
+        ensure!(
+            witness.session_id != 0 && seen_sessions.insert(witness.session_id),
+            "spark{} pre-weight witness carries zero or duplicate session_id {:#018x}",
+            witness.rank,
+            witness.session_id
+        );
+    }
+
+    // If provenance names a serving_encoder with Spark ranks, it must agree with expected media ranks.
+    if let Some(enc) = coord_prov.get("serving_encoder").filter(|v| !v.is_null()) {
+        if let Some(ranks) = enc["spark_ranks"].as_array() {
+            let declared: BTreeSet<usize> = ranks
+                .iter()
+                .map(|r| r.as_u64().and_then(|v| usize::try_from(v).ok()).context("invalid serving_encoder spark rank"))
+                .collect::<Result<BTreeSet<_>>>()?;
+            ensure!(
+                declared == expected.media_spark_ranks,
+                "provenance serving_encoder spark_ranks {declared:?} differs from expected media_spark_ranks {:?}",
+                expected.media_spark_ranks
+            );
+        }
+    }
+
+    let mut qualified_sparks = Vec::with_capacity(expected.spark_ranks);
+    for rank in 0..expected.spark_ranks {
+        let name = format!("spark{rank}");
+        let row = spark_by_rank
+            .get(&rank)
+            .copied()
+            .with_context(|| format!("missing Spark row {name} in stage ready"))?;
+        let witness = witness_by_rank
+            .get(&rank)
+            .copied()
+            .with_context(|| format!("missing spark_preweight witness for {name}"))?;
+        if let Some(expected_sessions) = &expected.expected_spark_sessions {
+            ensure!(
+                witness.session_id == expected_sessions[rank],
+                "{name} witness session {:#018x} differs from expected {:#018x}",
+                witness.session_id,
+                expected_sessions[rank]
+            );
+        }
+        ensure!(
+            row["unavailable_reason"].is_null(),
+            "{name} stage ready unavailable: {}",
+            row["unavailable_reason"]
+        );
+        let other = row["owners"]["other_bytes"]
+            .as_u64()
+            .with_context(|| format!("{name} stage ready missing owners.other_bytes"))?;
+        ensure!(other == 0, "{name} stage ready carries forbidden nonzero other_bytes ({other})");
+        let worker_baseline = row["baseline_allocatable_free_bytes"]
+            .as_u64()
+            .with_context(|| format!("{name} stage ready missing baseline_allocatable_free_bytes"))?;
+        let delta_vs_measured = row["delta_vs_measured"]
+            .as_i64()
+            .map(i128::from)
+            .with_context(|| format!("{name} stage ready missing delta_vs_measured"))?;
+        let bound = i128::from(expected.spark_interval_bound_bytes.unwrap_or(witness.reserve_bytes));
+        let is_media = expected.media_spark_ranks.contains(&rank);
+
+        if !is_media {
+            // Ordinary PreMediaPreweight rank (#335 §11.1 contract).
+            ensure!(
+                witness.phase == "pre_media_preweight",
+                "{name} is not a selected media rank, but witness reported phase {:?}",
+                witness.phase
+            );
+            ensure!(
+                witness.pre_media_free_bytes.is_none()
+                    && witness.media_reserved_bytes == 0
+                    && witness.planned_vision_bytes.is_none()
+                    && witness.planned_native_ledger_bytes.is_none()
+                    && witness.planned_blas_bytes.is_none(),
+                "{name} non-media rank carries unexpected media witness fields"
+            );
+            ensure!(
+                witness.admitted_free_bytes == witness.sampled_free_bytes,
+                "{name} pre-media admitted_free_bytes ({}) differs from sampled_free_bytes ({})",
+                witness.admitted_free_bytes,
+                witness.sampled_free_bytes
+            );
+            let baseline_drift = i128::from(worker_baseline) - i128::from(witness.admitted_free_bytes);
+            ensure!(
+                baseline_drift.abs() <= bound,
+                "{name} pre-media worker baseline ({worker_baseline}) disagrees with admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift})",
+                witness.admitted_free_bytes
+            );
+            ensure!(
+                delta_vs_measured.abs() <= bound,
+                "{name} launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
+            );
+            qualified_sparks.push(SparkRankQualification {
+                rank,
+                session_id: witness.session_id,
+                post_media: false,
+                interval1_media_consumed_bytes: None,
+                interval1_planned_vision_bytes: None,
+                interval1_effective_expert_free_bytes: None,
+                interval2_expert_delta_bytes: delta_vs_measured,
+            });
+        } else {
+            // Selected PostMediaPreweight rank (RFC I1 two-interval contract).
+            ensure!(
+                witness.phase == "post_media_preweight",
+                "{name} is a selected media rank, but witness reported phase {:?} (expected post_media_preweight)",
+                witness.phase
+            );
+            let pre_media = witness
+                .pre_media_free_bytes
+                .with_context(|| format!("{name} post-media witness missing pre_media_free_bytes"))?;
+            let post_media = witness.sampled_free_bytes;
+            ensure!(
+                witness.physical_bytes > 0
+                    && pre_media > 0
+                    && pre_media < witness.physical_bytes
+                    && post_media > 0
+                    && post_media < witness.physical_bytes,
+                "{name} post-media witness bounds invalid (pre={pre_media}, post={post_media}, physical={})",
+                witness.physical_bytes
+            );
+            let planned_vision = witness
+                .planned_vision_bytes
+                .with_context(|| format!("{name} post-media witness missing planned_vision_bytes"))?;
+            let planned_native = witness
+                .planned_native_ledger_bytes
+                .with_context(|| format!("{name} post-media witness missing planned_native_ledger_bytes"))?;
+            let planned_blas = witness
+                .planned_blas_bytes
+                .with_context(|| format!("{name} post-media witness missing planned_blas_bytes"))?;
+            ensure!(
+                planned_vision > 0
+                    && planned_native > 0
+                    && planned_blas > 0
+                    && planned_native.checked_add(planned_blas) == Some(planned_vision),
+                "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
+            );
+            ensure!(
+                witness.media_reserved_bytes >= planned_native && witness.media_reserved_bytes <= planned_vision,
+                "{name} media_reserved_bytes ({}) outside planned media owner envelope [{planned_native}, {planned_vision}]",
+                witness.media_reserved_bytes
+            );
+
+            // Interval 1: pre-media -> post-media (media tower owners + exact admission reconciliation).
+            let expected_admitted = pre_media.min(post_media.saturating_add(planned_vision));
+            ensure!(
+                witness.admitted_free_bytes == expected_admitted,
+                "{name} Interval 1 admitted_free_bytes ({}) differs from min(pre_media={pre_media}, post_media+M_plan={})",
+                witness.admitted_free_bytes,
+                post_media.saturating_add(planned_vision)
+            );
+            ensure!(
+                witness.admitted_free_bytes >= planned_vision,
+                "{name} Interval 1 admitted_free_bytes ({}) smaller than planned_vision ({planned_vision})",
+                witness.admitted_free_bytes
+            );
+            let effective_expert_free = witness.admitted_free_bytes - planned_vision;
+            ensure!(
+                effective_expert_free <= pre_media.saturating_sub(planned_vision)
+                    && effective_expert_free <= post_media,
+                "{name} Interval 1 effective expert free ({effective_expert_free}) violates pre/post bounds"
+            );
+            let media_consumed = i128::from(pre_media) - i128::from(post_media);
+            ensure!(
+                media_consumed <= i128::from(planned_vision) + bound,
+                "{name} Interval 1 observed media consumption ({media_consumed}) exceeds planned media ({planned_vision}) + bound ({bound})"
+            );
+            ensure!(
+                media_consumed >= i128::from(witness.media_reserved_bytes) - bound,
+                "{name} Interval 1 observed media consumption ({media_consumed}) falls short of reported media_reserved_bytes ({}) beyond bound ({bound})",
+                witness.media_reserved_bytes
+            );
+
+            // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
+            let baseline_drift = i128::from(worker_baseline) - i128::from(post_media);
+            ensure!(
+                baseline_drift.abs() <= bound,
+                "{name} Interval 2 worker post-media baseline ({worker_baseline}) disagrees with witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift})"
+            );
+            ensure!(
+                delta_vs_measured.abs() <= bound,
+                "{name} Interval 2 launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
+            );
+            if let Some(abs_used) = row["absolute_allocatable_used_bytes"].as_u64() {
+                ensure!(
+                    abs_used >= witness.media_reserved_bytes,
+                    "{name} ready absolute_allocatable_used_bytes ({abs_used}) dropped below retained media_reserved_bytes ({})",
+                    witness.media_reserved_bytes
+                );
+            }
+
+            qualified_sparks.push(SparkRankQualification {
+                rank,
+                session_id: witness.session_id,
+                post_media: true,
+                interval1_media_consumed_bytes: Some(media_consumed),
+                interval1_planned_vision_bytes: Some(planned_vision),
+                interval1_effective_expert_free_bytes: Some(effective_expert_free),
+                interval2_expert_delta_bytes: delta_vs_measured,
+            });
+        }
+    }
+
+    Ok(QualificationReport {
+        rtx_ready_deltas,
+        rtx_first_request_deltas,
+        spark_ranks: qualified_sparks,
+    })
 }
 
 #[cfg(test)]
@@ -579,5 +996,201 @@ mod tests {
         let exceeded = row("rtx0", Some(210), &owners, Some(120), json!({}), None);
         assert_eq!(exceeded["graph_reserve_slack"], -20);
         assert_eq!(exceeded["delta_vs_measured"], 0);
+    }
+
+    #[test]
+    fn two_interval_qualification_joins_pre_and_post_media_spark_ranks_and_fails_closed() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        use cuteafd_loader::placement::families::qwen4::encoder;
+
+        let gb10 = 130_594_156_544u64;
+        let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = encoder::qwen_vision_scratch_bytes(
+            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 2 },
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "spark-first".into(),
+            shortfall: 0,
+        };
+        let planned = encoder::spark_planned_vision(&placement, 2)?;
+        let native = planned.native_ledger_bytes();
+        let blas = planned.blas_bytes;
+        let m_plan = planned.total_resident_bytes();
+        assert_eq!(native + blas, m_plan);
+
+        let build_snapshot = |post_media_drop: u64, worker_baseline_override: Option<u64>,
+                              spark2_expert_drift: i64, media_reserved: u64,
+                              spark2_phase: &str, spark0_phase: &str,
+                              rtx_other: u64, spark_other: u64| -> Value {
+            let pre_free = [120u64 << 30, 119 << 30, 121 << 30];
+            let post2 = pre_free[2] - post_media_drop;
+            let admitted2 = pre_free[2].min(post2.saturating_add(m_plan));
+            let witnesses = vec![
+                PreweightRankWitness {
+                    rank: 0, session_id: 0x1001, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                    phase: spark0_phase.into(),
+                    admitted_free_bytes: pre_free[0], sampled_free_bytes: pre_free[0],
+                    pre_media_free_bytes: (spark0_phase == "post_media_preweight").then_some(pre_free[0]),
+                    media_reserved_bytes: if spark0_phase == "post_media_preweight" { native } else { 0 },
+                    planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    source: "spark0".into(),
+                },
+                PreweightRankWitness {
+                    rank: 1, session_id: 0x1002, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                    phase: "pre_media_preweight".into(),
+                    admitted_free_bytes: pre_free[1], sampled_free_bytes: pre_free[1],
+                    pre_media_free_bytes: None, media_reserved_bytes: 0,
+                    planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    source: "spark1".into(),
+                },
+                PreweightRankWitness {
+                    rank: 2, session_id: 0x1003, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                    phase: spark2_phase.into(),
+                    admitted_free_bytes: admitted2, sampled_free_bytes: post2,
+                    pre_media_free_bytes: (spark2_phase == "post_media_preweight").then_some(pre_free[2]),
+                    media_reserved_bytes: if spark2_phase == "post_media_preweight" { media_reserved } else { 0 },
+                    planned_vision_bytes: (spark2_phase == "post_media_preweight").then_some(m_plan),
+                    planned_native_ledger_bytes: (spark2_phase == "post_media_preweight").then_some(native),
+                    planned_blas_bytes: (spark2_phase == "post_media_preweight").then_some(blas),
+                    source: "spark2".into(),
+                },
+            ];
+            let provenance = json!({
+                "schema_version": 1,
+                "family": "qwen4_moe",
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                "spark_world": 3,
+                "spark_preweight": witnesses,
+                "serving_encoder": {
+                    "kind": format!("{:?}", placement.kind),
+                    "spark_ranks": [2],
+                    "weights": weights,
+                    "scratch": scratch,
+                }
+            });
+            let rtx_owners = DeviceBreakdown {
+                device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+                workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: rtx_other,
+                reserve_overridden: false,
+                reserve: vec![
+                    ReserveComponent { name: "graph reserve".into(), bytes: 140 << 20 },
+                    ReserveComponent { name: "release padding".into(), bytes: 512 << 20 },
+                ],
+            };
+            let spark_owner = |rank: usize| DeviceBreakdown {
+                device: format!("spark{rank}"), cap_bytes: gb10, weights_bytes: 10 << 30,
+                workspace_bytes: 1 << 30, kv_bytes: 0, other_bytes: if rank == 2 { spark_other } else { 0 },
+                reserve_overridden: false, reserve: vec![],
+            };
+            let mut inputs = json!({
+                "memory_reconciliation_provenance": provenance,
+                "device.rtx0": rtx_owners,
+            });
+            let mut worker_samples = BTreeMap::new();
+            for rank in 0..3usize {
+                let owners = spark_owner(rank);
+                inputs[format!("device.spark{rank}")] = json!(owners);
+                let base = if rank == 2 {
+                    worker_baseline_override.unwrap_or(post2)
+                } else {
+                    pre_free[rank]
+                };
+                let expert_used = (11i128 << 30) + if rank == 2 { i128::from(spark2_expert_drift) } else { 0 };
+                let ready_free = (i128::from(base) - expert_used) as u64;
+                worker_samples.insert(rank as u32, json!({
+                    "owners": owners,
+                    "owner_ledger": {"mapped_ring_bytes": 0},
+                    "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                    "physical_sample": {
+                        "cuda_used_bytes": gb10 - ready_free,
+                        "baseline_allocatable_free_bytes": base,
+                        "endpoint_rings_allocated": true,
+                    }
+                }));
+            }
+            let rtx_used = (22u64 << 30) + (100 << 20) + rtx_other;
+            let rtx_free = ((96u64 << 30) - rtx_used) as usize;
+            let ready = capture_with("ready", &inputs, &worker_samples,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((100 << 20, 100 << 20))).unwrap();
+            let first = capture_with("first_request", &inputs, &worker_samples,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((100 << 20, 100 << 20))).unwrap();
+            json!({"schema_version": 1, "ready": ready, "first_request": first})
+        };
+
+        let expect = QualificationExpectation {
+            rtx_ranks: 1,
+            spark_ranks: 3,
+            media_spark_ranks: BTreeSet::from([2]),
+            expected_spark_sessions: Some(vec![0x1001, 0x1002, 0x1003]),
+            require_first_request: true,
+            spark_interval_bound_bytes: None,
+        };
+
+        // Case 1: Lazy unmaterialized SM121 cuBLAS at pre-weight (drop == native < M_plan): PASSES cleanly!
+        let lazy_snap = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        let lazy_report = qualify_snapshot(&lazy_snap, &expect)?;
+        assert_eq!(lazy_report.rtx_ready_deltas, vec![("rtx0".into(), 0)]);
+        assert_eq!(lazy_report.rtx_first_request_deltas, vec![("rtx0".into(), 0)]);
+        assert_eq!(lazy_report.spark_ranks.len(), 3);
+        assert!(!lazy_report.spark_ranks[0].post_media);
+        assert!(!lazy_report.spark_ranks[1].post_media);
+        assert!(lazy_report.spark_ranks[2].post_media);
+        assert_eq!(lazy_report.spark_ranks[2].interval1_media_consumed_bytes, Some(i128::from(native)));
+        assert_eq!(lazy_report.spark_ranks[2].interval1_planned_vision_bytes, Some(m_plan));
+        assert_eq!(lazy_report.spark_ranks[2].interval1_effective_expert_free_bytes, Some((121u64 << 30) - m_plan));
+        assert_eq!(lazy_report.spark_ranks[2].interval2_expert_delta_bytes, 0);
+
+        // Case 2: Materialized SM121 cuBLAS at pre-weight (drop == M_plan): PASSES cleanly!
+        let eager_snap = build_snapshot(m_plan, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        let eager_report = qualify_snapshot(&eager_snap, &expect)?;
+        assert_eq!(eager_report.spark_ranks[2].interval1_media_consumed_bytes, Some(i128::from(m_plan)));
+
+        // Negative 1: Comparing post-media worker baseline against pre-media F_admit (wrong phase!) FAILS CLOSED.
+        let wrong_phase_baseline = build_snapshot(native, Some(121u64 << 30), 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&wrong_phase_baseline, &expect).is_err());
+
+        // Negative 2: Interval 1 unexplained drop past M_plan + reserve FAILS CLOSED.
+        let leak_i1 = build_snapshot(m_plan + 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&leak_i1, &expect).is_err());
+
+        // Negative 3: Interval 2 expert delta past reserve FAILS CLOSED.
+        let drift_i2 = build_snapshot(native, None, 1, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&drift_i2, &expect).is_err());
+
+        // Negative 4: Under-reported media_reserved_bytes (< native ledger) FAILS CLOSED.
+        let under_reserved = build_snapshot(native, None, 0, native - 1, "post_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&under_reserved, &expect).is_err());
+
+        // Negative 5: Missing PostMediaPreweight on selected media rank FAILS CLOSED.
+        let missing_post = build_snapshot(native, None, 0, native, "pre_media_preweight", "pre_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&missing_post, &expect).is_err());
+
+        // Negative 6: Unexpected PostMediaPreweight on non-media rank 0 FAILS CLOSED.
+        let unexpected_post = build_snapshot(native, None, 0, native, "post_media_preweight", "post_media_preweight", 0, 0);
+        assert!(qualify_snapshot(&unexpected_post, &expect).is_err());
+
+        // Negative 7: Session ID mismatch FAILS CLOSED.
+        let mut bad_session = expect.clone();
+        bad_session.expected_spark_sessions = Some(vec![0x1001, 0x1002, 0x9999]);
+        assert!(qualify_snapshot(&lazy_snap, &bad_session).is_err());
+
+        // Negative 8: Nonzero other_bytes on RTX or Spark FAILS CLOSED.
+        let rtx_other = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 1, 0);
+        assert!(qualify_snapshot(&rtx_other, &expect).is_err());
+        let spark_other = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 1);
+        assert!(qualify_snapshot(&spark_other, &expect).is_err());
+
+        Ok(())
     }
 }

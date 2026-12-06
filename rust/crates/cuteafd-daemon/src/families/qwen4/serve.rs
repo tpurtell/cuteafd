@@ -69,6 +69,9 @@ pub(crate) struct ServeArgs {
     /// Admitted resident Spark encoder endpoints, in replica order.
     #[arg(long)]
     pub vision_peers: Option<String>,
+    /// Physical Spark ranks matching `--vision-peers` in replica order (from planner).
+    #[arg(long, requires = "vision_peers")]
+    pub vision_peer_ranks: Option<String>,
     /// Shared planner admission hash (required with --vision-peers).
     #[arg(long, requires = "vision_peers")]
     pub encoder_plan_hash: Option<String>,
@@ -205,18 +208,25 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
         return Ok(());
     }
-    let (mut vision, prefix) = match super::media::ReadyVision::load_for_arch(
-        &args, &opened.library, opened.cfg.architecture, vision, &prefix, media_cache_bytes, remote) {
-        Ok(vision) => vision,
+    args.serving_encoder = match super::media::ReadyVision::plan(
+        &args, opened.cfg.architecture, vision, remote.as_ref(),
+    ) {
+        Ok(encoder) => encoder,
         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
     };
-    args.planner_media_weights = vision.as_ref().and_then(|vision| vision.weights);
-    let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
-    let preparer = vision.as_ref().map(|vision| vision.preparer.clone());
-    let (encoder, bytes) = vision.map_or((crate::shared::qwen::Encoder::Off, 0), |vision| (vision.encoder, vision.cache_bytes));
+    let (prefix, bytes) = if args.serving_encoder.is_some() {
+        match prefix.with_media_headroom(media_cache_bytes) {
+            Ok(resolved) => resolved,
+            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+        }
+    } else {
+        (prefix, 0)
+    };
+    // Two-phase load: local RTX vision is NOT pre-allocated before pre-weight sampling;
+    // the shared recipe prices `args.serving_encoder` once, then `ReadyVision::load` runs
+    // inside `with_engine_media` immediately after admission succeeds.
+    args.planner_media_weights = None;
     args.planner_media_cache_bytes = bytes as u64;
-    let health = encoder.health_handle();
-    let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
     // The MoE named mark arena is part of the shared solve even with a
     // pinned KV pool. Use the same runtime mark rule before either solve.
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
@@ -227,9 +237,23 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         args.planner_prefix_bytes = Some(slots as u64 * mark as u64);
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
+    let prepared = std::cell::RefCell::new(None);
     let mut ready = Some(ready);
-    let result = opened.with_engine_media(&args, media_push.records(), |engine| {
+    let result = opened.with_engine_media(&args, || {
+        let vision = super::media::ReadyVision::load(
+            &args, &opened.library, opened.cfg.architecture, vision, bytes, remote,
+        )?;
+        let records = vision.as_ref().map(|vision| vision.push.records()).unwrap_or_default();
+        *prepared.borrow_mut() = vision;
+        Ok(records)
+    }, |engine| {
+        let mut vision = prepared.borrow_mut().take();
+        let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
         media_push.commit()?;
+        let preparer = vision.as_ref().map(|vision| vision.preparer.clone());
+        let encoder = vision.map_or(crate::shared::qwen::Encoder::Off, |vision| vision.encoder);
+        let health = encoder.health_handle();
+        let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
         anyhow::ensure!(engine.weights.layers.len() == engine.cfg.layers, "serve-qwen4 needs every layer");
         anyhow::ensure!(engine.experts().is_some(),
             "serve-qwen4 needs --peers (or --local-experts) for the routed experts");
@@ -339,7 +363,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn probe_features(&self, prompt: &scheduler::Prompt, media: &mut cuteafd_engine::media::RequestMedia,
         cache: &mut EmbeddingCache, snapshot: &std::path::Path) -> Result<()> {
-        super::media::probe_features(prompt, media, cache, snapshot)
+        super::media::probe_features(prompt, media, cache, snapshot, self.engine.cfg.architecture)
     }
     fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &cuteafd_engine::media::RequestMedia)
         -> Result<Self::Coordinates> {
@@ -498,5 +522,20 @@ mod launch_argv_tests {
             "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
             "--local-experts", "--qwen4-moe-receipts", "/var/lib/qwen4moe-witness.json",
         ]).is_err());
+
+        // Remote vision with explicit --vision-peer-ranks and zero media cache parses cleanly.
+        let hash = "ab".repeat(32);
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+            "--peers", "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441",
+            "--vision-peers", "192.0.2.3:19442",
+            "--vision-peer-ranks", "2",
+            "--encoder-plan-hash", &hash,
+            "--encoder-revision", "7e689cc8aa1658cac9c3186dacd502852f312385",
+            "--media-cache-bytes", "0",
+        ]).unwrap();
+        let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("expected ServeQwen4"); };
+        assert_eq!(args.vision_peer_ranks.as_deref(), Some("2"));
+        assert_eq!(args.media_cache_bytes, Some(0));
     }
 }

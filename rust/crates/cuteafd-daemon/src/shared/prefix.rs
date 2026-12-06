@@ -355,6 +355,13 @@ mod tests {
                         testing::t("model.visual.blocks.0.norm1.bias", "BF16", &[1152])];
                     testing::write_snapshot(dir.path(), &config, &tensors, None);
                 }
+                "qwen4_moe" => {
+                    let kit_dir = dir.path().join("kit");
+                    options.workspace_manifest = Some(testing::write_qwen4_moe_fixture(dir.path(), &kit_dir, false)?);
+                    options.context_tokens = 32768;
+                    options.prefill_rows = 128;
+                    options.native_mtp_layers = 0;
+                }
                 "glm5_flash" => {
                     let mut config = testing::glm5_flash_config(2);
                     config["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
@@ -402,7 +409,7 @@ mod tests {
                         assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
                         bytes as u64
                     };
-                    let planned = if adapter.id() == "glm5_flash" {
+                    let planned = if matches!(adapter.id(), "glm5_flash" | "qwen4_moe") {
                         use cuteafd_loader::placement::planner::{Location, Phase};
                         let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                         let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
@@ -415,10 +422,23 @@ mod tests {
                         let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
                         let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
                             row.budget == host.id && row.phase == phase).unwrap().owned;
-                        assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
-                            "media cache must not exist before Warmup");
-                        for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
-                            assert_eq!(owned(phase) - zero_owned(phase), runtime);
+                        if adapter.id() == "glm5_flash" {
+                            assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
+                                "media cache must not exist before Warmup");
+                            for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
+                                assert_eq!(owned(phase) - zero_owned(phase), runtime);
+                            }
+                        } else {
+                            // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
+                            // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
+                            assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
+                                "media cache must not exist during Load");
+                            for phase in [Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
+                                assert_eq!(owned(phase) - zero_owned(phase), runtime);
+                            }
+                            let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
+                                .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
+                            assert_eq!(host_items, runtime, "qwen4_moe host_ledger and phase_ledger must agree");
                         }
                         owned(Phase::Ready) - zero_owned(Phase::Ready)
                     } else {
@@ -430,7 +450,7 @@ mod tests {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_spark", "qwen4"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }

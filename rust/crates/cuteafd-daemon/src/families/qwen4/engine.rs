@@ -673,7 +673,6 @@ mod tests {
         let plan = super::super::validate_moe_startup_args(
             &cli.engine,
             &cfg,
-            false,
             cuteafd_loader::placement::families::qwen4::moe_plan::MountMode::DirectMount,
         )?;
         assert!(plan.shape.graphs);

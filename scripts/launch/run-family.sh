@@ -1547,9 +1547,9 @@ if [[ "$family" == lfm3 ]]; then
     release_die "LFM3 has no FP8 attention tier (ATTENTION_PRECISION=bf16)"
 fi
 if [[ "$family" == qwen4_moe ]]; then
-  case "$vision:$audio" in
-    auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
-    *) release_die "Qwen4 MoE bundled media execution is not qualified" ;;
+  case "$audio" in
+    auto|off) audio=off ;;
+    *) release_die "Qwen4 MoE has no bundled audio tower" ;;
   esac
 fi
 # VISION and AUDIO default to auto for every family, as the release configs
@@ -2165,7 +2165,7 @@ release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buc
 if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
-if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
+if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
   # Text-only frozen daemons can predate the optional media-cache flag.
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")
 fi
@@ -3248,7 +3248,7 @@ if [[ -n "$expert_input" && "$expert_input" != fp8 ]]; then
     fi
   done
 fi
-if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == glm5_flash
+if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == glm5_flash
           || "$family" == muse_spark || "$family" == minimax_m3 || "$family" == kimi_k3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == hy4_flash || "$family" == hy4 || "$checkpoint_family" == mistral_large4 ) && "$vision" != off ]] &&
    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("vision_config") else 1)' "$root/snapshots/$revision/$selected_config"; } ||
    [[ "$audio" != off ]]; then
@@ -3262,7 +3262,11 @@ pending = (p.get("startup_admission") in ("pmul_role_modules", "pmul_role_module
                    for k in ("coordinator_seal", "spark_seal", "spark_manifest_sha256")))
 assert p["placement_supported"] and (p["fits"] or pending), "encoder deployment cannot fit: "+str(p.get("hints"))
 k=e["kind"] if e else {"kind":"off"}; kind=k["kind"]; h=p["encoder_plan_hash"]
-cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160}.get(sys.argv[1],4096))
+if sys.argv[1]=="qwen4_moe":
+    cap=p.get("max_image_tokens")
+    assert cap==1024, f"qwen4_moe encoder plan requires exact max_image_tokens=1024, got {cap!r}"
+else:
+    cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160}.get(sys.argv[1],4096))
 assert type(cap) is int and 1<=cap<=16698, "invalid encoder image cap"
 assert len(h)==64 and all(c in "0123456789abcdef" for c in h), "invalid encoder plan hash"
 if kind=="spark":
@@ -3280,7 +3284,7 @@ else: raise ValueError("idle-host launch needs an explicit inventory")
       vision_peers+=("$(get "SPARK_${encoder_rank}_LANE_A"):$encoder_port")
     done
     family_args+=(--vision-peers "$(IFS=,; printf '%s' "${vision_peers[*]}")" --encoder-plan-hash "$encoder_hash" --encoder-revision "$revision")
-    if [[ "$family" == glm5_flash ]]; then
+    if [[ "$family" == glm5_flash || "$family" == qwen4_moe || "$family" == qwen4 ]]; then
       # Internal plan-derived physical identities, never a user configuration key.
       family_args+=(--vision-peer-ranks "$(IFS=,; printf '%s' "${encoder_ranks[*]}")")
     fi
@@ -3352,7 +3356,7 @@ media_capabilities() {
   media_caps=()
   if [[ "$wants_vision" == true ]]; then
     case "$checkpoint_family" in
-      qwen4|glm5_flash|muse_spark|mistral_large4|minimax_m3|kimi_k3|inkling2|inkling2_mini|step5|hy4_flash|hy4) media_caps+=(vision) ;;
+      qwen4|qwen4_moe|glm5_flash|muse_spark|mistral_large4|minimax_m3|kimi_k3|inkling2|inkling2_mini|step5|hy4_flash|hy4) media_caps+=(vision) ;;
     esac
   fi
   if [[ "$wants_audio" == true ]]; then

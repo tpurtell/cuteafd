@@ -110,33 +110,66 @@ impl StillEncoder {
     }
 
     pub fn require_spark_worker(&self, variables: &[Variable], requires: &mut Vec<Requires>) {
-        let Some(encoder) = variables.iter().position(|v| matches!(v, Variable::Encoder(_))) else { return; };
-        for (option, placement) in self.candidates.iter().enumerate() {
-            for rank in placement.spark_ranks() {
+        require_spark_worker_for(&self.candidates, variables, requires);
+    }
+    pub fn admitted(&self,solved:&ResolvedPlan)->Option<EncoderPlacement> {
+        solved.decisions.encoder.and_then(|index|self.candidates.get(index).cloned())
+    }
+}
+
+/// Shared retained-worker rule for every Spark encoder candidate: a Spark tower
+/// option requires an active expert worker on each physical rank it names.
+/// When `Variable::Onboard` is present, at least one layer must remain offboarded
+/// (`count < layers.len()`). When `Variable::ExpertHome` is present, `rank` must
+/// belong to its selected rank set. When neither exists, every Spark option is
+/// infeasible (no vision-only idle Spark admission).
+pub(crate) fn require_spark_worker_for(
+    candidates: &[EncoderPlacement],
+    variables: &[Variable],
+    requires: &mut Vec<Requires>,
+) {
+    let Some(encoder) = variables.iter().position(|v| matches!(v, Variable::Encoder(_))) else { return; };
+    let has_onboard = variables.iter().any(|domain| matches!(domain, Variable::Onboard { .. }));
+    let has_expert_home = variables.iter().any(|domain| matches!(domain, Variable::ExpertHome { .. }));
+    for (option, placement) in candidates.iter().enumerate() {
+        for rank in placement.spark_ranks() {
+            if has_onboard {
                 let mut retained = Vec::new();
                 // Families here have one ordered onboarding prefix shared by every Spark.
                 for (variable, domain) in variables.iter().enumerate() {
                     if let Variable::Onboard { layers, counts, .. } = domain {
-                        retained.extend(counts.iter().enumerate().filter(|(_, count)| **count < layers.len())
-                            .map(|(option, _)| Choice { variable, option }));
-                    }
-                }
-                if !variables.iter().any(|domain| matches!(domain, Variable::Onboard { .. })) {
-                    for (variable, domain) in variables.iter().enumerate() {
-                        if let Variable::ExpertHome { layers, rank_sets } = domain {
-                            if !layers.is_empty() {
-                                retained.extend(rank_sets.iter().enumerate().filter(|(_, ranks)| ranks.contains(&(rank as u8)))
-                                    .map(|(option, _)| Choice { variable, option }));
-                            }
-                        }
+                        retained.extend(
+                            counts
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, count)| **count < layers.len())
+                                .map(|(opt, _)| Choice { variable, option: opt }),
+                        );
                     }
                 }
                 requires.push(Requires { when: Choice { variable: encoder, option }, any_of: retained });
             }
+            if has_expert_home {
+                let mut rank_ok = Vec::new();
+                for (variable, domain) in variables.iter().enumerate() {
+                    if let Variable::ExpertHome { layers, rank_sets } = domain {
+                        if !layers.is_empty() {
+                            rank_ok.extend(
+                                rank_sets
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, ranks)| ranks.contains(&(rank as u8)))
+                                    .map(|(opt, _)| Choice { variable, option: opt }),
+                            );
+                        }
+                    }
+                }
+                requires.push(Requires { when: Choice { variable: encoder, option }, any_of: rank_ok });
+            }
+            if !has_onboard && !has_expert_home {
+                requires.push(Requires { when: Choice { variable: encoder, option }, any_of: Vec::new() });
+            }
         }
-    }
-    pub fn admitted(&self,solved:&ResolvedPlan)->Option<EncoderPlacement> {
-        solved.decisions.encoder.and_then(|index|self.candidates.get(index).cloned())
     }
 }
 

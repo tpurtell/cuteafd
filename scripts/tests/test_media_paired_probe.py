@@ -18,6 +18,9 @@ def feature_metadata(key, family):
         metadata["snapshot_identity"] = {
             "modeling_sha256": module.GLM_MODELING_SHA256,
             "image_processing_sha256": module.GLM_IMAGE_PROCESSING_SHA256}
+    if family == "qwen4_moe":
+        from qwen_media import locked_moe_feature_identity
+        metadata.update(snapshot_identity=locked_moe_feature_identity(), shape=[1,2048], fixture_sha256="b"*64)
     if family == "hy4_flash":
         metadata["snapshot_identity"] = {"source": "sglang@ccb8d9cc"}
     return metadata
@@ -241,7 +244,8 @@ def test_record_requires_native_identity_and_override_metadata(tmp_path):
 @pytest.mark.parametrize("family", module.FAMILIES)
 def test_reference_provenance_keeps_family_contract_exact(tmp_path, family):
     import copy
-    span = {"start": 0, "len": 1, "kind": "image", "key": "a" * 64, "grid": [1, 2, 2]}
+    span = {"start": 0, "len": 1, "kind": "image", "key": "a" * 64, "grid": [1, 2, 2],
+            "fixture": {"path": "image.png", "sha256": "b" * 64}}
     window = {"tokens": [9, 2], "score_from": 1, "media": [span]}
     metadata = feature_metadata(span["key"], family)
     (tmp_path / (span["key"] + ".json")).write_text(json.dumps(metadata))

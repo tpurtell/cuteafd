@@ -14,16 +14,36 @@ fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<s
     Ok(config.get("vision_config").is_some().then_some(config))
 }
 
+pub(super) fn local_vision_gpu(mode: MediaMode, device: i32, split_device: Option<i32>) -> Result<i32> {
+    // Explicit CLI indices name CUDA devices; defaults use logical rank policy.
+    if let MediaMode::Rtx(Some(gpu)) = mode {
+        return Ok(i32::try_from(gpu)?);
+    }
+    let rank = cuteafd_loader::plan::encoder::rtx_encoder_gpu(mode, false, 1 + usize::from(split_device.is_some()));
+    Ok(if rank == 0 { device } else { split_device.context("Qwen vision peer GPU")? })
+}
+
+fn cuda_arch_sm(arch: &str) -> Result<u32> {
+    arch.strip_prefix("sm_")
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .with_context(|| format!("invalid CUDA architecture label {arch:?}"))
+}
+
 pub(super) struct RemoteVision {
     addresses: Vec<std::net::SocketAddr>,
     plan_hash: [u8; 32],
     revision: String,
+    physical_ranks: Option<Vec<usize>>,
 }
 impl RemoteVision {
     pub fn from_args(args: &super::serve::ServeArgs) -> Result<Option<Self>> {
         let Some(peers) = &args.vision_peers else {
-            anyhow::ensure!(args.encoder_plan_hash.is_none() && args.encoder_revision.is_none(),
-                "encoder plan hash/revision require --vision-peers");
+            anyhow::ensure!(
+                args.encoder_plan_hash.is_none()
+                    && args.encoder_revision.is_none()
+                    && args.vision_peer_ranks.is_none(),
+                "encoder plan hash/revision/ranks require --vision-peers"
+            );
             return Ok(None);
         };
         anyhow::ensure!(matches!(args.vision, MediaMode::Auto | MediaMode::Spark(_)),
@@ -35,7 +55,34 @@ impl RemoteVision {
             .context("--vision-peers requires --encoder-plan-hash")?)?;
         let revision = args.encoder_revision.clone().context("--vision-peers requires --encoder-revision")?;
         anyhow::ensure!(!revision.is_empty(), "encoder revision must not be empty");
-        Ok(Some(Self { addresses, plan_hash, revision }))
+        let physical_ranks = if let Some(ranks) = args.vision_peer_ranks.as_deref() {
+            let parsed = ranks.split(',').map(|rank| rank.trim().parse::<usize>()
+                .context("vision peer rank must be a physical Spark index")).collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(parsed.len() == addresses.len(), "vision peer rank/endpoint counts differ");
+            let unique = parsed.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            anyhow::ensure!(unique.len() == parsed.len() && parsed.iter().all(|&rank| rank < 8),
+                "vision peer ranks must be distinct physical indices in 0..8");
+            if let MediaMode::Spark(Some(primary)) = args.vision {
+                anyhow::ensure!(parsed[0] == primary, "vision primary differs from the first physical peer rank");
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        Ok(Some(Self { addresses, plan_hash, revision, physical_ranks }))
+    }
+
+    pub(super) fn placement(&self, mode: MediaMode) -> Result<(cuteafd_loader::plan::encoder::EncoderKind, Vec<usize>)> {
+        use cuteafd_loader::plan::encoder::EncoderKind;
+        if let Some(ranks) = &self.physical_ranks {
+            return Ok((EncoderKind::Spark { rank: ranks[0] }, ranks[1..].to_vec()));
+        }
+        let MediaMode::Spark(Some(rank)) = mode else {
+            anyhow::bail!("remote Qwen vision requires planner-resolved physical Spark ranks (--vision-peer-ranks or explicit --vision spark:RANK)");
+        };
+        anyhow::ensure!(rank < 8 && self.addresses.len() == 1,
+            "remote Qwen vision replicas require --vision-peer-ranks");
+        Ok((EncoderKind::Spark { rank }, vec![]))
     }
 }
 
@@ -53,117 +100,153 @@ fn warn_cache_capacity(cache_bytes: usize, max_tokens: usize, width: usize) -> R
     Ok(())
 }
 
-/// Honor the Qwen4 MoE 2048-width vision qualification boundary (#779, distinct from
-/// FlashNext's qualified 2560-width tower):
-/// - `MediaMode::Off` and `MediaMode::Auto` without `--vision-peers` run text-only (`Ok(false)`).
-/// - Explicit RTX/Spark vision placement or `--vision-peers` fails closed until device qualification.
-pub(super) fn resolve_moe_vision_boundary(mode: MediaMode, has_remote: bool) -> Result<bool> {
-    if has_remote {
-        anyhow::bail!(
-            "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; \
-            distinct from FlashNext's 2560-width tower): omit --vision-peers to serve text-only"
-        );
-    }
-    match mode {
-        MediaMode::Off => Ok(false),
-        MediaMode::Auto => {
-            tracing::info!(
-                "Qwen4 MoE 2048-width vision tower is unqualified on device (#779); \
-                serving text-only under VISION=auto"
-            );
-            Ok(false)
-        }
-        MediaMode::Rtx(_) | MediaMode::Spark(_) => anyhow::bail!(
-            "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; \
-            distinct from FlashNext's 2560-width tower): serve text-only with VISION=off or VISION=auto"
-        ),
-    }
-}
-
 pub(super) struct ReadyVision {
     pub push: crate::shared::vision::push::Contribution,
     pub encoder: Encoder,
     pub preparer: Arc<MediaPreparer>,
     pub cache_bytes: usize,
-    pub weights: Option<(i32, cuteafd_loader::placement::ResidentWeights)>,
 }
 impl ReadyVision {
-    pub fn load(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary, mode: MediaMode, prefix: &super::serve::PrefixArgs,
-        cache_bytes: Option<u64>, remote: Option<RemoteVision>) -> Result<(Option<Self>, super::serve::PrefixArgs)> {
-        Self::load_for_arch(args, library, cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext,
-            mode, prefix, cache_bytes, remote)
+    /// Phase 1 (header-only, zero GPU allocation): resolve the fixed physical encoder
+    /// home and exact native ledger bytes before pre-weight CUDA sampling and admission.
+    pub fn plan(
+        args: &super::EngineArgs,
+        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+        mode: MediaMode,
+        remote: Option<&RemoteVision>,
+    ) -> Result<Option<cuteafd_loader::plan::encoder::EncoderPlacement>> {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok(None); };
+        let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
+        let spec = crate::shared::vision::TowerSpec::qwen(&args.snapshot, max_tokens)?;
+        let width = config["text_config"]["hidden_size"].as_u64().context("Qwen hidden_size")? as usize;
+        let expected_width = match arch {
+            Qwen4Architecture::Moe => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+            Qwen4Architecture::FlashNext => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+        };
+        anyhow::ensure!(
+            width == expected_width && spec.native.output_width as usize == width,
+            "Qwen vision tower output width {} differs from {:?} hidden width {width} (expected {expected_width})",
+            spec.native.output_width,
+            arch,
+        );
+        let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
+        let (kind, replicas) = if let Some(remote) = remote {
+            remote.placement(mode)?
+        } else {
+            anyhow::ensure!(!matches!(mode, MediaMode::Spark(_)),
+                "Spark vision placement requires --vision-peers, --encoder-plan-hash and --encoder-revision");
+            if mode == MediaMode::Auto {
+                anyhow::ensure!(args.peers.is_none() || args.local_experts,
+                    "auto vision with Spark experts requires planner-resolved --vision-peers");
+            }
+            let device = local_vision_gpu(mode, args.device, args.split_device)?;
+            let rank = std::iter::once(args.device).chain(args.split_device).position(|gpu| gpu == device)
+                .context("Qwen vision device is outside the target topology")?;
+            (EncoderKind::Rtx { gpu: rank }, vec![])
+        };
+        let scratch = ledger.scratch.checked_add(ledger.blas_workspace)
+            .context("Qwen vision ledger scratch overflow")?;
+        Ok(Some(EncoderPlacement {
+            kind,
+            weights: ledger.weights,
+            scratch,
+            replicas,
+            reason: "launcher-resolved bundled encoder".into(),
+            shortfall: 0,
+        }))
     }
 
-    pub fn load_for_arch(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary,
-        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture, mode: MediaMode, prefix: &super::serve::PrefixArgs,
-        cache_bytes: Option<u64>, remote: Option<RemoteVision>) -> Result<(Option<Self>, super::serve::PrefixArgs)> {
-        if arch == cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe
-            && !resolve_moe_vision_boundary(mode, remote.is_some())?
-        {
-            return Ok((None, prefix.clone()));
-        }
-        let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok((None, prefix.clone())); };
+    /// Phase 2 (post-admission): allocate the exact admitted local RTX tower or bind the
+    /// remote Spark encoder handshake. Never chooses a fallback device or re-solves.
+    pub fn load(
+        args: &super::EngineArgs,
+        library: &cuteafd_ffi::NativeLibrary,
+        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+        mode: MediaMode,
+        cache_bytes: usize,
+        remote: Option<RemoteVision>,
+    ) -> Result<Option<Self>> {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use cuteafd_loader::plan::encoder::EncoderKind;
+        let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok(None); };
+        let admitted = args.serving_encoder.as_ref()
+            .context("Qwen vision lacks admitted physical owners from ReadyVision::plan")?;
         let processor = ProcessorConfig::from_snapshot(&args.snapshot, ImageFamily::Qwen)?;
         let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
         // Header-only on the coordinator: remote tower payload stays on its Spark.
         let spec = crate::shared::vision::TowerSpec::qwen(&args.snapshot, max_tokens)?;
         let width = config["text_config"]["hidden_size"].as_u64().context("Qwen hidden_size")? as usize;
-        let (prefix, cache_bytes) = prefix.with_media_headroom(cache_bytes)?;
+        let expected_width = match arch {
+            Qwen4Architecture::Moe => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+            Qwen4Architecture::FlashNext => cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+        };
+        anyhow::ensure!(
+            width == expected_width && spec.native.output_width as usize == width,
+            "Qwen vision tower output width {} differs from {:?} hidden width {width}",
+            spec.native.output_width,
+            arch,
+        );
         if let Some(remote) = remote {
             anyhow::ensure!(matches!(mode, MediaMode::Auto | MediaMode::Spark(_)),
                 "--vision-peers requires Spark/auto vision placement");
-            let id = spec.encoder_id(&remote.revision, 121);
+            anyhow::ensure!(matches!(admitted.kind, EncoderKind::Spark { .. }),
+                "remote Qwen vision differs from admitted home {:?}", admitted.kind);
+            let remote_sm = cuda_arch_sm(cuteafd_core::NodeRole::Expert.expected_cuda_arch())?;
+            let id = spec.encoder_id(&remote.revision, remote_sm);
             let preparer = Arc::new(MediaPreparer::for_loaded_encoder(processor.clone(), id, 4)?);
-            anyhow::ensure!(preparer.config().max_image_tokens <= max_tokens, "Qwen tower capacity is {max_tokens} tokens per image");
+            anyhow::ensure!(preparer.config().max_image_tokens <= max_tokens,
+                "Qwen tower capacity is {max_tokens} tokens per image");
             warn_cache_capacity(cache_bytes, preparer.config().max_image_tokens, width)?;
-            let expected = crate::shared::vision::remote::EncoderHandshake {
-                encoder_id: id, max_patches: max_tokens as u32 * processor.merge.pow(2), max_output_rows:max_tokens as u32, max_canvas_pixels:u64::from(spec.native.max_tokens)*u64::from(processor.merge.pow(2))*u64::from(processor.patch.pow(2)),
-        output_width: spec.native.output_width,
-                patch_size: processor.patch, merge_size: processor.merge, row_markers: 0, plan_hash: remote.plan_hash,
-            };
+            let expected = crate::shared::vision::worker::image_handshake(&spec, &processor, id, remote.plan_hash);
             anyhow::ensure!(expected.output_width as usize == width, "Qwen tower/LM output width mismatch");
             let encoder = crate::shared::vision::remote::RemoteEncoder::connect(remote.addresses, expected,
                 std::time::Duration::from_secs(60))?;
-            tracing::info!(cache_bytes, "Qwen remote vision encoder ready");
-            return Ok((Some(Self { push: Default::default(), encoder: Encoder::Remote(encoder), preparer, cache_bytes, weights: None }), prefix));
+            tracing::info!(cache_bytes, remote_sm, ranks = ?admitted.spark_ranks(), "Qwen remote vision encoder ready");
+            return Ok(Some(Self { push: Default::default(), encoder: Encoder::Remote(encoder), preparer, cache_bytes }));
         }
-        let gpu = match mode {
-            MediaMode::Rtx(gpu) => gpu.map(|gpu| i32::try_from(gpu)).transpose()?.unwrap_or(args.device),
-            MediaMode::Auto => {
-                anyhow::ensure!(args.peers.is_none() || args.local_experts,
-                    "auto vision with Spark experts requires planner-resolved --vision-peers");
-                args.device
-            },
-            MediaMode::Spark(_) => anyhow::bail!("Spark vision placement requires --vision-peers, --encoder-plan-hash and --encoder-revision"),
-            MediaMode::Off => unreachable!(),
+        let EncoderKind::Rtx { gpu: admitted_rank } = admitted.kind else {
+            anyhow::bail!("local Qwen vision load disagrees with admitted home {:?}", admitted.kind);
+        };
+        let gpu = match admitted_rank {
+            0 => args.device,
+            1 => args.split_device.context("admitted Qwen vision rank 1 lacks --split-device")?,
+            other => anyhow::bail!("admitted Qwen vision rank {other} outside coordinator topology"),
         };
         let info = library.cuda_device_info(gpu)?;
         let sm = u32::try_from(info.compute_capability_major * 10 + info.compute_capability_minor)?;
         let revision = args.snapshot.file_name().and_then(|v| v.to_str()).context("snapshot revision")?;
         let preparer = Arc::new(MediaPreparer::for_loaded_encoder(processor.clone(), spec.encoder_id(revision, sm), 4)?);
-        anyhow::ensure!(preparer.config().max_image_tokens <= max_tokens, "Qwen tower capacity is {max_tokens} tokens per image");
+        anyhow::ensure!(preparer.config().max_image_tokens <= max_tokens,
+            "Qwen tower capacity is {max_tokens} tokens per image");
         warn_cache_capacity(cache_bytes, preparer.config().max_image_tokens, width)?;
         let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
-        let weights = cuteafd_loader::placement::ResidentWeights(ledger.weights);
-        weights.check(0, crate::shared::memory::budget::resident_weight_limit())?;
+        anyhow::ensure!(
+            ledger.weights == admitted.weights && ledger.total_bytes() == admitted.admitted_bytes(),
+            "Qwen vision allocation ({} weights / {} total) differs from admitted physical owners ({} / {})",
+            ledger.weights, ledger.total_bytes(), admitted.weights, admitted.admitted_bytes(),
+        );
         library.cuda_set_device(gpu)?;
-        let admitted = ledger.total_bytes();
-        let loaded = (|| -> Result<_> {
-        let (free, total) = library.cuda_memory_info()?;
-        cuteafd_core::serving_capacity::admit_device_reservations(
-            cuteafd_core::serving_capacity::DeviceMemory { device: gpu as u32,
-                total_bytes: total as u64, baseline_free_bytes: free as u64 },
-            &[cuteafd_core::serving_capacity::MemoryReservation { name: "vision.resident_weights_scratch".into(), bytes: admitted }], cuteafd_loader::placement::reserve::gpu("qwen4"))?;
-        // Start before LM preflight: its live baseline already includes the admitted tower.
-        // Single and dual Qwen both append the tower to their coordinator push group.
-        Ok(crate::shared::vision::EncoderService::start_coordinator(&args.snapshot, Some((spec, admitted)), args.native_lib.clone(), gpu, None, crate::shared::gpu_turn::paired_turn(args.split_device.is_some()))?)
-        })();
+        let admitted_bytes = admitted.admitted_bytes();
+        let loaded = crate::shared::vision::EncoderService::start_coordinator(
+            &args.snapshot,
+            Some((spec, admitted_bytes)),
+            args.native_lib.clone(),
+            gpu,
+            None,
+            crate::shared::gpu_turn::paired_turn(args.split_device.is_some()),
+        );
         let restored = library.cuda_set_device(args.device);
         let (service, push) = loaded?;
         restored?;
-        tracing::info!(gpu, admitted_bytes = admitted, cache_bytes, sm, "Qwen resident vision encoder allocated");
-        Ok((Some(Self { push, encoder: Encoder::Local(crate::shared::vision::local::LocalEncoder::new(service, &processor, width, max_tokens)),
-            preparer, cache_bytes, weights: Some((gpu, weights)) }), prefix))
+        tracing::info!(gpu, rank = admitted_rank, admitted_bytes, cache_bytes, sm, "Qwen resident vision encoder allocated");
+        Ok(Some(Self {
+            push,
+            encoder: Encoder::Local(crate::shared::vision::local::LocalEncoder::new(service, &processor, width, max_tokens)),
+            preparer,
+            cache_bytes,
+        }))
     }
 }
 
@@ -241,21 +324,75 @@ struct FeatureMetadata {
     snapshot_identity: serde_json::Value,
 }
 
-const TRANSFORMERS_REVISION: &str = "62d7ebd7de4938e072b7aaeb881593b79dc56835";
-const MODELING_SHA256: &str = "2a44aeadb215acbb5c75939fcc97e9f14bccff5a51c232826427594993f6a760";
+const FLASH_NEXT_TRANSFORMERS_REVISION: &str = "62d7ebd7de4938e072b7aaeb881593b79dc56835";
+const FLASH_NEXT_MODELING_SHA256: &str = "2a44aeadb215acbb5c75939fcc97e9f14bccff5a51c232826427594993f6a760";
+const MOE_TRANSFORMERS_REVISION: &str = "29794f6f32e02c53c7ef47e0435fe51e5dd569cb";
+const MOE_MODELING_SHA256: &str = "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164";
 
-fn snapshot_identity(snapshot: &std::path::Path) -> Result<serde_json::Value> {
+fn sha256_file(path: &std::path::Path) -> Result<String> {
     use sha2::{Digest, Sha256};
-    // The official Qwen module is bundled from the pinned transformers tree,
-    // not a MiMo-style remote-code file inside the checkpoint.
-    let mut identity = serde_json::json!({"snapshot_revision": snapshot.file_name().and_then(|s| s.to_str())
-        .context("snapshot revision")?, "modeling_sha256": MODELING_SHA256,
-        "transformers_revision": TRANSFORMERS_REVISION});
-    for (key, file) in [("config", "config.json"), ("tokenizer", "tokenizer.json"),
-        ("preprocessor", "preprocessor_config.json")] {
-        identity[format!("{key}_sha256")] = format!("{:x}", Sha256::digest(std::fs::read(snapshot.join(file))?)).into();
+    Ok(format!("{:x}", Sha256::digest(std::fs::read(path)
+        .with_context(|| format!("read {}", path.display()))?)))
+}
+
+fn snapshot_identity_for_arch(
+    snapshot: &std::path::Path,
+    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+) -> Result<serde_json::Value> {
+    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    use sha2::{Digest, Sha256};
+    let revision = snapshot.file_name().and_then(|s| s.to_str()).context("snapshot revision")?;
+    match arch {
+        Qwen4Architecture::FlashNext => {
+            // The official Qwen FlashNext module is bundled from the pinned transformers tree.
+            let mut identity = serde_json::json!({
+                "snapshot_revision": revision,
+                "modeling_sha256": FLASH_NEXT_MODELING_SHA256,
+                "transformers_revision": FLASH_NEXT_TRANSFORMERS_REVISION,
+            });
+            for (key, file) in [
+                ("config", "config.json"),
+                ("tokenizer", "tokenizer.json"),
+                ("preprocessor", "preprocessor_config.json"),
+            ] {
+                identity[format!("{key}_sha256")] = sha256_file(&snapshot.join(file))?.into();
+            }
+            Ok(identity)
+        }
+        Qwen4Architecture::Moe => {
+            // Official Qwen4 MoE native checkpoint-python tiktoken tokenizer + processor lock
+            // (matches python/reference/qwen_media.py::locked_moe_feature_identity exactly;
+            // never reads tokenizer.json).
+            let mut tokenizer_files = std::collections::BTreeMap::new();
+            for name in [
+                "encoding_qwen4.py",
+                "tiktoken.model",
+                "tokenization_qwen4.py",
+                "tokenizer_config.json",
+            ] {
+                tokenizer_files.insert(name, sha256_file(&snapshot.join(name))?);
+            }
+            let tokenizer_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&tokenizer_files)?));
+            Ok(serde_json::json!({
+                "snapshot_revision": revision,
+                "transformers_revision": MOE_TRANSFORMERS_REVISION,
+                "modeling_sha256": MOE_MODELING_SHA256,
+                "config_sha256": sha256_file(&snapshot.join("config.json"))?,
+                "tokenizer_kind": "checkpoint_python",
+                "tokenizer_files": tokenizer_files,
+                "tokenizer_sha256": tokenizer_sha256,
+                "preprocessor_sha256": sha256_file(&snapshot.join("preprocessor_config.json"))?,
+                "processor_sha256": sha256_file(&snapshot.join("processor_config.json"))?,
+                "processing_sha256": sha256_file(&snapshot.join("processing_qwen4.py"))?,
+                "video_preprocessor_sha256": sha256_file(&snapshot.join("video_preprocessor_config.json"))?,
+            }))
+        }
     }
-    Ok(identity)
+}
+
+#[cfg(test)]
+fn snapshot_identity(snapshot: &std::path::Path) -> Result<serde_json::Value> {
+    snapshot_identity_for_arch(snapshot, cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext)
 }
 
 fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
@@ -295,18 +432,33 @@ fn feature_payload(path: &std::path::Path, bytes: usize, sha256: &str, cached: O
 /// Strict paired-G4 hook. Only scoring probes bypass the encoder; ordinary
 /// generation remains native. Separate cache identities cannot warm native images.
 pub(super) fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
-    cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &std::path::Path) -> Result<()> {
+    cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &std::path::Path,
+    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture) -> Result<()> {
     let Some(probe) = prompt.job.probe.as_ref().filter(|p| p.spec.score_from.is_some() && !p.spec.media.is_empty()) else {
         return Ok(());
     };
     let Some(root) = std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR") else { return Ok(()); };
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation, "feature probes require explicit cold/no_speculation");
     probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Qwen.token_geometry())?;
-    apply_probe_features(prompt, media, cache, &std::path::PathBuf::from(root), &snapshot_identity(snapshot)?)
+    apply_probe_features_for_arch(
+        prompt, media, cache, &std::path::PathBuf::from(root),
+        &snapshot_identity_for_arch(snapshot, arch)?, arch,
+    )
 }
 
+#[cfg(test)]
 fn apply_probe_features(prompt: &Prompt, media: &mut RequestMedia,
     cache: &mut cuteafd_engine::media::EmbeddingCache, root: &std::path::Path, identity: &serde_json::Value) -> Result<()> {
+    apply_probe_features_for_arch(
+        prompt, media, cache, root, identity,
+        cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext,
+    )
+}
+
+fn apply_probe_features_for_arch(prompt: &Prompt, media: &mut RequestMedia,
+    cache: &mut cuteafd_engine::media::EmbeddingCache, root: &std::path::Path, identity: &serde_json::Value,
+    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture) -> Result<()> {
+    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
     use sha2::{Digest, Sha256};
     let probe = prompt.job.probe.as_ref().context("features require a probe")?;
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation && probe.spec.score_from.is_some()
@@ -321,9 +473,13 @@ fn apply_probe_features(prompt: &Prompt, media: &mut RequestMedia,
         anyhow::ensure!(metadata_path.starts_with(&root) && payload_path.starts_with(&root), "feature path escapes root");
         let raw = read_bounded(&metadata_path, 64 << 10)?;
         let meta: FeatureMetadata = serde_json::from_slice(&raw)?;
+        let valid_tower_dtype = match arch {
+            Qwen4Architecture::Moe => meta.tower_dtype == "bf16",
+            Qwen4Architecture::FlashNext => matches!(meta.tower_dtype.as_str(), "bf16" | "fp32"),
+        };
         anyhow::ensure!(meta.schema == "cuteafd.media.features/1" && meta.key == span.key && meta.grid == span.grid
             && meta.shape == [span.len, media.row_bytes() / 2] && meta.dtype == "bf16-le"
-            && matches!(meta.tower_dtype.as_str(), "bf16" | "fp32")
+            && valid_tower_dtype
             && cuteafd_api::openai::probe::sha256_hex(&meta.sha256)
             && meta.fixture_sha256 == fixture.sha256 && meta.snapshot_identity == *identity,
             "reference feature metadata differs from prepared request/snapshot");
@@ -552,12 +708,108 @@ mod tests {
     fn ordinary_and_generation_requests_never_consult_feature_files() {
         let (mut prompt, mut media, _) = feature_request(); prompt.job.probe = None;
         let mut cache = cuteafd_engine::media::EmbeddingCache::new(16);
-        probe_features(&prompt, &mut media, &mut cache, std::path::Path::new("/does/not/exist")).unwrap();
+        let arch = cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext;
+        probe_features(&prompt, &mut media, &mut cache, std::path::Path::new("/does/not/exist"), arch).unwrap();
         let (mut prompt, mut media, _) = feature_request();
         let mut spec = prompt.job.probe.as_ref().unwrap().spec.clone(); spec.score_from = None;
         prompt.job.probe = Some(cuteafd_api::openai::probe::Probe::new(spec));
-        probe_features(&prompt, &mut media, &mut cache, std::path::Path::new("/does/not/exist")).unwrap();
+        probe_features(&prompt, &mut media, &mut cache, std::path::Path::new("/does/not/exist"), arch).unwrap();
         assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn moe_snapshot_identity_uses_native_tiktoken_and_processor_files_not_tokenizer_json() {
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let files = [
+            "config.json",
+            "encoding_qwen4.py",
+            "tiktoken.model",
+            "tokenization_qwen4.py",
+            "tokenizer_config.json",
+            "preprocessor_config.json",
+            "processor_config.json",
+            "processing_qwen4.py",
+            "video_preprocessor_config.json",
+        ];
+        for file in files {
+            std::fs::write(root.path().join(file), file).unwrap();
+        }
+        // Must succeed WITHOUT tokenizer.json (official Qwen4 MoE has no tokenizer.json).
+        let id = snapshot_identity_for_arch(root.path(), Qwen4Architecture::Moe).unwrap();
+        assert_eq!(id["transformers_revision"], MOE_TRANSFORMERS_REVISION);
+        assert_eq!(id["modeling_sha256"], MOE_MODELING_SHA256);
+        assert_eq!(id["tokenizer_kind"], "checkpoint_python");
+        assert!(id["tokenizer_files"].get("tokenizer.json").is_none());
+        let expected_tok = serde_json::json!({
+            "encoding_qwen4.py": format!("{:x}", Sha256::digest(b"encoding_qwen4.py")),
+            "tiktoken.model": format!("{:x}", Sha256::digest(b"tiktoken.model")),
+            "tokenization_qwen4.py": format!("{:x}", Sha256::digest(b"tokenization_qwen4.py")),
+            "tokenizer_config.json": format!("{:x}", Sha256::digest(b"tokenizer_config.json")),
+        });
+        assert_eq!(id["tokenizer_files"], expected_tok);
+        assert_eq!(id["tokenizer_sha256"], format!("{:x}", Sha256::digest(serde_json::to_vec(&expected_tok).unwrap())));
+        assert_eq!(id["processor_sha256"], format!("{:x}", Sha256::digest(b"processor_config.json")));
+        assert_eq!(id["processing_sha256"], format!("{:x}", Sha256::digest(b"processing_qwen4.py")));
+        assert_eq!(id["video_preprocessor_sha256"], format!("{:x}", Sha256::digest(b"video_preprocessor_config.json")));
+
+        // Adding a stray tokenizer.json does not alter MoE identity.
+        std::fs::write(root.path().join("tokenizer.json"), "stray").unwrap();
+        assert_eq!(snapshot_identity_for_arch(root.path(), Qwen4Architecture::Moe).unwrap(), id);
+
+        // Removing any pinned native tokenizer or processor file fails closed.
+        for missing in ["tiktoken.model", "processing_qwen4.py", "processor_config.json"] {
+            let saved = std::fs::read(root.path().join(missing)).unwrap();
+            std::fs::remove_file(root.path().join(missing)).unwrap();
+            assert!(snapshot_identity_for_arch(root.path(), Qwen4Architecture::Moe).is_err(), "{missing}");
+            std::fs::write(root.path().join(missing), saved).unwrap();
+        }
+
+        // MoE paired feature override rejects non-bf16 tower_dtype (e.g. fp32).
+        let feat_dir = tempfile::tempdir().unwrap();
+        let (prompt, mut media, _) = feature_request();
+        let mut meta = feature_files(feat_dir.path(), &id, &[0; 16]);
+        meta["tower_dtype"] = serde_json::json!("fp32");
+        std::fs::write(feat_dir.path().join(format!("{}.json", "07".repeat(32))), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let mut cache = cuteafd_engine::media::EmbeddingCache::new(16);
+        assert!(apply_probe_features_for_arch(&prompt, &mut media, &mut cache, feat_dir.path(), &id, Qwen4Architecture::Moe).is_err());
+    }
+
+    #[test]
+    fn remote_peer_ranks_and_local_rtx_gpu_match_planner_policy() {
+        use clap::Parser;
+        use cuteafd_loader::plan::encoder::EncoderKind;
+        assert_eq!(cuda_arch_sm(cuteafd_core::NodeRole::Expert.expected_cuda_arch()).unwrap(), 121);
+        assert_eq!(local_vision_gpu(MediaMode::Auto, 0, None).unwrap(), 0);
+        assert_eq!(local_vision_gpu(MediaMode::Auto, 0, Some(1)).unwrap(), 1);
+        assert_eq!(local_vision_gpu(MediaMode::Rtx(Some(0)), 0, Some(1)).unwrap(), 0);
+
+        let parse = |mode: MediaMode, ranks: Option<&str>, peers: &str| {
+            let mut argv = vec![
+                "cuteafd".to_owned(), "serve-qwen4".into(), "--snapshot".into(), "/not-read".into(),
+                "--native-lib".into(), "/not-read.so".into(), "--local-experts".into(),
+                "--vision-peers".into(), peers.into(), "--encoder-plan-hash".into(), "ab".repeat(32),
+                "--encoder-revision".into(), "rev".into(),
+            ];
+            if let Some(ranks) = ranks {
+                argv.extend(["--vision-peer-ranks".into(), ranks.into()]);
+            }
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+            let crate::cli::Commands::ServeQwen4(mut args) = cli.command else { panic!("ServeQwen4") };
+            args.vision = mode;
+            args
+        };
+        let r = RemoteVision::from_args(&parse(MediaMode::Auto, Some("2"), "127.0.0.1:1234")).unwrap().unwrap();
+        assert_eq!(r.placement(MediaMode::Auto).unwrap(), (EncoderKind::Spark { rank: 2 }, vec![]));
+        let r2 = RemoteVision::from_args(&parse(MediaMode::Spark(Some(2)), Some("2,5"), "127.0.0.1:1234,127.0.0.2:1234")).unwrap().unwrap();
+        assert_eq!(r2.placement(MediaMode::Spark(Some(2))).unwrap(), (EncoderKind::Spark { rank: 2 }, vec![5]));
+        for bad in ["2", "2,2", "2,8", "0,2", "bad"] {
+            assert!(RemoteVision::from_args(&parse(MediaMode::Spark(Some(2)), Some(bad), "127.0.0.1:1234,127.0.0.2:1234")).is_err(), "{bad}");
+        }
+        // Auto without explicit --vision-peer-ranks fails closed instead of guessing rank 0.
+        let no_rank = RemoteVision::from_args(&parse(MediaMode::Auto, None, "127.0.0.1:1234")).unwrap().unwrap();
+        assert!(no_rank.placement(MediaMode::Auto).is_err());
     }
     #[test]
     fn off_vision_never_opens_config_or_tower_payloads() {

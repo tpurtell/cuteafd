@@ -461,9 +461,9 @@ def test_qwen_lazy_init_seeds_observer_without_startup_prewarm():
         check(engine + "\nfn serving_step() { self.warm_decode_graphs(1, false); }\n")
 
 
-@pytest.mark.parametrize("family", ["qwen4", "mimo_v2", "glm5_flash", "glm5", "mistral_large4"])
+@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe", "mimo_v2", "glm5_flash", "glm5", "mistral_large4"])
 @pytest.mark.parametrize("vision", ["off", "auto", "rtx", "spark:1"])
-@pytest.mark.parametrize("quota", ["", "2621440"])
+@pytest.mark.parametrize("quota", ["", "0", "2621440"])
 def test_media_cache_flag_only_reaches_enabled_vision(family, vision, quota):
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     start = launcher.index('if [[ ( $family == mimo_v2')
@@ -477,7 +477,7 @@ family_args=()
 ''' + block + '\nif ((${#family_args[@]})); then printf "%s\\n" "${family_args[@]}"; fi\n'
     result = subprocess.run(["bash", "-c", program, "test", family, vision, quota],
                             check=True, capture_output=True, text=True)
-    expected = ["--media-cache-bytes", quota] if family in ("qwen4", "mimo_v2", "glm5_flash", "mistral_large4") and vision != "off" and quota else []
+    expected = ["--media-cache-bytes", quota] if family in ("qwen4", "qwen4_moe", "mimo_v2", "glm5_flash", "mistral_large4") and vision != "off" and quota else []
     assert result.stdout.splitlines() == expected
 
 
@@ -660,3 +660,68 @@ def test_ctypes_storage_is_owned_at_tower_depth(depth):
     assert len(spec._layer_storage["blocks"]) == depth
     assert spec.blocks[depth - 1].norm1 == 1234
     assert spec.q_norm[depth - 1] == gate.common.NO_OFFSET
+
+
+def test_moe_real_fixture_panel_and_tail(tmp_path):
+    pytest.importorskip("PIL")
+    pytest.importorskip("matplotlib")
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_moe_fixture_gate")
+    generator = module("scripts/bench/generate-media-fixtures.py", "qwen_real_fixture_generator")
+    generator.generate(tmp_path)
+    manifest = tmp_path / "fixtures.json"
+    cases, digest = gate.fixture_cases([255, 256, 1024], manifest, 1024)
+    import hashlib
+    assert digest == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert len(cases) == 11
+    assert cases["255"][:2] == (30, 34)
+    assert cases["real-vision00"][:2] == (32, 32)
+    assert cases["1024"][0] * cases["1024"][1] == 4096
+    (tmp_path / "code0.png").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="fixture bytes differ"):
+        gate.fixture_cases([255], manifest, 1024)
+
+
+def test_moe_native_pack_actual_header_contract():
+    """Read official header shapes only; no weight payload or numerical oracle allocation."""
+    import json
+    import os
+    snapshot = os.environ.get("QWEN4_REFERENCE_SNAPSHOT")
+    if not snapshot:
+        pytest.skip("requires official pinned snapshot")
+    snapshot = Path(snapshot)
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_moe_pack_gate")
+    identity = gate.verify_moe_inventory(snapshot)
+    assert identity["weight_payloads_verified"] is False
+    cfg = json.loads((snapshot / "config.json").read_text())
+    index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+
+    class ShapeOnly:
+        def __init__(self, shape, itemsize):
+            self.shape = shape
+            self.nbytes = int(np.prod(shape)) * itemsize
+        def astype(self, dtype):
+            return ShapeOnly(self.shape, np.dtype(dtype).itemsize)
+        def __lshift__(self, count):
+            assert count == 16
+            return self
+        def view(self, dtype):
+            assert dtype == np.float32
+            return self
+        def tobytes(self):
+            # Structural offset test only; no pretend reference feature data.
+            return b""
+
+    visual = {}
+    for shard in sorted({s for k, s in index.items() if k.startswith("model.visual.")}):
+        with (snapshot / shard).open("rb") as stream:
+            header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
+        visual.update({name.removeprefix("model.visual."): ShapeOnly(entry["shape"], 2)
+                       for name, entry in header.items() if name.startswith("model.visual.")})
+    spec, _ = gate.pack_spec(cfg, visual)
+    assert len(visual) == 333
+    assert (spec.output_width, spec.max_tokens, spec.depth) == (2048, 1024, 27)
+    assert spec.weight_bytes == 893960264
+    assert spec.merger_fc2_bias - spec.merger_fc2 == 2048 * 4608 * 2
+    visual["unexpected"] = ShapeOnly([1], 2)
+    with pytest.raises(ValueError, match="tensor set"):
+        gate.pack_spec(cfg, visual)
