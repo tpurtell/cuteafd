@@ -27,7 +27,7 @@
 //! exact-row launch.
 use super::rank::DECODE_SPLITS;
 use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
-    zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets,
+    zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, DecodeGraphState,
     LiveDecodeRequirements, LiveTailEvidence, ProjectionThreshold};
 use anyhow::Result;
 use std::cell::Cell;
@@ -116,7 +116,7 @@ pub(crate) fn requirements(missing: Vec<String>, capacity: usize, decode_rows: u
 /// closed on `--decode-graphs false`, a missing or malformed `*_live` twin, an
 /// ineligible launch shape and a straddled route; `auto` stays off until
 /// [`QUALIFIED`].
-pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
+pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into<DecodeGraphState>, max_rows: usize,
     requirements: impl FnOnce() -> Result<LiveDecodeRequirements>) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
     if mode != requested {
@@ -124,7 +124,7 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
     }
     // A malformed twin is a reason this build cannot bucket: `on` fails closed with it.
     let requirements = || requirements().unwrap_or_else(|error| LiveDecodeRequirements::ineligible(format!("{error:#}")));
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
+    let active = resolve_decode_graph_buckets(FAMILY, mode, graphs, &ladder(max_rows), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
     if active {
         let checked = LiveDecodeRequirements::checked(Vec::new(), Vec::new());
@@ -138,9 +138,11 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
 
 /// [`resolve`] for one LFM3 launch: probes `programs` for the twins a rank of
 /// `world` binds and the full-attention grouping at `capacity` unit rows.
-pub(crate) fn resolve_launch(requested: DecodeGraphBuckets, use_graphs: bool, programs: &cuteafd_ffi::programs::Programs<'_>,
+/// `graphs` is the effective state from the reserve [`super::graphs::reserve`]
+/// resolves: a zero reserve runs decode eagerly, so `on` fails closed.
+pub(crate) fn resolve_launch(requested: DecodeGraphBuckets, graphs: DecodeGraphState, programs: &cuteafd_ffi::programs::Programs<'_>,
     world: usize, formats: cuteafd_loader::families::lfm3::cache::KvFormats, capacity: usize, decode_rows: usize) -> Result<bool> {
-    resolve(requested, QUALIFIED, use_graphs, decode_rows,
+    resolve(requested, QUALIFIED, graphs, decode_rows,
         || Ok(requirements(super::programs::missing_live(programs, world, formats)?, capacity, decode_rows)))
 }
 
@@ -209,6 +211,11 @@ mod tests {
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true") && error.contains(FAMILY), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, false, 64, ready).unwrap());
+        // `CUTEAFD_GPU_GRAPH_RESERVE=0` runs decode eagerly: `on` fails closed, `auto` stays padded.
+        let zero = DecodeGraphState::effective(true, [cuteafd_loader::placement::graph_reserve::disabled(0)]);
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, zero, 64, ready).unwrap_err().to_string();
+        assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, zero, 64, ready).unwrap());
         let missing = || Ok(requirements(vec!["lfm3_tp1_ffn_live".into(), "lfm3_linear_2048_128000_live".into()], 4096, 64));
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
         assert!(error.contains("lfm3_tp1_ffn_live") && error.contains("lfm3_linear_2048_128000_live"), "{error}");

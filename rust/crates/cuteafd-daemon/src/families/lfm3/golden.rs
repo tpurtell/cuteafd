@@ -202,17 +202,16 @@ pub(crate) fn run(args: Args) -> Result<()> {
         context,
         head_rows: args.head_rows,
     };
-    let live = super::live_rows::resolve_launch(args.decode_graph_buckets, args.check_decode_graphs,
+    let policy = super::graphs::reserve(devices.len(), args.check_decode_graphs)?;
+    ensure!(
+        !args.check_decode_graphs || policy.iter().all(|p| p.bytes > 0),
+        "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
+    );
+    let live = super::live_rows::resolve_launch(args.decode_graph_buckets,
+        crate::shared::decode_graph::DecodeGraphState::effective(args.check_decode_graphs, policy.iter().copied()),
         &programs, devices.len(), formats, cap.rows, cap.head_rows)?;
     let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap, live)?;
-    if args.check_decode_graphs {
-        let policy = super::graphs::reserve(devices.len(), true)?;
-        ensure!(
-            policy.iter().all(|p| p.bytes > 0),
-            "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
-        );
-        engine.enable_graphs(&policy)?;
-    }
+    if args.check_decode_graphs { engine.enable_graphs(&policy)?; }
     let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
     if let Some(result) = &ffn {
         eprintln!("LFM3 FFN control {result}");
