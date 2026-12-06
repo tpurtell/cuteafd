@@ -142,8 +142,27 @@ pub fn select_rdma_route(ports: &[RdmaPort], peer: std::net::SocketAddr) -> Resu
     Ok(select_rdma_address(ports, address, None).with_context(|| format!("RDMA source for peer {peer}"))?)
 }
 
+#[cfg(feature = "test-support")]
+static FIXTURE_PORTS: std::sync::OnceLock<Vec<RdmaPort>> = std::sync::OnceLock::new();
+
+/// Test support: makes [`discover`] report one active RoCE v2 port whose GID is the
+/// loopback address, so control connections on 127.0.0.1 select `device` (a CPU
+/// stub native library's endpoints). Process-wide; the first installation wins.
+#[cfg(feature = "test-support")]
+pub fn install_loopback_fixture_port(device: &str) {
+    FIXTURE_PORTS.get_or_init(|| vec![RdmaPort {
+        device: device.to_owned(), port: 1, active: true, link_layer: "Ethernet".into(), link_gbps: 200.0,
+        netdev: None, mtu: Some(4200), roce_v2: vec![(3, Ipv4Addr::LOCALHOST)],
+        subnets: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)], pci: None,
+    }]);
+}
+
 /// Discovers this host's RDMA ports. A host without RDMA returns an empty report.
 pub fn discover() -> Result<FabricReport> {
+    #[cfg(feature = "test-support")]
+    if let Some(ports) = FIXTURE_PORTS.get() {
+        return Ok(FabricReport { rails: plan_rails(ports), ports: ports.clone(), rdma_traffic_class: RDMA_TRAFFIC_CLASS });
+    }
     let root = Path::new(SYSFS_INFINIBAND);
     let mut ports = Vec::new();
     if root.is_dir() {

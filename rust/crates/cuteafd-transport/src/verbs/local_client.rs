@@ -139,7 +139,9 @@ impl LocalTp4Client {
                 self.open_session(rank, shape, self.landing[rank], true)?;
             }
         }
-        self.installed_grouping()?;
+        if cuteafd_core::expert_geometry().publishes_installed_grouping() {
+            self.installed_grouping()?;
+        }
         Ok(())
     }
 
@@ -163,6 +165,10 @@ impl LocalTp4Client {
 
     fn retain_grouping(&mut self, rank: usize) -> Result<()> {
         let current = self.sessions[rank].as_ref().and_then(|session| session.expert_grouping.as_ref());
+        let geometry = cuteafd_core::expert_geometry();
+        anyhow::ensure!(current.is_none() || geometry.publishes_installed_grouping(),
+            "worker rank {rank} reported an installed expert grouping, but {} workers publish none",
+            geometry.family().unwrap_or("this family's"));
         if let Some(previous) = &self.expert_grouping[rank] {
             anyhow::ensure!(current == Some(previous), "worker rank {rank} changed installed grouping on reconnect");
         }
