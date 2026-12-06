@@ -2445,6 +2445,15 @@ mod probed_decode_tests {
         fn log_table_stats(&self, _: &str) {}
         fn prefill_device(&self, _: &mut Placed, _: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool)
             -> Result<Option<DeviceLogits>> { unreachable!() }
+        fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placed, Draft>],
+            _: &cuteafd_engine::prefix::RefPagePool,
+            _: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome)
+            -> Result<Vec<Result<()>>> {
+            for member in sequences {
+                member.placement.len += member.tokens.len();
+            }
+            anyhow::bail!("injected head failure after target advance")
+        }
         fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool,
             _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
             self.served.set(self.served.get() + 1);
@@ -2483,6 +2492,37 @@ mod probed_decode_tests {
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
             ticket: console::Ticket::new(slot as u64, 0, None), loop_abort, looped: false }, receive)
+    }
+
+    #[test]
+    fn closed_prefill_member_cannot_park_a_failed_outer_pass() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0) };
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(Family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut receivers = Vec::new();
+        let mut group = Vec::new();
+        for slot in 0..2 {
+            let (active, rx) = request(&dir, slot, None);
+            if slot == 1 { receivers.push(rx); }
+            let tokens = vec![1; 8];
+            let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+            group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 4, resume: 4,
+                plan: PointPlan { chunks: vec![8], points: vec![] }, chunks: 0, cancelled: false,
+                placement: active.placement, capacity: active.capacity, lease: active.lease, seq: Draft,
+                logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
+                busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
+        }
+        let outcomes = prefill_group(&engine, &Family, &mut cache, &mut selector, &mut group, false);
+        assert!(outcomes.iter().all(Result::is_err));
+        assert_eq!(group[0].placement.len, 8);
+        assert!(!group[0].cancelled, "failed device state eligible for parking");
+        assert!(group.iter().all(|member| member.done == member.resume));
+        Ok(())
     }
 
     #[test]
