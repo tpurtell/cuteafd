@@ -276,6 +276,13 @@ fn packed_program_inventory(split: bool, formats: Step5KvFormats) -> Vec<(String
         .filter(|(name, _)| formats.program_enabled(name)).collect()
 }
 
+/// `*_live` twins launch only inside bucketed decode sections, never in a
+/// packed prefill pass, so they carry no packed role. A twin without its base
+/// program stays required and fails the inventory check.
+fn packed_required<'a>(loaded: &[&'a str]) -> Vec<&'a str> {
+    loaded.iter().copied().filter(|name| name.strip_suffix("_live").is_none_or(|base| !loaded.contains(&base))).collect()
+}
+
 fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split: bool, formats: Step5KvFormats,
     mode: crate::shared::prefill_packing::PackingMode, rows: usize) -> Result<usize> {
     use crate::shared::prefill_packing::{coordinator_row_cap, validate_program_inventory, PackingMode};
@@ -283,7 +290,8 @@ fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split
         family: "step5", split_family: split.then_some("step52") };
     let owned = packed_program_inventory(split, formats);
     let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
-    validate_program_inventory(programs.names().filter(|name| selected.contains(name) && formats.program_enabled(name)), &inventory)?;
+    let loaded = programs.names().filter(|name| selected.contains(name) && formats.program_enabled(name)).collect::<Vec<_>>();
+    validate_program_inventory(packed_required(&loaded), &inventory)?;
     if mode == PackingMode::Exact { coordinator_row_cap(programs, inventory, rows) } else { Ok(rows) }
 }
 
@@ -1491,6 +1499,31 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn live_decode_twins_need_no_packed_role() {
+        use crate::shared::prefill_packing::validate_program_inventory;
+        for split in [false, true] {
+            let default = Step5KvFormats::from(cuteafd_loader::plan::families::step5::DEFAULT_KV);
+            let owned = packed_program_inventory(split, default);
+            let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
+            // A live-rows slot exports a `*_live` twin beside every decode-section base,
+            // including twins of other cache records that this format does not load.
+            let twins = owned.iter().map(|(name, _)| format!("{name}_live"))
+                .chain(["step5_csa_attention_kv_i4_live".to_owned(), "step5_swa_attention_kv_i8_live".to_owned()])
+                .collect::<Vec<_>>();
+            let loaded = inventory.iter().map(|(name, _)| *name).chain(twins.iter().map(String::as_str))
+                .filter(|name| default.program_enabled(name)).collect::<Vec<_>>();
+            assert!(loaded.len() > inventory.len());
+            assert!(!loaded.contains(&"step5_csa_attention_kv_i4_live"));
+            assert!(validate_program_inventory(loaded.iter().copied(), &inventory).is_err());
+            assert!(validate_program_inventory(packed_required(&loaded), &inventory).is_ok());
+            // An orphan twin (no base in the bank) is not exempt.
+            let mut orphan = loaded.clone();
+            orphan.push("step5_new_projection_live");
+            assert!(validate_program_inventory(packed_required(&orphan), &inventory).is_err());
+        }
     }
 
     #[test]
