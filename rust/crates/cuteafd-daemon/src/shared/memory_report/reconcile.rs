@@ -230,15 +230,18 @@ pub(crate) fn capture(stage: &str) {
 /// `enforce_spark_delta_vs_measured`) can additionally be supplied directly to
 /// [`qualify_snapshot`] via a hand-constructed [`QualificationExpectation`] in tests or gates.
 ///
-/// Legacy Spark families that do not publish `spark_preweight` yet return `None` when
-/// `spark_world > 0` so unrelated families do not emit false warnings; any family that
-/// publishes `spark_preweight` (including an empty array via
-/// `publish_reconciliation_for_family_with_witness`) or serves with `spark_world == 0`
-/// is evaluated fail-closed.
+/// Families that do not opt in by publishing a `spark_preweight` witness array (whether
+/// RTX-only families such as `qwen3_5`, `hy4`, `hy4_flash`, `lfm3`, `ergo`, `mimo_v2` or
+/// legacy Spark families) return `None` (`qualification: null`, zero false warnings);
+/// any family that explicitly publishes `spark_preweight` as a JSON array (including `[]`
+/// on 0-Spark `qwen4`/`qwen4_moe` runs) is evaluated fail-closed.
 pub(crate) fn expectation_from_provenance(
     provenance: &Value,
     require_first_request: bool,
 ) -> Option<QualificationExpectation> {
+    // Only families that explicitly opt in by publishing the `spark_preweight` witness array
+    // (including `[]` on 0-Spark Qwen4 runs) are auto-qualified.
+    let spark_preweight = provenance.get("spark_preweight").and_then(Value::as_array)?;
     let rtx_ranks = provenance.get("devices")?.as_array()?.len();
     let spark_ranks = provenance
         .get("spark_world")
@@ -248,35 +251,48 @@ pub(crate) fn expectation_from_provenance(
     if rtx_ranks == 0 && spark_ranks == 0 {
         return None;
     }
-    let spark_preweight = provenance.get("spark_preweight").and_then(Value::as_array);
-    if spark_ranks > 0 && spark_preweight.is_none() {
-        return None;
-    }
     // Derive media ranks from `spark_preweight` post-media witnesses so `validate_serving_encoder`
     // independently cross-checks `serving_encoder.spark_ranks` against actual post-media witnesses.
     let media_spark_ranks = spark_preweight
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|w| w.get("phase").and_then(Value::as_str) == Some("post_media_preweight"))
         .filter_map(|w| w.get("rank").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()))
         .collect::<BTreeSet<usize>>();
     // Read expected Spark worker sessions strictly from the independent `bound_spark_sessions`
-    // field (never from `spark_preweight`) so stale witnesses or missing bound sessions fail closed.
-    let expected_spark_sessions = match provenance.get("bound_spark_sessions").and_then(Value::as_array) {
-        Some(sessions) if spark_ranks > 0 || !sessions.is_empty() => Some(
-            sessions
-                .iter()
-                .map(|v| v.as_u64().unwrap_or(0))
-                .collect::<Vec<u64>>(),
-        ),
-        _ if spark_ranks > 0 => Some(Vec::new()),
-        _ => None,
+    // field (never from `spark_preweight`) so stale witnesses, missing bound sessions, or
+    // malformed entries fail closed with explicit diagnostics.
+    let mut malformed_provenance = Vec::new();
+    let expected_spark_sessions = match provenance.get("bound_spark_sessions") {
+        Some(Value::Array(sessions)) if spark_ranks > 0 || !sessions.is_empty() => {
+            let mut parsed = Vec::with_capacity(sessions.len());
+            let mut valid = true;
+            for (idx, entry) in sessions.iter().enumerate() {
+                match entry.as_u64() {
+                    Some(session_id) => parsed.push(session_id),
+                    None => {
+                        malformed_provenance.push(format!(
+                            "malformed bound_spark_sessions[{idx}]: expected u64 session id, got {entry}"
+                        ));
+                        valid = false;
+                    }
+                }
+            }
+            valid.then_some(parsed)
+        }
+        Some(Value::Array(_)) | Some(Value::Null) | None => (spark_ranks > 0).then(Vec::new),
+        Some(other) => {
+            malformed_provenance.push(format!(
+                "malformed bound_spark_sessions: expected array of u64 session ids, got {other}"
+            ));
+            None
+        }
     };
     Some(QualificationExpectation {
         rtx_ranks,
         spark_ranks,
         media_spark_ranks,
         expected_spark_sessions,
+        malformed_provenance,
         require_first_request,
         spark_interval_bound_bytes: None,
         enforce_spark_delta_vs_measured: false,
@@ -394,6 +410,9 @@ pub(crate) struct QualificationExpectation {
     /// `qualify_snapshot` cross-checks both `spark_preweight[r].session_id` and the live
     /// worker's ready-stage `row["worker_session_id"]` against it.
     pub expected_spark_sessions: Option<Vec<u64>>,
+    /// Malformed provenance diagnostics discovered while deriving this expectation (e.g.,
+    /// non-`u64` entries in `bound_spark_sessions`), merged directly into `violations`.
+    pub malformed_provenance: Vec<String>,
     /// Require `first_request` stage RTX rows to be present and reconciled alongside `ready`.
     pub require_first_request: bool,
     /// Optional explicit documented Spark cross-process sampling bound (strictly a
@@ -614,7 +633,7 @@ pub(crate) fn qualify_snapshot(
     );
     let bound = i128::from(spark_bound_bytes);
 
-    let mut violations = Vec::new();
+    let mut violations = expected.malformed_provenance.clone();
     for &rank in &expected.media_spark_ranks {
         if rank >= expected.spark_ranks {
             violations.push(format!(
@@ -1546,6 +1565,7 @@ mod tests {
             spark_ranks: 3,
             media_spark_ranks: BTreeSet::from([2]),
             expected_spark_sessions: Some(vec![0x1001, 0x1002, 0x1003]),
+            malformed_provenance: Vec::new(),
             require_first_request: true,
             spark_interval_bound_bytes: None,
             enforce_spark_delta_vs_measured: false,
@@ -1843,6 +1863,7 @@ mod tests {
             spark_ranks: 2,
             media_spark_ranks: BTreeSet::from([1]),
             expected_spark_sessions: Some(vec![0x2001, 0x2002]),
+            malformed_provenance: Vec::new(),
             require_first_request: false,
             spark_interval_bound_bytes: None,
             enforce_spark_delta_vs_measured: false,
@@ -2155,6 +2176,121 @@ mod tests {
         let r = run(&all_pre, &good_workers);
         assert!(!r.passed);
         assert!(r.violations.iter().any(|v| v.contains("serving_encoder spark_ranks {1} differs from expected media_spark_ranks {}")), "{:?}", r.violations);
+
+        // 8. Malformed non-u64 entries in `bound_spark_sessions` (string, negative, null, or non-array)
+        // produce explicit malformed-provenance violations instead of silently coercing to session 0.
+        for (bad_sessions, expected_fragment) in [
+            (json!([0x5001u64, "not-a-u64"]), "malformed bound_spark_sessions[1]"),
+            (json!([-1, 0x5002u64]), "malformed bound_spark_sessions[0]"),
+            (json!([null, 0x5002u64]), "malformed bound_spark_sessions[0]"),
+            (json!("not-an-array"), "malformed bound_spark_sessions: expected array"),
+        ] {
+            let mut malformed = base_inputs.clone();
+            malformed["memory_reconciliation_provenance"]["bound_spark_sessions"] = bad_sessions;
+            let r = run(&malformed, &good_workers);
+            assert!(!r.passed, "expected malformed bound_spark_sessions to fail closed");
+            assert!(
+                r.violations.iter().any(|v| v.contains(expected_fragment)),
+                "expected {expected_fragment:?} in {:?}",
+                r.violations
+            );
+            assert!(
+                !r.violations.iter().any(|v| v.contains("expected_spark_sessions must be nonzero and distinct")),
+                "malformed entry should not be disguised as session 0: {:?}",
+                r.violations
+            );
+        }
+
+        // Literal u64 `0` still trips the nonzero-and-distinct session check.
+        let mut zero_session = base_inputs.clone();
+        zero_session["memory_reconciliation_provenance"]["bound_spark_sessions"] = json!([0u64, 0x5002u64]);
+        let r = run(&zero_session, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("expected_spark_sessions must be nonzero and distinct")), "{:?}", r.violations);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rtx_only_families_without_spark_preweight_skip_auto_qualification_while_qwen4_0spark_opts_in() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+
+        let violating_rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: 96 << 30,
+            weights_bytes: 12 << 30,
+            workspace_bytes: 2 << 30,
+            kv_bytes: 8 << 30,
+            other_bytes: 64 << 20, // nonzero other_bytes
+            reserve_overridden: false,
+            reserve: vec![
+                ReserveComponent { name: "graph reserve".into(), bytes: 140 << 20 },
+                ReserveComponent { name: "release padding".into(), bytes: 512 << 20 },
+            ],
+        };
+        // Drive measured usage well past half-padding (+400 MiB > 256 MiB) so `beyond_half_padding == true`.
+        let rtx_used = (22u64 << 30) + (64 << 20) + (100 << 20) + (400 << 20);
+        let rtx_free = ((96u64 << 30) - rtx_used) as usize;
+
+        // (a) Unrelated RTX-only family without `spark_preweight` yields `None` / `qualification: null`
+        // even when RTX rows carry `other_bytes > 0` and `beyond_half_padding: true`.
+        for family in ["qwen3_5", "hy4", "hy4_flash", "lfm3", "ergo", "mimo_v2"] {
+            let prov = json!({
+                "schema_version": 1,
+                "family": family,
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            });
+            assert!(
+                expectation_from_provenance(&prov, false).is_none(),
+                "{family} without spark_preweight must not auto-qualify"
+            );
+            let inputs = json!({
+                "memory_reconciliation_provenance": prov,
+                "device.rtx0": violating_rtx_owners,
+            });
+            let mut snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+            let report = capture_and_qualify_with(
+                &mut snap,
+                "ready",
+                &inputs,
+                &BTreeMap::new(),
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((100 << 20, 100 << 20)),
+            );
+            assert!(report.is_none(), "{family} must return no qualification report");
+            assert!(snap["qualification"].is_null(), "{family} snapshot qualification must remain null");
+            assert_eq!(snap["ready"]["devices"][0]["beyond_half_padding"], true);
+        }
+
+        // (b) Qwen4 0-Spark provenance with explicit `"spark_preweight": []` opts into auto-qualification
+        // and catches RTX violations (`other_bytes > 0` and `beyond_half_padding: true`).
+        let qwen4_prov = json!({
+            "schema_version": 1,
+            "family": "qwen4_moe",
+            "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            "spark_world": 0,
+            "spark_preweight": [],
+        });
+        let exp = expectation_from_provenance(&qwen4_prov, false)
+            .expect("qwen4 0-Spark with spark_preweight: [] must auto-qualify");
+        assert_eq!((exp.rtx_ranks, exp.spark_ranks), (1, 0));
+        let qwen4_inputs = json!({
+            "memory_reconciliation_provenance": qwen4_prov,
+            "device.rtx0": violating_rtx_owners,
+        });
+        let mut snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+        let report = capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &qwen4_inputs,
+            &BTreeMap::new(),
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("qwen4 0-Spark must emit qualification report");
+        assert!(!report.passed);
+        assert!(report.violations.iter().any(|v| v.contains("forbidden nonzero other_bytes")), "{:?}", report.violations);
+        assert!(report.violations.iter().any(|v| v.contains("failed drift check")), "{:?}", report.violations);
+        assert_eq!(snap["qualification"]["passed"], false);
 
         Ok(())
     }
