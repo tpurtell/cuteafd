@@ -66,7 +66,7 @@ pub(crate) fn coordinator_row_cap<'a>(programs: &cuteafd_ffi::programs::Programs
     Ok(cap)
 }
 
-fn manifest_row_cap(geometry: &serde_json::Value) -> usize {
+pub(crate) fn manifest_row_cap(geometry: &serde_json::Value) -> usize {
     geometry.get("exact_row_cap").and_then(serde_json::Value::as_u64)
         .and_then(|v| usize::try_from(v).ok()).unwrap_or(0)
 }

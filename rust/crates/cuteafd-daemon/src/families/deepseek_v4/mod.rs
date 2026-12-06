@@ -199,6 +199,15 @@ pub(crate) struct GoldenArgs {
     pub resume_lanes: bool,
 }
 
+/// The V4 decode/verify programs whose exports branch on their live `rows` scalar.
+fn exact_row_programs(family: &str, decode_rows: u64) -> Vec<String> {
+    ["compressor_decode_c4", "compressor_decode_c128", "compressor_continuation_c4",
+        "compressor_continuation_c128", "router_scores", "expert_input_quant"].iter()
+        .map(|name| format!("{family}_{name}"))
+        .chain(std::iter::once(format!("{family}_shared_ffn_m{decode_rows}")))
+        .collect()
+}
+
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
     text.parse()
 }
@@ -454,6 +463,13 @@ pub(crate) fn with_engine<T>(
     };
     selected.validate_v4(caps["prefill_rows"].as_u64().context("prefill_rows")?,
         caps["decode_rows"].as_u64().context("decode_rows")?, programs.names())?;
+    // Exports that branch on their live rows (skinny GEMV, then tensor cores) must keep one
+    // route through every decode/verify width. The rest compile one lowering per capacity;
+    // `row_invariance_tests` sweeps them all on a GPU.
+    let exact_rows = exact_row_programs(loaded.family,
+        caps["decode_rows"].as_u64().context("decode_rows")?);
+    crate::shared::decode_graph::require_exact_decode_rows(&programs,
+        exact_rows.iter().map(String::as_str), caps["decode_rows"].as_u64().context("decode_rows")? as usize)?;
     let started = Instant::now();
     if let Some(device) = split_device {
         ensure!(device != args.device, "--split-device must differ from --device");

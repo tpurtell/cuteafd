@@ -424,6 +424,31 @@ pub(crate) fn check_bucket_thresholds(buckets: &[usize], projections: &[Projecti
     Ok(())
 }
 
+/// `spec == decode` needs one arithmetic route per program across every decode and verify
+/// width: each program named here (one whose export branches on its live `rows` scalar, a
+/// skinny GEMV below a crossover and tensor cores above) must attest `exact_row_cap`, the
+/// widest row count its first route serves, of at least `decode_rows`. Missing or smaller
+/// attestations refuse the launch by name instead of letting a row's result depend on how
+/// many rows share its step (DeepSeek V4's C4 compressor switched at 24 rows).
+pub(crate) fn require_exact_decode_rows<'a>(programs: &cuteafd_ffi::programs::Programs<'_>,
+    names: impl IntoIterator<Item = &'a str>, decode_rows: usize) -> anyhow::Result<()> {
+    let specs = names.into_iter().map(|name| Ok((name, &programs.spec(name)?.geometry)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    check_exact_decode_rows(specs, decode_rows)
+}
+
+fn check_exact_decode_rows<'a>(specs: impl IntoIterator<Item = (&'a str, &'a serde_json::Value)>,
+    decode_rows: usize) -> anyhow::Result<()> {
+    for (name, geometry) in specs {
+        let cap = crate::shared::prefill_packing::manifest_row_cap(geometry);
+        anyhow::ensure!(cap >= decode_rows,
+            "{name} attests exact_row_cap={cap} below the {decode_rows} decode/verify rows: a row's result \
+             would depend on how many rows share its step (re-export its programs with one route through \
+             {decode_rows} rows)");
+    }
+    Ok(())
+}
+
 /// No KV/index/KDA storage writes, no MLA keys, and an independent conv sequence.
 /// Families append these sentinels to their own tables and ignore padded logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,6 +740,19 @@ mod tests {
         assert!(padded_to(&base, 2, 1, true, |_, _| {}, |_, _, _| {}).is_err());
         assert!(padded_to(&base, 2, 4, false, |_, _| {}, |_, _, _| {}).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn exact_decode_rows_refuse_missing_and_narrow_attestations() {
+        use serde_json::json;
+        let (wide, at, narrow, missing, zero) = (json!({"exact_row_cap": 2147483647u64}),
+            json!({"exact_row_cap": 64}), json!({"exact_row_cap": 24}), json!({}), json!({"exact_row_cap": 0}));
+        super::check_exact_decode_rows([("router", &at), ("ffn", &wide)], 64).unwrap();
+        for (name, geometry) in [("dsv4p_compressor_decode_c4", &narrow), ("old", &missing), ("zero", &zero)] {
+            let error = super::check_exact_decode_rows([("router", &at), (name, geometry)], 64).unwrap_err();
+            assert!(error.to_string().contains(name), "{error:#}");
+        }
+        super::check_exact_decode_rows([("compressor", &narrow)], 24).unwrap();
     }
 
     #[test]
