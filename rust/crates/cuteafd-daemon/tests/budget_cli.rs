@@ -460,7 +460,14 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
 
 fn installed_example_snapshot(model_id: &str, revision: Option<&str>, hf_home: &std::path::Path)
     -> Option<std::path::PathBuf> {
-    let snapshots = cuteafd_loader::model_cache_dir(hf_home, model_id).join("snapshots");
+    let cache = cuteafd_loader::model_cache_dir(hf_home, model_id);
+    let snapshots = cache.join("snapshots");
+    // Inventory keys spell an unpinned example "main". The loader resolves refs/main
+    // in default-revision mode. Without a ref, retain the exact snapshot lookup.
+    let revision = match revision {
+        Some("main") if cache.join("refs/main").try_exists().expect("checking installed refs/main") => None,
+        revision => revision,
+    };
     if !snapshots.is_dir() || revision.is_some_and(|revision| !snapshots.join(revision).is_dir()) {
         return None;
     }
@@ -477,12 +484,16 @@ fn installed_example_inventory_detects_absent_checkpoints_and_revisions() {
     let cache = cuteafd_loader::model_cache_dir(home.path(), model);
     let snapshot = cache.join("snapshots/present");
     std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir_all(cache.join("snapshots/unreferenced")).unwrap();
+    assert!(installed_example_snapshot(model, Some("main"), home.path()).is_none());
     std::fs::create_dir_all(cache.join("refs")).unwrap();
     std::fs::write(cache.join("refs/main"), "present\n").unwrap();
+    assert_eq!(installed_example_snapshot(model, Some("main"), home.path()), Some(snapshot.clone()));
     assert_eq!(installed_example_snapshot(model, None, home.path()), Some(snapshot.clone()));
     assert_eq!(installed_example_snapshot(model, Some("present"), home.path()), Some(snapshot));
     assert!(installed_example_snapshot(model, Some("missing"), home.path()).is_none());
     std::fs::write(cache.join("refs/main"), "missing\n").unwrap();
+    assert!(std::panic::catch_unwind(|| installed_example_snapshot(model, Some("main"), home.path())).is_err());
     assert!(std::panic::catch_unwind(|| installed_example_snapshot(model, None, home.path())).is_err(),
         "a broken installed main ref is not an absent-checkpoint skip");
 }
