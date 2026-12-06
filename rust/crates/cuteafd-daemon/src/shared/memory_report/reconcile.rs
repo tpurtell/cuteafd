@@ -2,13 +2,18 @@
 //! diagnostic: never turn a missing sample or a positive delta into refusal.
 use super::*;
 use crate::shared::placement::preweight::PreweightRankWitness;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
 fn records() -> &'static Mutex<Value> {
     static RECORDS: OnceLock<Mutex<Value>> = OnceLock::new();
-    RECORDS.get_or_init(|| Mutex::new(json!({"schema_version": 1, "ready": null, "first_request": null})))
+    RECORDS.get_or_init(|| Mutex::new(json!({
+        "schema_version": 1,
+        "ready": null,
+        "first_request": null,
+        "qualification": null
+    })))
 }
 fn workers() -> &'static Mutex<BTreeMap<u32, Value>> {
     static WORKERS: OnceLock<Mutex<BTreeMap<u32, Value>>> = OnceLock::new();
@@ -184,7 +189,133 @@ pub(crate) fn capture(stage: &str) {
             .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged))))
         else { return };
     tracing::info!(target: "cuteafd::memory", record = %value, "memory admission reconciliation");
-    records().lock().unwrap_or_else(|e| e.into_inner())[stage] = value;
+    let qualification = {
+        let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
+        record_stage(&mut guard, stage, value, &inputs)
+    };
+    if let Some(report) = qualification {
+        if !report.passed {
+            tracing::warn!(
+                target: "cuteafd::memory",
+                stage,
+                violations = ?report.violations,
+                "memory admission reconciliation qualification failed"
+            );
+        }
+    }
+}
+
+/// Derive a [`QualificationExpectation`] from published `memory_reconciliation_provenance`
+/// metadata (`devices`, `spark_world`, `spark_preweight`, `serving_encoder`).
+///
+/// Legacy Spark families that do not publish `spark_preweight` yet return `None` when
+/// `spark_world > 0` so unrelated families do not emit false warnings; any family that
+/// publishes `spark_preweight` (including an empty array via
+/// `publish_reconciliation_for_family_with_witness`) or serves with `spark_world == 0`
+/// is evaluated fail-closed.
+pub(crate) fn expectation_from_provenance(
+    provenance: &Value,
+    require_first_request: bool,
+) -> Option<QualificationExpectation> {
+    let rtx_ranks = provenance.get("devices")?.as_array()?.len();
+    let spark_ranks = provenance
+        .get("spark_world")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    if rtx_ranks == 0 && spark_ranks == 0 {
+        return None;
+    }
+    let spark_preweight = provenance.get("spark_preweight").and_then(Value::as_array);
+    if spark_ranks > 0 && spark_preweight.is_none() {
+        return None;
+    }
+    let media_spark_ranks = provenance
+        .get("serving_encoder")
+        .filter(|v| !v.is_null())
+        .and_then(|enc| enc.get("spark_ranks"))
+        .and_then(Value::as_array)
+        .map(|ranks| {
+            ranks
+                .iter()
+                .filter_map(|r| r.as_u64().and_then(|v| usize::try_from(v).ok()))
+                .collect::<BTreeSet<usize>>()
+        })
+        .unwrap_or_default();
+    let expected_spark_sessions = if spark_ranks > 0 {
+        let sessions: Vec<u64> = spark_preweight
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.get("session_id").and_then(Value::as_u64))
+            .collect();
+        Some(sessions)
+    } else {
+        None
+    };
+    Some(QualificationExpectation {
+        rtx_ranks,
+        spark_ranks,
+        media_spark_ranks,
+        expected_spark_sessions,
+        require_first_request,
+        spark_interval_bound_bytes: None,
+        enforce_spark_delta_vs_measured: false,
+    })
+}
+
+/// Update `snapshot[stage]` and diagnostically run [`qualify_snapshot`] against the
+/// provenance-derived expectation, attaching the serialized [`QualificationReport`] at
+/// `snapshot["qualification"]` without ever refusing or aborting serving.
+fn record_stage(
+    snapshot: &mut Value,
+    stage: &str,
+    value: Value,
+    inputs: &Value,
+) -> Option<QualificationReport> {
+    if stage == "ready" {
+        snapshot["first_request"] = Value::Null;
+    }
+    snapshot[stage] = value;
+    let require_first_request = !snapshot["first_request"].is_null();
+    let Some(expectation) = inputs
+        .get("memory_reconciliation_provenance")
+        .and_then(|prov| expectation_from_provenance(prov, require_first_request))
+    else {
+        snapshot["qualification"] = Value::Null;
+        return None;
+    };
+    let report = match qualify_snapshot(snapshot, &expectation) {
+        Ok(report) => report,
+        Err(error) => match error.downcast::<QualificationFailure>() {
+            Ok(failure) => failure.0,
+            Err(other) => QualificationReport {
+                passed: false,
+                violations: vec![format!("{other:#}")],
+                spark_bound_bytes: expectation
+                    .spark_interval_bound_bytes
+                    .unwrap_or(DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES),
+                require_first_request: expectation.require_first_request,
+                rtx_ready_deltas: Vec::new(),
+                rtx_first_request_deltas: Vec::new(),
+                spark_ranks: Vec::new(),
+            },
+        },
+    };
+    snapshot["qualification"] = json!(&report);
+    Some(report)
+}
+
+#[cfg(test)]
+pub(crate) fn capture_and_qualify_with(
+    snapshot: &mut Value,
+    stage: &str,
+    inputs: &Value,
+    worker_samples: &BTreeMap<u32, Value>,
+    sample_device: &impl Fn(i32) -> anyhow::Result<Option<(usize, usize, usize)>>,
+    graph_charge: &impl Fn(i32, Option<(usize, usize, usize)>) -> Option<(u64, u64)>,
+) -> Option<QualificationReport> {
+    let value = capture_with(stage, inputs, worker_samples, sample_device, graph_charge)?;
+    record_stage(snapshot, stage, value, inputs)
 }
 
 fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Value>,
@@ -226,14 +357,12 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
 /// because a 0-byte tolerance turns cross-process OS/allocator samples into brittle
 /// exact-equality checks while an explicit large `SPARK_RESERVE` would silently
 /// relax drift detection.
-#[allow(dead_code)]
 pub(crate) const DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES: u64 =
     cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING / 2;
 
 /// Qualification expectations for [`qualify_snapshot`], covering both RTX (`ready` and
 /// optional `first_request`) and Spark (`ready`) rows using the shared two-interval
 /// contract for selected `post_media_preweight` Spark ranks (RFC I1 / #335 §11.1).
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QualificationExpectation {
     pub rtx_ranks: usize,
@@ -250,11 +379,15 @@ pub(crate) struct QualificationExpectation {
     /// fails closed so cross-process `MemAvailable`/CUDA readings are never compared with
     /// a 0-byte tolerance.
     pub spark_interval_bound_bytes: Option<u64>,
+    /// Enforce the Spark `bound` hard-fail on `delta_vs_measured` even when the Spark row
+    /// sets `drift_flag_eligible: false` (known unresolved `#1568` launch-relative residuals).
+    /// When `false`, `delta_vs_measured` is always recorded in [`SparkRankQualification`] and
+    /// hard-failed only when `row["drift_flag_eligible"] == true`.
+    pub enforce_spark_delta_vs_measured: bool,
 }
 
 /// Verified two-interval summary for one physical Spark rank.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SparkRankQualification {
     pub rank: usize,
     pub session_id: u64,
@@ -267,74 +400,151 @@ pub(crate) struct SparkRankQualification {
     pub interval1_effective_expert_free_bytes: Option<u64>,
     /// Interval 2 (all Spark ranks): launch-relative post-baseline `delta_vs_measured`.
     pub interval2_expert_delta_bytes: i128,
+    /// Whether `interval2_expert_delta_bytes` was enforced against the Spark bound (`true`
+    /// when `row["drift_flag_eligible"] == true` or `enforce_spark_delta_vs_measured == true`;
+    /// `false` while `#1568` launch-relative residuals remain diagnostic-only).
+    pub interval2_expert_delta_enforced: bool,
 }
 
-/// Verified qualification report returned by [`qualify_snapshot`].
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Qualification report returned by [`qualify_snapshot`] and attached at
+/// `memory_reconciliation["qualification"]` during runtime `capture()`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QualificationReport {
+    pub passed: bool,
+    pub violations: Vec<String>,
+    pub spark_bound_bytes: u64,
+    pub require_first_request: bool,
     pub rtx_ready_deltas: Vec<(String, i128)>,
     pub rtx_first_request_deltas: Vec<(String, i128)>,
     pub spark_ranks: Vec<SparkRankQualification>,
 }
 
-#[allow(dead_code)]
-fn qualify_rtx_stage(snapshot: &Value, stage: &str, rtx_ranks: usize) -> Result<Vec<(String, i128)>> {
-    let stage_obj = snapshot
-        .get(stage)
-        .filter(|value| !value.is_null())
-        .with_context(|| format!("memory reconciliation snapshot missing stage {stage:?}"))?;
-    let rows = stage_obj["devices"]
-        .as_array()
-        .with_context(|| format!("memory reconciliation stage {stage:?} missing devices array"))?;
+/// Structured failure returned inside `anyhow::Error` by [`qualify_snapshot`] so
+/// fail-closed callers receive `Err(...)` while diagnostic `capture()` retains the
+/// full collected [`QualificationReport`] (violations + parsed interval metrics).
+#[derive(Debug)]
+struct QualificationFailure(QualificationReport);
+
+impl std::fmt::Display for QualificationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.violations.join("; "))
+    }
+}
+
+impl std::error::Error for QualificationFailure {}
+
+fn qualify_rtx_stage(
+    snapshot: &Value,
+    stage: &str,
+    rtx_ranks: usize,
+    violations: &mut Vec<String>,
+) -> Vec<(String, i128)> {
+    let mut deltas = Vec::with_capacity(rtx_ranks);
+    let Some(stage_obj) = snapshot.get(stage).filter(|value| !value.is_null()) else {
+        violations.push(format!("memory reconciliation snapshot missing stage {stage:?}"));
+        return deltas;
+    };
+    let Some(rows) = stage_obj.get("devices").and_then(Value::as_array) else {
+        violations.push(format!("memory reconciliation stage {stage:?} missing devices array"));
+        return deltas;
+    };
     let mut seen = BTreeSet::new();
     let mut by_rank: BTreeMap<usize, &Value> = BTreeMap::new();
     for row in rows {
         let Some(name) = row["device"].as_str() else { continue };
         let Some(rank) = name.strip_prefix("rtx").and_then(|n| n.parse::<usize>().ok()) else { continue };
-        ensure!(rank < rtx_ranks, "unexpected RTX row {name} outside expected 0..{rtx_ranks} in stage {stage}");
-        ensure!(seen.insert(rank), "duplicate RTX row {name} in stage {stage}");
+        if rank >= rtx_ranks {
+            violations.push(format!("unexpected RTX row {name} outside expected 0..{rtx_ranks} in stage {stage}"));
+            continue;
+        }
+        if !seen.insert(rank) {
+            violations.push(format!("duplicate RTX row {name} in stage {stage}"));
+            continue;
+        }
         by_rank.insert(rank, row);
     }
-    let mut deltas = Vec::with_capacity(rtx_ranks);
     for rank in 0..rtx_ranks {
         let name = format!("rtx{rank}");
-        let row = by_rank
-            .get(&rank)
-            .copied()
-            .with_context(|| format!("missing RTX row {name} in stage {stage}"))?;
-        ensure!(
-            row["unavailable_reason"].is_null(),
-            "{name} stage {stage} unavailable: {}",
-            row["unavailable_reason"]
-        );
-        ensure!(
-            row["graph_measurement_unavailable_reason"].is_null(),
-            "{name} stage {stage} missing graph measurement: {}",
-            row["graph_measurement_unavailable_reason"]
-        );
-        let other = row["owners"]["other_bytes"]
-            .as_u64()
-            .with_context(|| format!("{name} stage {stage} missing owners.other_bytes"))?;
-        ensure!(other == 0, "{name} stage {stage} carries forbidden nonzero other_bytes ({other})");
-        let delta = row["delta_vs_measured"]
-            .as_i64()
-            .map(i128::from)
-            .with_context(|| format!("{name} stage {stage} missing delta_vs_measured"))?;
-        ensure!(
-            row["beyond_half_padding"].as_bool() == Some(false),
-            "{name} stage {stage} failed drift check (beyond_half_padding={:?}, delta={delta})",
-            row["beyond_half_padding"]
-        );
-        deltas.push((name, delta));
+        let Some(row) = by_rank.get(&rank).copied() else {
+            violations.push(format!("missing RTX row {name} in stage {stage}"));
+            continue;
+        };
+        if !row["unavailable_reason"].is_null() {
+            violations.push(format!("{name} stage {stage} unavailable: {}", row["unavailable_reason"]));
+        }
+        if !row["graph_measurement_unavailable_reason"].is_null() {
+            violations.push(format!(
+                "{name} stage {stage} missing graph measurement: {}",
+                row["graph_measurement_unavailable_reason"]
+            ));
+        }
+        match row["owners"]["other_bytes"].as_u64() {
+            Some(0) => {}
+            Some(other) => violations.push(format!(
+                "{name} stage {stage} carries forbidden nonzero other_bytes ({other})"
+            )),
+            None => violations.push(format!("{name} stage {stage} missing owners.other_bytes")),
+        }
+        match row["delta_vs_measured"].as_i64().map(i128::from) {
+            Some(delta) => {
+                deltas.push((name.clone(), delta));
+                if row["beyond_half_padding"].as_bool() != Some(false) {
+                    violations.push(format!(
+                        "{name} stage {stage} failed drift check (beyond_half_padding={:?}, delta={delta})",
+                        row["beyond_half_padding"]
+                    ));
+                }
+            }
+            None => violations.push(format!("{name} stage {stage} missing delta_vs_measured")),
+        }
     }
-    Ok(deltas)
+    deltas
+}
+
+fn validate_serving_encoder(
+    coord_prov: &Value,
+    expected: &QualificationExpectation,
+    violations: &mut Vec<String>,
+) {
+    let Some(enc) = coord_prov.get("serving_encoder").filter(|v| !v.is_null()) else {
+        return;
+    };
+    if let Some(kind) = enc.get("kind") {
+        if !kind.is_object() {
+            violations.push(format!(
+                "provenance serving_encoder.kind must be a structured serde JSON object, got {kind}"
+            ));
+        }
+    }
+    if let Some(ranks) = enc.get("spark_ranks").and_then(Value::as_array) {
+        let mut declared = BTreeSet::new();
+        let mut valid = true;
+        for r in ranks {
+            match r.as_u64().and_then(|v| usize::try_from(v).ok()) {
+                Some(rank) => {
+                    declared.insert(rank);
+                }
+                None => {
+                    violations.push(format!("invalid serving_encoder spark rank: {r}"));
+                    valid = false;
+                }
+            }
+        }
+        if valid && declared != expected.media_spark_ranks {
+            violations.push(format!(
+                "provenance serving_encoder spark_ranks {declared:?} differs from expected media_spark_ranks {:?}",
+                expected.media_spark_ranks
+            ));
+        }
+    }
 }
 
 /// Fail-closed qualification checker over the shared diagnostic `memory_reconciliation`
 /// snapshot (`reconcile::snapshot()`).
 ///
-/// - Runtime `capture()` remains purely diagnostic (never refuses serving).
+/// - Runtime `capture()` invokes this checker diagnostically, publishing its serialized
+///   [`QualificationReport`] onto `memory_reconciliation["qualification"]` and warning on
+///   violations without refusing serving.
 /// - RTX rows (`ready` and optional `first_request`) enforce zero `other_bytes`, finite
 ///   `delta_vs_measured`, measured graph level, and `beyond_half_padding == false`.
 /// - Ordinary `pre_media_preweight` Spark rows enforce the `#335` §11.1 single-interval
@@ -346,20 +556,13 @@ fn qualify_rtx_stage(snapshot: &Value, stage: &str, rtx_ranks: usize) -> Result<
 ///     `F_pre - F_post` reconciled against named media owners within the documented bound.
 ///   - **Interval 2 (post-media worker baseline -> ready)**: compares like phase to like
 ///     phase (`worker_baseline` vs `post_media_free`, never vs pre-media `F_admit`), enforces
-///     zero `other_bytes`, retained media occupancy at `ready`, and launch-relative expert
-///     `delta_vs_measured` within the documented bound.
-#[allow(dead_code)]
+///     zero `other_bytes` and retained media occupancy at `ready`, records launch-relative
+///     expert `delta_vs_measured`, and hard-fails it against the documented bound whenever
+///     `row["drift_flag_eligible"] == true` (or `expected.enforce_spark_delta_vs_measured`).
 pub(crate) fn qualify_snapshot(
     snapshot: &Value,
     expected: &QualificationExpectation,
 ) -> Result<QualificationReport> {
-    for &rank in &expected.media_spark_ranks {
-        ensure!(
-            rank < expected.spark_ranks,
-            "media Spark rank {rank} outside expected spark_ranks {}",
-            expected.spark_ranks
-        );
-    }
     if let Some(explicit_bound) = expected.spark_interval_bound_bytes {
         ensure!(
             explicit_bound > 0,
@@ -367,114 +570,6 @@ pub(crate) fn qualify_snapshot(
              never pass a 0-byte tolerance for cross-process Spark MemAvailable/CUDA comparisons"
         );
     }
-    if let Some(sessions) = &expected.expected_spark_sessions {
-        ensure!(
-            sessions.len() == expected.spark_ranks,
-            "expected_spark_sessions length {} differs from spark_ranks {}",
-            sessions.len(),
-            expected.spark_ranks
-        );
-        let unique: BTreeSet<u64> = sessions.iter().copied().collect();
-        ensure!(
-            unique.len() == sessions.len() && sessions.iter().all(|&id| id != 0),
-            "expected_spark_sessions must be nonzero and distinct"
-        );
-    }
-
-    let rtx_ready_deltas = qualify_rtx_stage(snapshot, "ready", expected.rtx_ranks)?;
-    let rtx_first_request_deltas = if expected.require_first_request {
-        qualify_rtx_stage(snapshot, "first_request", expected.rtx_ranks)?
-    } else {
-        Vec::new()
-    };
-
-    let ready_rows = snapshot["ready"]["devices"]
-        .as_array()
-        .context("memory reconciliation stage \"ready\" missing devices array")?;
-    let mut spark_by_rank: BTreeMap<usize, &Value> = BTreeMap::new();
-    for row in ready_rows {
-        let Some(name) = row["device"].as_str() else { continue };
-        let Some(rank) = name.strip_prefix("spark").and_then(|n| n.trim_start_matches('.').parse::<usize>().ok()) else {
-            continue;
-        };
-        ensure!(
-            rank < expected.spark_ranks,
-            "unexpected Spark row {name} outside expected 0..{}",
-            expected.spark_ranks
-        );
-        ensure!(spark_by_rank.insert(rank, row).is_none(), "duplicate Spark row {name} in stage ready");
-    }
-
-    if expected.spark_ranks == 0 {
-        return Ok(QualificationReport {
-            rtx_ready_deltas,
-            rtx_first_request_deltas,
-            spark_ranks: Vec::new(),
-        });
-    }
-
-    let first_spark = spark_by_rank
-        .get(&0)
-        .copied()
-        .context("missing spark0 row in stage ready")?;
-    let coord_prov = &first_spark["provenance"]["coordinator"];
-    let witness_array = coord_prov["spark_preweight"]
-        .as_array()
-        .context("missing coordinator spark_preweight witnesses in reconciliation provenance")?;
-    let witnesses: Vec<PreweightRankWitness> = witness_array
-        .iter()
-        .map(|item| serde_json::from_value(item.clone()).context("invalid PreweightRankWitness entry"))
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        witnesses.len() == expected.spark_ranks,
-        "spark_preweight witness count {} differs from expected spark_ranks {}",
-        witnesses.len(),
-        expected.spark_ranks
-    );
-    let mut witness_by_rank: BTreeMap<usize, &PreweightRankWitness> = BTreeMap::new();
-    let mut seen_sessions = BTreeSet::new();
-    for witness in &witnesses {
-        ensure!(
-            witness.rank < expected.spark_ranks,
-            "spark_preweight witness rank {} outside 0..{}",
-            witness.rank,
-            expected.spark_ranks
-        );
-        ensure!(
-            witness_by_rank.insert(witness.rank, witness).is_none(),
-            "duplicate spark_preweight witness for rank {}",
-            witness.rank
-        );
-        ensure!(
-            witness.session_id != 0 && seen_sessions.insert(witness.session_id),
-            "spark{} pre-weight witness carries zero or duplicate session_id {:#018x}",
-            witness.rank,
-            witness.session_id
-        );
-    }
-
-    // If provenance names a serving_encoder with Spark ranks, it must carry structured
-    // serde JSON for `kind` and agree with expected media ranks.
-    if let Some(enc) = coord_prov.get("serving_encoder").filter(|v| !v.is_null()) {
-        if let Some(kind) = enc.get("kind") {
-            ensure!(
-                kind.is_object(),
-                "provenance serving_encoder.kind must be a structured serde JSON object, got {kind}"
-            );
-        }
-        if let Some(ranks) = enc["spark_ranks"].as_array() {
-            let declared: BTreeSet<usize> = ranks
-                .iter()
-                .map(|r| r.as_u64().and_then(|v| usize::try_from(v).ok()).context("invalid serving_encoder spark rank"))
-                .collect::<Result<BTreeSet<_>>>()?;
-            ensure!(
-                declared == expected.media_spark_ranks,
-                "provenance serving_encoder spark_ranks {declared:?} differs from expected media_spark_ranks {:?}",
-                expected.media_spark_ranks
-            );
-        }
-    }
-
     let spark_bound_bytes = expected
         .spark_interval_bound_bytes
         .unwrap_or(DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES);
@@ -484,190 +579,392 @@ pub(crate) fn qualify_snapshot(
     );
     let bound = i128::from(spark_bound_bytes);
 
-    let mut qualified_sparks = Vec::with_capacity(expected.spark_ranks);
-    for rank in 0..expected.spark_ranks {
-        let name = format!("spark{rank}");
-        let row = spark_by_rank
-            .get(&rank)
-            .copied()
-            .with_context(|| format!("missing Spark row {name} in stage ready"))?;
-        let witness = witness_by_rank
-            .get(&rank)
-            .copied()
-            .with_context(|| format!("missing spark_preweight witness for {name}"))?;
-        if let Some(expected_sessions) = &expected.expected_spark_sessions {
-            ensure!(
-                witness.session_id == expected_sessions[rank],
-                "{name} witness session {:#018x} differs from expected {:#018x}",
-                witness.session_id,
-                expected_sessions[rank]
-            );
+    let mut violations = Vec::new();
+    for &rank in &expected.media_spark_ranks {
+        if rank >= expected.spark_ranks {
+            violations.push(format!(
+                "media Spark rank {rank} outside expected spark_ranks {}",
+                expected.spark_ranks
+            ));
         }
-        ensure!(
-            row["unavailable_reason"].is_null(),
-            "{name} stage ready unavailable: {}",
-            row["unavailable_reason"]
-        );
-        let other = row["owners"]["other_bytes"]
-            .as_u64()
-            .with_context(|| format!("{name} stage ready missing owners.other_bytes"))?;
-        ensure!(other == 0, "{name} stage ready carries forbidden nonzero other_bytes ({other})");
-        let worker_baseline = row["baseline_allocatable_free_bytes"]
-            .as_u64()
-            .with_context(|| format!("{name} stage ready missing baseline_allocatable_free_bytes"))?;
-        let delta_vs_measured = row["delta_vs_measured"]
-            .as_i64()
-            .map(i128::from)
-            .with_context(|| format!("{name} stage ready missing delta_vs_measured"))?;
-        let is_media = expected.media_spark_ranks.contains(&rank);
-
-        if !is_media {
-            // Ordinary PreMediaPreweight rank (#335 §11.1 contract).
-            ensure!(
-                witness.phase == "pre_media_preweight",
-                "{name} is not a selected media rank, but witness reported phase {:?}",
-                witness.phase
-            );
-            ensure!(
-                witness.pre_media_free_bytes.is_none()
-                    && witness.media_reserved_bytes == 0
-                    && witness.planned_vision_bytes.is_none()
-                    && witness.planned_native_ledger_bytes.is_none()
-                    && witness.planned_blas_bytes.is_none(),
-                "{name} non-media rank carries unexpected media witness fields"
-            );
-            ensure!(
-                witness.admitted_free_bytes == witness.sampled_free_bytes,
-                "{name} pre-media admitted_free_bytes ({}) differs from sampled_free_bytes ({})",
-                witness.admitted_free_bytes,
-                witness.sampled_free_bytes
-            );
-            let baseline_drift = i128::from(worker_baseline) - i128::from(witness.admitted_free_bytes);
-            ensure!(
-                baseline_drift.abs() <= bound,
-                "{name} pre-media worker baseline ({worker_baseline}) disagrees with admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift})",
-                witness.admitted_free_bytes
-            );
-            ensure!(
-                delta_vs_measured.abs() <= bound,
-                "{name} launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
-            );
-            qualified_sparks.push(SparkRankQualification {
-                rank,
-                session_id: witness.session_id,
-                post_media: false,
-                interval1_media_consumed_bytes: None,
-                interval1_planned_vision_bytes: None,
-                interval1_effective_expert_free_bytes: None,
-                interval2_expert_delta_bytes: delta_vs_measured,
-            });
-        } else {
-            // Selected PostMediaPreweight rank (RFC I1 two-interval contract).
-            ensure!(
-                witness.phase == "post_media_preweight",
-                "{name} is a selected media rank, but witness reported phase {:?} (expected post_media_preweight)",
-                witness.phase
-            );
-            let pre_media = witness
-                .pre_media_free_bytes
-                .with_context(|| format!("{name} post-media witness missing pre_media_free_bytes"))?;
-            let post_media = witness.sampled_free_bytes;
-            ensure!(
-                witness.physical_bytes > 0
-                    && pre_media > 0
-                    && pre_media < witness.physical_bytes
-                    && post_media > 0
-                    && post_media < witness.physical_bytes,
-                "{name} post-media witness bounds invalid (pre={pre_media}, post={post_media}, physical={})",
-                witness.physical_bytes
-            );
-            let planned_vision = witness
-                .planned_vision_bytes
-                .with_context(|| format!("{name} post-media witness missing planned_vision_bytes"))?;
-            let planned_native = witness
-                .planned_native_ledger_bytes
-                .with_context(|| format!("{name} post-media witness missing planned_native_ledger_bytes"))?;
-            let planned_blas = witness
-                .planned_blas_bytes
-                .with_context(|| format!("{name} post-media witness missing planned_blas_bytes"))?;
-            ensure!(
-                planned_vision > 0
-                    && planned_native > 0
-                    && planned_blas > 0
-                    && planned_native.checked_add(planned_blas) == Some(planned_vision),
-                "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
-            );
-            ensure!(
-                witness.media_reserved_bytes >= planned_native && witness.media_reserved_bytes <= planned_vision,
-                "{name} media_reserved_bytes ({}) outside planned media owner envelope [{planned_native}, {planned_vision}]",
-                witness.media_reserved_bytes
-            );
-
-            // Interval 1: pre-media -> post-media (media tower owners + exact admission reconciliation).
-            let expected_admitted = pre_media.min(post_media.saturating_add(planned_vision));
-            ensure!(
-                witness.admitted_free_bytes == expected_admitted,
-                "{name} Interval 1 admitted_free_bytes ({}) differs from min(pre_media={pre_media}, post_media+M_plan={})",
-                witness.admitted_free_bytes,
-                post_media.saturating_add(planned_vision)
-            );
-            ensure!(
-                witness.admitted_free_bytes >= planned_vision,
-                "{name} Interval 1 admitted_free_bytes ({}) smaller than planned_vision ({planned_vision})",
-                witness.admitted_free_bytes
-            );
-            let effective_expert_free = witness.admitted_free_bytes - planned_vision;
-            ensure!(
-                effective_expert_free <= pre_media.saturating_sub(planned_vision)
-                    && effective_expert_free <= post_media,
-                "{name} Interval 1 effective expert free ({effective_expert_free}) violates pre/post bounds"
-            );
-            let media_consumed = i128::from(pre_media) - i128::from(post_media);
-            ensure!(
-                media_consumed <= i128::from(planned_vision) + bound,
-                "{name} Interval 1 observed media consumption ({media_consumed}) exceeds planned media ({planned_vision}) + bound ({bound})"
-            );
-            ensure!(
-                media_consumed >= i128::from(witness.media_reserved_bytes) - bound,
-                "{name} Interval 1 observed media consumption ({media_consumed}) falls short of reported media_reserved_bytes ({}) beyond bound ({bound})",
-                witness.media_reserved_bytes
-            );
-
-            // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
-            let baseline_drift = i128::from(worker_baseline) - i128::from(post_media);
-            ensure!(
-                baseline_drift.abs() <= bound,
-                "{name} Interval 2 worker post-media baseline ({worker_baseline}) disagrees with witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift})"
-            );
-            ensure!(
-                delta_vs_measured.abs() <= bound,
-                "{name} Interval 2 launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
-            );
-            if let Some(abs_used) = row["absolute_allocatable_used_bytes"].as_u64() {
-                ensure!(
-                    abs_used >= witness.media_reserved_bytes,
-                    "{name} ready absolute_allocatable_used_bytes ({abs_used}) dropped below retained media_reserved_bytes ({})",
-                    witness.media_reserved_bytes
-                );
-            }
-
-            qualified_sparks.push(SparkRankQualification {
-                rank,
-                session_id: witness.session_id,
-                post_media: true,
-                interval1_media_consumed_bytes: Some(media_consumed),
-                interval1_planned_vision_bytes: Some(planned_vision),
-                interval1_effective_expert_free_bytes: Some(effective_expert_free),
-                interval2_expert_delta_bytes: delta_vs_measured,
-            });
+    }
+    if let Some(sessions) = &expected.expected_spark_sessions {
+        if sessions.len() != expected.spark_ranks {
+            violations.push(format!(
+                "expected_spark_sessions length {} differs from spark_ranks {}",
+                sessions.len(),
+                expected.spark_ranks
+            ));
+        }
+        let unique: BTreeSet<u64> = sessions.iter().copied().collect();
+        if unique.len() != sessions.len() || sessions.iter().any(|&id| id == 0) {
+            violations.push("expected_spark_sessions must be nonzero and distinct".into());
         }
     }
 
-    Ok(QualificationReport {
+    let rtx_ready_deltas = qualify_rtx_stage(snapshot, "ready", expected.rtx_ranks, &mut violations);
+    let rtx_first_request_deltas = if expected.require_first_request {
+        qualify_rtx_stage(snapshot, "first_request", expected.rtx_ranks, &mut violations)
+    } else {
+        Vec::new()
+    };
+
+    let ready_rows = snapshot["ready"]["devices"].as_array();
+    let mut spark_by_rank: BTreeMap<usize, &Value> = BTreeMap::new();
+    let mut first_rtx_row: Option<&Value> = None;
+    if let Some(rows) = ready_rows {
+        for row in rows {
+            let Some(name) = row["device"].as_str() else { continue };
+            if name == "rtx0" && first_rtx_row.is_none() {
+                first_rtx_row = Some(row);
+            }
+            let Some(rank) = name
+                .strip_prefix("spark")
+                .and_then(|n| n.trim_start_matches('.').parse::<usize>().ok())
+            else {
+                continue;
+            };
+            if rank >= expected.spark_ranks {
+                violations.push(format!(
+                    "unexpected Spark row {name} outside expected 0..{}",
+                    expected.spark_ranks
+                ));
+                continue;
+            }
+            if spark_by_rank.insert(rank, row).is_some() {
+                violations.push(format!("duplicate Spark row {name} in stage ready"));
+            }
+        }
+    }
+
+    let mut qualified_sparks = Vec::with_capacity(expected.spark_ranks);
+    if expected.spark_ranks == 0 {
+        if let Some(rtx0) = first_rtx_row {
+            validate_serving_encoder(&rtx0["provenance"], expected, &mut violations);
+        }
+    } else if let Some(first_spark) = spark_by_rank.get(&0).copied() {
+        let coord_prov = &first_spark["provenance"]["coordinator"];
+        validate_serving_encoder(coord_prov, expected, &mut violations);
+
+        let mut witness_by_rank: BTreeMap<usize, PreweightRankWitness> = BTreeMap::new();
+        match coord_prov.get("spark_preweight").and_then(Value::as_array) {
+            None => {
+                violations.push("missing coordinator spark_preweight witnesses in reconciliation provenance".into());
+            }
+            Some(witness_array) => {
+                let mut witnesses = Vec::with_capacity(witness_array.len());
+                for item in witness_array {
+                    match serde_json::from_value::<PreweightRankWitness>(item.clone()) {
+                        Ok(witness) => witnesses.push(witness),
+                        Err(error) => violations.push(format!("invalid PreweightRankWitness entry: {error}")),
+                    }
+                }
+                if witnesses.len() != expected.spark_ranks {
+                    violations.push(format!(
+                        "spark_preweight witness count {} differs from expected spark_ranks {}",
+                        witnesses.len(),
+                        expected.spark_ranks
+                    ));
+                }
+                let mut seen_sessions = BTreeSet::new();
+                for witness in witnesses {
+                    if witness.rank >= expected.spark_ranks {
+                        violations.push(format!(
+                            "spark_preweight witness rank {} outside 0..{}",
+                            witness.rank,
+                            expected.spark_ranks
+                        ));
+                        continue;
+                    }
+                    if witness.session_id == 0 || !seen_sessions.insert(witness.session_id) {
+                        violations.push(format!(
+                            "spark{} pre-weight witness carries zero or duplicate session_id {:#018x}",
+                            witness.rank,
+                            witness.session_id
+                        ));
+                    }
+                    if witness_by_rank.insert(witness.rank, witness).is_some() {
+                        violations.push("duplicate spark_preweight witness rank".into());
+                    }
+                }
+            }
+        }
+
+        for rank in 0..expected.spark_ranks {
+            let name = format!("spark{rank}");
+            let Some(row) = spark_by_rank.get(&rank).copied() else {
+                violations.push(format!("missing Spark row {name} in stage ready"));
+                continue;
+            };
+            let Some(witness) = witness_by_rank.get(&rank) else {
+                violations.push(format!("missing spark_preweight witness for {name}"));
+                continue;
+            };
+            if let Some(expected_sessions) = &expected.expected_spark_sessions {
+                if let Some(&expected_session) = expected_sessions.get(rank) {
+                    if witness.session_id != expected_session {
+                        violations.push(format!(
+                            "{name} witness session {:#018x} differs from expected {:#018x}",
+                            witness.session_id,
+                            expected_session
+                        ));
+                    }
+                }
+            }
+            if !row["unavailable_reason"].is_null() {
+                violations.push(format!("{name} stage ready unavailable: {}", row["unavailable_reason"]));
+            }
+            match row["owners"]["other_bytes"].as_u64() {
+                Some(0) => {}
+                Some(other) => violations.push(format!(
+                    "{name} stage ready carries forbidden nonzero other_bytes ({other})"
+                )),
+                None => violations.push(format!("{name} stage ready missing owners.other_bytes")),
+            }
+            let worker_baseline = match row["baseline_allocatable_free_bytes"].as_u64() {
+                Some(v) => Some(v),
+                None => {
+                    violations.push(format!("{name} stage ready missing baseline_allocatable_free_bytes"));
+                    None
+                }
+            };
+            let delta_vs_measured = match row["delta_vs_measured"].as_i64().map(i128::from) {
+                Some(v) => Some(v),
+                None => {
+                    violations.push(format!("{name} stage ready missing delta_vs_measured"));
+                    None
+                }
+            };
+            let drift_flag_eligible = match row["drift_flag_eligible"].as_bool() {
+                Some(v) => Some(v),
+                None => {
+                    violations.push(format!("{name} stage ready missing boolean drift_flag_eligible"));
+                    None
+                }
+            };
+            let (Some(worker_baseline), Some(delta_vs_measured), Some(drift_flag_eligible)) =
+                (worker_baseline, delta_vs_measured, drift_flag_eligible)
+            else {
+                continue;
+            };
+            let enforce_expert_delta = drift_flag_eligible || expected.enforce_spark_delta_vs_measured;
+            let is_media = expected.media_spark_ranks.contains(&rank);
+
+            if !is_media {
+                // Ordinary PreMediaPreweight rank (#335 §11.1 contract).
+                if witness.phase != "pre_media_preweight" {
+                    violations.push(format!(
+                        "{name} is not a selected media rank, but witness reported phase {:?}",
+                        witness.phase
+                    ));
+                }
+                if witness.pre_media_free_bytes.is_some()
+                    || witness.media_reserved_bytes != 0
+                    || witness.planned_vision_bytes.is_some()
+                    || witness.planned_native_ledger_bytes.is_some()
+                    || witness.planned_blas_bytes.is_some()
+                {
+                    violations.push(format!("{name} non-media rank carries unexpected media witness fields"));
+                }
+                if witness.admitted_free_bytes != witness.sampled_free_bytes {
+                    violations.push(format!(
+                        "{name} pre-media admitted_free_bytes ({}) differs from sampled_free_bytes ({})",
+                        witness.admitted_free_bytes,
+                        witness.sampled_free_bytes
+                    ));
+                }
+                let baseline_drift = i128::from(worker_baseline) - i128::from(witness.admitted_free_bytes);
+                if baseline_drift.abs() > bound {
+                    violations.push(format!(
+                        "{name} pre-media worker baseline ({worker_baseline}) disagrees with admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift})",
+                        witness.admitted_free_bytes
+                    ));
+                }
+                if enforce_expert_delta && delta_vs_measured.abs() > bound {
+                    violations.push(format!(
+                        "{name} launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
+                    ));
+                }
+                qualified_sparks.push(SparkRankQualification {
+                    rank,
+                    session_id: witness.session_id,
+                    post_media: false,
+                    interval1_media_consumed_bytes: None,
+                    interval1_planned_vision_bytes: None,
+                    interval1_effective_expert_free_bytes: None,
+                    interval2_expert_delta_bytes: delta_vs_measured,
+                    interval2_expert_delta_enforced: enforce_expert_delta,
+                });
+            } else {
+                // Selected PostMediaPreweight rank (RFC I1 two-interval contract).
+                if witness.phase != "post_media_preweight" {
+                    violations.push(format!(
+                        "{name} is a selected media rank, but witness reported phase {:?} (expected post_media_preweight)",
+                        witness.phase
+                    ));
+                }
+                let pre_media = match witness.pre_media_free_bytes {
+                    Some(v) => Some(v),
+                    None => {
+                        violations.push(format!("{name} post-media witness missing pre_media_free_bytes"));
+                        None
+                    }
+                };
+                let planned_vision = match witness.planned_vision_bytes {
+                    Some(v) => Some(v),
+                    None => {
+                        violations.push(format!("{name} post-media witness missing planned_vision_bytes"));
+                        None
+                    }
+                };
+                let planned_native = match witness.planned_native_ledger_bytes {
+                    Some(v) => Some(v),
+                    None => {
+                        violations.push(format!("{name} post-media witness missing planned_native_ledger_bytes"));
+                        None
+                    }
+                };
+                let planned_blas = match witness.planned_blas_bytes {
+                    Some(v) => Some(v),
+                    None => {
+                        violations.push(format!("{name} post-media witness missing planned_blas_bytes"));
+                        None
+                    }
+                };
+                let post_media = witness.sampled_free_bytes;
+                let (Some(pre_media), Some(planned_vision), Some(planned_native), Some(planned_blas)) =
+                    (pre_media, planned_vision, planned_native, planned_blas)
+                else {
+                    qualified_sparks.push(SparkRankQualification {
+                        rank,
+                        session_id: witness.session_id,
+                        post_media: true,
+                        interval1_media_consumed_bytes: None,
+                        interval1_planned_vision_bytes: planned_vision,
+                        interval1_effective_expert_free_bytes: None,
+                        interval2_expert_delta_bytes: delta_vs_measured,
+                        interval2_expert_delta_enforced: enforce_expert_delta,
+                    });
+                    continue;
+                };
+
+                if !(witness.physical_bytes > 0
+                    && pre_media > 0
+                    && pre_media < witness.physical_bytes
+                    && post_media > 0
+                    && post_media < witness.physical_bytes)
+                {
+                    violations.push(format!(
+                        "{name} post-media witness bounds invalid (pre={pre_media}, post={post_media}, physical={})",
+                        witness.physical_bytes
+                    ));
+                }
+                if !(planned_vision > 0
+                    && planned_native > 0
+                    && planned_blas > 0
+                    && planned_native.checked_add(planned_blas) == Some(planned_vision))
+                {
+                    violations.push(format!(
+                        "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
+                    ));
+                }
+                if witness.media_reserved_bytes < planned_native || witness.media_reserved_bytes > planned_vision {
+                    violations.push(format!(
+                        "{name} media_reserved_bytes ({}) outside planned media owner envelope [{planned_native}, {planned_vision}]",
+                        witness.media_reserved_bytes
+                    ));
+                }
+
+                // Interval 1: pre-media -> post-media (media tower owners + exact admission reconciliation).
+                let expected_admitted = pre_media.min(post_media.saturating_add(planned_vision));
+                if witness.admitted_free_bytes != expected_admitted {
+                    violations.push(format!(
+                        "{name} Interval 1 admitted_free_bytes ({}) differs from min(pre_media={pre_media}, post_media+M_plan={})",
+                        witness.admitted_free_bytes,
+                        post_media.saturating_add(planned_vision)
+                    ));
+                }
+                let effective_expert_free = match witness.admitted_free_bytes.checked_sub(planned_vision) {
+                    Some(eff) => {
+                        if eff > pre_media.saturating_sub(planned_vision) || eff > post_media {
+                            violations.push(format!(
+                                "{name} Interval 1 effective expert free ({eff}) violates pre/post bounds"
+                            ));
+                        }
+                        Some(eff)
+                    }
+                    None => {
+                        violations.push(format!(
+                            "{name} Interval 1 admitted_free_bytes ({}) smaller than planned_vision ({planned_vision})",
+                            witness.admitted_free_bytes
+                        ));
+                        None
+                    }
+                };
+                let media_consumed = i128::from(pre_media) - i128::from(post_media);
+                if media_consumed > i128::from(planned_vision) + bound {
+                    violations.push(format!(
+                        "{name} Interval 1 observed media consumption ({media_consumed}) exceeds planned media ({planned_vision}) + bound ({bound})"
+                    ));
+                }
+                if media_consumed < i128::from(witness.media_reserved_bytes) - bound {
+                    violations.push(format!(
+                        "{name} Interval 1 observed media consumption ({media_consumed}) falls short of reported media_reserved_bytes ({}) beyond bound ({bound})",
+                        witness.media_reserved_bytes
+                    ));
+                }
+
+                // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
+                let baseline_drift = i128::from(worker_baseline) - i128::from(post_media);
+                if baseline_drift.abs() > bound {
+                    violations.push(format!(
+                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) disagrees with witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift})"
+                    ));
+                }
+                if enforce_expert_delta && delta_vs_measured.abs() > bound {
+                    violations.push(format!(
+                        "{name} Interval 2 launch-relative expert delta ({delta_vs_measured}) exceeds bound {bound}"
+                    ));
+                }
+                if let Some(abs_used) = row["absolute_allocatable_used_bytes"].as_u64() {
+                    if abs_used < witness.media_reserved_bytes {
+                        violations.push(format!(
+                            "{name} ready absolute_allocatable_used_bytes ({abs_used}) dropped below retained media_reserved_bytes ({})",
+                            witness.media_reserved_bytes
+                        ));
+                    }
+                }
+
+                qualified_sparks.push(SparkRankQualification {
+                    rank,
+                    session_id: witness.session_id,
+                    post_media: true,
+                    interval1_media_consumed_bytes: Some(media_consumed),
+                    interval1_planned_vision_bytes: Some(planned_vision),
+                    interval1_effective_expert_free_bytes: effective_expert_free,
+                    interval2_expert_delta_bytes: delta_vs_measured,
+                    interval2_expert_delta_enforced: enforce_expert_delta,
+                });
+            }
+        }
+    } else {
+        violations.push("missing spark0 row in stage ready".into());
+    }
+
+    let report = QualificationReport {
+        passed: violations.is_empty(),
+        violations,
+        spark_bound_bytes,
+        require_first_request: expected.require_first_request,
         rtx_ready_deltas,
         rtx_first_request_deltas,
         spark_ranks: qualified_sparks,
-    })
+    };
+    if report.passed {
+        Ok(report)
+    } else {
+        Err(anyhow::Error::new(QualificationFailure(report)))
+    }
 }
 
 #[cfg(test)]
@@ -1167,6 +1464,15 @@ mod tests {
             json!({"schema_version": 1, "ready": ready, "first_request": first})
         };
 
+        let set_spark_drift_eligible = |snap: &mut Value, rank: usize, eligible: bool| {
+            let target = format!("spark{rank}");
+            for row in snap["ready"]["devices"].as_array_mut().unwrap() {
+                if row["device"] == target {
+                    row["drift_flag_eligible"] = json!(eligible);
+                }
+            }
+        };
+
         let expect = QualificationExpectation {
             rtx_ranks: 1,
             spark_ranks: 3,
@@ -1174,6 +1480,7 @@ mod tests {
             expected_spark_sessions: Some(vec![0x1001, 0x1002, 0x1003]),
             require_first_request: true,
             spark_interval_bound_bytes: None,
+            enforce_spark_delta_vs_measured: false,
         };
 
         let default_bound = DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES;
@@ -1182,6 +1489,9 @@ mod tests {
         // Case 1: Lazy unmaterialized SM121 cuBLAS at pre-weight (drop == native < M_plan): PASSES cleanly!
         let lazy_snap = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         let lazy_report = qualify_snapshot(&lazy_snap, &expect)?;
+        assert!(lazy_report.passed && lazy_report.violations.is_empty());
+        assert_eq!(lazy_report.spark_bound_bytes, default_bound);
+        assert!(lazy_report.require_first_request);
         assert_eq!(lazy_report.rtx_ready_deltas, vec![("rtx0".into(), 0)]);
         assert_eq!(lazy_report.rtx_first_request_deltas, vec![("rtx0".into(), 0)]);
         assert_eq!(lazy_report.spark_ranks.len(), 3);
@@ -1192,6 +1502,7 @@ mod tests {
         assert_eq!(lazy_report.spark_ranks[2].interval1_planned_vision_bytes, Some(m_plan));
         assert_eq!(lazy_report.spark_ranks[2].interval1_effective_expert_free_bytes, Some((121u64 << 30) - m_plan));
         assert_eq!(lazy_report.spark_ranks[2].interval2_expert_delta_bytes, 0);
+        assert!(!lazy_report.spark_ranks[2].interval2_expert_delta_enforced);
 
         // Case 2: Materialized SM121 cuBLAS at pre-weight (drop == M_plan): PASSES cleanly!
         let eager_snap = build_snapshot(m_plan, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
@@ -1231,10 +1542,10 @@ mod tests {
         );
         qualify_snapshot(&reclaim_snap, &expect)?;
 
-        // Exact boundary at `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` passes cleanly.
+        // Exact boundary at `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` passes cleanly (including with drift_flag_eligible: true).
         let edge_drop = m_plan + default_bound;
         let edge_post2 = (121u64 << 30) - edge_drop;
-        let edge_snap = build_snapshot(
+        let mut edge_snap = build_snapshot(
             edge_drop,
             Some(edge_post2 + default_bound),
             default_bound as i64,
@@ -1244,20 +1555,22 @@ mod tests {
             0,
             0,
         );
-        qualify_snapshot(&edge_snap, &expect)?;
+        set_spark_drift_eligible(&mut edge_snap, 2, true);
+        let edge_report = qualify_snapshot(&edge_snap, &expect)?;
+        assert!(edge_report.spark_ranks[2].interval2_expert_delta_enforced);
 
         // Negative 1: Comparing post-media worker baseline against pre-media F_admit (wrong phase!) FAILS CLOSED.
         let wrong_phase_baseline = build_snapshot(native, Some(121u64 << 30), 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&wrong_phase_baseline, &expect).is_err());
 
         // Negative 2: Interval 1 unexplained drop past M_plan + bound (+1 byte) or shortfall below
-        // media_reserved_bytes - bound (-1 byte) FAILS CLOSED.
+        // media_reserved_bytes - bound (-1 byte) FAILS CLOSED even while drift_flag_eligible is false.
         let leak_i1 = build_snapshot(m_plan + default_bound + 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&leak_i1, &expect).is_err());
         let short_i1 = build_snapshot(native - default_bound - 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&short_i1, &expect).is_err());
 
-        // Negative 3: Interval 2 worker post-media baseline drift or expert delta past bound (+1 byte) FAILS CLOSED.
+        // Negative 3: Interval 2 worker post-media baseline drift past bound (+1 byte) ALWAYS FAILS CLOSED.
         let base_drift_i2 = build_snapshot(
             native,
             Some(((121u64 << 30) - native) + default_bound + 1),
@@ -1269,9 +1582,31 @@ mod tests {
             0,
         );
         assert!(qualify_snapshot(&base_drift_i2, &expect).is_err());
-        let drift_i2_pos = build_snapshot(native, None, (default_bound + 1) as i64, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+
+        // #1568 drift_flag_eligible gating for Spark delta_vs_measured:
+        // - With default `drift_flag_eligible: false` (spark_row), residual past bound is recorded
+        //   without falsely failing on unresolved #1568 launch-relative residuals.
+        // - With `drift_flag_eligible: true` (or explicit `enforce_spark_delta_vs_measured: true`),
+        //   ±(bound + 1) HARD-FAILS CLOSED.
+        let mut drift_i2_pos = build_snapshot(native, None, (default_bound + 1) as i64, native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        let mut drift_i2_neg = build_snapshot(native, None, -((default_bound + 1) as i64), native, "post_media_preweight", "pre_media_preweight", 0, 0);
+        let pos_ineligible = qualify_snapshot(&drift_i2_pos, &expect)?;
+        assert_eq!(pos_ineligible.spark_ranks[2].interval2_expert_delta_bytes, i128::from(default_bound + 1));
+        assert!(!pos_ineligible.spark_ranks[2].interval2_expert_delta_enforced);
+        let neg_ineligible = qualify_snapshot(&drift_i2_neg, &expect)?;
+        assert_eq!(neg_ineligible.spark_ranks[2].interval2_expert_delta_bytes, -i128::from(default_bound + 1));
+        assert!(!neg_ineligible.spark_ranks[2].interval2_expert_delta_enforced);
+
+        let expect_enforced = QualificationExpectation {
+            enforce_spark_delta_vs_measured: true,
+            ..expect.clone()
+        };
+        assert!(qualify_snapshot(&drift_i2_pos, &expect_enforced).is_err());
+        assert!(qualify_snapshot(&drift_i2_neg, &expect_enforced).is_err());
+
+        set_spark_drift_eligible(&mut drift_i2_pos, 2, true);
+        set_spark_drift_eligible(&mut drift_i2_neg, 2, true);
         assert!(qualify_snapshot(&drift_i2_pos, &expect).is_err());
-        let drift_i2_neg = build_snapshot(native, None, -((default_bound + 1) as i64), native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&drift_i2_neg, &expect).is_err());
 
         // Negative 4: Under-reported media_reserved_bytes (< native ledger) FAILS CLOSED.
@@ -1291,7 +1626,7 @@ mod tests {
         bad_session.expected_spark_sessions = Some(vec![0x1001, 0x1002, 0x9999]);
         assert!(qualify_snapshot(&lazy_snap, &bad_session).is_err());
 
-        // Negative 8: Nonzero other_bytes on RTX or Spark FAILS CLOSED.
+        // Negative 8: Nonzero other_bytes on RTX or Spark FAILS CLOSED (even when drift_flag_eligible is false).
         let rtx_other = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 1, 0);
         assert!(qualify_snapshot(&rtx_other, &expect).is_err());
         let spark_other = build_snapshot(native, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 1);
@@ -1425,6 +1760,14 @@ mod tests {
             json!({"schema_version": 1, "ready": ready, "first_request": null})
         };
 
+        let set_spark0_eligible = |snap: &mut Value, eligible: bool| {
+            for row in snap["ready"]["devices"].as_array_mut().unwrap() {
+                if row["device"] == "spark0" {
+                    row["drift_flag_eligible"] = json!(eligible);
+                }
+            }
+        };
+
         let expect_default = QualificationExpectation {
             rtx_ranks: 1,
             spark_ranks: 2,
@@ -1432,31 +1775,148 @@ mod tests {
             expected_spark_sessions: Some(vec![0x2001, 0x2002]),
             require_first_request: false,
             spark_interval_bound_bytes: None,
+            enforce_spark_delta_vs_measured: false,
         };
 
         // Non-media rank realistic MiB jitter with `reserve_bytes: 0` PASSES.
         let non_media_jitter = build(0, pre[0], 8 << 20, -(12 << 20), admitted1);
         qualify_snapshot(&non_media_jitter, &expect_default)?;
 
-        // Exceeding `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` by +1 byte on non-media rank FAILS CLOSED,
+        // Worker baseline exceeding `DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES` by +1 byte FAILS CLOSED,
         // even when `witness.reserve_bytes` is a large explicit `SPARK_RESERVE` (2 GiB)!
         let over = (DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES + 1) as i64;
         assert!(qualify_snapshot(&build(2 << 30, pre[0], over, 0, admitted1), &expect_default).is_err());
-        assert!(qualify_snapshot(&build(2 << 30, pre[0], 0, over, admitted1), &expect_default).is_err());
+
+        // Launch-relative `delta_vs_measured` past bound on non-media rank:
+        // - `drift_flag_eligible: false` (#1568) records the residual without falsely failing.
+        // - `drift_flag_eligible: true` hard-fails at `bound + 1` even with a 2 GiB reserve.
+        let mut delta_over = build(2 << 30, pre[0], 0, over, admitted1);
+        let diag = qualify_snapshot(&delta_over, &expect_default)?;
+        assert_eq!(diag.spark_ranks[0].interval2_expert_delta_bytes, i128::from(over));
+        assert!(!diag.spark_ranks[0].interval2_expert_delta_enforced);
+        set_spark0_eligible(&mut delta_over, true);
+        assert!(qualify_snapshot(&delta_over, &expect_default).is_err());
 
         // Explicit positive bound override (8 MiB) is enforced strictly (+1 byte fails closed).
         let expect_8m = QualificationExpectation {
             spark_interval_bound_bytes: Some(8 << 20),
             ..expect_default.clone()
         };
-        qualify_snapshot(&build(0, pre[0], 8 << 20, -(8 << 20), admitted1), &expect_8m)?;
+        let mut at_8m = build(0, pre[0], 8 << 20, -(8 << 20), admitted1);
+        set_spark0_eligible(&mut at_8m, true);
+        qualify_snapshot(&at_8m, &expect_8m)?;
         assert!(qualify_snapshot(&build(0, pre[0], (8 << 20) + 1, 0, admitted1), &expect_8m).is_err());
-        assert!(qualify_snapshot(&build(0, pre[0], 0, -((8 << 20) + 1), admitted1), &expect_8m).is_err());
+        let mut over_8m_delta = build(0, pre[0], 0, -((8 << 20) + 1), admitted1);
+        set_spark0_eligible(&mut over_8m_delta, true);
+        assert!(qualify_snapshot(&over_8m_delta, &expect_8m).is_err());
 
         // Exact algebraic pre-media invariants (#335 §11.1 & Interval 1 F_admit) stay exact
         // even when the cross-process sampling bound is nonzero (1-byte mismatch FAILS CLOSED).
         assert!(qualify_snapshot(&build(0, pre[0] - 1, 0, 0, admitted1), &expect_default).is_err());
         assert!(qualify_snapshot(&build(0, pre[0], 0, 0, admitted1 - 1), &expect_default).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn record_stage_wires_qualification_into_snapshot_and_handles_legacy_and_0spark_layouts() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+
+        // Legacy Spark family without `spark_preweight` skips auto-qualification (`qualification: null`).
+        let legacy_prov = json!({
+            "schema_version": 1,
+            "family": "ernie55_flash",
+            "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            "spark_world": 4,
+        });
+        assert!(expectation_from_provenance(&legacy_prov, false).is_none());
+
+        // Witness-backed Spark family with accidentally empty `spark_preweight: []` fails closed!
+        let empty_witness_prov = json!({
+            "schema_version": 1,
+            "family": "qwen4_moe",
+            "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            "spark_world": 2,
+            "spark_preweight": [],
+        });
+        let exp = expectation_from_provenance(&empty_witness_prov, false)
+            .expect("empty witness array must still be checked fail-closed");
+        assert_eq!(exp.spark_ranks, 2);
+        assert_eq!(exp.expected_spark_sessions, Some(vec![]));
+
+        // 0-Spark RTX vision layout: `capture_and_qualify_with` attaches deserializable `qualification`
+        // at `ready`, upgrades to `require_first_request: true` at `first_request`, and resets
+        // `first_request` on a fresh `ready`.
+        let rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+            workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![
+                ReserveComponent { name: "graph reserve".into(), bytes: 140 << 20 },
+                ReserveComponent { name: "release padding".into(), bytes: 512 << 20 },
+            ],
+        };
+        let inputs = json!({
+            "memory_reconciliation_provenance": {
+                "schema_version": 1,
+                "family": "qwen4_moe",
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                "spark_world": 0,
+                "spark_preweight": [],
+                "serving_encoder": {
+                    "kind": {"kind": "rtx", "gpu": 0},
+                    "spark_ranks": [],
+                    "weights": 893_960_264u64,
+                    "scratch": 438_340_864u64,
+                },
+            },
+            "device.rtx0": rtx_owners,
+        });
+        let rtx_used = (22u64 << 30) + (100 << 20);
+        let rtx_free = ((96u64 << 30) - rtx_used) as usize;
+        let mut snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+
+        let ready_report = capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("ready qualification report");
+        assert!(ready_report.passed && !ready_report.require_first_request);
+        let decoded_ready: QualificationReport = serde_json::from_value(snap["qualification"].clone())?;
+        assert_eq!(decoded_ready, ready_report);
+
+        let first_report = capture_and_qualify_with(
+            &mut snap,
+            "first_request",
+            &inputs,
+            &BTreeMap::new(),
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("first_request qualification report");
+        assert!(first_report.passed && first_report.require_first_request);
+        assert_eq!(first_report.rtx_first_request_deltas, vec![("rtx0".into(), 0)]);
+        let decoded_first: QualificationReport = serde_json::from_value(snap["qualification"].clone())?;
+        assert_eq!(decoded_first, first_report);
+
+        // Corrupting `serving_encoder.kind` to a Debug string on 0-Spark RTX vision fails closed.
+        let mut bad_inputs = inputs.clone();
+        bad_inputs["memory_reconciliation_provenance"]["serving_encoder"]["kind"] = json!("Rtx { gpu: 0 }");
+        let failed = capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &bad_inputs,
+            &BTreeMap::new(),
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((100 << 20, 100 << 20)),
+        ).expect("failed qualification report");
+        assert!(!failed.passed);
+        assert!(failed.violations.iter().any(|v| v.contains("serving_encoder.kind")));
+        assert!(snap["first_request"].is_null(), "fresh ready capture resets prior first_request");
+        let decoded_failed: QualificationReport = serde_json::from_value(snap["qualification"].clone())?;
+        assert_eq!(decoded_failed, failed);
 
         Ok(())
     }

@@ -765,3 +765,93 @@ def test_tower_only_compare_scores_each_input_and_rejects_tampering(tmp_path, mo
     payload.write_bytes(b"wrong")
     with pytest.raises(ValueError, match="hash/identity"):
         module.compare(args)
+
+
+def test_capture_cli_accepts_verify_reconcile(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["media-paired-probe.py", "capture", "--windows", "w",
+        "--media-root", "m", "--out", "o", "--host-dump", "h", "--server-dump", "s",
+        "--mode", "native", "--url", "http://localhost", "--verify-reconcile"])
+    seen = []
+    monkeypatch.setattr(module, "capture", seen.append)
+    module.main()
+    assert seen[0].verify_reconcile is True
+
+
+def test_verify_reconcile_records_passing_qualification_and_fails_closed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    window = {"id": "control", "tokens": [9, 2], "score_from": 1}
+    panel = {"family": "qwen4_moe", "checkpoint": "model", "set_sha256": "a" * 64,
+             "quick_windows": ["control"], "windows": [window]}
+    monkeypatch.setattr(module, "load_panel", lambda a: panel)
+    monkeypatch.setattr(module, "dump_rows", lambda *a: {})
+
+    passing_report = {
+        "passed": True,
+        "violations": [],
+        "spark_bound_bytes": 52_428_800,
+        "require_first_request": True,
+        "rtx_ready_deltas": [["rtx0", 0]],
+        "rtx_first_request_deltas": [["rtx0", 0]],
+        "spark_ranks": [{
+            "rank": 0,
+            "session_id": 12289,
+            "post_media": False,
+            "interval1_media_consumed_bytes": None,
+            "interval1_planned_vision_bytes": None,
+            "interval1_effective_expert_free_bytes": None,
+            "interval2_expert_delta_bytes": 0,
+            "interval2_expert_delta_enforced": False,
+        }],
+    }
+
+    def run_capture(case_name, stats_payload):
+        out = tmp_path / case_name / "out"
+        host_dump = tmp_path / case_name / "host"
+        dump = host_dump / "control"
+        host_dump.mkdir(parents=True)
+
+        def http(url, token, body=None, timeout=240):
+            if url.endswith("/v1/models"):
+                return {"data": [{"id": "model", "capabilities": {"vision": True}}]}
+            if url.endswith("/v1/stats"):
+                return stats_payload
+            dump.mkdir()
+            (dump / "manifest.jsonl").write_text("")
+            return {"server": {"model": "model", "family": "qwen4_moe"}, "probe": {
+                "engine": "qwen4_moe", "cold": True, "no_speculation": True, "cached_tokens": 0,
+                "score_path": "decode", "prompt_ids": [9, 2], "scored": 1,
+                "rows": [{"position": 1, "finite": True}]}}
+
+        monkeypatch.setattr(module, "http", http)
+        args = SimpleNamespace(
+            out=out, url="http://localhost", bench_token=None, mode="native", features=None,
+            quick=False, media_root=tmp_path, host_dump=host_dump,
+            server_dump=tmp_path / case_name / "server", timeout=10, family="qwen4_moe",
+            verify_reconcile=True,
+        )
+        module.capture(args)
+        return out
+
+    ok_out = run_capture("pass", {"memory_reconciliation": {"schema_version": 1, "qualification": passing_report}})
+    saved_capture = json.loads((ok_out / "capture.json").read_text())
+    assert saved_capture["memory_reconciliation_qualification"] == passing_report
+    assert json.loads((ok_out / "reconciliation.json").read_text())["qualification"] == passing_report
+
+    for name, bad_stats, pattern in [
+        ("missing_reconcile", {}, "missing memory_reconciliation"),
+        ("missing_qual", {"memory_reconciliation": {"schema_version": 1, "qualification": None}}, "missing qualification"),
+        ("failed_qual", {"memory_reconciliation": {"qualification": {
+            **passing_report, "passed": False, "violations": ["spark1 Interval 1 leak"]}}}, "spark1 Interval 1 leak"),
+        ("inconsistent_violations", {"memory_reconciliation": {"qualification": {
+            **passing_report, "passed": True, "violations": ["unexpected drift"]}}}, "unexpected drift"),
+        ("bad_schema_passed", {"memory_reconciliation": {"qualification": {
+            **passing_report, "passed": "true"}}}, "schema invalid"),
+        ("bad_schema_bound", {"memory_reconciliation": {"qualification": {
+            **passing_report, "spark_bound_bytes": 0}}}, "schema invalid"),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            run_capture(name, bad_stats)
+        assert (tmp_path / name / "out" / "reconciliation.json").exists()
+        assert not (tmp_path / name / "out" / "capture.json").exists()
+
