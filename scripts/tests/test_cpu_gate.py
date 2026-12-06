@@ -837,7 +837,7 @@ def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp
         assert not (tmp_path / f'.{overflow_err.name}.lock').exists()
         assert (primary / 'keep.rlib').read_text() == 'primary'
 
-        # 3. With keep=True under contention: overflow target is kept for inspection.
+        # 3. With keep=True under contention: overflow target is marked kept and its lock stays (unlocked).
         seen_keep = []
 
         def run_keep(cmd, log_path, env, cwd, timeout):
@@ -849,8 +849,21 @@ def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp
 
         monkeypatch.setattr(gate, 'run_logged', run_keep)
         assert gate.cargo(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), keep=True), {})['status'] == 'pass'
-        assert (seen_keep[0] / 'inspect.o').read_text() == 'kept'
-        assert not (tmp_path / f'.{seen_keep[0].name}.lock').exists()
+        kept_overflow = seen_keep[0]
+        kept_lock = tmp_path / f'.{kept_overflow.name}.lock'
+        assert (kept_overflow / 'inspect.o').read_text() == 'kept'
+        assert (kept_overflow / gate.KEPT_MARKER_NAME).is_file()
+        assert kept_lock.is_file()
+        # Lock is released cleanly (unlocked), and clean_scratch honors .cpu-gate-kept.
+        import fcntl as _fcntl
+        probe_fd = os.open(kept_lock, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            _fcntl.flock(probe_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+        assert gate._try_clean_overflow_target(kept_overflow) is False
+        assert (kept_overflow / 'inspect.o').read_text() == 'kept'
+        assert kept_lock.is_file()
     finally:
         holder.kill()
         holder.wait(timeout=5)
@@ -1209,11 +1222,278 @@ def test_isolated_scratch(tmp_path):
         assert second_proc.returncode == 0, f'second failed:\n{second_out}\n{second_err}'
         assert not second_dir.exists()
         assert not (builds / 'same-task/head/tmp').exists()
+        assert (builds / 'same-task/.cpu-gate.lock').is_file()
     finally:
         for p in (p1, p2):
             if p.poll() is None:
                 p.kill()
                 p.wait(timeout=5)
+
+
+def test_keep_marks_run_scratch_and_overflow_target_and_survives_followup_runs(tmp_path, monkeypatch):
+    """--keep writes durable .cpu-gate-kept markers on run-* scratch and overflow targets;
+    subsequent clean_scratch() and non---keep retries preserve them while still cleaning unkept dead entries."""
+    import fcntl as _fcntl
+
+    task_root = tmp_path / 'builds/keep-task'
+    head = task_root / 'head'
+    (head / 'logs').mkdir(parents=True)
+    primary = head / 'target-cpu-gate-kache'
+    primary.mkdir(parents=True)
+    (primary / 'primary.rlib').write_text('primary')
+
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate, 'prepare', lambda source, root, owned=False: None)
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'deadbeef' if 'rev-parse' in cmd else '')
+    monkeypatch.setattr(gate, 'compiler_cache_env',
+                        lambda source, root, env: {**env, 'CUTEAFD_KACHE_ACTIVE': '/bin/true'})
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/usr/bin/python3'))
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+
+    # Hold primary kache flock in a child process so both runs exercise overflow targets + run-* scratch.
+    primary_lock = head / '.target-cpu-gate-kache.lock'
+    ready = tmp_path / 'holder-ready'
+    holder = subprocess.Popen(
+        [sys.executable, '-c',
+         'import fcntl, os, pathlib, sys, time\n'
+         'fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
+         'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+         'pathlib.Path(sys.argv[2]).write_text("ready")\n'
+         'time.sleep(60)\n',
+         str(primary_lock), str(ready)],
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline and holder.poll() is None
+            time.sleep(0.02)
+
+        # 1. Run with keep=True: retains run-* scratch and overflow target with .cpu-gate-kept markers.
+        kept_seen = {}
+
+        def run_kept(cmd, log_path, env, cwd, timeout):
+            tmpdir = Path(env['TMPDIR'])
+            kept_seen['tmp'] = tmpdir
+            (tmpdir / 'debug-note.txt').write_text('inspect-me')
+            if 'CARGO_TARGET_DIR' in env:
+                target = Path(env['CARGO_TARGET_DIR'])
+                kept_seen['target'] = target
+                (target / 'overflow.o').write_text('inspect-obj')
+                Path(log_path).write_text(BUILD_OK if '--no-run' in cmd else
+                                          'test result: ok. 1 passed; 0 failed; 0 ignored\n')
+            else:
+                Path(log_path).write_text('=== 1 passed in 0.05s ===\n')
+            return 0, 0.1
+
+        monkeypatch.setattr(gate, 'run_logged', run_kept)
+        args_keep = SimpleNamespace(**vars(ARGS), cargo=True, scripts=True, benches=False, jobs=1, keep=True)
+        assert gate.gate(ROOT, head, args_keep)['status'] == 'pass'
+
+        kept_tmp = kept_seen['tmp']
+        kept_target = kept_seen['target']
+        kept_tmp_lock = head / 'tmp' / f'.{kept_tmp.name}.lock'
+        kept_target_lock = head / f'.{kept_target.name}.lock'
+        assert kept_tmp.is_dir() and (kept_tmp / 'debug-note.txt').read_text() == 'inspect-me'
+        assert (kept_tmp / gate.KEPT_MARKER_NAME).is_file()
+        assert kept_tmp_lock.is_file()
+        assert kept_target.is_dir() and kept_target != primary and (kept_target / 'overflow.o').read_text() == 'inspect-obj'
+        assert (kept_target / gate.KEPT_MARKER_NAME).is_file()
+        assert kept_target_lock.is_file()
+
+        # Both locks must be released (unlocked) once the --keep run finishes so 24h cache-gc can reclaim them later.
+        for lp in (kept_tmp_lock, kept_target_lock):
+            fd = os.open(lp, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+
+        # Also plant unlocked non-kept dead scratch/overflow/legacy entries AND a kept dir without a lockfile.
+        dead_run = head / 'tmp/run-dead99998888'
+        (dead_run / 'x').mkdir(parents=True)
+        (head / 'tmp/.run-dead99998888.lock').write_text('')
+        legacy_flat = head / 'tmp/legacy-flat'
+        legacy_flat.mkdir()
+        (legacy_flat / 'old').write_text('stale')
+        dead_overflow = head / 'target-cpu-gate-kache-dead77776666'
+        (dead_overflow / 'debug').mkdir(parents=True)
+        (head / '.target-cpu-gate-kache-dead77776666.lock').write_text('')
+        kept_no_lock = head / 'tmp/run-keptnolock11'
+        kept_no_lock.mkdir()
+        (kept_no_lock / gate.KEPT_MARKER_NAME).write_text('')
+        (kept_no_lock / 'artifact.txt').write_text('stay')
+
+        # 2. Follow-up normal run (keep=False) + clean_scratch(task_root):
+        #    cleans its own run-* / overflow and all unkept dead entries, but PRESERVES all --keep entries!
+        retry_seen = {}
+
+        def run_retry(cmd, log_path, env, cwd, timeout):
+            retry_seen['tmp'] = Path(env['TMPDIR'])
+            if 'CARGO_TARGET_DIR' in env:
+                retry_seen['target'] = Path(env['CARGO_TARGET_DIR'])
+                Path(log_path).write_text(BUILD_OK if '--no-run' in cmd else
+                                          'test result: ok. 1 passed; 0 failed; 0 ignored\n')
+            else:
+                Path(log_path).write_text('=== 1 passed in 0.05s ===\n')
+            return 0, 0.1
+
+        monkeypatch.setattr(gate, 'run_logged', run_retry)
+        args_normal = SimpleNamespace(**vars(ARGS), cargo=True, scripts=True, benches=False, jobs=1, keep=False)
+        assert gate.gate(ROOT, head, args_normal)['status'] == 'pass'
+        removed = gate.clean_scratch(task_root)
+
+        assert retry_seen['tmp'] != kept_tmp and not retry_seen['tmp'].exists()
+        assert retry_seen['target'] != kept_target and not retry_seen['target'].exists()
+        assert not dead_run.exists() and not (head / 'tmp/.run-dead99998888.lock').exists()
+        assert not legacy_flat.exists()
+        assert not dead_overflow.exists() and not (head / '.target-cpu-gate-kache-dead77776666.lock').exists()
+        assert str(dead_run) in removed and str(dead_overflow) in removed and str(legacy_flat) in removed
+        assert str(kept_tmp) not in removed and str(kept_target) not in removed and str(head / 'tmp') not in removed
+
+        # All --keep entries and their locks remain completely intact.
+        assert (head / 'tmp').is_dir()
+        assert (kept_tmp / 'debug-note.txt').read_text() == 'inspect-me'
+        assert (kept_tmp / gate.KEPT_MARKER_NAME).is_file()
+        assert kept_tmp_lock.is_file()
+        assert (kept_no_lock / 'artifact.txt').read_text() == 'stay'
+        assert (kept_target / 'overflow.o').read_text() == 'inspect-obj'
+        assert (kept_target / gate.KEPT_MARKER_NAME).is_file()
+        assert kept_target_lock.is_file()
+        assert (primary / 'primary.rlib').read_text() == 'primary'
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+
+def test_acquire_task_lock_waits_for_delete_recreates_dir_and_shares_concurrent_runs(tmp_path):
+    """acquire_task_lock blocks on LOCK_EX during task-dir deletion, detects unlinked inode via
+    fstat-vs-lstat, recreates task_dir cleanly, and lets concurrent cpu-gate runs share LOCK_SH."""
+    import fcntl as _fcntl
+    import threading
+
+    # Case 1: Cache-gc holds LOCK_EX on old .cpu-gate.lock, deletes task_dir, then releases LOCK_EX.
+    # Waiting cpu-gate must NOT enter the deleted dir; it detects the unlinked inode and recreates task_dir.
+    task_dir = tmp_path / 'builds/raced-task'
+    task_dir.mkdir(parents=True)
+    stale = task_dir / 'stale.txt'
+    stale.write_text('old-data')
+    lock_path = task_dir / gate.TASK_LOCK_NAME
+    gc_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    _fcntl.flock(gc_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+
+    entered = threading.Event()
+    release_gate = threading.Event()
+    observed = {}
+    errors = []
+
+    def waiter():
+        try:
+            with gate.acquire_task_lock(task_dir) as acquired_path:
+                observed['path'] = acquired_path
+                observed['dir_exists'] = task_dir.is_dir()
+                observed['stale_exists'] = stale.exists()
+                observed['lock_stat'] = os.lstat(lock_path)
+                # While inside acquire_task_lock, LOCK_EX | LOCK_NB must fail with BlockingIOError.
+                probe_fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    try:
+                        _fcntl.flock(probe_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        observed['exclusive_blocked'] = False
+                    except BlockingIOError:
+                        observed['exclusive_blocked'] = True
+                finally:
+                    os.close(probe_fd)
+                entered.set()
+                assert release_gate.wait(timeout=10)
+        except BaseException as exc:
+            errors.append(exc)
+            entered.set()
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    try:
+        # Give waiter time to open the old lock inode and block in flock(LOCK_SH); it must NOT enter yet.
+        assert not entered.wait(timeout=0.2), 'acquire_task_lock entered while LOCK_EX was held'
+        # Simulate cache-gc deleting the whole task directory while holding LOCK_EX, then releasing LOCK_EX.
+        stale.unlink()
+        lock_path.unlink()
+        task_dir.rmdir()
+        os.close(gc_fd)
+        gc_fd = None
+
+        assert entered.wait(timeout=10), 'acquire_task_lock did not wake and recreate task_dir'
+        assert not errors, errors
+        assert observed['path'] == lock_path
+        assert observed['dir_exists'] is True
+        assert observed['stale_exists'] is False
+        assert observed['exclusive_blocked'] is True
+
+        # While waiter still holds LOCK_SH, a second concurrent acquire_task_lock MUST coexist without blocking!
+        with gate.acquire_task_lock(task_dir) as second_path:
+            assert second_path == lock_path
+            assert os.lstat(lock_path).st_ino == observed['lock_stat'].st_ino
+    finally:
+        if gc_fd is not None:
+            os.close(gc_fd)
+        release_gate.set()
+        t.join(timeout=10)
+    assert not t.is_alive() and not errors
+
+    # Once all LOCK_SH holders exit, .cpu-gate.lock stays on disk and LOCK_EX succeeds immediately.
+    assert lock_path.is_file()
+    probe = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        _fcntl.flock(probe, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    finally:
+        os.close(probe)
+
+    # Case 2: Lock file replaced (new inode) inside same task_dir while waiter blocked on old inode.
+    old_fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+    _fcntl.flock(old_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    old_ino = os.fstat(old_fd).st_ino
+    entered2 = threading.Event()
+    observed2 = {}
+    errors2 = []
+
+    def waiter2():
+        try:
+            with gate.acquire_task_lock(task_dir):
+                # Prove waiter2 holds LOCK_SH on the NEW lock inode (not the unlinked old_ino).
+                probe2 = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    observed2['live_ino'] = os.fstat(probe2).st_ino
+                    try:
+                        _fcntl.flock(probe2, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        observed2['locked_new'] = False
+                    except BlockingIOError:
+                        observed2['locked_new'] = True
+                finally:
+                    os.close(probe2)
+                entered2.set()
+        except BaseException as exc:
+            errors2.append(exc)
+            entered2.set()
+
+    t2 = threading.Thread(target=waiter2)
+    t2.start()
+    try:
+        assert not entered2.wait(timeout=0.2)
+        lock_path.unlink()
+        # Keep an extra file open so the recreated lock file gets a distinct inode.
+        new_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        new_ino = os.fstat(new_fd).st_ino
+        os.close(new_fd)
+        assert new_ino != old_ino
+        os.close(old_fd)
+        old_fd = None
+        assert entered2.wait(timeout=10)
+    finally:
+        if old_fd is not None:
+            os.close(old_fd)
+        t2.join(timeout=10)
+    assert not errors2
+    assert observed2 == {'live_ino': new_ino, 'locked_new': True}
 
 
 def test_interrupt_stops_running_suites(tmp_path):

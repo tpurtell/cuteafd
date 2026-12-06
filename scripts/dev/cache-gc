@@ -29,10 +29,11 @@ A candidate idle for at least --days is deleted unless any of these holds:
   it, or names a path inside it on its command line or in its environment
   (cmdline is readable for every user's processes; the rest only for ours);
 - a file inside it is held by a flock or POSIX lock (/proc/locks), or a
-  cpu-gate target/scratch/task candidate has an active sibling flock
-  (`.<target-name>.lock`, `.tmp.lock`, or `tmp/.run-*.lock`); cache-gc probes
-  these flocks during planning/dry-run and holds non-blocking `LOCK_EX` across
-  re-scan and deletion without unlinking sibling `.lock` files on nested deletes;
+  cpu-gate target/scratch/task candidate has an active coordination/sibling flock
+  (`.cpu-gate.lock`, `.<target-name>.lock`, `.tmp.lock`, or `tmp/.run-*.lock`);
+  cache-gc probes these flocks during planning/dry-run and holds non-blocking
+  `LOCK_EX` across re-scan and deletion without unlinking sibling `.lock` files
+  on nested deletes (and unlinks `.cpu-gate.lock` last on whole-task deletes);
 - it matches a protecting entry in ROOT/evidence-pins.json (explicit evidence
   pin with owner, UTC YYYY-MM-DD expiry at most 90 days ahead, and reason;
   malformed, unreadable, duplicate-key, or escaping manifests fail closed
@@ -112,6 +113,7 @@ import sys
 import time
 
 PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
+CPU_GATE_TASK_LOCK = '.cpu-gate.lock'
 CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
 CPU_GATE_PRIMARY_TARGETS = frozenset((
     'target-cpu-gate-kache',
@@ -143,6 +145,10 @@ PIN_GRACE_DAYS = 7
 
 class PinError(ValueError):
     """Raised when ROOT/evidence-pins.json exists but cannot be safely validated."""
+
+
+class _ReusedDuringDelete(Exception):
+    """Raised when a concurrent cpu-gate re-entered a task dir right before final rmdir."""
 
 
 @dataclass(frozen=True)
@@ -937,6 +943,9 @@ def _probe_cpu_gate_locks(candidate, env) -> str:
         except OSError:
             return ''
         try:
+            reason = _probe_flock_at(task_fd, CPU_GATE_TASK_LOCK, env.held_inodes)
+            if reason:
+                return reason
             for side in ('head', 'base'):
                 try:
                     side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=task_fd)
@@ -1226,7 +1235,13 @@ def _clear_dir_fd(dir_fd: int, me: int):
     info = os.fstat(dir_fd)
     if info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
         os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
-    for name in os.listdir(dir_fd):
+    names = os.listdir(dir_fd)
+    # Keep the task-level coordination lock linked until every other child is gone so
+    # concurrent cpu-gate invocations open and block on the locked inode rather than
+    # creating a new .cpu-gate.lock inside a half-deleted directory.
+    if CPU_GATE_TASK_LOCK in names:
+        names = [name for name in names if name != CPU_GATE_TASK_LOCK] + [CPU_GATE_TASK_LOCK]
+    for name in names:
         child_info = os.lstat(name, dir_fd=dir_fd)
         if stat.S_ISDIR(child_info.st_mode):
             child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal')
@@ -1251,7 +1266,17 @@ def _remove_opened_entry(parent_fd: int, name: str, target_fd: int | None, targe
         cur_entry = os.lstat(name, dir_fd=parent_fd)
         if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
             raise PermissionError(f'entry replaced during removal: {name!r}')
-        os.rmdir(name, dir_fd=parent_fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                try:
+                    os.lstat(CPU_GATE_TASK_LOCK, dir_fd=target_fd)
+                except OSError:
+                    pass
+                else:
+                    raise _ReusedDuringDelete('reused by active cpu-gate during deletion') from error
+            raise
         return
     cur_entry = os.lstat(name, dir_fd=parent_fd)
     if stat.S_ISLNK(cur_entry.st_mode) and not allow_symlink:
@@ -1485,6 +1510,21 @@ def _open_candidate_fd(root_fd: int, root: Path, path: Path, *, kind: str = ''):
         if stat.S_ISDIR(info.st_mode):
             target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
             if kind == 'build':
+                pre_task_stat = os.fstat(target_fd)
+                task_lock_fd, task_created, lock_reason = _acquire_flock_at(
+                    target_fd, CPU_GATE_TASK_LOCK, create_if_missing=True,
+                )
+                if lock_reason:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                if task_lock_fd is not None:
+                    lock_fds.append(task_lock_fd)
+                if task_created is not None:
+                    created_inodes.add(task_created)
+                    post_task_stat = os.fstat(target_fd)
+                    adjusted_mtimes[(pre_task_stat.st_dev, pre_task_stat.st_ino)] = (
+                        post_task_stat.st_mtime_ns, pre_task_stat.st_mtime,
+                    )
                 for side in ('head', 'base'):
                     try:
                         side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=target_fd)
@@ -1899,6 +1939,8 @@ def collect(root, args, *, now_utc=None):
                 deleted_allocated += candidate.allocated
                 emptied_inodes.update(ancestor_inodes)
                 print('deleted ' + line)
+            except _ReusedDuringDelete as reused:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
             except OSError as error:
                 errors.append(f'{candidate.path}: {error}')
                 log(f'could not delete {candidate.path}: {error}')

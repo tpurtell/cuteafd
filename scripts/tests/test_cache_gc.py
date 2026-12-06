@@ -2080,3 +2080,359 @@ def test_parent_task_dir_and_tmp_respect_nested_cpu_gate_flocks(tmp_path, monkey
     assert not (task_run_locked / 'head/tmp').exists()
     assert (task_run_locked / 'STATUS.md').is_file()
     assert fds_after == fds_before
+
+
+def test_task_level_cpu_gate_lock_protects_parent_build_and_reaps_expired_kept_entries(tmp_path, monkeypatch, capsys):
+    """Task-level .cpu-gate.lock (LOCK_SH) protects parent builds/<task> across dry-run and live GC while
+    allowing nested unlocked target GC; expired (>24h) unlocked --keep entries are still reclaimed cleanly."""
+    root = tmp_path / 'cache'
+    old_36h = NOW - 1.5 * 86400
+    fresh_12h = NOW - 0.5 * 86400
+
+    # 1. Task with ALL files >36h old, holding LOCK_SH on .cpu-gate.lock and LOCK_EX on kache target,
+    #    with stale unlocked plain target (proves parent stays protected while nested unlocked target can still reap).
+    task_locked = root / 'builds/task-sh-locked'
+    make(task_locked / 'STATUS.md', age=old_36h)
+    make(task_locked / 'head/target-cpu-gate-kache/debug/a.rlib', age=old_36h)
+    make(task_locked / 'head/target-cpu-gate-plain/debug/b.rlib', age=old_36h)
+    make(task_locked / 'head/.target-cpu-gate-kache.lock', age=old_36h, size=0)
+    make(task_locked / 'head/.target-cpu-gate-plain.lock', age=old_36h, size=0)
+    make(task_locked / '.cpu-gate.lock', age=old_36h, size=0)
+    backdate(task_locked, age=old_36h)
+
+    # 2. Active task containing expired (>36h) and fresh (<12h) unlocked --keep entries.
+    active_kept = root / 'builds/active-kept'
+    make(active_kept / 'STATUS.md', age=NOW)
+    expired_kept_run = active_kept / 'head/tmp/run-oldkeep1111'
+    make(expired_kept_run / 'debug.txt', age=old_36h)
+    make(expired_kept_run / '.cpu-gate-kept', age=old_36h, size=0)
+    make(active_kept / 'head/tmp/.run-oldkeep1111.lock', age=old_36h, size=0)
+    make(active_kept / 'head/.tmp.lock', age=old_36h, size=0)
+    backdate(active_kept / 'head/tmp', age=old_36h)
+
+    expired_kept_overflow = active_kept / 'head/target-cpu-gate-kache-oldkeep2222'
+    make(expired_kept_overflow / 'debug/o.rlib', age=old_36h)
+    make(expired_kept_overflow / '.cpu-gate-kept', age=old_36h, size=0)
+    make(active_kept / 'head/.target-cpu-gate-kache-oldkeep2222.lock', age=old_36h, size=0)
+    backdate(expired_kept_overflow, age=old_36h)
+
+    fresh_kept_overflow = active_kept / 'head/target-cpu-gate-plain-freshkeep33'
+    make(fresh_kept_overflow / 'debug/f.rlib', age=fresh_12h)
+    make(fresh_kept_overflow / '.cpu-gate-kept', age=fresh_12h, size=0)
+    make(active_kept / 'head/.target-cpu-gate-plain-freshkeep33.lock', age=fresh_12h, size=0)
+    backdate(fresh_kept_overflow, age=fresh_12h)
+
+    # 3. Whole expired (>36h) task containing unlocked .cpu-gate.lock and --keep entries.
+    idle_kept = root / 'builds/idle-kept'
+    make(idle_kept / '.cpu-gate.lock', age=old_36h, size=0)
+    make(idle_kept / 'head/tmp/run-wholekeep44/data', age=old_36h)
+    make(idle_kept / 'head/tmp/run-wholekeep44/.cpu-gate-kept', age=old_36h, size=0)
+    make(idle_kept / 'head/tmp/.run-wholekeep44.lock', age=old_36h, size=0)
+    make(idle_kept / 'head/target-cpu-gate-kache-wholekeep55/debug/x.rlib', age=old_36h)
+    make(idle_kept / 'head/target-cpu-gate-kache-wholekeep55/.cpu-gate-kept', age=old_36h, size=0)
+    make(idle_kept / 'head/.target-cpu-gate-kache-wholekeep55.lock', age=old_36h, size=0)
+    backdate(idle_kept, age=old_36h)
+
+    holder = _spawn_flock_holder([
+        (task_locked / '.cpu-gate.lock', 'SH'),
+        (task_locked / 'head/.target-cpu-gate-kache.lock', 'EX'),
+    ], tmp_path / 'task-lock-ready')
+    try:
+        # Even with stale/empty /proc/locks, plan() skips task-sh-locked and locked kache target,
+        # while selecting stale unlocked plain target and expired unlocked --keep entries.
+        selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+        assert selected == {
+            'builds/task-sh-locked/head/target-cpu-gate-plain',
+            'builds/active-kept/head/tmp',
+            'builds/active-kept/head/target-cpu-gate-kache-oldkeep2222',
+            'builds/idle-kept',
+        }
+        assert 'locked by active cpu-gate (.cpu-gate.lock)' in kept['builds/task-sh-locked']
+        assert 'locked by active cpu-gate (.target-cpu-gate-kache.lock)' in kept[
+            'builds/task-sh-locked/head/target-cpu-gate-kache'
+        ]
+
+        # Also verify collect(--dry-run) keeps task_locked via _probe_cpu_gate_locks even when /proc scans are empty.
+        with monkeypatch.context() as mp:
+            mp.setattr(gc, 'docker_mounts', lambda: [])
+            mp.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+            mp.setattr(gc, 'held_lock_inodes', lambda: set())
+            dry_args = type('Args', (), {'days': 1.0, 'dry_run': True, 'no_docker_prune': True})()
+            assert gc.collect(root, dry_args) == 0
+            dry_out = capsys.readouterr().out
+            assert f'kept     build    {task_locked}: locked by active cpu-gate (.cpu-gate.lock)' in dry_out
+            assert not any(line.startswith('would delete ') and line.endswith(f' {task_locked}')
+                           for line in dry_out.splitlines())
+
+        env_path = fake_docker(tmp_path, [])
+        dry = run_script(root, '--dry-run', path=env_path)
+        assert dry.returncode == 0, dry.stderr
+        assert f'kept     build    {task_locked}:' in dry.stdout
+        assert not any(line.startswith('would delete ') and line.endswith(f' {task_locked}')
+                       for line in dry.stdout.splitlines())
+
+        live = run_script(root, path=env_path)
+        assert live.returncode == 0, live.stderr
+        # Parent task and locked kache target survived; stale unlocked plain target and expired kept entries were reaped!
+        assert (task_locked / 'STATUS.md').is_file()
+        assert (task_locked / 'head/target-cpu-gate-kache/debug/a.rlib').is_file()
+        assert not (task_locked / 'head/target-cpu-gate-plain').exists()
+        assert not (active_kept / 'head/tmp').exists()
+        assert not expired_kept_overflow.exists()
+        assert (fresh_kept_overflow / 'debug/f.rlib').is_file()
+        assert (fresh_kept_overflow / '.cpu-gate-kept').is_file()
+        assert not idle_kept.exists()
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # Backdate task_locked again (the earlier nested delete of target-cpu-gate-plain refreshed head/'s mtime).
+    backdate(task_locked, age=old_36h)
+
+    # Once .cpu-gate.lock is released, whole-task delete holds LOCK_EX on .cpu-gate.lock through deletion
+    # AND keeps .cpu-gate.lock linked until all other children (STATUS.md, head/) are gone.
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    observed = {}
+    real_remove_opened = gc._remove_opened_entry
+    real_unlink = os.unlink
+
+    def inspect_during_remove(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        if name == 'task-sh-locked':
+            probe_fd = os.open(task_locked / '.cpu-gate.lock', os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    observed['task_lock_held'] = False
+                except BlockingIOError:
+                    observed['task_lock_held'] = True
+            finally:
+                os.close(probe_fd)
+        return real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+
+    def inspect_unlink_order(path, *args, **kwargs):
+        dir_fd = kwargs.get('dir_fd')
+        if dir_fd is not None and path == gc.CPU_GATE_TASK_LOCK:
+            if Path(os.readlink(f'/proc/self/fd/{dir_fd}')) == gc.real(task_locked):
+                observed['remaining_when_task_lock_unlinked'] = sorted(os.listdir(dir_fd))
+        return real_unlink(path, *args, **kwargs)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', inspect_during_remove)
+    monkeypatch.setattr(os, 'unlink', inspect_unlink_order)
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    try:
+        rc = gc.collect(root, args)
+    finally:
+        monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+        monkeypatch.setattr(os, 'unlink', real_unlink)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    assert rc == 0
+    assert observed == {
+        'task_lock_held': True,
+        'remaining_when_task_lock_unlinked': [gc.CPU_GATE_TASK_LOCK],
+    }
+    assert not task_locked.exists()
+    assert fds_after == fds_before
+
+    # Mid-run race: task becomes LOCK_SH locked AFTER plan() and BEFORE collect() opens it -> skipped cleanly.
+    race_root = tmp_path / 'midrun_task_lock'
+    make(race_root / 'builds/aaa_first/blob', age=old_36h)
+    backdate(race_root / 'builds/aaa_first', age=old_36h)
+    race_task = race_root / 'builds/bbb_raced'
+    make(race_task / 'head/target-cpu-gate-kache/debug/z.rlib', age=old_36h)
+    make(race_task / '.cpu-gate.lock', age=old_36h, size=0)
+    backdate(race_task, age=old_36h)
+
+    held_fd = {'fd': None}
+
+    def lock_task_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first':
+            fd = os.open(race_task / '.cpu-gate.lock', os.O_RDONLY | os.O_CLOEXEC)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            held_fd['fd'] = fd
+
+    fds_before_race = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', lock_task_after_first)
+    try:
+        assert gc.collect(race_root, args) == 0
+    finally:
+        monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+        if held_fd['fd'] is not None:
+            os.close(held_fd['fd'])
+    assert len(os.listdir('/proc/self/fd')) == fds_before_race
+    assert not (race_root / 'builds/aaa_first').exists()
+    assert (race_task / 'head/target-cpu-gate-kache/debug/z.rlib').is_file()
+    assert 'locked by active cpu-gate (.cpu-gate.lock)' in capsys.readouterr().out
+
+    # Final-rmdir race: concurrent cpu-gate recreates .cpu-gate.lock in the microsecond after unlink and before rmdir.
+    reused_root = tmp_path / 'reused_rmdir_race'
+    reused_task = reused_root / 'builds/reused'
+    make(reused_task / 'head/old.rlib', age=old_36h)
+    make(reused_task / '.cpu-gate.lock', age=old_36h, size=0)
+    backdate(reused_task, age=old_36h)
+
+    real_clear = gc._clear_dir_fd
+    injected = {'done': False}
+
+    def recreate_lock_after_clear(dir_fd, me):
+        real_clear(dir_fd, me)
+        if not injected['done'] and Path(os.readlink(f'/proc/self/fd/{dir_fd}')) == gc.real(reused_task):
+            injected['done'] = True
+            new_fd = os.open(gc.CPU_GATE_TASK_LOCK, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+            os.close(new_fd)
+
+    fds_before_reused = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_clear_dir_fd', recreate_lock_after_clear)
+    try:
+        assert gc.collect(reused_root, args) == 0
+    finally:
+        monkeypatch.setattr(gc, '_clear_dir_fd', real_clear)
+    assert len(os.listdir('/proc/self/fd')) == fds_before_reused
+    assert injected['done']
+    assert (reused_task / '.cpu-gate.lock').is_file()
+    assert not (reused_task / 'head').exists()
+    assert 'reused by active cpu-gate during deletion' in capsys.readouterr().out
+
+
+def test_concurrent_cache_gc_delete_blocks_cpu_gate_until_task_dir_recreated(tmp_path, monkeypatch):
+    """End-to-end concurrency: while cache-gc holds LOCK_EX on <task>/.cpu-gate.lock to delete an expired
+    task dir, a real concurrent cpu-gate process blocks on LOCK_SH, detects the unlinked inode after
+    deletion finishes, recreates <task>, and passes with zero errors."""
+    import shutil
+    import threading
+
+    repo = tmp_path / 'repo'
+    cache_root = tmp_path / 'caches'
+    builds = cache_root / 'builds'
+    for rel in ('scripts/dev/cpu-gate', 'scripts/dev/gate-requirements.txt', 'scripts/lib/cuteafd_paths.py',
+                'scripts/lib/gate_privacy.py', 'scripts/hw/peerswarm_resource.py', 'scripts/build/compiler-cache.sh'):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, repo / rel)
+    for stub in ('assert-build-filesystem.py', 'verify-sparkinfer-source.py'):
+        p = repo / 'scripts/build' / stub
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('')
+    (repo / 'peerswarm.toml').write_text('')
+    (repo / 'pytest.ini').write_text('[pytest]\n')
+
+    task_dir = builds / 'race-task'
+    old_36h = NOW - 1.5 * 86400
+    stale_artifact = task_dir / 'head/target-cpu-gate-kache/debug/stale.rlib'
+    make(stale_artifact, age=old_36h)
+    make(task_dir / '.cpu-gate.lock', age=old_36h, size=0)
+    backdate(task_dir, age=old_36h)
+
+    coord = tmp_path / 'coord'
+    coord.mkdir()
+    probe = f'''
+import pathlib
+def test_ran_after_gc_delete():
+    # Must NEVER execute until cache-gc finished deleting the stale task directory!
+    assert not pathlib.Path({str(stale_artifact)!r}).exists()
+    pathlib.Path({str(coord / "probe-ran")!r}).write_text("ok")
+'''
+    (repo / 'scripts/tests').mkdir(parents=True)
+    (repo / 'scripts/tests/test_probe.py').write_text(probe)
+    for d in ('home', 'state', 'cargo-home'):
+        (tmp_path / d).mkdir()
+    (cache_root / 'gate-venv').symlink_to(sys.prefix)
+    fake_ps = tmp_path / 'peerswarm-fake'
+    fake_ps.write_text('#!/bin/sh\n[ "$1" = --version ] && echo peerswarm fake && exit 0\nexit 1\n')
+    fake_ps.chmod(0o755)
+    git_env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    for cmd in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'probe']):
+        subprocess.run(['git', '-C', str(repo), *cmd], check=True, capture_output=True, env=git_env)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    gc_locked = threading.Event()
+    allow_delete = threading.Event()
+    gc_result = {}
+    real_remove_opened = gc._remove_opened_entry
+
+    def pause_while_holding_task_lock(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        if name == 'race-task':
+            gc_locked.set()
+            assert allow_delete.wait(timeout=30), 'timed out waiting for cpu-gate to block on task lock'
+        return real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+
+    monkeypatch.setattr(gc, '_remove_opened_entry', pause_while_holding_task_lock)
+    gc_args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+
+    def run_gc():
+        try:
+            gc_result['rc'] = gc.collect(cache_root, gc_args)
+        except BaseException as exc:
+            gc_result['error'] = exc
+
+    gc_thread = threading.Thread(target=run_gc)
+    gc_thread.start()
+    proc = None
+    try:
+        assert gc_locked.wait(timeout=10), 'cache-gc never acquired task lock on race-task'
+
+        env = {
+            'PATH': os.pathsep.join((os.environ['PATH'], '/usr/bin', '/bin', '/usr/sbin', '/sbin')),
+            'HOME': str(tmp_path / 'home'),
+            'CUTEAFD_CACHE_ROOT': str(cache_root),
+            'CUTEAFD_BUILD_ROOT': str(builds),
+            'CARGO_HOME': str(tmp_path / 'cargo-home'),
+            'CUTEAFD_BUILD_CACHES': 'off',
+            'PEERSWARM_BIN': str(fake_ps),
+            'PEERSWARM_STATE_DIR': str(tmp_path / 'state'),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(repo / 'scripts/dev/cpu-gate'), '--task', 'race-task',
+             '--jobs', '1', '--scripts', 'scripts/tests/test_probe.py'],
+            env=env, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        # Deterministically observe cpu-gate holding an open fd on the old .cpu-gate.lock (blocked in flock LOCK_SH).
+        expected_lock = str(gc.real(task_dir / '.cpu-gate.lock'))
+        deadline = time.monotonic() + 30
+        blocked_on_lock = False
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, f'cpu-gate exited prematurely: {proc.communicate()}'
+            try:
+                for fd_entry in os.scandir(f'/proc/{proc.pid}/fd'):
+                    try:
+                        if os.readlink(fd_entry.path) == expected_lock:
+                            blocked_on_lock = True
+                            break
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            if blocked_on_lock:
+                break
+            time.sleep(0.02)
+        assert blocked_on_lock, 'cpu-gate did not open and wait on race-task/.cpu-gate.lock'
+        assert not (coord / 'probe-ran').exists(), 'cpu-gate proceeded while cache-gc held LOCK_EX'
+
+        # Release cache-gc to delete race-task completely and drop LOCK_EX.
+        allow_delete.set()
+        gc_thread.join(timeout=30)
+        assert not gc_thread.is_alive()
+        assert 'error' not in gc_result and gc_result.get('rc') == 0
+
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, f'cpu-gate failed after task-dir recreation:\n{out}\n{err}'
+        assert (coord / 'probe-ran').read_text() == 'ok'
+        assert not stale_artifact.exists()
+        assert json.loads((task_dir / 'cpu-gate.json').read_text())['verdict'] == 'pass'
+        assert (task_dir / '.cpu-gate.lock').is_file()
+    finally:
+        allow_delete.set()
+        monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+        gc_thread.join(timeout=10)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

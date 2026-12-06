@@ -163,11 +163,15 @@ suites end, grouped by pytest test or by top-level entry). Each run's isolated
 scratch (tmp/run-<run_id>/), legacy Cargo targets (target-cpu-gate{,-release}),
 and any concurrent overflow Cargo targets (target-cpu-gate-*-<run_id>) are
 deleted on every exit, failure and interrupt included (respecting active flocks
-so concurrent runs on the same --task never interfere); primary per-task Cargo
+so concurrent runs on the same --task never interfere, and holding a shared
+task-level flock on <task_dir>/.cpu-gate.lock so cache-gc never deletes the
+parent task directory while a run is active); primary per-task Cargo
 targets (target-cpu-gate-{kache,plain} and target-cpu-gate-release-{kache,plain})
 are kept so retries on the same --task build incrementally (reclaimed on
 `peerswarm worktree remove` or 24h `cache-gc`). --keep leaves this run's
-tmp/run-<run_id>/ and overflow targets too for inspection. Logs and receipts stay.
+tmp/run-<run_id>/ and overflow targets marked with a durable .cpu-gate-kept
+marker so subsequent clean_scratch() retries preserve them for inspection
+(while 24h `cache-gc` still reclaims them once idle). Logs and receipts stay.
 """
 from __future__ import annotations
 
@@ -175,6 +179,7 @@ import argparse
 import ast
 import builtins
 from contextlib import contextmanager, nullcontext
+import errno
 import fcntl
 import importlib.util
 from collections import Counter
@@ -348,6 +353,13 @@ PRIMARY_TARGETS = frozenset((
 LEGACY_TARGETS = ('target-cpu-gate', 'target-cpu-gate-release')
 # Per-run scratch root under head/ and base/ (isolated per invocation in tmp/run-<run_id>/).
 SCRATCH = ('tmp',)
+# Task-level coordination lock at <task_dir>/.cpu-gate.lock (LOCK_SH held across the entire
+# invocation so cache-gc cannot delete the parent task dir while cpu-gate is active or creating
+# overflow targets/scratch).
+TASK_LOCK_NAME = '.cpu-gate.lock'
+# Durable marker placed inside --keep scratch and overflow target dirs so subsequent
+# clean_scratch() invocations preserve them (24h cache-gc still reaps them once idle).
+KEPT_MARKER_NAME = '.cpu-gate-kept'
 SCRATCH_TOP = 10
 PYTEST_WORKER = re.compile(r'(?:popen-)?gw\d+\Z')
 ANONYMOUS_TEMP = re.compile(r'(\.?tmp)[A-Za-z0-9_]{6,}')
@@ -681,6 +693,120 @@ def remove_tree(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _task_lock_path(task_root):
+    return task_root / TASK_LOCK_NAME
+
+
+def _mark_kept_dir(path):
+    """Write a durable non-symlink .cpu-gate-kept marker inside `path` so clean_scratch honors --keep."""
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        info = os.fstat(dir_fd)
+        if info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
+            os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | 0o700)
+        marker_fd = os.open(
+            KEPT_MARKER_NAME,
+            os.O_CREAT | os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        os.close(marker_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _has_kept_marker(path):
+    """True when `path` is a real directory holding a non-symlink .cpu-gate-kept regular file."""
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        info = os.lstat(KEPT_MARKER_NAME, dir_fd=dir_fd)
+        return stat.S_ISREG(info.st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+
+
+@contextmanager
+def acquire_task_lock(task_root):
+    """Acquire a verified shared flock (`LOCK_SH`) on `<task_root>/.cpu-gate.lock`.
+
+    Coordinates with `cache-gc`, which holds `LOCK_EX | LOCK_NB` on `<task_root>/.cpu-gate.lock`
+    across post-lock re-scan and deletion of whole `builds/<task>` directories. If `cache-gc` is
+    mid-delete, `LOCK_SH` blocks until deletion finishes; the fstat-vs-lstat verification loop
+    then detects the unlinked inode/deleted directory, closes the stale fd, recreates `task_root`,
+    and retries until holding `LOCK_SH` on the live `<task_root>/.cpu-gate.lock`.
+
+    Never unlinks `.cpu-gate.lock` on exit so concurrent cpu-gate runs share one stable inode.
+    """
+    lock_path = _task_lock_path(task_root)
+    fd = None
+    for _ in range(64):
+        if task_root.is_symlink():
+            raise SystemExit('cpu-gate: unsafe-task-root: task folder is a symlink (path withheld)')
+        task_root.mkdir(parents=True, exist_ok=True)
+        try:
+            dir_fd = os.open(task_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue  # cache-gc just removed task_root between mkdir and open; retry
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit('cpu-gate: unsafe-task-root: task folder is not a real directory (path withheld)') from None
+            raise
+        try:
+            dir_stat = os.fstat(dir_fd)
+            try:
+                cand_fd = os.open(
+                    TASK_LOCK_NAME,
+                    os.O_CREAT | os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                continue  # dir_fd was just unlinked by cache-gc; retry
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise SystemExit(f'cpu-gate: unsafe-task-root: lock file is a symlink ({TASK_LOCK_NAME})') from None
+                raise
+            try:
+                lock_stat = os.fstat(cand_fd)
+                if not stat.S_ISREG(lock_stat.st_mode):
+                    raise SystemExit(f'cpu-gate: unsafe-task-root: lock file is not a regular file ({TASK_LOCK_NAME})')
+                fcntl.flock(cand_fd, fcntl.LOCK_SH)
+                try:
+                    live_dir = os.lstat(task_root)
+                    live_lock = os.lstat(lock_path)
+                except FileNotFoundError:
+                    live_dir = live_lock = None
+                if (live_dir is not None and live_lock is not None
+                        and stat.S_ISDIR(live_dir.st_mode)
+                        and live_dir.st_dev == dir_stat.st_dev and live_dir.st_ino == dir_stat.st_ino
+                        and stat.S_ISREG(live_lock.st_mode)
+                        and live_lock.st_dev == lock_stat.st_dev and live_lock.st_ino == lock_stat.st_ino):
+                    fd = cand_fd
+                    cand_fd = None
+                    break
+            finally:
+                if cand_fd is not None:
+                    os.close(cand_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        raise OSError(f'could not acquire stable task lock under {task_root}')
+    try:
+        yield lock_path
+    finally:
+        os.close(fd)
+
+
 def _target_lock_path(directory, target_name):
     return directory / f'.{target_name}.lock'
 
@@ -767,17 +893,27 @@ def acquire_scratch_dir(root, run_id, *, keep=False):
         if run_tmp.is_symlink():
             raise SystemExit(f'cpu-gate: unsafe-scratch: scratch dir is a symlink ({run_tmp.name})')
         run_tmp.mkdir(parents=True, exist_ok=True)
+        if keep:
+            _mark_kept_dir(run_tmp)
         yield run_tmp
     finally:
         try:
             if run_fd is not None:
                 try:
-                    if not keep:
+                    if keep:
+                        if run_tmp.is_dir() and not run_tmp.is_symlink():
+                            _mark_kept_dir(run_tmp)
+                        else:
+                            try:
+                                run_lock_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
                         remove_tree(run_tmp)
-                    try:
-                        run_lock_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                        try:
+                            run_lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 finally:
                     os.close(run_fd)
             if not keep:
@@ -854,73 +990,97 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
         if target.is_symlink():
             raise SystemExit(f'cpu-gate: unsafe-target: Cargo target is a symlink ({target.name})')
         target.mkdir(parents=True, exist_ok=True)
+        if is_overflow and keep:
+            _mark_kept_dir(target)
         os.utime(target, None)
         yield target
     finally:
         try:
             if is_overflow:
-                if not keep:
+                if keep:
+                    if target.is_dir() and not target.is_symlink():
+                        _mark_kept_dir(target)
+                    elif overflow_lock is not None:
+                        try:
+                            overflow_lock.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                else:
                     remove_tree(target)
-                if overflow_lock is not None:
-                    try:
-                        overflow_lock.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if overflow_lock is not None:
+                        try:
+                            overflow_lock.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         finally:
             os.close(fd)
 
 
-def _try_clean_locked_dir(path, lock_path):
-    """Remove an unlocked dir/entry guarded by sibling lock_path; skip if a live run holds its flock."""
+def _clean_locked_dir_status(path, lock_path):
+    """Attempt to remove an unlocked, non-kept dir/entry guarded by sibling lock_path.
+
+    Returns 'removed', 'kept' (durable --keep marker present), 'busy' (live flock or unsafe lock),
+    or 'missing' (already gone).
+    """
     if not path.exists() and not path.is_symlink():
-        return False
+        return 'missing'
     if path.is_symlink() or not path.is_dir():
         remove_tree(path)
-        return True
+        return 'removed'
     try:
         fd = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
         if not path.exists() and not path.is_symlink():
-            return False
+            return 'missing'
+        if _has_kept_marker(path):
+            return 'kept'
         remove_tree(path)
-        return True
+        return 'removed'
     except OSError:
-        return False
+        return 'busy'
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
+            return 'busy'
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False  # live concurrent run owns this directory
+            return 'busy'  # live concurrent run owns this directory
         if not path.exists() and not path.is_symlink():
             try:
                 lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            return False
+            return 'missing'
+        if _has_kept_marker(path):
+            return 'kept'  # preserved by --keep; leave dir and lock intact (24h cache-gc reclaims when idle)
         remove_tree(path)
         try:
             lock_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return True
+        return 'removed'
     finally:
         os.close(fd)
 
 
+def _try_clean_locked_dir(path, lock_path):
+    """Remove an unlocked, non-kept dir/entry guarded by sibling lock_path; skip if live or --keep marked."""
+    return _clean_locked_dir_status(path, lock_path) == 'removed'
+
+
 def _try_clean_overflow_target(path):
-    """Remove an unlocked overflow/legacy target dir; skip if another live run holds its flock."""
+    """Remove an unlocked, non-kept overflow/legacy target dir; skip if live or --keep marked."""
     return _try_clean_locked_dir(path, _target_lock_path(path.parent, path.name))
 
 
 def _clean_tmp_scratch(side_dir, tmp_dir):
-    """Clean unlocked run-* scratch dirs (and legacy flat scratch when no sibling run is live)."""
+    """Clean unlocked, non-kept run-* scratch dirs (and legacy flat scratch when no sibling run is live)."""
     if tmp_dir.is_symlink() or not tmp_dir.is_dir():
         remove_tree(tmp_dir)
         return [str(tmp_dir)]
     removed = []
     has_live = False
+    has_kept = False
     legacy = []
     try:
         info = os.lstat(tmp_dir)
@@ -934,9 +1094,12 @@ def _clean_tmp_scratch(side_dir, tmp_dir):
             # Never unlink a lockfile directly: a concurrent run may be between open(O_CREAT) and flock().
             continue
         if entry.name.startswith('run-'):
-            if _try_clean_locked_dir(entry, _run_scratch_lock_path(tmp_dir, entry.name)):
+            status = _clean_locked_dir_status(entry, _run_scratch_lock_path(tmp_dir, entry.name))
+            if status == 'removed':
                 removed.append(str(entry))
-            elif entry.exists() or entry.is_symlink():
+            elif status == 'kept':
+                has_kept = True
+            elif status == 'busy':
                 has_live = True
         else:
             legacy.append(entry)
@@ -962,6 +1125,8 @@ def _clean_tmp_scratch(side_dir, tmp_dir):
             if entry.exists() or entry.is_symlink():
                 remove_tree(entry)
                 removed.append(str(entry))
+        if has_kept:
+            return removed
         try:
             tmp_dir.rmdir()
             return [str(tmp_dir)]
@@ -2357,62 +2522,64 @@ def main():
         script_tools(child_env()['PATH'])
     root = BUILDS / args.task
     assert_build_filesystem(BUILDS.resolve())  # before creating anything in it
-    root.mkdir(parents=True, exist_ok=True)
-    build_folder(root)
-    global HELPER_LOGS
-    HELPER_LOGS = root / 'logs' / f'private-{RUN_ID}'
-    signal.signal(signal.SIGTERM, interrupt)
-    signal.signal(signal.SIGHUP, interrupt)
-    signal.signal(signal.SIGINT, interrupt)
-    if not args.base:
-        # Fail in seconds, before waiting for a lease or compiling anything.
-        _, error = placement_inputs(args.source.resolve(), {**os.environ, 'CUTEAFD_BUILD_ROOT': str(BUILDS.resolve())}, args)
-        if error:
-            record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
-                          head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
-                          dirty=False, suites=[dict(suite='cargo', status='failed', error=f'placement inputs: {error}')])
-            publish(record, root)
-            log(f'verdict failed before compiling: placement inputs: {error}')
-            return 1
-    try:
-        whole_gate = 'cpu-gate' in required_peerswarm_locks(args)
-        with gate_lease() if whole_gate else nullcontext(None) as lease:
-            args.gate_lease = lease
-            return run_gate(args, root)
-    except (Exception, KeyboardInterrupt, SystemExit) as error:
-        # Never print or save an exception's text here: it can quote a helper's output.
-        # checked() and its callers raise SystemExit with fixed text only.
-        stopped = isinstance(error, KeyboardInterrupt)
-        if stopped:
-            code = 128 + TERMINATED_SIGNAL if TERMINATED_SIGNAL else 130
-            reason = f'signal {int(TERMINATED_SIGNAL)}' if TERMINATED_SIGNAL else 'interrupted'
-        elif isinstance(error, TimeoutError):
-            code, reason = 75, 'timed out waiting for the gate lease'
-        elif isinstance(error, NestedLockRefused):
-            code, reason = HWLOCK.NESTED_EXIT, str(error)
-        elif isinstance(error, SystemExit):
-            code, reason = 1, error.code if isinstance(error.code, str) else f'stopped (exit {error.code})'
-        elif isinstance(error, privacy.BadSetting):
-            code, reason = BAD_SETTING_EXIT, f'invalid-setting: {error.args[0]} (value withheld)'
-        else:
-            code, reason = 1, f'internal error ({error_kind(error)}; {keep_output("internal", traceback.format_exc())})'
+    if root.is_symlink():
+        build_folder(root)  # preserves exact build-root-mismatch refusal for escaping links
+    with acquire_task_lock(root):
+        build_folder(root)
+        global HELPER_LOGS
+        HELPER_LOGS = root / 'logs' / f'private-{RUN_ID}'
+        signal.signal(signal.SIGTERM, interrupt)
+        signal.signal(signal.SIGHUP, interrupt)
+        signal.signal(signal.SIGINT, interrupt)
+        if not args.base:
+            # Fail in seconds, before waiting for a lease or compiling anything.
+            _, error = placement_inputs(args.source.resolve(), {**os.environ, 'CUTEAFD_BUILD_ROOT': str(BUILDS.resolve())}, args)
+            if error:
+                record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
+                              head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
+                              dirty=False, suites=[dict(suite='cargo', status='failed', error=f'placement inputs: {error}')])
+                publish(record, root)
+                log(f'verdict failed before compiling: placement inputs: {error}')
+                return 1
         try:
-            head = checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip()
-        except (SystemExit, privacy.BadSetting):
-            head = 'unknown'
-        verdict = 'terminated' if stopped else 'failed'
-        publish(dict(task=args.task, verdict=verdict, status=verdict, exit=code, error=reason, head=head,
-                     dirty=False, suites=[]), root)
-        log(f'{verdict}: {reason} (exit {code})')
-        return code
-    finally:
-        if args.keep:
-            log(f'--keep: scratch and overflow targets left under {root}')
-        else:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)  # finish cleaning on a second ^C
-            removed = clean_scratch(root)
-            if removed:
-                log('removed scratch: ' + ', '.join(removed))
+            whole_gate = 'cpu-gate' in required_peerswarm_locks(args)
+            with gate_lease() if whole_gate else nullcontext(None) as lease:
+                args.gate_lease = lease
+                return run_gate(args, root)
+        except (Exception, KeyboardInterrupt, SystemExit) as error:
+            # Never print or save an exception's text here: it can quote a helper's output.
+            # checked() and its callers raise SystemExit with fixed text only.
+            stopped = isinstance(error, KeyboardInterrupt)
+            if stopped:
+                code = 128 + TERMINATED_SIGNAL if TERMINATED_SIGNAL else 130
+                reason = f'signal {int(TERMINATED_SIGNAL)}' if TERMINATED_SIGNAL else 'interrupted'
+            elif isinstance(error, TimeoutError):
+                code, reason = 75, 'timed out waiting for the gate lease'
+            elif isinstance(error, NestedLockRefused):
+                code, reason = HWLOCK.NESTED_EXIT, str(error)
+            elif isinstance(error, SystemExit):
+                code, reason = 1, error.code if isinstance(error.code, str) else f'stopped (exit {error.code})'
+            elif isinstance(error, privacy.BadSetting):
+                code, reason = BAD_SETTING_EXIT, f'invalid-setting: {error.args[0]} (value withheld)'
+            else:
+                code, reason = 1, f'internal error ({error_kind(error)}; {keep_output("internal", traceback.format_exc())})'
+            try:
+                head = checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip()
+            except (SystemExit, privacy.BadSetting):
+                head = 'unknown'
+            verdict = 'terminated' if stopped else 'failed'
+            publish(dict(task=args.task, verdict=verdict, status=verdict, exit=code, error=reason, head=head,
+                         dirty=False, suites=[]), root)
+            log(f'{verdict}: {reason} (exit {code})')
+            return code
+        finally:
+            if args.keep:
+                log(f'--keep: scratch and overflow targets left under {root}')
+            else:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)  # finish cleaning on a second ^C
+                removed = clean_scratch(root)
+                if removed:
+                    log('removed scratch: ' + ', '.join(removed))
 
 
 def compare_suites(record, args):
