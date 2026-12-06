@@ -325,6 +325,14 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
 
     pub fn cache_attached(&self) -> bool { self.device.is_some() }
 
+    /// Whether the attached device cache has reached its device-wide hard stop
+    /// (`charged >= reserve`, measurement failed, or zero soft limit).
+    pub fn cache_hard_stopped(&self) -> bool {
+        self.device.as_ref().is_some_and(|binding| {
+            binding.cache.lock().unwrap_or_else(|p| p.into_inner()).hard_stopped()
+        })
+    }
+
     /// A capture reservation independent of the bank borrow. Dropping it on any
     /// failed path cancels the ticket, without synchronizing a peer segment.
     pub fn cache_ticket(&mut self, key: &K, pinned: bool, estimate: Option<super::device::Estimate>) -> Option<CaptureTicket> {

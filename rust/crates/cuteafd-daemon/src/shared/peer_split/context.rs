@@ -236,6 +236,8 @@ pub(crate) struct ContextExchange<'a> {
     layout: ContextExchangeLayout,
     /// One allocation per GPU: the slots' buffers, then the control words.
     storage: [DeviceAllocation<'a>; 2],
+    /// Preloaded SM row-copy handles per rank for zero-waste `*live_rows_ptr` pushes.
+    row_copy: [Option<cuteafd_ffi::DeviceRowCopy<'a>>; 2],
     /// Terminal abort words of the owning head split, per rank.
     abort: Option<[*const u32; 2]>,
 }
@@ -262,16 +264,19 @@ impl<'a> ContextExchange<'a> {
         ensure!(heads > 0 && heads * (PARTIAL_DIM as u64 * 2 + 4) == layout.partial_bytes && heads % 4 == 0,
             "partial rows of {} B are not [H, 512] BF16 + [H] FP32", layout.partial_bytes);
         let bytes = usize::try_from(layout.bytes().context("context exchange bytes overflow")?)?;
-        let side = |rank: usize| -> Result<DeviceAllocation<'a>> {
+        let side = |rank: usize| -> Result<(DeviceAllocation<'a>, Option<cuteafd_ffi::DeviceRowCopy<'a>>)> {
             on_device(library, ranks[rank].device, || {
                 library.cuda_enable_peer(ranks[1 - rank].device)?;
                 library.peer_exchange_initialize()?;
+                let row_copy = library.device_row_copy().ok();
                 let allocation = DeviceAllocation::new(library, bytes, Tag::transport("shared/context-exchange"))?;
                 library.cuda_zero_bytes(allocation.buffer, bytes)?;
-                Ok(allocation)
+                Ok((allocation, row_copy))
             })
         };
-        Ok(Self { library, ranks, layout, storage: [side(0)?, side(1)?], abort })
+        let (storage0, copy0) = side(0)?;
+        let (storage1, copy1) = side(1)?;
+        Ok(Self { library, ranks, layout, storage: [storage0, storage1], row_copy: [copy0, copy1], abort })
     }
 
     /// Bytes allocated on each GPU (the solver charged exactly this).
@@ -352,6 +357,89 @@ impl<'a> ContextExchange<'a> {
         })
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push`]: copies only rows
+    /// `0..min(rows, *live_rows_ptr)` for each plane via `cuteafd_peer_copy_rows_live_async`,
+    /// then publishes the exact same (`slot`, `exchange`) sequence flag via a 0-row signal push.
+    ///
+    /// # Safety
+    /// `live_rows_ptr` must be a non-null, 4-byte aligned, initialized device `u32` on
+    /// `from`'s device whose producer is ordered before this push, disjoint from exchange
+    /// destinations, with no concurrent writes through completion and every CUDA graph replay.
+    unsafe fn push_live(
+        &self,
+        from: usize,
+        slot: usize,
+        exchange: Exchange,
+        planes: &[(usize, PeerPlane)],
+        live_rows_ptr: *const u32,
+    ) -> Result<()> {
+        ensure!(!live_rows_ptr.is_null(), "context live-row push requires non-null live_rows_ptr");
+        let live_addr = live_rows_ptr as usize;
+        ensure!(live_addr.is_multiple_of(4) && live_addr.checked_add(4).is_some(),
+            "context live-row push live_rows_ptr alignment/overflow");
+        let copy = self.row_copy[from].as_ref()
+            .context("context live-row push requires initialized DeviceRowCopy")?;
+        ensure!(copy.has_live(), "native library lacks cuteafd_peer_copy_rows_live_async");
+        let to = 1 - from;
+        let link = (self.control(to, slot, exchange), self.control(from, slot, exchange).wrapping_add(1));
+        const SIGNAL_ONLY: [PeerPlane; 1] = [PeerPlane {
+            destination: std::ptr::null_mut(),
+            source: std::ptr::null(),
+            rows: 0,
+            row_bytes: 0,
+            destination_pitch: 0,
+            source_pitch: 0,
+        }];
+        on_device(self.library, self.ranks[from].device, || {
+            let stream = self.ranks[from].stream;
+            for &(dst_rank, plane) in planes {
+                let rows = usize::try_from(plane.rows)?;
+                let width = usize::try_from(plane.row_bytes)?;
+                let dst_pitch = usize::try_from(plane.destination_pitch)?;
+                let src_pitch = usize::try_from(plane.source_pitch)?;
+                ensure!(rows > 0 && width > 0 && dst_pitch >= width && src_pitch >= width,
+                    "context live-row push invalid plane geometry");
+                let dst_bytes = (rows - 1).checked_mul(dst_pitch).and_then(|n| n.checked_add(width))
+                    .context("context live-row destination extent overflow")?;
+                let src_bytes = (rows - 1).checked_mul(src_pitch).and_then(|n| n.checked_add(width))
+                    .context("context live-row source extent overflow")?;
+                let storage = self.storage[dst_rank].buffer;
+                let storage_start = storage.ptr as usize;
+                let storage_end = storage_start.checked_add(storage.bytes)
+                    .context("context exchange storage end overflow")?;
+                let dst_start = plane.destination as usize;
+                let dst_end = dst_start.checked_add(dst_bytes)
+                    .context("context live-row destination end overflow")?;
+                ensure!(dst_start >= storage_start && dst_end <= storage_end,
+                    "context live-row destination outside exchange storage");
+                let dst_buf = cuteafd_ffi::CuteafdDeviceBuffer {
+                    ptr: plane.destination,
+                    bytes: dst_bytes,
+                    device_id: self.ranks[dst_rank].device,
+                    flags: 0,
+                };
+                let src_buf = cuteafd_ffi::CuteafdDeviceBuffer {
+                    ptr: plane.source.cast_mut(),
+                    bytes: src_bytes,
+                    device_id: self.ranks[from].device,
+                    flags: 0,
+                };
+                // SAFETY: peer access is enabled both ways (`new`); `dst_buf` lies inside
+                // this exchange's persistent storage; `src_buf` and `live_rows_ptr` are
+                // stream-ordered and live through completion and every graph replay.
+                unsafe {
+                    copy.launch_rows_live(dst_buf, src_buf, width, rows, dst_pitch, src_pitch, live_rows_ptr, stream)?;
+                }
+            }
+            // SAFETY: every prior `launch_rows_live` executes `__threadfence_system()` before
+            // completing on this exact stream; this 0-row signal launch publishes the sequence
+            // to `flag` with system-scope release semantics on the same link as `push`.
+            unsafe {
+                self.library.peer_push_planes(&SIGNAL_ONLY, Some(link), 1, stream)
+            }
+        })
+    }
+
     /// Queues on `at`'s stream: wait for the peer's next push of (`slot`, `exchange`).
     fn wait(&self, at: usize, slot: usize, exchange: Exchange) -> Result<()> {
         let flag = self.control(at, slot, exchange);
@@ -393,6 +481,25 @@ impl<'a> ContextExchange<'a> {
         self.push(rank, slot, Exchange::Query, &planes)
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push_query`].
+    ///
+    /// # Safety
+    /// As [`Self::push_query`], plus when `live_rows_ptr` is non-null it must point to an
+    /// initialized 4-byte aligned device `u32` on `rank`'s device whose producer is ordered
+    /// before the push, disjoint from exchange destinations, with no concurrent writes through
+    /// completion and every CUDA graph replay.
+    pub unsafe fn push_query_live(&self, rank: usize, slot: usize, source: *const c_void, pitch: usize,
+        rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.push_query(rank, slot, source, pitch, rows);
+        }
+        self.check_rows(rows)?;
+        let (own, peer) = (self.buffers(rank, slot)?.query, self.buffers(1 - rank, slot)?.query);
+        let planes = query_plane_targets(rank, own, peer, source, pitch, rows, self.layout.query_bytes as usize);
+        // SAFETY: caller upholds `live_rows_ptr` ordering, lifetime, and disjointness.
+        unsafe { dispatch_context_push(self, rank, slot, Exchange::Query, &planes, Some(live_rows_ptr)) }
+    }
+
     /// [`Self::push_query`] of a layer whose half is `half` bytes per row (at most the
     /// exchange's): the assembled query is `[rows, H, D]` contiguous at that layer's width.
     pub fn push_query_width(&self, rank: usize, slot: usize, source: *const c_void, pitch: usize, rows: usize,
@@ -403,6 +510,25 @@ impl<'a> ContextExchange<'a> {
         let (own, peer) = (self.buffers(rank, slot)?.query, self.buffers(1 - rank, slot)?.query);
         let planes = query_planes(rank, own, peer, source, pitch, rows, half);
         self.push(rank, slot, Exchange::Query, &planes)
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push_query_width`].
+    ///
+    /// # Safety
+    /// As [`Self::push_query_live`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn push_query_width_live(&self, rank: usize, slot: usize, source: *const c_void, pitch: usize,
+        rows: usize, half: usize, live_rows_ptr: *const u32) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.push_query_width(rank, slot, source, pitch, rows, half);
+        }
+        self.check_rows(rows)?;
+        ensure!(half > 0 && half <= self.layout.query_bytes as usize && half % 16 == 0 && pitch >= half,
+            "query half of {half} B outside the exchange's {} B", self.layout.query_bytes);
+        let (own, peer) = (self.buffers(rank, slot)?.query, self.buffers(1 - rank, slot)?.query);
+        let planes = query_plane_targets(rank, own, peer, source, pitch, rows, half);
+        // SAFETY: caller upholds `live_rows_ptr` ordering, lifetime, and disjointness.
+        unsafe { dispatch_context_push(self, rank, slot, Exchange::Query, &planes, Some(live_rows_ptr)) }
     }
 
     /// Queues the wait for the peer's query half on `rank`'s stream; returns
@@ -421,13 +547,26 @@ impl<'a> ContextExchange<'a> {
         self.check_rows(rows)?;
         let list = self.topk() * 4;
         let (own, peer) = (self.buffers(rank, slot)?, self.buffers(1 - rank, slot)?);
-        let column = rank * list;
-        self.push(rank, slot, Exchange::Candidates, &[
-            Self::plane(peer.scores, column, 2 * list, scores, list, rows, list),
-            Self::plane(peer.indices, column, 2 * list, indices, list, rows, list),
-            Self::plane(own.scores, column, 2 * list, scores, list, rows, list),
-            Self::plane(own.indices, column, 2 * list, indices, list, rows, list),
-        ])
+        let planes = candidate_plane_targets(rank, own, peer, scores, indices, rows, list)
+            .map(|(_, plane)| plane);
+        self.push(rank, slot, Exchange::Candidates, &planes)
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push_candidates`].
+    ///
+    /// # Safety
+    /// As [`Self::push_query_live`].
+    pub unsafe fn push_candidates_live(&self, rank: usize, slot: usize, scores: *const c_void,
+        indices: *const c_void, rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.push_candidates(rank, slot, scores, indices, rows);
+        }
+        self.check_rows(rows)?;
+        let list = self.topk() * 4;
+        let (own, peer) = (self.buffers(rank, slot)?, self.buffers(1 - rank, slot)?);
+        let planes = candidate_plane_targets(rank, own, peer, scores, indices, rows, list);
+        // SAFETY: caller upholds `live_rows_ptr` ordering, lifetime, and disjointness.
+        unsafe { dispatch_context_push(self, rank, slot, Exchange::Candidates, &planes, Some(live_rows_ptr)) }
     }
 
     /// Queues the wait for the peer's candidates on `rank`'s stream; returns
@@ -445,12 +584,27 @@ impl<'a> ContextExchange<'a> {
         -> Result<()> {
         self.check_rows(rows)?;
         let peer = self.buffers(1 - rank, slot)?;
-        let values = rows * self.heads() * PARTIAL_DIM * 2;
-        let lse_bytes = rows * self.heads() * 4;
-        self.push(rank, slot, Exchange::Partial, &[
-            Self::plane(peer.partial, 0, values, partial, values, 1, values),
-            Self::plane(peer.lse, 0, lse_bytes, lse, lse_bytes, 1, lse_bytes),
-        ])
+        let planes = partial_plane_targets(rank, peer, partial, lse, rows, self.heads(), false)
+            .map(|(_, plane)| plane);
+        self.push(rank, slot, Exchange::Partial, &planes)
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::push_partial`]: uses row-wise
+    /// partial (`[rows, H/2, 512]`) and LSE (`[rows, H/2]`) copies instead of flattening
+    /// the bucket so inactive tail rows `>= *live_rows_ptr` are never copied.
+    ///
+    /// # Safety
+    /// As [`Self::push_query_live`].
+    pub unsafe fn push_partial_live(&self, rank: usize, slot: usize, partial: *const c_void, lse: *const c_void,
+        rows: usize, live_rows_ptr: *const u32) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.push_partial(rank, slot, partial, lse, rows);
+        }
+        self.check_rows(rows)?;
+        let peer = self.buffers(1 - rank, slot)?;
+        let planes = partial_plane_targets(rank, peer, partial, lse, rows, self.heads(), true);
+        // SAFETY: caller upholds `live_rows_ptr` ordering, lifetime, and disjointness.
+        unsafe { dispatch_context_push(self, rank, slot, Exchange::Partial, &planes, Some(live_rows_ptr)) }
     }
 
     /// Queues the wait for the peer's partial of `rank`'s heads; returns
@@ -463,19 +617,93 @@ impl<'a> ContextExchange<'a> {
     }
 }
 
+trait ContextPushSink {
+    fn push_fixed(&self, from: usize, slot: usize, exchange: Exchange, planes: &[PeerPlane]) -> Result<()>;
+    unsafe fn push_live(&self, from: usize, slot: usize, exchange: Exchange,
+        planes: &[(usize, PeerPlane)], live_rows_ptr: *const u32) -> Result<()>;
+}
+
+impl ContextPushSink for ContextExchange<'_> {
+    fn push_fixed(&self, from: usize, slot: usize, exchange: Exchange, planes: &[PeerPlane]) -> Result<()> {
+        self.push(from, slot, exchange, planes)
+    }
+    unsafe fn push_live(&self, from: usize, slot: usize, exchange: Exchange,
+        planes: &[(usize, PeerPlane)], live_rows_ptr: *const u32) -> Result<()> {
+        // SAFETY: forwarded from `dispatch_context_push`.
+        unsafe { ContextExchange::push_live(self, from, slot, exchange, planes, live_rows_ptr) }
+    }
+}
+
+unsafe fn dispatch_context_push(
+    sink: &impl ContextPushSink,
+    from: usize,
+    slot: usize,
+    exchange: Exchange,
+    planes: &[(usize, PeerPlane)],
+    live_rows_ptr: Option<*const u32>,
+) -> Result<()> {
+    match live_rows_ptr.filter(|ptr| !ptr.is_null()) {
+        Some(ptr) => {
+            // SAFETY: caller guarantees `ptr` ordering, lifetime, and non-aliasing.
+            unsafe { sink.push_live(from, slot, exchange, planes, ptr) }
+        }
+        None => {
+            let fixed: Vec<PeerPlane> = planes.iter().map(|&(_, plane)| plane).collect();
+            sink.push_fixed(from, slot, exchange, &fixed)
+        }
+    }
+}
+
 /// The copies assembling `rank`'s query half (`half` bytes per row of `source`, rows `pitch`
 /// apart) into both GPUs' `[rows, 2 * half]` assembled queries `own` and `peer`; the own copy
 /// is skipped when the producer already wrote it in place.
-fn query_planes(rank: usize, own: *mut c_void, peer: *mut c_void, source: *const c_void, pitch: usize,
-    rows: usize, half: usize) -> Vec<PeerPlane> {
+fn query_plane_targets(rank: usize, own: *mut c_void, peer: *mut c_void, source: *const c_void, pitch: usize,
+    rows: usize, half: usize) -> Vec<(usize, PeerPlane)> {
     let row = 2 * half;
     let column = rank * half;
     let in_place = std::ptr::eq(source, own.cast::<u8>().wrapping_add(column).cast()) && pitch == row;
-    let mut planes = vec![ContextExchange::plane(peer, column, row, source, pitch, rows, half)];
+    let mut planes = vec![(1 - rank, ContextExchange::plane(peer, column, row, source, pitch, rows, half))];
     if !in_place {
-        planes.push(ContextExchange::plane(own, column, row, source, pitch, rows, half));
+        planes.push((rank, ContextExchange::plane(own, column, row, source, pitch, rows, half)));
     }
     planes
+}
+
+fn query_planes(rank: usize, own: *mut c_void, peer: *mut c_void, source: *const c_void, pitch: usize,
+    rows: usize, half: usize) -> Vec<PeerPlane> {
+    query_plane_targets(rank, own, peer, source, pitch, rows, half)
+        .into_iter().map(|(_, plane)| plane).collect()
+}
+
+fn candidate_plane_targets(rank: usize, own: SlotBuffers, peer: SlotBuffers, scores: *const c_void,
+    indices: *const c_void, rows: usize, list: usize) -> [(usize, PeerPlane); 4] {
+    let column = rank * list;
+    [
+        (1 - rank, ContextExchange::plane(peer.scores, column, 2 * list, scores, list, rows, list)),
+        (1 - rank, ContextExchange::plane(peer.indices, column, 2 * list, indices, list, rows, list)),
+        (rank, ContextExchange::plane(own.scores, column, 2 * list, scores, list, rows, list)),
+        (rank, ContextExchange::plane(own.indices, column, 2 * list, indices, list, rows, list)),
+    ]
+}
+
+fn partial_plane_targets(rank: usize, peer: SlotBuffers, partial: *const c_void, lse: *const c_void,
+    rows: usize, heads: usize, live: bool) -> [(usize, PeerPlane); 2] {
+    let peer_rank = 1 - rank;
+    if live {
+        let partial_row = heads * PARTIAL_DIM * 2;
+        let lse_row = heads * 4;
+        [
+            (peer_rank, ContextExchange::plane(peer.partial, 0, partial_row, partial, partial_row, rows, partial_row)),
+            (peer_rank, ContextExchange::plane(peer.lse, 0, lse_row, lse, lse_row, rows, lse_row)),
+        ]
+    } else {
+        let values = rows * heads * PARTIAL_DIM * 2;
+        let lse_bytes = rows * heads * 4;
+        [
+            (peer_rank, ContextExchange::plane(peer.partial, 0, values, partial, values, 1, values)),
+            (peer_rank, ContextExchange::plane(peer.lse, 0, lse_bytes, lse, lse_bytes, 1, lse_bytes)),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +927,115 @@ mod tests {
         let demands = buffers.demands().unwrap();
         assert_eq!(demands[1].bytes, layout.bytes().unwrap());
         assert_eq!(32_896 / (PARTIAL_DIM as u64 * 2 + 4), 32);
+    }
+
+    #[test]
+    fn live_context_push_uses_row_wise_copies_and_fixed_keeps_flattened_partial() -> Result<()> {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PushEvent {
+            Fixed { from: usize, slot: usize, exchange: Exchange, planes: Vec<[u64; 6]> },
+            Live { from: usize, slot: usize, exchange: Exchange, live_ptr: usize, planes: Vec<(usize, [u64; 6])> },
+        }
+
+        struct Sink(RefCell<Vec<PushEvent>>);
+        impl ContextPushSink for Sink {
+            fn push_fixed(&self, from: usize, slot: usize, exchange: Exchange, planes: &[PeerPlane]) -> Result<()> {
+                self.0.borrow_mut().push(PushEvent::Fixed { from, slot, exchange, planes: fields(planes) });
+                Ok(())
+            }
+            unsafe fn push_live(&self, from: usize, slot: usize, exchange: Exchange,
+                planes: &[(usize, PeerPlane)], live_rows_ptr: *const u32) -> Result<()> {
+                let recorded = planes.iter().map(|&(dst, p)| (dst, [
+                    p.destination as u64, p.source as u64, p.rows, p.row_bytes,
+                    p.destination_pitch, p.source_pitch,
+                ])).collect();
+                self.0.borrow_mut().push(PushEvent::Live {
+                    from, slot, exchange, live_ptr: live_rows_ptr as usize, planes: recorded,
+                });
+                Ok(())
+            }
+        }
+
+        let own = SlotBuffers {
+            query: 0x1000_0000usize as *mut c_void,
+            scores: 0x1100_0000usize as *mut c_void,
+            indices: 0x1200_0000usize as *mut c_void,
+            partial: 0x1300_0000usize as *mut c_void,
+            lse: 0x1400_0000usize as *mut c_void,
+        };
+        let peer = SlotBuffers {
+            query: 0x2000_0000usize as *mut c_void,
+            scores: 0x2100_0000usize as *mut c_void,
+            indices: 0x2200_0000usize as *mut c_void,
+            partial: 0x2300_0000usize as *mut c_void,
+            lse: 0x2400_0000usize as *mut c_void,
+        };
+        let src_q = 0x3000_0000usize as *const c_void;
+        let src_s = 0x3100_0000usize as *const c_void;
+        let src_i = 0x3200_0000usize as *const c_void;
+        let src_p = 0x3300_0000usize as *const c_void;
+        let src_l = 0x3400_0000usize as *const c_void;
+        let live_ptr = 0x4000_0000usize as *const u32;
+
+        let rows = 8usize;
+        let heads = 48usize;
+        let half = heads * 576 * 2;
+        let list = 2048 * 4;
+        let partial_row = heads * PARTIAL_DIM * 2;
+        let lse_row = heads * 4;
+
+        let q_targets = query_plane_targets(1, own.query, peer.query, src_q, half, rows, half);
+        let c_targets = candidate_plane_targets(1, own, peer, src_s, src_i, rows, list);
+        let p_live = partial_plane_targets(1, peer, src_p, src_l, rows, heads, true);
+        let p_fixed = partial_plane_targets(1, peer, src_p, src_l, rows, heads, false);
+
+        // Live partial planes are row-wise (`rows = 8`), never flattened into 1 giant row.
+        assert_eq!(p_live[0].0, 0);
+        assert_eq!((p_live[0].1.rows, p_live[0].1.row_bytes, p_live[0].1.destination_pitch, p_live[0].1.source_pitch),
+            (rows as u64, partial_row as u64, partial_row as u64, partial_row as u64));
+        assert_eq!(p_live[1].0, 0);
+        assert_eq!((p_live[1].1.rows, p_live[1].1.row_bytes, p_live[1].1.destination_pitch, p_live[1].1.source_pitch),
+            (rows as u64, lse_row as u64, lse_row as u64, lse_row as u64));
+
+        // Exact-row partial planes preserve the existing flattened single-row layout.
+        assert_eq!((p_fixed[0].1.rows, p_fixed[0].1.row_bytes), (1, (rows * partial_row) as u64));
+        assert_eq!((p_fixed[1].1.rows, p_fixed[1].1.row_bytes), (1, (rows * lse_row) as u64));
+
+        let sink = Sink(RefCell::new(Vec::new()));
+        // SAFETY: synthetic sink records descriptors without dereferencing device pointers.
+        unsafe {
+            dispatch_context_push(&sink, 1, 0, Exchange::Query, &q_targets, Some(live_ptr))?;
+            dispatch_context_push(&sink, 1, 0, Exchange::Candidates, &c_targets, Some(live_ptr))?;
+            dispatch_context_push(&sink, 1, 0, Exchange::Partial, &p_live, Some(live_ptr))?;
+            dispatch_context_push(&sink, 1, 0, Exchange::Query, &q_targets, None)?;
+            dispatch_context_push(&sink, 1, 0, Exchange::Candidates, &c_targets, Some(std::ptr::null()))?;
+            dispatch_context_push(&sink, 1, 0, Exchange::Partial, &p_fixed, None)?;
+        }
+
+        let events = sink.0.borrow();
+        assert_eq!(events.len(), 6);
+        assert!(matches!(&events[0], PushEvent::Live { from: 1, slot: 0, exchange: Exchange::Query, live_ptr: p, planes }
+            if *p == live_ptr as usize && planes.len() == 2 && planes[0].0 == 0 && planes[1].0 == 1
+                && planes.iter().all(|(_, f)| f[2] == rows as u64 && f[3] == half as u64)));
+        assert!(matches!(&events[1], PushEvent::Live { from: 1, slot: 0, exchange: Exchange::Candidates, live_ptr: p, planes }
+            if *p == live_ptr as usize && planes.len() == 4
+                && planes[..2].iter().all(|(dst, _)| *dst == 0)
+                && planes[2..].iter().all(|(dst, _)| *dst == 1)
+                && planes.iter().all(|(_, f)| f[2] == rows as u64 && f[3] == list as u64)));
+        assert!(matches!(&events[2], PushEvent::Live { from: 1, slot: 0, exchange: Exchange::Partial, live_ptr: p, planes }
+            if *p == live_ptr as usize && planes.len() == 2
+                && planes[0].0 == 0 && planes[0].1[2] == rows as u64 && planes[0].1[3] == partial_row as u64
+                && planes[1].0 == 0 && planes[1].1[2] == rows as u64 && planes[1].1[3] == lse_row as u64));
+        assert!(matches!(&events[3], PushEvent::Fixed { from: 1, slot: 0, exchange: Exchange::Query, planes }
+            if planes.len() == 2));
+        assert!(matches!(&events[4], PushEvent::Fixed { from: 1, slot: 0, exchange: Exchange::Candidates, planes }
+            if planes.len() == 4));
+        assert!(matches!(&events[5], PushEvent::Fixed { from: 1, slot: 0, exchange: Exchange::Partial, planes }
+            if planes.len() == 2 && planes[0][2] == 1 && planes[0][3] == (rows * partial_row) as u64
+                && planes[1][2] == 1 && planes[1][3] == (rows * lse_row) as u64));
+        Ok(())
     }
 }
 

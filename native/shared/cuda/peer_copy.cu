@@ -48,6 +48,8 @@ template<class T> __global__ void copy_rows_live(T* destination,const T* source,
     const uint64_t row=i/width,col=i%width;
     destination[row*destination_pitch+col]=source[row*source_pitch+col];
   }
+  // System-scope visibility before a following stream-ordered peer flag publish.
+  if(total>0)__threadfence_system();
 }
 bool extent(uint64_t width,uint64_t rows,uint64_t pitch,uint64_t& bytes) {
   if(!width || width>(1ull<<40) || !rows || rows>4096 || pitch<width ||
