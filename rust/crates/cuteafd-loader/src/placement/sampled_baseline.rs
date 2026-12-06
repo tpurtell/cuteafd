@@ -285,6 +285,6 @@ mod tests {
         let (mut charged, mut contract) = (budgets, contract);
         charge_once(&mut charged, &mut contract, "Fixture").unwrap();
         let admitted = super::super::planner::solve(request, charged, &Fixed(contract));
-        assert!(!unconverted(&admitted), "{:?}", admitted.err());
+        assert!(admitted.is_ok(), "{:?}", admitted.err());
     }
 }

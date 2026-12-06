@@ -119,13 +119,33 @@ pub fn qwen4_moe_working_set(_key: QwenGraphShapeKey, _rank: usize)
 /// with a typed `Refusal::Unqualified` until calibrated working sets are checked into
 /// `qwen4_moe_working_set`.
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
-    -> Result<crate::placement::graph_reserve::Resolved, String> {
-    let measured = qwen4_moe_working_set(key, rank).ok_or_else(|| {
-        format!("Qwen4 MoE {key:?} rank {rank} graph working set is uncalibrated (GRAPH_TRACE census pending)")
-    })?;
+    -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
+    let measured = qwen4_moe_working_set(key, rank).ok_or(GraphCensusError::Uncalibrated { key, rank })?;
     crate::placement::graph_reserve::current_working_set(rank, measured)
-        .map_err(|error| error.to_string())
+        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
+
+/// Why a Qwen4 MoE rank's decode-graph reserve did not resolve: no calibrated working set
+/// for the shape (a capability gap), or a working set the reserve policy rejected (for
+/// example an invalid `GPU_GRAPH_RESERVE` override), whose cause is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphCensusError {
+    Uncalibrated { key: QwenGraphShapeKey, rank: usize },
+    Reserve { key: QwenGraphShapeKey, rank: usize, detail: String },
+}
+
+impl std::fmt::Display for GraphCensusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uncalibrated { key, rank } => write!(f,
+                "Qwen4 MoE {key:?} rank {rank} graph working set is uncalibrated (GRAPH_TRACE census pending)"),
+            Self::Reserve { key, rank, detail } => write!(f,
+                "Qwen4 MoE {key:?} rank {rank} graph reserve did not resolve: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for GraphCensusError {}
 
 /// Preserve the established short-context allocation buckets, but do not key a
 /// long decode by unused pages reserved beyond its live power-of-two bucket.
@@ -248,6 +268,8 @@ mod owner_graph_tests {
             for rank in 0..key.owners() {
                 assert_eq!(qwen4_moe_working_set(key, rank), None);
                 let err = qwen4_moe_resolve_reserve(key, rank).unwrap_err();
+                assert_eq!(err, super::GraphCensusError::Uncalibrated { key, rank });
+                let err = err.to_string();
                 assert!(err.contains("Qwen4 MoE") && err.contains("uncalibrated"), "{err}");
             }
         }
@@ -325,22 +347,58 @@ impl QwenWorkspaceRequests {
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, decode: bool, logit_rows: u64,
     pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64) -> QwenWorkspaceRequests {
+    workspace_requests(cfg, t, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch)
+}
+
+/// The slot-owned planes of one step workspace at `rows`: the two hyper-connection streams,
+/// the injection row, `x`, `delta`, `shared`, and the per-slot mapped PLE gather ring.
+/// A unit prefill slot sizes these at its whole span, every other plane at the unit rows.
+pub struct QwenSlotPlanes {
+    pub streams: [u64; 2],
+    pub inject: u64,
+    pub x: u64,
+    pub delta: u64,
+    pub shared: u64,
+    pub ple_ring: Option<u64>,
+}
+
+impl QwenSlotPlanes {
+    pub fn new(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, mapped_ple_row_bytes: Option<u64>) -> Self {
+        let a = |bytes: u64| bytes.max(256);
+        let h = cfg.hidden as u64;
+        let stream = a(rows * 4 * h * 2);
+        Self { streams: [stream, stream], inject: a(rows * 4 * 2), x: a(rows * h * 2), delta: a(rows * h * 2),
+            shared: a(rows * h * 2),
+            ple_ring: mapped_ple_row_bytes.map(|width| a(rows * cfg.ple_rows() as u64 * width)) }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.streams.iter().sum::<u64>() + self.inject + self.x + self.delta + self.shared + self.ple_ring.unwrap_or(0)
+    }
+}
+
+/// `qwen_workspace_requests` with its slot-owned planes sized at `slot_rows`.
+#[allow(clippy::too_many_arguments)]
+fn workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, slot_rows: u64, decode: bool,
+    logit_rows: u64, pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64)
+    -> QwenWorkspaceRequests {
     let a = |bytes: u64| bytes.max(256);
-    let (h, hc) = (cfg.hidden as u64, 4u64);
+    let slot = QwenSlotPlanes::new(cfg, slot_rows, mapped_ple_row_bytes);
+    let h = cfg.hidden as u64;
     let table_rows = if decode { t } else { 1 };
     let pool_pages = pages / QWEN_UNIT_PAGES as u64;
     let ple_rows = cfg.ple_rows() as u64;
     let (heads, hd) = (cfg.heads as u64, cfg.head_dim as u64);
     let blocks = (cfg.index_budget / 4) as u64;
     let topk = cfg.topk as u64;
-    let mut activation = vec![a(t * hc * h * 2), a(t * hc * h * 2), a(t * hc * 2), a(t * h * 2), a(t * h * 2), a(t * h * 2),
+    let mut activation = vec![slot.streams[0], slot.streams[1], slot.inject, slot.x, slot.delta, slot.shared,
         a(t * h * 2), a(t * 8), a(t * 12), a(t * 12), a(t * 8), a(t * 4), a(t * 4), a(t * 8), a(t * 4),
         a(t * ple_rows * 8),
         a(t * heads * hd * 2), a(t * heads * hd * 2), a(t * cfg.index_heads as u64 * 128 * 2), a(t * heads * hd * 2),
         a(t * blocks * 4), a(t * 2112 * 4), a(t * 4)];
     if !decode { activation.push(a(t * 4)); }
-    if let Some(row_bytes) = mapped_ple_row_bytes {
-        activation.extend([a(t * ple_rows * 8), a(t * ple_rows * row_bytes)]);
+    if let Some(ring) = slot.ple_ring {
+        activation.extend([a(t * ple_rows * 8), ring]);
     }
     QwenWorkspaceRequests {
         activation,
@@ -367,13 +425,7 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
     terminal_rows: u64, logit_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> u64 {
     let unit = shape.unit_rows;
     let h = cfg.hidden as u64;
-    let ple_rows = cfg.ple_rows() as u64;
-    let slot_bytes = |rows: u64| {
-        2 * (rows * 4 * h * 2).max(256)
-            + (rows * 4 * 2).max(256)
-            + 3 * (rows * h * 2).max(256)
-            + mapped.map_or(0, |width| (rows * ple_rows * width).max(256))
-    };
+    let slot_bytes = |rows: u64| QwenSlotPlanes::new(cfg, rows, mapped).bytes();
     qwen_workspace_bytes(cfg, unit, false, logit_rows, 0, mapped, scratch, topk)
         - slot_bytes(unit) + slot_bytes(shape.slot_rows()) + terminal_rows * 4 * h * 2
 }
@@ -388,20 +440,12 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_step_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64,
     decode: bool, terminal_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> QwenWorkspaceRequests {
-    let a = |bytes: u64| bytes.max(256);
     let h = cfg.hidden as u64;
-    let mut requests = qwen_workspace_requests(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped,
+    let slot_rows = if !decode && (waves > 1 || terminal_rows > 0) {
+        super::PrefillShape { unit_rows: rows, waves }.slot_rows()
+    } else { rows };
+    let mut requests = workspace_requests(cfg, rows, slot_rows, decode, if decode { rows } else { 1 }, 0, mapped,
         scratch, topk);
-    if !decode && (waves > 1 || terminal_rows > 0) {
-        let span = super::PrefillShape { unit_rows: rows, waves }.slot_rows();
-        for (index, bytes) in [(0, span * 4 * h * 2), (1, span * 4 * h * 2), (2, span * 4 * 2),
-            (3, span * h * 2), (4, span * h * 2), (5, span * h * 2)] {
-            requests.activation[index] = a(bytes);
-        }
-        if let Some(width) = mapped {
-            *requests.activation.last_mut().expect("mapped PLE ring request") = a(span * cfg.ple_rows() as u64 * width);
-        }
-    }
     if terminal_rows > 0 {
         requests.activation.push(terminal_rows * 4 * h * 2);
     }
@@ -560,6 +604,59 @@ mod tests {
         }
         assert_eq!(crate::serving_capacity::prefill_return_bytes(2, 2048, 4, 2048), 4
             * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(2 * 2048 * 2048 * 2).unwrap());
+    }
+
+    /// The unit-prefill step requests resize exactly the named slot planes, whatever their
+    /// position: against single-wave requests, the planes that change are the unit-row slot
+    /// planes going out and the span-row slot planes coming in, and the total matches the
+    /// independently derived per-wave slot growth. A request reorder that resized another
+    /// plane would change these multisets.
+    #[test]
+    fn unit_step_requests_resize_only_the_named_slot_planes() {
+        use super::{qwen_step_workspace_requests, qwen_unit_workspace_bytes, qwen_workspace_bytes, QwenSlotPlanes};
+        use crate::serving_capacity::PrefillShape;
+        use std::collections::BTreeMap;
+        let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen4_moe_text_config.json")).unwrap()).unwrap();
+        let (h, ple_rows) = (cfg.hidden as u64, cfg.ple_rows() as u64);
+        let counts = |values: &[u64]| values.iter().fold(BTreeMap::<u64, i64>::new(), |mut map, &value| {
+            *map.entry(value).or_default() += 1; map });
+        let planes = |slot: &QwenSlotPlanes| [&slot.streams[..], &[slot.inject, slot.x, slot.delta, slot.shared],
+            slot.ple_ring.as_slice()].concat();
+        for mapped in [None, Some(160u64)] {
+            for rows in [64u64, 2048, 2752, 4096] {
+                let single = qwen_step_workspace_requests(&cfg, rows, 1, false, 0, mapped, 12345, 6789);
+                let base = qwen_workspace_bytes(&cfg, rows, false, 1, 0, mapped, 12345, 6789);
+                assert_eq!(single.bytes(), base);
+                let extra_slot = rows * (2 * 4 * h * 2 + 4 * 2 + 3 * h * 2 + mapped.map_or(0, |w| ple_rows * w));
+                for waves in 1..=4u64 {
+                    for terminal in [0, rows * waves] {
+                        if waves == 1 && terminal == 0 { continue; }
+                        let shape = PrefillShape { unit_rows: rows, waves };
+                        let step = qwen_step_workspace_requests(&cfg, rows, waves, false, terminal, mapped, 12345, 6789);
+                        let mut activation = step.activation.clone();
+                        if terminal > 0 {
+                            assert_eq!(activation.pop(), Some(terminal * 4 * h * 2), "terminal streams come last");
+                        }
+                        assert_eq!(activation.len(), single.activation.len());
+                        let mut delta = counts(&activation);
+                        for (value, count) in counts(&single.activation) {
+                            *delta.entry(value).or_default() -= count;
+                        }
+                        delta.retain(|_, count| *count != 0);
+                        let mut expected = counts(&planes(&QwenSlotPlanes::new(&cfg, shape.slot_rows(), mapped)));
+                        for (value, count) in counts(&planes(&QwenSlotPlanes::new(&cfg, rows, mapped))) {
+                            *expected.entry(value).or_default() -= count;
+                        }
+                        expected.retain(|_, count| *count != 0);
+                        assert_eq!(delta, expected, "{rows} x {waves} terminal {terminal} mapped {mapped:?}");
+                        assert_eq!(step.router_sampler, single.router_sampler);
+                        assert_eq!(step.bytes(), base + (waves - 1) * extra_slot + terminal * 4 * h * 2);
+                        assert_eq!(step.bytes(), qwen_unit_workspace_bytes(&cfg, shape, terminal, 1, mapped, 12345, 6789));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

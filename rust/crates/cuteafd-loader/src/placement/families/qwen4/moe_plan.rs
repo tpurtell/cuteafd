@@ -39,7 +39,7 @@ use crate::{
         prefill_waves::{prefill_shape, PrefillOverrides},
         qwen_graphs::{
             qwen_cache_geometry_placed_rows, qwen_unit_workspace_bytes, qwen_workspace_bytes,
-            qwen_step_workspace_requests, QwenGraphShapeKey, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
+            qwen_step_workspace_requests, GraphCensusError, QwenGraphShapeKey, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
         },
         spark_host_transport,
         spark_waves,
@@ -788,7 +788,7 @@ impl RankExperts {
 }
 
 /// Resolves one coordinator rank's decode-graph reserve for a shape key.
-pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph_reserve::Resolved, String>;
+pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph_reserve::Resolved, GraphCensusError>;
 
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
@@ -1110,8 +1110,13 @@ impl<'a> QwenMoe<'a> {
         if s.graphs {
             let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
             for rank in 0..s.rtx {
-                let resolved = (self.graph_census)(key, rank).map_err(|_| Refusal::Unqualified {
-                    family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" })?;
+                // Only a missing calibration is the capability gap; any other census error
+                // keeps its cause.
+                let resolved = (self.graph_census)(key, rank).map_err(|error| match error {
+                    GraphCensusError::Uncalibrated { .. } => Refusal::Unqualified {
+                        family: "qwen4_moe", reason: "Qwen4 MoE decode-graph working set is uncalibrated (T1)" },
+                    error @ GraphCensusError::Reserve { .. } => Refusal::InvalidFact(format!("{error}")),
+                })?;
                 let location = Location::coordinator(rank as u8);
                 c.components.push(Component {
                     activation: Activation::always(),
@@ -1535,7 +1540,6 @@ impl<'a> QwenMoe<'a> {
         Ok(MoeLoadGeometry { placement, owners, onboard_layers: local })
     }
 
-    /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
     /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving). The
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
@@ -2984,10 +2988,10 @@ mod tests {
     /// `contract()` before KV sizing, and `execution()` resolves the identical reserves.
     #[test]
     fn graph_reserves_are_charged_per_rank_before_kv_and_reused_by_execution() -> Result<()> {
-        fn census(_key: QwenGraphShapeKey, rank: usize) -> std::result::Result<graph_reserve::Resolved, String> {
+        fn census(key: QwenGraphShapeKey, rank: usize) -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
             graph_reserve::resolve_working_set(None, None, None, rank, graph_reserve::WorkingSet {
                 w1: 20_000_000 + rank as u64 * 1_000_000, step_growth: 4_000_000, capture_growth: 2 << 20 })
-                .map_err(|error| error.to_string())
+                .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
         }
         let (_dir, expert, core, model) = fixture()?;
         for rtx in [1, 2] {
@@ -3007,6 +3011,31 @@ mod tests {
             }
             assert!(solved.pool_tokens <= off.pool_tokens, "the reserve is budgeted before KV");
         }
+        Ok(())
+    }
+
+    /// A census error other than a missing calibration keeps its cause: it is never reported
+    /// as the uncalibrated (T1) capability gap.
+    #[test]
+    fn graph_census_errors_keep_their_cause() -> Result<()> {
+        fn rejected(key: QwenGraphShapeKey, rank: usize) -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+            Err(GraphCensusError::Reserve { key, rank, detail: "GPU_GRAPH_RESERVE=banana is not a byte count".into() })
+        }
+        fn uncalibrated(key: QwenGraphShapeKey, rank: usize) -> std::result::Result<graph_reserve::Resolved, GraphCensusError> {
+            Err(GraphCensusError::Uncalibrated { key, rank })
+        }
+        let (_dir, expert, core, model) = fixture()?;
+        let mut s = text(2, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        s.graphs = true;
+        let error = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_graph_census(rejected).admit().unwrap_err();
+        match error.downcast_ref::<Refusal>() {
+            Some(Refusal::InvalidFact(detail)) => assert!(detail.contains("banana") && detail.contains("rank 0")
+                && !detail.contains("uncalibrated"), "{detail}"),
+            other => panic!("expected the census cause, got {other:?}: {error:#}"),
+        }
+        let error = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.with_graph_census(uncalibrated).admit().unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(),
+            Some(Refusal::Unqualified { reason, .. }) if reason.contains("uncalibrated (T1)")), "{error:#}");
         Ok(())
     }
 
