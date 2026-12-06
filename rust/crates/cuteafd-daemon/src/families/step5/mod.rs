@@ -9,6 +9,7 @@ mod csa;
 mod ffn;
 mod execution;
 mod graphs;
+mod live_rows;
 mod experts;
 pub(crate) mod golden;
 pub(crate) mod serve;

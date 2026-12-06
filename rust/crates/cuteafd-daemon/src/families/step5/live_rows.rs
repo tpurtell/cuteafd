@@ -1,0 +1,369 @@
+//! Step-5 zero-waste `*d_live_rows` bucketed decode graphs (#300 W2): the
+//! family's use of the shared `--decode-graph-buckets` switch
+//! (`shared::decode_graph`), its route threshold registry, live ABI probe and
+//! the live-program wrapper every captured section launches through.
+//!
+//! Bucketed: the four rank-local sections (`graphs::Section`). A section graph
+//! captured at rung `B` replays for every live count `1..=B`. Inside capture
+//! each AOT program launches its `{name}_live` twin, the native K6 trellis and
+//! FP8 projections their #309 live routes, and the router its
+//! `cuteafd_router_select_live` form, all at `B` rows with the rank's
+//! `DecodeStepHeader` (uploaded per step on the lane stream, `transaction`) as
+//! `live_rows_ptr`. Copies and memsets in a section run at `B` rows over
+//! admitted planes; nothing outside the section reads a padded row. KV
+//! commits, TP2 joins and exchanges, the head and MTP stay eager at the host
+//! live count, so the tail follows the shared
+//! [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] rule. Eager section
+//! runs (first touch, one-shot shapes) keep exact rows and exact programs.
+//!
+//! Contract (sparkinfer `b12x/_lib/live_rows.py`): the live count bounds early
+//! exit, row skips and masked stores only; the bucket picks every route. Every
+//! route edge therefore sits on a ladder rung, checked by the registered
+//! thresholds below, so an eager exact-row run and a bucketed replay agree.
+use anyhow::{ensure, Context, Result};
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+    zero_waste_row_bucket, zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets,
+    LiveDecodeRequirements, ProjectionThreshold};
+use cuteafd_ffi::programs::{Program, Programs, Scalar};
+use std::{cell::Cell, ffi::c_void};
+
+/// Family name the shared resolver logs and errors with.
+pub(super) const FAMILY: &str = "step5";
+
+/// Whether Step-5 bucketed decode graphs have cleared bitwise `spec == decode`,
+/// fidelity, graph VRAM and ABBA qualification. Until then the default `auto`
+/// keeps exact-row graphs; only an explicit `on` captures buckets.
+pub(super) const QUALIFIED: bool = false;
+
+/// Head, greedy and the MTP predictor stay outside the bucketed graphs.
+pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
+    BucketedTailCapturePolicy::ExactRowOutsideGraph;
+
+/// Widest Step-5 decode/verify step (`backend` scores `rows.min(64)`); wider
+/// steps keep exact-row keys.
+pub(super) const DECODE_ROWS: usize = 64;
+
+/// Device bytes of the per-rank step header plane (16-byte `DecodeStepHeader`,
+/// floored to the staging region granularity).
+pub(super) const HEADER_BYTES: usize = 256;
+
+/// The mode Step-5 resolves: `auto` on an unqualified family stays exact-row.
+pub(super) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
+    match requested {
+        DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
+        mode => mode,
+    }
+}
+
+/// The decode width a lane admitted to `rows` buckets within.
+pub(super) fn decode_rows(rows: usize) -> usize { rows.min(DECODE_ROWS) }
+
+/// The rungs a lane admitted to `max_rows` captures: the shared rungs below
+/// `max_rows`, then `max_rows` itself, where `zero_waste_row_bucket` clamps.
+pub(super) fn ladder(max_rows: usize) -> Vec<usize> {
+    debug_assert!(max_rows > 0);
+    let mut rungs: Vec<usize> = zero_waste_row_buckets(max_rows).iter().copied()
+        .filter(|&rung| rung < max_rows).collect();
+    rungs.push(max_rows);
+    rungs
+}
+
+/// The one key function: the row count a section graph is keyed, captured,
+/// looked up and replayed at for `rows` live rows. `bucketed` is the decode
+/// width when buckets are active. Exact rows when off or above the width.
+pub(super) fn graph_rows(bucketed: Option<usize>, rows: usize) -> usize {
+    match bucketed {
+        Some(max) if rows > 0 && rows <= max => zero_waste_row_bucket(rows, max),
+        _ => rows,
+    }
+}
+
+/// Startup prewarm widths: each selected width replaced by its key, every key
+/// once (pinned when any width reaching it is), in first-seen order. A warm
+/// pass at the key width captures the one graph all its widths replay.
+pub(super) fn startup_rows(bucketed: Option<usize>, selected: &[(usize, bool)]) -> Vec<(usize, bool)> {
+    let mut rows: Vec<(usize, bool)> = Vec::new();
+    for &(width, pin) in selected {
+        let key = graph_rows(bucketed, width);
+        match rows.iter_mut().find(|(seen, _)| *seen == key) {
+            Some(entry) => entry.1 |= pin,
+            None => rows.push((key, pin)),
+        }
+    }
+    rows
+}
+
+/// Row-count route edges a compiled program declares in its geometry below
+/// `max_rows`: an explicit skinny crossover, an exact-row cap (rows above it
+/// take another route), a decode-route width and row-tiled breakpoints.
+pub(super) fn program_edges(geometry: &serde_json::Value, max_rows: usize) -> Vec<usize> {
+    let as_rows = |value: &serde_json::Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+    let mut edges = Vec::new();
+    for key in ["skinny_rows", "exact_row_cap", "decode_rows"] {
+        if let Some(rows) = geometry.get(key).and_then(as_rows) { edges.push(rows); }
+    }
+    for key in ["tiles_by_rows", "decode_route_thresholds"] {
+        for entry in geometry.get(key).and_then(|v| v.as_array()).into_iter().flatten() {
+            let rows = entry.as_array().and_then(|pair| pair.first()).map_or_else(|| as_rows(entry), as_rows);
+            edges.extend(rows);
+        }
+    }
+    edges.retain(|&rows| rows > 0 && rows < max_rows);
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
+/// Step-5's threshold registration: every collected edge, named by its source.
+pub(super) fn thresholds(native: &[usize], programs: &[usize]) -> Vec<ProjectionThreshold> {
+    native.iter().map(|&rows| ProjectionThreshold { name: "step5.native_projection", skinny_rows: rows })
+        .chain(programs.iter().map(|&rows| ProjectionThreshold { name: "step5.program_route", skinny_rows: rows }))
+        .collect()
+}
+
+/// Native C ABI the bucketed sections dispatch: the routed front end's selector.
+pub(super) const LIVE_ABI: [cuteafd_ffi::LiveDecodeAbiSymbol; 1] = [cuteafd_ffi::LiveDecodeAbiSymbol::RouterSelect];
+
+/// The shared live ABI symbols this library lacks.
+pub(super) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
+    library.missing_live_decode_abi(LIVE_ABI).into_iter().map(str::to_owned).collect()
+}
+
+/// Resolves `--decode-graph-buckets` through the shared resolver. `on` fails
+/// closed on `--decode-graphs false`, a missing `*_live` program or symbol and
+/// a straddled route; `auto` stays exact-row until [`QUALIFIED`].
+pub(super) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
+    requirements: impl FnOnce() -> LiveDecodeRequirements, thresholds: &[ProjectionThreshold]) -> Result<bool> {
+    let mode = effective_mode(requested, qualified);
+    if mode != requested {
+        tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until Step-5 qualifies");
+    }
+    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
+        |buckets| check_bucket_thresholds(buckets, thresholds))?;
+    if active { TAIL_CAPTURE_POLICY.validate("step5 head/greedy/MTP", None)?; }
+    Ok(active)
+}
+
+/// The step header a bucketed lane uploads for `rows` live rows, or `None` when
+/// the step is wider than the decode width (it keeps exact-row keys).
+pub(super) fn header(max_rows: usize, rows: usize) -> Result<Option<cuteafd_ffi::DecodeStepHeader>> {
+    if rows == 0 || rows > max_rows { return Ok(None); }
+    Ok(Some(cuteafd_ffi::DecodeStepHeader::new(rows, zero_waste_row_bucket(rows, max_rows), false)?))
+}
+
+thread_local! {
+    // Set only while a bucketed section records its capture on this (engine)
+    // thread; every launch inside reads it. Null everywhere else.
+    static LIVE: Cell<*const u32> = const { Cell::new(std::ptr::null()) };
+}
+
+/// The `live_rows_ptr` of the bucketed capture in progress on this thread, or null.
+pub(super) fn current() -> *const u32 { LIVE.with(Cell::get) }
+
+/// Restores the previous pointer on drop, also on an early return.
+#[must_use = "the live pointer resets when the scope drops"]
+pub(super) struct Scope(*const u32);
+impl Drop for Scope {
+    fn drop(&mut self) { LIVE.with(|live| live.set(self.0)); }
+}
+
+/// Points every launch on this thread at `live_rows` until the scope drops.
+pub(super) fn scope(live_rows: *const u32) -> Scope { Scope(LIVE.with(|live| live.replace(live_rows))) }
+
+/// A section program and its zero-waste twin (`{name}_live`, the exact ABI plus
+/// a trailing `live_rows_ptr`), bound when the package exports it. Outside a
+/// bucketed capture it is the exact program; inside, the twin, never a fallback.
+pub(super) struct LiveProgram<'a> {
+    exact: Program<'a>,
+    live: Option<Program<'a>>,
+}
+
+impl<'a> LiveProgram<'a> {
+    /// Loads `name` on the current device, and its validated twin when exported.
+    pub(super) fn load(programs: &'a Programs<'a>, name: &str, pointers: &[&str]) -> Result<Self> {
+        let exact = programs.program(name, pointers)?;
+        let live_name = cuteafd_ffi::live_program_name(name);
+        let live = match programs.spec_optional(&live_name)? {
+            None => None,
+            Some(spec) => {
+                cuteafd_ffi::validate_live_twin(exact.spec(), spec, &[])?;
+                let mut names = pointers.to_vec();
+                names.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+                Some(programs.program(&live_name, &names)?)
+            }
+        };
+        Ok(Self { exact, live })
+    }
+
+    pub(super) fn spec(&self) -> &cuteafd_ffi::programs::ProgramSpec { self.exact.spec() }
+
+    /// The twin a bucketed capture needs and the package lacks.
+    pub(super) fn missing(&self) -> Option<String> {
+        self.live.is_none().then(|| cuteafd_ffi::live_program_name(&self.exact.spec().name))
+    }
+
+    /// Route edges of the exact program below `max_rows`.
+    pub(super) fn edges(&self, max_rows: usize) -> Vec<usize> { program_edges(&self.exact.spec().geometry, max_rows) }
+
+    /// # Safety
+    /// As [`Program::launch`]; inside a bucketed capture the [`current`]
+    /// pointer is the lane's live header, alive through every replay.
+    pub(super) unsafe fn launch(&self, pointers: &[*mut c_void], scalars: &[Scalar], stream: *mut c_void) -> Result<()> {
+        let live_rows = current();
+        if live_rows.is_null() {
+            // SAFETY: forwarded caller contract.
+            return unsafe { self.exact.launch(pointers, scalars, stream) };
+        }
+        let live = self.live.as_ref().with_context(|| format!(
+            "bucketed Step-5 capture requires {}_live (refusing exact-row fallback)", self.exact.spec().name))?;
+        let mut pointers = pointers.to_vec();
+        pointers.push(live_rows.cast_mut().cast());
+        // SAFETY: as above, plus the trailing live header outlives every replay.
+        unsafe { live.launch(&pointers, scalars, stream) }
+    }
+}
+
+/// Missing twins and route edges over a set of section programs.
+pub(super) fn audit<'p, 'a: 'p>(programs: impl IntoIterator<Item = &'p LiveProgram<'a>>, max_rows: usize,
+    missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+    for program in programs {
+        missing.extend(program.missing());
+        edges.extend(program.edges(max_rows));
+    }
+}
+
+/// Refuses a live launch at a row offset: the header holds one live count for
+/// row zero, so a tiled sub-launch inside a bucketed capture must start there.
+pub(super) fn require_row_zero(start: usize) -> Result<()> {
+    ensure!(start == 0 || current().is_null(), "bucketed Step-5 capture cannot launch at row offset {start}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }
+
+    #[test]
+    fn graph_rows_round_up_inside_the_decode_width_only() {
+        for rows in [1, 5, 33, 64, 65, 2048] { assert_eq!(graph_rows(None, rows), rows); }
+        for (rows, rung) in [(1, 1), (2, 4), (4, 4), (5, 8), (9, 16), (17, 32), (33, 48), (49, 64), (64, 64)] {
+            assert_eq!(graph_rows(Some(64), rows), rung, "rows={rows}");
+        }
+        // Wider verify steps and prefill chunks keep their exact key.
+        assert_eq!(graph_rows(Some(64), 65), 65);
+        assert_eq!(graph_rows(Some(64), 2048), 2048);
+        // A narrower lane clamps at its own width.
+        assert_eq!(graph_rows(Some(24), 17), 24);
+        assert_eq!(graph_rows(Some(64), 0), 0);
+    }
+
+    #[test]
+    fn every_live_count_replays_in_a_captured_rung() {
+        for max_rows in [1, 4, 16, 24, 48, 64] {
+            let rungs = ladder(max_rows);
+            for rows in 1..=max_rows {
+                let key = graph_rows(Some(max_rows), rows);
+                assert!(rungs.contains(&key) && key >= rows, "rows={rows} max={max_rows}");
+            }
+        }
+        assert_eq!(ladder(64), [1, 4, 8, 16, 32, 48, 64]);
+        assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
+        assert_eq!(decode_rows(2048), 64);
+        assert_eq!(decode_rows(16), 16);
+    }
+
+    #[test]
+    fn startup_prewarm_captures_each_bucket_once() {
+        let selected = [(1, false), (2, false), (3, true), (4, false), (46, true), (47, false), (64, false), (65, false)];
+        // Off: the trace widths unchanged.
+        assert_eq!(startup_rows(None, &selected), selected);
+        // On: 2, 3 and 4 share rung 4 (pinned through 3); 46 and 47 share 48.
+        assert_eq!(startup_rows(Some(64), &selected),
+            [(1, false), (4, true), (48, true), (64, false), (65, false)]);
+        let once = startup_rows(Some(64), &selected);
+        let mut keys: Vec<_> = once.iter().map(|(rows, _)| *rows).collect();
+        keys.dedup();
+        assert_eq!(keys.len(), once.len(), "every key warms once");
+    }
+
+    #[test]
+    fn program_geometry_edges_feed_the_threshold_registry() {
+        let geometry = serde_json::json!({"skinny_rows": 0, "exact_row_cap": 2147483647,
+            "tiles_by_rows": [[8, [64, 64]], [24, [64, 128]]], "decode_rows": 64});
+        assert_eq!(program_edges(&geometry, 64), [8, 24]);
+        let geometry = serde_json::json!({"skinny_rows": 16, "decode_route_thresholds": [8, 48]});
+        assert_eq!(program_edges(&geometry, 64), [8, 16, 48]);
+        assert!(program_edges(&serde_json::json!({"width": 4096}), 64).is_empty());
+        // K6 unfused trellis edges sit on rungs; a 24-row tile edge straddles 16..32.
+        let rungs = ladder(64);
+        check_bucket_thresholds(&rungs, &thresholds(&[8, 16, 32, 48], &[])).unwrap();
+        let error = check_bucket_thresholds(&rungs, &thresholds(&[], &[24])).unwrap_err().to_string();
+        assert!(error.contains("step5.program_route") && error.contains("24"), "{error}");
+    }
+
+    #[test]
+    fn auto_is_unchanged_until_qualified_and_on_fails_closed() {
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
+        assert!(!QUALIFIED);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        let probed = Cell::new(false);
+        let watch = || { probed.set(true); ready() };
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, watch, &[]).unwrap());
+        assert!(!probed.get(), "unqualified auto never probes or captures buckets");
+        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready, &[]).unwrap());
+        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ready, &[]).unwrap());
+        assert!(resolve(DecodeGraphBuckets::Auto, true, true, 64, ready, &[]).unwrap());
+        // `on` fails closed: eager decode, a missing twin, an ineligible launch,
+        // a straddled route; a qualified `auto` falls back to exact rows instead.
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready, &[]).unwrap_err().to_string();
+        assert!(error.contains("--decode-graphs true"), "{error}");
+        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["step5_hidden_norm_live".into()]);
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing, &[]).unwrap_err().to_string();
+        assert!(error.contains("step5_hidden_norm_live") && error.contains(FAMILY), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing, &[]).unwrap());
+        let ineligible = || LiveDecodeRequirements::ineligible("context split");
+        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible, &[]).is_err());
+        let straddled = thresholds(&[], &[24]);
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ready, &straddled).unwrap_err().to_string();
+        assert!(error.contains("step5.program_route"), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, ready, &straddled).unwrap());
+        assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
+    }
+
+    #[test]
+    fn live_abi_probe_reports_every_missing_symbol_of_a_real_library() -> Result<()> {
+        // A real native library that exports none of the shared live entry points.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let missing = missing_abi(&library);
+        assert_eq!(missing, ["cuteafd_router_select_live"]);
+        let probe = || LiveDecodeRequirements::checked(Vec::new(), missing_abi(&library));
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, probe, &[]).unwrap_err().to_string();
+        assert!(error.contains("cuteafd_router_select_live"), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, probe, &[])?);
+        Ok(())
+    }
+
+    #[test]
+    fn header_and_scope_are_bounded_and_restored() {
+        let step = header(64, 5).unwrap().unwrap();
+        assert_eq!((step.live_rows, step.bucket_rows), (5, 8));
+        assert!(header(64, 65).unwrap().is_none());
+        assert!(header(64, 0).unwrap().is_none());
+        assert!(current().is_null());
+        let word = 7u32;
+        {
+            let _scope = scope(&word);
+            assert_eq!(current(), &word as *const u32);
+            assert!(require_row_zero(0).is_ok());
+            assert!(require_row_zero(64).is_err());
+            std::thread::spawn(|| assert!(current().is_null())).join().unwrap();
+        }
+        assert!(current().is_null(), "the scope restores the pointer");
+        assert!(require_row_zero(64).is_ok());
+    }
+}

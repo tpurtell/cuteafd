@@ -120,9 +120,14 @@ pub fn staging_bytes(layout: &Step5CacheLayout, rank: usize, sequences: usize) -
     Ok(staging_layout(layout, rank, sequences)?.bytes)
 }
 
+/// Bytes of the per-step live-rows header plane (a 16-byte `DecodeStepHeader`
+/// at the region floor) that bucketed decode section graphs read (#319).
+pub const STAGING_LIVE_HEADER_BYTES: usize = 256;
+
 /// Transaction-local producer planes, including temporary compact K/V output.
 /// These are copied into independently owned cache storage before reuse.
-/// Order: metadata, optional compressor and zero tail, raw region pairs, optional compact pair.
+/// Order: metadata (with the live header), optional compressor and zero tail,
+/// raw region pairs, optional compact pair.
 pub fn staging_layout(layout: &Step5CacheLayout, rank: usize, sequences: usize)
     -> Result<crate::serving_capacity::PackedWeightRegions> {
     let compact = layout.target_pack_planes(rank)?;
@@ -152,7 +157,8 @@ pub fn staging_layout(layout: &Step5CacheLayout, rank: usize, sequences: usize)
         table.checked_mul(sequences).context("Step-5 page tables overflow")?,
         step.checked_mul(4).context("Step-5 graph requests overflow")?.max(256),
         table.checked_mul(sequences).context("Step-5 graph ring tables overflow")?,
-        table.checked_mul(sequences).context("Step-5 graph page tables overflow")?];
+        table.checked_mul(sequences).context("Step-5 graph page tables overflow")?,
+        STAGING_LIVE_HEADER_BYTES];
     if layers > 0 { sizes.extend([metadata, metadata, scratch, 4096]); }
     let raw = rows.checked_mul(256 * 2).context("Step-5 raw staging overflow")?;
     for _ in 0..layers { sizes.extend([raw, raw]); }
