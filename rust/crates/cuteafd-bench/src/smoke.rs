@@ -1273,6 +1273,17 @@ fn check_sweep_window(entry: &Entry) -> Result<()> {
     if policy.level_repeats > 1 && entry.levels.is_none() {
         bail!("{}: sweep_window.level_repeats > 1 needs levels", entry.name);
     }
+    if entry.set.get("API_KEY_FILE").is_some_and(|v| v.trim().is_empty()) {
+        if let Some(reason) = policy.cold_auth_reason(entry.post_load_repeat == Some(true)) {
+            bail!(
+                "{}: sweep_window ({reason}) can send {}: 1, which requires an authorised server; \
+                remove the empty API_KEY_FILE override (smoke assigns an API key automatically) \
+                or use dirty_retries=0 (and level_repeats=1 for post_load_repeat)",
+                entry.name,
+                crate::client::COLD_HEADER,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2237,6 +2248,53 @@ mod tests {
         let prefill_ok = crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 1, ..Default::default() };
         check_sweep_window(&Entry { name: "p".into(), prefill_lengths: Some(vec![8192]),
             sweep_window: Some(prefill_ok), ..Entry::default() }).unwrap();
+        // Clearing API_KEY_FILE fails fast when sweep_window can send COLD_HEADER,
+        // while keeping keyless configs without COLD_HEADER valid.
+        let keyless_set: BTreeMap<String, String> = [("API_KEY_FILE".into(), " ".into())].into();
+        let err = check_sweep_window(&Entry {
+            name: "keyless-retry".into(),
+            levels: Some(vec![1]),
+            set: keyless_set.clone(),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 1, level_repeats: 1, ..Default::default() }),
+            ..Entry::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("API_KEY_FILE") && err.contains(crate::client::COLD_HEADER) && err.contains("dirty_retries=1"), "{err}");
+        let err = check_sweep_window(&Entry {
+            name: "keyless-repeat".into(),
+            levels: Some(vec![1]),
+            post_load_c1: Some(true),
+            post_load_repeat: Some(true),
+            set: keyless_set.clone(),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 0, level_repeats: 2, ..Default::default() }),
+            ..Entry::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("API_KEY_FILE") && err.contains(crate::client::COLD_HEADER)
+            && err.contains("post_load_repeat with level_repeats=2"), "{err}");
+        check_sweep_window(&Entry {
+            name: "keyless-levels-k3".into(),
+            levels: Some(vec![1, 4]),
+            set: keyless_set.clone(),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 0, level_repeats: 3, ..Default::default() }),
+            ..Entry::default()
+        }).unwrap();
+        check_sweep_window(&Entry {
+            name: "keyless-post-load-repeat-k1".into(),
+            levels: Some(vec![1]),
+            post_load_c1: Some(true),
+            post_load_repeat: Some(true),
+            set: keyless_set,
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 0, level_repeats: 1, ..Default::default() }),
+            ..Entry::default()
+        }).unwrap();
+        check_sweep_window(&Entry {
+            name: "keyed-post-load-repeat-k2".into(),
+            levels: Some(vec![1]),
+            post_load_c1: Some(true),
+            post_load_repeat: Some(true),
+            set: [("API_KEY_FILE".into(), "/operator/key".into())].into(),
+            sweep_window: Some(crate::sweep::WindowPolicy { dirty_retries: 2, level_repeats: 2, ..Default::default() }),
+            ..Entry::default()
+        }).unwrap();
     }
 
     #[test]

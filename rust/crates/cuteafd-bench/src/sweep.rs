@@ -80,6 +80,25 @@ impl WindowPolicy {
             "level_repeats must be 1..={MAX_LEVEL_REPEATS}, got {}", self.level_repeats);
         Ok(())
     }
+
+    /// Whether this policy combined with `post_load_repeat` can send cold streaming
+    /// requests carrying [`crate::client::COLD_HEADER`] (`x-cuteafd-bench-cold: 1`),
+    /// which the server only honours on authorised requests (never on a keyless server).
+    pub fn requires_cold_auth(&self, post_load_repeat: bool) -> bool {
+        self.dirty_retries > 0 || (post_load_repeat && self.level_repeats > 1)
+    }
+
+    /// Describes why [`Self::requires_cold_auth`] is true, for actionable fail-closed errors.
+    pub(crate) fn cold_auth_reason(&self, post_load_repeat: bool) -> Option<String> {
+        let mut triggers = Vec::new();
+        if self.dirty_retries > 0 {
+            triggers.push(format!("dirty_retries={}", self.dirty_retries));
+        }
+        if post_load_repeat && self.level_repeats > 1 {
+            triggers.push(format!("post_load_repeat with level_repeats={}", self.level_repeats));
+        }
+        (!triggers.is_empty()).then(|| triggers.join(" and "))
+    }
 }
 
 /// One raw reading of `/proc/pressure/cpu` (`some` line).
@@ -1035,8 +1054,9 @@ fn measure_with_policy(
             // (same `/v1/chat/completions` streaming path, with `COLD_HEADER`) so attempt > 0
             // never reuses attempt 0's cached KV prefix at any concurrency. Attempt 0 stays on
             // plain `wave` (including `c1_context`, whose fresh prompts are still checked by
-            // `uncached`) so keyless servers remain compatible when `dirty_retries == 0` or
-            // attempt 0 is clean.
+            // `uncached`) so keyless servers remain compatible whenever `dirty_retries == 0`
+            // (and `level_repeats == 1` for `post_load_repeat`); `run_configured` fails closed
+            // up front without an API key whenever a configuration can send `COLD_HEADER`.
             let cold = attempt > 0 || (repeat.is_some() && repeat_idx > 0);
             let timed_results = batch(&timed_prompts, cold);
             let wall_s = wall_start.elapsed().as_secs_f64();
@@ -1389,6 +1409,16 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     check_scope(pass, levels)?;
     if post_load_repeat && !(post_load_c1 && levels.contains(&1)) {
         bail!("post_load_repeat needs post_load_c1 and a levels list that includes 1 (it replays the levels C1)");
+    }
+    if api_key.is_none() {
+        if let Some(reason) = policy.cold_auth_reason(post_load_repeat) {
+            bail!(
+                "sweep configuration ({reason}) can send {}: 1, which the server only honours on authorised requests; \
+                pass --api-key (or set API_KEY_FILE / CUTEAFD_API_KEY) against a server configured with an API key, \
+                or use dirty_retries=0 (and level_repeats=1 for post_load_repeat) on a keyless server",
+                crate::client::COLD_HEADER,
+            );
+        }
     }
     let key = api_key.map(cuteafd_api::openai::auth::ApiKey::new).transpose().map_err(anyhow::Error::msg)?;
     let mut client = Client::new(url, None, Arc::new(AtomicBool::new(false))).with_api_key(key).with_fabric(fabric);
@@ -2513,6 +2543,7 @@ mod tests {
     struct RecordedChat {
         prompt: String,
         cold_header: bool,
+        auth_header: Option<String>,
         cached_tokens: u64,
     }
 
@@ -2521,10 +2552,27 @@ mod tests {
         Honour,
         Ignore,
         Reject403,
+        /// Mirrors real `http::lockout`: honours `COLD_HEADER: 1` iff `Authorization: Bearer <key>`
+        /// matches, otherwise returns HTTP 403.
+        RequireAuth(&'static str),
     }
 
     fn spawn_prefix_caching_sweep_server(
         cold_mode: ColdHeaderMode,
+        stats_captures: Vec<u64>,
+        chat_delay_ms: u64,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        Arc<std::sync::Mutex<Vec<RecordedChat>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        spawn_prefix_caching_sweep_server_opts(cold_mode, true, stats_captures, chat_delay_ms)
+    }
+
+    fn spawn_prefix_caching_sweep_server_opts(
+        cold_mode: ColdHeaderMode,
+        prefix_cache: bool,
         stats_captures: Vec<u64>,
         chat_delay_ms: u64,
     ) -> (
@@ -2571,6 +2619,7 @@ mod tests {
                     let path = line.split_whitespace().nth(1).unwrap().to_string();
                     let mut length = 0usize;
                     let mut cold_header = false;
+                    let mut auth_header = None;
                     loop {
                         line.clear();
                         reader.read_line(&mut line).unwrap();
@@ -2582,12 +2631,44 @@ mod tests {
                         if lower.trim_end() == format!("{}: 1", crate::client::COLD_HEADER) {
                             cold_header = true;
                         }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(value.trim().to_string());
+                            }
+                        }
                     }
                     let mut bytes = vec![0; length];
                     reader.read_exact(&mut bytes).unwrap();
                     let (status, kind, reply) = match path.as_str() {
+                        "/v1/models" => (
+                            "200 OK",
+                            "application/json",
+                            json!({"data": [{"id": "mock-model", "max_context_tokens": 8192}]}).to_string(),
+                        ),
+                        "/v1/bench/prelude" => (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "schema": crate::prelude::SCHEMA,
+                                "complete": true,
+                                "server_instance": "mock-instance",
+                                "requests": vec![json!({}); crate::prelude::ROUNDS * 3],
+                            }).to_string(),
+                        ),
+                        "/v1/bench/status" => (
+                            "200 OK",
+                            "application/json",
+                            json!({"server_instance": "mock-instance"}).to_string(),
+                        ),
                         "/v1/chat/completions" => {
-                            if cold_mode == ColdHeaderMode::Reject403 && cold_header {
+                            let reject = cold_header && match cold_mode {
+                                ColdHeaderMode::Reject403 => true,
+                                ColdHeaderMode::RequireAuth(expected) => {
+                                    auth_header.as_deref() != Some(format!("Bearer {expected}").as_str())
+                                }
+                                ColdHeaderMode::Honour | ColdHeaderMode::Ignore => false,
+                            };
+                            if reject {
                                 let reply = json!({"error":{"message":"benchmark control requires authorisation"}}).to_string();
                                 write!(socket, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                                     reply.len()).unwrap();
@@ -2595,10 +2676,10 @@ mod tests {
                             }
                             let body: Value = serde_json::from_slice(&bytes).unwrap();
                             let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
-                            let bypass = cold_mode == ColdHeaderMode::Honour && cold_header;
+                            let bypass = cold_header && matches!(cold_mode, ColdHeaderMode::Honour | ColdHeaderMode::RequireAuth(_));
                             let cached_tokens = {
                                 let mut cached = cache.lock().unwrap();
-                                if bypass {
+                                if !prefix_cache || bypass {
                                     0
                                 } else if cached.contains(&prompt) {
                                     72
@@ -2607,7 +2688,7 @@ mod tests {
                                     0
                                 }
                             };
-                            seen.lock().unwrap().push(RecordedChat { prompt, cold_header, cached_tokens });
+                            seen.lock().unwrap().push(RecordedChat { prompt, cold_header, auth_header, cached_tokens });
                             let first = json!({"choices":[{"delta":{"content":"hello "}}]});
                             let second = json!({"choices":[{"delta":{"content":"world"}, "finish_reason":"stop"}],
                                 "usage":{"prompt_tokens":72, "completion_tokens":11,
@@ -2701,7 +2782,9 @@ mod tests {
             assert!(!pt.contaminated);
         }
 
-        // 2. Keyless server + dirty_retries=2 with clean attempt 0: still omits COLD_HEADER and succeeds.
+        // 2. Even when dirty_retries=2 is passed to `measure_with_policy`, a clean attempt 0
+        //    of c1_context still omits COLD_HEADER (only retries send it; `run_configured`
+        //    enforces an API key up front whenever dirty_retries > 0).
         {
             let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 5);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
@@ -2838,6 +2921,190 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             server.join().unwrap();
             assert!(err.contains("dirty retry attempt 1 reported 72 cached tokens"), "{phase} C{c}: {err}");
+        }
+    }
+
+    #[test]
+    fn cold_auth_fails_closed_before_any_http_request_when_api_key_missing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Counting TCP listener: any attempted HTTP connection increments `hits`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (stop, counter) = (done.clone(), hits.clone());
+        let acceptor = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((_socket, _)) => { counter.fetch_add(1, Ordering::SeqCst); }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+
+        let retry_policy = WindowPolicy { dirty_retries: 1, level_repeats: 1, ..WindowPolicy::default() };
+        let err = run_concurrency_windowed_with_policy(
+            &url, None, 1, &[1], false, false, &[], &PrefillOptions::default(), false, 8,
+            None, &Default::default(), &retry_policy,
+        ).unwrap_err().to_string();
+        assert!(err.contains("--api-key") && err.contains(crate::client::COLD_HEADER) && err.contains("dirty_retries=1"), "{err}");
+
+        let prefill_retry_policy = WindowPolicy { dirty_retries: 2, level_repeats: 1, ..WindowPolicy::default() };
+        let err = run_concurrency_windowed_with_policy(
+            &url, None, 1, &[], false, false, &[512], &PrefillOptions::default(), false, 8,
+            None, &Default::default(), &prefill_retry_policy,
+        ).unwrap_err().to_string();
+        assert!(err.contains("--api-key") && err.contains(crate::client::COLD_HEADER) && err.contains("dirty_retries=2"), "{err}");
+
+        let c1_opts = C1Options { contexts: vec![64], seeds: vec![4242] };
+        let err = run_c1_windowed_with_policy(&url, None, 1, &c1_opts, false, 8, None, &retry_policy)
+            .unwrap_err().to_string();
+        assert!(err.contains("--api-key") && err.contains(crate::client::COLD_HEADER) && err.contains("dirty_retries=1"), "{err}");
+
+        // post_load_repeat + level_repeats > 1 with dirty_retries == 0 still sends COLD_HEADER on repeat_idx > 0.
+        let repeat_policy = WindowPolicy { dirty_retries: 0, level_repeats: 2, ..WindowPolicy::default() };
+        let err = run_concurrency_windowed_with_policy(
+            &url, None, 1, &[1, 4], true, true, &[], &PrefillOptions::default(), false, 8,
+            None, &Default::default(), &repeat_policy,
+        ).unwrap_err().to_string();
+        assert!(err.contains("--api-key") && err.contains(crate::client::COLD_HEADER)
+            && err.contains("post_load_repeat with level_repeats=2"), "{err}");
+
+        // Both triggers present: both are named in the error.
+        let both_policy = WindowPolicy { dirty_retries: 2, level_repeats: 3, ..WindowPolicy::default() };
+        let err = run_concurrency_windowed_with_policy(
+            &url, None, 1, &[1, 4], true, true, &[], &PrefillOptions::default(), false, 8,
+            None, &Default::default(), &both_policy,
+        ).unwrap_err().to_string();
+        assert!(err.contains("--api-key") && err.contains(crate::client::COLD_HEADER)
+            && err.contains("dirty_retries=2") && err.contains("post_load_repeat with level_repeats=3"), "{err}");
+
+        done.store(true, Ordering::Relaxed);
+        acceptor.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "fail-closed auth check must fire before any HTTP request");
+    }
+
+    #[test]
+    fn keyless_sweeps_without_cold_header_succeed_and_authorised_sweeps_send_cold_header() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Keyless c1_context with dirty_retries == 0 succeeds against a server rejecting COLD_HEADER with 403.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 2);
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 0, level_repeats: 1 };
+            let c1 = C1Options { contexts: vec![64], seeds: vec![4242] };
+            let sweep = run_c1_windowed_with_policy(&format!("http://{addr}"), None, 1, &c1, false, 8, None, &policy).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 1);
+            assert_eq!(sweep.points[0].phase, "c1_context");
+            let seen = log.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen.iter().all(|r| !r.cold_header && r.auth_header.is_none() && r.cached_tokens == 0), "{seen:?}");
+        }
+
+        // 2. Keyless levels + post_load (post_load_repeat == false) with level_repeats == 3 and dirty_retries == 0
+        //    succeeds without ever sending COLD_HEADER.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0], 2);
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 0, level_repeats: 3 };
+            let sweep = run_concurrency_windowed_with_policy(
+                &format!("http://{addr}"), None, 1, &[1, 2], true, false, &[], &PrefillOptions::default(),
+                false, 8, None, &Default::default(), &policy,
+            ).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 3);
+            assert!(sweep.points.iter().all(|p| p.windows.len() == 3 && !p.contaminated));
+            let seen = log.lock().unwrap();
+            assert!(seen.iter().all(|r| !r.cold_header && r.auth_header.is_none()), "{seen:?}");
+        }
+
+        // 3. Keyless post_load_repeat with level_repeats == 1 and dirty_retries == 0 succeeds
+        //    on a keyless PREFIX_CACHE_ENTRIES=0 server without sending COLD_HEADER.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server_opts(ColdHeaderMode::Reject403, false, vec![0], 2);
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 0, level_repeats: 1 };
+            let sweep = run_concurrency_windowed_with_policy(
+                &format!("http://{addr}"), None, 1, &[1], true, true, &[], &PrefillOptions::default(),
+                false, 8, None, &Default::default(), &policy,
+            ).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 2);
+            assert_eq!(sweep.points[1].phase, "post_load_repeat");
+            let seen = log.lock().unwrap();
+            assert_eq!(seen.len(), 4, "levels(warm+timed) + post_load_repeat(warm+timed)");
+            assert!(seen.iter().all(|r| !r.cold_header && r.auth_header.is_none()), "{seen:?}");
+        }
+
+        // 4. Authorised post_load_repeat with level_repeats == 2 sends COLD_HEADER + Bearer key on repeat 1.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server_opts(
+                ColdHeaderMode::RequireAuth("test-key"), false, vec![0], 2,
+            );
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 0, level_repeats: 2 };
+            let sweep = run_concurrency_windowed_with_policy(
+                &format!("http://{addr}"), Some("test-key"), 1, &[1], true, true, &[], &PrefillOptions::default(),
+                false, 8, None, &Default::default(), &policy,
+            ).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 2);
+            assert_eq!(sweep.points[1].phase, "post_load_repeat");
+            assert_eq!(sweep.points[1].windows.len(), 2);
+            let seen = log.lock().unwrap();
+            // levels: warm + r0 + r1 (3); post_load_repeat: warm + r0 + r1(cold) (3)
+            assert_eq!(seen.len(), 6);
+            assert!(seen[..5].iter().all(|r| !r.cold_header), "{seen:?}");
+            assert!(seen[5].cold_header && seen[5].auth_header.as_deref() == Some("Bearer test-key"), "{seen:?}");
+        }
+
+        // 5. Authorised dirty_retries > 0 on levels and c1_context sends COLD_HEADER + Bearer key on retries.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(
+                ColdHeaderMode::RequireAuth("test-key"), vec![0, 25, 25, 25], 2,
+            );
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+            let sweep = run_concurrency_windowed_with_policy(
+                &format!("http://{addr}"), Some("test-key"), 1, &[2], false, false, &[], &PrefillOptions::default(),
+                false, 8, None, &Default::default(), &policy,
+            ).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 1);
+            assert_eq!(sweep.points[0].selected_attempt, Some(1));
+            assert!(!sweep.points[0].contaminated);
+            let seen = log.lock().unwrap();
+            assert_eq!(seen.len(), 6, "C2: 2 warm + 2 attempt0 + 2 cold retry");
+            assert!(seen[..4].iter().all(|r| !r.cold_header), "{seen:?}");
+            assert!(seen[4..6].iter().all(|r| r.cold_header && r.auth_header.as_deref() == Some("Bearer test-key")
+                && r.cached_tokens == 0), "{seen:?}");
+        }
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(
+                ColdHeaderMode::RequireAuth("test-key"), vec![0, 25, 25, 25], 2,
+            );
+            let policy = WindowPolicy { cpu_psi_max_pct: None, captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+            let c1 = C1Options { contexts: vec![64], seeds: vec![4242] };
+            let sweep = run_c1_windowed_with_policy(
+                &format!("http://{addr}"), Some("test-key"), 1, &c1, false, 8, None, &policy,
+            ).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert_eq!(sweep.points.len(), 1);
+            assert_eq!(sweep.points[0].selected_attempt, Some(1));
+            assert!(!sweep.points[0].contaminated);
+            let seen = log.lock().unwrap();
+            assert_eq!(seen.len(), 3, "c1_context: 1 warm + 1 attempt0 + 1 cold retry");
+            assert!(!seen[0].cold_header && !seen[1].cold_header, "{seen:?}");
+            assert!(seen[2].cold_header && seen[2].auth_header.as_deref() == Some("Bearer test-key")
+                && seen[2].cached_tokens == 0, "{seen:?}");
         }
     }
 }

@@ -198,7 +198,11 @@ and arms for cleanup. Source worktrees are retained for inspection.
   every concurrency so retries stay cold and like-for-like, failing closed if a
   server reports `cached_tokens > 0` on a retry, while preserving `prompt_sha256`,
   `output_sha256`, and matched A/B `CUTEAFD_BENCH_NONCE_SEED` prompt-token hash
-  verification across arms even when only one arm retried). If all `1 + N`
+  verification across arms even when only one arm retried). Because
+  `x-cuteafd-bench-cold: 1` is only honoured on authorised requests, sweeps with
+  `dirty_retries > 0` or `post_load_repeat` with `level_repeats > 1` fail fast
+  up front when no API key is configured (`wip-cards.py` and `cuteafd bench smoke`
+  automatically provision an `API_KEY_FILE` unless explicitly cleared). If all `1 + N`
   attempts remain dirty, the
   least-contaminated attempt is retained and marked `contaminated: true` with
   every raw attempt preserved in `sweep.json` and `summary.json`. Optional
