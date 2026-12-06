@@ -22,7 +22,7 @@ struct Bindings<'e, 'a, 't, 'l, 'c> {
     unit: Option<&'e crate::shared::prefill_pipeline::Unit>,
     engine: &'e GlmEngine<'a>,
     work: [&'e Workspace<'a>; 2],
-    tables: &'e [StepTables; 2],
+    tables: &'e RankedTables<'e>,
     lane: usize,
     transport: Transport<'t, 'l>,
     owners: Vec<Vec<u8>>,
@@ -132,7 +132,7 @@ impl<'a> GlmEngine<'a> {
     }
 
     pub(super) fn layer_step(&self, scope: &SubmissionScope<'_>, w: &Workspace<'a>, w1: &Workspace<'a>,
-        tables: &[StepTables; 2], rows: usize, wanted: usize,
+        tables: &RankedTables<'_>, rows: usize, wanted: usize,
         experts: &mut Option<(&mut SparkLink<'_>, &tokio::runtime::Runtime)>,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>) -> Result<Option<DeviceLogits>> {
         let owners = self.loaded_attention_owners();
@@ -190,7 +190,7 @@ impl<'a> GlmEngine<'a> {
         Ok(execution.plan.hops().len())
     }
 
-    fn unit_binding<'s, 't, 'l>(&'s self, work: [&'s Workspace<'a>; 2], tables: &'s [StepTables; 2],
+    fn unit_binding<'s, 't, 'l>(&'s self, work: [&'s Workspace<'a>; 2], tables: &'s RankedTables<'s>,
         unit: &'s crate::shared::prefill_pipeline::Unit, total: usize, transport: Transport<'t, 'l>)
         -> Bindings<'s, 'a, 't, 'l, 's> {
         let window = total.saturating_sub(crate::shared::speculation::dflash::TAP_ROWS);
@@ -201,7 +201,7 @@ impl<'a> GlmEngine<'a> {
             pending_adopt: [None; 2], pending_join: [None; 2], eager_tp2_layer: false }
     }
 
-    pub(super) fn owned_unit_attention(&self, work: [&Workspace<'a>; 2], tables: &[StepTables; 2],
+    pub(super) fn owned_unit_attention(&self, work: [&Workspace<'a>; 2], tables: &RankedTables<'_>,
         unit: &crate::shared::prefill_pipeline::Unit, layer: usize, total: usize, consumed: &mut [usize]) -> Result<()> {
         let execution = self.layer_execution.as_ref().context("GLM layer execution")?;
         let exchange = UnitExchange { engine: self, execution };
@@ -209,19 +209,19 @@ impl<'a> GlmEngine<'a> {
         unit_attention(&exchange, &execution.plan, unit, layer, &mut binding, consumed)
     }
 
-    pub(super) fn owned_unit_begin(&self, work: [&Workspace<'a>; 2], tables: &[StepTables; 2],
+    pub(super) fn owned_unit_begin(&self, work: [&Workspace<'a>; 2], tables: &RankedTables<'_>,
         unit: &crate::shared::prefill_pipeline::Unit, layer: usize, total: usize,
         waves: &mut crate::shared::spark_waves::Waves<'_>) -> Result<Ticket> {
         self.unit_binding(work, tables, unit, total, Transport::Continuous(waves)).begin_ffn(layer, None)
     }
 
-    pub(super) fn owned_unit_finish(&self, work: [&Workspace<'a>; 2], tables: &[StepTables; 2],
+    pub(super) fn owned_unit_finish(&self, work: [&Workspace<'a>; 2], tables: &RankedTables<'_>,
         unit: &crate::shared::prefill_pipeline::Unit, layer: usize, total: usize,
         waves: &mut crate::shared::spark_waves::Waves<'_>, ticket: Ticket) -> Result<()> {
         self.unit_binding(work, tables, unit, total, Transport::Continuous(waves)).finish_ffn(layer, ticket)
     }
 
-    pub(super) fn owned_unit_exit(&self, work: [&Workspace<'a>; 2], tables: &[StepTables; 2],
+    pub(super) fn owned_unit_exit(&self, work: [&Workspace<'a>; 2], tables: &RankedTables<'_>,
         unit: &crate::shared::prefill_pipeline::Unit, total: usize, consumed: &mut [usize]) -> Result<()> {
         let execution = self.layer_execution.as_ref().context("GLM layer execution")?;
         let exchange = UnitExchange { engine: self, execution };
