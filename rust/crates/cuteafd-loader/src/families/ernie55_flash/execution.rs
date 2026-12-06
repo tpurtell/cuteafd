@@ -678,9 +678,10 @@ fn ordered_h2d_pinned_inventory_uses_only_reserved_destinations() -> Result<()> 
             let state_slots = 64;
             let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots, state_slots, false);
             let token_bytes = rows as u64 * 4;
-            // Three scalar row fields, 5 compressor words, 1 SWA slot,
+            // One 16-byte decode header per rank section (not per ordinary slot),
+            // three scalar row fields, 5 compressor words, 1 SWA slot,
             // 128 SWA read slots and one fixed covering page table.
-            let section_bytes = rows as u64 * (3 + 5 + 1 + 128) * 4
+            let section_bytes = 16 + rows as u64 * (3 + 5 + 1 + 128) * 4
                 + rows.min(state_slots) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
             assert_eq!(bytes(1)?, section_bytes + token_bytes);
             assert_eq!(bytes(2)?, section_bytes + 2 * token_bytes);

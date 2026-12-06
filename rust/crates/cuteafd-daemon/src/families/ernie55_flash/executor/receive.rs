@@ -573,15 +573,18 @@ mod tests {
         Ok(())
     }
 
-    /// Spans of every `graphs.run(` call in `body`, to the matching paren.
+    /// Spans of each direct graph launch or target section wrapper in `body`.
+    /// The wrapper may run exact-row eager or graph-captured work; neither may
+    /// touch the transport ledger inside the passed closure.
     fn captured(body: &str) -> Vec<&str> {
-        body.match_indices("graphs.run(").map(|(at, needle)| {
+        ["graphs.run(", "run_target_section("].into_iter()
+            .flat_map(|kind| body.match_indices(kind)).map(|(at, needle)| {
             let mut depth = 0usize;
             let open = at + needle.len() - 1;
             let close = body[open..].char_indices().find_map(|(i, c)| {
                 match c { '(' => depth += 1, ')' => { depth -= 1; if depth == 0 { return Some(open + i); } } _ => {} }
                 None
-            }).expect("balanced graphs.run call");
+            }).expect("balanced graph section call");
             &body[at..=close]
         }).collect()
     }
@@ -595,14 +598,14 @@ mod tests {
         let executor = include_str!("../executor.rs");
         let graphed = body(executor, "unsafe fn execute_resident_graphed(");
         in_order(graphed, &["self.enter(receive::Shape::BEGIN)?",
-            "self.begin_resident_tokens(unit_slot, &step.tokens, receive::BEGIN_SLOT)?",
+            "self.begin_resident_tokens(unit_slot, &step.tokens[..self.ranks[0].eager_rows(actual_rows, bucket_rows)], receive::BEGIN_SLOT)?",
             "for layer in 0..cfg.layers {", "self.enter(match cfg.mla_owner(layer, 2) {",
             "Some(owner) => receive::Shape::mla(owner)?", "None => receive::Shape::HCA",
             // MLA: the owner pushes its delta on OUTPUT; the non-owner waits
             // and its captured post reads the plane; then the routed FFN.
             "if let Some(owner) = cfg.mla_owner(layer, 2) {", "let slot = receive::ATTENTION_SLOTS[1];",
             "self.exchange.push(owner, slot,", "self.exchange.wait(other, slot)?", "self.exchange.recv(other, slot)?",
-            "Section::HcaPostAndRoute", "attn.post_pre(layer, true, bucket_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
+            "Section::HcaPostAndRoute", "attn.post_pre(layer, true, section_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
             "self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[0],", "self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1],",
             // HCA: VHA meet, captured finish, output meet, then the FFN.
             "} else {", "self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[0],", "Section::HcaFinish",
