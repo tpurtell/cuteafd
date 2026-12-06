@@ -9,10 +9,39 @@ use thiserror::Error;
 pub const MLA_RECORD_BYTES: usize = 1152;
 pub const MLA_PAGE_ROWS: usize = 64;
 const STOCK_QKV: &[&str] = &["x", "w_qkv_a", "qkv"];
+const STOCK_QKV_LIVE: &[&str] = &["x", "w_qkv_a", "qkv", "live_rows_ptr"];
 const PACKED_RANK: &[&str] = &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"];
+const PACKED_RANK_LIVE: &[&str] = &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache", "live_rows_ptr"];
 const STOCK_QUERY: &[&str] = &["q_resid", "w_q_b", "w_uk", "query", "scratch"];
+const STOCK_QUERY_LIVE: &[&str] = &["q_resid", "w_q_b", "w_uk", "query", "scratch", "live_rows_ptr"];
 const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"];
+const ATTENTION_LIVE: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch", "live_rows_ptr"];
 const OUTPUT: &[&str] = &["attn", "x", "w_uv", "w_g", "w_o", "out", "scratch"];
+const OUTPUT_LIVE: &[&str] = &["attn", "x", "w_uv", "w_g", "w_o", "out", "scratch", "live_rows_ptr"];
+const PARTIAL: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch", "active_splits"];
+const PARTIAL_LIVE: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch", "active_splits", "live_rows_ptr"];
+const RESIDUAL: &[&str] = &["arena", "delta", "score_weight", "norm_weight", "out"];
+const RESIDUAL_LIVE: &[&str] = &["arena", "delta", "score_weight", "norm_weight", "out", "live_rows_ptr"];
+const SITU: &[&str] = &["gate_up", "out"];
+const SITU_LIVE: &[&str] = &["gate_up", "out", "live_rows_ptr"];
+const PROJECTION: &[&str] = &["x", "w", "out"];
+const PROJECTION_LIVE: &[&str] = &["x", "w", "out", "live_rows_ptr"];
+const RMSNORM: &[&str] = &["x", "weight", "out"];
+const RMSNORM_LIVE: &[&str] = &["x", "weight", "out", "live_rows_ptr"];
+
+fn check_live_rows_ptr(ptr: *const u32) -> Result<*mut c_void> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
+        return Err(KimiMlaError::Invalid("unaligned or null live_rows_ptr"));
+    }
+    Ok(ptr.cast_mut().cast())
+}
+
+fn check_live_rows_ptr_w8(ptr: *const u32) -> W8Result<*mut c_void> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
+        return Err(KimiW8Error::Invalid("unaligned or null live_rows_ptr"));
+    }
+    Ok(ptr.cast_mut().cast())
+}
 
 #[derive(Debug, Error)]
 pub enum KimiMlaError {
@@ -58,6 +87,8 @@ pub struct KimiMlaBatch {
 /// as format-independent projection programs around a physical-format writer.
 struct StockMlaProducer<'a> {
     qkv: Program<'a>, rank: Program<'a>, query: Program<'a>,
+    qkv_live: Option<Program<'a>>, rank_live: Option<Program<'a>>, query_live: Option<Program<'a>>,
+    live_names: Option<[String; 3]>,
 }
 impl<'a> StockMlaProducer<'a> {
     fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, k31: bool,
@@ -67,10 +98,57 @@ impl<'a> StockMlaProducer<'a> {
             format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix()),
             format!("kimik3_mla_stock_query_h{heads}_m{rows}")];
         let specs = [programs.spec(&names[0])?, programs.spec(&names[1])?, programs.spec(&names[2])?];
-        validate_stock_producer(specs, heads, rows, k31, format)?;
+        validate_stock_producer_with_live(specs, heads, rows, k31, format, false)?;
+        let (qkv_live, rank_live, query_live, live_names) = if rows <= 128 {
+            let live = [format!("{}_live", names[0]), format!("{}_live", names[1]), format!("{}_live", names[2])];
+            let qkv_l = if let Some(spec) = programs.spec_optional(&live[0])? {
+                validate_stock_stage_spec(spec, STOCK_QKV_LIVE, rows, true)?;
+                if !spec.scratch.is_empty() || spec.geometry["hidden"].as_u64() != Some(7168) {
+                    return Err(KimiMlaError::Invalid("stock MLA qkv live geometry/scratch"));
+                }
+                Some(programs.program(&live[0], STOCK_QKV_LIVE)?)
+            } else { None };
+            let rank_l = if let Some(spec) = programs.spec_optional(&live[1])? {
+                validate_stock_stage_spec(spec, PACKED_RANK_LIVE, 4096, true)?;
+                let g = &spec.geometry;
+                if !spec.scratch.is_empty()
+                    || g["norm_eps"].as_f64() != Some(if k31 { 1e-5 } else { 1e-6 })
+                    || g["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
+                    || g["q_lora_rank"].as_u64() != Some(1536) || g["kv_lora_rank"].as_u64() != Some(512)
+                    || g["page_rows"].as_u64() != Some(64) {
+                    return Err(KimiMlaError::Invalid("stock MLA packed rank norm live geometry/scratch"));
+                }
+                Some(programs.program(&live[1], PACKED_RANK_LIVE)?)
+            } else { None };
+            let query_l = if let Some(spec) = programs.spec_optional(&live[2])? {
+                let expected = KimiMlaProjection::scratch_bytes_for(rows, heads)?[0];
+                validate_stock_stage_spec(spec, STOCK_QUERY_LIVE, rows, true)?;
+                let g = &spec.geometry;
+                if spec.scratch.len() != 1 || spec.scratch.get("scratch").copied() != Some(expected as u64)
+                    || g["q_lora_rank"].as_u64() != Some(1536) || g["heads"].as_u64() != Some(heads as u64)
+                    || g["query_dim"].as_u64() != Some(576) {
+                    return Err(KimiMlaError::Invalid("stock MLA query live geometry/scratch"));
+                }
+                Some(programs.program(&live[2], STOCK_QUERY_LIVE)?)
+            } else { None };
+            (qkv_l, rank_l, query_l, Some(live))
+        } else { (None, None, None, None) };
         Ok(Self { qkv: programs.program(&names[0], STOCK_QKV)?,
             rank: programs.program(&names[1], PACKED_RANK)?,
-            query: programs.program(&names[2], STOCK_QUERY)? })
+            query: programs.program(&names[2], STOCK_QUERY)?,
+            qkv_live, rank_live, query_live, live_names })
+    }
+
+    fn has_live(&self) -> bool {
+        self.qkv_live.is_some() && self.rank_live.is_some() && self.query_live.is_some()
+    }
+
+    fn missing_live(&self, out: &mut Vec<String>) {
+        if let Some(names) = &self.live_names {
+            if self.qkv_live.is_none() { out.push(names[0].clone()); }
+            if self.rank_live.is_none() { out.push(names[1].clone()); }
+            if self.query_live.is_none() { out.push(names[2].clone()); }
+        }
     }
 
     /// SAFETY: caller validated all extents, device, aliases and the original
@@ -88,19 +166,54 @@ impl<'a> StockMlaProducer<'a> {
         }
         Ok(())
     }
+
+    /// SAFETY: as [`Self::launch`], plus `live_rows_ptr` (when non-null) points to a live
+    /// 4-byte aligned device `u32` live row count.
+    unsafe fn launch_live(&self, w: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return unsafe { self.launch(w, b, stream) }; }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let (Some(qkv), Some(rank), Some(query)) = (&self.qkv_live, &self.rank_live, &self.query_live) else {
+            return Err(KimiMlaError::Invalid("stock MLA producer *_live program missing"));
+        };
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated live twins, aligned live_rows_ptr and phase operands.
+        unsafe {
+            qkv.launch(&[b.x.ptr, w.qkv_a.ptr, b.producer_scratch.ptr, live_ptr], &scalars, stream)?;
+            rank.launch(&[b.producer_scratch.ptr, w.q_a_norm.ptr, w.kv_a_norm.ptr,
+                b.slots.ptr, b.q_resid.ptr, b.cache.ptr, live_ptr], &scalars, stream)?;
+            query.launch(&[b.q_resid.ptr, w.q_b.ptr, w.uk.ptr, b.query.ptr,
+                b.producer_scratch.ptr, live_ptr], &scalars, stream)?;
+        }
+        Ok(())
+    }
 }
 
+fn validate_stock_stage_spec(spec: &ProgramSpec, pointers: &[&str], capacity: usize, live: bool) -> Result<()> {
+    let g = &spec.geometry;
+    if spec.capacity_rows as usize != capacity || g["max_rows"].as_u64() != Some(capacity as u64)
+        || spec.scalar_kinds != b"i" || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || g["qkv_width"].as_u64() != Some(2112)
+        || (live && g["live_rows"].as_bool() != Some(true)) {
+        return Err(KimiMlaError::Invalid("stock MLA producer stage ABI/geometry"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn validate_stock_producer(specs: [&ProgramSpec; 3], heads: usize, rows: usize, k31: bool,
     format: MlaKvLayout) -> Result<()> {
+    validate_stock_producer_with_live(specs, heads, rows, k31, format, false)
+}
+
+fn validate_stock_producer_with_live(specs: [&ProgramSpec; 3], heads: usize, rows: usize, k31: bool,
+    format: MlaKvLayout, live: bool) -> Result<()> {
     let expected = KimiMlaProjection::scratch_bytes_for(rows, heads)?[0];
-    for (i, (spec, pointers)) in specs.iter().zip([STOCK_QKV, PACKED_RANK, STOCK_QUERY]).enumerate() {
+    let pointers = if live { [STOCK_QKV_LIVE, PACKED_RANK_LIVE, STOCK_QUERY_LIVE] }
+        else { [STOCK_QKV, PACKED_RANK, STOCK_QUERY] };
+    for (i, (spec, pointers)) in specs.iter().zip(pointers).enumerate() {
         let capacity = if i == 1 { 4096 } else { rows };
-        let g = &spec.geometry;
-        if spec.capacity_rows as usize != capacity || g["max_rows"].as_u64() != Some(capacity as u64)
-            || spec.scalar_kinds != b"i" || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
-            || g["qkv_width"].as_u64() != Some(2112) {
-            return Err(KimiMlaError::Invalid("stock MLA producer stage ABI/geometry"));
-        }
+        validate_stock_stage_spec(spec, pointers, capacity, live)?;
     }
     let a = &specs[0].geometry; let rank = &specs[1].geometry; let b = &specs[2].geometry;
     if !specs[0].scratch.is_empty() || !specs[1].scratch.is_empty()
@@ -121,6 +234,8 @@ fn validate_stock_producer(specs: [&ProgramSpec; 3], heads: usize, rows: usize, 
 /// With 48 heads output is one TP2 partial; the caller performs the TP meet.
 pub struct KimiMla<'a> {
     producer: StockMlaProducer<'a>, attention: Program<'a>, output: Program<'a>,
+    attention_live: Option<Program<'a>>, output_live: Option<Program<'a>>,
+    live_names: Option<[String; 2]>,
     heads: usize, rows: usize, context: usize, splits: usize,
     scratch: [usize; 3],
     cache_format: MlaKvLayout,
@@ -134,16 +249,57 @@ impl<'a> KimiMla<'a> {
         let suffix = if heads == 48 { "" } else { "_h96" };
         let cache = cache_format.program_suffix();
         let producer = StockMlaProducer::load(programs, heads, rows, false, cache_format)?;
-        let attention = programs.program(&format!("kimik3_dense_mla_{}{suffix}{cache}_m{rows}", mode.name()), ATTENTION)?;
-        let output = programs.program(&format!("kimik3_mla_output{suffix}_m{rows}"), OUTPUT)?;
+        let attention_name = format!("kimik3_dense_mla_{}{suffix}{cache}_m{rows}", mode.name());
+        let output_name = format!("kimik3_mla_output{suffix}_m{rows}");
+        let attention = programs.program(&attention_name, ATTENTION)?;
+        let output = programs.program(&output_name, OUTPUT)?;
         let (context, splits, scratch) = validate_manifest(
             [attention.spec(), output.spec()], heads, rows, mode, cache_format)?;
-        Ok(Self { producer, attention, output, heads, rows, context, splits, scratch, cache_format })
+        let (attention_live, output_live, live_names) = if mode != KimiMlaMode::Extend && rows <= 128 {
+            let live = [format!("{attention_name}_live"), format!("{output_name}_live")];
+            let attn_l = if let Some(_spec) = programs.spec_optional(&live[0])? {
+                let p = programs.program(&live[0], ATTENTION_LIVE)?;
+                if p.spec().geometry["live_rows"].as_bool() != Some(true) {
+                    return Err(KimiMlaError::Invalid("dense MLA live geometry"));
+                }
+                let (c, s, sc) = validate_manifest([p.spec(), output.spec()], heads, rows, mode, cache_format)?;
+                if c != context || s != splits || sc != scratch {
+                    return Err(KimiMlaError::Invalid("dense MLA live context/splits/scratch"));
+                }
+                Some(p)
+            } else { None };
+            let out_l = if let Some(_spec) = programs.spec_optional(&live[1])? {
+                let p = programs.program(&live[1], OUTPUT_LIVE)?;
+                if p.spec().geometry["live_rows"].as_bool() != Some(true) {
+                    return Err(KimiMlaError::Invalid("MLA output live geometry"));
+                }
+                let (_, _, sc) = validate_manifest([attention.spec(), p.spec()], heads, rows, mode, cache_format)?;
+                if sc != scratch {
+                    return Err(KimiMlaError::Invalid("MLA output live scratch"));
+                }
+                Some(p)
+            } else { None };
+            (attn_l, out_l, Some(live))
+        } else { (None, None, None) };
+        Ok(Self { producer, attention, output, attention_live, output_live, live_names,
+            heads, rows, context, splits, scratch, cache_format })
     }
 
     pub fn scratch_bytes(&self) -> [usize; 3] { self.scratch }
     pub fn max_context(&self) -> usize { self.context }
     pub fn splits(&self) -> usize { self.splits }
+    pub fn has_live(&self) -> bool {
+        self.producer.has_live() && self.attention_live.is_some() && self.output_live.is_some()
+    }
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        self.producer.missing_live(&mut missing);
+        if let Some(names) = &self.live_names {
+            if self.attention_live.is_none() { missing.push(names[0].clone()); }
+            if self.output_live.is_none() { missing.push(names[1].clone()); }
+        }
+        missing
+    }
 
     /// Shared dense attention after an independently projected producer. The
     /// projected route retains the same cache/query layout and attention math.
@@ -159,6 +315,21 @@ impl<'a> KimiMla<'a> {
         Ok(())
     }
 
+    pub fn attention_live(&self, b: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.attention(b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let attention = self.attention_live.as_ref()
+            .ok_or(KimiMlaError::Invalid("dense MLA *_live program missing"))?;
+        validate_projected_attention(b, self.heads, self.rows, self.context, self.splits, self.scratch[1],
+            self.cache_format.record_bytes())?;
+        // SAFETY: validated live program, aligned live_rows_ptr, and disjoint extents.
+        unsafe { attention.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
+            b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.attention_scratch.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32), Scalar::I32(b.requests as i32), Scalar::I64(b.page_table_width as i64),
+                Scalar::I32(b.active_splits as i32)], stream)?; }
+        Ok(())
+    }
+
     /// Rank-local projection and owner-only cache writes. Slots are local to
     /// this rank's compact cache; -1 suppresses writes owned by the peer.
     pub fn produce(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
@@ -166,6 +337,15 @@ impl<'a> KimiMla<'a> {
         // SAFETY: phase-local extents, devices and writer aliases are checked;
         // caller retains the compact cache, fixed query and exact stream.
         unsafe { self.producer.launch(weights, b, stream)?; }
+        Ok(())
+    }
+
+    pub fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.produce(weights, b, stream); }
+        validate_producer(weights, b, self.heads, self.rows, self.scratch[0], self.cache_format.record_bytes())?;
+        // SAFETY: validated producer extents, aligned live_rows_ptr and live twins.
+        unsafe { self.producer.launch_live(weights, b, live_rows_ptr, stream)?; }
         Ok(())
     }
 
@@ -177,6 +357,20 @@ impl<'a> KimiMla<'a> {
         // launch on the same retained compute stream.
         unsafe { self.output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
             weights.output.ptr, b.output.ptr, b.output_scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.output(weights, b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let output = self.output_live.as_ref()
+            .ok_or(KimiMlaError::Invalid("MLA output *_live program missing"))?;
+        validate_output(weights, b, self.heads, self.rows, self.scratch[2])?;
+        // SAFETY: validated output operands, aligned live_rows_ptr and live twin.
+        unsafe { output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
+            weights.output.ptr, b.output.ptr, b.output_scratch.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32)], stream)?; }
         Ok(())
     }
 
@@ -221,12 +415,61 @@ impl<'a> KimiMla<'a> {
         }
         Ok(())
     }
+
+    pub fn launch_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let (Some(attention), Some(output)) = (&self.attention_live, &self.output_live) else {
+            return Err(KimiMlaError::Invalid("Kimi MLA *_live program missing"));
+        };
+        if !self.producer.has_live() {
+            return Err(KimiMlaError::Invalid("Kimi MLA producer *_live program missing"));
+        }
+        if b.rows == 0 || b.rows > self.rows || b.requests == 0 || b.requests > b.rows
+            || b.page_table_width == 0 || b.page_table_width > self.context.div_ceil(MLA_PAGE_ROWS)
+            || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize
+            || b.active_splits != self.splits {
+            return Err(KimiMlaError::Invalid("batch/context/split geometry"));
+        }
+        let r = b.rows;
+        let h = self.heads;
+        let device = b.x.device_id;
+        let requirements = [
+            (b.x, r * 7168 * 2), (b.slots, r * 8),
+            (b.cache, b.cache_pages * MLA_PAGE_ROWS * self.cache_format.record_bytes()),
+            (b.page_table, b.requests * b.page_table_width * 4),
+            (b.lengths, b.requests * 4), (b.query_offsets, (b.requests + 1) * 4),
+            (b.query, r * h * 576 * 2), (b.q_resid, r * 1536 * 2),
+            (b.attention, r * h * 512 * 2), (b.lse, r * h * 4), (b.output, r * 7168 * 2),
+            (b.producer_scratch, self.scratch[0]), (b.attention_scratch, self.scratch[1]),
+            (b.output_scratch, self.scratch[2]),
+            (weights.qkv_a, 2112 * 7168 * 2), (weights.q_a_norm, 1536 * 2),
+            (weights.kv_a_norm, 512 * 2), (weights.q_b, h * 192 * 1536 * 2),
+            (weights.uk, h * 512 * 128 * 2), (weights.uv, h * 128 * 512 * 2),
+            (weights.gate, h * 128 * 7168 * 2), (weights.output, 7168 * h * 128 * 2),
+        ];
+        validate_buffers(&requirements, device)?;
+        // SAFETY: validated live twins, aligned live_rows_ptr, extents, and stream lifetime.
+        unsafe {
+            self.producer.launch_live(weights, b, live_rows_ptr, stream)?;
+            attention.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
+                b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.attention_scratch.ptr, live_ptr],
+                &[Scalar::I32(r as i32), Scalar::I32(b.requests as i32), Scalar::I64(b.page_table_width as i64),
+                  Scalar::I32(b.active_splits as i32)], stream)?;
+            output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
+                weights.output.ptr, b.output.ptr, b.output_scratch.ptr, live_ptr],
+                &[Scalar::I32(r as i32)], stream)?;
+        }
+        Ok(())
+    }
 }
 
 /// K3.1's native BF16 MLA projection seams, without any dense-attention
 /// program. The shared lane inserts index production and selection between them.
 pub struct KimiMlaProjection<'a> {
     producer: StockMlaProducer<'a>, output: Program<'a>,
+    output_live: Option<Program<'a>>, live_output_name: Option<String>,
     heads: usize, rows: usize, scratch: [usize; 2], cache_format: MlaKvLayout,
 }
 
@@ -235,12 +478,31 @@ impl<'a> KimiMlaProjection<'a> {
         cache_format: MlaKvLayout) -> Result<Self> {
         let suffix = if heads == 48 { "" } else { "_h96" };
         let producer = StockMlaProducer::load(programs, heads, rows, true, cache_format)?;
-        let output = programs.program(&format!("kimik31_mla_output{suffix}_m{rows}"), OUTPUT)?;
-        let scratch = validate_k31_output_manifest(output.spec(), heads, rows)?;
-        Ok(Self { producer, output, heads, rows, scratch, cache_format })
+        let output_name = format!("kimik31_mla_output{suffix}_m{rows}");
+        let output = programs.program(&output_name, OUTPUT)?;
+        let scratch = validate_k31_output_manifest_with_live(output.spec(), heads, rows, false)?;
+        let (output_live, live_output_name) = if rows <= 128 {
+            let live_name = format!("{output_name}_live");
+            let out_l = if let Some(_spec) = programs.spec_optional(&live_name)? {
+                let p = programs.program(&live_name, OUTPUT_LIVE)?;
+                validate_k31_output_manifest_with_live(p.spec(), heads, rows, true)?;
+                Some(p)
+            } else { None };
+            (out_l, Some(live_name))
+        } else { (None, None) };
+        Ok(Self { producer, output, output_live, live_output_name, heads, rows, scratch, cache_format })
     }
 
     pub fn scratch_bytes(&self) -> [usize; 2] { self.scratch }
+    pub fn has_live(&self) -> bool { self.producer.has_live() && self.output_live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        self.producer.missing_live(&mut missing);
+        if let Some(name) = &self.live_output_name {
+            if self.output_live.is_none() { missing.push(name.clone()); }
+        }
+        missing
+    }
 
     pub fn scratch_bytes_for(rows: usize, heads: usize) -> Result<[usize; 2]> {
         if !(1..=4096).contains(&rows) || !matches!(heads, 48 | 96) {
@@ -260,6 +522,16 @@ impl<'a> KimiMlaProjection<'a> {
         Ok(())
     }
 
+    pub fn produce_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.produce(weights, b, stream); }
+        validate_producer(weights, b, self.heads, self.rows,
+            Self::scratch_bytes_for(b.rows, self.heads)?[0], self.cache_format.record_bytes())?;
+        // SAFETY: validated native operands, aligned live_rows_ptr and live twins.
+        unsafe { self.producer.launch_live(weights, b, live_rows_ptr, stream)?; }
+        Ok(())
+    }
+
     pub fn output(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
         validate_output(weights, b, self.heads, self.rows, Self::scratch_bytes_for(b.rows, self.heads)?[1])?;
         // SAFETY: validated output phase; selected attention or peer combination
@@ -268,14 +540,35 @@ impl<'a> KimiMlaProjection<'a> {
             weights.output.ptr, b.output.ptr, b.output_scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
         Ok(())
     }
+
+    pub fn output_live(&self, weights: KimiMlaWeights, b: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.output(weights, b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let output = self.output_live.as_ref()
+            .ok_or(KimiMlaError::Invalid("K3.1 MLA output *_live program missing"))?;
+        validate_output(weights, b, self.heads, self.rows, Self::scratch_bytes_for(b.rows, self.heads)?[1])?;
+        // SAFETY: validated output phase, aligned live_rows_ptr and live twin.
+        unsafe { output.launch(&[b.attention.ptr, b.x.ptr, weights.uv.ptr, weights.gate.ptr,
+            weights.output.ptr, b.output.ptr, b.output_scratch.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32)], stream)?; }
+        Ok(())
+    }
 }
 
+#[cfg(test)]
 fn validate_k31_output_manifest(spec: &ProgramSpec, heads: usize, rows: usize) -> Result<[usize; 2]> {
+    validate_k31_output_manifest_with_live(spec, heads, rows, false)
+}
+
+fn validate_k31_output_manifest_with_live(spec: &ProgramSpec, heads: usize, rows: usize, live: bool) -> Result<[usize; 2]> {
     let scratch = KimiMlaProjection::scratch_bytes_for(rows, heads)?;
     let g = &spec.geometry;
+    let pointers = if live { OUTPUT_LIVE } else { OUTPUT };
     if spec.capacity_rows as usize != rows || spec.scalar_kinds != b"i"
-        || spec.pointers.iter().map(String::as_str).ne(OUTPUT.iter().copied())
+        || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
         || g["norm_eps"].as_f64() != Some(1e-5)
+        || (live && g["live_rows"].as_bool() != Some(true))
         || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
             ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
             .iter().any(|&(key, value)| g[key].as_u64() != Some(value as u64))
@@ -287,6 +580,8 @@ fn validate_k31_output_manifest(spec: &ProgramSpec, heads: usize, rows: usize) -
 
 const INDEX_PRODUCER: &[&str] = &["x", "q_resid", "positions", "index_slots", "cos_sin",
     "w_iq", "w_ik", "k_norm_w", "k_norm_b", "index_cache", "q_fp8", "head_weights", "scratch"];
+const INDEX_PRODUCER_LIVE: &[&str] = &["x", "q_resid", "positions", "index_slots", "cos_sin",
+    "w_iq", "w_ik", "k_norm_w", "k_norm_b", "index_cache", "q_fp8", "head_weights", "scratch", "live_rows_ptr"];
 
 /// Native BF16 index projections. Key/head rows share one packed arena view;
 /// neither projection participates in the selected dense-core conversion.
@@ -305,16 +600,30 @@ pub struct KimiIndexBatch {
 }
 
 pub struct KimiIndexProducer<'a> {
-    program: Program<'a>, rows: usize, scratch: usize,
+    program: Program<'a>, live: Option<Program<'a>>, live_name: Option<String>,
+    rows: usize, scratch: usize,
 }
 impl<'a> KimiIndexProducer<'a> {
     pub fn load(programs: &'a Programs<'a>, rows: usize) -> Result<Self> {
         let name = format!("kimik31_index_producer_m{rows}");
-        let scratch = validate_index_manifest(programs.spec(&name)?, rows)?;
-        Ok(Self { program: programs.program(&name, INDEX_PRODUCER)?, rows, scratch })
+        let scratch = validate_index_manifest_with_live(programs.spec(&name)?, rows, false)?;
+        let (live, live_name) = if rows <= 128 {
+            let live_n = format!("{name}_live");
+            let p = if let Some(spec) = programs.spec_optional(&live_n)? {
+                let s = validate_index_manifest_with_live(spec, rows, true)?;
+                if s != scratch { return Err(KimiMlaError::Invalid("K3.1 index live scratch")); }
+                Some(programs.program(&live_n, INDEX_PRODUCER_LIVE)?)
+            } else { None };
+            (p, Some(live_n))
+        } else { (None, None) };
+        Ok(Self { program: programs.program(&name, INDEX_PRODUCER)?, live, live_name, rows, scratch })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        self.live_name.iter().filter(|_| self.live.is_none()).cloned().collect()
+    }
 
     pub fn scratch_bytes_for(rows: usize) -> Result<usize> {
         if !(1..=4096).contains(&rows) { return Err(KimiMlaError::Invalid("K3.1 index scratch rows")); }
@@ -333,12 +642,33 @@ impl<'a> KimiIndexProducer<'a> {
             &[Scalar::I32(b.rows as i32)], stream)?; }
         Ok(())
     }
+
+    pub fn launch_live(&self, weights: KimiIndexWeights, b: KimiIndexBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiMlaError::Invalid("K3.1 index producer *_live missing"))?;
+        validate_index_batch(weights, b, self.rows, Self::scratch_bytes_for(b.rows)?)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        unsafe { live.launch(&[b.x.ptr, b.q_resid.ptr, b.positions.ptr, b.slots.ptr,
+            b.cos_sin.ptr, weights.query.ptr, weights.key_heads.ptr, weights.norm.ptr,
+            weights.bias.ptr, b.cache.ptr, b.query_fp8.ptr, b.head_weights.ptr, b.scratch.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32)], stream)?; }
+        Ok(())
+    }
 }
 
+#[cfg(test)]
 fn validate_index_manifest(spec: &ProgramSpec, rows: usize) -> Result<usize> {
+    validate_index_manifest_with_live(spec, rows, false)
+}
+
+fn validate_index_manifest_with_live(spec: &ProgramSpec, rows: usize, live: bool) -> Result<usize> {
     let g = &spec.geometry;
+    let pointers = if live { INDEX_PRODUCER_LIVE } else { INDEX_PRODUCER };
     if !(1..=4096).contains(&rows) || spec.capacity_rows as usize != rows
-        || spec.scalar_kinds != b"i" || spec.pointers.iter().map(String::as_str).ne(INDEX_PRODUCER.iter().copied())
+        || spec.scalar_kinds != b"i" || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || (live && g["live_rows"].as_bool() != Some(true))
         || [("hidden", 7168), ("q_lora_rank", 1536), ("index_heads", 32),
             ("index_head_dim", 128), ("index_topk", 2048), ("page_rows", 64), ("max_rows", rows)]
             .iter().any(|&(key, value)| g[key].as_u64() != Some(value as u64))
@@ -368,7 +698,9 @@ fn validate_index_batch(w: KimiIndexWeights, b: KimiIndexBatch, rows: usize, scr
 }
 
 const INDEX_TOPK: &[&str] = &["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch"];
+const INDEX_TOPK_LIVE: &[&str] = &["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch", "live_rows_ptr"];
 const SCORED_TOPK: &[&str] = &["q", "weights", "cache", "table", "lengths", "indices", "scores", "scratch"];
+const SCORED_TOPK_LIVE: &[&str] = &["q", "weights", "cache", "table", "lengths", "indices", "scores", "scratch", "live_rows_ptr"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KimiIndexMode { Decode, Prefill }
@@ -391,7 +723,8 @@ pub struct KimiIndexSelection {
 /// its compact table and the shared candidate merge, returning global logical
 /// candidates; (1, 0) keeps the ordinary whole-cache behavior byte for byte.
 pub struct KimiIndexTopK<'a> {
-    program: Program<'a>, rows: usize, pages: usize, mode: KimiIndexMode,
+    program: Program<'a>, live: Option<Program<'a>>, live_name: Option<String>,
+    rows: usize, pages: usize, mode: KimiIndexMode,
     scored: bool, runtime_sms: Option<i32>, scratch: usize,
     admitted_pages: std::cell::Cell<Option<i32>>,
     tile: Option<cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile>,
@@ -401,14 +734,27 @@ impl<'a> KimiIndexTopK<'a> {
         context: bool) -> Result<Self> {
         let stem = if context { "scored_index_topk" } else { "index_topk" };
         let name = format!("kimik31_{stem}_{}_m{rows}", mode.name());
-        let (scratch, runtime) = validate_topk_manifest(programs.spec(&name)?, rows, pages, mode, context)?;
+        let (scratch, runtime) = validate_topk_manifest_with_live(programs.spec(&name)?, rows, pages, mode, context, false)?;
         let runtime_sms = runtime.then(|| programs.library().sm_count()).transpose()?
             .map(|n| i32::try_from(n).map_err(|_| KimiMlaError::Invalid("index selector SM count"))).transpose()?;
+        let tile = cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
+            &programs.spec(&name)?.geometry).map_err(|_| KimiMlaError::Invalid("scored tile descriptor"))?;
+        let (live, live_name) = if mode == KimiIndexMode::Decode && rows <= 128 {
+            let live_n = format!("{name}_live");
+            let p = if let Some(live_spec) = programs.spec_optional(&live_n)? {
+                let (l_scratch, l_runtime) = validate_topk_manifest_with_live(live_spec, rows, pages, mode, context, true)?;
+                let l_tile = cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
+                    &live_spec.geometry).map_err(|_| KimiMlaError::Invalid("scored live tile descriptor"))?;
+                if l_scratch != scratch || l_runtime != runtime || l_tile != tile {
+                    return Err(KimiMlaError::Invalid("K3.1 selector *_live scratch/runtime/tile differs"));
+                }
+                Some(programs.program(&live_n, if context { SCORED_TOPK_LIVE } else { INDEX_TOPK_LIVE })?)
+            } else { None };
+            (p, Some(live_n))
+        } else { (None, None) };
         Ok(Self { program: programs.program(&name, if context { SCORED_TOPK } else { INDEX_TOPK })?,
-            rows, pages, mode, scored: context, runtime_sms, scratch,
-            admitted_pages: std::cell::Cell::new(None),
-            tile: cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
-                &programs.spec(&name)?.geometry).map_err(|_| KimiMlaError::Invalid("scored tile descriptor"))? })
+            live, live_name, rows, pages, mode, scored: context, runtime_sms, scratch,
+            admitted_pages: std::cell::Cell::new(None), tile })
     }
     /// Bind once before graph capture. All later launches use this deployment bound.
     pub fn bind_admitted_pages(&self, pages: usize) -> Result<()> {
@@ -424,11 +770,30 @@ impl<'a> KimiIndexTopK<'a> {
         self.tile.zip(self.admitted_pages.get()).map_or(self.scratch, |(tile, pages)|
             tile.bytes(pages as u64).expect("bound selector capacity validated") as usize)
     }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        self.live_name.iter().filter(|_| self.live.is_none()).cloned().collect()
+    }
 
     /// Table entries and causal frontiers are device metadata owned by the lane.
     /// Scratch is zero-initialized once by its admitted owner, before capture.
     pub fn launch(&self, b: KimiIndexSelection, stream: *mut c_void) -> Result<()> {
+        self.launch_inner(b, std::ptr::null(), stream)
+    }
+
+    pub fn launch_live(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        self.launch_inner(b, live_rows_ptr, stream)
+    }
+
+    fn launch_inner(&self, b: KimiIndexSelection, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
         validate_topk_batch(b, self.rows, self.pages, self.mode, self.scored, self.scratch_bytes())?;
+        let live_ptr = if live_rows_ptr.is_null() { None } else { Some(check_live_rows_ptr(live_rows_ptr)?) };
+        let program = if live_ptr.is_some() {
+            self.live.as_ref().ok_or(KimiMlaError::Invalid("K3.1 selector *_live program missing"))?
+        } else { &self.program };
         if self.scored {
             let admitted = if self.mode == KimiIndexMode::Decode {
                 self.admitted_pages.get().ok_or(KimiMlaError::Invalid("scored decode capacity not bound"))?
@@ -436,36 +801,61 @@ impl<'a> KimiIndexTopK<'a> {
             if self.mode == KimiIndexMode::Decode && b.table_width > admitted as usize {
                 return Err(KimiMlaError::Invalid("scored table exceeds admitted deployment capacity"));
             }
-            // SAFETY: writer aliases and extents checked; (2, rank) selects one
-            // parity half through the compact table, (1, 0) the whole cache.
-            unsafe { self.program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
-                b.lengths.ptr, b.indices.ptr, b.scores.ptr, b.scratch.ptr],
-                &[Scalar::I32(b.rows as i32), Scalar::I32(b.table_width as i32),
-                  Scalar::I32(b.table_stride as i32), Scalar::I32(b.page_stride as i32),
-                  Scalar::I32(b.page_offset as i32), Scalar::I32(admitted)]
-                    [..if self.mode == KimiIndexMode::Decode { 6 } else { 5 }], stream)?; }
+            let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.table_width as i32),
+                Scalar::I32(b.table_stride as i32), Scalar::I32(b.page_stride as i32),
+                Scalar::I32(b.page_offset as i32), Scalar::I32(admitted)];
+            let active = &scalars[..if self.mode == KimiIndexMode::Decode { 6 } else { 5 }];
+            // SAFETY: writer aliases, extents and optional live_rows_ptr checked.
+            unsafe {
+                if let Some(lp) = live_ptr {
+                    program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
+                        b.lengths.ptr, b.indices.ptr, b.scores.ptr, b.scratch.ptr, lp], active, stream)?;
+                } else {
+                    program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
+                        b.lengths.ptr, b.indices.ptr, b.scores.ptr, b.scratch.ptr], active, stream)?;
+                }
+            }
         } else {
             let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.table_width as i32),
                 Scalar::I32(b.table_stride as i32), Scalar::I32(self.runtime_sms.unwrap_or(0))];
+            let active = &scalars[..if self.runtime_sms.is_some() { 4 } else { 3 }];
             // SAFETY: physical index/MLA tables agree for ordinary placement;
             // outputs/scratch are disjoint and retained through the queued work.
-            unsafe { self.program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
-                b.lengths.ptr, b.indices.ptr, b.scratch.ptr],
-                &scalars[..if self.runtime_sms.is_some() { 4 } else { 3 }], stream)?; }
+            unsafe {
+                if let Some(lp) = live_ptr {
+                    program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
+                        b.lengths.ptr, b.indices.ptr, b.scratch.ptr, lp], active, stream)?;
+                } else {
+                    program.launch(&[b.query_fp8.ptr, b.head_weights.ptr, b.cache.ptr, b.table.ptr,
+                        b.lengths.ptr, b.indices.ptr, b.scratch.ptr], active, stream)?;
+                }
+            }
         }
         Ok(())
     }
 }
 
+#[cfg(test)]
 fn validate_topk_manifest(spec: &ProgramSpec, rows: usize, pages: usize, mode: KimiIndexMode,
     scored: bool) -> Result<(usize, bool)> {
+    validate_topk_manifest_with_live(spec, rows, pages, mode, scored, false)
+}
+
+fn validate_topk_manifest_with_live(spec: &ProgramSpec, rows: usize, pages: usize, mode: KimiIndexMode,
+    scored: bool, live: bool) -> Result<(usize, bool)> {
     let g = &spec.geometry;
     let runtime = !scored && g["runtime_sm_count"].as_bool() == Some(true);
-    let pointers = if scored { SCORED_TOPK } else { INDEX_TOPK };
+    let pointers = match (scored, live) {
+        (true, true) => SCORED_TOPK_LIVE,
+        (true, false) => SCORED_TOPK,
+        (false, true) => INDEX_TOPK_LIVE,
+        (false, false) => INDEX_TOPK,
+    };
     let scalars = if scored && mode == KimiIndexMode::Decode { &b"iiiiii"[..] } else if scored { &b"iiiii"[..] } else if runtime { &b"iiii"[..] } else { &b"iii"[..] };
     if !(1..=4096).contains(&rows) || !(1..=16384).contains(&pages)
         || spec.capacity_rows as usize != rows || spec.scalar_kinds != scalars
         || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || (live && g["live_rows"].as_bool() != Some(true))
         || g["topk"].as_u64() != Some(2048) || g["heads"].as_u64() != Some(32)
         || g["max_rows"].as_u64() != Some(rows as u64)
         || g["max_pages"].as_u64() != Some(pages as u64) || g["mode"].as_str() != Some(mode.name()) {
@@ -497,6 +887,7 @@ fn validate_topk_batch(b: KimiIndexSelection, rows: usize, pages: usize, mode: K
 }
 
 const CANDIDATE_MERGE: &[&str] = &["scores", "indices", "out_scores", "out_indices", "table", "local_slots", "local_lengths"];
+const CANDIDATE_MERGE_LIVE: &[&str] = &["scores", "indices", "out_scores", "out_indices", "table", "local_slots", "local_lengths", "live_rows_ptr"];
 
 #[derive(Clone, Copy, Debug)]
 pub struct KimiCandidateBatch {
@@ -509,18 +900,21 @@ pub struct KimiCandidateBatch {
     pub table: Buffer, pub local_slots: Buffer, pub local_lengths: Buffer,
 }
 
-pub struct KimiCandidateMerge<'a> { program: Program<'a> }
+pub struct KimiCandidateMerge<'a> { program: Program<'a>, live: Option<Program<'a>> }
 impl<'a> KimiCandidateMerge<'a> {
     pub fn load(programs: &'a Programs<'a>) -> Result<Self> {
         let name = "kimik31_dsa_candidate_merge";
-        let spec = programs.spec(name)?;
-        if spec.scalar_kinds != b"iii" || !spec.scratch.is_empty()
-            || spec.pointers.iter().map(String::as_str).ne(CANDIDATE_MERGE.iter().copied())
-            || spec.geometry["topk"].as_u64() != Some(2048)
-            || spec.geometry["unit_rows"].as_u64() != Some(64) {
-            return Err(KimiMlaError::Invalid("K3.1 candidate merge ABI"));
-        }
-        Ok(Self { program: programs.program(name, CANDIDATE_MERGE)? })
+        validate_candidate_merge_manifest(programs.spec(name)?, false)?;
+        let live_name = "kimik31_dsa_candidate_merge_live";
+        let live = if let Some(spec) = programs.spec_optional(live_name)? {
+            validate_candidate_merge_manifest(spec, true)?;
+            Some(programs.program(live_name, CANDIDATE_MERGE_LIVE)?)
+        } else { None };
+        Ok(Self { program: programs.program(name, CANDIDATE_MERGE)?, live })
+    }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        if self.live.is_some() { Vec::new() } else { vec!["kimik31_dsa_candidate_merge_live".into()] }
     }
     pub fn launch(&self, b: KimiCandidateBatch, stream: *mut c_void) -> Result<()> {
         validate_candidate_batch(b)?;
@@ -531,6 +925,29 @@ impl<'a> KimiCandidateMerge<'a> {
             &[Scalar::I32(b.rows as i32), Scalar::I32(b.table_stride as i32), Scalar::I32(b.rank as i32)], stream)?; }
         Ok(())
     }
+    pub fn launch_live(&self, b: KimiCandidateBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiMlaError::Invalid("K3.1 candidate merge *_live missing"))?;
+        validate_candidate_batch(b)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        unsafe { live.launch(&[b.scores.ptr, b.indices.ptr, b.output_scores.ptr,
+            b.output_indices.ptr, b.table.ptr, b.local_slots.ptr, b.local_lengths.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32), Scalar::I32(b.table_stride as i32), Scalar::I32(b.rank as i32)], stream)?; }
+        Ok(())
+    }
+}
+fn validate_candidate_merge_manifest(spec: &ProgramSpec, live: bool) -> Result<()> {
+    let pointers = if live { CANDIDATE_MERGE_LIVE } else { CANDIDATE_MERGE };
+    if spec.scalar_kinds != b"iii" || !spec.scratch.is_empty()
+        || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || (live && spec.geometry["live_rows"].as_bool() != Some(true))
+        || spec.geometry["topk"].as_u64() != Some(2048)
+        || spec.geometry["unit_rows"].as_u64() != Some(64) {
+        return Err(KimiMlaError::Invalid("K3.1 candidate merge ABI"));
+    }
+    Ok(())
 }
 fn validate_candidate_batch(b: KimiCandidateBatch) -> Result<()> {
     if !(1..=4096).contains(&b.rows) || !(1..=8192).contains(&b.table_stride) || b.rank > 1 {
@@ -543,6 +960,7 @@ fn validate_candidate_batch(b: KimiCandidateBatch) -> Result<()> {
 }
 
 const SPARSE_ATTENTION: &[&str] = ATTENTION;
+const SPARSE_ATTENTION_LIVE: &[&str] = ATTENTION_LIVE;
 
 #[derive(Clone, Copy, Debug)]
 pub struct KimiSparseBatch {
@@ -554,7 +972,8 @@ pub struct KimiSparseBatch {
 /// Selected physical-token gathers over native Kimi records. Ordinary attention
 /// emits natural-log LSE; Context partials emit base2 for the shared peer combine.
 pub struct KimiSparseMla<'a> {
-    program: Program<'a>, heads: usize, rows: usize, partial: bool,
+    program: Program<'a>, live: Option<Program<'a>>, live_name: Option<String>,
+    heads: usize, rows: usize, partial: bool,
     scratch: usize, row_chunk_size: usize, format: MlaKvLayout,
 }
 impl<'a> KimiSparseMla<'a> {
@@ -572,11 +991,29 @@ impl<'a> KimiSparseMla<'a> {
         if spec.geometry["row_chunk_size"].as_u64() != Some(rows.min(policy) as u64) {
             return Err(KimiMlaError::Invalid("selected MLA chunk disagrees with descriptor"));
         }
-        let scratch = validate_sparse_manifest(spec, heads, rows, format, context_head_begin)?;
-        Ok(Self { program: programs.program(&name, SPARSE_ATTENTION)?, heads, rows,
+        let scratch = validate_sparse_manifest_with_live(spec, heads, rows, format, context_head_begin, false)?;
+        let (live, live_name) = if rows <= 128 {
+            let live_n = format!("{name}_live");
+            let p = if let Some(live_spec) = programs.spec_optional(&live_n)? {
+                if live_spec.geometry["row_chunk_size"].as_u64() != Some(rows.min(policy) as u64) {
+                    return Err(KimiMlaError::Invalid("selected MLA live chunk disagrees with descriptor"));
+                }
+                let l_scratch = validate_sparse_manifest_with_live(live_spec, heads, rows, format, context_head_begin, true)?;
+                if l_scratch != scratch {
+                    return Err(KimiMlaError::Invalid("selected MLA live scratch differs"));
+                }
+                Some(programs.program(&live_n, SPARSE_ATTENTION_LIVE)?)
+            } else { None };
+            (p, Some(live_n))
+        } else { (None, None) };
+        Ok(Self { program: programs.program(&name, SPARSE_ATTENTION)?, live, live_name, heads, rows,
             partial: context_head_begin.is_some(), scratch, row_chunk_size: rows.min(policy), format })
     }
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        self.live_name.iter().filter(|_| self.live.is_none()).cloned().collect()
+    }
 
     /// The compiled index descriptor is the family policy, never a Rust constant.
     pub fn policy_chunk_size(programs: &Programs<'_>) -> Result<usize> {
@@ -618,6 +1055,22 @@ impl<'a> KimiSparseMla<'a> {
             b.query_offsets.ptr, b.output.ptr, b.lse.ptr, b.scratch.ptr], scalars, stream)?; }
         Ok(())
     }
+
+    pub fn launch_live(&self, b: KimiSparseBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiMlaError::Invalid("selected MLA *_live program missing"))?;
+        let scratch = Self::scratch_bytes_for(b.rows.min(self.row_chunk_size), self.heads, self.partial)?;
+        validate_sparse_batch(b, self.heads, self.rows, self.partial, scratch, self.format)?;
+        let partial_scalars = [Scalar::I32(b.rows as i32), Scalar::I64(2048), Scalar::I32(16)];
+        let full_scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.rows as i32), Scalar::I64(2048), Scalar::I32(16)];
+        let scalars = if self.partial { &partial_scalars[..] } else { &full_scalars[..] };
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        unsafe { live.launch(&[b.query.ptr, b.cache.ptr, b.indices.ptr, b.lengths.ptr,
+            b.query_offsets.ptr, b.output.ptr, b.lse.ptr, b.scratch.ptr, live_ptr], scalars, stream)?; }
+        Ok(())
+    }
 }
 
 fn validate_sparse_batch(b: KimiSparseBatch, heads: usize, rows: usize, partial: bool,
@@ -634,14 +1087,22 @@ fn validate_sparse_batch(b: KimiSparseBatch, heads: usize, rows: usize, partial:
         (b.lse, b.rows * output_heads * 4), (b.scratch, scratch)], 5..8, b.query.device_id)
 }
 
+#[cfg(test)]
 fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, format: MlaKvLayout,
     begin: Option<usize>) -> Result<usize> {
+    validate_sparse_manifest_with_live(spec, heads, rows, format, begin, false)
+}
+
+fn validate_sparse_manifest_with_live(spec: &ProgramSpec, heads: usize, rows: usize, format: MlaKvLayout,
+    begin: Option<usize>, live: bool) -> Result<usize> {
     let g = &spec.geometry;
     let partial = begin.is_some();
+    let pointers = if live { SPARSE_ATTENTION_LIVE } else { SPARSE_ATTENTION };
     if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows)
         || begin.is_some_and(|b| heads != 96 || !matches!(b, 0 | 48))
         || spec.capacity_rows as usize != rows
-        || spec.pointers.iter().map(String::as_str).ne(SPARSE_ATTENTION.iter().copied())
+        || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || (live && g["live_rows"].as_bool() != Some(true))
         || spec.scalar_kinds.as_slice() != if partial { &b"ili"[..] } else { &b"iili"[..] }
         || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
             ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64),
@@ -736,6 +1197,8 @@ fn validate_projected_attention(b:KimiMlaBatch,heads:usize,rows:usize,context:us
 /// LSE stays base2 through the partial and shared two-owner combine.
 pub struct KimiMlaPartial<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
+    live_name: String,
     rows: usize,
     context: usize,
     scratch: usize,
@@ -763,16 +1226,27 @@ pub struct KimiMlaPartialBatch {
 impl<'a> KimiMlaPartial<'a> {
     pub fn load(programs: &'a Programs<'a>, name: &str, head_begin: usize, rows: usize,
         format: MlaKvLayout) -> Result<Self> {
-        let program = programs.program(name, &["query", "kv_cache", "page_table", "cache_seqlens",
-            "cu_seqlens_q", "attn", "lse", "scratch", "active_splits"])?;
-        let (context, scratch) = validate_partial_manifest(program.spec(), head_begin, rows, format)?;
-        Ok(Self { program, rows, context, scratch, record_bytes: format.record_bytes() })
+        let program = programs.program(name, PARTIAL)?;
+        let (context, scratch) = validate_partial_manifest_with_live(program.spec(), head_begin, rows, format, false)?;
+        let live_name = format!("{name}_live");
+        let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
+            let p = programs.program(&live_name, PARTIAL_LIVE)?;
+            let (l_ctx, l_scratch) = validate_partial_manifest_with_live(p.spec(), head_begin, rows, format, true)?;
+            if l_ctx != context || l_scratch != scratch
+                || p.spec().geometry["heads_per_tile"] != program.spec().geometry["heads_per_tile"] {
+                return Err(KimiMlaError::Invalid("context partial *_live geometry/scratch differs"));
+            }
+            Some(p)
+        } else { None };
+        Ok(Self { program, live, live_name, rows, context, scratch, record_bytes: format.record_bytes() })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
     pub fn max_context(&self) -> usize { self.context }
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn live_name(&self) -> &str { &self.live_name }
 
-    pub fn launch(&self, b: KimiMlaPartialBatch, stream: *mut c_void) -> Result<()> {
+    fn validate_batch(&self, b: KimiMlaPartialBatch) -> Result<()> {
         if b.rows == 0 || b.rows > self.rows || b.page_table_width == 0
             || b.page_table_width > self.context.div_ceil(MLA_PAGE_ROWS)
             || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
@@ -799,6 +1273,11 @@ impl<'a> KimiMlaPartial<'a> {
                     .map_err(|_| KimiMlaError::Invalid("context partial operands overlap"))?;
             }
         }}
+        Ok(())
+    }
+
+    pub fn launch(&self, b: KimiMlaPartialBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_batch(b)?;
         // SAFETY: startup validates the base2 h96->h48 ABI; live extents,
         // devices and write aliases are checked. The caller owns the stream,
         // causal table contents and buffers through queued work/graph replay.
@@ -807,14 +1286,38 @@ impl<'a> KimiMlaPartial<'a> {
             &[Scalar::I32(b.rows as i32), Scalar::I64(b.page_table_width as i64)], stream)?; }
         Ok(())
     }
+
+    /// Zero-waste `*live_rows_ptr` launch preserving exact pointer order
+    /// (`active_splits` at index 8 before `live_rows_ptr` at index 9).
+    pub fn launch_live(&self, b: KimiMlaPartialBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiMlaError::Invalid("context partial *_live missing"))?;
+        self.validate_batch(b)?;
+        // SAFETY: validated live program (`active_splits` before `live_rows_ptr`),
+        // aligned pointers, extents, and stream/buffer lifetime.
+        unsafe { live.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
+            b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.scratch.ptr, b.active_splits.ptr, live_ptr],
+            &[Scalar::I32(b.rows as i32), Scalar::I64(b.page_table_width as i64)], stream)?; }
+        Ok(())
+    }
 }
 
+#[cfg(test)]
 fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaKvLayout)
     -> Result<(usize, usize)> {
+    validate_partial_manifest_with_live(spec, begin, rows, format, false)
+}
+
+fn validate_partial_manifest_with_live(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaKvLayout,
+    live: bool) -> Result<(usize, usize)> {
     let g = &spec.geometry;
     if !matches!(begin, 0 | 48) || !(1..=4096).contains(&rows)
         || !matches!(g["heads_per_tile"].as_u64(), Some(8 | 16))
         || spec.capacity_rows as usize != rows || spec.scalar_kinds != b"il"
+        || (live && (spec.pointers.iter().map(String::as_str).ne(PARTIAL_LIVE.iter().copied())
+            || g["live_rows"].as_bool() != Some(true)))
         || g["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
         || g["head_begin"].as_u64() != Some(begin as u64)
         || g["norm_eps"].as_f64() != Some(1e-6)
@@ -940,28 +1443,53 @@ pub struct KimiResidualBatch {
 /// occurs on launch. The caller retains buffers through queued work/replays.
 pub struct KimiResidual<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
+    live_name: String,
     rows: usize,
 }
 impl<'a> KimiResidual<'a> {
     pub fn load(programs: &'a Programs<'a>, site: KimiResidualSite) -> W8Result<Self> {
         if !site.valid() { return Err(KimiW8Error::Invalid("residual site")); }
-        let program = programs.program(&site.name(),
-            &["arena", "delta", "score_weight", "norm_weight", "out"])?;
+        let name = site.name();
+        let program = programs.program(&name, RESIDUAL)?;
         validate_residual_manifest(program.spec(), site)?;
         let rows = program.spec().capacity_rows as usize;
-        Ok(Self { program, rows })
+        let live_name = format!("{name}_live");
+        let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
+            let p = programs.program(&live_name, RESIDUAL_LIVE)?;
+            if p.spec().geometry["live_rows"].as_bool() != Some(true)
+                || p.spec().capacity_rows as usize != rows {
+                return Err(KimiW8Error::Invalid("residual *_live manifest geometry/capacity"));
+            }
+            validate_residual_manifest(p.spec(), site)?;
+            Some(p)
+        } else { None };
+        Ok(Self { program, live, live_name, rows })
     }
 
     /// Read-only, pre-norm aggregate for the next attention/output consumer.
     pub fn load_stream(programs: &'a Programs<'a>, candidates: usize) -> W8Result<Self> {
         let site = KimiResidualSite { candidates, prefix: KimiPrefixMode::Add, append: false };
         if !(2..=9).contains(&candidates) { return Err(KimiW8Error::Invalid("stream candidates")); }
-        let program = programs.program(&format!("kimik3_attn_res_stream_c{candidates}"),
-            &["arena", "delta", "score_weight", "norm_weight", "out"])?;
+        let name = format!("kimik3_attn_res_stream_c{candidates}");
+        let program = programs.program(&name, RESIDUAL)?;
         validate_residual_stream_manifest(program.spec(), site)?;
         let rows = program.spec().capacity_rows as usize;
-        Ok(Self { program, rows })
+        let live_name = format!("{name}_live");
+        let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
+            let p = programs.program(&live_name, RESIDUAL_LIVE)?;
+            if p.spec().geometry["live_rows"].as_bool() != Some(true)
+                || p.spec().capacity_rows as usize != rows {
+                return Err(KimiW8Error::Invalid("residual stream *_live manifest geometry/capacity"));
+            }
+            validate_residual_stream_manifest(p.spec(), site)?;
+            Some(p)
+        } else { None };
+        Ok(Self { program, live, live_name, rows })
     }
+
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn live_name(&self) -> &str { &self.live_name }
 
     pub fn arena_bytes(arena_rows: usize) -> W8Result<usize> {
         if arena_rows == 0 || arena_rows > i32::MAX as usize {
@@ -970,7 +1498,7 @@ impl<'a> KimiResidual<'a> {
         arena_rows.checked_mul(9 * 7168 * 2).ok_or(KimiW8Error::Invalid("arena extent overflow"))
     }
 
-    pub fn launch(&self, b: KimiResidualBatch, stream: *mut c_void) -> W8Result<()> {
+    fn validate_batch(&self, b: KimiResidualBatch) -> W8Result<()> {
         if b.rows == 0 || b.rows > self.rows || b.rows > b.arena_rows {
             return Err(KimiW8Error::Invalid("residual rows/capacity"));
         }
@@ -986,6 +1514,11 @@ impl<'a> KimiResidual<'a> {
                 if writer != other { reject_overlap(buffers[writer], buffers[other])?; }
             }
         }
+        Ok(())
+    }
+
+    pub fn launch(&self, b: KimiResidualBatch, stream: *mut c_void) -> W8Result<()> {
+        self.validate_batch(b)?;
         // SAFETY: checked geometry, integer bounds, extents, alignment, device
         // and write aliases; the engine owns buffer/stream/graph lifetimes.
         unsafe {
@@ -995,10 +1528,27 @@ impl<'a> KimiResidual<'a> {
         }
         Ok(())
     }
+
+    pub fn launch_live(&self, b: KimiResidualBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("residual *_live program missing"))?;
+        self.validate_batch(b)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint operands.
+        unsafe {
+            live.launch(&[b.arena.ptr, b.delta.ptr, b.score_weight.ptr,
+                b.norm_weight.ptr, b.output.ptr, live_ptr], &[Scalar::I32(b.rows as i32),
+                Scalar::I32(b.arena_rows as i32), Scalar::F32(1e-5)], stream)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct KimiSitu<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
+    live_name: String,
     width: usize,
     rows: usize,
 }
@@ -1007,25 +1557,55 @@ impl<'a> KimiSitu<'a> {
         if !matches!(intermediate, 3072 | 6144 | 16896 | 33792) {
             return Err(KimiW8Error::Invalid("Situ width"));
         }
-        let program = programs.program(&format!("kimik3_situ_i{intermediate}"), &["gate_up", "out"])?;
+        let name = format!("kimik3_situ_i{intermediate}");
+        let program = programs.program(&name, SITU)?;
         validate_w8_manifest(program.spec(), b"i")?;
         if program.spec().geometry["intermediate"].as_u64() != Some(intermediate as u64) {
             return Err(KimiW8Error::Invalid("Situ manifest width"));
         }
         let rows = program.spec().capacity_rows as usize;
-        Ok(Self { program, width: intermediate, rows })
+        let live_name = format!("{name}_live");
+        let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
+            let p = programs.program(&live_name, SITU_LIVE)?;
+            validate_w8_manifest(p.spec(), b"i")?;
+            if p.spec().geometry["intermediate"].as_u64() != Some(intermediate as u64)
+                || p.spec().geometry["live_rows"].as_bool() != Some(true)
+                || p.spec().capacity_rows as usize != rows {
+                return Err(KimiW8Error::Invalid("Situ *_live manifest width/geometry"));
+            }
+            Some(p)
+        } else { None };
+        Ok(Self { program, live, live_name, width: intermediate, rows })
     }
 
-    /// Gate-first input [rows,2*I], output [rows,I], both dense BF16.
-    pub fn launch(&self, rows: usize, gate_up: Buffer, output: Buffer, stream: *mut c_void) -> W8Result<()> {
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn live_name(&self) -> &str { &self.live_name }
+
+    fn validate_buffers(&self, rows: usize, gate_up: Buffer, output: Buffer) -> W8Result<()> {
         if rows == 0 || rows > self.rows { return Err(KimiW8Error::Invalid("Situ rows/capacity")); }
         let bytes = rows.checked_mul(self.width * 2).ok_or(KimiW8Error::Invalid("Situ extent overflow"))?;
         let input_bytes = bytes.checked_mul(2).ok_or(KimiW8Error::Invalid("Situ extent overflow"))?;
         validate_w8_buffers(&[(gate_up, input_bytes), (output, bytes)], gate_up.device_id)?;
-        reject_overlap((gate_up, input_bytes), (output, bytes))?;
+        reject_overlap((gate_up, input_bytes), (output, bytes))
+    }
+
+    /// Gate-first input [rows,2*I], output [rows,I], both dense BF16.
+    pub fn launch(&self, rows: usize, gate_up: Buffer, output: Buffer, stream: *mut c_void) -> W8Result<()> {
+        self.validate_buffers(rows, gate_up, output)?;
         // SAFETY: checked rows, extents, alignment, device and aliases; the
         // engine retains buffers and the stream through completion/replays.
         unsafe { self.program.launch(&[gate_up.ptr, output.ptr], &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn launch_live(&self, rows: usize, gate_up: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(rows, gate_up, output, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("Situ *_live program missing"))?;
+        self.validate_buffers(rows, gate_up, output)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint buffers.
+        unsafe { live.launch(&[gate_up.ptr, output.ptr, live_ptr], &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
 }
@@ -1060,6 +1640,9 @@ pub struct KimiFfn<'a> {
     gate_up: Program<'a>,
     situ: KimiSitu<'a>,
     down: Program<'a>,
+    gate_up_live: Option<Program<'a>>,
+    down_live: Option<Program<'a>>,
+    live_names: [String; 2],
     rows: usize,
     width: usize,
 }
@@ -1077,14 +1660,41 @@ pub struct KimiFfnBatch {
 impl<'a> KimiFfn<'a> {
     pub fn load(programs: &'a Programs<'a>, intermediate: usize, mode: KimiFfnMode) -> W8Result<Self> {
         let situ = KimiSitu::load(programs, intermediate)?;
-        let gate_up = programs.program(&mode.gate_up_stem(intermediate), &["x", "w", "out"])?;
-        let down = programs.program(&format!("kimik3_ffn_down_i{intermediate}"), &["x", "w", "out"])?;
+        let gate_up_name = mode.gate_up_stem(intermediate);
+        let down_name = format!("kimik3_ffn_down_i{intermediate}");
+        let gate_up = programs.program(&gate_up_name, PROJECTION)?;
+        let down = programs.program(&down_name, PROJECTION)?;
         validate_projection_manifest(gate_up.spec(), 7168, 2 * intermediate)?;
         mode.validate(gate_up.spec())?;
         validate_projection_manifest(down.spec(), intermediate, 7168)?;
         KimiFfnMode::Direct.validate(down.spec())?;
+        let live_names = [format!("{gate_up_name}_live"), format!("{down_name}_live")];
+        let gate_up_live = if let Some(_spec) = programs.spec_optional(&live_names[0])? {
+            let p = programs.program(&live_names[0], PROJECTION_LIVE)?;
+            validate_projection_manifest_with_live(p.spec(), 7168, 2 * intermediate, true)?;
+            mode.validate(p.spec())?;
+            Some(p)
+        } else { None };
+        let down_live = if let Some(_spec) = programs.spec_optional(&live_names[1])? {
+            let p = programs.program(&live_names[1], PROJECTION_LIVE)?;
+            validate_projection_manifest_with_live(p.spec(), intermediate, 7168, true)?;
+            KimiFfnMode::Direct.validate(p.spec())?;
+            Some(p)
+        } else { None };
         let rows = situ.rows.min(gate_up.spec().capacity_rows as usize).min(down.spec().capacity_rows as usize);
-        Ok(Self { gate_up, situ, down, rows, width: intermediate })
+        Ok(Self { gate_up, situ, down, gate_up_live, down_live, live_names, rows, width: intermediate })
+    }
+
+    pub fn has_live(&self) -> bool {
+        self.gate_up_live.is_some() && self.situ.has_live() && self.down_live.is_some()
+    }
+
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.gate_up_live.is_none() { missing.push(self.live_names[0].clone()); }
+        if !self.situ.has_live() { missing.push(self.situ.live_name().to_owned()); }
+        if self.down_live.is_none() { missing.push(self.live_names[1].clone()); }
+        missing
     }
 
     /// Standalone BF16 projection with this FFN's gate/up geometry. It also
@@ -1108,7 +1718,7 @@ impl<'a> KimiFfn<'a> {
         Ok(())
     }
 
-    pub fn launch(&self, b: KimiFfnBatch, stream: *mut c_void) -> W8Result<()> {
+    fn validate_batch(&self, b: KimiFfnBatch) -> W8Result<()> {
         if b.rows == 0 || b.rows > self.rows { return Err(KimiW8Error::Invalid("FFN rows/capacity")); }
         let row_bytes = b.rows.checked_mul(7168 * 2).ok_or(KimiW8Error::Invalid("FFN extent overflow"))?;
         let intermediate_bytes = b.rows.checked_mul(self.width * 2).ok_or(KimiW8Error::Invalid("FFN extent overflow"))?;
@@ -1121,6 +1731,11 @@ impl<'a> KimiFfn<'a> {
                 if writer != other { reject_overlap(buffers[writer], buffers[other])?; }
             }
         }
+        Ok(())
+    }
+
+    pub fn launch(&self, b: KimiFfnBatch, stream: *mut c_void) -> W8Result<()> {
+        self.validate_batch(b)?;
         // SAFETY: all three programs are resolved, operands are validated and
         // disjoint, and the caller retains storage/stream through graph replay.
         unsafe {
@@ -1132,6 +1747,31 @@ impl<'a> KimiFfn<'a> {
         // preceding stages on the same stream establish the input dependency.
         unsafe {
             self.down.launch(&[b.activated.ptr, b.down_weight.ptr, b.output.ptr],
+                &[Scalar::I32(b.rows as i32)], stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch_live(&self, b: KimiFfnBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(b, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let (Some(gate_up), Some(down)) = (&self.gate_up_live, &self.down_live) else {
+            return Err(KimiW8Error::Invalid("FFN *_live program missing"));
+        };
+        if !self.situ.has_live() {
+            return Err(KimiW8Error::Invalid("FFN Situ *_live program missing"));
+        }
+        self.validate_batch(b)?;
+        // SAFETY: validated live twins, aligned live_rows_ptr and disjoint operands.
+        unsafe {
+            gate_up.launch(&[b.input.ptr, b.gate_up_weight.ptr, b.gate_up.ptr, live_ptr],
+                &[Scalar::I32(b.rows as i32)], stream)?;
+        }
+        self.situ.launch_live(b.rows, b.gate_up, b.activated, live_rows_ptr, stream)?;
+        // SAFETY: validated down-projection live twin and ordered dependency on Situ.
+        unsafe {
+            down.launch(&[b.activated.ptr, b.down_weight.ptr, b.output.ptr, live_ptr],
                 &[Scalar::I32(b.rows as i32)], stream)?;
         }
         Ok(())
@@ -1183,7 +1823,10 @@ impl KimiKdaGeometry {
 /// Shared KDA recurrence -> head-local gated norm -> BF16 o_proj partial.
 /// The TP2 meet belongs to the owning engine, never inside this binding.
 pub struct KimiKda<'a> {
-    program: Program<'a>, output: Program<'a>, rows: usize, decode: bool, scratch: usize,
+    program: Program<'a>, output: Program<'a>,
+    program_live: Option<Program<'a>>, output_live: Option<Program<'a>>,
+    live_names: Option<[String; 2]>,
+    rows: usize, decode: bool, scratch: usize,
     geometry: KimiKdaGeometry,
 }
 impl<'a> KimiKda<'a> {
@@ -1212,20 +1855,51 @@ impl<'a> KimiKda<'a> {
         let geometry = KimiKdaGeometry::new(heads)?;
         let pointers = ["x", "w_in", "w_fg", "conv_w", "a_log", "dt_bias", "o_norm", "w_o",
             "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch"];
+        let pointers_live = ["x", "w_in", "w_fg", "conv_w", "a_log", "dt_bias", "o_norm", "w_o",
+            "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch", "live_rows_ptr"];
         let prefill = [&pointers[..13], &pointers[14..]].concat();
         let name = Self::program_name(heads, rows, k31);
         let program = programs.program(&name, if decode { &pointers } else { &prefill })?;
-        let scratch = validate_kda_manifest_heads(program.spec(), rows, decode, geometry)?;
+        let scratch = validate_kda_manifest_heads_with_live(program.spec(), rows, decode, geometry, false)?;
         let output_name = Self::output_program_name(heads);
-        let output = programs.program(output_name, &["x", "w", "out"])?;
+        let output = programs.program(output_name, PROJECTION)?;
         validate_projection_manifest(output.spec(), geometry.width(), 7168)?;
         if output.spec().capacity_rows < rows as u32 {
             return Err(KimiW8Error::Invalid("KDA output capacity"));
         }
-        Ok(Self { program, output, rows, decode, scratch, geometry })
+        let (program_live, output_live, live_names) = if decode {
+            let live = [format!("{name}_live"), format!("{output_name}_live")];
+            let prog_l = if let Some(_spec) = programs.spec_optional(&live[0])? {
+                let p = programs.program(&live[0], &pointers_live)?;
+                let l_scratch = validate_kda_manifest_heads_with_live(p.spec(), rows, decode, geometry, true)?;
+                if l_scratch != scratch {
+                    return Err(KimiW8Error::Invalid("KDA *_live scratch differs"));
+                }
+                Some(p)
+            } else { None };
+            let out_l = if let Some(_spec) = programs.spec_optional(&live[1])? {
+                let p = programs.program(&live[1], PROJECTION_LIVE)?;
+                validate_projection_manifest_with_live(p.spec(), geometry.width(), 7168, true)?;
+                if p.spec().capacity_rows < rows as u32 {
+                    return Err(KimiW8Error::Invalid("KDA output *_live capacity"));
+                }
+                Some(p)
+            } else { None };
+            (prog_l, out_l, Some(live))
+        } else { (None, None, None) };
+        Ok(Self { program, output, program_live, output_live, live_names, rows, decode, scratch, geometry })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    pub fn has_live(&self) -> bool { self.program_live.is_some() && self.output_live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if let Some(names) = &self.live_names {
+            if self.program_live.is_none() { missing.push(names[0].clone()); }
+            if self.output_live.is_none() { missing.push(names[1].clone()); }
+        }
+        missing
+    }
 
     /// The recurrence workspace has baked offsets; only projection planes use
     /// live-row offsets. Keep its full extent beside the smaller row planes.
@@ -1266,6 +1940,33 @@ impl<'a> KimiKda<'a> {
             self.program.launch(if self.decode { &pointers } else { &pointers[..14] },
                 if self.decode { &scalars } else { &scalars[..1] }, stream)?;
             self.output.launch(&[b.normalized.ptr, weights.output.ptr, b.output.ptr],
+                &[Scalar::I32(b.rows as i32)], stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch_live(&self, weights: KimiKdaWeights, b: KimiKdaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        if !self.decode {
+            return Err(KimiW8Error::Invalid("KDA *_live requires decode program"));
+        }
+        let (Some(program), Some(output)) = (&self.program_live, &self.output_live) else {
+            return Err(KimiW8Error::Invalid("KDA *_live program missing"));
+        };
+        validate_kda_buffers_heads(weights, b, self.rows, self.decode,
+            Self::scratch_bytes_for(b.rows, self.rows, self.geometry.heads(), self.scratch)?, self.geometry)?;
+        let replay = b.replay.ok_or(KimiW8Error::Invalid("KDA decode replay buffer missing"))?;
+        let pointers = [b.input.ptr, weights.input.ptr, weights.forget.ptr,
+            weights.convolution.ptr, weights.a_log.ptr, weights.dt_bias.ptr, weights.norm.ptr,
+            weights.output.ptr, b.conv_state.ptr, b.state.ptr, b.slots.ptr, b.first.ptr,
+            b.normalized.ptr, replay.ptr, b.scratch.ptr, live_ptr];
+        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(i32::from(b.speculative))];
+        // SAFETY: validated live twins, aligned live_rows_ptr, extents and aliases.
+        unsafe {
+            program.launch(&pointers, &scalars, stream)?;
+            output.launch(&[b.normalized.ptr, weights.output.ptr, b.output.ptr, live_ptr],
                 &[Scalar::I32(b.rows as i32)], stream)?;
         }
         Ok(())
@@ -1339,7 +2040,13 @@ fn validate_kda_manifest(spec: &ProgramSpec, rows: usize, decode: bool) -> W8Res
     validate_kda_manifest_heads(spec, rows, decode, KimiKdaGeometry::new(48)?)
 }
 
+#[cfg(test)]
 fn validate_kda_manifest_heads(spec: &ProgramSpec, rows: usize, decode: bool, geometry: KimiKdaGeometry) -> W8Result<usize> {
+    validate_kda_manifest_heads_with_live(spec, rows, decode, geometry, false)
+}
+
+fn validate_kda_manifest_heads_with_live(spec: &ProgramSpec, rows: usize, decode: bool, geometry: KimiKdaGeometry,
+    live: bool) -> W8Result<usize> {
     let g = &spec.geometry;
     let valid_rows = if decode { matches!(rows, 64 | 128) } else { rows == 4096 };
     let replay_ok = if decode && rows > 64 {
@@ -1349,6 +2056,7 @@ fn validate_kda_manifest_heads(spec: &ProgramSpec, rows: usize, decode: bool, ge
     };
     if !valid_rows || spec.capacity_rows as usize != rows
         || spec.scalar_kinds != if decode { &b"ii"[..] } else { &b"i"[..] }
+        || (live && g["live_rows"].as_bool() != Some(true))
         || [("hidden", 7168), ("heads", geometry.heads()), ("head_dim", 128), ("max_rows", rows), ("in_width", geometry.input_width())]
             .iter().any(|&(key, n)| g[key].as_u64() != Some(n as u64))
         || g["eps"].as_f64() != Some(1e-5) || g["lower_bound"].as_f64() != Some(-5.0)
@@ -1450,16 +2158,31 @@ fn kda_commit_requirements_rows(geometry: KimiKdaGeometry, replay_rows: usize, s
 /// Unlike a one-round affine norm, this preserves the checkpoint's intermediate.
 pub struct KimiRmsNorm<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
+    live_name: String,
     hidden: usize,
     rows: usize,
 }
 impl<'a> KimiRmsNorm<'a> {
     pub fn load(programs: &'a Programs<'a>, hidden: usize) -> W8Result<Self> {
-        let program = programs.program(&format!("kimik3_rmsnorm_h{hidden}"), &["x", "weight", "out"])?;
+        let name = format!("kimik3_rmsnorm_h{hidden}");
+        let program = programs.program(&name, RMSNORM)?;
         validate_norm_manifest(program.spec(), hidden)?;
         let rows = program.spec().capacity_rows as usize;
-        Ok(Self { program, hidden, rows })
+        let live_name = format!("{name}_live");
+        let live = if let Some(_spec) = programs.spec_optional(&live_name)? {
+            let p = programs.program(&live_name, RMSNORM_LIVE)?;
+            validate_norm_manifest(p.spec(), hidden)?;
+            if p.spec().geometry["live_rows"].as_bool() != Some(true) {
+                return Err(KimiW8Error::Invalid("native RMSNorm *_live geometry"));
+            }
+            Some(p)
+        } else { None };
+        Ok(Self { program, live, live_name, hidden, rows })
     }
+
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn live_name(&self) -> &str { &self.live_name }
 
     /// Storage must remain live and unchanged until all enqueued work/replays finish.
     pub fn launch(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
@@ -1471,26 +2194,52 @@ impl<'a> KimiRmsNorm<'a> {
             &[Scalar::I32(rows as i32), Scalar::F32(1e-5)], stream)?; }
         Ok(())
     }
+
+    pub fn launch_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(rows, input, weight, output, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("native RMSNorm *_live missing"))?;
+        validate_norm_buffers(rows, self.rows, self.hidden, input, weight, output)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint buffers.
+        unsafe { live.launch(&[input.ptr, weight.ptr, output.ptr, live_ptr],
+            &[Scalar::I32(rows as i32), Scalar::F32(1e-5)], stream)?; }
+        Ok(())
+    }
 }
 
 /// Replicated latent down projection followed, after the complete expert meet,
 /// by native RMSNorm and the latent up projection. No TP meet belongs inside.
 pub struct KimiLatent<'a> {
     down: Program<'a>,
+    down_live: Option<Program<'a>>,
     norm: KimiRmsNorm<'a>,
     up: Program<'a>,
+    up_live: Option<Program<'a>>,
     rows: usize,
 }
 impl<'a> KimiLatent<'a> {
     pub fn load(programs: &'a Programs<'a>) -> W8Result<Self> {
-        let down = programs.program("kimik3_latent_down", &["x", "w", "out"])?;
-        let up = programs.program("kimik3_latent_up", &["x", "w", "out"])?;
+        let down = programs.program("kimik3_latent_down", PROJECTION)?;
+        let up = programs.program("kimik3_latent_up", PROJECTION)?;
         validate_projection_manifest(down.spec(), 7168, 3584)?;
         validate_projection_manifest(up.spec(), 3584, 7168)?;
+        let down_live = if let Some(_spec) = programs.spec_optional("kimik3_latent_down_live")? {
+            let p = programs.program("kimik3_latent_down_live", PROJECTION_LIVE)?;
+            validate_projection_manifest_with_live(p.spec(), 7168, 3584, true)?;
+            Some(p)
+        } else { None };
+        let up_live = if let Some(_spec) = programs.spec_optional("kimik3_latent_up_live")? {
+            let p = programs.program("kimik3_latent_up_live", PROJECTION_LIVE)?;
+            validate_projection_manifest_with_live(p.spec(), 3584, 7168, true)?;
+            Some(p)
+        } else { None };
         let norm = KimiRmsNorm::load(programs, 3584)?;
         let rows = norm.rows.min(down.spec().capacity_rows as usize).min(up.spec().capacity_rows as usize);
-        Ok(Self { down, norm, up, rows })
+        Ok(Self { down, down_live, norm, up, up_live, rows })
     }
+
+    pub fn has_live(&self) -> bool { self.down_live.is_some() && self.norm.has_live() && self.up_live.is_some() }
 
     pub fn down(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
         stream: *mut c_void) -> W8Result<()> {
@@ -1498,6 +2247,18 @@ impl<'a> KimiLatent<'a> {
         // SAFETY: validated projection storage; the caller owns operands/stream
         // through completion, including every captured graph replay.
         unsafe { self.down.launch(&[input.ptr, weight.ptr, output.ptr],
+            &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn down_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() { return self.down(rows, input, weight, output, stream); }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let down = self.down_live.as_ref().ok_or(KimiW8Error::Invalid("latent down *_live missing"))?;
+        validate_projection_buffers(rows, self.rows, 7168, 3584, input, weight, output)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint storage.
+        unsafe { down.launch(&[input.ptr, weight.ptr, output.ptr, live_ptr],
             &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
@@ -1520,6 +2281,30 @@ impl<'a> KimiLatent<'a> {
         // SAFETY: validated dense projection storage and ordered dependency on
         // the native normalization launch on the same caller-owned stream.
         unsafe { self.up.launch(&[normalized.ptr, up_weight.ptr, output.ptr],
+            &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn up_live(&self, rows: usize, combined: Buffer, norm_weight: Buffer,
+        normalized: Buffer, up_weight: Buffer, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.up(rows, combined, norm_weight, normalized, up_weight, output, stream);
+        }
+        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let up = self.up_live.as_ref().ok_or(KimiW8Error::Invalid("latent up *_live missing"))?;
+        validate_norm_buffers(rows, self.rows, 3584, combined, norm_weight, normalized)?;
+        validate_projection_buffers(rows, self.rows, 3584, 7168, normalized, up_weight, output)?;
+        let buffers = [(combined, rows * 3584 * 2), (norm_weight, 3584 * 2),
+            (normalized, rows * 3584 * 2), (up_weight, 7168 * 3584 * 2), (output, rows * 7168 * 2)];
+        for writer in [2, 4] {
+            for other in 0..buffers.len() {
+                if writer != other { reject_overlap(buffers[writer], buffers[other])?; }
+            }
+        }
+        self.norm.launch_live(rows, combined, norm_weight, normalized, live_rows_ptr, stream)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and ordered dependency on norm.
+        unsafe { up.launch(&[normalized.ptr, up_weight.ptr, output.ptr, live_ptr],
             &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
@@ -1659,10 +2444,15 @@ fn validate_projection_buffers(rows: usize, capacity: usize, width: usize, outpu
 }
 
 fn validate_projection_manifest(spec: &ProgramSpec, width: usize, outputs: usize) -> W8Result<()> {
+    validate_projection_manifest_with_live(spec, width, outputs, false)
+}
+
+fn validate_projection_manifest_with_live(spec: &ProgramSpec, width: usize, outputs: usize, live: bool) -> W8Result<()> {
     validate_w8_manifest(spec, b"i")?;
     let g = &spec.geometry;
     if g["width"].as_u64() != Some(width as u64) || g["outputs"].as_u64() != Some(outputs as u64)
-        || g["output_dtype"].as_str() != Some("torch.bfloat16") || g["skinny_rows"].as_u64() != Some(0) {
+        || g["output_dtype"].as_str() != Some("torch.bfloat16") || g["skinny_rows"].as_u64() != Some(0)
+        || (live && g["live_rows"].as_bool() != Some(true)) {
         return Err(KimiW8Error::Invalid("BF16 projection manifest geometry"));
     }
     Ok(())
@@ -2727,5 +3517,96 @@ mod tests {
         assert!(validate_buffers(&[(b, 73728)], 1).is_err());
         assert!(validate_buffers(&[(Buffer { ptr: std::ptr::null_mut(), ..b }, 0)], 0).is_err());
         assert!(validate_buffers(&[(Buffer { ptr: 17usize as *mut c_void, ..b }, 1)], 0).is_err());
+    }
+
+    #[test]
+    fn live_manifest_validators_enforce_live_rows_flag_and_exact_pointer_order() {
+        // KimiMlaPartial live: active_splits (index 8) MUST precede live_rows_ptr (index 9).
+        let mut partial = specs(96, 64, KimiMlaMode::Decode)[1].clone();
+        partial.pointers = PARTIAL_LIVE.iter().map(|s| (*s).into()).collect();
+        partial.scalar_kinds = b"il".to_vec();
+        partial.geometry["runtime_splits"] = true.into();
+        partial.geometry["device_splits"] = true.into();
+        partial.geometry["fixed_split_grid"] = 16.into();
+        partial.geometry["head_begin"] = 0.into();
+        partial.geometry["head_count"] = 48.into();
+        partial.geometry["heads_per_tile"] = 16.into();
+        partial.geometry["max_rows"] = 64.into();
+        partial.geometry["lse_base"] = 2.into();
+        partial.geometry["live_rows"] = true.into();
+        partial.scratch.insert("scratch".into(), (64 * 48 * 16 * (512 * 2 + 4)) as u64);
+        assert!(validate_partial_manifest_with_live(&partial, 0, 64, MlaKvLayout::Bf16, true).is_ok());
+        // Swapping active_splits and live_rows_ptr must fail closed.
+        let mut swapped = partial.clone();
+        swapped.pointers.swap(8, 9);
+        assert!(validate_partial_manifest_with_live(&swapped, 0, 64, MlaKvLayout::Bf16, true).is_err());
+        // Missing live_rows geometry flag must fail closed.
+        let mut missing_flag = partial.clone();
+        missing_flag.geometry["live_rows"] = false.into();
+        assert!(validate_partial_manifest_with_live(&missing_flag, 0, 64, MlaKvLayout::Bf16, true).is_err());
+
+        // Stock MLA producer live validation
+        let mut stock = stock_specs(48, 64, false, MlaKvLayout::Fp8);
+        for (spec, ptrs) in stock.iter_mut().zip([STOCK_QKV_LIVE, PACKED_RANK_LIVE, STOCK_QUERY_LIVE]) {
+            spec.pointers = ptrs.iter().map(|s| (*s).into()).collect();
+            spec.geometry["live_rows"] = true.into();
+        }
+        assert!(validate_stock_producer_with_live(stock.each_ref(), 48, 64, false, MlaKvLayout::Fp8, true).is_ok());
+        stock[1].geometry["live_rows"] = serde_json::Value::Null;
+        assert!(validate_stock_producer_with_live(stock.each_ref(), 48, 64, false, MlaKvLayout::Fp8, true).is_err());
+
+        // K3.1 candidate merge live validation
+        let mut merge = ProgramSpec {
+            name: "kimik31_dsa_candidate_merge_live".into(),
+            pointers: CANDIDATE_MERGE_LIVE.iter().map(|s| (*s).into()).collect(),
+            scalar_kinds: b"iii".to_vec(),
+            scratch: Default::default(),
+            capacity_rows: 4096,
+            geometry: serde_json::json!({"topk": 2048, "unit_rows": 64, "live_rows": true}),
+        };
+        assert!(validate_candidate_merge_manifest(&merge, true).is_ok());
+        merge.pointers.pop();
+        assert!(validate_candidate_merge_manifest(&merge, true).is_err());
+
+        // KDA live manifest validation
+        let mut kda = kda_spec(true);
+        kda.geometry["live_rows"] = true.into();
+        assert!(validate_kda_manifest_heads_with_live(&kda, 64, true, KimiKdaGeometry::new(48).unwrap(), true).is_ok());
+        kda.geometry["live_rows"] = false.into();
+        assert!(validate_kda_manifest_heads_with_live(&kda, 64, true, KimiKdaGeometry::new(48).unwrap(), true).is_err());
+
+        // Live rows pointer alignment enforcement
+        assert!(check_live_rows_ptr(std::ptr::null()).is_err());
+        assert!(check_live_rows_ptr(0x1001usize as *const u32).is_err());
+        assert!(check_live_rows_ptr(0x1004usize as *const u32).is_ok());
+        assert!(check_live_rows_ptr_w8(0x1002usize as *const u32).is_err());
+        assert!(check_live_rows_ptr_w8(0x1008usize as *const u32).is_ok());
+    }
+
+    #[test]
+    fn optional_live_lookup_propagates_corrupt_record_errors() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let situ_entry = serde_json::json!({
+            "name": "kimik3_situ_i3072",
+            "capacity_rows": 4096,
+            "pointers": SITU.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": {"intermediate": 3072},
+        });
+        let entries = vec![situ_entry];
+        fixture.register_programs(&library, &entries).unwrap();
+        let mut programs = library.programs().unwrap()
+            .with_manifest_value(serde_json::json!({"programs": entries})).unwrap();
+        let loaded = KimiSitu::load(&programs, 3072).unwrap();
+        assert!(!loaded.has_live());
+        assert_eq!(loaded.live_name(), "kimik3_situ_i3072_live");
+        programs.insert_record_abi_error_for_test("kimik3_situ_i3072_live", "corrupt kimi situ live record");
+        let err = match KimiSitu::load(&programs, 3072) {
+            Ok(_) => panic!("expected corrupt live lookup error to propagate"),
+            Err(err) => err,
+        };
+        assert!(matches!(&err, KimiW8Error::Program(e) if e.to_string().contains("corrupt kimi situ live record")), "{err}");
     }
 }

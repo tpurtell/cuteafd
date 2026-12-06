@@ -79,6 +79,10 @@ pub const CORE_MEET_PLANES: [&str; 3] = ["K6 attention partial", "K6 FFN partial
 pub const ARENA_ALIGNMENT: usize = 1024;
 pub const ATTENTION_METADATA: [&str; 6] = ["KDA slots", "KDA first", "MLA slots",
     "MLA page table", "MLA lengths", "MLA query offsets"];
+/// Persistent 256-byte per-lane device step header holding `DecodeStepHeader`
+/// (`live_rows` at byte offset 0) uploaded once per bucketed decode/verify step.
+pub const DECODE_STEP_HEADER: &str = "decode step header";
+pub const DECODE_STEP_HEADER_BYTES: usize = 256;
 /// Consumed entirely on the lane stream inside route/latent_up. Neither peer
 /// exchange nor a pending Spark wave retains these intermediates.
 pub const HOOK_SCRATCH: [&str; 3] = ["router logits", "latent input", "latent normalized"];
@@ -225,6 +229,7 @@ impl NativeLaneLayout {
         plane("router logits", &[unit, cfg.experts, 4])?;
         for name in ["route ids", "route weights"] { plane(name, &[rows, cfg.topk, 4])?; }
         plane("expert wire", &[rows, (3584 + 3584 / 32)])?;
+        plane(DECODE_STEP_HEADER, &[DECODE_STEP_HEADER_BYTES])?;
         // Phase-arena operands serve one unit's rows. Metadata has one bank
         // per possible call unit (sized below), never rewritten per layer.
         plane("KDA normalized", &[unit, cfg.kda_heads / ranks, cfg.kda_head_dim, 2])?;

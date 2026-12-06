@@ -87,6 +87,8 @@ pub(crate) struct Options<'a, const RANKS: usize = 2> {
     pub graphs: bool,
     /// `--decode-graphs` (default on): off charges no graph reserve and runs decode eagerly.
     pub decode_graphs: bool,
+    /// `--decode-graph-buckets` (`auto`, `on`, `off`): zero-waste `*d_live_rows` decode buckets.
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     pub ffn_mode: cuteafd_ffi::KimiFfnMode,
     pub hosted_layers: Option<Vec<usize>>,
     pub draft: Option<super::draft::Options>,
@@ -354,6 +356,26 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let context_programs = context_programs.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
     memory.sample("modules-context-attention")?;
+    let active_decode_rows = decode_rows.min(unit);
+    let decode_buckets = crate::shared::decode_graph::zero_waste_row_buckets(active_decode_rows);
+    let decode_buckets_active = crate::shared::decode_graph::resolve_decode_graph_buckets(
+        "kimi_k3",
+        options.decode_graph_buckets,
+        options.graphs && options.decode_graphs,
+        decode_buckets,
+        || combine_rank_live_requirements(&native, &context_programs, active_decode_rows),
+        |buckets| {
+            let mut thresholds = Vec::new();
+            for rank_programs in &native {
+                thresholds.extend(rank_programs.projection_thresholds(active_decode_rows)?);
+            }
+            crate::shared::decode_graph::check_bucket_thresholds(buckets, &thresholds)
+        },
+    )?;
+    if decode_buckets_active {
+        crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
+            .validate("kimi_k3 tail", None)?;
+    }
     let diagnostics = cuteafd_loader::serving_capacity::peer_wait_diagnostics();
     let inventory = RuntimeInventory::measure(library, &options.devices, InventoryPhase::PreWeight, |_| {
         if RANKS == 2 {
@@ -593,6 +615,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let engine = Engine::load_admitted(library, streams, lane_streams, draft, draft_records, admitted, options.expert_usage_reader.clone(), checkpoint, native, context_programs, peer, hops,
         options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, pmul.map(|roles| roles.spark), &mut memory)?
         .with_served_context(options.max_context)?;
+    engine.set_decode_graph_buckets(decode_buckets_active)?;
     std::mem::take(&mut media.push).commit()?;
     if let Some(dump) = options.role.golden_diagnostic(super::dsa_dump::ENV_DIR, super::dsa_dump::DsaDump::from_env)? {
         engine.attach_dsa_dump(dump)?;
@@ -613,15 +636,27 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         let capture_started = std::time::Instant::now();
         // Prewarm reachable decode/verify geometry only; row-window prefill
         // stays eager and unselected replayable geometry can capture lazily.
-        let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
-            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), options.slots, unit, decode_rows);
-        let bases = graph_policies.iter().map(|policy| policy.base_bytes).collect::<Vec<_>>();
-        let bootstraps = (0..RANKS).map(|rank|
-            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_bootstrap(RANKS, rank)).collect::<Vec<_>>();
-        let prewarm = super::graphs::fit_prewarm(prewarm,
-            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), &bases, &bootstraps);
+        let prewarm = if decode_buckets_active {
+            let include_speculative = verify_rows > 0 || options.draft.is_some();
+            super::graphs::bucketed_prewarm_keys(
+                &set.keys,
+                decode_buckets,
+                include_speculative,
+                unit,
+                decode_rows,
+            )
+        } else {
+            let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
+                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), options.slots, unit, decode_rows);
+            let bases = graph_policies.iter().map(|policy| policy.base_bytes).collect::<Vec<_>>();
+            let bootstraps = (0..RANKS).map(|rank|
+                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_bootstrap(RANKS, rank)).collect::<Vec<_>>();
+            super::graphs::fit_prewarm(prewarm,
+                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), &bases, &bootstraps)
+        };
         tracing::info!(entries = prewarm.len(), attention_entries = prewarm.iter()
             .filter(|key| matches!(key.op, super::graphs::Op::Attention { .. })).count(),
+            decode_buckets_active,
             "Kimi selected startup prewarm keys");
         // Banks attach either way. Under `GRAPH_PREWARM=off` rank-local step banks
         // decline startup tickets and capture on first use; context banks span
@@ -696,6 +731,25 @@ fn check_attention(attention: Option<cuteafd_loader::placement::AttentionPlaceme
         ensure!(ranks == 2 && graphs, "Kimi context requires two ranks and startup decode graphs");
     }
     Ok(())
+}
+
+fn combine_rank_live_requirements<const RANKS: usize>(
+    native: &[Rc<NativePrograms<'_>>; RANKS],
+    context_programs: &[Option<Rc<super::context::Programs<'_>>>; RANKS],
+    max_bucket_rows: usize,
+) -> crate::shared::decode_graph::LiveDecodeRequirements {
+    let mut ineligible = Vec::new();
+    let mut missing = Vec::new();
+    for rank in 0..RANKS {
+        let req = native[rank].live_decode_requirements(context_programs[rank].as_deref(), max_bucket_rows);
+        ineligible.extend(req.ineligible);
+        missing.extend(req.missing);
+    }
+    ineligible.sort();
+    ineligible.dedup();
+    missing.sort();
+    missing.dedup();
+    crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, missing)
 }
 
 pub(super) fn code_demand(rank: usize, pending: u64) -> Result<Demand> {

@@ -113,6 +113,50 @@ pub(crate) fn prewarm_keys_with_limit(_cfg: &KimiK3Config, inventory: &[Key], la
     keys
 }
 
+/// Expand every admitted `(lane, rank, op)` template across the active zero-waste
+/// `*d_live_rows` decode/verify bucket ladder (`buckets`), bounded by `capacity.min(decode_rows)`.
+///
+/// Speculative verify keys (`speculative = true`) are included for `bucket >= 2` when
+/// `include_speculative` is true, covering every legal flattened verify width `2..=decode_rows`
+/// with zero steady-state runtime captures.
+pub(crate) fn bucketed_prewarm_keys(
+    inventory: &[Key],
+    buckets: &[usize],
+    include_speculative: bool,
+    capacity: usize,
+    decode_rows: usize,
+) -> Vec<Key> {
+    let limit = capacity.min(decode_rows);
+    let mut keys = std::collections::HashSet::new();
+    for &bucket in buckets {
+        if !(1..=limit).contains(&bucket) {
+            continue;
+        }
+        for &template in inventory {
+            match template.op {
+                Op::Ffn(layer) => {
+                    keys.insert(Key { rows: bucket, op: Op::Ffn(layer), ..template });
+                }
+                Op::Attention { layer, .. } => {
+                    keys.insert(Key { rows: bucket, op: Op::Attention { layer, speculative: false }, ..template });
+                    if include_speculative && bucket >= 2 {
+                        keys.insert(Key { rows: bucket, op: Op::Attention { layer, speculative: true }, ..template });
+                    }
+                }
+                Op::Context { layer, .. } => {
+                    keys.insert(Key { rows: bucket, op: Op::Context { layer, speculative: false }, ..template });
+                    if include_speculative && bucket >= 2 {
+                        keys.insert(Key { rows: bucket, op: Op::Context { layer, speculative: true }, ..template });
+                    }
+                }
+            }
+        }
+    }
+    let mut keys = keys.into_iter().collect::<Vec<_>>();
+    keys.sort_by_cached_key(|key| format!("{key:?}"));
+    keys
+}
+
 /// Fit whole geometries against the admitted prewarm base, never runtime EXTRA.
 /// Measured geometry shares use the same costs that produced the base. Only
 /// unmeasured entries use the provisional per-executable census.
@@ -364,6 +408,20 @@ impl<'a> Graphs<'a> {
             if !prewarm_selected(kimi_layout(core, ranks), key, false) || self.cached(&key) { continue }
             let pinned = pinned(core, ranks, key);
             let Some(mut ticket) = self.bank_mut(key.op).cache_ticket(&key, pinned, None) else { continue };
+            if self.capture(stream, key, ticket, &mut || body(key))? { captured += 1; }
+        }
+        Ok(captured)
+    }
+
+    /// Best-effort startup prewarm across the active zero-waste `*d_live_rows` bucket ladder.
+    /// Pins bucket `1` (C1 decode) and admits wider buckets through the bounded device reserve.
+    pub(crate) fn prewarm_bucketed(&mut self, stream: &Stream<'a>, keys: &[Key],
+        mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
+        let mut captured = 0;
+        for &key in keys {
+            if self.cached(&key) { continue }
+            let pinned = key.rows == 1;
+            let Some(ticket) = self.bank_mut(key.op).cache_ticket(&key, pinned, None) else { continue };
             if self.capture(stream, key, ticket, &mut || body(key))? { captured += 1; }
         }
         Ok(captured)
@@ -911,5 +969,41 @@ mod tests {
         }
         assert!(verify.keys.len() > small.keys.len());
         Ok(())
+    }
+
+    #[test]
+    fn bucketed_prewarm_keys_cover_zero_waste_ladder_and_speculative_verify() {
+        use crate::shared::decode_graph::zero_waste_row_buckets;
+        let templates = [
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Context { layer: 3, speculative: false } },
+        ];
+        // Plain decode only (no drafter): 7 buckets x 3 ops = 21 keys, zero speculative.
+        let buckets_64 = zero_waste_row_buckets(64);
+        let plain = bucketed_prewarm_keys(&templates, buckets_64, false, 4096, 64);
+        assert_eq!(plain.len(), 7 * 3);
+        assert!(plain.iter().all(|k| !k.op.speculative()));
+        for &b in buckets_64 {
+            assert!(plain.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Ffn(0) }));
+            assert!(plain.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Attention { layer: 0, speculative: false } }));
+            assert!(plain.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Context { layer: 3, speculative: false } }));
+        }
+        // With speculation: adds speculative=true for Attention & Context on buckets >= 2 (6 buckets x 2 = +12).
+        let spec = bucketed_prewarm_keys(&templates, buckets_64, true, 4096, 64);
+        assert_eq!(spec.len(), 7 * 3 + 6 * 2);
+        assert!(!spec.contains(&Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: true } }));
+        assert!(!spec.contains(&Key { lane: 0, rank: 0, rows: 1, op: Op::Context { layer: 3, speculative: true } }));
+        for &b in &buckets_64[1..] {
+            assert!(spec.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Attention { layer: 0, speculative: true } }));
+            assert!(spec.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Context { layer: 3, speculative: true } }));
+        }
+        // Wide 128 ladder extends with 96 and 128; capacity clamp excludes buckets > capacity.
+        let buckets_128 = zero_waste_row_buckets(128);
+        let wide = bucketed_prewarm_keys(&templates, buckets_128, true, 4096, 128);
+        assert_eq!(wide.len(), 9 * 3 + 8 * 2);
+        let clamped = bucketed_prewarm_keys(&templates, buckets_128, false, 16, 128);
+        assert!(clamped.iter().all(|k| k.rows <= 16));
+        assert_eq!(clamped.len(), 4 * 3);
     }
 }

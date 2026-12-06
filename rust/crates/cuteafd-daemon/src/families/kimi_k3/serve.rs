@@ -11,6 +11,9 @@ pub(crate) struct ServeArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` bucketed decode/verify CUDA graphs (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, default_value = "auto")]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)] pub media: crate::shared::vision::still::Options,
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
@@ -133,6 +136,8 @@ impl ServeArgs {
             formats.require_qualified_decode_rows(usize::try_from(rows)?)?;
         }
         self.resolved_decode_rows()?;
+        ensure!(self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On || self.decode_graphs,
+            "Kimi --decode-graph-buckets on requires --decode-graphs true");
         ensure!(self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Kimi serving requires exact prefix frontiers");
         ensure!(matches!(self.token_io.embed_placement, crate::shared::token_io::EmbedPlacement::Gpu),
@@ -219,6 +224,7 @@ pub(super) fn startup_options<'a, const RANKS: usize>(args: &'a ServeArgs,
         // A selection dump reads back inside the step: serve without startup graphs.
         graphs: crate::shared::selection_dump::shared("kimi_k3")?.is_none(),
         decode_graphs: args.decode_graphs,
+        decode_graph_buckets: args.decode_graph_buckets,
         ffn_mode: cuteafd_ffi::KimiFfnMode::default(), hosted_layers: None, draft, verify_rows: 0,
         decode_rows: args.resolved_decode_rows()?, prefix: Some(&args.prefix),
         #[cfg(test)] prove_serve_admission: false,
@@ -780,6 +786,31 @@ mod tests {
             }
             args(&["--peers", peers, "--mla-kv-cache", kv])?.validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
             args(&["--peers", peers, "--split-device", "1", "--mla-kv-cache", kv])?.validate_integer_kv(&k3_bf16_cp, &k3_cfg)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_graph_buckets_defaults_auto_parses_all_modes_and_requires_decode_graphs() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert_eq!(args(&[])?.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (value, expected) in [
+            ("auto", DecodeGraphBuckets::Auto),
+            ("on", DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off),
+        ] {
+            let parsed = args(&["--decode-graph-buckets", value])?;
+            assert_eq!(parsed.decode_graph_buckets, expected);
+            parsed.validate()?;
+        }
+        assert!(args(&["--decode-graph-buckets", "bogus"]).is_err());
+        // `--decode-graph-buckets on` with `--decode-graphs false` fails closed in validate().
+        let bad = args(&["--decode-graphs", "false", "--decode-graph-buckets", "on"])?;
+        let err = format!("{:#}", bad.validate().unwrap_err());
+        assert!(err.contains("--decode-graph-buckets on requires --decode-graphs true"), "{err}");
+        // `auto` and `off` are allowed with `--decode-graphs false`.
+        for mode in ["auto", "off"] {
+            args(&["--decode-graphs", "false", "--decode-graph-buckets", mode])?.validate()?;
         }
         Ok(())
     }

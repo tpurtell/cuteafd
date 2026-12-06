@@ -267,11 +267,15 @@ impl KvFormats {
         MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).filter(|name| !own.contains_key(name)).collect()
     }
 
-    /// `set` without the [`Self::excluded_programs`].
+    /// `set` without the [`Self::excluded_programs`] (or their `*_live` decode twins).
     pub fn launch_programs(self, mut set: ProgramSet) -> ProgramSet {
         let excluded = self.excluded_programs();
-        set.names.retain(|name| !excluded.contains(name));
-        set.scratch.retain(|(name, _)| !excluded.contains(name));
+        let is_excluded = |name: &str| {
+            excluded.contains(name)
+                || name.strip_suffix("_live").is_some_and(|base| excluded.contains(base))
+        };
+        set.names.retain(|name| !is_excluded(name));
+        set.scratch.retain(|(name, _)| !is_excluded(name));
         set
     }
 
@@ -355,16 +359,21 @@ impl KvFormats {
 
     /// Offline planner entry point: selects [`program_families`] from `manifest`, validates that
     /// every required [`Self::split_programs`] entry is exported by `manifest`, and unions once
-    /// with `native`.
+    /// with `native` (plus any exported `*_live` decode twins of `split`/`native`).
     pub fn charged_programs_from_manifest(self, manifest: &serde_json::Value,
         scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
-        let split = self.split_programs(scope)?;
+        let mut split = self.split_programs(scope)?;
         let available: BTreeSet<&str> = manifest["programs"].as_array()
             .context("Kimi program manifest has no programs")?
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
         Self::ensure_split_programs_present(&split, &available, "program manifest")?;
+        let live_extras: Vec<String> = split.iter().chain(native.iter())
+            .map(|name| format!("{name}_live"))
+            .filter(|live| available.contains(live.as_str()))
+            .collect();
+        split.extend(live_extras);
         self.charged_programs_with_split(
             ProgramSet::from_manifest(manifest, program_families(scope.is_k31)),
             scope,
@@ -375,13 +384,18 @@ impl KvFormats {
 
     /// Runtime startup entry point: selects [`program_families`] from loaded program names,
     /// validates that every required [`Self::split_programs`] entry is present in `names`, and
-    /// unions once with `native`.
+    /// unions once with `native` (plus any loaded `*_live` decode twins of `split`/`native`).
     pub fn charged_programs_from_names<'a>(self, names: impl IntoIterator<Item = &'a str>,
         scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
-        let split = self.split_programs(scope)?;
+        let mut split = self.split_programs(scope)?;
         let names: Vec<&'a str> = names.into_iter().collect();
         let available: BTreeSet<&str> = names.iter().copied().collect();
         Self::ensure_split_programs_present(&split, &available, "program table")?;
+        let live_extras: Vec<String> = split.iter().chain(native.iter())
+            .map(|name| format!("{name}_live"))
+            .filter(|live| available.contains(live.as_str()))
+            .collect();
+        split.extend(live_extras);
         self.charged_programs_with_split(
             ProgramSet::from_names(program_families(scope.is_k31), names),
             scope,
@@ -1052,5 +1066,40 @@ mod tests {
         let unknown = tempfile::tempdir().unwrap();
         std::fs::write(unknown.path().join("config.json"), "{}").unwrap();
         assert!(resolve_draft_kv_from_snapshot(unknown.path(), MlaKvLayout::Fp8).is_err());
+    }
+
+    #[test]
+    fn launch_programs_excludes_live_twins_of_excluded_kv_records() {
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent).unwrap();
+        let kept_live = "kimik3_dense_mla_decode_fp8_m64_live";
+        let excluded_live = "kimik3_dense_mla_decode_i8_m64_live";
+        let generic_live = "kimik3_attn_res_c2_add_live";
+        let set = fp8.launch_programs(ProgramSet::from_names(
+            program_families(true),
+            [kept_live, excluded_live, generic_live, "kimik31_sparse_mla_i4_m64_live"],
+        ));
+        assert!(set.names.iter().any(|n| n == kept_live));
+        assert!(set.names.iter().any(|n| n == generic_live));
+        assert!(!set.names.iter().any(|n| n == excluded_live));
+        assert!(!set.names.iter().any(|n| n == "kimik31_sparse_mla_i4_m64_live"));
+    }
+
+    #[test]
+    fn charged_programs_includes_optional_split_and_native_live_twins_when_present() {
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent).unwrap();
+        let scope = ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 1, decode_rows: 64 };
+        let split = fp8.split_programs(scope).unwrap();
+        let native = vec!["native_attention_n7168_k12288_m4096".to_string()];
+        let mut names: Vec<String> = split.clone();
+        names.extend(native.clone());
+        names.push("kda_fused_h96_m64_live".into());
+        names.push("kda_core_h96_m64_live".into());
+        names.push("native_attention_n7168_k12288_m4096_live".into());
+        names.push("kda_core_h48_m64_live".into()); // unrelated 2-RTX split live twin
+        let charged = fp8.charged_programs_from_names(names.iter().map(String::as_str), scope, &native).unwrap();
+        assert!(charged.names.contains(&"kda_fused_h96_m64_live".to_string()));
+        assert!(charged.names.contains(&"kda_core_h96_m64_live".to_string()));
+        assert!(charged.names.contains(&"native_attention_n7168_k12288_m4096_live".to_string()));
+        assert!(!charged.names.contains(&"kda_core_h48_m64_live".to_string()));
     }
 }
