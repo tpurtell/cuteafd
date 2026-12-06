@@ -355,6 +355,60 @@ mod draft_cli_tests {
         assert!(err.to_string().contains("--decode-graph-buckets on requires --decode-graphs true"), "{err:#}");
     }
 
+    #[test]
+    fn decode_graph_buckets_on_names_actual_reason_when_graphs_disabled_despite_flag() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        // All prerequisites met -> passes through.
+        check_decode_graph_buckets_graph_prereqs("glm5", DecodeGraphBuckets::On, true, false, 78, 78, true).unwrap();
+        // `Auto` / `Off` never fail closed here, and `decode_graphs = false` defers to the flag error.
+        for (mode, decode_graphs) in [
+            (DecodeGraphBuckets::Auto, true),
+            (DecodeGraphBuckets::Off, true),
+            (DecodeGraphBuckets::On, false),
+        ] {
+            check_decode_graph_buckets_graph_prereqs("glm5", mode, decode_graphs, true, 4, 78, false).unwrap();
+        }
+        // Selection dump active.
+        let err = check_decode_graph_buckets_graph_prereqs("glm5", DecodeGraphBuckets::On, true, true, 78, 78, true)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("selection dump active")
+                && msg.contains(crate::shared::selection_dump::ENV_DIR)
+                && !msg.contains("requires --decode-graphs true"),
+            "{msg}"
+        );
+        // Partial layer load.
+        let err = check_decode_graph_buckets_graph_prereqs("mistral_large4", DecodeGraphBuckets::On, true, false, 4, 88, true)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("mistral_large4:")
+                && msg.contains("partial layer load (4/88 layers loaded)")
+                && !msg.contains("requires --decode-graphs true"),
+            "{msg}"
+        );
+        // Zero graph reserves admitted.
+        let err = check_decode_graph_buckets_graph_prereqs("glm5", DecodeGraphBuckets::On, true, false, 78, 78, false)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("no decode graph reserve admitted")
+                && !msg.contains("requires --decode-graphs true"),
+            "{msg}"
+        );
+        // Combined reasons all appear.
+        let err = check_decode_graph_buckets_graph_prereqs("glm5", DecodeGraphBuckets::On, true, true, 2, 78, false)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("selection dump active")
+                && msg.contains("partial layer load (2/78 layers loaded)")
+                && msg.contains("no decode graph reserve admitted"),
+            "{msg}"
+        );
+    }
+
     #[derive(Parser)]
     struct Parse {
         #[command(flatten)]
@@ -1132,6 +1186,36 @@ impl ResolvedEngineArgs {
             &args.snapshot, &args.manifest, "glm5", args.max_context)?;
         Ok(Self { context: cuteafd_loader::placement::planner::Context::resolve(resolved.max_context as u64, requested_context), args: resolved, fp8_prefill })
     }
+}
+
+fn check_decode_graph_buckets_graph_prereqs(
+    family: &str,
+    mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    decode_graphs_arg: bool,
+    selection_dump_active: bool,
+    loaded_layers: usize,
+    total_layers: usize,
+    has_graph_reserve: bool,
+) -> Result<()> {
+    if mode != crate::shared::decode_graph::DecodeGraphBuckets::On || !decode_graphs_arg {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if selection_dump_active {
+        reasons.push(format!("selection dump active ({})", crate::shared::selection_dump::ENV_DIR));
+    }
+    if loaded_layers != total_layers {
+        reasons.push(format!("partial layer load ({loaded_layers}/{total_layers} layers loaded)"));
+    }
+    if !has_graph_reserve {
+        reasons.push("no decode graph reserve admitted".to_string());
+    }
+    ensure!(
+        reasons.is_empty(),
+        "{family}: --decode-graph-buckets on cannot activate because decode graphs are disabled: {}",
+        reasons.join("; ")
+    );
+    Ok(())
 }
 
 impl Opened {
@@ -2107,13 +2191,25 @@ impl Opened {
         self.startup_probe(&devices, "glm/transport-before-graphs", None, false)?;
         let graph_reserves = admitted.graphs.reserves().map_err(|e| anyhow::anyhow!("{e}"))?;
         let graph_bootstraps = admitted.graphs.bootstraps().to_vec();
-        let graphs_enabled = engine.selection_dump.is_none()
-            && engine.weights.layers.len() == self.cfg.layers
-            && graph_reserves.iter().any(|&bytes| bytes > 0);
+        let selection_dump_active = engine.selection_dump.is_some();
+        let loaded_layers = engine.weights.layers.len();
+        let has_graph_reserve = graph_reserves.iter().any(|&bytes| bytes > 0);
+        let graphs_enabled = !selection_dump_active
+            && loaded_layers == self.cfg.layers
+            && has_graph_reserve;
         engine.set_decode_graphs(args.decode_graphs && graphs_enabled);
         if graphs_enabled {
             engine.configure_graph_cache(&admitted.graphs, &graph_reserves, &graph_bootstraps)?;
         }
+        check_decode_graph_buckets_graph_prereqs(
+            self.cfg.family_id(),
+            args.decode_graph_buckets,
+            args.decode_graphs,
+            selection_dump_active,
+            loaded_layers,
+            self.cfg.layers,
+            has_graph_reserve,
+        )?;
         let buckets_active = engine.set_decode_graph_buckets(args.decode_graph_buckets)?;
         cuteafd_bench::context::set_resolved(
             "decode-graph-buckets",

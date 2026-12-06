@@ -363,11 +363,13 @@ impl<'a> GlmEngine<'a> {
                 let retained = retained.context("GLM K6 split core has no retained row storage")?;
                 if !live_ptr.is_null() {
                     let core = projection.core_live(rows, input, weights, trellis_scratch, live_ptr, stream)?;
-                    // SAFETY: `core` and `retained` are disjoint rank-local buffers; `live_ptr`
-                    // points to this rank's persistent `DecodeStepHeader.live_rows`.
+                    // SAFETY: `core`, `retained`, and `stream` belong to this rank's active
+                    // device and outlive the ordered stream; `live_ptr` points to this rank's
+                    // persistent 4-byte aligned `DecodeStepHeader.live_rows`.
                     unsafe {
-                        programs.narrow.launch_live(core.ptr.cast_const(), retained.ptr, rows,
-                            weights.shape[0], live_ptr, stream)
+                        crate::shared::dense_trellis::retain_partial_live(
+                            &programs.narrow, core, retained, rows, weights.shape[0], live_ptr, stream,
+                        )
                     }
                 } else {
                     let core = projection.core(rows, input, weights, trellis_scratch, stream)?;

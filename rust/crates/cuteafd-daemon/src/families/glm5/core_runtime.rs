@@ -266,7 +266,7 @@ fn format_rank_live_issue(issue: String, rank: usize) -> String {
     if let Some((name, detail)) = issue.split_once(" (") {
         format!("{name} (rank {rank}: {detail}")
     } else {
-        issue
+        format!("{issue} (rank {rank})")
     }
 }
 
@@ -763,35 +763,141 @@ mod tests {
         // Missing output twin alone must surface even when fused K8 live is present (side == 2 egress).
         let (no_out, _) = run(true, true, false, true, true)?;
         assert!(no_out.ineligible.is_empty());
-        assert_eq!(no_out.missing, vec!["dense_trellis_k6_out_live".to_string()]);
+        assert_eq!(no_out.missing, vec!["dense_trellis_k6_out_live (rank 0)".to_string()]);
 
         // Missing K6 live twins surface non-fused input + core twins (never ineligible).
         let (no_k6, _) = run(false, true, true, true, true)?;
         assert!(no_k6.ineligible.is_empty());
         assert_eq!(no_k6.missing, vec![
-            "dense_trellis_k6_in_live".to_string(),
-            "dense_trellis_k6_k6_local_live".to_string(),
-            "dense_trellis_k6_k6_split_live".to_string(),
+            "dense_trellis_k6_in_live (rank 0)".to_string(),
+            "dense_trellis_k6_k6_local_live (rank 0)".to_string(),
+            "dense_trellis_k6_k6_split_live (rank 0)".to_string(),
         ]);
 
         // Missing fused K8 live twin surfaces fused live program (never non-fused K8).
         let (no_k8, _) = run(true, false, true, true, true)?;
         assert!(no_k8.ineligible.is_empty());
-        assert_eq!(no_k8.missing, vec!["dense_trellis_k6_k8_split_fused_live".to_string()]);
+        assert_eq!(no_k8.missing, vec!["dense_trellis_k6_k8_split_fused_live (rank 0)".to_string()]);
 
         // Missing native FP8 / BF16 live twins surface exact missing twin names.
         let (no_fp8, _) = run(true, true, true, false, true)?;
         assert!(no_fp8.ineligible.is_empty());
         assert_eq!(no_fp8.missing, vec![
-            format!("native_attention_n{n}_k{k}_m64_f32_live"),
-            format!("native_attention_n{n}_k{k}_m64_live"),
+            format!("native_attention_n{n}_k{k}_m64_f32_live (rank 0)"),
+            format!("native_attention_n{n}_k{k}_m64_live (rank 0)"),
         ]);
         let (no_bf16, _) = run(true, true, true, true, false)?;
         assert!(no_bf16.ineligible.is_empty());
         assert_eq!(no_bf16.missing, vec![
-            format!("draft_bf16_k{k}_n{n}_f32_live"),
-            format!("draft_bf16_k{k}_n{n}_live"),
+            format!("draft_bf16_k{k}_n{n}_f32_live (rank 0)"),
+            format!("draft_bf16_k{k}_n{n}_live (rank 0)"),
         ]);
+        Ok(())
+    }
+
+    #[test]
+    fn bare_missing_live_twins_preserve_distinct_rank_labels_across_two_ranks() -> Result<()> {
+        use crate::shared::decode_graph::{
+            check_bucket_thresholds, resolve_decode_graph_buckets, zero_waste_row_buckets,
+            DecodeGraphBuckets, LiveDecodeRequirements,
+        };
+        use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput};
+        use cuteafd_ffi::native_attention::Fp8Projections;
+        use serde_json::json;
+
+        assert_eq!(
+            format_rank_live_issue("dense_trellis_k6_out_live".to_string(), 0),
+            "dense_trellis_k6_out_live (rank 0)"
+        );
+        assert_eq!(
+            format_rank_live_issue("dense_trellis_k6_out_live".to_string(), 1),
+            "dense_trellis_k6_out_live (rank 1)"
+        );
+        assert_eq!(
+            format_rank_live_issue("dense_trellis_k6_out_live (ABI mismatch)".to_string(), 1),
+            "dense_trellis_k6_out_live (rank 1: ABI mismatch)"
+        );
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (k, n) = (128usize, 256usize);
+        let entries = vec![
+            json!({"name": "dense_trellis_k6_in", "capacity_rows": 4096,
+                "pointers": [{"name": "input"}, {"name": "suh"}, {"name": "rotated"}, {"name": "input_block_scales"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}}),
+            json!({"name": "dense_trellis_k6_in_live", "capacity_rows": 4096,
+                "pointers": [{"name": "input"}, {"name": "suh"}, {"name": "rotated"}, {"name": "input_block_scales"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "live_rows": true}}),
+            json!({"name": "dense_trellis_k6_k6_split", "capacity_rows": 4096,
+                "pointers": [{"name": "rotated_inputs"}, {"name": "payload"}, {"name": "input_block_scales"}, {"name": "partial"}, {"name": "output"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 4096 * n * 4},
+                "geometry": {"abi_version": 1, "input_features": k, "output_features": n,
+                    "bits": 6, "codebook": "mcg", "sharded_side": 2, "rotation_count": 1,
+                    "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                    "ctas_per_sm": 4, "decode_route_thresholds": [8, 16, 32]}}),
+            json!({"name": "dense_trellis_k6_k6_split_live", "capacity_rows": 64,
+                "pointers": [{"name": "rotated_inputs"}, {"name": "payload"}, {"name": "input_block_scales"}, {"name": "partial"}, {"name": "output"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 64 * n * 4},
+                "geometry": {"abi_version": 1, "input_features": k, "output_features": n,
+                    "bits": 6, "codebook": "mcg", "sharded_side": 2, "rotation_count": 1,
+                    "max_rows": 64, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                    "ctas_per_sm": 4, "decode_route_thresholds": [8, 16, 32], "live_rows": true}}),
+            json!({"name": "dense_trellis_k6_out", "capacity_rows": 4096,
+                "pointers": [{"name": "input"}, {"name": "svh"}, {"name": "output"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096}}),
+        ];
+        let manifest = json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [
+                {"shape": "k6_split", "input_features": k, "output_features": n, "sharded_side": 2,
+                 "codebook": "mcg", "native_input": "in", "native_program": "k6_split", "output_program": "out"},
+            ]}},
+            "programs": entries,
+        });
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(manifest)?;
+        let mut merged = std::collections::BTreeSet::new();
+        for rank in 0..2 {
+            let mut projections = BTreeMap::from([(
+                (k, n, 2, "mcg", 6),
+                Projection::load_geometry_bits_base_only(&programs, k, n, 2, 6, "mcg", 64, TrellisDType::Bf16)?,
+            )]);
+            let mut native_fp8 = [
+                Fp8Projections::load_base_only(&programs, &[], 64, ProjectionOutput::Bf16)?,
+            ];
+            let mut native_bf16 = [
+                DraftProjections::load_with_output_base_only(&programs, &[], 64, ProjectionOutput::Bf16)?,
+            ];
+            let req = bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank);
+            assert_eq!(req.missing, vec![format!("dense_trellis_k6_out_live (rank {rank})")]);
+            merged.extend(req.missing);
+        }
+        assert_eq!(
+            merged.iter().cloned().collect::<Vec<_>>(),
+            vec![
+                "dense_trellis_k6_out_live (rank 0)".to_string(),
+                "dense_trellis_k6_out_live (rank 1)".to_string(),
+            ]
+        );
+        let buckets = zero_waste_row_buckets(super::super::engine::DECODE_ROWS);
+        let err = resolve_decode_graph_buckets(
+            "glm5",
+            DecodeGraphBuckets::On,
+            true,
+            buckets,
+            || LiveDecodeRequirements::checked(Vec::new(), merged.iter().cloned().collect()),
+            |b| check_bucket_thresholds(b, &glm_projection_thresholds()),
+        ).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("dense_trellis_k6_out_live (rank 0)")
+                && msg.contains("dense_trellis_k6_out_live (rank 1)"),
+            "On diagnostic must keep both ranks distinct: {msg}"
+        );
         Ok(())
     }
 
@@ -1032,6 +1138,7 @@ mod tests {
         assert!(native_dense.contains("self.exchange()?.push_partial_to_live("));
         assert!(native_dense.contains("self.exchange()?.reduce_partial_narrow_on_live("));
         assert!(native_dense.contains("self.core_programs(rank)?.native_live("));
+        assert!(native_dense.contains("dense_trellis::retain_partial_live("));
         assert!(native_dense.contains("projection.local_partial_live("));
         assert!(core_rt.contains("self.native_fp8[0][f32].launch_live("));
         assert!(core_rt.contains("self.native_bf16[f32].launch_live("));

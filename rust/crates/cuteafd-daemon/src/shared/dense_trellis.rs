@@ -353,6 +353,30 @@ pub(crate) fn retain_partial(narrow: &F32Bf16Narrow<'_>, source: Buffer, destina
     // orders the producer and retains both owners until this stream drains.
     unsafe { narrow.launch(source.ptr, destination.ptr, count, stream) }
 }
+/// Zero-waste `*live_rows` variant of [`retain_partial`]: validates full bucket
+/// typed extents, alignment, `flags == 0`, matching devices, and disjointness
+/// before launching [`F32Bf16Narrow::launch_live`].
+///
+/// # Safety
+/// `source`, `destination`, and `stream` belong to the active device and remain
+/// live through the ordered launch; `live_rows` (when non-null) points to a
+/// live 4-byte aligned `u32`.
+pub(crate) unsafe fn retain_partial_live(
+    narrow: &F32Bf16Narrow<'_>,
+    source: Buffer,
+    destination: Buffer,
+    rows: usize,
+    width: usize,
+    live_rows: *const u32,
+    stream: *mut c_void,
+) -> Result<()> {
+    let elements = rows.checked_mul(width).context("K6 live partial extent overflow")?;
+    ensure!(live_rows as usize % 4 == 0, "K6 retained partial unaligned live_rows pointer");
+    validate_retained_partial(source, destination, elements)?;
+    // SAFETY: validated distinct full-bucket typed extents, alignment, flags, and device;
+    // caller guarantees live buffer/stream ownership and valid `live_rows` pointer.
+    unsafe { narrow.launch_live(source.ptr.cast_const(), destination.ptr, rows, width, live_rows, stream) }
+}
 fn validate_retained_partial(source: Buffer, destination: Buffer, count: usize) -> Result<()> {
     let input = count.checked_mul(4).filter(|&n| n > 0).context("K6 partial F32 extent overflow")?;
     let output = count.checked_mul(2).context("K6 partial BF16 extent overflow")?;
@@ -512,6 +536,63 @@ mod retained_tests {
             Buffer { ptr: 0x103eusize as *mut c_void, ..destination }, Buffer { flags: 1, ..destination }] {
             assert!(validate_retained_partial(source, bad, 16).is_err());
         }
+    }
+
+    #[test]
+    fn retain_partial_live_validates_buffers_before_launch_live() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let narrow = library.f32_bf16_narrow()?;
+        let live_word = 2u32;
+        let live_ptr = &live_word as *const u32;
+        let stream = std::ptr::null_mut();
+        // 4 rows * 8 width = 32 elements -> F32 source = 128 B, BF16 destination = 64 B.
+        let source = Buffer { ptr: 0x1000usize as *mut c_void, bytes: 128, device_id: 0, flags: 0 };
+        let destination = Buffer { ptr: 0x2000usize as *mut c_void, bytes: 64, device_id: 0, flags: 0 };
+
+        // Valid buffers pass pre-launch validation and reach `launch_live` (which fails closed
+        // on the CPU test fixture because it does not export `cuteafd_load_narrow_f32_bf16_live`).
+        let err = unsafe { retain_partial_live(&narrow, source, destination, 4, 8, live_ptr, stream) }.unwrap_err();
+        assert!(err.to_string().contains("cuteafd_load_narrow_f32_bf16_live"), "{err:#}");
+
+        // Checked multiplication overflow / zero rows / zero width rejected before `launch_live`.
+        for (rows, width) in [(0, 8), (4, 0), (usize::MAX, 8)] {
+            let err = unsafe { retain_partial_live(&narrow, source, destination, rows, width, live_ptr, stream) }.unwrap_err();
+            assert!(
+                !err.to_string().contains("cuteafd_load_narrow_f32_bf16_live"),
+                "expected validation error for ({rows}, {width}), got: {err:#}"
+            );
+        }
+
+        // Unaligned `live_rows` pointer rejected before `launch_live`.
+        let err = unsafe {
+            retain_partial_live(&narrow, source, destination, 4, 8, 1usize as *const u32, stream)
+        }.unwrap_err();
+        assert!(err.to_string().contains("unaligned live_rows"), "{err:#}");
+
+        // Undersized source/destination, overlapping buffers, mismatched devices, bad alignment,
+        // and nonzero flags are all rejected by `validate_retained_partial` before `launch_live`.
+        let bad_cases = [
+            ("undersized source", Buffer { bytes: 124, ..source }, destination, "extent/alignment"),
+            ("undersized destination", source, Buffer { bytes: 62, ..destination }, "extent/alignment"),
+            ("overlapping destination", source, Buffer { ptr: 0x1040usize as *mut c_void, ..destination }, "aliases accumulator"),
+            ("overlapping source", Buffer { ptr: 0x2020usize as *mut c_void, ..source }, destination, "aliases accumulator"),
+            ("mismatched device", source, Buffer { device_id: 1, ..destination }, "device mismatch"),
+            ("unaligned source", Buffer { ptr: 0x1002usize as *mut c_void, ..source }, destination, "extent/alignment"),
+            ("unaligned destination", source, Buffer { ptr: 0x2001usize as *mut c_void, ..destination }, "extent/alignment"),
+            ("nonzero flags", source, Buffer { flags: 1, ..destination }, "extent/alignment"),
+        ];
+        for (label, bad_src, bad_dst, expected) in bad_cases {
+            let err = unsafe {
+                retain_partial_live(&narrow, bad_src, bad_dst, 4, 8, live_ptr, stream)
+            }.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected) && !msg.contains("cuteafd_load_narrow_f32_bf16_live"),
+                "{label}: expected {expected:?} before launch_live, got: {msg}"
+            );
+        }
+        Ok(())
     }
 }
 
