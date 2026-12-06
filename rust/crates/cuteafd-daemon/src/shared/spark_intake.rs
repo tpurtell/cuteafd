@@ -271,6 +271,7 @@ fn resolve_landing_probe(setting: &str, probe: &Result<GpuLandingProbe>, h2d: Op
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LandingRouteKey {
+    setting: String,
     cuda_device: i32,
     rdma_device: String,
     port: u32,
@@ -280,26 +281,45 @@ struct LandingRouteKey {
 #[derive(Default)]
 struct LandingChoiceCache {
     explicit: Mutex<Option<IntakeChoice>>,
-    routes: Mutex<std::collections::HashMap<LandingRouteKey, IntakeChoice>>,
+    routes: Mutex<std::collections::HashMap<LandingRouteKey, Arc<OnceLock<IntakeChoice>>>>,
+}
+
+impl LandingChoiceCache {
+    fn get_or_init_route(&self, key: LandingRouteKey,
+        probe: impl FnOnce() -> IntakeChoice) -> IntakeChoice {
+        let slot = {
+            let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(routes.entry(key).or_insert_with(|| Arc::new(OnceLock::new())))
+        };
+        slot.get_or_init(probe).clone()
+    }
 }
 
 fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLibrary,
     route: LandingRoute<'_>) -> Result<IntakeChoice> {
     match setting {
         "host" | "pinned" => {
-            let mut explicit = cache.explicit.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(choice) = explicit.as_ref().filter(|choice| choice.setting == setting) {
-                return Ok(choice.clone());
-            }
-            let (mode, reason) = if setting == "host" {
-                (IntakeMode::Host, "CUTEAFD_SPARK_INTAKE=host".to_string())
-            } else {
-                (IntakeMode::Pinned, "CUTEAFD_SPARK_INTAKE=pinned".to_string())
+            let (choice, log) = {
+                let mut explicit = cache.explicit.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(choice) = explicit.as_ref().filter(|choice| choice.setting == setting) {
+                    (choice.clone(), false)
+                } else {
+                    let (mode, reason) = if setting == "host" {
+                        (IntakeMode::Host, "CUTEAFD_SPARK_INTAKE=host".to_string())
+                    } else {
+                        (IntakeMode::Pinned, "CUTEAFD_SPARK_INTAKE=pinned".to_string())
+                    };
+                    let choice = IntakeChoice {
+                        setting: setting.to_string(), mode, reason, probe: None, h2d_gbps: None,
+                    };
+                    *explicit = Some(choice.clone());
+                    (choice, true)
+                }
             };
-            let choice = IntakeChoice { setting: setting.to_string(), mode, reason, probe: None, h2d_gbps: None };
-            tracing::info!(setting = %choice.setting, mode = choice.mode.name(), reason = %choice.reason,
-                "Spark partial intake");
-            *explicit = Some(choice.clone());
+            if log {
+                tracing::info!(setting = %choice.setting, mode = choice.mode.name(), reason = %choice.reason,
+                    "Spark partial intake");
+            }
             Ok(choice)
         }
         "gpu" | "auto" => {
@@ -332,39 +352,40 @@ fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLib
                 }
             };
             let key = LandingRouteKey {
+                setting: setting.to_string(),
                 cuda_device,
                 rdma_device: rdma.device.clone(),
                 port: rdma.port,
                 gid_index: rdma.gid_index,
             };
-            let mut routes = cache.routes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(choice) = routes.get(&key) {
-                return Ok(choice.clone());
-            }
-            // Startup may leave the device/link idle during remote weight admission.
-            // Time landing only after exercising the same H2D path as `fabric --warmup`.
-            if let Err(error) = warm_landing_link(library) {
-                tracing::warn!("GPU landing warmup failed: {error:#}");
-            }
-            let probe = probe_gpu_landing_for_route(library, &rdma);
-            let h2d = match (&probe, setting) {
-                (Ok(p), "auto") if p.usable() => probe_h2d(library)
-                    .map_err(|error| tracing::warn!("H2D copy probe failed: {error:#}")).ok(),
-                _ => None,
-            };
-            let (mode, reason) = resolve_landing_probe(setting, &probe, h2d);
-            let choice = IntakeChoice { setting: setting.to_string(), mode, reason, probe: probe.ok(), h2d_gbps: h2d };
-            tracing::info!(
-                cuda_device = key.cuda_device,
-                rdma_device = %key.rdma_device,
-                port = key.port,
-                gid_index = key.gid_index,
-                setting = %choice.setting,
-                mode = choice.mode.name(),
-                reason = %choice.reason,
-                "Spark partial intake"
-            );
-            routes.insert(key, choice.clone());
+            let choice = cache.get_or_init_route(key, || {
+                // Startup may leave the device/link idle during remote weight admission.
+                // Time landing only after exercising the same H2D path as `fabric --warmup`.
+                if let Err(error) = warm_landing_link(library) {
+                    tracing::warn!("GPU landing warmup failed: {error:#}");
+                }
+                let probe = probe_gpu_landing_for_route(library, &rdma);
+                let h2d = match (&probe, setting) {
+                    (Ok(p), "auto") if p.usable() => probe_h2d(library)
+                        .map_err(|error| tracing::warn!("H2D copy probe failed: {error:#}")).ok(),
+                    _ => None,
+                };
+                let (mode, reason) = resolve_landing_probe(setting, &probe, h2d);
+                let choice = IntakeChoice {
+                    setting: setting.to_string(), mode, reason, probe: probe.ok(), h2d_gbps: h2d,
+                };
+                tracing::info!(
+                    cuda_device,
+                    rdma_device = %rdma.device,
+                    port = rdma.port,
+                    gid_index = rdma.gid_index,
+                    setting = %choice.setting,
+                    mode = choice.mode.name(),
+                    reason = %choice.reason,
+                    "Spark partial intake"
+                );
+                choice
+            });
             Ok(choice)
         }
         other => anyhow::bail!("CUTEAFD_SPARK_INTAKE={other:?} is not one of auto, gpu, pinned, host"),
@@ -372,7 +393,7 @@ fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLib
 }
 
 /// Resolves `CUTEAFD_SPARK_INTAKE` (and probes dma-buf landing over `route`
-/// for `auto` and `gpu`), cached per `(cuda_device, rdma_device, port, gid_index)`.
+/// for `auto` and `gpu`), cached per `(setting, cuda_device, rdma_device, port, gid_index)`.
 pub(crate) fn choose_mode(library: &NativeLibrary, route: LandingRoute<'_>) -> Result<IntakeChoice> {
     static CHOICES: OnceLock<LandingChoiceCache> = OnceLock::new();
     let setting = std::env::var("CUTEAFD_SPARK_INTAKE").unwrap_or_else(|_| "auto".into());
@@ -2173,10 +2194,219 @@ mod tests {
             .split("pub(crate) fn choose_mode(").next().unwrap();
         let warmup = choose.find("warm_landing_link(library)").unwrap();
         let timed = choose.find("probe_gpu_landing_for_route(library, &rdma)").unwrap();
-        assert!(choose.find("routes.get(&key)").unwrap() < warmup, "cached choices must not warm again");
+        assert!(choose.find("cache.get_or_init_route(").unwrap() < warmup, "cached choices must not warm again");
         assert!(choose.find("\"gpu\" | \"auto\" =>").unwrap() < warmup,
             "explicit host/pinned must not probe or warm");
         assert!(warmup < timed, "cold PCIe/device rates must not choose the serving path");
+    }
+
+    #[test]
+    fn landing_choice_cache_does_not_hold_map_lock_during_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) { self.release(); }
+        }
+
+        let make_choice = |setting: &str, mode: IntakeMode, reason: &str| IntakeChoice {
+            setting: setting.into(), mode, reason: reason.into(), probe: None, h2d_gbps: None,
+        };
+        let cache = Arc::new(LandingChoiceCache::default());
+        let cached_key = LandingRouteKey {
+            setting: "auto".into(), cuda_device: 0, rdma_device: "mlx5_0".into(), port: 1, gid_index: 3,
+        };
+        let slow_key = LandingRouteKey {
+            setting: "auto".into(), cuda_device: 1, rdma_device: "mlx5_0".into(), port: 1, gid_index: 3,
+        };
+        let other_key = LandingRouteKey {
+            setting: "gpu".into(), cuda_device: 2, rdma_device: "mlx5_1".into(), port: 1, gid_index: 3,
+        };
+
+        let seeded = cache.get_or_init_route(cached_key.clone(), || {
+            make_choice("auto", IntakeMode::Gpu, "pre-cached route")
+        });
+        assert_eq!(seeded.reason, "pre-cached route");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let slow_cache = Arc::clone(&cache);
+        let slow_key_t1 = slow_key.clone();
+        let slow_thread = std::thread::spawn(move || {
+            slow_cache.get_or_init_route(slow_key_t1, || {
+                entered_tx.send(()).expect("signal probe entry");
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release slow probe");
+                make_choice("auto", IntakeMode::Gpu, "slow route probed once")
+            })
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5))
+            .expect("slow probe thread must enter its probe closure");
+
+        // While slow_key is actively inside its probe closure, a cached-key lookup must complete
+        // immediately without blocking on slow_key or invoking its fallback closure.
+        let (hit_tx, hit_rx) = mpsc::channel();
+        let hit_cache = Arc::clone(&cache);
+        let hit_key = cached_key.clone();
+        let hit_thread = std::thread::spawn(move || {
+            let choice = hit_cache.get_or_init_route(hit_key, || {
+                panic!("cached key must not re-run probe closure")
+            });
+            let _ = hit_tx.send(choice);
+        });
+        let hit = hit_rx.recv_timeout(Duration::from_secs(2))
+            .expect("cached key lookup blocked while another key was probing");
+        assert_eq!(hit.mode, IntakeMode::Gpu);
+        assert_eq!(hit.reason, "pre-cached route");
+        hit_thread.join().expect("hit thread join");
+
+        // A different uncached key must also insert and complete its own probe concurrently.
+        let (other_tx, other_rx) = mpsc::channel();
+        let other_cache = Arc::clone(&cache);
+        let other_key_t3 = other_key.clone();
+        let other_thread = std::thread::spawn(move || {
+            let choice = other_cache.get_or_init_route(other_key_t3, || {
+                make_choice("gpu", IntakeMode::Gpu, "concurrent other key")
+            });
+            let _ = other_tx.send(choice);
+        });
+        let other = other_rx.recv_timeout(Duration::from_secs(2))
+            .expect("distinct uncached key blocked while another key was probing");
+        assert_eq!(other.setting, "gpu");
+        assert_eq!(other.reason, "concurrent other key");
+        other_thread.join().expect("other thread join");
+
+        // A concurrent lookup on the SAME slow_key waits for the first probe and does not re-probe.
+        let duplicate_probes = Arc::new(AtomicUsize::new(0));
+        let dup_probes = Arc::clone(&duplicate_probes);
+        let (dup_tx, dup_rx) = mpsc::channel();
+        let dup_cache = Arc::clone(&cache);
+        let slow_key_t4 = slow_key.clone();
+        let dup_thread = std::thread::spawn(move || {
+            let choice = dup_cache.get_or_init_route(slow_key_t4, || {
+                dup_probes.fetch_add(1, Ordering::SeqCst);
+                make_choice("auto", IntakeMode::Pinned, "duplicate probe must not run")
+            });
+            let _ = dup_tx.send(choice);
+        });
+        assert!(matches!(dup_rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "same-key concurrent lookup must wait for the in-flight probe");
+
+        release_guard.release();
+        let slow = slow_thread.join().expect("slow thread join");
+        let dup = dup_rx.recv_timeout(Duration::from_secs(2))
+            .expect("same-key waiter must complete once in-flight probe finishes");
+        dup_thread.join().expect("dup thread join");
+        assert_eq!(slow.reason, "slow route probed once");
+        assert_eq!(dup.reason, "slow route probed once");
+        assert_eq!(duplicate_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn choose_mode_isolates_gpu_and_auto_settings_on_same_route() -> Result<()> {
+        fn copy_fixed<const N: usize>(value: &str) -> [std::ffi::c_char; N] {
+            let mut out = [0 as std::ffi::c_char; N];
+            for (dst, &src) in out.iter_mut().zip(value.as_bytes()).take(N - 1) {
+                *dst = src as std::ffi::c_char;
+            }
+            out
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+
+        let make_probe = |cuda_device: i32, gpu_gbps: f64, host_gbps: f64| {
+            cuteafd_ffi::CuteafdRdmaGpuLandingProbe {
+                cuda_device,
+                dma_buf_supported: 1,
+                gpudirect_rdma_supported: 1,
+                writes_ordering: 100,
+                registered: 1,
+                gpu_gbps,
+                host_gbps,
+                device_name: copy_fixed(""),
+                status: copy_fixed("dma-buf landing verified"),
+                can_flush_remote_writes: 0,
+                flush_writes_options: 0,
+                same_root_complex: 0,
+                rdma_root_bus: copy_fixed("pci0000:00"),
+                gpu_root_bus: copy_fixed("pci0000:10"),
+            }
+        };
+        // GPU 0: usable landing, but slow enough (1.0 vs 52.4 host) that `auto` chooses Pinned while `gpu` chooses Gpu.
+        let slow_usable = make_probe(0, 1.0, 52.4);
+        // GPU 1: fast landing (19.6 vs 35.0 host) where both `auto` and `gpu` choose Gpu, but differ in H2D/setting/reason.
+        let fast_usable = make_probe(1, 19.6, 35.0);
+        fixture.configure_gpu_landing_probe(&library, 0, Some(&slow_usable), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+        fixture.configure_gpu_landing_probe(&library, 1, Some(&fast_usable), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+
+        let cache = LandingChoiceCache::default();
+        let route = || Ok(cuteafd_transport::fabric::RdmaSelection {
+            device: "mlx5_0".into(), port: 1, gid_index: 3,
+        });
+
+        // Direction 1: "gpu" -> "auto" on GPU 0 must NOT reuse "gpu"'s cached IntakeMode::Gpu.
+        library.cuda_set_device(0)?;
+        let gpu_first = choose_mode_in(&cache, "gpu", &library, &route)?;
+        assert_eq!(gpu_first.setting, "gpu");
+        assert_eq!(gpu_first.mode, IntakeMode::Gpu);
+        assert!(gpu_first.h2d_gbps.is_none(), "explicit gpu setting must skip H2D probe");
+        assert!(gpu_first.reason.contains("into GPU vs"), "{}", gpu_first.reason);
+        assert_eq!(preferred_choice(gpu_first.clone(), IntakePreference::Pinned).mode, IntakeMode::Gpu);
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 1);
+
+        let auto_after_gpu = choose_mode_in(&cache, "auto", &library, &route)?;
+        assert_eq!(auto_after_gpu.setting, "auto");
+        assert_eq!(auto_after_gpu.mode, IntakeMode::Pinned,
+            "switching gpu -> auto must run H2D comparison and downgrade slow landing to pinned");
+        assert!(auto_after_gpu.h2d_gbps.is_some(), "auto setting must run H2D probe");
+        assert!(auto_after_gpu.reason.contains("dma-buf landing verified but slow"), "{}", auto_after_gpu.reason);
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 2);
+
+        // Repeats of both settings hit their respective isolated cache slots.
+        let auto_repeat = choose_mode_in(&cache, "auto", &library, &route)?;
+        assert_eq!(auto_repeat.setting, "auto");
+        assert_eq!(auto_repeat.mode, IntakeMode::Pinned);
+        let gpu_repeat = choose_mode_in(&cache, "gpu", &library, &route)?;
+        assert_eq!(gpu_repeat.setting, "gpu");
+        assert_eq!(gpu_repeat.mode, IntakeMode::Gpu);
+        assert!(gpu_repeat.h2d_gbps.is_none());
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 2);
+
+        // Direction 2: "auto" -> "gpu" on GPU 1 preserves distinct setting, reason, H2D, and preferred_choice behavior.
+        library.cuda_set_device(1)?;
+        let auto_fast = choose_mode_in(&cache, "auto", &library, &route)?;
+        assert_eq!(auto_fast.setting, "auto");
+        assert_eq!(auto_fast.mode, IntakeMode::Gpu);
+        assert!(auto_fast.h2d_gbps.is_some());
+        assert!(auto_fast.reason.contains("of the pinned path's"), "{}", auto_fast.reason);
+        assert_eq!(preferred_choice(auto_fast.clone(), IntakePreference::Pinned).mode, IntakeMode::Pinned);
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 3);
+
+        let gpu_after_auto = choose_mode_in(&cache, "gpu", &library, &route)?;
+        assert_eq!(gpu_after_auto.setting, "gpu");
+        assert_eq!(gpu_after_auto.mode, IntakeMode::Gpu);
+        assert!(gpu_after_auto.h2d_gbps.is_none());
+        assert!(gpu_after_auto.reason.contains("into GPU vs"), "{}", gpu_after_auto.reason);
+        assert_eq!(preferred_choice(gpu_after_auto.clone(), IntakePreference::Pinned).mode, IntakeMode::Gpu);
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 4);
+
+        // Repeats on GPU 1 also hit cache cleanly.
+        assert_eq!(choose_mode_in(&cache, "auto", &library, &route)?.setting, "auto");
+        assert_eq!(choose_mode_in(&cache, "gpu", &library, &route)?.setting, "gpu");
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 4);
+        Ok(())
     }
 
     #[test]

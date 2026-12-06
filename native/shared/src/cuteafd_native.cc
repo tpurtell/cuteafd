@@ -4907,12 +4907,10 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
   const char* resolved_rdma_name = ibv_get_device_name(device);
   set_fixed_string(out->device_name, sizeof(out->device_name),
                    resolved_rdma_name != nullptr ? resolved_rdma_name : "");
-  const cuteafd::PciRootTopology topology = cuteafd::resolve_rdma_gpu_root_topology(
-      resolved_rdma_name != nullptr ? resolved_rdma_name : "", gpu_pci_bus_id);
-  set_fixed_string(out->rdma_root_bus, sizeof(out->rdma_root_bus),
-                   topology.rdma_root_bus.c_str());
-  set_fixed_string(out->gpu_root_bus, sizeof(out->gpu_root_bus), topology.gpu_root_bus.c_str());
-  out->same_root_complex = topology.same_root_complex ? 1 : 0;
+  const std::string rdma_root_bus =
+      cuteafd::resolve_rdma_root_bus(resolved_rdma_name != nullptr ? resolved_rdma_name : "");
+  set_fixed_string(out->rdma_root_bus, sizeof(out->rdma_root_bus), rdma_root_bus.c_str());
+  out->same_root_complex = cuteafd::same_pci_root_complex(rdma_root_bus, gpu_root_bus) ? 1 : 0;
   ibv_context* context = ibv_open_device(device);
   ibv_free_device_list(devices);
   ibv_pd* pd = nullptr;

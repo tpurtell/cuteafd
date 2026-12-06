@@ -75,6 +75,10 @@ constexpr uint32_t kMaxSlots = 16;
 constexpr uint32_t kFrameMagic = 0x390D8ABFu;
 constexpr size_t kLatencySampleCap = 100000;
 constexpr size_t kSyncWordStrideU32 = 16;  // 64B cache-line spacing per sync word
+constexpr size_t kMaxPayloadBytes = 64ull * 1024ull * 1024ull;
+constexpr size_t kMaxBgH2dBytes = 1024ull * 1024ull * 1024ull;
+constexpr size_t kMaxBgNicBytes = 64ull * 1024ull * 1024ull;
+constexpr size_t kMaxBwBytes = 1024ull * 1024ull * 1024ull;
 
 struct Config {
   int device = 0;
@@ -368,6 +372,23 @@ void check_cu(CUresult res, const char* what) {
 
 size_t align_up(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
+}
+
+uint32_t checked_u32_sge_length(size_t bytes, const char* what) {
+  if (bytes == 0 || bytes > static_cast<size_t>(UINT32_MAX)) {
+    die(std::string(what) + " (" + std::to_string(bytes) +
+        " bytes) exceeds 32-bit ibv_sge.length bound (" + std::to_string(UINT32_MAX) + " bytes)");
+  }
+  return static_cast<uint32_t>(bytes);
+}
+
+void check_rdma_msg_size(size_t bytes, const ibv_port_attr& port_attr, const char* what) {
+  (void)checked_u32_sge_length(bytes, what);
+  if (port_attr.max_msg_sz > 0u && bytes > static_cast<size_t>(port_attr.max_msg_sz)) {
+    die(std::string(what) + " (" + std::to_string(bytes) +
+        " bytes) exceeds HCA port max_msg_sz (" + std::to_string(port_attr.max_msg_sz) +
+        " bytes)");
+  }
 }
 
 std::string trim_copy(const std::string& s) {
@@ -748,8 +769,10 @@ class BackgroundNicWriteFlood {
   void start(ibv_context* ib_ctx, const ibv_port_attr& port_attr, const ibv_gid& local_gid,
              const Config& cfg) {
     if (running_) return;
+    check_rdma_msg_size(cfg.bg_nic_bytes, port_attr, "bg_nic frame");
     device_ = cfg.device;
     frame_bytes_ = cfg.bg_nic_bytes;
+    frame_bytes_u32_ = checked_u32_sge_length(frame_bytes_, "bg_nic frame");
     const size_t total_gpu_bytes = frame_bytes_ * kDepth;
     gpu_ = alloc_gpu_dmabuf_backing(device_, total_gpu_bytes, cfg.alloc_mode);
     check_cuda(cudaHostAlloc(&host_buf_, frame_bytes_, cudaHostAllocPortable),
@@ -821,7 +844,7 @@ class BackgroundNicWriteFlood {
   void post_write(uint32_t slot) {
     ibv_sge sge = {};
     sge.addr = reinterpret_cast<uint64_t>(host_buf_);
-    sge.length = static_cast<uint32_t>(frame_bytes_);
+    sge.length = frame_bytes_u32_;
     sge.lkey = host_mr_->lkey;
     ibv_send_wr wr = {};
     wr.wr_id = slot;
@@ -874,6 +897,7 @@ class BackgroundNicWriteFlood {
 
   int device_ = 0;
   size_t frame_bytes_ = 0;
+  uint32_t frame_bytes_u32_ = 0;
   GpuBuffer gpu_;
   void* host_buf_ = nullptr;
   ibv_pd* pd_ = nullptr;
@@ -892,11 +916,18 @@ BandwidthResult run_bandwidth_probe(ibv_context* ib_ctx, const ibv_port_attr& po
                                     const ibv_gid& local_gid, const Config& cfg) {
   BandwidthResult res;
   if (cfg.bw_bytes == 0 || cfg.bw_iters == 0) return res;
+  if (cfg.bw_bytes > static_cast<size_t>(UINT32_MAX) - cfg.header_bytes) {
+    die("bw probe frame (--header-bytes + --bw-bytes) exceeds 32-bit ibv_sge.length bound");
+  }
+  const size_t frame_bytes = cfg.header_bytes + cfg.bw_bytes;
+  check_rdma_msg_size(frame_bytes, port_attr, "bw probe frame (--header-bytes + --bw-bytes)");
+  const uint32_t header_bytes_u32 = checked_u32_sge_length(cfg.header_bytes, "bw probe header");
+  const uint32_t bw_bytes_u32 = checked_u32_sge_length(cfg.bw_bytes, "bw probe payload");
+  const uint32_t frame_bytes_u32 = checked_u32_sge_length(frame_bytes, "bw probe frame");
   res.ran = true;
   res.bytes = cfg.bw_bytes;
   res.iters = cfg.bw_iters;
 
-  const size_t frame_bytes = cfg.header_bytes + cfg.bw_bytes;
   unsigned char* send_buf = nullptr;
   unsigned char* recv_buf = nullptr;
   check_cuda(cudaHostAlloc(&send_buf, frame_bytes, cudaHostAllocPortable), "bw send host alloc");
@@ -959,20 +990,19 @@ BandwidthResult run_bandwidth_probe(ibv_context* ib_ctx, const ibv_port_attr& po
     if (mode != 0) {
       check_cuda(cudaMemset(reinterpret_cast<void*>(gpu.aligned_ptr), 0, cfg.bw_bytes),
                  "bw clear gpu");
+      check_cuda(cudaDeviceSynchronize(), "bw clear gpu sync");
     }
     std::vector<double> samples;
     samples.reserve(cfg.bw_iters);
     for (uint32_t r = 0; r <= cfg.bw_iters; ++r) {
       ibv_sge recv_sge[2] = {};
-      recv_sge[0] = {reinterpret_cast<uint64_t>(recv_buf), static_cast<uint32_t>(cfg.header_bytes),
-                     recv_mr->lkey};
+      recv_sge[0] = {reinterpret_cast<uint64_t>(recv_buf), header_bytes_u32, recv_mr->lkey};
       if (mode == 0) {
-        recv_sge[1] = {reinterpret_cast<uint64_t>(recv_buf + cfg.header_bytes),
-                       static_cast<uint32_t>(cfg.bw_bytes), recv_mr->lkey};
+        recv_sge[1] = {reinterpret_cast<uint64_t>(recv_buf + cfg.header_bytes), bw_bytes_u32,
+                       recv_mr->lkey};
       } else {
         ibv_mr* target_mr = (mode == 1) ? gpu_mr_ro1 : gpu_mr_ro0;
-        recv_sge[1] = {static_cast<uint64_t>(gpu.aligned_ptr), static_cast<uint32_t>(cfg.bw_bytes),
-                       target_mr->lkey};
+        recv_sge[1] = {static_cast<uint64_t>(gpu.aligned_ptr), bw_bytes_u32, target_mr->lkey};
       }
       ibv_recv_wr rwr = {};
       rwr.wr_id = 1;
@@ -981,8 +1011,7 @@ BandwidthResult run_bandwidth_probe(ibv_context* ib_ctx, const ibv_port_attr& po
       ibv_recv_wr* bad_r = nullptr;
       if (ibv_post_recv(qp_rx, &rwr, &bad_r) != 0) die("bw probe ibv_post_recv failed");
 
-      ibv_sge send_sge = {reinterpret_cast<uint64_t>(send_buf), static_cast<uint32_t>(frame_bytes),
-                          send_mr->lkey};
+      ibv_sge send_sge = {reinterpret_cast<uint64_t>(send_buf), frame_bytes_u32, send_mr->lkey};
       ibv_send_wr swr = {};
       swr.wr_id = 2;
       swr.sg_list = &send_sge;
@@ -1180,6 +1209,7 @@ ArmResources build_arm_resources(ibv_context* ib_ctx, const ibv_port_attr& port_
   const uint32_t ranks = cfg.ranks;
   const uint32_t slots = cfg.slots;
   const size_t frame_bytes = cfg.header_bytes + cfg.payload_bytes;
+  check_rdma_msg_size(frame_bytes, port_attr, "arm frame (--header-bytes + --payload-bytes)");
   const uint32_t payload_words = static_cast<uint32_t>(cfg.payload_bytes / sizeof(uint64_t));
 
   // Page-aligned GPU landing region per rank so each rank exports its own interior dma-buf range.
@@ -1188,6 +1218,7 @@ ArmResources build_arm_resources(ibv_context* ib_ctx, const ibv_port_attr& port_
   r.gpu = alloc_gpu_dmabuf_backing(cfg.device, total_gpu_bytes, cfg.alloc_mode);
   check_cuda(cudaMemset(reinterpret_cast<void*>(r.gpu.aligned_ptr), 0, total_gpu_bytes),
              "clear arm gpu landing");
+  check_cuda(cudaStreamSynchronize(nullptr), "clear arm gpu landing sync");
   r.rank_gpu_base.resize(ranks);
   for (uint32_t rank = 0; rank < ranks; ++rank) {
     r.rank_gpu_base[rank] = r.gpu.aligned_ptr + static_cast<CUdeviceptr>(rank * r.rank_region_bytes);
@@ -1405,6 +1436,7 @@ void reset_arm_device_state(ArmResources& r, const Config& cfg) {
              "init d_error_words");
   check_cuda(cudaMemcpy(r.d_first_mismatch, &zero_mm, sizeof(zero_mm), cudaMemcpyHostToDevice),
              "init d_first_mismatch");
+  check_cuda(cudaStreamSynchronize(nullptr), "reset arm device state sync");
   for (uint32_t i = 0; i < cfg.slots + 2u; ++i) {
     reinterpret_cast<std::atomic<uint32_t>*>(r.sync_words_host + i * kSyncWordStrideU32)
         ->store(0u, std::memory_order_release);
@@ -1466,6 +1498,9 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
   const uint32_t ranks = cfg.ranks;
   const uint32_t slots = cfg.slots;
   const size_t frame_bytes = cfg.header_bytes + cfg.payload_bytes;
+  const uint32_t header_bytes_u32 = checked_u32_sge_length(cfg.header_bytes, "arm header");
+  const uint32_t payload_bytes_u32 = checked_u32_sge_length(cfg.payload_bytes, "arm payload");
+  const uint32_t frame_bytes_u32 = checked_u32_sge_length(frame_bytes, "arm frame");
   const uint32_t payload_words = static_cast<uint32_t>(cfg.payload_bytes / sizeof(uint64_t));
   const uint64_t sample_stride = std::max<uint64_t>(1ull, total_iters / kLatencySampleCap);
 
@@ -1571,19 +1606,19 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
           r.rx_header_buf + (static_cast<size_t>(rank) * slots + slot) * cfg.header_bytes;
       ibv_sge recv_sge[2] = {};
       recv_sge[0].addr = reinterpret_cast<uint64_t>(hdr_dst);
-      recv_sge[0].length = static_cast<uint32_t>(cfg.header_bytes);
+      recv_sge[0].length = header_bytes_u32;
       recv_sge[0].lkey = r.rx_header_mr[rank]->lkey;
 
       // Positive control Case A (seq == 9): redirect rank (ranks - 1)'s payload SGE
       // to dummy host scratch so GPU BAR1 retains truly stale VRAM bytes while header+CQE succeed.
       if (positive_control_mode && seq == 9u && rank == ranks - 1u) {
         recv_sge[1].addr = reinterpret_cast<uint64_t>(r.dummy_payload_buf);
-        recv_sge[1].length = static_cast<uint32_t>(cfg.payload_bytes);
+        recv_sge[1].length = payload_bytes_u32;
         recv_sge[1].lkey = r.rx_dummy_payload_mr[rank]->lkey;
       } else {
         recv_sge[1].addr =
             static_cast<uint64_t>(r.rank_gpu_base[rank] + static_cast<CUdeviceptr>(slot) * cfg.payload_bytes);
-        recv_sge[1].length = static_cast<uint32_t>(cfg.payload_bytes);
+        recv_sge[1].length = payload_bytes_u32;
         recv_sge[1].lkey = r.rx_landing_mr[rank]->lkey;
       }
       ibv_recv_wr rwr = {};
@@ -1618,7 +1653,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
       unsigned char* frame = tx_base + static_cast<size_t>(rank) * frame_bytes;
       ibv_sge send_sge = {};
       send_sge.addr = reinterpret_cast<uint64_t>(frame);
-      send_sge.length = static_cast<uint32_t>(frame_bytes);
+      send_sge.length = frame_bytes_u32;
       send_sge.lkey = r.tx_mr->lkey;
       ibv_send_wr swr = {};
       swr.wr_id = (static_cast<uint64_t>(seq) << 8) | rank;
@@ -1828,6 +1863,7 @@ ArmResult execute_arm_loop(ArmResources& r, const Config& cfg, const ArmSpec& ar
                  "positive control reset d_error_words");
       check_cuda(cudaMemcpy(r.d_first_mismatch, &zero_mm, sizeof(zero_mm), cudaMemcpyHostToDevice),
                  "positive control reset d_first_mismatch");
+      check_cuda(cudaStreamSynchronize(nullptr), "positive control reset sync");
       host_mismatch_flag->store(0u, std::memory_order_release);
     }
   }
@@ -1953,7 +1989,7 @@ void print_usage(const char* argv0) {
       "  --ranks <int>               Independent loopback RC QP pairs (1..32, default: 8)\n"
       "  --slots <int>               Rotating GPU BAR1 landing slots (1..16, default: 4)\n"
       "  --header-bytes <bytes>      Host DRAM header SGE size (32..4096, default: 96)\n"
-      "  --payload-bytes <bytes>     GPU BAR1 payload SGE size (mult of 128, >=256, default: 12288)\n"
+      "  --payload-bytes <bytes>     GPU BAR1 payload SGE size (mult of 128, 256..67108864, default: 12288)\n"
       "  --iterations <N>            Iterations per arm (default: 1000000)\n"
       "  --early-publish-iters <N>   Waves for mandatory early-publish timing control (default: 64)\n"
       "  --arms <csv>                Comma list of ro_noflush,noro_noflush,ro_flush,noro_flush|all\n"
@@ -1967,8 +2003,8 @@ void print_usage(const char* argv0) {
       "  --bg-h2d-bytes <bytes>      Background H2D transfer size (default: 33554432 = 32 MiB)\n"
       "  --bg-nic                    Enable concurrent mlx5 loopback RDMA_WRITE P2P BAR1 flood\n"
       "  --no-bg-nic                 Disable concurrent NIC P2P write flood (default)\n"
-      "  --bg-nic-bytes <bytes>      Background NIC RDMA_WRITE frame size (default: 1048576 = 1 MiB)\n"
-      "  --bw-bytes <bytes>          Bandwidth probe payload size, 0 to skip (default: 67108864)\n"
+      "  --bg-nic-bytes <bytes>      Background NIC RDMA_WRITE frame size (4096..67108864, default: 1048576)\n"
+      "  --bw-bytes <bytes>          Bandwidth probe payload size (0 to skip, or 1..1073741824, default: 67108864)\n"
       "  --bw-iters <N>              Timed rounds for RO=1 vs RO=0 BW probe (default: 8)\n"
       "  --delay-last-rank-us <N>    Busy-spin stagger before rotating delayed rank (default: 0)\n"
       "  --delay-every <N>           Period in iterations for --delay-last-rank-us (default: 64)\n"
@@ -2073,8 +2109,13 @@ Config parse_args(int argc, char** argv) {
   if (cfg.header_bytes < sizeof(FrameHeader) || cfg.header_bytes > 4096) {
     die("--header-bytes must be 32..4096");
   }
-  if (cfg.payload_bytes < 256 || (cfg.payload_bytes % 128u) != 0u) {
-    die("--payload-bytes must be >= 256 and a multiple of 128");
+  if (cfg.payload_bytes < 256 || cfg.payload_bytes > kMaxPayloadBytes ||
+      (cfg.payload_bytes % 128u) != 0u) {
+    die("--payload-bytes must be 256.." + std::to_string(kMaxPayloadBytes) +
+        " and a multiple of 128");
+  }
+  if (cfg.payload_bytes > static_cast<size_t>(UINT32_MAX) - cfg.header_bytes) {
+    die("--header-bytes + --payload-bytes must be <= UINT32_MAX");
   }
   if (cfg.iterations == 0 || cfg.iterations >= (1ull << 30)) {
     die("--iterations must be 1..1073741823 (32-bit cyclic stream wait bound)");
@@ -2082,11 +2123,17 @@ Config parse_args(int argc, char** argv) {
   if (cfg.early_publish_iters == 0 || cfg.early_publish_iters > 100000ull) {
     die("--early-publish-iters must be 1..100000");
   }
-  if (cfg.bg_h2d_bytes < 4096 || cfg.bg_h2d_bytes > 1024ull * 1024ull * 1024ull) {
-    die("--bg-h2d-bytes must be 4096..1073741824");
+  if (cfg.bg_h2d_bytes < 4096 || cfg.bg_h2d_bytes > kMaxBgH2dBytes) {
+    die("--bg-h2d-bytes must be 4096.." + std::to_string(kMaxBgH2dBytes));
   }
-  if (cfg.bg_nic_bytes < 4096 || cfg.bg_nic_bytes > 64ull * 1024ull * 1024ull) {
-    die("--bg-nic-bytes must be 4096..67108864");
+  if (cfg.bg_nic_bytes < 4096 || cfg.bg_nic_bytes > kMaxBgNicBytes) {
+    die("--bg-nic-bytes must be 4096.." + std::to_string(kMaxBgNicBytes));
+  }
+  if (cfg.bw_bytes > kMaxBwBytes) {
+    die("--bw-bytes must be 0 (skip) or 1.." + std::to_string(kMaxBwBytes));
+  }
+  if (cfg.bw_bytes > 0 && cfg.bw_bytes > static_cast<size_t>(UINT32_MAX) - cfg.header_bytes) {
+    die("--header-bytes + --bw-bytes must be <= UINT32_MAX");
   }
   if (cfg.flush_mode != "single" && cfg.flush_mode != "per-rank") {
     die("--flush-mode must be 'per-rank' or 'single'");
@@ -2371,6 +2418,15 @@ int main(int argc, char** argv) {
   ibv_port_attr port_attr = {};
   if (ibv_query_port(ib_ctx, static_cast<uint8_t>(cfg.port), &port_attr) != 0) {
     die("ibv_query_port failed for " + cfg.ib_dev);
+  }
+  check_rdma_msg_size(cfg.header_bytes + cfg.payload_bytes, port_attr,
+                      "arm frame (--header-bytes + --payload-bytes)");
+  if (!cfg.only_positive_control && cfg.bw_bytes > 0 && cfg.bw_iters > 0) {
+    check_rdma_msg_size(cfg.header_bytes + cfg.bw_bytes, port_attr,
+                        "bw probe frame (--header-bytes + --bw-bytes)");
+  }
+  if (cfg.bg_nic) {
+    check_rdma_msg_size(cfg.bg_nic_bytes, port_attr, "bg_nic frame (--bg-nic-bytes)");
   }
   if (cfg.gid_index < 0) {
     cfg.gid_index = autodetect_roce_gid_index(cfg.ib_dev, cfg.port, port_attr);
