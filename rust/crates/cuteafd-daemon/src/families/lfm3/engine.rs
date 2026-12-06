@@ -451,7 +451,7 @@ impl<'a> Engine<'a> {
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
                 }
-                let unit = step_unit(tokens.len(), layers);
+                let unit = step_unit(segments, tokens.len(), layers);
                 bank.cycle(&self.ranks, cycle, || {
                     self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
                     self.head_inner(
@@ -509,7 +509,7 @@ impl<'a> Engine<'a> {
         for r in &self.ranks {
             r.work.upload(&r.stream, tables, tokens)?;
         }
-        let unit = step_unit(tokens.len(), layers);
+        let unit = step_unit(segments, tokens.len(), layers);
         if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
             bank.cycle(&self.ranks, cycle, || {
                 self.run_single_unit(tables, tokens, &unit, Some(bank), defer_last_finish, prewarm, mode)
@@ -754,16 +754,25 @@ pub(super) fn prewarm_geometries(
         .collect()
 }
 
-/// The target has one local dense lane. Every packed member retains its own
-/// page table and state slot throughout the shared unit's layer walk.
-/// The one unit of a step over `rows` token rows. Decode and verify pad the
-/// live members to a graph row bucket (`bucket_rows`), so the members cannot
-/// tile the unit's rows; every step is a singleton unit and the hooks read
-/// each row's request from `Tables`, as graph prewarm captures it.
-fn step_unit(rows: usize, layers: usize) -> Unit {
-    Unit::single(0..rows, layers)
+/// The one unit of a step over `rows` token rows. A packed step keeps its
+/// members, and the shared schedule checks that they tile `rows`. Decode and
+/// verify pad their live members to a graph row bucket (`bucket_rows`): when
+/// the members tile only a prefix of `rows`, the tail is padding that belongs
+/// to no request, so the step is a singleton unit, as graph prewarm captures
+/// it, and the hooks read each row's request from `Tables`.
+fn step_unit(segments: &[UnitSegment], rows: usize, layers: usize) -> Unit {
+    let unit = Unit::single(0..rows, layers);
+    let live = segments
+        .iter()
+        .try_fold(0, |first, s| (s.rows.start == first).then_some(s.rows.end));
+    if live.is_some_and(|live| live < rows) {
+        return unit;
+    }
+    Unit { segments: segments.to_vec(), ..unit }
 }
 
+/// The target has one local dense lane. Every packed member retains its own
+/// page table and state slot throughout the shared unit's layer walk.
 struct Step<'e, 'a> {
     engine: &'e Engine<'a>,
     tables: &'e Tables,
@@ -936,10 +945,37 @@ mod tests {
                     let error = schedule(packed).unwrap_err().to_string();
                     assert_eq!(error, "packed members do not cover unit 0");
                 }
-                let steps = schedule(step_unit(padded, LAYERS))?;
+                let unit = step_unit(&members(frontiers), padded, LAYERS);
+                assert_eq!(unit.segments.is_empty(), padded > frontiers.len());
+                let steps = schedule(unit)?;
                 assert_eq!(steps.len(), 2 * LAYERS + 3);
                 assert_eq!((steps[0], steps[steps.len() - 1]), (Step::Begin { unit: 0 }, Step::Commit { unit: 0 }));
             }
+            Ok(())
+        }
+
+        /// A packed prefill (`prefill_packed`) is never padded: it keeps its
+        /// members, and the shared coverage check still guards them.
+        #[test]
+        fn packed_prefill_keeps_its_members_under_the_coverage_check() -> anyhow::Result<()> {
+            let member = |sequence, rows: std::ops::Range<usize>, first| UnitSegment {
+                sequence,
+                tokens: first..first + rows.len(),
+                rows,
+                prompt_end: false,
+                snapshot: false,
+                head: false,
+            };
+            let segments = vec![member(0, 0..100, 0), member(1, 100..356, 64), member(2, 356..400, 0)];
+            let unit = step_unit(&segments, 400, LAYERS);
+            assert_eq!(unit.segments, segments);
+            assert_eq!(schedule(unit)?.len(), 2 * LAYERS + 3);
+            // Members past the unit's rows, or with a gap, stay packed and are refused.
+            let error = schedule(step_unit(&segments, 380, LAYERS)).unwrap_err().to_string();
+            assert_eq!(error, "packed members do not cover unit 0");
+            let gap = vec![member(0, 0..100, 0), member(1, 128..400, 0)];
+            let error = schedule(step_unit(&gap, 400, LAYERS)).unwrap_err().to_string();
+            assert_eq!(error, "invalid packed member in unit 0");
             Ok(())
         }
     }
