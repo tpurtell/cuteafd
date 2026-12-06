@@ -1593,6 +1593,10 @@ impl Submitter {
             while let Some(chunk) = chunks.next().await {
                 match chunk {
                     Ok(chunk) => {
+                        if let Some(scope) = &output_usage {
+                            // Meter generated tokens and finish reason even if validation rejects the chunk.
+                            account_output(scope, &chunk);
+                        }
                         if validator.enabled() {
                             let ready = match validator.step(chunk) {
                                 Ok(ready) => ready,
@@ -1602,15 +1606,9 @@ impl Submitter {
                                 }
                             };
                             for chunk in ready {
-                                if let Some(scope) = &output_usage {
-                                    account_output(scope, &chunk);
-                                }
                                 yield Ok(chunk);
                             }
                         } else {
-                            if let Some(scope) = &output_usage {
-                                account_output(scope, &chunk);
-                            }
                             yield Ok(chunk);
                         }
                     }
