@@ -54,7 +54,7 @@ struct ReduceSlots(Cell<usize>);
 impl ReduceSlots {
     fn next(&self) -> usize {
         let slot = self.0.get();
-        self.0.set(1 - slot);
+        self.0.set((slot + 1) % cuteafd_loader::families::lfm3::REDUCE_SLOTS);
         slot
     }
 }
@@ -151,7 +151,7 @@ impl<'a> Engine<'a> {
                 PeerExchange::new_abortable_sized(
                     library,
                     [rank(0), rank(1)],
-                    &[cap.rows * 4096; 2],
+                    &cuteafd_loader::families::lfm3::reduce_receive_sizes(cap.rows),
                     4096,
                 )
             })?)

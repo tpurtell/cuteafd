@@ -421,6 +421,63 @@ fn live_admission_charges_each_rank_sample_once_as_a_named_owner() -> Result<()>
     Ok(())
 }
 
+/// The TP2 engine allocates every alternating receive slot separately, each at
+/// least 256 B (`PeerExchange`); admission charges all of them as `peer.recv`.
+#[test]
+fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
+    use crate::placement::{graph_reserve, planner as p};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let checkpoint = synthetic_checkpoint();
+    let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+        id: id.into(),
+        locations,
+        physical_bytes: 32 << 30,
+        logical_bytes: 32 << 30,
+        headroom: 1 << 30,
+        baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+    };
+    let graphs = (0..2).map(graph_reserve::disabled).collect::<Vec<_>>();
+    for rows in [64, 256, 4096] {
+        let budgets = vec![
+            budget("rtx0", vec![p::Location::coordinator(0)]),
+            budget("rtx1", vec![p::Location::coordinator(1)]),
+            budget("host", vec![p::Location::HOST, p::Location::PINNED]),
+        ];
+        let plan = MemoryPolicy::default().scoped(|| {
+            admission::solve(
+                &checkpoint,
+                admission::Settings {
+                    formats: cache::KvFormats::default(),
+                    context: p::Context::pinned(8192),
+                    pool: Some(32768),
+                    target: None,
+                    slots: 4,
+                    rows,
+                    head_rows: 64,
+                    mark_slots: 4,
+                    device_sampling: true,
+                    peer_diagnostics: false,
+                    weight_limit: crate::placement::ResidentWeights(u64::MAX),
+                    host_prefix: None,
+                    graphs: &graphs,
+                },
+                budgets,
+                64 << 20,
+            )
+        })?;
+        let engine: usize = reduce_receive_sizes(rows).iter().map(|&bytes| bytes.max(256)).sum();
+        assert_eq!(engine, REDUCE_SLOTS * (rows * 4096).max(256));
+        for rank in 0..2u8 {
+            let id = format!("lfm3.r{rank}.peer.recv");
+            let owners = plan.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+            assert_eq!(owners.len(), 1, "{id}");
+            assert_eq!(owners[0].location, p::Location::coordinator(rank));
+            assert_eq!(owners[0].bytes, engine as u64, "{id} at {rows} rows");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the published LiquidAI checkpoint at LFM3_TEST_SNAPSHOT"]
 fn published_checkpoint_headers_roles_and_pages() -> Result<()> {

@@ -5,6 +5,16 @@ pub mod programs;
 pub mod workspace;
 pub mod weights;
 
+/// TP2 partial-sum receive slots per rank. Reductions alternate between them,
+/// so a rank never needs a reverse barrier before refilling a slot its peer
+/// may still read. The engine's exchange and its admission both use this count.
+pub const REDUCE_SLOTS: usize = 2;
+
+/// The engine's TP2 receive extents: one BF16 hidden row (2048 x 2 B) per unit row in each slot.
+pub fn reduce_receive_sizes(rows: usize) -> [usize; REDUCE_SLOTS] {
+    [rows * 4096; REDUCE_SLOTS]
+}
+
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use serde::Deserialize;

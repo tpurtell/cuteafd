@@ -718,7 +718,9 @@ mod tests {
         let owner = |id: &str, location, bytes| {
             p::Allocation::buffer(id, location, bytes, p::Lifetime::RESIDENT, Category::Workspace, "test")
         };
-        let slot = 4096 * 4096;
+        let sizes = cuteafd_loader::families::lfm3::reduce_receive_sizes(4096);
+        let slot = sizes[0] as u64;
+        let slots = sizes.len() as u64;
         let mut planned = Vec::new();
         for rank in 0..2u8 {
             planned.push(p::Allocation::buffer(
@@ -730,7 +732,7 @@ mod tests {
                 "weight arena",
             ));
             for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
-                ("marks", 1 << 20), ("peer.recv", 2 * slot), ("peer.control", 256), ("peer.abort", 256)] {
+                ("marks", 1 << 20), ("peer.recv", slots * slot), ("peer.control", 256), ("peer.abort", 256)] {
                 planned.push(owner(&format!("lfm3.r{rank}.{name}"), gpu(rank), bytes));
             }
             planned.push(owner(&format!("lfm3.r{rank}.upload.tokens"), p::Location::PINNED, 4096));
@@ -754,12 +756,14 @@ mod tests {
                 let arena = buffer(device, 1 << 30);
                 arenas.push(p::Receipt { allocation: planned[rank * 9].clone(), address: arena.ptr as u64 });
                 for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
-                    ("marks", 1 << 20), ("peer.recv.0", slot), ("peer.recv.1", slot), ("peer.control", 256),
-                    ("peer.abort", 256)] {
+                    ("marks", 1 << 20), ("peer.control", 256), ("peer.abort", 256)] {
                     let name = format!("lfm3.r{rank}.{name}");
                     if name != skip {
                         retained.device(&name, buffer(device, bytes))?;
                     }
+                }
+                for index in 0..sizes.len() {
+                    retained.device(&format!("lfm3.r{rank}.peer.recv.{index}"), buffer(device, slot))?;
                 }
             }
             retained.device("lfm3.r0.f32-logits", buffer(3, 64 * 128_000 * 4))?;
@@ -774,11 +778,11 @@ mod tests {
         let error = |planned: &[p::Allocation], receipts: Vec<p::Receipt>| {
             format!("{:#}", reconcile_runtime_inventory(planned, &receipts).unwrap_err())
         };
-        // One receive slot charged for two allocated.
+        // One receive slot charged for every slot allocated.
         let mut single = planned.clone();
         single.iter_mut().find(|o| o.id == "lfm3.r1.peer.recv").unwrap().bytes = slot;
         assert!(error(&single, receipts("", None)?)
-            .contains(&format!("lfm3.r1.peer.recv retains {} B", 2 * slot)));
+            .contains(&format!("lfm3.r1.peer.recv retains {} B", slots * slot)));
         assert!(error(&planned, receipts("lfm3.r0.marks", None)?)
             .contains("lfm3.r0.marks admitted 1048576 B but not retained"));
         assert!(error(&planned, receipts("", Some("lfm3.r1.scratch"))?)
