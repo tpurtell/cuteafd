@@ -72,6 +72,9 @@ pub(crate) struct GoldenArgs {
     /// With --decode or --verify-rows: replay startup graphs (on) or run eagerly (off).
     /// Explicit context placement always needs startup graphs, including prefill scoring.
     #[arg(long, requires = "step_scored", default_value = "on", value_parser = ["on", "off"])] graphs: String,
+    /// Zero-waste `*d_live_rows` bucketed decode/verify CUDA graphs (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, default_value = "auto")]
+    decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Grouped K6 KDA q/k/v/g input launch (on) or the four standalone launches
     /// (off; eager scoring only, since startup graphs capture the grouped launch).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])] grouped_kda: String,
@@ -1186,7 +1189,7 @@ fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cutea
         rows: usize::try_from(prefill.span_rows)?, waves: usize::try_from(prefill.waves)?,
         prefill_rows: Some(usize::try_from(prefill.unit_rows)?),
         context: cuteafd_loader::placement::planner::Context::pinned(cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT as u64), slots, marks: 1, max_context: cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT,
-        pool_tokens: Some(1_048_576), graphs, decode_graphs: graphs, draft: None, ffn_mode: args.ffn_mode(),
+        pool_tokens: Some(1_048_576), graphs, decode_graphs: graphs, decode_graph_buckets: args.decode_graph_buckets, draft: None, ffn_mode: args.ffn_mode(),
         hosted_layers: args.hosted(cfg)?, verify_rows: verify, decode_rows, prefix: None,
         #[cfg(test)] prove_serve_admission: false,
     })

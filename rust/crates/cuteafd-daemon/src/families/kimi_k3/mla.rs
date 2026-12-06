@@ -53,12 +53,40 @@ impl<'a> Mla<'a> {
         match &self.native { MlaNative::Dense(native) => native.splits(), MlaNative::Sparse { .. } => 16 }
     }
 
+    pub(crate) fn has_live(&self) -> bool {
+        match &self.native {
+            MlaNative::Dense(native) => native.has_live(),
+            MlaNative::Sparse { projection, attention } => projection.has_live() && attention.has_live(),
+        }
+    }
+
+    pub(crate) fn missing_live(&self) -> Vec<String> {
+        match &self.native {
+            MlaNative::Dense(native) => native.missing_live(),
+            MlaNative::Sparse { projection, attention } => {
+                let mut missing = projection.missing_live();
+                missing.extend(attention.missing_live());
+                missing
+            }
+        }
+    }
+
     pub(crate) fn produce(&self, layer: usize, weights: KimiMlaWeights,
         batch: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
         match &self.native {
             MlaNative::Dense(native) => native.produce(weights, batch, stream)?,
             MlaNative::Sparse { projection, .. } => projection.produce(weights, batch, stream)?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn produce_live(&self, layer: usize, weights: KimiMlaWeights,
+        batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
+        match &self.native {
+            MlaNative::Dense(native) => native.produce_live(weights, batch, live_rows_ptr, stream)?,
+            MlaNative::Sparse { projection, .. } => projection.produce_live(weights, batch, live_rows_ptr, stream)?,
         }
         Ok(())
     }
@@ -73,10 +101,30 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
+    pub(crate) fn output_live(&self, layer: usize, weights: KimiMlaWeights,
+        batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
+        match &self.native {
+            MlaNative::Dense(native) => native.output_live(weights, batch, live_rows_ptr, stream)?,
+            MlaNative::Sparse { projection, .. } => projection.output_live(weights, batch, live_rows_ptr, stream)?,
+        }
+        Ok(())
+    }
+
     pub(crate) fn attention(&self,layer:usize,batch:KimiMlaBatch,stream:*mut c_void)->Result<()> {
         ensure!(self.layers.get(layer)==Some(&KimiAttention::Mla),"layer {layer} is not Kimi MLA");
         match &self.native {
             MlaNative::Dense(native) => native.attention(batch, stream)?,
+            MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires causal index selection before MLA"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attention_live(&self, layer: usize, batch: KimiMlaBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
+        match &self.native {
+            MlaNative::Dense(native) => native.attention_live(batch, live_rows_ptr, stream)?,
             MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires causal index selection before MLA"),
         }
         Ok(())
@@ -92,6 +140,16 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
+    pub(crate) fn selected_live(&self, layer: usize, batch: cuteafd_ffi::KimiSparseBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
+        match &self.native {
+            MlaNative::Sparse { attention, .. } => attention.launch_live(batch, live_rows_ptr, stream)?,
+            MlaNative::Dense(_) => anyhow::bail!("Kimi K3 dense MLA cannot consume DSA token slots"),
+        }
+        Ok(())
+    }
+
     /// Output is head-local at 48 heads and complete at 96 heads. This call
     /// never applies the TP2 meet twice or substitutes an ungated projection.
     pub(crate) fn forward(&self, layer: usize, weights: KimiMlaWeights,
@@ -99,6 +157,16 @@ impl<'a> Mla<'a> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
         match &self.native {
             MlaNative::Dense(native) => native.launch(weights, batch, stream)?,
+            MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires the shared index/selected-MLA chain"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forward_live(&self, layer: usize, weights: KimiMlaWeights,
+        batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
+        match &self.native {
+            MlaNative::Dense(native) => native.launch_live(weights, batch, live_rows_ptr, stream)?,
             MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires the shared index/selected-MLA chain"),
         }
         Ok(())

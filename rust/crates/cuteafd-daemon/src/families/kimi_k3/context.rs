@@ -14,8 +14,19 @@ pub(crate) struct Programs<'a> {
     partial: Option<([[cuteafd_ffi::KimiMlaPartial<'a>; 2]; 2],
         cuteafd_loader::families::kimi_k3::context::TilePolicy)>,
     pub combine: cuteafd_ffi::programs::BoundProgram<'a>,
+    pub combine_live: Option<cuteafd_ffi::programs::BoundProgram<'a>>,
+    combine_live_name: &'static str,
     pub gather: Option<cuteafd_ffi::programs::BoundProgram<'a>>,
     pub sms: usize,
+}
+
+fn load_combine_live<'a>(programs: &'a cuteafd_ffi::programs::Programs<'a>, name: &'static str)
+    -> Result<Option<cuteafd_ffi::programs::BoundProgram<'a>>> {
+    let Some(spec) = programs.spec_optional(name)? else { return Ok(None); };
+    ensure!(spec.scalar_kinds == b"i" && spec.geometry["heads"] == 48
+        && spec.geometry["has_sink"] == false && spec.geometry["live_rows"] == true,
+        "Kimi context combine {name} ABI differs");
+    Ok(Some(programs.bound(name, &["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"])?))
 }
 
 impl<'a> Programs<'a> {
@@ -50,6 +61,8 @@ impl<'a> Programs<'a> {
                 "Kimi DSA context gather ABI differs");
             return Ok(Self { partial: None,
                 combine: programs.bound("kimik31_lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"] )?,
+                combine_live: load_combine_live(programs, "kimik31_lse_combine2_live")?,
+                combine_live_name: "kimik31_lse_combine2_live",
                 gather: Some(programs.bound(&name, &["pool", "table", "staging"] )?),
                 sms: programs.library().sm_count()? });
         }
@@ -81,9 +94,33 @@ impl<'a> Programs<'a> {
         Ok(Self {
             partial: Some(([first?, second?], tiles.context("Kimi context partial tile policy missing")?)),
             combine: programs.bound("kimik3_lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"] )?,
+            combine_live: load_combine_live(programs, "kimik3_lse_combine2_live")?,
+            combine_live_name: "kimik3_lse_combine2_live",
             gather: Some(programs.bound(&format!("kimik3_paged_staging_gather{tag}"), &["pool", "table", "staging"] )?),
             sms: programs.library().sm_count()?,
         })
+    }
+
+    pub(crate) fn has_live(&self) -> bool {
+        self.combine_live.is_some()
+            && self.partial.as_ref().is_none_or(|(partials, _)| {
+                partials.iter().flatten().all(cuteafd_ffi::KimiMlaPartial::has_live)
+            })
+    }
+
+    pub(crate) fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.combine_live.is_none() {
+            missing.push(self.combine_live_name.to_owned());
+        }
+        if let Some((partials, _)) = &self.partial {
+            for partial in partials.iter().flatten() {
+                if !partial.has_live() {
+                    missing.push(partial.live_name().to_owned());
+                }
+            }
+        }
+        missing
     }
 
     pub(crate) fn partial(&self, rows: usize, rank: usize) -> Result<&cuteafd_ffi::KimiMlaPartial<'a>> {
@@ -313,6 +350,13 @@ pub(crate) fn split_bucket(owned_pages: usize, rows: usize, sms: usize) -> Resul
     let traversal = owned_pages.div_ceil(64);
     let wanted = wave.max(traversal).min(work).clamp(2, 16);
     Ok(SPLIT_BUCKETS.into_iter().find(|&bucket| bucket >= wanted).unwrap())
+}
+
+/// Batch-width-invariant split count for strict `spec == decode` bitwise parity:
+/// depends only on per-rank context `owned_pages` and static device `sms` (`cudaDevAttr`),
+/// never on batch row count `M` or decode graph bucket width. Matches 1-row decode identically.
+pub(crate) fn split_bucket_invariant(owned_pages: usize, sms: usize) -> Result<usize> {
+    split_bucket(owned_pages, 1, sms)
 }
 
 /// Per-query causal tables contain only local page indices. Even a row whose
@@ -654,7 +698,7 @@ mod tests {
                     native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Auto,
                     rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: 2, max_context: 8192,
                     context: cuteafd_loader::placement::planner::Context::pinned(8192), pool_tokens: Some(8192),
-                    graphs: true, decode_graphs: true, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
+                    graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
                     prove_serve_admission: false,
                 })?;
             let engine = loaded.engine;
@@ -877,6 +921,20 @@ mod tests {
         }}
         assert!(split_bucket(128, 0, 188).is_err());
         assert!(split_bucket(128, 1, 0).is_err());
+        // Batch-width-invariant split selection depends ONLY on owned_pages & static SM count,
+        // matching 1-row decode identically across all batch widths (strict spec == decode).
+        for sms in [48, 170, 188] {
+            for owned_pages in [0, 1, 8, 32, 64, 128, 256, 1024, 8192] {
+                assert_eq!(
+                    split_bucket_invariant(owned_pages, sms)?,
+                    split_bucket(owned_pages, 1, sms)?,
+                    "sms={sms} owned_pages={owned_pages}"
+                );
+            }
+        }
+        // Negative control: legacy split_bucket varies with batch row count (1 vs 8).
+        assert_ne!(split_bucket(128, 1, 188)?, split_bucket(128, 8, 188)?);
+        assert!(split_bucket_invariant(128, 0).is_err());
         Ok(())
     }
 
