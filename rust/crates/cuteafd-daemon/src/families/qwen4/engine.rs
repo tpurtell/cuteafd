@@ -917,7 +917,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         -> Result<Workspace<'a>> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
         let h = self.cfg.hidden;
-        let cap = if !decode { "m4096" } else if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
+        let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
         let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
@@ -1293,7 +1293,7 @@ type Forced<'h> = Option<&'h dyn Fn(usize) -> Option<Vec<u8>>>;
 
 impl<'a> Qwen4Engine<'a> {
     pub(crate) fn decode_cap(&self) -> &'static str {
-        if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
+        decode_cap_for(self.decode_rows)
     }
 
     fn is_decode_cap(cap: &str) -> bool {
@@ -1336,7 +1336,7 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
-        let decode_cap = if decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
+        let decode_cap = decode_cap_for(decode_rows);
         let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
         let gdn_commit_program = gdn_commit.name(cfg.architecture);
         ensure!(!ranks.is_empty() && ranks.len() <= 2, "Qwen supports one or two attention owners");
@@ -3919,12 +3919,11 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn kv_program(&self, stem: &str) -> String {
-        format!("{}{stem}{}", prefix(self.cfg.architecture), self.kv_format.program_suffix())
+        kv_program_name(self.cfg.architecture, self.kv_format, stem)
     }
 
     fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        let namespace = prefix(self.cfg.architecture);
-        if Self::w8(layer) { format!("{namespace}{stem}_w8_{cap}") } else { format!("{namespace}{stem}_{cap}") }
+        layer_program_name(self.cfg.architecture, Self::w8(layer), stem, cap)
     }
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)
@@ -4606,6 +4605,45 @@ pub(super) fn validate_download_buffer(
         "Qwen download of {requested} bytes exceeds buffer extent {buffer_bytes}"
     );
     Ok(())
+}
+
+pub(super) const fn decode_cap_for(decode_rows: usize) -> &'static str {
+    if decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
+}
+
+pub(super) fn kv_program_name(
+    arch: Qwen4Architecture,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    stem: &str,
+) -> String {
+    format!("{}{stem}{}", prefix(arch), kv_format.program_suffix())
+}
+
+pub(super) fn layer_program_name(arch: Qwen4Architecture, w8: bool, stem: &str, cap: &str) -> String {
+    let namespace = prefix(arch);
+    if w8 {
+        format!("{namespace}{stem}_w8_{cap}")
+    } else {
+        format!("{namespace}{stem}_{cap}")
+    }
+}
+
+/// Largest live verify batch width whose forward math is guaranteed bitwise identical
+/// to serial 1-row decode (`verify_device(..., false)`).
+///
+/// - `Qwen4Architecture::Moe`: every operator (including `qwen4moe_ple_fp8`, which uses
+///   `TmaBf16Projection(..., tiles_by_rows=())`, direct-reduction `qwen4moe_sparse_gqa`,
+///   static-capacity `qwen4moe_w8a8`, and split-K-disabled `VocabularyHead::launch_tensor_invariant`)
+///   uses one row-count-invariant accumulation order across all `1..=DECODE_ROWS`.
+/// - `Qwen4Architecture::FlashNext`: without PLE, all decode operators are row-count invariant
+///   through `DECODE_ROWS`; with PLE loaded, `qwen4_ple_{fp8,bf16}` uses `RoutedBf16Projection(12800, 2560)`
+///   which switches from SIMT (`SkinnyBf16Gemv`) to MMA (`TmaBf16Projection`) above 24 rows
+///   (`ple_packed_cap`).
+pub(super) fn exact_verify_rows(arch: Qwen4Architecture, has_ple: bool) -> usize {
+    match arch {
+        Qwen4Architecture::Moe => DECODE_ROWS,
+        Qwen4Architecture::FlashNext => super::programs::ple_packed_cap(DECODE_ROWS, has_ple),
+    }
 }
 
 pub(super) fn validate_moe_mtp_mode(
@@ -5356,5 +5394,217 @@ mod owner_state_tests {
         // FlashNext retains independent behavior.
         validate_moe_mtp_mode(Qwen4Architecture::FlashNext, true, false, true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod verify_invariance_tests {
+    use super::*;
+    use cuteafd_core::{
+        coordinator_programs::AttentionReductionPlan, GqaRowServingLayout, PhysicalKvLayout,
+    };
+    use cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecodeVerifyDispatch {
+        decode_cap: &'static str,
+        hc_pre: &'static str,
+        hc_post_pre: &'static str,
+        hc_post: &'static str,
+        head: &'static str,
+        shared: &'static str,
+        router_scores: &'static str,
+        index_expand: &'static str,
+        add: &'static str,
+        ple: Option<&'static str>,
+        gdn: String,
+        attn_projection: String,
+        attn_post: String,
+        index_topk: String,
+        sparse_gqa: String,
+        attn_o: String,
+        attention_plan_rows: usize,
+        fp8_head_span_count: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_decode_verify_dispatch(
+        arch: Qwen4Architecture,
+        decode_rows: usize,
+        w8: bool,
+        kv_format: GqaRowServingLayout,
+        has_ple: bool,
+        ple_fp8: bool,
+        attention_plan: AttentionReductionPlan,
+        live_rows: usize,
+        _spec: bool,
+    ) -> Result<DecodeVerifyDispatch> {
+        let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        ensure!(live_rows > 0 && live_rows <= decode_rows, "decode step of {live_rows} rows");
+        let cap = decode_cap_for(decode_rows);
+        let ple = if !has_ple {
+            None
+        } else if ple_fp8 {
+            Some(FixedProgram::PleFp8.name(arch))
+        } else {
+            ensure!(arch == Qwen4Architecture::FlashNext, "Qwen4 MoE requires FP8 PLE");
+            Some("qwen4_ple_bf16")
+        };
+        Ok(DecodeVerifyDispatch {
+            decode_cap: cap,
+            hc_pre: FixedProgram::HcPre.name(arch),
+            hc_post_pre: FixedProgram::HcPostPre.name(arch),
+            hc_post: FixedProgram::HcPost.name(arch),
+            head: FixedProgram::Head.name(arch),
+            shared: FixedProgram::Shared.name(arch),
+            router_scores: FixedProgram::Scores.name(arch),
+            index_expand: FixedProgram::IndexExpand.name(arch),
+            add: FixedProgram::Add.name(arch),
+            ple,
+            gdn: layer_program_name(arch, w8, "gdn", cap),
+            attn_projection: layer_program_name(arch, w8, "attn_projection", cap),
+            attn_post: kv_program_name(arch, kv_format, "attn_post"),
+            index_topk: format!("{}index_topk_{cap}", prefix(arch)),
+            sparse_gqa: format!("{}_{cap}", kv_program_name(arch, kv_format, "sparse_gqa")),
+            attn_o: layer_program_name(arch, w8, "attn_o", cap),
+            attention_plan_rows: attention_plan.rows(),
+            fp8_head_span_count: fp8_head_spans(live_rows).count(),
+        })
+    }
+
+    #[test]
+    fn decode_verify_program_and_capacity_selection_is_row_count_invariant() -> Result<()> {
+        let test_rows = [1usize, 2, 4, 8, 16, 32, 64];
+        for arch in [Qwen4Architecture::Moe, Qwen4Architecture::FlashNext] {
+            let w8_modes: &[bool] = match arch {
+                Qwen4Architecture::Moe => &[false],
+                Qwen4Architecture::FlashNext => &[false, true],
+            };
+            let ple_modes: &[(bool, bool)] = match arch {
+                Qwen4Architecture::Moe => &[(false, false), (true, true)],
+                Qwen4Architecture::FlashNext => &[(false, false), (true, true), (true, false)],
+            };
+            for &w8 in w8_modes {
+                for &kv_format in GqaRowServingLayout::ALL {
+                    for &(has_ple, ple_fp8) in ple_modes {
+                        let plan = AttentionReductionPlan::new(DECODE_ROWS, Some(4), None)?;
+                        let baseline = resolve_decode_verify_dispatch(
+                            arch, DECODE_ROWS, w8, kv_format, has_ple, ple_fp8, plan, 1, false,
+                        )?;
+                        assert_eq!(baseline.decode_cap, "m64");
+                        assert_eq!(baseline.fp8_head_span_count, 1);
+                        for &rows in &test_rows {
+                            for spec in [false, true] {
+                                let actual = resolve_decode_verify_dispatch(
+                                    arch, DECODE_ROWS, w8, kv_format, has_ple, ple_fp8, plan, rows, spec,
+                                )?;
+                                assert_eq!(
+                                    actual, baseline,
+                                    "dispatch changed for arch={arch:?} w8={w8} kv={kv_format:?} rows={rows} spec={spec}"
+                                );
+                                // Single contiguous FP8 head launch for every width within DECODE_ROWS.
+                                let spans: Vec<_> = fp8_head_spans(rows).collect();
+                                assert_eq!(spans, vec![(0, rows)]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact verify row ceiling reflects kernel-level invariance boundaries.
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, true), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, true), 24);
+
+        // Qwen4 MoE routed experts bind one static program & capacity per rank across all live widths.
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let moe_cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let bound_cap = super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS);
+        assert_eq!(bound_cap, 2048);
+        for (gpus, expected_target_prog) in [(1usize, "qwen4moe_w8a8_h2048_i512_u4"), (2, "qwen4moe_w8a8_h2048_i512_u2")] {
+            let arenas = ExpertArena::coordinator_assigned(&moe_cfg, gpus, 0, 0..14, true)?;
+            assert_eq!(arenas.len(), 2);
+            let target_programs: Vec<_> = arenas[0].layers.iter().map(|l| l.program()).collect();
+            let mtp_program = arenas[1].layers[0].program();
+            assert!(target_programs.iter().all(|&p| p == expected_target_prog));
+            assert_eq!(mtp_program, "qwen4moe_w8a8_h2048_i512_u4");
+            for &rows in &test_rows {
+                assert!(rows <= bound_cap);
+                assert_eq!(super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS), bound_cap);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_exported_core_manifest_guarantees_row_count_invariant_decode() -> Result<()> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let mut saw_gdn_m64 = false;
+        let mut saw_sparse_gqa_m64 = 0usize;
+        let mut saw_router = false;
+        for entry in &rows {
+            let name = entry["name"].as_str().context("program name")?;
+            let geom = &entry["geometry"];
+            let cap = entry["capacity_rows"].as_u64().context("capacity_rows")? as usize;
+            if name == "qwen4moe_gdn_m64" {
+                saw_gdn_m64 = true;
+                assert_eq!(cap, DECODE_ROWS);
+                assert!(geom["chunked_min_rows"].is_null(), "qwen4moe_gdn_m64 must never switch to chunked recurrence");
+                assert_eq!(geom["replay_rows"].as_u64(), Some(DECODE_ROWS as u64));
+            } else if name.starts_with("qwen4moe_sparse_gqa") && name.ends_with("_m64") {
+                saw_sparse_gqa_m64 += 1;
+                assert_eq!(cap, DECODE_ROWS);
+                assert_eq!(geom["reduction"].as_str(), Some("direct"), "{name} must use direct per-query reduction");
+            } else if name == "qwen4moe_router_scores" {
+                saw_router = true;
+                assert!(cap >= DECODE_ROWS);
+                assert_eq!(geom["logits_rounding"].as_str(), Some("bf16_before_fp32_softmax"));
+            }
+        }
+        assert!(saw_gdn_m64 && saw_sparse_gqa_m64 == GqaRowServingLayout::ALL.len() && saw_router);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_device_runtime_dispatch_never_branches_on_batch_row_count() {
+        let source = include_str!("engine.rs");
+        let body = source.split("\n#[cfg(test)]\nmod gather_recovery_tests").next().unwrap();
+
+        let verify_step = body.split_once("    fn verify_step(").unwrap().1
+            .split_once("    /// Applies each sequence's accepted rows").unwrap().0;
+        assert!(verify_step.contains("let mut tables = StepTables { decode: true, spec,"));
+        assert!(verify_step.contains("ensure!(rows > 0 && rows <= self.decode_rows"));
+
+        let step_inner = body.split_once("    fn step_inner(").unwrap().1
+            .split_once("    fn stage_step_tables(").unwrap().0;
+        assert!(step_inner.contains("let cap = if tables.decode { self.decode_cap() } else { \"m4096\" };"));
+
+        let decode_graphed = body.split_once("    fn decode_graphed(").unwrap().1
+            .split_once("    fn replay(").unwrap().0;
+        assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
+        assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables)?"));
+
+        let gdn = body.split_once("    fn gdn(").unwrap().1
+            .split_once("    fn full(").unwrap().0;
+        assert!(gdn.contains("let name = self.program(layer, \"gdn\", cap);"));
+        assert!(gdn.contains("self.run(&name, &pointers, &[rows, Scalar::I32(i32::from(spec))])"));
+
+        let ple = body.split_once("    fn ple(").unwrap().1
+            .split_once("    /// Layers whose projections are held FP8-only").unwrap().0;
+        assert!(ple.contains("&[rows, Scalar::I32(i32::from(spec))]"));
+
+        let attend = body.split_once("    fn attend(").unwrap().1
+            .split_once("    /// Router, shared expert and routed experts").unwrap().0;
+        assert!(attend.contains("Scalar::I32(self.attention_plan.rows() as i32)"));
+
+        let logits = body.split_once("    fn logits(").unwrap().1
+            .split_once("    /// Greedy tokens of the first `rows` logits rows").unwrap().0;
+        assert!(logits.contains("crate::shared::target_head::launch("));
     }
 }

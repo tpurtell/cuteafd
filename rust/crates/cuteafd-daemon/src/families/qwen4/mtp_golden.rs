@@ -1,6 +1,9 @@
 //! Compare emitted target tokens and logits under native MTP against scalar greedy decode.
 //! Flash Next also has an optional teacher-forced draft-layer oracle.
-use super::engine::{Allocator, MtpGroup, MtpOut, MtpRow, MtpSource, MtpTokens, Qwen4Engine, Qwen4Placement, DECODE_ROWS};
+use super::engine::{
+    exact_verify_rows, Allocator, MtpGroup, MtpOut, MtpRow, MtpSource, MtpTokens, Qwen4Engine, Qwen4Placement,
+    DECODE_ROWS,
+};
 use super::speculate::{self, DraftSeq, DraftTiming, MtpSeq, Verified};
 use super::{bf16s, similarity, GoldenArgs, Opened, Qwen4Architecture};
 use crate::shared::memory::{DeviceAllocation, Tag};
@@ -70,11 +73,167 @@ fn download_target(engine: &Qwen4Engine<'_>, head: Option<crate::shared::token_i
     head.to_host(engine.library)
 }
 
-fn emitted_row(logits: &[f32], vocab: usize) -> Result<(u32, u64)> {
+/// Retain full plain FP32 logit rows on host up to this count so a bitwise
+/// mismatch reports exact elementwise `max_abs_diff` and `first_diff_vocab_idx`
+/// without unbounded host memory growth (~242 MiB at vocab = 248,320).
+const PLAIN_LOGIT_CAPTURE_CAP: usize = 256;
+
+/// Plain top-1 minus top-2 logit margin below which a flip to `plain.runner_up`
+/// is classified as a numerical near-tie rather than a drafting/state bug.
+const NEAR_TIE_MARGIN: f32 = 0.05;
+
+/// Greedy token, raw FP32 FNV-1a row hash, and top-2 logit margin for one emitted row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EmittedRow {
+    token: u32,
+    hash: u64,
+    top1: f32,
+    runner_up: u32,
+    top2: f32,
+}
+
+impl EmittedRow {
+    fn exact_eq(&self, other: &Self) -> bool {
+        self.token == other.token && self.hash == other.hash
+    }
+
+    fn margin(&self) -> f32 {
+        self.top1 - self.top2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifySite {
+    at: usize,
+    cycle: usize,
+    draft_pos: usize,
+    batch_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LogitDiff {
+    max_abs_diff: f32,
+    max_abs_vocab_idx: usize,
+    first_diff_vocab_idx: usize,
+    plain_at_first_diff: f32,
+    spec_at_first_diff: f32,
+    diff_count: usize,
+}
+
+fn emitted_row(logits: &[f32], vocab: usize) -> Result<EmittedRow> {
     ensure!(vocab > 0 && logits.len() == vocab && logits.iter().all(|x| x.is_finite()),
         "incomplete or non-finite Qwen target logit row");
+    let mut best = (0usize, f32::NEG_INFINITY);
+    let mut second = (0usize, f32::NEG_INFINITY);
+    for (i, &value) in logits.iter().enumerate() {
+        if value.total_cmp(&best.1).is_gt() {
+            second = best;
+            best = (i, value);
+        } else if i != best.0 && value.total_cmp(&second.1).is_gt() {
+            second = (i, value);
+        }
+    }
     let bytes: Vec<_> = logits.iter().flat_map(|value| value.to_le_bytes()).collect();
-    Ok((argmax(logits), cuteafd_api::openai::probe::fnv1a(&bytes)))
+    let (runner_up, top2) = if vocab > 1 {
+        (second.0 as u32, second.1)
+    } else {
+        (best.0 as u32, f32::NEG_INFINITY)
+    };
+    Ok(EmittedRow {
+        token: best.0 as u32,
+        hash: cuteafd_api::openai::probe::fnv1a(&bytes),
+        top1: best.1,
+        runner_up,
+        top2,
+    })
+}
+
+fn diff_logit_rows(plain: &[f32], spec: &[f32]) -> Option<LogitDiff> {
+    if plain.len() != spec.len() {
+        return None;
+    }
+    let mut first_diff = None;
+    let mut max_abs_diff = -1.0f32;
+    let mut max_abs_vocab_idx = 0usize;
+    let mut diff_count = 0usize;
+    for (idx, (&p, &s)) in plain.iter().zip(spec).enumerate() {
+        if p.to_bits() != s.to_bits() {
+            if first_diff.is_none() {
+                first_diff = Some((idx, p, s));
+            }
+            diff_count += 1;
+            let abs = (p - s).abs();
+            if abs.total_cmp(&max_abs_diff).is_gt() {
+                max_abs_diff = abs;
+                max_abs_vocab_idx = idx;
+            }
+        }
+    }
+    let (first_diff_vocab_idx, plain_at_first_diff, spec_at_first_diff) = first_diff?;
+    Some(LogitDiff {
+        max_abs_diff,
+        max_abs_vocab_idx,
+        first_diff_vocab_idx,
+        plain_at_first_diff,
+        spec_at_first_diff,
+        diff_count,
+    })
+}
+
+fn classify_mismatch(plain: &EmittedRow, spec: &EmittedRow) -> &'static str {
+    if plain.token == spec.token {
+        "same-token-hash-drift"
+    } else if spec.token == plain.runner_up && plain.margin() < NEAR_TIE_MARGIN {
+        "near-tie-token-flip"
+    } else {
+        "large-margin-or-state-mismatch"
+    }
+}
+
+fn format_mismatch(
+    site: VerifySite,
+    plain: &EmittedRow,
+    spec: &EmittedRow,
+    plain_logits: Option<&[f32]>,
+    spec_logits: &[f32],
+) -> String {
+    let kind = classify_mismatch(plain, spec);
+    let diff = match plain_logits {
+        Some(plain_row) => match diff_logit_rows(plain_row, spec_logits) {
+            Some(diff) => format!(
+                "max_abs_diff={:.7e} (at vocab {}), first_diff_vocab_idx={} (plain={:.8} spec={:.8}), diff_count={}",
+                diff.max_abs_diff,
+                diff.max_abs_vocab_idx,
+                diff.first_diff_vocab_idx,
+                diff.plain_at_first_diff,
+                diff.spec_at_first_diff,
+                diff.diff_count,
+            ),
+            None => "identical FP32 elements (unexpected hash mismatch)".to_owned(),
+        },
+        None => format!("plain_logits=uncaptured(count>{PLAIN_LOGIT_CAPTURE_CAP})"),
+    };
+    format!(
+        "spec-decode bitwise mismatch [{kind}] at emitted row {} (cycle {}, draft_pos j={}, batch_rows={}): \
+         plain(token={} hash={:016x} top1={:.4} runner_up={} top2={:.4} margin={:.4}) vs \
+         spec(token={} hash={:016x} top1={:.4} runner_up={} top2={:.4} margin={:.4}); {diff}",
+        site.at,
+        site.cycle,
+        site.draft_pos,
+        site.batch_rows,
+        plain.token,
+        plain.hash,
+        plain.top1,
+        plain.runner_up,
+        plain.top2,
+        plain.margin(),
+        spec.token,
+        spec.hash,
+        spec.top1,
+        spec.runner_up,
+        spec.top2,
+        spec.margin(),
+    )
 }
 
 fn nll(logits: &[f32], target: u32) -> f64 {
@@ -195,8 +354,9 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     -> Result<()> {
     let cfg = &opened.cfg;
     let vocab = cfg.vocab_size;
-    ensure!(count >= 3 && (1..DECODE_ROWS).contains(&depth) && engine.weights.mtp.is_some(),
-        "spec-decode requires at least three tokens and a loaded native MTP layer at a positive supported depth");
+    let max_verify_rows = exact_verify_rows(cfg.architecture, engine.ple.is_some());
+    ensure!(count >= 3 && (1..max_verify_rows).contains(&depth) && engine.weights.mtp.is_some(),
+        "spec-decode requires at least three tokens and a loaded native MTP layer at a positive supported depth (< {max_verify_rows})");
     let owner = owner_stream(engine, args.engine.device)?;
     let mut prompt = if cfg.architecture == Qwen4Architecture::Moe {
         let pilot = pilot.and_then(|r| r.windows.first()).context("missing sealed Qwen4 MoE target pilot")?;
@@ -210,18 +370,30 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     }
     let mut allocator = Allocator::new(engine.pages, engine.slots, cfg);
     ensure!(!prompt.is_empty() && prompt.iter().all(|&id| (id as usize) < vocab), "invalid spec-decode prompt");
+    let capture_plain_logits = count <= PLAIN_LOGIT_CAPTURE_CAP;
     // Plain greedy.
     let mut placement = allocator.admit(prompt.len() + count + DECODE_ROWS)?;
-    let first = emitted_row(&prefill(engine, &mut placement, &prompt, None, args.engine.device)?, vocab)?;
-    let mut next = first.0;
+    let first_logits = prefill(engine, &mut placement, &prompt, None, args.engine.device)?;
+    let first = emitted_row(&first_logits, vocab)?;
+    let mut next = first.token;
     let mut plain = vec![first];
+    let mut plain_logits: Vec<Vec<f32>> = if capture_plain_logits {
+        let mut rows = Vec::with_capacity(count);
+        rows.push(first_logits);
+        rows
+    } else {
+        Vec::new()
+    };
     let started = Instant::now();
     while plain.len() < count {
         let head = engine.verify_device(&mut [(&mut placement, &[next][..])], false)?;
         let logits = download_target(engine, head, args.engine.device)?;
         let row = emitted_row(&logits, vocab)?;
-        next = row.0;
+        next = row.token;
         plain.push(row);
+        if capture_plain_logits {
+            plain_logits.push(logits);
+        }
     }
     let plain_s = started.elapsed().as_secs_f64();
     engine.drain_state()?;
@@ -229,9 +401,20 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     // MTP speculation.
     let mut placement = allocator.admit(prompt.len() + count + DECODE_ROWS)?;
     let mut seq = MtpSeq::default();
-    let row = emitted_row(&prefill(engine, &mut placement, &prompt, Some(&mut seq), args.engine.device)?, vocab)?;
-    ensure!(row == plain[0], "spec-decode differs at emitted row 0: spec {row:?}, plain {:?}", plain[0]);
-    next = row.0;
+    let spec_first_logits = prefill(engine, &mut placement, &prompt, Some(&mut seq), args.engine.device)?;
+    let row = emitted_row(&spec_first_logits, vocab)?;
+    ensure!(
+        row.exact_eq(&plain[0]),
+        "{}",
+        format_mismatch(
+            VerifySite { at: 0, cycle: 0, draft_pos: 0, batch_rows: 1 },
+            &plain[0],
+            &row,
+            plain_logits.first().map(Vec::as_slice),
+            &spec_first_logits,
+        )
+    );
+    next = row.token;
     seq.close(next);
     let mut out = vec![next];
     let (mut cycles, mut proposed, mut accepted) = (0usize, 0usize, 0usize);
@@ -240,7 +423,7 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     let (mut verify_s, mut commit_s) = (0f64, 0f64);
     let started = Instant::now();
     while out.len() < count {
-        let room = (count - out.len()).min(DECODE_ROWS - 1);
+        let room = (count - out.len()).min(max_verify_rows - 1);
         let want = depth.min(room.saturating_sub(1));
         let drafts = speculate::draft(engine,
             &mut [DraftSeq { placement: &placement, seq: &mut seq, depth: want }], &mut timing)?.remove(0);
@@ -255,11 +438,32 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
         let mut kept = 0;
         let mut after = 0;
         for j in 0..rows.len() {
-            let row = emitted_row(&logits[j * vocab..(j + 1) * vocab], vocab)?;
+            let spec_row_logits = &logits[j * vocab..(j + 1) * vocab];
+            let row = emitted_row(spec_row_logits, vocab)?;
             let at = out.len();
             ensure!(at < plain.len(), "spec-decode emitted past plain count {count}");
-            ensure!(row == plain[at], "spec-decode differs at emitted row {at}: spec {row:?}, plain {:?}", plain[at]);
-            let token = row.0;
+            // Row-count invariance contract (AGENTS.md "Strict lossless speculation", RFC #937/#938):
+            // `Qwen4Engine::verify_device` selects decode/verify kernels and program capacities
+            // solely from static device/model geometry and per-row context length (`decode_cap`,
+            // startup `attention_plan`, statically bound routed-expert capacities, and split-K-
+            // disabled `VocabularyHead::launch_tensor_invariant`), never from live batch row count
+            // (`rows <= exact_verify_rows`). `spec: bool` only controls whether GDN/PLE advance
+            // recurrent/conv state in place or record replay inputs for `commit` (plus MTP hidden
+            // state stash/commit). On `qwen4_moe`, every operator is strictly row-count invariant
+            // across `1..=DECODE_ROWS` (64); on `qwen4` (FlashNext) with PLE loaded, `qwen4_ple`
+            // crosses SIMT->MMA above 24 rows, so `exact_verify_rows` caps verify width at 24.
+            ensure!(
+                row.exact_eq(&plain[at]),
+                "{}",
+                format_mismatch(
+                    VerifySite { at, cycle: cycles + 1, draft_pos: j, batch_rows: rows.len() },
+                    &plain[at],
+                    &row,
+                    plain_logits.get(at).map(Vec::as_slice),
+                    spec_row_logits,
+                )
+            );
+            let token = row.token;
             kept = j + 1;
             after = token;
             out.push(token);
@@ -347,15 +551,139 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
 mod tests {
     use super::*;
 
+    fn check_emitted_row(
+        site: VerifySite,
+        plain: &EmittedRow,
+        spec: &EmittedRow,
+        plain_logits: Option<&[f32]>,
+        spec_logits: &[f32],
+    ) -> Result<()> {
+        ensure!(
+            spec.exact_eq(plain),
+            "{}",
+            format_mismatch(site, plain, spec, plain_logits, spec_logits)
+        );
+        Ok(())
+    }
+
     #[test]
     fn emitted_hash_includes_nonwinning_logit_bits() -> Result<()> {
         let values = [1.0, 1.0, -0.0];
-        let (token, hash) = emitted_row(&values, 3)?;
-        assert_eq!(token, 0);
-        assert_eq!(format!("{hash:016x}"), cuteafd_api::openai::probe::summarize(0, &values, 0, &[]).hash);
-        assert_ne!((token, hash), emitted_row(&[1.0, 1.0, 0.0], 3)?);
+        let row = emitted_row(&values, 3)?;
+        assert_eq!(row.token, 0);
+        assert_eq!(row.top1, 1.0);
+        assert_eq!(row.runner_up, 1);
+        assert_eq!(row.top2, 1.0);
+        assert_eq!(row.margin(), 0.0);
+        assert_eq!(
+            format!("{:016x}", row.hash),
+            cuteafd_api::openai::probe::summarize(0, &values, 0, &[]).hash
+        );
+        let flipped_zero = emitted_row(&[1.0, 1.0, 0.0], 3)?;
+        assert_eq!(row.token, flipped_zero.token);
+        assert!(!row.exact_eq(&flipped_zero));
+
+        let single = emitted_row(&[2.5], 1)?;
+        assert_eq!((single.token, single.runner_up, single.top1), (0, 0, 2.5));
+        assert!(single.margin().is_infinite());
+
+        let neg_zero_tie = emitted_row(&[-0.0, 0.0], 2)?;
+        assert_eq!(neg_zero_tie.token, argmax(&[-0.0, 0.0]));
+        assert_eq!((neg_zero_tie.token, neg_zero_tie.runner_up), (1, 0));
+
         assert!(emitted_row(&values[..2], 3).is_err());
         assert!(emitted_row(&[1.0, f32::NAN], 2).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mismatch_diagnostic_distinguishes_exact_drift_neartie_and_state_bug() -> Result<()> {
+        let site = VerifySite { at: 17, cycle: 5, draft_pos: 2, batch_rows: 5 };
+
+        // 1. Exact bitwise match passes.
+        let base_logits = [10.0f32, 8.5, 1.0, -2.0];
+        let base = emitted_row(&base_logits, 4)?;
+        assert_eq!((base.token, base.runner_up), (0, 1));
+        assert_eq!(base.margin(), 1.5);
+        check_emitted_row(site, &base, &base, Some(&base_logits), &base_logits)?;
+
+        // 2. Same-token hash drift (tiny ULP change on non-winning logit).
+        let drift_logits = [10.0f32, 8.5, 1.0 + 1.0e-5, -2.0];
+        let drift = emitted_row(&drift_logits, 4)?;
+        let err = check_emitted_row(site, &base, &drift, Some(&base_logits), &drift_logits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[same-token-hash-drift]"), "{err}");
+        assert!(err.contains("emitted row 17 (cycle 5, draft_pos j=2, batch_rows=5)"), "{err}");
+        assert!(err.contains("plain(token=0 "), "{err}");
+        assert!(err.contains("spec(token=0 "), "{err}");
+        assert!(err.contains("runner_up=1 "), "{err}");
+        assert!(err.contains("margin=1.5000"), "{err}");
+        assert!(err.contains("first_diff_vocab_idx=2"), "{err}");
+        assert!(err.contains("max_abs_diff="), "{err}");
+        assert!(err.contains("diff_count=1"), "{err}");
+
+        // 3. Near-tie token flip (flips to plain.runner_up across a < 0.05 margin).
+        let tie_plain_logits = [5.000f32, 4.999, 1.0, -3.0];
+        let tie_spec_logits = [4.9985f32, 4.9995, 1.0, -3.0];
+        let tie_plain = emitted_row(&tie_plain_logits, 4)?;
+        let tie_spec = emitted_row(&tie_spec_logits, 4)?;
+        assert_eq!((tie_plain.token, tie_plain.runner_up), (0, 1));
+        assert_eq!(tie_spec.token, 1);
+        let err = check_emitted_row(site, &tie_plain, &tie_spec, Some(&tie_plain_logits), &tie_spec_logits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[near-tie-token-flip]"), "{err}");
+        assert!(err.contains("plain(token=0 "), "{err}");
+        assert!(err.contains("runner_up=1 "), "{err}");
+        assert!(err.contains("spec(token=1 "), "{err}");
+        assert!(err.contains("margin=0.0010"), "{err}");
+        assert!(err.contains("first_diff_vocab_idx=0"), "{err}");
+        assert!(err.contains("max_abs_diff="), "{err}");
+
+        // 4. Large-margin drafting/state mismatch.
+        let bug_spec_logits = [2.0f32, 1.0, 14.0, -3.0];
+        let bug_spec = emitted_row(&bug_spec_logits, 4)?;
+        let err = check_emitted_row(site, &base, &bug_spec, Some(&base_logits), &bug_spec_logits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[large-margin-or-state-mismatch]"), "{err}");
+        assert!(err.contains("plain(token=0 "), "{err}");
+        assert!(err.contains("spec(token=2 "), "{err}");
+        assert!(err.contains("margin=1.5000"), "{err}");
+        assert!(err.contains("margin=12.0000"), "{err}");
+        assert!(err.contains("max_abs_diff=1.3000000e1 (at vocab 2)"), "{err}");
+        assert!(err.contains("first_diff_vocab_idx=0"), "{err}");
+
+        // 5. Small-margin flip to a non-runner-up token is also flagged as state/draft mismatch.
+        let non_runner_spec_logits = [4.999f32, 4.998, 5.100, -3.0];
+        let non_runner_spec = emitted_row(&non_runner_spec_logits, 4)?;
+        let err = check_emitted_row(
+            site,
+            &tie_plain,
+            &non_runner_spec,
+            Some(&tie_plain_logits),
+            &non_runner_spec_logits,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[large-margin-or-state-mismatch]"), "{err}");
+
+        // 6. Uncaptured plain logits (count > PLAIN_LOGIT_CAPTURE_CAP) still preserves EmittedRow diagnostics.
+        let err = check_emitted_row(site, &base, &bug_spec, None, &bug_spec_logits)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[large-margin-or-state-mismatch]"), "{err}");
+        assert!(err.contains(&format!("plain_logits=uncaptured(count>{PLAIN_LOGIT_CAPTURE_CAP})")), "{err}");
+        assert!(err.contains("margin=1.5000"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn spec_decode_exact_verify_row_ceiling_matches_kernel_invariance() {
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, true), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, true), 24);
     }
 }

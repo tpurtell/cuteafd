@@ -42,6 +42,13 @@ fn whole_package(args: &EngineArgs, catalog: &OfficialV41Catalog) -> Result<std:
     }
 }
 
+/// Static per-rank Qwen4 MoE routed-expert binding capacity: one compiled program
+/// serves both prefill units and every decode/verify width (`1..=decode_rows`), so
+/// live batch row count never selects an expert program or capacity.
+pub(super) fn moe_expert_bind_capacity(prefill_unit_rows: usize, decode_rows: usize) -> usize {
+    prefill_unit_rows.max(decode_rows)
+}
+
 /// Shared-engine coordinator ownership plan for Qwen4 MoE target and MTP sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoeOwnerMode {
@@ -406,7 +413,7 @@ impl Opened {
         let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
         let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
         // One statically selected capacity per rank: no live row count enters program selection.
-        let rows = usize::try_from(prefill.unit_rows)?.max(decode_rows);
+        let rows = moe_expert_bind_capacity(usize::try_from(prefill.unit_rows)?, decode_rows);
         validate_moe_coordinator_admission(&self.cfg, &plan, &admitted.placement, admitted_moe, rows)?;
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
         let push_world = plan.push_world();
