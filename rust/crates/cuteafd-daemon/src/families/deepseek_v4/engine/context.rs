@@ -81,7 +81,7 @@ pub(super) struct V4ContextSplit<'a> {
     /// Per GPU, the partial program of heads `[0, H/2)` and `[H/2, H)`: one split plan chosen
     /// at load from the attention reduction plan, the same for every step's row count, so k
     /// one-row steps and one k-row verify reduce identically (lossless speculation).
-    partial: [[String; 2]; 2],
+    pub(super) partial: [[String; 2]; 2],
     /// Physical layer -> C4 ordinal (`None`: not a C4 layer).
     ordinal: Vec<Option<usize>>,
     commit_limit: usize,
@@ -402,7 +402,10 @@ impl<'a> Engine<'a> {
         }
         let split = self.context()?;
         let ordinal = split.ordinal(layer).context("context attention on a non-C4 layer")?;
-        let t = tables.rows;
+        // The segment's rows (its bucket when bucketed): extents baked into a replayed graph.
+        let Scalar::I32(t) = rows else { anyhow::bail!("context rows scalar") };
+        let t = usize::try_from(t)?;
+        ensure!(t >= tables.rows, "context segment narrower than its step");
         context_decode(&split.exchange, rank, ordinal, 0, t, &mut Bindings { engine: self, weights, tables, lane,
             w, rank, layer, ordinal, rows, cap, t, pre })?;
         self.attention_project(rank, weights, lane, w, rows, cap)

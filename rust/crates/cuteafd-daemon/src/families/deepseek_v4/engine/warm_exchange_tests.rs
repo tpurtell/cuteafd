@@ -23,7 +23,7 @@ fn the_capture_pass_runs_no_eager_peer_operation() {
     assert!(tail.contains("self.post_layer("), "the tail is the coupled close");
     // Everything cross-rank else in the step is scheduled through the peer
     // rank's graph bodies, which the capture pass records and never runs.
-    assert!(step.contains("self.peer_segment(0, tables, w1, t, cap)?;"));
+    assert!(step.contains("self.peer_segment(0, tables, w1, bucket, cap)?;"));
     assert!(step.contains("self.peer_experts(layer, 0, w1, t, true)?;"));
     let peer_segment = body(engine, "fn peer_segment(", "fn post(");
     assert!(peer_segment.contains("self.peer_post(layer - 1, lane, 0, w1, rows, Close::Post)?;"));

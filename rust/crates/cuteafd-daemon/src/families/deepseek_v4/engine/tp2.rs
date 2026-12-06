@@ -387,9 +387,13 @@ impl<'a> Engine<'a> {
         let received = exchange.recv(rank, at)?;
         let payload = lane.payload.as_ref().context("TP2 lane payload")?;
         let (rank0, rank1) = if rank == 0 { (payload.buffer.ptr, received) } else { (received, payload.buffer.ptr) };
+        // Inside a bucketed segment (`rows` is the bucket) the sum stops at the live rows.
+        let live = self.live_rows_of(rank);
         self.on(rank, || {
-            // SAFETY: both payloads are complete, same dtype, summed rank0 first on both GPUs.
-            unsafe { self.combine(rows)?.sum(rank0, rank1, w.sum.buffer.ptr.cast(), rows, self.cfg.dim, self.stream_of(rank)) }
+            // SAFETY: both payloads are complete, same dtype, summed rank0 first on both GPUs;
+            // a bound step header outlives every replay.
+            unsafe { self.combine(rows)?.sum_live(rank0, rank1, w.sum.buffer.ptr.cast(), rows, self.cfg.dim, live,
+                self.stream_of(rank)) }
         })?;
         self.close_on(rank, w, lane, w.sum.buffer.ptr, layer, Scalar::I32(rows as i32), close)
     }
