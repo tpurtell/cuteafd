@@ -27,6 +27,7 @@ pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: 
 
 pub(crate) struct MlaNative<'a> {
     programs: BTreeMap<String, BoundProgram<'a>>,
+    live: super::programs::LivePrograms<'a>,
     context_split: bool,
     pub(super) partial_name: String,
     rank_pack: String,
@@ -64,6 +65,7 @@ impl<'a> MlaNative<'a> {
         }
         Ok(Self {
             programs: loaded,
+            live: super::programs::LivePrograms::new(),
             rank_pack,
             context_split,
             partial_name: format!("ernie55_context_partial_{}", format.program_tag()),
@@ -73,6 +75,18 @@ impl<'a> MlaNative<'a> {
             format,
             stride,
         })
+    }
+
+    pub(super) fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
+        self.live.bind(programs, self.programs.keys().map(String::as_str)
+            .filter(|name| *name != "ernie55_mla_phase"))
+    }
+
+    /// # Safety
+    /// The aligned device header stays live for this capture and all replay.
+    pub(super) unsafe fn with_live<T>(&self, header: *const u32,
+        work: impl FnOnce() -> Result<T>) -> Result<T> {
+        unsafe { self.live.scoped(header, work) }
     }
 
     pub fn stride(&self) -> usize {
@@ -194,7 +208,7 @@ impl<'a> MlaNative<'a> {
         ensure!(self.context_split && buffers.iter().all(|b| !b.ptr.is_null()), "ERNIE context operands");
         let program = self.programs.get(name).with_context(|| format!("missing ERNIE program {name}"))?;
         let values = scalars.map(Scalar::I32);
-        stream.device.run(|| unsafe { program.launch(&buffers.map(|b| b.ptr), &values, stream.raw) })
+        stream.device.run(|| unsafe { self.live.launch(name, program, &buffers.map(|b| b.ptr), &values, stream.raw) })
     }
 
     unsafe fn launch<const N: usize>(
@@ -210,10 +224,9 @@ impl<'a> MlaNative<'a> {
         );
         // SAFETY: the caller retains the documented device operands through drain.
         unsafe {
-            self.programs
-                .get(name)
-                .with_context(|| format!("missing MLA program {name}"))?
-                .launch(&b.map(|b| b.ptr), scalars, stream.raw)
+            let program = self.programs.get(name)
+                .with_context(|| format!("missing MLA program {name}"))?;
+            self.live.launch(name, program, &b.map(|b| b.ptr), scalars, stream.raw)
         }
     }
 }
@@ -376,6 +389,22 @@ impl<'a> AttentionUnit<'a> {
         self.stream.device.run(|| unsafe {
             self.stream.device.library.copy_h2d_reserved(self.buffer(name)?, word_bytes(table), self.stream.raw)
         })
+    }
+
+    /// Upload one persistent graph-step header on the same ordered section
+    /// stream as its metadata. Its first word is the native live-row ABI.
+    pub(super) fn upload_decode_step(
+        &self,
+        header: cuteafd_ffi::DecodeStepHeader,
+    ) -> Result<*const u32> {
+        let buffer = self.buffer("decode_step_header")?;
+        ensure!(buffer.bytes == 16 && (buffer.ptr as usize).is_multiple_of(16),
+            "ERNIE decode step header extent/alignment");
+        self.stream.device.run(|| unsafe {
+            // SAFETY: stable section-owned allocation and reserved ordered staging.
+            self.stream.device.library.copy_h2d_reserved(buffer, header.as_bytes(), self.stream.raw)
+        })?;
+        Ok(buffer.ptr.cast::<u32>().cast_const())
     }
 
     /// Stage the ordinary HCA metadata before the section.

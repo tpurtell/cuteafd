@@ -541,6 +541,7 @@ impl SectionLayout {
         let mut backing_planes = vec![
             ("compute", mla.bytes().max(hca.bytes()).max(ffn.bytes())),
             ("positions", fp(1)), ("slots", fp(1)), ("sequence_ids", fp(1)),
+            ("decode_step_header", 16),
             ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
             ("pages", rows.min(state_slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
         ];
@@ -572,6 +573,7 @@ impl SectionLayout {
 /// The exact retained H2D staging destinations. Runtime reserves these same
 /// views on its exclusive rank stream; no generic row/hidden host estimate.
 pub const SECTION_H2D_PLANES: &[&str] = &[
+    "decode_step_header",
     "positions", "slots", "sequence_ids", "pages", "compressor",
     "swa_write_slots", "swa_read_slots",
 ];
@@ -727,5 +729,20 @@ fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
     let latent = layout.mla_operand("latent").unwrap();
     let uv = layout.mla_operand("uv").unwrap();
     assert!(latent.end <= uv.start || uv.end <= latent.start, "single-group prefill UV reads latent while writing its output");
+    Ok(())
+}
+
+#[test]
+fn decode_step_header_has_one_aligned_section_owner_and_ordered_staging() -> Result<()> {
+    for ranks in [1, 2] {
+        let section = SectionLayout::new(64, 32768, 576, ranks, 16)?;
+        let header = section.backing.view("decode_step_header").unwrap();
+        assert_eq!(header.bytes(), 16);
+        assert_eq!(header.offset() % 16, 0);
+        assert_eq!(SECTION_H2D_PLANES.iter().filter(|&&n| n == "decode_step_header").count(), 1);
+        let pinned = ordinary_unit_layout(64, ranks)?.view("tokens").unwrap().bytes()
+            + SECTION_H2D_PLANES.iter().map(|name| section.backing.view(name).unwrap().bytes()).sum::<usize>();
+        assert_eq!(ordered_h2d_pinned_bytes(64, 32768, 576, ranks, 1, 16)?, pinned as u64);
+    }
     Ok(())
 }
