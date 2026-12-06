@@ -217,4 +217,59 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Witness #6529: the TP2 rank-0 local combine ran while the scheduler
+    /// thread's device was the head GPU. On the CPU stub (thread-local current
+    /// device, buffers stamped with their allocating device) the coordinator
+    /// combine refuses exactly as on hardware, and the shared device scope that
+    /// every Ergo rank segment now enters admits it and restores the caller.
+    #[test]
+    fn coordinator_combine_launches_only_with_its_operand_device_active() -> Result<()> {
+        use cuteafd_ffi::{ergo::NORM_EPS, memory_ledger::Tag, native_library_lifetime_fixture::Fixture};
+        use serde_json::json;
+        const READY: u32 = 0x6529;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let format = Reply::LOCAL.native_format()?;
+        let pointers = ["rank_regions", "row_map", "ids", "weights", "scale", "out"].map(|name| json!({"name": name}));
+        let scalars = ["ranks", "region_rows", "rows"].map(|name| json!({"name": name, "type": "int32"}));
+        // The image manifest's entry (coordinator PROGRAMS.json), minus its object identity.
+        let entry = json!({"name": format!("ergo_tp_combine_{}", format.label()),
+            "family": "ergo_tp", "op": "ergo_tp_combine", "params": {"max_rows": MAX_ROWS, "format": format.label()},
+            "pointers": pointers, "scalars": scalars,
+            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format.label(), "eps": NORM_EPS},
+            "capacity_rows": MAX_ROWS, "scratch_bytes_at_capacity": {}});
+        fixture.register_programs(&library, &[entry.clone()])?;
+        fixture.register_reply(&library, 0, READY, b'C')?;
+        let path = fixture.directory().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"programs": [entry]}))?)?;
+        let programs = library.programs()?.with_manifest(&path)?;
+        // Plain device storage (the stub's default descriptor carries a host flag).
+        fixture.configure_device_flags(&library, 0)?;
+
+        library.cuda_set_device(0)?;
+        let combine = CoordinatorCombine::load(&programs, Reply::LOCAL)?;
+        let rows = 1;
+        let alloc = |bytes: usize| library.alloc_device_buffer(bytes.max(256), Tag::transport("ergo/test-combine"));
+        let batch = TpCombineBatch {
+            ranks: 2, region_rows: rows, rows,
+            rank_regions: alloc(2 * 8)?, row_map: alloc(rows * 4)?,
+            ids: alloc(rows * TOPK * 4)?, weights: alloc(rows * TOPK * 4)?,
+            scale: alloc(EXPERTS * HIDDEN * 4)?, out: alloc(rows * HIDDEN * 2)?,
+        };
+        // SAFETY: the stub's device storage is host memory of at least 256 bytes.
+        unsafe { batch.rank_regions.ptr.cast::<u32>().write(READY) };
+
+        // The scheduler thread runs under the head GPU (serve.rs `last.run`).
+        library.cuda_set_device(1)?;
+        // SAFETY: stub launch; every operand is a live allocation on device 0.
+        let refused = unsafe { combine.launch(&batch, std::ptr::null_mut()) }.unwrap_err();
+        assert!(refused.to_string().contains("operands reside on CUDA device 0, active CUDA device is 1"),
+            "{refused:#}");
+        let rank0 = crate::shared::memory::device::Device { library: &library, id: 0 };
+        // SAFETY: as above, now with the operand device active.
+        rank0.run(|| unsafe { combine.launch(&batch, std::ptr::null_mut()) })?;
+        assert_eq!(library.cuda_get_device()?, 1, "the scope restores the scheduler's device");
+        Ok(())
+    }
 }
