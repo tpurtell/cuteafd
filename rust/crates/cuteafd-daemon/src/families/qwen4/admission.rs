@@ -331,7 +331,7 @@ fn reconciliation_provenance_for_family(family: &str, source_commit: &str, sourc
         "onboard_layers": onboard_layers, "prefill": prefill,
         "spark_preweight": spark_preweight,
         "serving_encoder": serving_encoder.map(|enc| serde_json::json!({
-            "kind": format!("{:?}", enc.kind),
+            "kind": &enc.kind,
             "spark_ranks": enc.spark_ranks(),
             "weights": enc.weights,
             "scratch": enc.scratch,
@@ -652,6 +652,50 @@ mod tests {
         assert!(row.get("delta_vs_measured").is_some());
         assert!(row.get("graph_reserve_slack").is_some());
         Ok(())
+    }
+
+    #[test]
+    fn reconciliation_provenance_serializes_serving_encoder_kind_as_stable_serde_json() {
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        let sample = cuteafd_loader::placement::RuntimeSample {
+            device: 0, total_bytes: 96 << 30, free_bytes: 80 << 30, context_bytes: 1 << 20,
+            module_bytes: 0, sms: 188, arch: "sm_120".into(), driver: "580.65".into(),
+        };
+        let spark_enc = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 2 },
+            weights: 893_960_264,
+            scratch: 438_340_864,
+            replicas: vec![],
+            reason: "spark-first".into(),
+            shortfall: 0,
+        };
+        let spark_prov = super::reconciliation_provenance_for_family(
+            "qwen4_moe", "commit", "false", "toolchain", "native", "programs", "layout",
+            &[sample.clone()], 3, &[vec![0]],
+            cuteafd_loader::placement::planner::PrefillShape { rows: 2048, waves: 1 },
+            &[], Some(&spark_enc),
+        );
+        assert_eq!(spark_prov["serving_encoder"]["kind"], serde_json::json!({"kind": "spark", "rank": 2}));
+        assert_eq!(spark_prov["serving_encoder"]["spark_ranks"], serde_json::json!([2]));
+        assert_eq!(spark_prov["serving_encoder"]["weights"], 893_960_264);
+        assert_eq!(spark_prov["serving_encoder"]["scratch"], 438_340_864);
+
+        let rtx_enc = EncoderPlacement {
+            kind: EncoderKind::Rtx { gpu: 0 },
+            weights: 893_960_264,
+            scratch: 438_340_864,
+            replicas: vec![],
+            reason: "rtx-fallback".into(),
+            shortfall: 0,
+        };
+        let rtx_prov = super::reconciliation_provenance_for_family(
+            "qwen4_moe", "commit", "false", "toolchain", "native", "programs", "layout",
+            &[sample], 0, &[vec![0]],
+            cuteafd_loader::placement::planner::PrefillShape { rows: 2048, waves: 1 },
+            &[], Some(&rtx_enc),
+        );
+        assert_eq!(rtx_prov["serving_encoder"]["kind"], serde_json::json!({"kind": "rtx", "gpu": 0}));
+        assert_eq!(rtx_prov["serving_encoder"]["spark_ranks"], serde_json::json!([]));
     }
 
     #[test]

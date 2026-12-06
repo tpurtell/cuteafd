@@ -39,6 +39,28 @@ fn budget(id: String, locations: Vec<Location>, physical: u64, occupied: u64, so
     }
 }
 
+/// Derive Spark encoder candidate budgets from the validated per-rank Spark budgets,
+/// propagating any invalid baseline/headroom refusal instead of substituting 0 headroom.
+pub(super) fn spark_encoder_layouts(
+    spark_budgets: &[Budget],
+) -> Result<Vec<DeviceLayout>, crate::placement::planner::Refusal> {
+    spark_budgets
+        .iter()
+        .enumerate()
+        .map(|(rank, budget)| {
+            let free = budget.available()?;
+            Ok(DeviceLayout {
+                kind: DeviceKind::Spark,
+                index: rank as u32,
+                capacity_bytes: free,
+                worker_budget_bytes: free,
+                items: Vec::new(),
+                kv_tokens: 0,
+            })
+        })
+        .collect()
+}
+
 /// Offline `--layout` planner budgets: physical capacities and occupancy forecasts.
 /// `layout` applies the same caps and reserves the daemon's live budgets carry.
 pub(super) fn forecast_budgets(
@@ -188,21 +210,16 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     // Build shared Qwen encoder candidates (Spark -> RTX -> Off for Auto) using the
     // exact Spark pre-expert headroom derived from the budgets above; `QwenMoe` owns
     // every physical Spark budget once, so `encoders.spark_budgets` is unused here.
-    let spark_layouts: Vec<DeviceLayout> = budgets[1 + gpus..]
-        .iter()
-        .enumerate()
-        .map(|(rank, budget)| {
-            let free = budget.available().unwrap_or(0);
-            DeviceLayout {
-                kind: DeviceKind::Spark,
-                index: rank as u32,
-                capacity_bytes: free,
-                worker_budget_bytes: free,
-                items: Vec::new(),
-                kv_tokens: 0,
-            }
-        })
-        .collect();
+    let spark_layouts = match spark_encoder_layouts(&budgets[1 + gpus..]) {
+        Ok(layouts) => layouts,
+        Err(error) => {
+            return refused(
+                report,
+                format!("Qwen4 MoE placement refused: {error}"),
+                "Check Spark memory capacity, SPARK_MEMORY_CAP, and SPARK_RESERVE.",
+            );
+        }
+    };
     let encoders = match qwen_layout::qwen_encoders(report, opts, &spark_layouts, gpus) {
         Ok(encoders) => encoders,
         Err(error) => {
@@ -223,9 +240,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             opts.host_cache_bytes != Some(0)));
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
-        let table = (crate::families::qwen4::moe_fp8::Qwen4MoeFp8::from_checkpoint(input.checkpoint())?
-            .ple_table_rows as u64)
-            * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        let table = model.ple_table_bytes();
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
             host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
