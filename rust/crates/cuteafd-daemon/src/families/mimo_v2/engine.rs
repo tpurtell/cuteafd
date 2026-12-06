@@ -1921,6 +1921,9 @@ impl<'a> MimoEngine<'a> {
     pub fn verify_media_device(&self, sequences: &mut [(&mut MimoPlacement, usize)], tokens: &[u32],
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         media: Option<&cuteafd_engine::media::RequestMedia>) -> Result<Option<DeviceLogits>> {
+        // Probe scoring passes a media descriptor even for a text-only prompt.
+        // Use the same graph path as serving when there are no injected features.
+        let media = media.filter(|request| !request.spans().is_empty());
         ensure!(media.is_none() || sequences.len() == 1, "media verification requires one sequence");
         let rows: usize = sequences.iter().map(|(_, n)| n).sum();
         ensure!(rows > 0 && rows <= DECODE_ROWS && tokens.len() == rows, "decode step of {rows} rows");
