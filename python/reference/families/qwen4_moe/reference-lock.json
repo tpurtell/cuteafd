@@ -9,7 +9,11 @@
     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
-    "tiktoken.model": "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd"
+    "tiktoken.model": "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd",
+    "preprocessor_config.json": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+    "processor_config.json": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+    "processing_qwen4.py": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+    "video_preprocessor_config.json": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
   },
   "shards": {
     "model-00001-of-00033.safetensors": "590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554",
@@ -54,7 +58,16 @@
     "models/qwen4_moe/configuration_qwen4_moe.py": "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a",
     "integrations/finegrained_fp8.py": "8d801bc5278e369966a1c09ba895491eb436af7f10286f23d56a134292b35799",
     "quantizers/quantizer_finegrained_fp8.py": "f4519d56dbfc6f75d081570bbb1bd5043bae7232075bfd2446ae6107cff503f2",
-    "conversion_mapping.py": "7136eae806a12b8df3994890fa6fe5978455c36f13bee203569766d6144852cf"
+    "conversion_mapping.py": "7136eae806a12b8df3994890fa6fe5978455c36f13bee203569766d6144852cf",
+    "models/qwen2_vl/image_processing_pil_qwen2_vl.py": "4f7e55c1834797e3286373e4c0ec4bc2e34121bd920e67d412942381eff6a7ae",
+    "models/qwen2_vl/image_processing_qwen2_vl.py": "771d755615627b064dc4fdeb28a706d4b8b9b8e5bc5aea051fd9244714e74ae0",
+    "image_utils.py": "2687482841e9b48ffdc941e28baba42ebacf6600797b91a8faf2c7571e5fb14f",
+    "image_transforms.py": "a10ac0f37f19b3f36a39fa494a6454a4cc64a77564c4734b62b783bb7233d060",
+    "image_processing_backends.py": "f2a1850577e797800fb4ea53ccea3fbab404050477ee84daa5a22aa1c8fcea2d",
+    "image_processing_utils.py": "acbcd175b33f26ecca8be7cc9cca024c21596b1d78c1043ddd104bb593954643",
+    "image_processing_base.py": "a557c3b1c021705684a2c98fd00b2618c866b7e849518c024d0a5499c56366b0",
+    "processing_utils.py": "83513a995da1a7c9b011157f3ecee8409bf80118dd302ab87ab3a28388b812f7",
+    "vision_utils.py": "bcecd5a92b3266b9926272a549d2b1a0f1fe7646c698c0fa19bd96f976085356"
   },
   "torch_version": "2.12.0a0+5aff3928d8.nv26.05",
   "torch_cuda": "13.2",

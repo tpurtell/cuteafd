@@ -8981,8 +8981,8 @@ def test_qwen4_moe_dispatch_allows_opt_in_mtp_and_refuses_unsupported_settings(t
     refusals = [
         ("ATTENTION_PLACEMENT=heads\n", "Qwen4 MoE attention placement"),
         ("ATTENTION_PLACEMENT=context\n", "Qwen4 MoE attention placement"),
-        ("VISION=rtx\n", "Qwen4 MoE bundled media execution is not qualified"),
-        ("AUDIO=rtx\n", "Qwen4 MoE bundled media execution is not qualified"),
+        ("VISION=rtx\n", "explicit media placement requires a supported bundled vision/audio checkpoint"),
+        ("AUDIO=rtx\n", "Qwen4 MoE has no bundled audio tower"),
         ("EMBEDDING=host\n", "Qwen4 MoE requires device token embedding"),
         ("EXPERT_BACKEND=spark\nSPARK_COUNT=9\n", "Qwen4 MoE supports 0–8 Spark ranks"),
         ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to qwen4_moe"),
@@ -9000,6 +9000,77 @@ def test_qwen4_moe_dispatch_allows_opt_in_mtp_and_refuses_unsupported_settings(t
         )
         assert res.returncode == 2 and message in res.stderr, (bad_keys, res.returncode, res.stderr)
         assert "serve-qwen4 --snapshot" not in res.stderr
+
+
+def test_qwen4_moe_dispatch_vision_rtx_spark_peer_ranks_zero_cache_and_cap_guard(tmp_path):
+    config = _qwen4_moe_config()
+    config["vision_config"] = {"model_type": "qwen4_moe_vision", "depth": 27, "out_hidden_size": 2048}
+
+    # 1. Local RTX vision with MEDIA_CACHE_BYTES=0 forwards --vision rtx:0 and --media-cache-bytes 0.
+    rtx_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 0,
+        "max_image_tokens": 1024,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "rtx", "gpu": 0}, "replicas": []},
+    }
+    res_rtx = _family_launch_result(
+        tmp_path / "rtx", config, "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=rtx:0\nMEDIA_CACHE_BYTES=0\n",
+        encoder_plan=rtx_plan, root_launcher=True,
+    )
+    assert res_rtx.returncode == 0, res_rtx.stderr
+    serve_rtx = next(line for line in res_rtx.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(serve_rtx, "--vision") == "rtx:0"
+    assert _kv_flag(serve_rtx, "--media-cache-bytes") == "0"
+    assert "--vision-peers" not in serve_rtx
+
+    # 2. Nonzero Spark vision rank (rank 2 of 4) forwards --vision spark:2, --vision-peer-ranks 2,
+    #    exact --encoder-max-tokens 1024 on rank 2 only, and never falls back to 4096.
+    spark_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 4,
+        "max_image_tokens": 1024,
+        "encoder_plan_hash": "cd" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 2}, "replicas": []},
+    }
+    spark_lines = "".join(
+        f"SPARK_{r}_HOST=spark-{r}\nSPARK_{r}_LANE_A=192.0.2.{r + 1}\n" for r in range(4)
+    )
+    res_spark = _family_launch_result(
+        tmp_path / "spark", config, "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nSPARK_COUNT=4\nEXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\nVISION=spark:2\n" + spark_lines,
+        encoder_plan=spark_plan, root_launcher=True,
+    )
+    assert res_spark.returncode == 0, res_spark.stderr
+    serve_spark = next(line for line in res_spark.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    workers = [line for line in res_spark.stderr.splitlines() if "expertd-native --snapshot" in line]
+    assert _kv_flag(serve_spark, "--vision") == "spark:2"
+    assert _kv_flag(serve_spark, "--vision-peers") == "192.0.2.3:19442"
+    assert _kv_flag(serve_spark, "--vision-peer-ranks") == "2"
+    assert _kv_flag(serve_spark, "--encoder-plan-hash") == "cd" * 32
+    assert len(workers) == 4
+    encoder_workers = [w for w in workers if "--encoder-listen" in w]
+    assert len(encoder_workers) == 1
+    assert "--rank 2 " in encoder_workers[0]
+    assert "--encoder-max-tokens 1024" in encoder_workers[0]
+
+    # 3. Missing or wrong max_image_tokens in qwen4_moe encoder plan MUST fail closed (no 4096 fallback).
+    for label, bad_cap in [("missing", None), ("wrong_4096", 4096)]:
+        bad_plan = dict(rtx_plan)
+        if bad_cap is None:
+            bad_plan.pop("max_image_tokens")
+        else:
+            bad_plan["max_image_tokens"] = bad_cap
+        res_bad = _family_launch_result(
+            tmp_path / f"bad-cap-{label}", config, "Qwen/Qwen4-35B-A3B-FP8",
+            "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=rtx:0\n",
+            encoder_plan=bad_plan, root_launcher=True,
+        )
+        assert res_bad.returncode != 0 and "max_image_tokens=1024" in res_bad.stderr, (label, res_bad.returncode, res_bad.stderr)
+        assert "serve-qwen4 --snapshot" not in res_bad.stderr
 
 
 @pytest.mark.parametrize("example_name,expect_rtx,expect_sparks", [

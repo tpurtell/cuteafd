@@ -373,7 +373,7 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &super::
 /// Vision tower candidates in preference order (Spark, then RTX, then Off for
 /// Auto), for the recipe's encoder choice. `gpus` coordinators may hold an
 /// RTX tower; Spark candidates need a Spark worker with tower headroom.
-fn qwen_encoders(report: &mut PlanReport, options: &LayoutOptions, sparks: &[DeviceLayout], gpus: usize)
+pub(crate) fn qwen_encoders(report: &mut PlanReport, options: &LayoutOptions, sparks: &[DeviceLayout], gpus: usize)
     -> Result<qwen4::QwenEncoders> {
     use super::super::encoder::{candidates, encoder_placement, EncoderGpuBudget, EncoderHardware,
         EncoderKind, EncoderPlacement, EncoderRequest, EncoderSparkBudget};
@@ -426,7 +426,7 @@ fn qwen_encoders(report: &mut PlanReport, options: &LayoutOptions, sparks: &[Dev
 
 /// Adopt the solve's encoder: the chosen candidate, its device items, and the
 /// component bookkeeping `resolve_encoder` kept for an Off tower.
-fn adopt_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders,
+pub(crate) fn adopt_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders,
     solved: &crate::placement::planner::ResolvedPlan, sparks: &mut [DeviceLayout], notes: &mut Vec<String>) -> Result<()> {
     use super::super::encoder::{EncoderKind, EncoderPlacement};
     let encoder = encoders.admitted(solved).unwrap_or_else(|| EncoderPlacement { kind: EncoderKind::Off,
@@ -457,7 +457,7 @@ fn adopt_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders,
 
 /// A refused solve still names its vision decision: the requested tower
 /// (its first candidate), or Off when vision was not requested.
-fn refused_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders) {
+pub(crate) fn refused_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders) {
     use super::super::encoder::{EncoderKind, EncoderPlacement};
     if report.encoder.is_some() { return; }
     let requested = encoders.candidates.first().filter(|candidate| candidate.kind != EncoderKind::Off)
@@ -472,7 +472,7 @@ fn refused_encoder(report: &mut PlanReport, encoders: &qwen4::QwenEncoders) {
 
 /// A refused device solve still publishes its host owners (uploads at the
 /// context extent) and prefix quota, plus a requested tower's media cache.
-fn refused_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwen4::QwenHost,
+pub(crate) fn refused_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwen4::QwenHost,
     encoders: &qwen4::QwenEncoders, context_tokens: u64) {
     if options.inventory { return; }
     let requested = report.vision != super::super::MediaMode::Auto && encoders.candidates.first()
@@ -490,7 +490,7 @@ fn refused_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwen4::
 }
 
 /// Publish the admitted host owners and phase ledger on the report.
-fn publish_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwen4::QwenHost,
+pub(crate) fn publish_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwen4::QwenHost,
     solved: &crate::placement::planner::ResolvedPlan) -> Result<()> {
     if options.inventory { return Ok(()); }
     report.host_ledger = Some(crate::placement::families::qwen4::host::ledger(host, solved)?);

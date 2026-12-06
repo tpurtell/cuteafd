@@ -74,6 +74,10 @@ pub(crate) struct EngineArgs {
     /// Resolve the serving host quota once the final pool and context are known.
     #[arg(skip)]
     pub planner_host_prefix: Option<(crate::shared::prefix::PrefixArgs, usize)>,
+    /// Planned bundled encoder placement (header-only from `ReadyVision::plan`), priced
+    /// once by the shared admission solver before local CUDA allocation runs.
+    #[arg(skip)]
+    pub serving_encoder: Option<cuteafd_loader::plan::encoder::EncoderPlacement>,
     /// Actual local encoder checkpoint weights, keyed by physical CUDA ordinal.
     #[arg(skip)]
     pub planner_media_weights: Option<(i32, cuteafd_loader::placement::ResidentWeights)>,
@@ -359,6 +363,7 @@ impl EngineArgs {
 #[derive(Debug, Clone)]
 pub(super) struct MoeStartupPlan {
     pub shape: cuteafd_loader::placement::families::qwen4::moe_plan::Shape,
+    pub encoder: Option<cuteafd_loader::plan::encoder::EncoderPlacement>,
     pub decode_rows: usize,
     pub prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
     pub mtp: bool,
@@ -369,9 +374,9 @@ pub(super) struct MoeStartupPlan {
 pub(super) fn validate_moe_startup_args(
     args: &EngineArgs,
     cfg: &Qwen4Config,
-    has_media: bool,
     mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
 ) -> Result<MoeStartupPlan> {
+    use cuteafd_loader::plan::encoder::EncoderKind;
     use cuteafd_loader::placement::{
         attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
     };
@@ -400,7 +405,6 @@ pub(super) fn validate_moe_startup_args(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
         "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
     );
-    let vision = has_media || args.planner_media_weights.is_some() || args.planner_media_cache_bytes > 0;
     let mut devices = vec![args.device];
     if let Some(peer) = args.split_device {
         ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
@@ -413,6 +417,42 @@ pub(super) fn validate_moe_startup_args(
         sparks > 0 || args.local_experts,
         "Qwen4 MoE requires --peers (Spark ranks) or --local-experts for routed experts"
     );
+    let encoder = match &args.serving_encoder {
+        Some(enc) if enc.kind != EncoderKind::Off => Some(enc.clone()),
+        _ => None,
+    };
+    if encoder.is_none() {
+        ensure!(
+            args.planner_media_weights.is_none() && args.planner_media_cache_bytes == 0,
+            "Qwen4 MoE media weights/cache require a planned serving_encoder"
+        );
+    }
+    if let Some(enc) = &encoder {
+        match enc.kind {
+            EncoderKind::Rtx { gpu } => {
+                ensure!(
+                    gpu < rtx,
+                    "Qwen4 MoE serving vision rank {gpu} outside {rtx}-RTX coordinator topology"
+                );
+            }
+            EncoderKind::Spark { .. } => {
+                ensure!(
+                    sparks > 0,
+                    "Qwen4 MoE Spark vision placement requires Spark expert peers (--peers)"
+                );
+                let ranks = enc.spark_ranks();
+                let unique: std::collections::BTreeSet<_> = ranks.iter().copied().collect();
+                ensure!(
+                    !ranks.is_empty() && unique.len() == ranks.len() && ranks.iter().all(|&rank| rank < sparks),
+                    "Qwen4 MoE Spark vision ranks {ranks:?} must be unique indices in 0..{sparks}"
+                );
+            }
+            EncoderKind::SparkIdle { .. } => {
+                anyhow::bail!("Qwen4 MoE serving vision does not support SparkIdle placement");
+            }
+            EncoderKind::Off => unreachable!(),
+        }
+    }
     let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe)?;
     ensure!(
         (1..=4).contains(&prefill.waves)
@@ -463,7 +503,6 @@ pub(super) fn validate_moe_startup_args(
         onboard,
         mtp,
         mtp_on_sparks: false,
-        vision,
         graphs: args.decode_graphs,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
         prefill_waves: usize::try_from(prefill.waves)?,
@@ -476,10 +515,9 @@ pub(super) fn validate_moe_startup_args(
         resident_weight_limit: (limit.0 > 0).then_some(limit.0),
         host_cache_bytes,
         mount_mode,
-        media_cache_bytes: (args.planner_media_cache_bytes > 0).then_some(args.planner_media_cache_bytes),
         kv_format: args.kv_format,
     };
-    Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
+    Ok(MoeStartupPlan { shape, encoder, decode_rows, prefill, mtp, devices })
 }
 
 /// The checkpoint and native library, opened on the calling thread.
@@ -637,7 +675,6 @@ mod weight_representation_tests {
                     onboard: Some(if sparks == 0 { cfg.layers } else { 0 }),
                     mtp,
                     mtp_on_sparks: false,
-                    vision: false,
                     graphs: false,
                     prefill_rows,
                     prefill_waves,
@@ -650,7 +687,6 @@ mod weight_representation_tests {
                     resident_weight_limit: None,
                     host_cache_bytes: Some(0),
                     mount_mode: MountMode::PushGroup,
-                    media_cache_bytes: None,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
                 };
                 let host: QwenHost = host_owners(&cfg, &shape, 1 << 30, memory, 32_768, sparks > 0)?;
@@ -866,8 +902,8 @@ mod weight_representation_tests {
 
     #[test]
     fn moe_startup_validation_and_vision_boundary_are_fail_closed() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
-        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        use cuteafd_loader::placement::families::qwen4::{encoder, moe_plan::MountMode};
         let hf: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
         ))?;
@@ -875,18 +911,18 @@ mod weight_representation_tests {
 
         // Positive 1: 1-RTX local text-only, DirectMount (default 1 x 4096, plus 64 / 2048 / 2752)
         let local1 = args(&["--local-experts", "--prefill-rows", "4096"])?;
-        let plan1 = validate_moe_startup_args(&local1, &cfg, false, MountMode::DirectMount)?;
+        let plan1 = validate_moe_startup_args(&local1, &cfg, MountMode::DirectMount)?;
         assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.shape.prefill_waves, plan1.decode_rows), (1, 0, 4096, 1, 64));
-        assert!(!plan1.shape.vision && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
+        assert!(plan1.encoder.is_none() && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
         assert!(plan1.shape.separate_prefill_slot);
         let narrow = args(&["--local-experts", "--prefill-rows", "64"])?;
-        let narrow_plan = validate_moe_startup_args(&narrow, &cfg, false, MountMode::DirectMount)?;
+        let narrow_plan = validate_moe_startup_args(&narrow, &cfg, MountMode::DirectMount)?;
         assert_eq!(narrow_plan.shape.prefill_rows, narrow_plan.decode_rows);
         assert_eq!(narrow_plan.shape.prefill_waves, 1);
         assert!(narrow_plan.shape.separate_prefill_slot, "equal rows still have two retained owners");
         for unit in ["2048", "2752"] {
             let local_u = args(&["--local-experts", "--prefill-rows", unit])?;
-            let plan_u = validate_moe_startup_args(&local_u, &cfg, false, MountMode::DirectMount)?;
+            let plan_u = validate_moe_startup_args(&local_u, &cfg, MountMode::DirectMount)?;
             assert_eq!((plan_u.shape.prefill_rows, plan_u.shape.prefill_waves), (unit.parse::<usize>()?, 1));
         }
 
@@ -896,7 +932,7 @@ mod weight_representation_tests {
             "--split-device", "1", "--peers", peers4,
             "--rtx-expert-layers", "10", "--mtp", "3", "--prefill-rows", "128",
         ])?;
-        let plan2 = validate_moe_startup_args(&hybrid2, &cfg, false, MountMode::PushGroup)?;
+        let plan2 = validate_moe_startup_args(&hybrid2, &cfg, MountMode::PushGroup)?;
         assert_eq!((plan2.shape.rtx, plan2.shape.sparks, plan2.shape.onboard, plan2.shape.prefill_rows, plan2.shape.prefill_waves), (2, 4, Some(10), 128, 3));
         assert!(plan2.mtp && plan2.shape.mtp && !plan2.shape.mtp_on_sparks);
         assert_eq!(plan2.shape.mount_mode, MountMode::PushGroup);
@@ -905,12 +941,12 @@ mod weight_representation_tests {
         // Positive 3: 2-RTX local with explicit ATTENTION_PLACEMENT=layers passes startup
         // validation and reaches the one shared admission (2 RTX / 0 Sparks admits).
         let dual_local = args(&["--split-device", "1", "--local-experts", "--attention-placement", "layers", "--prefill-rows", "128"])?;
-        let dual_plan = validate_moe_startup_args(&dual_local, &cfg, false, MountMode::DirectMount)?;
+        let dual_plan = validate_moe_startup_args(&dual_local, &cfg, MountMode::DirectMount)?;
         assert_eq!((dual_plan.shape.rtx, dual_plan.shape.sparks), (2, 0));
 
         // Positive 4: Spark multi-wave default (3 x 2752) and explicit waves 1..=4 (4096 / 4096 / 2752 / 2048)
         let spark_default = args(&["--peers", peers4])?;
-        let spark_default_plan = validate_moe_startup_args(&spark_default, &cfg, false, MountMode::PushGroup)?;
+        let spark_default_plan = validate_moe_startup_args(&spark_default, &cfg, MountMode::PushGroup)?;
         assert_eq!((spark_default_plan.shape.prefill_rows, spark_default_plan.shape.prefill_waves, spark_default_plan.prefill.span_rows), (2752, 3, 8256));
         assert_eq!(spark_default.prefill_wave_rows_for(Qwen4Architecture::Moe), 2752);
         for (waves_arg, expected_unit, expected_waves, expected_span) in [
@@ -920,7 +956,7 @@ mod weight_representation_tests {
             ("4", 2048, 4, 8192),
         ] {
             let spark_w = args(&["--peers", peers4, "--prefill-waves", waves_arg])?;
-            let plan_w = validate_moe_startup_args(&spark_w, &cfg, false, MountMode::PushGroup)?;
+            let plan_w = validate_moe_startup_args(&spark_w, &cfg, MountMode::PushGroup)?;
             assert_eq!(
                 (plan_w.shape.prefill_rows, plan_w.shape.prefill_waves, plan_w.prefill.span_rows),
                 (expected_unit, expected_waves, expected_span),
@@ -946,25 +982,49 @@ mod weight_representation_tests {
         ] {
             let parsed = args(bad)?;
             assert!(
-                validate_moe_startup_args(&parsed, &cfg, false, MountMode::DirectMount).is_err(),
+                validate_moe_startup_args(&parsed, &cfg, MountMode::DirectMount).is_err(),
                 "expected refusal for {bad:?}"
             );
         }
         assert!(args(&["--peers", peers4, "--prefill-waves", "5"]).is_err());
-        // Vision records wire `shape.vision = true` and `media_cache_bytes`; `QwenMoe`
-        // refuses the shape with the typed `Refusal::Unqualified` until #779 qualifies it.
-        let mut with_media_args = local1.clone();
-        with_media_args.planner_media_cache_bytes = 512 << 20;
-        let vision_plan = validate_moe_startup_args(&with_media_args, &cfg, true, MountMode::DirectMount)?;
-        assert!(vision_plan.shape.vision);
-        assert_eq!(vision_plan.shape.media_cache_bytes, Some(512 << 20));
 
-        // Vision 2048 vs text-only boundary: Off / Auto (no remote) -> text-only Ok(false); explicit RTX/Spark/remote -> Err
-        assert!(!media::resolve_moe_vision_boundary(MediaMode::Off, false)?);
-        assert!(!media::resolve_moe_vision_boundary(MediaMode::Auto, false)?);
-        assert!(media::resolve_moe_vision_boundary(MediaMode::Auto, true).is_err());
-        assert!(media::resolve_moe_vision_boundary(MediaMode::Rtx(None), false).is_err());
-        assert!(media::resolve_moe_vision_boundary(MediaMode::Spark(None), false).is_err());
+        // Serving encoder contract: vision stays enabled even when MEDIA_CACHE_BYTES=0,
+        // accepts valid RTX and nonzero Spark ranks, and refuses out-of-range/dangling media state.
+        let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = encoder::qwen_vision_scratch_bytes(
+            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let mk_enc = |kind: EncoderKind, replicas: Vec<usize>| EncoderPlacement {
+            kind, weights, scratch, replicas, reason: "test".into(), shortfall: 0,
+        };
+        let mut rtx0_zero_cache = local1.clone();
+        rtx0_zero_cache.serving_encoder = Some(mk_enc(EncoderKind::Rtx { gpu: 0 }, vec![]));
+        rtx0_zero_cache.planner_media_cache_bytes = 0;
+        let vision_plan = validate_moe_startup_args(&rtx0_zero_cache, &cfg, MountMode::DirectMount)?;
+        assert_eq!(vision_plan.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+
+        let mut bad_rtx1_on_single = local1.clone();
+        bad_rtx1_on_single.serving_encoder = Some(mk_enc(EncoderKind::Rtx { gpu: 1 }, vec![]));
+        assert!(validate_moe_startup_args(&bad_rtx1_on_single, &cfg, MountMode::DirectMount).is_err());
+
+        let mut spark2_on_4 = spark_default.clone();
+        spark2_on_4.serving_encoder = Some(mk_enc(EncoderKind::Spark { rank: 2 }, vec![]));
+        spark2_on_4.planner_media_cache_bytes = 512 << 20;
+        let spark_plan = validate_moe_startup_args(&spark2_on_4, &cfg, MountMode::PushGroup)?;
+        assert_eq!(spark_plan.encoder.as_ref().map(|e| e.spark_ranks()), Some(vec![2]));
+
+        let mut bad_spark_on_local = local1.clone();
+        bad_spark_on_local.serving_encoder = Some(mk_enc(EncoderKind::Spark { rank: 0 }, vec![]));
+        assert!(validate_moe_startup_args(&bad_spark_on_local, &cfg, MountMode::DirectMount).is_err());
+
+        let mut bad_spark_oob = args(&["--peers", "10.0.0.1:9870,10.0.0.2:9870"])?;
+        bad_spark_oob.serving_encoder = Some(mk_enc(EncoderKind::Spark { rank: 2 }, vec![]));
+        assert!(validate_moe_startup_args(&bad_spark_oob, &cfg, MountMode::PushGroup).is_err());
+
+        let mut dangling_cache = local1.clone();
+        dangling_cache.planner_media_cache_bytes = 512 << 20;
+        assert!(validate_moe_startup_args(&dangling_cache, &cfg, MountMode::DirectMount).is_err());
 
         // ExpertAdmission supports MoE onboard layers directly without a dense ExpertCandidate
         let admitted = admission::ExpertAdmission {
@@ -1004,7 +1064,7 @@ mod weight_representation_tests {
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
         for &kv in GqaRowServingLayout::ALL {
             let parsed = args(&["--local-experts", "--prefill-rows", "64", "--gqa-kv-cache", kv.label()])?;
-            let plan = validate_moe_startup_args(&parsed, &cfg, false, MountMode::DirectMount)?;
+            let plan = validate_moe_startup_args(&parsed, &cfg, MountMode::DirectMount)?;
             assert_eq!(plan.shape.kv_format, kv);
             assert_eq!(plan.shape.decode_rows, 64);
             assert_eq!(plan.decode_rows, 64);
@@ -1097,10 +1157,10 @@ impl Opened {
     /// Builds the engine and hands it to `body`.
     pub fn with_engine<T>(&self, args: &EngineArgs, body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>)
         -> Result<T> {
-        self.with_engine_media(args, Default::default(), body)
+        self.with_engine_media(args, || Ok(Default::default()), body)
     }
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
-        media: crate::shared::experts::rtx::dense::Records,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
@@ -1176,6 +1236,7 @@ impl Opened {
             &self.cfg, self.experts.as_ref(), layers, with_mtp, manifest_json.as_ref(),
             cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context),
             &inventory)?;
+        let media = media()?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: device })?);
         let stream = stream_owner.raw;
@@ -1256,7 +1317,11 @@ impl Opened {
         // The physical backings actually retained (the arenas, with the device
         // embedding as a view of the target), not the per-tensor payload.
         let mut loaded_weights = ResidentWeights(weights::arena::retained_backing_bytes(&[device.id], &model, &embedding)?);
-        if let Some((gpu, weights)) = args.planner_media_weights {
+        if let Some(encoder) = &args.serving_encoder {
+            if matches!(encoder.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { gpu: 0 }) {
+                loaded_weights = loaded_weights.checked_add(ResidentWeights(encoder.weights))?;
+            }
+        } else if let Some((gpu, weights)) = args.planner_media_weights {
             if gpu == args.device { loaded_weights = loaded_weights.checked_add(weights)?; }
             else { weights.check(0, crate::shared::memory::budget::resident_weight_limit())?; }
         }
@@ -1310,7 +1375,7 @@ impl Opened {
             self.cfg.architecture == Qwen4Architecture::Moe,
             "golden graph-census trial engine is restricted to qwen4_moe"
         );
-        self.with_moe_engine_media_with_trial_cap(args, Default::default(), Some(trial_cap_bytes), body)
+        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), body)
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
@@ -1319,13 +1384,13 @@ impl Opened {
     /// builds the 1- or 2-RTX engine with local Whole/TP2 experts, `MtpExperts::{Whole,Tp2}`,
     /// and Spark push-group workers.
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
-        media: crate::shared::experts::rtx::dense::Records,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         self.with_moe_engine_media_with_trial_cap(args, media, None, body)
     }
 
     fn with_moe_engine_media_with_trial_cap<T>(&self, args: &EngineArgs,
-        media: crate::shared::experts::rtx::dense::Records,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         use crate::shared::{
@@ -1333,7 +1398,10 @@ impl Opened {
             memory::device::Device,
         };
         use cuteafd_loader::placement::{
-            families::qwen4::moe_plan::{self, MountMode, ProgramKit, QwenMoe},
+            families::qwen4::{
+                encoder,
+                moe_plan::{self, MountMode, ProgramKit, QwenMoe},
+            },
             planner::{Baseline as PlanBaseline, Budget as PlanBudget, Location, Phase as PlanPhase},
         };
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
@@ -1341,8 +1409,7 @@ impl Opened {
             PushPolicy::Required => MountMode::PushGroup,
             PushPolicy::Mount => MountMode::DirectMount,
         };
-        let has_media = !media.operands.is_empty() || !media.steps.is_empty();
-        let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
+        let plan = validate_moe_startup_args(args, &self.cfg, mount_mode)?;
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
@@ -1461,19 +1528,58 @@ impl Opened {
             .map(|peers| peers.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         // Shared live pre-weight Spark baseline; the worker sessions it saw bind
-        // the later WorkerSelection. Spark 0 holds the vision tower when planned.
-        let spark_sessions = if plan.shape.sparks > 0 {
-            use crate::shared::placement::preweight::{MediaOwner, SparkPreweight};
+        // the later WorkerSelection. Any planned Spark vision rank(s) (including
+        // nonzero ranks / replicas) reconcile through the exact shared `QwenEncoders`
+        // owners and publish per-rank witnesses for two-interval reconciliation.
+        let (spark_sessions, spark_witnesses) = if plan.shape.sparks > 0 {
+            use crate::shared::placement::preweight::{MediaOwner, PostMedia, SparkPreweight};
             let preweight = SparkPreweight::probe(&peer_list, std::time::Duration::from_secs(30))?;
-            let vision = MediaOwner { rank: 0, reconcile: &|sample| {
-                cuteafd_loader::placement::families::qwen4::moe_plan::reconcile_spark_post_media_preweight_free(
-                    sample.physical_bytes, sample.pre_media_free, sample.post_media_free, sample.media_reserved_bytes)
-            } };
-            budgets.extend(preweight.budgets(plan.shape.sparks, plan.shape.vision.then_some(vision),
-                policy.spark_cap, cuteafd_loader::placement::reserve::spark())?);
-            Some(preweight.sessions())
+            let media_owners: Vec<(usize, encoder::SparkPlannedVision, Box<dyn Fn(PostMedia) -> Result<u64>>)> =
+                if let Some(enc) = plan.encoder.as_ref().filter(|enc| !enc.spark_ranks().is_empty()) {
+                    let mut owners = Vec::new();
+                    for rank in enc.spark_ranks() {
+                        let planned = encoder::spark_planned_vision(enc, rank)?;
+                        let placement = enc.clone();
+                        owners.push((
+                            rank,
+                            planned,
+                            Box::new(move |sample: PostMedia| {
+                                Ok(encoder::reconcile_spark_post_media_preweight_free(
+                                    &placement,
+                                    rank,
+                                    sample.physical_bytes,
+                                    sample.pre_media_free,
+                                    sample.post_media_free,
+                                    sample.media_reserved_bytes,
+                                )?
+                                .reconciled_pre_media_free)
+                            }) as Box<dyn Fn(PostMedia) -> Result<u64>>,
+                        ));
+                    }
+                    owners
+                } else {
+                    Vec::new()
+                };
+            let media_refs: Vec<MediaOwner<'_>> = media_owners
+                .iter()
+                .map(|(rank, planned, reconcile)| MediaOwner {
+                    rank: *rank,
+                    planned_vision_bytes: Some(planned.total_resident_bytes()),
+                    planned_native_ledger_bytes: Some(planned.native_ledger_bytes()),
+                    planned_blas_bytes: Some(planned.blas_bytes),
+                    reconcile: reconcile.as_ref(),
+                })
+                .collect();
+            let (spark_budgets, witnesses) = preweight.budgets_with_witness(
+                plan.shape.sparks,
+                &media_refs,
+                policy.spark_cap,
+                cuteafd_loader::placement::reserve::spark(),
+            )?;
+            budgets.extend(spark_budgets);
+            (Some(preweight.sessions()), witnesses)
         } else {
-            None
+            (None, Vec::new())
         };
         // Each RTX rank's own code: SM120, its loaded core set equal to its selected set,
         // and its pending modules as one loaded-code owner (as `dual.rs` charges them).
@@ -1491,7 +1597,17 @@ impl Opened {
                 devices.len() == 2, "qwen4moe", "fp8", &selected_programs)?);
         }
         let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
-        let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?;
+        let encoders = if let Some(enc) = plan.encoder.clone() {
+            encoder::QwenEncoders {
+                candidates: vec![enc],
+                media_cache: args.planner_media_cache_bytes,
+                spark_budgets: Vec::new(),
+            }
+        } else {
+            Default::default()
+        };
+        let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
+            .with_encoders(encoders);
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
                 args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
@@ -1503,6 +1619,12 @@ impl Opened {
         };
         let solved = recipe.admit()?;
         let exec = recipe.execution(&solved)?;
+        ensure!(
+            exec.encoder == plan.encoder,
+            "Qwen4 MoE solved encoder {:?} differs from planned serving encoder {:?}",
+            exec.encoder,
+            plan.encoder
+        );
 
         // 4. Post-admission allocation & shared-engine wiring.
         tracing::info!(
@@ -1513,11 +1635,22 @@ impl Opened {
         if plan.mtp {
             crate::shared::draft::report::publish(admission::moe_mtp_report(&plan.devices, &solved)?);
         }
-        admission::publish_reconciliation_for_family(self.cfg.family_id(), args, &inventory.gpus, &solved, plan.shape.sparks)?;
+        admission::publish_reconciliation_for_family_with_witness(
+            self.cfg.family_id(),
+            args,
+            &inventory.gpus,
+            &solved,
+            plan.shape.sparks,
+            &spark_witnesses,
+            plan.encoder.as_ref(),
+        )?;
         inventory.record(self.cfg.family_id(), &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>());
         cuteafd_bench::context::ResolvedSettings::placement(&exec.placement).publish();
         cuteafd_bench::context::set_rtx_expert_layers(exec.onboard_layers.len());
 
+        // Allocate the admitted local RTX vision tower (or bind the remote Spark handshake)
+        // strictly AFTER whole-engine admission succeeds.
+        let media = media()?;
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
                 &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref())?;
@@ -1654,17 +1787,23 @@ impl Opened {
                 split.log("qwen4_moe dense push");
                 (embedding, model_weights)
             }
-            PushPolicy::Mount => crate::shared::token_io::TokenEmbedding::load_with(
-                &self.library,
-                self.embed_source()?,
-                args.token_io.embed_placement,
-                || {
-                    let _scope = cuteafd_ffi::memory_ledger::scope("weights");
-                    let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("core-direct-mount");
-                    loader.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, false)
-                },
-                |name, bytes| loader.embedding_allocation(name, bytes),
-            )?,
+            PushPolicy::Mount => {
+                ensure!(
+                    media.operands.is_empty() && media.steps.is_empty(),
+                    "Qwen4 MoE media push records exist only under a push namespace"
+                );
+                crate::shared::token_io::TokenEmbedding::load_with(
+                    &self.library,
+                    self.embed_source()?,
+                    args.token_io.embed_placement,
+                    || {
+                        let _scope = cuteafd_ffi::memory_ledger::scope("weights");
+                        let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("core-direct-mount");
+                        loader.model_placed(&self.cfg, owners, &rank_pairs, plan.mtp, false)
+                    },
+                    |name, bytes| loader.embedding_allocation(name, bytes),
+                )?
+            }
         };
         let (projections, head) = model_weights.check_single_residency(false, false)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(

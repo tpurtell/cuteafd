@@ -5,7 +5,8 @@ use crate::families::qwen4::Qwen4Config;
 use crate::placement::families::qwen4::moe_plan::{Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
-use crate::plan::{ExpertPlacement, MediaMode, PlanReport};
+use crate::plan::layout::qwen as qwen_layout;
+use crate::plan::{ExpertPlacement, PlanReport};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
 use std::path::{Path, PathBuf};
 
@@ -82,7 +83,6 @@ pub(super) fn build_shape(
     ranks: usize,
     prefill_rows: usize,
     prefill_waves: usize,
-    vision: MediaMode,
 ) -> Shape {
     Shape {
         rtx: opts.rtx_bytes.len(),
@@ -93,7 +93,6 @@ pub(super) fn build_shape(
         },
         mtp: opts.native_mtp_layers > 0,
         mtp_on_sparks: false,
-        vision: vision != MediaMode::Off,
         graphs: opts.decode_graphs,
         prefill_rows,
         prefill_waves,
@@ -106,7 +105,6 @@ pub(super) fn build_shape(
         resident_weight_limit: (opts.weight_budget_bytes > 0).then_some(opts.weight_budget_bytes),
         host_cache_bytes: opts.host_cache_bytes,
         mount_mode: MountMode::DirectMount,
-        media_cache_bytes: opts.media_cache_bytes,
         kv_format: opts.qwen_kv,
     }
 }
@@ -165,29 +163,58 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         ranks,
         prefill.unit_rows as usize,
         prefill.waves as usize,
-        report.vision,
     );
-    let result = (|| -> anyhow::Result<_> {
-        // The caps, reserves and pre-weight forecasts the daemon's live budgets carry.
-        let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-        budgets[0].headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
-        let mut arches = Vec::with_capacity(gpus);
-        for budget in &mut budgets[1..=gpus] {
-            let arch = crate::placement::ArchContext::coordinator(budget.physical_bytes, None);
-            budget.logical_bytes = policy.gpu_cap_bytes(budget.physical_bytes);
-            budget.headroom = crate::placement::reserve::gpu(cfg.family_id());
-            budget.baseline = Baseline::Forecast { occupied: arch.context_bytes,
-                source: "SM120 context forecast".into(), assumed: true };
-            arches.push(arch);
-        }
-        for budget in &mut budgets[1 + gpus..] {
-            if let Some(cap) = policy.spark_cap {
-                anyhow::ensure!(cap > 0 && cap <= budget.physical_bytes,
-                    "SPARK_MEMORY_CAP ({cap}) exceeds {} physical capacity ({})", budget.id, budget.physical_bytes);
-                budget.logical_bytes = cap;
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    budgets[0].headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
+    let mut arches = Vec::with_capacity(gpus);
+    for budget in &mut budgets[1..=gpus] {
+        let arch = crate::placement::ArchContext::coordinator(budget.physical_bytes, None);
+        budget.logical_bytes = policy.gpu_cap_bytes(budget.physical_bytes);
+        budget.headroom = crate::placement::reserve::gpu(cfg.family_id());
+        budget.baseline = Baseline::Forecast { occupied: arch.context_bytes,
+            source: "SM120 context forecast".into(), assumed: true };
+        arches.push(arch);
+    }
+    for budget in &mut budgets[1 + gpus..] {
+        if let Some(cap) = policy.spark_cap {
+            if cap == 0 || cap > budget.physical_bytes {
+                return refused(report, format!("Qwen4 MoE placement refused: SPARK_MEMORY_CAP ({cap}) exceeds {} physical capacity ({})",
+                    budget.id, budget.physical_bytes), "Set SPARK_MEMORY_CAP within physical Spark memory.");
             }
-            budget.headroom = crate::placement::reserve::spark();
+            budget.logical_bytes = cap;
         }
+        budget.headroom = crate::placement::reserve::spark();
+    }
+    // Build shared Qwen encoder candidates (Spark -> RTX -> Off for Auto) using the
+    // exact Spark pre-expert headroom derived from the budgets above; `QwenMoe` owns
+    // every physical Spark budget once, so `encoders.spark_budgets` is unused here.
+    let spark_layouts: Vec<DeviceLayout> = budgets[1 + gpus..]
+        .iter()
+        .enumerate()
+        .map(|(rank, budget)| {
+            let free = budget.available().unwrap_or(0);
+            DeviceLayout {
+                kind: DeviceKind::Spark,
+                index: rank as u32,
+                capacity_bytes: free,
+                worker_budget_bytes: free,
+                items: Vec::new(),
+                kv_tokens: 0,
+            }
+        })
+        .collect();
+    let encoders = match qwen_layout::qwen_encoders(report, opts, &spark_layouts, gpus) {
+        Ok(encoders) => encoders,
+        Err(error) => {
+            let empty = crate::placement::families::qwen4::QwenEncoders::default();
+            qwen_layout::refused_encoder(report, &empty);
+            return refused(report, format!("Qwen4 MoE vision: {error:#}"),
+                "Use the bundled tower or --vision=off.");
+        }
+    };
+    let mut host_for_refusal = None;
+    let context_for_refusal = shape.context_pin.unwrap_or_else(|| model.max_context());
+    let result = (|| -> anyhow::Result<_> {
         let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
             shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
         let entries = opts.prefix_entries(cfg.family_id());
@@ -196,17 +223,36 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             opts.host_cache_bytes != Some(0)));
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
+        let table = (crate::families::qwen4::moe_fp8::Qwen4MoeFp8::from_checkpoint(input.checkpoint())?
+            .ple_table_rows as u64)
+            * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        if let Ok(avail) = budgets[0].available() {
+            let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
+            host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
+                cfg, &shape, table, mem, context_for_refusal, ranks > 0,
+            ).ok();
+        }
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = model.selected_programs(&shape, &expert, &core, rank)?;
             Ok(crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?.forecast()
+        let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
+            .with_encoders(encoders.clone());
+        let known = recipe.forecast()?;
+        let exec = recipe.execution(&known)?;
+        Ok((known, exec))
     })();
-    let known = match result {
-        Ok(known) => known,
-        Err(error) => return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
-            "Supported shapes are 1-2 RTX with 0-8 Sparks."),
+    let (known, exec) = match result {
+        Ok(solved) => solved,
+        Err(error) => {
+            if let Some(host) = &host_for_refusal {
+                qwen_layout::refused_host(report, opts, host, &encoders, context_for_refusal);
+            }
+            qwen_layout::refused_encoder(report, &encoders);
+            return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
+                "Supported shapes are 1-2 RTX with 0-8 Sparks.");
+        }
     };
     let mut devices = Vec::new();
     for (kind, count, location) in [(DeviceKind::Rtx, gpus, Location::coordinator as fn(u8) -> Location),
@@ -223,11 +269,24 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 kv_tokens: if kind == DeviceKind::Rtx { known.pool_tokens } else { 0 } });
         }
     }
-    let onboarded = known.decisions.onboard_layers.first().map_or(0, Vec::len);
+    let onboarded = exec.onboard_layers.len();
     report.onboard_layers = Some(onboarded);
-    let notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
+    let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
-    report.phase_ledger = Some(crate::plan::SolvedPhaseLedger::from(&known));
+    if let Err(error) = qwen_layout::publish_host(report, opts, &exec.host, &known) {
+        return refused(report, format!("Qwen4 MoE host ledger refused: {error:#}"),
+            "Report the host owner geometry.");
+    }
+    // `devices` above already owns every rank's solved items (including any admitted Spark
+    // tower/scratch/BLAS), so pass `&mut []` to avoid re-appending duplicate Spark items.
+    if let Err(error) = qwen_layout::adopt_encoder(report, &encoders, &known, &mut [], &mut notes) {
+        return refused(report, format!("Qwen4 MoE encoder ledger refused: {error:#}"),
+            "Report the solved encoder owners.");
+    }
+    report.solver_placement = Some(exec.placement);
+    if opts.inventory {
+        report.phase_ledger = Some(crate::plan::SolvedPhaseLedger::from(&known));
+    }
     // Admit WIP serving (`wip_launchable = true`) only when a non-inventory layout
     // solved cleanly through the sealed `ProgramKit` and `QwenMoe::forecast()`,
     // keeping `RuntimeStatus::Planned` (`executable = false`) until §6 gates pass.

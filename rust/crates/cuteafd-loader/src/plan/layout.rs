@@ -1447,12 +1447,39 @@ pub fn mimo_towers(report: &PlanReport, checkpoint: &super::Checkpoint, hidden: 
     } else { (0, 512 * MIB) }), v41: false, audio: fp32_audio_tower(checkpoint) }
 }
 
-/// Qwen's resident tower at its image-token capacity.
+/// Qwen's resident tower at its image-token capacity (`2048` for `qwen4_moe`,
+/// `2560` for `qwen4` FlashNext), derived from the single shared Qwen encoder pricing.
 pub fn qwen_towers(report: &PlanReport) -> Towers {
+    use crate::placement::families::qwen4::encoder::{
+        qwen_vision_scratch_bytes, qwen_vision_weight_bytes,
+        QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH, QWEN4_MOE_VISION_OUTPUT_WIDTH,
+    };
     let source = vision_source_bytes(report);
-    Towers { name: "Qwen", vision: Ok(if source > 0 {
-        (898_680_904, qwen_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64))
-    } else { (0, 512 * MIB) }), v41: false, audio: no_audio() }
+    let vision = if source == 0 {
+        Ok((0, 512 * MIB))
+    } else {
+        let hidden = report.spec.as_ref().map(|spec| spec.hidden);
+        match (report.family.as_deref(), hidden) {
+            (Some("qwen4_moe"), Some(QWEN4_MOE_VISION_OUTPUT_WIDTH)) => Ok((
+                qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
+                qwen_vision_scratch_bytes(
+                    crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                    QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                ),
+            )),
+            (Some("qwen4") | None, Some(QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH) | None) => Ok((
+                qwen_vision_weight_bytes(QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH),
+                qwen_vision_scratch_bytes(
+                    crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                    QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+                ),
+            )),
+            (family, hidden) => Err(format!(
+                "unsupported Qwen vision tower geometry (family={family:?}, hidden={hidden:?})"
+            )),
+        }
+    };
+    Towers { name: "Qwen", vision, v41: false, audio: no_audio() }
 }
 
 /// GLM Flash's official BF16 tower (refused for any other geometry).
@@ -1628,14 +1655,12 @@ pub fn mistral_large4_towers(report: &PlanReport, checkpoint: &super::Checkpoint
     Towers { name: "Mistral Large 4", vision, v41: false, audio: no_audio() }
 }
 
-/// Mirrors scratch_qwen, including fixed staging, LSE and the BLAS workspace.
+/// Mirrors scratch_qwen, including fixed staging, LSE and the BLAS workspace (FlashNext 2560 width).
 pub(crate) fn qwen_scratch_bytes(tokens: u64) -> u64 {
-    let n = tokens * 4;
-    [n*1152*4, n*1152*4, n*1152*2, n*1536*2, n*1152*2, n*1152*2,
-     n*1152*2, n*1152*2, tokens*2560*2, 4096*3456*4, 4096*1152*4,
-     4096*4304*4, 4096*4304*2, 4096*4608*4, 4096*4608*2, 4096*2560*4,
-     n*16*16*3, 3*256*4, n*2*4, n*4*4, n*4*4, 16384*16*4, 2*4, 4*MIB]
-        .into_iter().map(|b| b.div_ceil(256)*256).sum()
+    crate::placement::families::qwen4::encoder::qwen_vision_scratch_bytes(
+        tokens,
+        crate::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
+    )
 }
 
 /// Resolve the serving representation, not the inventory's target-only defaults.

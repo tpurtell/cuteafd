@@ -28,6 +28,150 @@ PROCESSOR_SOURCES = {
 }
 
 
+MOE_FAMILY = "qwen4_moe"
+MOE_LOCK = Path(__file__).with_name("families") / MOE_FAMILY / "reference-lock.json"
+
+
+def vision_profile(config):
+    """Select only known Qwen tower geometry; never infer it from output width alone."""
+    if config.get("model_type") == "qwen4_moe":
+        expected = ("Qwen4MoeForConditionalGeneration", ("qwen4_moe_vision",), 2048)
+        family, cap = MOE_FAMILY, 1024
+    elif config.get("model_type") == "qwen4_exp":
+        expected = ("Qwen4ExpForConditionalGeneration", ("qwen4_exp", "qwen4_exp_vision"), WIDTH)
+        family, cap = "qwen4", 4096
+    else:
+        raise ValueError("unsupported official Qwen architecture")
+    arch, vision_type, width = expected
+    vision, text = config["vision_config"], config["text_config"]
+    if (config.get("architectures") != [arch] or vision.get("model_type") not in vision_type
+            or vision.get("out_hidden_size") != width or text.get("hidden_size") != width
+            or text.get("hc_count", 4) != 4
+            or (config.get("image_token_id"), config.get("vision_start_token_id"),
+                config.get("vision_end_token_id")) != (IMAGE_ID, START_ID, END_ID)):
+        raise ValueError("unsupported official Qwen tower/LM geometry")
+    return family, width, cap
+
+
+def family_geometry(family):
+    if family == "qwen4":
+        return WIDTH, 4096
+    if family == MOE_FAMILY:
+        return 2048, 1024
+    raise ValueError("unsupported official Qwen media family")
+
+
+def moe_lock():
+    return json.loads(MOE_LOCK.read_text())
+
+
+def verify_moe_snapshot(snapshot):
+    from checkpoint_tokenizer import tokenizer_identity
+    lock = moe_lock()
+    if snapshot.name != lock["snapshot_revision"]:
+        raise ValueError("Qwen MoE media requires the official snapshot revision")
+    for name, expected in lock["snapshot_files"].items():
+        if hashlib.sha256((snapshot / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Qwen MoE media snapshot source differs: {name}")
+    if vision_profile(json.loads((snapshot / "config.json").read_text()))[0] != MOE_FAMILY:
+        raise ValueError("Qwen MoE media requires the official MoE architecture")
+    proc_cfg = json.loads((snapshot / "processor_config.json").read_text())
+    pre_cfg = json.loads((snapshot / "preprocessor_config.json").read_text())
+    expected_map = {"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}
+    if (proc_cfg.get("processor_class") != "Qwen4VLProcessor"
+            or proc_cfg.get("auto_map") != expected_map
+            or pre_cfg.get("processor_class") != "Qwen4VLProcessor"
+            or pre_cfg.get("auto_map") != expected_map):
+        raise ValueError("Qwen MoE media requires pinned Qwen4VLProcessor configuration")
+    if "class Qwen4VLProcessor" not in (snapshot / "processing_qwen4.py").read_text():
+        raise ValueError("Qwen MoE media processing_qwen4.py lacks Qwen4VLProcessor")
+    identity = tokenizer_identity(snapshot)
+    expected = {name: lock["snapshot_files"][name] for name in
+                ("encoding_qwen4.py", "tokenization_qwen4.py", "tiktoken.model", "tokenizer_config.json")}
+    if identity.get("tokenizer_files") != expected:
+        raise ValueError("Qwen MoE native tokenizer sources differ")
+    return identity
+
+
+def verify_moe_inventory(snapshot):
+    # Reuse the text reference's exact index, header digest and file-extent checks.
+    # Whole-shard payload hashes are checked by the full-model golden, not by the
+    # tower-only exporter (which reads only official visual tensors).
+    from families.qwen4_moe.golden import checkpoint
+    return checkpoint(snapshot, full_weights=False)
+
+
+def moe_reference():
+    import torch
+    import transformers
+    lock = moe_lock()
+    if (str(torch.__version__), torch.version.cuda, transformers.__version__) != (
+            lock["torch_version"], lock["torch_cuda"], lock["transformers_version"]):
+        raise ValueError("Qwen MoE media requires pinned vendor Torch, CUDA and Transformers")
+    root = Path(transformers.__file__).resolve().parent
+    for name, expected in lock["transformers_files"].items():
+        actual = root / name
+        if hashlib.sha256(actual.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Qwen MoE media source differs: {name}")
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as ref
+    if Path(ref.__file__).resolve() != root / "models/qwen4_moe/modeling_qwen4_moe.py":
+        raise ValueError("Qwen MoE media modeling import differs")
+    for rel in (
+        "models/qwen4_moe/configuration_qwen4_moe.py",
+        "models/qwen2_vl/image_processing_pil_qwen2_vl.py",
+        "image_utils.py",
+        "image_transforms.py",
+        "image_processing_backends.py",
+        "image_processing_utils.py",
+        "image_processing_base.py",
+        "processing_utils.py",
+        "vision_utils.py",
+    ):
+        mod_name = "transformers." + rel.removesuffix(".py").replace("/", ".")
+        module = importlib.import_module(mod_name)
+        if Path(module.__file__).resolve() != root / rel:
+            raise ValueError(f"Qwen MoE media imported {mod_name} differs")
+    return ref
+
+
+def family_reference(family):
+    family_geometry(family)
+    return official_reference() if family == "qwen4" else moe_reference()
+
+
+def family_model(ref, family, kind):
+    family_geometry(family)
+    return getattr(ref, ("Qwen4Exp" if family == "qwen4" else "Qwen4Moe") + kind)
+
+
+def locked_moe_feature_identity():
+    lock = moe_lock()
+    files = lock["snapshot_files"]
+    tokenizer_files = {name: files[name] for name in
+                       ("encoding_qwen4.py", "tokenization_qwen4.py", "tiktoken.model", "tokenizer_config.json")}
+    tokenizer_sha = hashlib.sha256(json.dumps(tokenizer_files, sort_keys=True,
+                                             separators=(",", ":")).encode()).hexdigest()
+    return {"snapshot_revision": lock["snapshot_revision"],
+            "transformers_revision": lock["transformers_revision"],
+            "modeling_sha256": lock["transformers_files"]["models/qwen4_moe/modeling_qwen4_moe.py"],
+            "config_sha256": files["config.json"],
+            "tokenizer_kind": "checkpoint_python", "tokenizer_files": tokenizer_files,
+            "tokenizer_sha256": tokenizer_sha,
+            "preprocessor_sha256": files["preprocessor_config.json"],
+            "processor_sha256": files["processor_config.json"],
+            "processing_sha256": files["processing_qwen4.py"],
+            "video_preprocessor_sha256": files["video_preprocessor_config.json"]}
+
+
+def moe_feature_identity(snapshot):
+    identity = verify_moe_snapshot(snapshot)
+    moe_reference()
+    expected = locked_moe_feature_identity()
+    if any(expected.get(k) != v for k, v in identity.items()):
+        raise ValueError("Qwen MoE media tokenizer identity differs")
+    return expected
+
+
 def verify_sources(ref):
     """Check actual imports and their clean checkout before claiming a full revision."""
     source = Path(ref.__file__).resolve()
@@ -62,7 +206,10 @@ def official_reference():
     return ref
 
 
-def snapshot_identity(snapshot):
+def snapshot_identity(snapshot, family="qwen4"):
+    family_geometry(family)
+    if family == MOE_FAMILY:
+        return moe_feature_identity(snapshot)
     ref = official_reference()
     return {"snapshot_revision": snapshot.name,
             "transformers_revision": TRANSFORMERS_REVISION,
@@ -72,22 +219,27 @@ def snapshot_identity(snapshot):
                                      ("preprocessor", "preprocessor_config.json"))}}
 
 
-def validate_window(window):
+def validate_window(window, family="qwen4"):
     """Reject cache keys, other families' ids, unbound placeholders and malformed brackets."""
     tokens, spans = window["tokens"], window.get("media", [])
     validate_media(spans, tokens, window["roles"], window["score_from"])
+    _, cap = family_geometry(family)
     covered = set()
     starts, ends = [], []
     for span in spans:
+        if span["kind"] != "image":
+            raise ValueError("Qwen media export supports images only")
         start, end = span["start"], span["start"] + span["len"]
         if (start == 0 or end >= len(tokens) or tokens[start - 1] != START_ID
                 or tokens[end] != END_ID or any(t != IMAGE_ID for t in tokens[start:end])):
             raise ValueError("Qwen image span requires native 248053/248056/248054 ids")
-        if span["len"] > 4096:
-            raise ValueError("Qwen image span exceeds the 4096-token cap")
+        if span["len"] > cap:
+            raise ValueError(f"Qwen image span exceeds the {cap}-token cap")
         covered.update(range(start, end))
         starts.append(start - 1)
         ends.append(end)
+    if family == MOE_FAMILY and 248057 in tokens:
+        raise ValueError("Qwen MoE media export supports images only")
     if ({i for i, t in enumerate(tokens) if t == IMAGE_ID} != covered
             or [i for i, t in enumerate(tokens) if t == START_ID] != starts
             or [i for i, t in enumerate(tokens) if t == END_ID] != ends):
@@ -95,11 +247,13 @@ def validate_window(window):
     return spans
 
 
-def rope_positions(window, snapshot, *, device="cuda"):
+def rope_positions(window, snapshot, *, device="cuda", family="qwen4"):
     """Use the official multimodal indexing methods without constructing the full LM."""
     import torch
-    ref = official_reference()
-    spans = validate_window(window)
+    ref = family_reference(family)
+    spans = validate_window(window, family)
+    if family == MOE_FAMILY:
+        verify_moe_snapshot(snapshot)
     config = json.loads((snapshot / "config.json").read_text())
     if (config.get("image_token_id"), config.get("vision_start_token_id"),
             config.get("vision_end_token_id")) != (IMAGE_ID, START_ID, END_ID):
@@ -108,45 +262,62 @@ def rope_positions(window, snapshot, *, device="cuda"):
         raise ValueError("unsupported Qwen spatial merge size")
     owner = types.SimpleNamespace(config=types.SimpleNamespace(
         vision_config=types.SimpleNamespace(spatial_merge_size=2)))
-    owner.get_vision_position_ids = types.MethodType(ref.Qwen4ExpModel.get_vision_position_ids, owner)
+    model_class = family_model(ref, family, "Model")
+    owner.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, owner)
     ids = torch.tensor([window["tokens"]], dtype=torch.long, device=device)
     modality = torch.zeros_like(ids)
     for span in spans:
         modality[:, span["start"]:span["start"] + span["len"]] = 1
     grids = torch.tensor([s["grid"] for s in spans], dtype=torch.long, device=device).reshape(-1, 3)
-    vision_positions, _ = ref.Qwen4ExpModel.get_rope_index(owner, ids, modality, image_grid_thw=grids)
+    vision_positions, _ = model_class.get_rope_index(owner, ids, modality, image_grid_thw=grids)
     # Generation's four-row contract: causal/text row indices, then official T/H/W.
     text_positions = torch.arange(ids.shape[1], device=device).view(1, 1, -1)
     return torch.cat([text_positions, vision_positions], dim=0)
 
 
-def inject_embeddings(embedding, window, features, hc_count):
-    """Replace single-width embeddings first; PLE still receives the untouched native ids."""
+def inject_single_width_embeddings(embedding, window, features, *, family="qwen4"):
+    """Replace single-width embeddings in place; caller keeps untouched native ids for PLE."""
     import torch
-    if embedding.shape != (1, len(window["tokens"]), WIDTH) or hc_count != 4:
+    width, _ = family_geometry(family)
+    if embedding.shape != (1, len(window["tokens"]), width):
         raise ValueError("unsupported Qwen embedding/HC geometry")
-    for span in validate_window(window):
+    for span in validate_window(window, family):
         value = features[span["key"]]
-        if value.shape != (span["len"], WIDTH) or value.dtype != torch.bfloat16 or not torch.isfinite(value).all():
+        if value.shape != (span["len"], width) or value.dtype != torch.bfloat16 or not torch.isfinite(value).all():
             raise ValueError("invalid Qwen BF16 feature shape/dtype/values")
         embedding[0, span["start"]:span["start"] + span["len"]].copy_(value.to(embedding.device))
-    return embedding.repeat(1, 1, hc_count)
+    return embedding
 
 
-def load_tower(snapshot):
+def inject_embeddings(embedding, window, features, hc_count, *, family="qwen4"):
+    """Replace single-width embeddings first; PLE still receives the untouched native ids."""
+    if hc_count != 4:
+        raise ValueError("unsupported Qwen embedding/HC geometry")
+    return inject_single_width_embeddings(embedding, window, features, family=family).repeat(1, 1, hc_count)
+
+
+def load_tower(snapshot, family="qwen4"):
     import torch
     from safetensors import safe_open
     from transformers import AutoConfig
-    ref = official_reference()
+    width, _ = family_geometry(family)
+    if family == MOE_FAMILY:
+        verify_moe_inventory(snapshot)
+    ref = family_reference(family)
     config = AutoConfig.from_pretrained(snapshot).vision_config
     if (config.hidden_size, config.out_hidden_size, config.depth, config.num_heads,
-            config.spatial_merge_size) != (1152, WIDTH, 27, 16, 2):
+            config.spatial_merge_size) != (1152, width, 27, 16, 2):
         raise ValueError("unsupported official Qwen tower geometry")
     config._attn_implementation = "sdpa"
     default = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float32)
-        model = ref.Qwen4ExpVisionModel(config).to(torch.bfloat16)
+        model = family_model(ref, family, "VisionModel")(config)
+        if family == MOE_FAMILY:
+            inv = model.rotary_emb.inv_freq.detach().clone()
+        model.to(torch.bfloat16)
+        if family == MOE_FAMILY:
+            model.rotary_emb.inv_freq = inv
     finally:
         torch.set_default_dtype(default)
     expected = dict(model.named_parameters())
@@ -166,19 +337,24 @@ def load_tower(snapshot):
     return model.cuda().eval()
 
 
-def processor(snapshot):
-    official_reference()
+def processor(snapshot, family="qwen4"):
+    _, cap = family_geometry(family)
+    if family == MOE_FAMILY:
+        verify_moe_snapshot(snapshot)
+    family_reference(family)
     from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
     config = json.loads((snapshot / "preprocessor_config.json").read_text())
     config.pop("image_processor_type", None)
     config.pop("processor_class", None)
-    limit = 4096 * config["patch_size"] ** 2 * config["merge_size"] ** 2
+    config.pop("auto_map", None)
+    limit = cap * config["patch_size"] ** 2 * config["merge_size"] ** 2
     size = config.get("size", {})
     config["max_pixels"] = min(config.get("max_pixels", size.get("longest_edge", limit)), limit)
     return Qwen2VLImageProcessorPil(**config)
 
 
-def encode_span(model, image_processor, root, span):
+def encode_span(model, image_processor, root, span, *, family="qwen4"):
+    width, _ = family_geometry(family)
     import sys
     import torch
     import torch.nn.functional as F
@@ -200,7 +376,7 @@ def encode_span(model, image_processor, root, span):
             features = output.pooler_output
     finally:
         F.linear, torch.einsum = linear, einsum
-    if features.shape != (span["len"], WIDTH) or features.dtype != torch.bfloat16 or not torch.isfinite(features).all():
+    if features.shape != (span["len"], width) or features.dtype != torch.bfloat16 or not torch.isfinite(features).all():
         raise ValueError("invalid official Qwen tower feature rows")
     return features.cpu()
 
@@ -208,10 +384,18 @@ def encode_span(model, image_processor, root, span):
 def window_features(args, manifest):
     import torch
     root = args.media_root or args.windows.parent
-    identity = snapshot_identity(args.snapshot)
+    family = manifest["family"]
+    if family == MOE_FAMILY:
+        if getattr(args, "tower_dtype", "bf16") != "bf16":
+            raise ValueError("Qwen MoE media exports BF16 features only")
+        if manifest["checkpoint"] != moe_lock()["checkpoint"]:
+            raise ValueError("Qwen MoE media checkpoint identity differs")
+    identity = snapshot_identity(args.snapshot, family)
+    if family == MOE_FAMILY and manifest.get("tokenizer_sha256") != identity["tokenizer_sha256"]:
+        raise ValueError("Qwen MoE media manifest tokenizer differs")
     for window in manifest["windows"]:
-        validate_window(window)
-    model, image_processor = load_tower(args.snapshot), processor(args.snapshot)
+        validate_window(window, family)
+    model, image_processor = load_tower(args.snapshot, family), processor(args.snapshot, family)
     features, bindings, entries = {}, {}, []
     try:
         for window in manifest["windows"]:
@@ -221,7 +405,7 @@ def window_features(args, manifest):
                     if bindings[span["key"]] != binding:
                         raise ValueError("one Qwen media key binds different fixtures/grids")
                     continue
-                output = encode_span(model, image_processor, root, span)
+                output = encode_span(model, image_processor, root, span, family=family)
                 bindings[span["key"]], features[span["key"]] = binding, output
                 if args.media_features_out and not getattr(args, "_prefix_probe", False):
                     entries.append(write_features(args.media_features_out, span,
@@ -231,7 +415,7 @@ def window_features(args, manifest):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
     if args.media_features_out and not getattr(args, "_prefix_probe", False):
-        index = {"schema": "cuteafd.media.features.index/1", "family": "qwen4",
+        index = {"schema": "cuteafd.media.features.index/1", "family": family,
                  "checkpoint": manifest["checkpoint"], "tokenizer_sha256": identity["tokenizer_sha256"],
                  "set_sha256": manifest["set_sha256"], "features": [entry["key"] for entry in entries]}
         path = args.media_features_out / "features.json"

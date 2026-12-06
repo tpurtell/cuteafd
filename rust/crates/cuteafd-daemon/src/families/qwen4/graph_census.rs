@@ -210,7 +210,9 @@ pub(crate) fn validate_moe_graph_census_args(
         args.engine.kv_format
     );
     ensure!(
-        args.engine.planner_media_weights.is_none() && args.engine.planner_media_cache_bytes == 0,
+        args.engine.serving_encoder.is_none()
+            && args.engine.planner_media_weights.is_none()
+            && args.engine.planner_media_cache_bytes == 0,
         "Qwen4 MoE graph-census trial mode forbids vision/media state"
     );
     ensure!(
@@ -261,7 +263,7 @@ pub(crate) fn validate_moe_graph_census_args(
 
     // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
     // BF16 core, 64 decode rows, valid Spark prefill waves/capacities, etc.).
-    let startup = super::validate_moe_startup_args(&args.engine, cfg, false, MountMode::DirectMount)?;
+    let startup = super::validate_moe_startup_args(&args.engine, cfg, MountMode::DirectMount)?;
     let valid_waves = if expected_sparks == 0 {
         startup.shape.prefill_waves == 1
     } else {
@@ -272,7 +274,7 @@ pub(crate) fn validate_moe_graph_census_args(
             && startup.shape.sparks == expected_sparks
             && startup.shape.sparks <= 8
             && !startup.shape.mtp
-            && !startup.shape.vision
+            && startup.encoder.is_none()
             && startup.shape.graphs
             && valid_waves
             && startup.shape.decode_rows == DECODE_ROWS

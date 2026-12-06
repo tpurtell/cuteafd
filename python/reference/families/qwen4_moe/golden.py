@@ -24,6 +24,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from families.qwen4_moe import mtp_oracle
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
+from fidelity_media import require_media_flag
 from fidelity_windows import canonical, finish_golden, load_set, validate_reference, verify_snapshot, write_scored_logits
 
 LOCK = json.loads(Path(__file__).with_name("reference-lock.json").read_text())
@@ -143,10 +144,34 @@ def model_from_snapshot(snapshot):
     return model.eval()
 
 
-def score_window(model, window, out):
+def score_window(model, window, out, *, snapshot=None, media=False, features=None):
     import torch
     ids = torch.tensor([window["tokens"]], dtype=torch.long, device="cuda")
-    logits = model(input_ids=ids, use_cache=False).logits[0]
+    spans = window.get("media", []) if media else []
+    if spans:
+        import qwen_media
+        qwen_media.validate_window(window, "qwen4_moe")
+        if snapshot is None or features is None:
+            raise ValueError("media scoring requires snapshot and official BF16 features")
+        positions = qwen_media.rope_positions(window, snapshot, device="cuda", family="qwen4_moe")
+        modality = torch.zeros_like(ids)
+        for span in spans:
+            modality[:, span["start"]:span["start"] + span["len"]] = 1
+        grids = torch.tensor([span["grid"] for span in spans], dtype=torch.long, device="cuda").reshape(-1, 3)
+        official_positions, _ = model.model.get_rope_index(ids, mm_token_type_ids=modality, image_grid_thw=grids)
+        if not torch.equal(positions[1:], official_positions):
+            raise ValueError("qwen_media M-RoPE positions differ from Qwen4MoeModel.get_rope_index")
+        embeds = model.get_input_embeddings()(ids).clone()
+        qwen_media.inject_single_width_embeddings(embeds, window, features, family="qwen4_moe")
+        # Pass single-width BF16 inputs_embeds + 4-row M-RoPE position_ids + untouched native
+        # ple_input_ids directly to language_model so PLE hashes native token ids and HC repeat
+        # happens inside Qwen4MoeTextModel.forward without triggering reverse_embedding.
+        hidden = model.model.language_model(
+            input_ids=None, inputs_embeds=embeds, position_ids=positions,
+            ple_input_ids=ids, use_cache=False).last_hidden_state
+        logits = model.lm_head(hidden)[0]
+    else:
+        logits = model(input_ids=ids, use_cache=False).logits[0]
     if tuple(logits.shape) != (len(window["tokens"]), 248320):
         raise ValueError("official full head returned an unexpected extent")
     # Each position records the prediction made immediately before that token.
@@ -154,11 +179,11 @@ def score_window(model, window, out):
     return write_scored_logits(out, window, scored)
 
 
-def score_windows(model, manifest, out, identity, source):
+def score_windows(model, manifest, out, identity, source, *, snapshot=None, media=False, features=None):
     started = time.monotonic()
     rows, windows = [], {}
     for w in manifest["windows"]:
-        rows.append(score_window(model, w, out))
+        rows.append(score_window(model, w, out, snapshot=snapshot, media=media, features=features))
         windows[w["id"]] = {"tokens": len(w["tokens"]),
                             "tokens_sha256": hashlib.sha256(canonical(w["tokens"])).hexdigest()}
     proof = dict(schema="cuteafd.reference.official-full/1", family=manifest["family"], set_sha256=manifest["set_sha256"],
@@ -187,15 +212,28 @@ def run(args):
                "mtp": False, "prompt_ids": prompt, "reasoning_effort": "high", "preserve_thinking": True}
     if args.check_only:
         return {"mode": "cpu-preflight", **receipt}
-    manifest = None
+    manifest, media, features = None, False, None
     if args.windows:
         manifest = load_set(args.windows, "qwen4_moe")
+        media = require_media_flag(manifest, getattr(args, "media", False), "qwen4_moe",
+                                   implemented_families=("qwen4_moe",))
         if manifest["checkpoint"] != LOCK["checkpoint"] or manifest.get("tokenizer_sha256") != identity["tokenizer_sha256"]:
             raise ValueError("fidelity set checkpoint/tokenizer differs")
         verify_snapshot(manifest, args.snapshot)
+        if media:
+            import qwen_media
+            media_identity = qwen_media.snapshot_identity(args.snapshot, "qwen4_moe")
+            for window in manifest["windows"]:
+                qwen_media.validate_window(window, "qwen4_moe")
+            if any(identity[k] != v for k, v in media_identity.items() if k in identity):
+                raise ValueError("Qwen MoE media provenance differs from checkpoint lock")
+            identity = {**identity, **media_identity}
     if (os.environ.get("CUTEAFD_REFERENCE_IMAGE") != LOCK["reference_image"]
             or os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", "").removeprefix("sha256:") != LOCK["reference_image"].split(":")[-1]):
         raise ValueError("set the reference image and digest to the pinned NGC image")
+    if media:
+        import qwen_media
+        features, _ = qwen_media.window_features(args, manifest)
     model = model_from_snapshot(args.snapshot)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode(), TemporaryDirectory(dir=args.out.parent) as temp:
@@ -228,7 +266,8 @@ def run(args):
                     raise ValueError("fresh pilot payload changed before validation")
                 mtp_oracle._inspect_pilot_payload(stage, written)
         else:
-            score_windows(model, manifest, stage, identity, source)
+            score_windows(model, manifest, stage, identity, source,
+                          snapshot=args.snapshot, media=media, features=features)
         stage.rename(args.out)
     return {"mode": "pilot" if manifest is None else "windows", "out": str(args.out)}
 
@@ -243,10 +282,16 @@ if __name__ == "__main__":
     mode.add_argument("--windows", type=Path)
     parser.add_argument("--capture-mtp-inputs", action="store_true",
                         help="save actual target pre-mixer rows paired with next tokens during --pilot")
+    parser.add_argument("--media", action="store_true",
+                        help="inject the pinned official BF16 Qwen MoE tower for media windows")
+    parser.add_argument("--media-root", type=Path, help="fixture root (default: windows manifest directory)")
+    parser.add_argument("--media-features-out", type=Path, help="write immutable BF16 paired-probe feature files")
     parser.add_argument("--full-weights", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     args = parser.parse_args()
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
+    if (args.media or args.media_root or args.media_features_out) and not (args.media and args.windows):
+        parser.error("media options require --media --windows")
     print(json.dumps(run(args), sort_keys=True), flush=True)

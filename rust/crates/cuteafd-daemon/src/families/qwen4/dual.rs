@@ -6,7 +6,7 @@ use cuteafd_loader::placement::{families::qwen4, GpuBudget, LayerMode, Onboard};
 
 impl Opened {
     pub(super) fn with_dual_engine<T>(&self, args: &EngineArgs, peer: i32, context: cuteafd_loader::placement::planner::Context,
-        media: crate::shared::experts::rtx::dense::Records,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         ensure!(!args.shared_only && args.expert_window.is_none(), "Qwen dual needs resident admitted experts");
         ensure!(peer != args.device, "Qwen dual devices must differ");
@@ -53,7 +53,11 @@ impl Opened {
         let costs = qwen4::dual_expert_costs(catalog, layers)?;
         let weights = admission::dual_weights(args, &self.checkpoint, &self.cfg, layers, mtp)?;
         let mut fixed = weights.fixed;
-        fixed.extend(admission::loaded_media_weights(&[args.device, peer], args.planner_media_weights)?);
+        let local_rtx_encoder = args.serving_encoder.as_ref()
+            .filter(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }));
+        if local_rtx_encoder.is_none() {
+            fixed.extend(admission::loaded_media_weights(&[args.device, peer], args.planner_media_weights)?);
+        }
         let draft = if mtp { qwen4::dual_draft_demands(catalog, &args.native_lib, rows as u64)? }
             else { Vec::new() };
         let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
@@ -81,6 +85,15 @@ impl Opened {
         } else { 0 };
         let host = admission::host_owners(args, &self.cfg, layers, mtp, 2, sparks, self.spark_bf16(),
             ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
+        let encoders = if let Some(encoder) = local_rtx_encoder {
+            cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
+                candidates: vec![encoder.clone()],
+                media_cache: args.planner_media_cache_bytes,
+                spark_budgets: Vec::new(),
+            }
+        } else {
+            Default::default()
+        };
         let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs { decode_graphs: args.decode_graphs, target_pool: None,
         experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
         resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
@@ -94,7 +107,7 @@ impl Opened {
             spark_ranks: sparks,
             onboard: args.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
                 .unwrap_or(Onboard::Auto),
-            host: host.clone(), encoders: Default::default(),
+            host: host.clone(), encoders,
         })?;
         tracing::info!(ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen dual admitted phase ledger");
@@ -107,6 +120,7 @@ impl Opened {
         cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
         tracing::info!(placement = %placement.summary(), pool_tokens = placement.pool_tokens,
             "Qwen dual shared solver admission before allocation");
+        let media = media()?;
         let owners = placement.layers.iter().map(|layer| match layer.mode {
             LayerMode::Whole { gpu, .. } => Ok(gpu as usize), _ => anyhow::bail!("Qwen dual owner mode")
         }).collect::<Result<Vec<_>>>()?;

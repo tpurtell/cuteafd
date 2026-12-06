@@ -143,6 +143,15 @@ def check_record(window, response, checkpoint, mode, features_root=None, family=
                         or identity.get("image_processing_sha256") != GLM_IMAGE_PROCESSING_SHA256):
                     raise ValueError("reference feature modeling source differs from pinned GLM export")
             expected_provenance["modeling_source_revision"] = GLM_TRANSFORMERS_REVISION
+        elif family == "qwen4_moe":
+            # Same lock as the official native-tokenizer exporter, not Exp's tokenizer.json.
+            from qwen_media import locked_moe_feature_identity
+            expected_identity = locked_moe_feature_identity()
+            for span, feature in zip(window.get("media", []), metadata):
+                if (feature.get("snapshot_identity") != expected_identity
+                        or feature.get("shape") != [span["len"], 2048]
+                        or feature.get("fixture_sha256") != span["fixture"]["sha256"]):
+                    raise ValueError("reference feature identity differs from pinned Qwen MoE export")
         elif family == "hy4_flash":
             # Still-tower families echo the pinned serving source the features were exported from.
             from hy4_flash_media import SOURCE_REVISION as HY4_SOURCE

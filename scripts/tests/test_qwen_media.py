@@ -207,11 +207,11 @@ def test_feature_export_abi_index_and_probe_suppression(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", torch)
     identity = {"snapshot_revision": "pinned", "tokenizer_sha256": "c" * 64,
                 "modeling_sha256": media.MODELING_SHA256}
-    monkeypatch.setattr(media, "snapshot_identity", lambda snapshot: identity)
-    monkeypatch.setattr(media, "load_tower", lambda snapshot: object())
-    monkeypatch.setattr(media, "processor", lambda snapshot: object())
+    monkeypatch.setattr(media, "snapshot_identity", lambda snapshot, family: identity)
+    monkeypatch.setattr(media, "load_tower", lambda snapshot, family: object())
+    monkeypatch.setattr(media, "processor", lambda snapshot, family: object())
     calls = []
-    monkeypatch.setattr(media, "encode_span", lambda *args: calls.append(args[-1]) or Features())
+    monkeypatch.setattr(media, "encode_span", lambda *args, **kwargs: calls.append(args[-1]) or Features())
     out = tmp_path / "features"
     args = types.SimpleNamespace(media_root=tmp_path, windows=tmp_path / "windows.json",
                                  snapshot=tmp_path, media_features_out=out)
@@ -421,3 +421,152 @@ def test_golden_injects_before_repeat_and_keeps_ple_native_ids():
     helper = ast.parse((ROOT / "python/reference/qwen_media.py").read_text())
     inject = next(n for n in helper.body if isinstance(n, ast.FunctionDef) and n.name == "inject_embeddings")
     assert isinstance(inject.body[-1], ast.Return) and inject.body[-1].value.func.attr == "repeat"
+
+
+def test_moe_profile_and_official_lock_metadata():
+    lock = media.moe_lock()
+    # Geometry copied from official checkpoint metadata; no invented tensor oracle.
+    cfg = {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
+           "vision_config": {"model_type": "qwen4_moe_vision", "out_hidden_size": 2048},
+           "text_config": {"hidden_size": 2048, "hc_count": 4},
+           "image_token_id": media.IMAGE_ID, "vision_start_token_id": media.START_ID,
+           "vision_end_token_id": media.END_ID}
+    assert media.vision_profile(cfg) == ("qwen4_moe", 2048, 1024)
+    cfg["vision_config"]["out_hidden_size"] = 2560
+    with pytest.raises(ValueError, match="geometry"):
+        media.vision_profile(cfg)
+    identity = media.locked_moe_feature_identity()
+    assert identity["tokenizer_sha256"] == "b13524baccb8cb8f8bf9aa08bfb0b34051c55797fd9efdd8cb462f72d473702e"
+    assert identity["processor_sha256"] == lock["snapshot_files"]["processor_config.json"]
+    assert "tokenizer.json" not in identity["tokenizer_files"]
+    from fidelity_media import media_families, official_media_adapter
+    assert {"qwen4", "qwen4_moe"} <= set(media_families())
+    assert official_media_adapter("qwen4") is official_media_adapter("qwen4_moe")
+
+
+def test_moe_cap_preserves_flashnext_diagnostic_extent():
+    w = window()
+    length = 2048
+    w["tokens"] = [17, media.START_ID] + [media.IMAGE_ID] * length + [media.END_ID, 19]
+    w["roles"] = ["ctx"] * (len(w["tokens"])-1) + ["gen"]
+    w["score_from"] = len(w["tokens"])-1
+    w["media"][0].update(len=length, grid=[1, 64, 128])
+    assert media.validate_window(w, "qwen4") == w["media"]
+    with pytest.raises(ValueError, match="1024-token cap"):
+        media.validate_window(w, "qwen4_moe")
+    assert media.validate_window(window(), "qwen4_moe") == window()["media"]
+
+
+def test_moe_processor_strips_auto_map_and_uses_1024_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "verify_moe_snapshot", lambda snapshot: {})
+    monkeypatch.setattr(media, "moe_reference", lambda: None)
+    module = "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl"
+    monkeypatch.setitem(sys.modules, module, types.SimpleNamespace(Qwen2VLImageProcessorPil=lambda **kw: kw))
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({
+        "size": {"shortest_edge": 65536, "longest_edge": 16777216}, "patch_size": 16,
+        "merge_size": 2, "temporal_patch_size": 2, "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3, "processor_class": "Qwen4VLProcessor",
+        "image_processor_type": "Qwen2VLImageProcessorFast",
+        "auto_map": {"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}}))
+    config = media.processor(tmp_path, family="qwen4_moe")
+    assert config["max_pixels"] == 1024 * 32 ** 2
+    assert "auto_map" not in config and "processor_class" not in config and "image_processor_type" not in config
+
+
+def test_moe_golden_multimodal_injects_2048_features_keeps_ple_ids_and_checks_mrope(tmp_path, monkeypatch):
+    from families.qwen4_moe import golden as moe_golden
+
+    class FakeTensor(CpuArray):
+        def clone(self):
+            return np.asarray(self).copy().view(FakeTensor)
+
+        def copy_(self, value):
+            self[:] = value
+
+        def float(self):
+            return np.asarray(self, dtype=np.float32).view(FakeTensor)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    def make_tensor(value, **kwargs):
+        return np.asarray(value, dtype=kwargs.get("dtype")).view(FakeTensor)
+
+    fake_torch = types.SimpleNamespace(
+        long=np.int64,
+        bfloat16=np.dtype(np.uint16),
+        tensor=make_tensor,
+        zeros_like=lambda x: np.zeros_like(np.asarray(x)).view(FakeTensor),
+        equal=lambda a, b: bool(np.array_equal(np.asarray(a), np.asarray(b))),
+        isfinite=lambda x: np.isfinite((np.asarray(x).astype(np.uint32) << 16).view(np.float32)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    w = window()
+    w["id"] = "vision-moe-0"
+    positions = make_tensor(
+        np.stack([
+            [list(range(11))],
+            [[0, 1, 2, 2, 2, 2, 2, 2, 5, 6, 7]],
+            [[0, 1, 2, 2, 2, 3, 3, 3, 5, 6, 7]],
+            [[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7]],
+        ], axis=0),
+        dtype=np.int64,
+    )
+    monkeypatch.setattr(media, "rope_positions", lambda win, snap, device="cuda", family="qwen4": positions)
+    captured = {}
+
+    class FakeLanguageModel:
+        def __call__(self, *, input_ids, inputs_embeds, position_ids, ple_input_ids, use_cache):
+            captured["input_ids"] = input_ids
+            captured["inputs_embeds"] = np.asarray(inputs_embeds).copy()
+            captured["position_ids"] = np.asarray(position_ids).copy()
+            captured["ple_input_ids"] = np.asarray(ple_input_ids).copy()
+            captured["use_cache"] = use_cache
+            return types.SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    class FakeInnerModel:
+        def __init__(self, rope_out):
+            self.language_model = FakeLanguageModel()
+            self._rope_out = rope_out
+
+        def get_rope_index(self, ids, *, mm_token_type_ids, image_grid_thw):
+            captured["modality"] = np.asarray(mm_token_type_ids).copy()
+            captured["grids"] = np.asarray(image_grid_thw).copy()
+            return self._rope_out, None
+
+    class FakeModel:
+        def __init__(self, rope_out):
+            self.model = FakeInnerModel(rope_out)
+
+        def get_input_embeddings(self):
+            return lambda ids: make_tensor(np.full((1, len(w["tokens"]), 2048), 0x3f80, dtype=np.uint16))
+
+        def lm_head(self, hidden):
+            return make_tensor(np.zeros((1, len(w["tokens"]), 248320), dtype=np.float32))
+
+    rows = make_tensor(np.full((6, 2048), 0x4000, dtype=np.uint16))
+    written = {}
+    monkeypatch.setattr(moe_golden, "write_scored_logits",
+                        lambda out, win, scored: written.update(shape=scored.shape) or {"id": win["id"]})
+
+    res = moe_golden.score_window(FakeModel(positions[1:]), w, tmp_path,
+                                  snapshot=tmp_path, media=True, features={"a" * 64: rows})
+    assert res == {"id": "vision-moe-0"} and written["shape"] == (1, 248320)
+    assert captured["input_ids"] is None and captured["use_cache"] is False
+    assert captured["inputs_embeds"].shape == (1, 11, 2048)
+    assert np.all(captured["inputs_embeds"][0, 2:8] == 0x4000)
+    assert np.all(captured["inputs_embeds"][0, :2] == 0x3f80)
+    assert captured["ple_input_ids"][0].tolist() == w["tokens"]
+    assert captured["grids"].tolist() == [[1, 4, 6]]
+    assert captured["modality"][0].tolist() == [0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0]
+    assert np.array_equal(captured["position_ids"], np.asarray(positions))
+
+    bad_rope = positions[1:].copy()
+    bad_rope[0, 0, 2] = 999
+    with pytest.raises(ValueError, match="M-RoPE positions differ"):
+        moe_golden.score_window(FakeModel(bad_rope), w, tmp_path,
+                                snapshot=tmp_path, media=True, features={"a" * 64: rows})

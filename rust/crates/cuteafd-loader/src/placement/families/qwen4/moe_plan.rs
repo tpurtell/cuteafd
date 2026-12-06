@@ -8,6 +8,7 @@ mod expert;
 pub use self::core::CorePrograms;
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 use super::{
+    encoder::QwenEncoders,
     experts::QwenExperts,
     host::{
         mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_quota, scoring_logits_bytes_rows,
@@ -27,12 +28,15 @@ use crate::{
         graph_reserve,
         hop_buffer_bytes,
         plan_hops,
-        planner::{serving::{blas_components, BlasHead, BlasOwners}, *},
+        planner::{serving::BlasHead, *},
         prepare_pool, residual_homes, AttentionClass, AttentionPlacement, ExpertHome as ExecExpertHome, ExpertRange,
         FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolFacts, PoolLimits,
         PoolMemory, PoolPolicy, ResidentWeights, TerminalHome, Tp2Range,
     },
-    plan::checkpoint::Checkpoint,
+    plan::{
+        checkpoint::Checkpoint,
+        encoder::{EncoderKind, EncoderPlacement},
+    },
     serving_capacity::{
         peer_wait_diagnostics,
         prefill_return_bytes_with_format,
@@ -69,8 +73,6 @@ const STEP_BUFFER_MINIMUM: u64 = 256;
 /// Matches `shared/experts/service/qwen4_moe.rs::load_inventory()` (`DEFAULT_SLOTS * DEFAULT_SLOT_BYTES + LOOKUP_BYTES`).
 pub const PUSH_RING_STAGING_BYTES: u64 = 4 * (32 << 20);
 pub const PUSH_LOOKUP_STAGING_BYTES: u64 = 256 * 2;
-/// Vision tower output width for Qwen4-35B-A3B-FP8 (distinct from FlashNext's 2560).
-pub const QWEN4_MOE_VISION_OUTPUT_WIDTH: usize = 2048;
 
 /// Expert/core load transport mode priced in `Phase::Load` / `Phase::DraftLoad`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
@@ -103,7 +105,6 @@ pub struct Shape {
     pub mtp: bool,
     /// Independent location of native MTP experts when enabled.
     pub mtp_on_sparks: bool,
-    pub vision: bool,
     pub graphs: bool,
     pub prefill_rows: usize,
     /// In-flight prefill waves (`1` locally, `1..=4` with Spark experts; `3 x 2752` default).
@@ -128,9 +129,6 @@ pub struct Shape {
     /// Load transport mode for routed/core arenas (`direct_mount` or `push_group`).
     #[serde(default)]
     pub mount_mode: MountMode,
-    /// Explicit host media embedding cache quota when `vision` is enabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_cache_bytes: Option<u64>,
     /// Full-attention KV record layout (`fp8`, `bf16`, `i8`, `i8:i4`, `i4`); index keys remain BF16.
     #[serde(default = "default_kv_format")]
     pub kv_format: GqaRowServingLayout,
@@ -149,14 +147,6 @@ impl Shape {
             vec![("decode", self.decode_rows), ("prefill", self.prefill_rows)]
         }
     }
-
-    fn vision_location(&self) -> Location {
-        if self.sparks > 0 {
-            Location { device: Device::Spark(0), domain: Domain::Managed }
-        } else {
-            Location::coordinator(0)
-        }
-    }
 }
 
 /// The solved layer owners and onboarded prefix one admitted plan executes.
@@ -173,6 +163,7 @@ pub struct MoeExecution {
     pub onboard_layers: Vec<usize>,
     pub host: QwenHost,
     pub graph_reserves: Vec<graph_reserve::Resolved>,
+    pub encoder: Option<EncoderPlacement>,
 }
 
 /// The sealed qualification inputs of one native qwen4moe build, installed together
@@ -252,171 +243,6 @@ pub struct Model {
     headers: Checkpoint,
     model: Qwen4MoeFp8,
     max_context: u64,
-}
-
-/// Exact packed Qwen BF16/F32 vision tower arena bytes for a given `output_width`
-/// (`2048` for Qwen4 MoE, `2560` for Qwen4 FlashNext), matching `TowerSpec::qwen` and `vision_qwen.cuh`.
-pub fn qwen_vision_weight_bytes(output_width: usize) -> u64 {
-    let mut cursor = 0u64;
-    let mut put = |bytes: u64| {
-        cursor = (cursor + 255) & !255;
-        cursor += bytes;
-    };
-    put(1152 * 1536 * 2); // patch_embed.proj.weight
-    put(1152 * 4); // patch_embed.proj.bias (BF16 -> F32)
-    put(2304 * 1152 * 2); // pos_embed.weight
-    for _ in 0..27 {
-        put(3456 * 1152 * 2); // qkv.weight
-        put(3456 * 4); // qkv.bias
-        put(1152 * 1152 * 2); // proj.weight
-        put(1152 * 4); // proj.bias
-        put(4304 * 1152 * 2); // mlp.linear_fc1.weight
-        put(4304 * 4); // mlp.linear_fc1.bias
-        put(1152 * 4304 * 2); // mlp.linear_fc2.weight
-        put(1152 * 4); // mlp.linear_fc2.bias
-        put(1152 * 4); // norm1.weight
-        put(1152 * 4); // norm2.weight
-        put(1152 * 4); // norm1.bias
-        put(1152 * 4); // norm2.bias
-    }
-    put(1152 * 4); // merger.norm.weight
-    put(1152 * 4); // merger.norm.bias
-    put(4608 * 4608 * 2); // merger.linear_fc1.weight
-    put(4608 * 4); // merger.linear_fc1.bias
-    put(output_width as u64 * 4608 * 2); // merger.linear_fc2.weight
-    put(output_width as u64 * 4); // merger.linear_fc2.bias
-    cursor = (cursor + 255) & !255;
-    cursor + 18 * 4 // rotary.inv_freq
-}
-
-/// Exact Qwen vision scratch bytes for `tokens` merged tokens and `output_width`
-/// (`2048` for Qwen4 MoE, `2560` for FlashNext), matching `native/shared/cuda/vision_qwen.cuh::scratch_qwen`.
-pub fn qwen_vision_scratch_bytes(tokens: u64, output_width: usize) -> u64 {
-    let n = tokens * 4;
-    let w = output_width as u64;
-    [
-        n * 1152 * 4,
-        n * 1152 * 4,
-        n * 1152 * 2,
-        n * 1536 * 2,
-        n * 1152 * 2,
-        n * 1152 * 2,
-        n * 1152 * 2,
-        n * 1152 * 2,
-        tokens * w * 2,
-        4096 * 3456 * 4,
-        4096 * 1152 * 4,
-        4096 * 4304 * 4,
-        4096 * 4304 * 2,
-        4096 * 4608 * 4,
-        4096 * 4608 * 2,
-        4096 * w * 4,
-        n * 16 * 16 * 3,
-        3 * 256 * 4,
-        n * 2 * 4,
-        n * 4 * 4,
-        n * 4 * 4,
-        16384 * 16 * 4,
-        2 * 4,
-        4 << 20,
-    ]
-    .into_iter()
-    .map(|b| b.div_ceil(256) * 256)
-    .sum()
-}
-
-fn spark_vision_blas_owner(vision_loc: Location) -> BlasOwners {
-    BlasOwners {
-        name: "Qwen4 MoE 2048-width Spark vision tower".into(),
-        process: "qwen4moe-media-worker-0".into(),
-        thread: "qwen4moe/blas/media".into(),
-        location: vision_loc,
-        gemm: true,
-        lt: false,
-        lifetime: Lifetime::RESIDENT,
-        activation: Activation::always(),
-    }
-}
-
-/// Exact `RESIDENT` bytes charged by `QwenMoe` on Spark 0 for the bundled
-/// 2048-width vision tower: weights arena + scratch arena + SM121 cuBLAS
-/// handle and lazy first-use allowance (`blas_components("sm_121", ...)`).
-pub fn qwen_spark_vision_resident_bytes() -> Result<u64> {
-    let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
-    let scratch_bytes =
-        qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
-    let spark0 = Location { device: Device::Spark(0), domain: Domain::Managed };
-    let blas = blas_components(
-        "sm_121",
-        &[spark_vision_blas_owner(spark0)],
-        1,
-        PhaseOrder::TARGET_THEN_DRAFT,
-    )?;
-    let mut blas_bytes = 0u64;
-    for comp in &blas {
-        if let ComponentKind::Allowance(allowance) = &comp.kind {
-            if allowance.lifetime.contains(Phase::Load, PhaseOrder::TARGET_THEN_DRAFT) {
-                blas_bytes = blas_bytes
-                    .checked_add(allowance.bytes)
-                    .context("Spark vision SM121 BLAS byte overflow")?;
-            }
-        }
-    }
-    ensure!(blas_bytes > 0, "Spark vision SM121 BLAS allowance must be nonzero");
-    weights_bytes
-        .checked_add(scratch_bytes)
-        .and_then(|total| total.checked_add(blas_bytes))
-        .context("Spark vision resident byte overflow")
-}
-
-/// Reconcile a `PostMediaPreweight` Spark 0 allocatable memory sample against
-/// the exact `RESIDENT` vision owners charged by `QwenMoe` (`weights + scratch + SM121 BLAS`),
-/// yielding the exact pre-media `Phase::Load` free baseline without double-charging
-/// already-resident media bytes and without ever over-admitting past live post-media free memory.
-///
-/// Physical invariant (zero guessed margins):
-/// - `pre_media_free`: exact allocatable free bytes captured after primary CUDA context bind
-///   and BEFORE `start_encoders(...)`.
-/// - `post_media_free`: exact live allocatable free bytes measured AFTER `start_encoders(...)`
-///   and media upload transient release.
-/// - `media_reserved_bytes`: exact native media reservation returned by `start_encoders(...)`
-///   (must cover at least `weights + scratch`).
-/// - Remaining post-vision capacity (`reconciled_free - planned_vision`) satisfies BOTH:
-///   1. `<= pre_media_free - planned_vision` (so lazy SM121 cuBLAS first-use bytes not yet
-///      materialized in `post_media_free` remain reserved), AND
-///   2. `<= post_media_free` (so any extra real driver overhead or OS `MemAvailable` drop after
-///      `start_encoders(...)` is never over-admitted).
-pub fn reconcile_spark_post_media_preweight_free(
-    physical_bytes: u64,
-    pre_media_free: u64,
-    post_media_free: u64,
-    media_reserved_bytes: u64,
-) -> Result<u64> {
-    ensure!(
-        physical_bytes > 0
-            && pre_media_free > 0
-            && pre_media_free < physical_bytes
-            && post_media_free > 0
-            && post_media_free < physical_bytes,
-        "Spark rank 0 post-media sample bounds invalid (pre_media={pre_media_free}, post_media={post_media_free}, physical={physical_bytes})"
-    );
-    let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
-    let scratch_bytes =
-        qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
-    let min_reserved = weights_bytes
-        .checked_add(scratch_bytes)
-        .context("Spark vision minimum reservation overflow")?;
-    ensure!(
-        media_reserved_bytes >= min_reserved,
-        "Spark rank 0 post-media reservation ({media_reserved_bytes} B) is smaller than Qwen4 MoE vision tower ledger ({min_reserved} B)"
-    );
-    let planned_vision = qwen_spark_vision_resident_bytes()?;
-    let reconciled = pre_media_free.min(post_media_free.saturating_add(planned_vision));
-    ensure!(
-        reconciled >= planned_vision,
-        "Spark rank 0 reconciled pre-media headroom ({reconciled} B) cannot fit resident vision owners ({planned_vision} B)"
-    );
-    Ok(reconciled)
 }
 
 /// Peak simultaneous CUDA stream handles one coordinator rank holds, from the stream
@@ -701,11 +527,6 @@ pub fn host_owners(
     } else {
         [0; 3]
     };
-    let loaded_media_cache = if s.vision {
-        s.media_cache_bytes.unwrap_or_else(|| (8u64 << 30).min(memory.total / 20))
-    } else {
-        0
-    };
     Ok(QwenHost {
         memory,
         ple: Some(ple),
@@ -716,7 +537,9 @@ pub fn host_owners(
         scoring_logits: scoring_logits_bytes_rows(span_rows, vocab, s.decode_rows)?,
         prefix_quota,
         prefix_chunk,
-        loaded_media_cache,
+        // Shared `QwenEncoders::extend` owns the host media embedding cache (`qwen.encoder.*.media`)
+        // strictly when a non-Off encoder candidate is active; never duplicate it here.
+        loaded_media_cache: 0,
         host_embedding: 0,
         // A fully preloaded table never starts the process table reactor.
         table_reactor: 0,
@@ -817,6 +640,7 @@ pub struct QwenMoe<'a> {
     /// Pending loaded-code bytes of each coordinator rank's own selected program set.
     pending_code: Vec<u64>,
     blas_head: BlasHead,
+    encoders: QwenEncoders,
     graph_census: GraphReserveSource,
     context: Context,
     pool: PoolPolicy,
@@ -903,8 +727,21 @@ impl<'a> QwenMoe<'a> {
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
+            encoders: QwenEncoders::default(),
             graph_census: GraphReserveSource::Default,
             context, pool, counts, profiles })
+    }
+
+    /// Attach shared Qwen vision encoder candidates and host media cache quota.
+    /// Every candidate's tower, scratch, BLAS, and host media cache is owned
+    /// exclusively by [`QwenEncoders::extend`] (`Variable::Encoder`).
+    pub fn with_encoders(mut self, encoders: QwenEncoders) -> Self {
+        self.encoders = encoders;
+        self
+    }
+
+    fn has_active_vision_candidate(&self) -> bool {
+        self.encoders.candidates.iter().any(|candidate| candidate.kind != EncoderKind::Off)
     }
 
     /// Resolve decode-graph reserves through `census` instead of the checked-in tables.
@@ -968,7 +805,10 @@ impl<'a> QwenMoe<'a> {
             );
         }
         ensure!(!s.mtp && !s.mtp_on_sparks, "Qwen4 MoE golden graph-census trial mode requires MTP off");
-        ensure!(!s.vision, "Qwen4 MoE golden graph-census trial mode requires vision off");
+        ensure!(
+            !self.has_active_vision_candidate(),
+            "Qwen4 MoE golden graph-census trial mode requires vision off"
+        );
         ensure!(s.decode_rows == DECODE_ROWS, "Qwen4 MoE golden graph-census trial mode requires {DECODE_ROWS} decode rows");
         ensure!(s.separate_prefill_slot, "Qwen4 MoE golden graph-census trial mode requires independent decode and prefill slots");
         ensure!(
@@ -1019,9 +859,11 @@ impl<'a> QwenMoe<'a> {
     }
 
     fn solve(&self) -> Result<ResolvedPlan> {
-        if self.shape.vision {
-            return Err(Refusal::Unqualified { family: "qwen4_moe",
-                reason: "bundled vision awaits its qualification (#779)" }.into());
+        if matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }) {
+            ensure!(
+                !self.has_active_vision_candidate(),
+                "Qwen4 MoE golden graph-census trial mode requires vision off"
+            );
         }
         let solved = crate::placement::sampled_baseline::solve_prepared(self.request(), self.budgets.clone(),
             self, &self.pool, "Qwen4 MoE")?;
@@ -1175,20 +1017,6 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
 
-        // Coordinator cuBLAS BF16 head handle on rank 0, the head and sampler owner
-        // (plus the optional vision cuBLAS handle below).
-        let mut blas_sm120 = vec![BlasOwners {
-            name: "Qwen4 MoE owner0 BF16 head projection".into(),
-            process: "coordinator".into(),
-            thread: "qwen4moe/blas/serve".into(),
-            location: Location::coordinator(0),
-            gemm: self.blas_head.gemm(),
-            lt: self.blas_head.lt(),
-            lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-            activation: Activation::always(),
-        }];
-        let mut blas_sm121 = Vec::new();
-
         // Core weight upload staging (Load phase) and each rank's own pending selected code.
         let core_upload_pinned = match s.mount_mode {
             MountMode::DirectMount => crate::shared::dense_read::STEP_BYTES as u64,
@@ -1223,60 +1051,10 @@ impl<'a> QwenMoe<'a> {
         // contiguous cut. Spark ranks capture no `qwen4_moe.segment` graphs: routed
         // experts run outside replay.
 
-        // Bundled 2048-width vision tower weights, scratch, and cuBLAS media handle when `s.vision`.
-        if s.vision {
-            let vision_loc = s.vision_location();
-            let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
-            let scratch_bytes =
-                qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
-            let weight_alloc = Allocation::buffer(
-                "qwen4moe.vision.weights",
-                vision_loc,
-                weights_bytes,
-                Lifetime::RESIDENT,
-                Category::Weights,
-                crate::media::still_tower::vision_weight_arena_label(),
-            );
-            if matches!(vision_loc.device, Device::Coordinator(_)) {
-                c.components.push(Component::resident_weight(
-                    ResidentWeight::from_allocation(&weight_alloc, ResidentWeights(weights_bytes)),
-                    ByteCurve::fixed(weights_bytes, max),
-                ));
-                blas_sm120.push(BlasOwners {
-                    name: "Qwen4 MoE 2048-width vision tower".into(),
-                    process: "coordinator".into(),
-                    thread: "qwen4moe/blas/media".into(),
-                    location: vision_loc,
-                    gemm: true,
-                    lt: false,
-                    lifetime: Lifetime::RESIDENT,
-                    activation: Activation::always(),
-                });
-            } else {
-                blas_sm121.push(spark_vision_blas_owner(vision_loc));
-            }
-            c.components.push(Component::allocation(
-                weight_alloc,
-                ByteCurve::fixed(weights_bytes, max),
-                false,
-                max,
-            ));
-            add_grouped(
-                &mut c,
-                "qwen4moe.vision.scratch".into(),
-                "vision scratch".into(),
-                vision_loc,
-                Category::Workspace,
-                Lifetime::RESIDENT,
-                ByteCurve::fixed(scratch_bytes, max),
-                &Activation::always(),
-            )?;
-        }
-
-        c.components.extend(blas_components("sm_120", &blas_sm120, max, PhaseOrder::TARGET_THEN_DRAFT)?);
-        if !blas_sm121.is_empty() {
-            c.components.extend(blas_components("sm_121", &blas_sm121, max, PhaseOrder::TARGET_THEN_DRAFT)?);
-        }
+        // Shared Qwen encoder choice (`Variable::Encoder`), coordinator owner0 BF16 head BLAS,
+        // per-candidate vision weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
+        self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, max)?;
+        self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 
         let hop_spec = self.hop_spec();
         let host_cache = host_owners(cfg, s, table, memory, context, false)?.prefix_quota > 0;
@@ -1692,7 +1470,14 @@ impl<'a> QwenMoe<'a> {
         } else {
             Ok(graph_reserve::disabled(rank))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(MoeExecution { placement, owners, onboard_layers: local, host, graph_reserves })
+        Ok(MoeExecution {
+            placement,
+            owners,
+            onboard_layers: local,
+            host,
+            graph_reserves,
+            encoder: self.encoders.admitted(solved),
+        })
     }
 }
 
@@ -1971,39 +1756,13 @@ impl Model {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod fixture {
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use crate::plan::checkpoint::CheckpointTensor;
     use crate::SafetensorsTensorMetadata;
-    use cuteafd_core::{DType, PhysicalKvLayout as _};
+    use cuteafd_core::DType;
     use serde_json::{json, Value};
-
-    fn shape() -> Shape {
-        Shape {
-            rtx: 1,
-            sparks: 5,
-            onboard: Some(0),
-            mtp: true,
-            mtp_on_sparks: false,
-            vision: true,
-            graphs: true,
-            prefill_rows: 64,
-            prefill_waves: 1,
-            decode_rows: DECODE_ROWS,
-            separate_prefill_slot: false,
-            context_pin: None,
-            sequences: 1,
-            retained_marks: 1,
-            pool_pin: None,
-            resident_weight_limit: None,
-            host_cache_bytes: None,
-            mount_mode: MountMode::DirectMount,
-            media_cache_bytes: None,
-            kv_format: GqaRowServingLayout::Fp8,
-        }
-    }
 
     /// Build a header-complete Qwen4-35B-A3B-FP8 `Checkpoint` fixture matching every tensor name,
     /// shape, dtype, byte extent, and `modules_to_not_convert` entry expected by
@@ -2412,6 +2171,38 @@ pub(crate) mod tests {
         fs::write(kit_dir.join("kit.json"), serde_json::to_vec_pretty(&kit_doc)?)?;
         Ok((manifest_path, coord_lib_path))
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub(crate) use super::fixture::{build_union_program_kit, synthetic_qwen4_moe_checkpoint};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use cuteafd_core::{DType, PhysicalKvLayout as _};
+    use serde_json::{json, Value};
+
+    fn shape() -> Shape {
+        Shape {
+            rtx: 1,
+            sparks: 5,
+            onboard: Some(0),
+            mtp: true,
+            mtp_on_sparks: false,
+            graphs: true,
+            prefill_rows: 64,
+            prefill_waves: 1,
+            decode_rows: DECODE_ROWS,
+            separate_prefill_slot: false,
+            context_pin: None,
+            sequences: 1,
+            retained_marks: 1,
+            pool_pin: None,
+            resident_weight_limit: None,
+            host_cache_bytes: None,
+            mount_mode: MountMode::DirectMount,
+            kv_format: GqaRowServingLayout::Fp8,
+        }
+    }
 
     fn sampled_budgets(s: &Shape) -> Vec<Budget> {
         let mut budgets = vec![Budget {
@@ -2474,18 +2265,6 @@ pub(crate) mod tests {
         s.separate_prefill_slot = false;
         s.prefill_rows = 4096;
         assert_eq!(s.slots(), [("decode", 64), ("prefill", 4096)]);
-    }
-
-    #[test]
-    fn vision_formulas_match_flashnext_2560_and_distinguish_moe_2048() {
-        assert_eq!(qwen_vision_weight_bytes(2560), 898_680_904);
-        assert_eq!(
-            qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, 2560),
-            crate::plan::layout::qwen_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64)
-        );
-        // Qwen4 MoE's 2048 merger output is strictly smaller than FlashNext's 2560.
-        assert!(qwen_vision_weight_bytes(2048) < qwen_vision_weight_bytes(2560));
-        assert!(qwen_vision_scratch_bytes(1024, 2048) < qwen_vision_scratch_bytes(1024, 2560));
     }
 
     #[test]
@@ -2555,7 +2334,10 @@ pub(crate) mod tests {
                 Some((Location::PINNED, Category::Transport, expected_spark[idx]))
             );
         }
-        assert!(allocation(&auto, "qwen.host.media").is_some());
+        // Host media cache is owned solely by `QwenEncoders::extend` (`qwen.encoder.*.media`),
+        // never duplicated in `qwen.host.media` (verified by
+        // `moe_vision_binds_shared_encoders_retained_worker_and_single_media_cache`).
+        assert!(allocation(&auto, "qwen.host.media").is_none());
         let local = owners(&s, false)?;
         assert!(!local.iter().any(|c| matches!(&c.kind,
             ComponentKind::Allocation { template, .. } if template.category == Category::Transport)));
@@ -2675,11 +2457,11 @@ pub(crate) mod tests {
             for pool_pin in [Some(32_768), None] {
                 let s = Shape {
                     rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                    vision: false, graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
+                    graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
                     separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
                     retained_marks: 1, pool_pin, resident_weight_limit: None,
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
-                    media_cache_bytes: None, kv_format: kv,
+                    kv_format: kv,
                 };
                 let recipe = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
                 let solved = recipe.admit().with_context(|| format!("{kv} pool {pool_pin:?}"))?;
@@ -2761,10 +2543,10 @@ pub(crate) mod tests {
     fn text(rtx: usize, sparks: usize, onboard: Option<usize>, mtp: bool, prefill_rows: usize, prefill_waves: usize,
         kv_format: GqaRowServingLayout) -> Shape {
         Shape {
-            rtx, sparks, onboard, mtp, mtp_on_sparks: false, vision: false, graphs: false, prefill_rows, prefill_waves,
+            rtx, sparks, onboard, mtp, mtp_on_sparks: false, graphs: false, prefill_rows, prefill_waves,
             decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
             retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
-            mount_mode: MountMode::PushGroup, media_cache_bytes: None, kv_format,
+            mount_mode: MountMode::PushGroup, kv_format,
         }
     }
 
@@ -3065,14 +2847,6 @@ pub(crate) mod tests {
     #[test]
     fn refusals_are_typed_capability_gaps() -> Result<()> {
         let (dir, mut expert, core, model) = fixture()?;
-        // Vision (and with it every post-media Spark rank, §11.1) waits for its qualification.
-        for sparks in [0, 2] {
-            let mut s = text(1, sparks, Some(if sparks == 0 { 40 } else { 0 }), false, 2048, 1, GqaRowServingLayout::Fp8);
-            s.vision = true;
-            let error = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit().unwrap_err();
-            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Unqualified { family: "qwen4_moe", .. })),
-                "{error:#}");
-        }
         // An uncalibrated decode-graph census refuses from contract() with a typed
         // Unqualified (T1) refusal in admission and forecast alike.
         fn uncalibrated_census(key: QwenGraphShapeKey, rank: usize)
@@ -3183,30 +2957,133 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// I4.2: the post-media Spark reconciliation helper stays exact without receipts (the
-    /// admission half waits for #334: vision is refused until then).
+    /// N3: MoE-specific binding of shared `QwenEncoders` (`Variable::Encoder`) and
+    /// retained-worker `Requires`:
+    /// - nonzero selected Spark rank charged once on that physical rank;
+    /// - Auto with all 40 layers fitting on RTX falls back to RTX (no vision-only Spark);
+    /// - explicit `Spark { rank }` refused when all 40 layers are onboarded;
+    /// - host media cache charged once when active, zero when Off or quota == 0.
     #[test]
-    fn spark_post_media_reconciliation_is_exact_at_the_one_byte_boundary() -> Result<()> {
-        let physical = 121u64 << 30;
-        let planned = qwen_spark_vision_resident_bytes()?;
-        let min_reserved = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH)
-            + qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
-        let pre_media_free = 100u64 << 30;
-        let post_media_free = pre_media_free - planned;
-        // Feeding the raw post-media sample would charge the vision owners twice.
-        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free, min_reserved)?,
-            pre_media_free);
-        // One byte of extra post-media occupancy tightens the baseline by one byte.
-        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free - 1,
-            min_reserved)?, pre_media_free - 1);
-        // Lazy SM121 cuBLAS not yet materialized post-media stays bounded by the pre-media sample.
-        assert_eq!(reconcile_spark_post_media_preweight_free(physical, pre_media_free - 1,
-            post_media_free + 158_674_944, min_reserved)?, pre_media_free - 1);
-        // An under-reported media reservation and out-of-range samples fail closed.
-        assert!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, post_media_free,
-            min_reserved - 1).is_err());
-        assert!(reconcile_spark_post_media_preweight_free(physical, physical, post_media_free, min_reserved).is_err());
-        assert!(reconcile_spark_post_media_preweight_free(physical, pre_media_free, 0, min_reserved).is_err());
+    fn moe_vision_binds_shared_encoders_retained_worker_and_single_media_cache() -> Result<()> {
+        use super::super::encoder::{
+            qwen_vision_scratch_bytes, qwen_vision_weight_bytes, spark_planned_vision,
+            QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        };
+        let (_dir, expert, core, model) = fixture()?;
+        let weights = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = qwen_vision_scratch_bytes(
+            crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let make_cand = |kind| EncoderPlacement {
+            kind,
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "test".into(),
+            shortfall: 0,
+        };
+        let off_cand = EncoderPlacement {
+            kind: EncoderKind::Off,
+            weights: 0,
+            scratch: 0,
+            replicas: vec![],
+            reason: "off".into(),
+            shortfall: 0,
+        };
+
+        // 1. Explicit partial onboarding (`onboard = Some(0)`) with Sparks selects nonzero Spark rank 2,
+        //    charging tower/scratch/SM121-BLAS on Spark 2 once and host media cache once.
+        let s_spark = text(1, 4, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
+        let spark2 = make_cand(EncoderKind::Spark { rank: 2 });
+        let media_cache = 256u64 << 20;
+        let enc_spark = QwenEncoders {
+            candidates: vec![spark2.clone(), make_cand(EncoderKind::Rtx { gpu: 0 }), off_cand.clone()],
+            media_cache,
+            spark_budgets: vec![],
+        };
+        let rec = recipe(&model, &s_spark, sampled_budgets(&s_spark), &expert, &core)?.with_encoders(enc_spark);
+        let solved = rec.admit()?;
+        let exec = rec.execution(&solved)?;
+        assert_eq!(exec.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 2 }));
+        let planned = spark_planned_vision(&spark2, 2)?;
+        let spark2_loc = Location { device: Device::Spark(2), domain: Domain::Managed };
+        let spark0_loc = Location { device: Device::Spark(0), domain: Domain::Managed };
+        let spark2_vision: u64 = solved.facts.allocations.iter()
+            .filter(|a| a.location == spark2_loc
+                && (a.group == crate::media::still_tower::vision_weight_arena_label() || a.group == "vision scratch"))
+            .map(|a| a.bytes)
+            .sum();
+        assert_eq!(spark2_vision, planned.native_ledger_bytes());
+        assert_eq!(
+            solved.facts.allocations.iter()
+                .filter(|a| a.location == spark0_loc
+                    && (a.group == crate::media::still_tower::vision_weight_arena_label() || a.group == "vision scratch"))
+                .count(),
+            0,
+            "unselected Spark 0 must carry zero vision owners"
+        );
+        let host_media: Vec<_> = solved.facts.allocations.iter()
+            .filter(|a| a.location == Location::HOST && a.group == "media/embedding-cache")
+            .collect();
+        assert_eq!(host_media.len(), 1);
+        assert_eq!(host_media[0].bytes, media_cache);
+
+        // 2. Auto onboarding (`onboard = None`) with configured Sparks where all 40 layers fit on RTX
+        //    must onboard all 40 layers and fall back to RTX (never vision-only Spark!).
+        let s_auto = text(1, 4, None, false, 2048, 1, GqaRowServingLayout::Fp8);
+        let enc_auto = QwenEncoders {
+            candidates: vec![
+                make_cand(EncoderKind::Spark { rank: 0 }),
+                make_cand(EncoderKind::Spark { rank: 2 }),
+                make_cand(EncoderKind::Rtx { gpu: 0 }),
+                off_cand.clone(),
+            ],
+            media_cache: 0,
+            spark_budgets: vec![],
+        };
+        let rec_auto = recipe(&model, &s_auto, sampled_budgets(&s_auto), &expert, &core)?.with_encoders(enc_auto);
+        let solved_auto = rec_auto.admit()?;
+        let exec_auto = rec_auto.execution(&solved_auto)?;
+        assert_eq!(exec_auto.onboard_layers.len(), 40);
+        assert_eq!(exec_auto.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+        assert_eq!(
+            solved_auto.facts.allocations.iter()
+                .filter(|a| a.location == Location::HOST && a.group == "media/embedding-cache")
+                .count(),
+            0,
+            "media_cache == 0 must stay enabled with zero host cache charge"
+        );
+
+        // 3. Explicit `Spark { rank: 2 }` with all 40 layers pinned to RTX is refused (no vision-only Spark).
+        let s_all_rtx = text(1, 4, Some(40), false, 2048, 1, GqaRowServingLayout::Fp8);
+        let enc_only_spark = QwenEncoders {
+            candidates: vec![spark2],
+            media_cache,
+            spark_budgets: vec![],
+        };
+        assert!(
+            recipe(&model, &s_all_rtx, sampled_budgets(&s_all_rtx), &expert, &core)?
+                .with_encoders(enc_only_spark)
+                .admit()
+                .is_err(),
+            "explicit Spark encoder must fail closed when all 40 layers are onboarded onto RTX"
+        );
+
+        // 4. Off candidate charges zero tower, zero scratch, zero host media cache.
+        let s_local = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        let enc_off = QwenEncoders { candidates: vec![off_cand], media_cache, spark_budgets: vec![] };
+        let rec_off = recipe(&model, &s_local, sampled_budgets(&s_local), &expert, &core)?.with_encoders(enc_off);
+        let solved_off = rec_off.admit()?;
+        assert_eq!(rec_off.execution(&solved_off)?.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Off));
+        assert_eq!(
+            solved_off.facts.allocations.iter()
+                .filter(|a| a.group == "media/embedding-cache"
+                    || a.group == crate::media::still_tower::vision_weight_arena_label()
+                    || a.group == "vision scratch")
+                .count(),
+            0
+        );
         Ok(())
     }
 
@@ -4357,10 +4234,6 @@ pub(crate) mod tests {
             ("dual_mtp_on", Shape { mtp: true, ..valid_dual.clone() }),
             ("single_sparks_mtp_on", Shape { mtp: true, ..valid_single_sparks.clone() }),
             ("dual_sparks_mtp_on", Shape { mtp: true, ..valid_dual_sparks.clone() }),
-            ("single_vision_on", Shape { vision: true, ..valid_single.clone() }),
-            ("dual_vision_on", Shape { vision: true, ..valid_dual.clone() }),
-            ("single_sparks_vision_on", Shape { vision: true, ..valid_single_sparks.clone() }),
-            ("dual_sparks_vision_on", Shape { vision: true, ..valid_dual_sparks.clone() }),
             ("single_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, ..valid_single.clone() }),
             ("dual_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, ..valid_dual.clone() }),
             ("single_sparks_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, prefill_waves: 1, ..valid_single_sparks.clone() }),
@@ -4381,6 +4254,46 @@ pub(crate) mod tests {
                     .with_golden_graph_census_trial_cap(1 << 30)
                     .is_err(),
                 "expected golden trial cap refusal for {label}"
+            );
+        }
+        // Active vision encoders fail closed in golden trial cap mode regardless of call order.
+        let rtx0_vision = QwenEncoders {
+            candidates: vec![EncoderPlacement {
+                kind: EncoderKind::Rtx { gpu: 0 },
+                weights: super::super::encoder::qwen_vision_weight_bytes(
+                    super::super::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                ),
+                scratch: super::super::encoder::qwen_vision_scratch_bytes(
+                    crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                    super::super::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                ),
+                replicas: vec![],
+                reason: "test".into(),
+                shortfall: 0,
+            }],
+            media_cache: 0,
+            spark_budgets: vec![],
+        };
+        for (label, base) in [
+            ("single_vision_on", &valid_single),
+            ("dual_vision_on", &valid_dual),
+            ("single_sparks_vision_on", &valid_single_sparks),
+            ("dual_sparks_vision_on", &valid_dual_sparks),
+        ] {
+            assert!(
+                recipe(&model, base, sampled_budgets(base), &expert, &core)?
+                    .with_encoders(rtx0_vision.clone())
+                    .with_golden_graph_census_trial_cap(1 << 30)
+                    .is_err(),
+                "expected golden trial cap refusal for {label}"
+            );
+            assert!(
+                recipe(&model, base, sampled_budgets(base), &expert, &core)?
+                    .with_golden_graph_census_trial_cap(1 << 30)?
+                    .with_encoders(rtx0_vision.clone())
+                    .admit()
+                    .is_err(),
+                "expected golden trial cap solve refusal for {label}"
             );
         }
         Ok(())

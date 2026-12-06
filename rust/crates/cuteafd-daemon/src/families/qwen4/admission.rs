@@ -11,10 +11,15 @@ use cuteafd_loader::placement::{families::qwen4, Baseline, ResidentWeights, Runt
 pub(super) fn single_weights(args: &EngineArgs, checkpoint: &cuteafd_loader::plan::Checkpoint,
     cfg: &Qwen4Config, layers: usize, mtp: bool) -> Result<ResidentWeights> {
     use cuteafd_loader::families::qwen4::resident::Qwen4Representation;
+    use cuteafd_loader::plan::encoder::EncoderKind;
     let mut weights = qwen4::single_owner_weights(checkpoint, cfg, layers, mtp,
         Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host)?;
-    if let Some((gpu, media)) = args.planner_media_weights {
+    if let Some(encoder) = &args.serving_encoder {
+        if matches!(encoder.kind, EncoderKind::Rtx { gpu: 0 }) {
+            weights = weights.checked_add(ResidentWeights(encoder.weights))?;
+        }
+    } else if let Some((gpu, media)) = args.planner_media_weights {
         if gpu == args.device { weights = weights.checked_add(media)?; }
         else { media.check(0, crate::shared::memory::budget::resident_weight_limit())?; }
     }
@@ -190,10 +195,22 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
     inputs.expert_arenas = draft_arenas;
     inputs.preallocation = true;
     inputs.future = future;
-    // The optional tower already loaded before this sample, so only declare its
-    // resident bytes. Its physical allocation is part of the measured baseline.
-    inputs.loaded_weights = args.planner_media_weights.filter(|(gpu, _)| *gpu == args.device)
-        .map_or(ResidentWeights::default(), |(_, bytes)| bytes);
+    // Two-phase local RTX vision: when `serving_encoder` names a coordinator GPU,
+    // price its exact weights, scratch, BLAS handle, and host media cache once
+    // through `QwenEncoders` before `ReadyVision::load` allocates CUDA memory.
+    if let Some(encoder) = args.serving_encoder.as_ref()
+        .filter(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }))
+    {
+        inputs.encoders = cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
+            candidates: vec![encoder.clone()],
+            media_cache: args.planner_media_cache_bytes,
+            spark_budgets: Vec::new(),
+        };
+        inputs.loaded_weights = ResidentWeights::default();
+    } else {
+        inputs.loaded_weights = args.planner_media_weights.filter(|(gpu, _)| *gpu == args.device)
+            .map_or(ResidentWeights::default(), |(_, bytes)| bytes);
+    }
     let (placement, solved) = qwen4::admitted(&inputs)?;
     cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4");
     if mtp {
@@ -258,6 +275,18 @@ pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample
 
 pub(super) fn publish_reconciliation_for_family(family: &str, args: &EngineArgs, devices: &[RuntimeSample],
     solved: &cuteafd_loader::placement::planner::ResolvedPlan, spark_world: usize) -> Result<()> {
+    publish_reconciliation_for_family_with_witness(family, args, devices, solved, spark_world, &[], args.serving_encoder.as_ref())
+}
+
+pub(super) fn publish_reconciliation_for_family_with_witness(
+    family: &str,
+    args: &EngineArgs,
+    devices: &[RuntimeSample],
+    solved: &cuteafd_loader::placement::planner::ResolvedPlan,
+    spark_world: usize,
+    spark_preweight: &[crate::shared::placement::preweight::PreweightRankWitness],
+    serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
         let mut file = std::fs::File::open(path)?;
@@ -272,7 +301,8 @@ pub(super) fn publish_reconciliation_for_family(family: &str, args: &EngineArgs,
         "memory_reconciliation_provenance": reconciliation_provenance_for_family(
             family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
             &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
-            &solved.decisions.onboard_layers, solved.decisions.prefill)
+            &solved.decisions.onboard_layers, solved.decisions.prefill,
+            spark_preweight, serving_encoder)
     }));
     Ok(())
 }
@@ -283,19 +313,29 @@ fn reconciliation_provenance(source_commit: &str, source_dirty: &str, toolchain:
     spark_world: usize, onboard_layers: &[Vec<usize>],
     prefill: cuteafd_loader::placement::planner::PrefillShape) -> serde_json::Value {
     reconciliation_provenance_for_family("qwen4", source_commit, source_dirty, toolchain,
-        native_sha256, programs_sha256, layout, devices, spark_world, onboard_layers, prefill)
+        native_sha256, programs_sha256, layout, devices, spark_world, onboard_layers, prefill, &[], None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconciliation_provenance_for_family(family: &str, source_commit: &str, source_dirty: &str, toolchain: &str,
     native_sha256: &str, programs_sha256: &str, layout: &str, devices: &[RuntimeSample],
     spark_world: usize, onboard_layers: &[Vec<usize>],
-    prefill: cuteafd_loader::placement::planner::PrefillShape) -> serde_json::Value {
+    prefill: cuteafd_loader::placement::planner::PrefillShape,
+    spark_preweight: &[crate::shared::placement::preweight::PreweightRankWitness],
+    serving_encoder: Option<&cuteafd_loader::plan::encoder::EncoderPlacement>) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1, "family": family, "source_commit": source_commit,
         "source_dirty": source_dirty, "toolchain": toolchain,
         "native_sha256": native_sha256, "programs_sha256": programs_sha256,
         "layout": layout, "devices": devices, "spark_world": spark_world,
         "onboard_layers": onboard_layers, "prefill": prefill,
+        "spark_preweight": spark_preweight,
+        "serving_encoder": serving_encoder.map(|enc| serde_json::json!({
+            "kind": format!("{:?}", enc.kind),
+            "spark_ranks": enc.spark_ranks(),
+            "weights": enc.weights,
+            "scratch": enc.scratch,
+        })),
         "graph_basis": "per-device bounded cache; Basis::Bytes from each shape's traced capture bytes (#1627)"
     })
 }
@@ -371,7 +411,15 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         mtp_pinned_logits: mtp_pinned_logits_bytes(args.prefill_shape()?.is_some(), mtp && cfg.mtp_layers > 0, cfg.vocab_size as u64)?,
         scoring_logits: scoring_logits_bytes_rows(shape.span_rows, cfg.vocab_size as u64, decode_rows)?,
         prefix_quota, prefix_chunk,
-        loaded_media_cache: args.planner_media_cache_bytes,
+        // When `QwenEncoders` prices a planned local RTX encoder, it owns `media_cache`
+        // (`qwen.encoder.*.media`) directly so host media cache is never double-charged.
+        loaded_media_cache: if args.serving_encoder.as_ref()
+            .is_some_and(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }))
+        {
+            0
+        } else {
+            args.planner_media_cache_bytes
+        },
         host_embedding,
         table_reactor: cuteafd_loader::formats::mapped_table::table_reactor_workspace_bytes(usize::from(mapped)) as u64,
         preloaded_tables: 0, spark,

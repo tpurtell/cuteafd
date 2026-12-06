@@ -46,8 +46,8 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     assert_eq!((local_limits.max_waves, local_limits.max_unit_rows, local_limits.capacities), (1, 4096, &CAPACITIES[..]));
     assert!(family.optional(Component::Speculator) && family.optional(Component::Vision));
     assert!(!family.optional(Component::RoutedExpert));
-    // Bundled media execution & encoder admission in `plan` stay unqualified until Phase 2B (#779).
-    assert!(!family.media_cache_headroom());
+    // Shared QwenEncoders plan admission + host media cache headroom are wired together.
+    assert!(family.media_cache_headroom());
 }
 
 #[test]
@@ -178,18 +178,18 @@ fn placement_needs_the_sealed_kit_beside_the_manifest() {
 #[test]
 fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
     use crate::placement::planner::Baseline;
-    use crate::plan::{layout::LayoutOptions, MediaMode};
+    use crate::plan::layout::LayoutOptions;
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
     let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
     for &kv in GqaRowServingLayout::ALL {
         let mut opts = LayoutOptions::default();
         opts.qwen_kv = kv;
         opts.rtx_bytes = vec![96 << 30, 96 << 30];
-        let shape = placement::build_shape(&cfg, &opts, 4, 2752, 3, MediaMode::Off);
+        let shape = placement::build_shape(&cfg, &opts, 4, 2752, 3);
         assert_eq!(shape.kv_format, kv);
         assert_eq!(shape.decode_rows, 64);
         assert!(shape.separate_prefill_slot);
-        let narrow = placement::build_shape(&cfg, &opts, 4, 64, 1, MediaMode::Off);
+        let narrow = placement::build_shape(&cfg, &opts, 4, 64, 1);
         assert_eq!(narrow.prefill_rows, narrow.decode_rows);
         assert_eq!(narrow.prefill_waves, 1);
         assert!(narrow.separate_prefill_slot);
@@ -211,7 +211,7 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
 
 #[test]
 fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
-    use crate::plan::{layout::LayoutOptions, MediaMode};
+    use crate::plan::layout::LayoutOptions;
     let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
     for c in [16, 17, 64] {
         assert!(cuteafd_core::concurrency::validate("qwen4_moe", c).is_ok());
@@ -220,10 +220,10 @@ fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
         opts.concurrency = c;
         opts.state_slots = None;
         opts.native_mtp_layers = 0;
-        let shape = placement::build_shape(&cfg, &opts, 0, 128, 1, MediaMode::Off);
+        let shape = placement::build_shape(&cfg, &opts, 0, 128, 1);
         assert_eq!(u64::from(shape.sequences), cuteafd_core::concurrency::state_slots(c));
         assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.prefill_waves, shape.decode_rows), (1, 0, 128, 1, 64));
-        assert!(shape.separate_prefill_slot && !shape.mtp && !shape.vision);
+        assert!(shape.separate_prefill_slot && !shape.mtp);
     }
     assert!(cuteafd_core::concurrency::validate("qwen4_moe", 65).is_err());
     assert_eq!(QWEN4_MOE.runtime(), RuntimeStatus::Planned);
@@ -425,10 +425,57 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         }
     });
 
-    // 6. Unqualified bundled vision must fail closed even on calibrated Single0Spark.
-    let vision = input
-        .plan(&make_options(1, true, Some(manifest_path), MediaMode::Auto))
+    // 6. Bundled vision uses shared `QwenEncoders` admission across 0-Spark 1RTX/2RTX
+    //    and Spark-attached plans, publishes `report.encoder`, `report.max_image_tokens = 1024`,
+    //    `report.host_ledger`, and never admits a vision-only Spark when Auto onboards all 40 layers.
+    use crate::plan::encoder::EncoderKind;
+    let vision_1rtx = input
+        .plan(&make_options(1, false, Some(manifest_path.clone()), MediaMode::Auto))
         .unwrap();
-    assert!(!vision.fits && !vision.placement_supported);
-    assert!(!vision.native_serving_admitted && !vision.wip_launchable() && !vision.executable());
+    assert_eq!(vision_1rtx.max_image_tokens, Some(1024));
+    assert!(vision_1rtx.fits && vision_1rtx.placement_supported && vision_1rtx.native_serving_admitted);
+    let enc_1rtx = vision_1rtx.encoder.as_ref().expect("1-RTX admitted encoder");
+    assert_eq!(enc_1rtx.kind, EncoderKind::Rtx { gpu: 0 });
+    assert_eq!(enc_1rtx.weights, 893_960_264);
+    assert_eq!(enc_1rtx.scratch, 438_340_864);
+
+    let vision_2rtx = input
+        .plan(&make_options(2, false, Some(manifest_path), MediaMode::Auto))
+        .unwrap();
+    assert!(vision_2rtx.fits && vision_2rtx.placement_supported && vision_2rtx.native_serving_admitted);
+    assert!(matches!(
+        vision_2rtx.encoder.as_ref().map(|e| &e.kind),
+        Some(EncoderKind::Rtx { gpu: 0 | 1 })
+    ));
+
+    // Spark-attached plans: explicit partial onboarding selects Spark-first (and honors explicit
+    // nonzero rank), while Auto all-40-onboard falls back to RTX (no vision-only Spark).
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+        let mut opts = make_options(1, false, Some(spark_manifest_path.clone()), MediaMode::Spark(Some(2)));
+        opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+        opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+        opts.layout.as_mut().unwrap().prefill_rows = 2048;
+        opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        let spark2 = input.plan(&opts).unwrap();
+        assert!(spark2.native_serving_admitted, "{:?}", spark2.hints);
+        assert_eq!(spark2.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 2 }));
+        // Verify Spark 2 carries exactly one vision weight item and one scratch item (zero duplicates).
+        let spark2_dev = spark2.memory_layout.as_ref().unwrap().devices.iter()
+            .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark && d.index == 2)
+            .expect("spark2 layout");
+        assert_eq!(
+            spark2_dev.items.iter().filter(|i| i.group == crate::media::still_tower::vision_weight_arena_label()).count(),
+            1
+        );
+        assert_eq!(spark2_dev.items.iter().filter(|i| i.group == "vision scratch").count(), 1);
+
+        let mut auto_all = make_options(1, false, Some(spark_manifest_path), MediaMode::Auto);
+        auto_all.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+        auto_all.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+        auto_all.layout.as_mut().unwrap().prefill_rows = 2048;
+        let auto_report = input.plan(&auto_all).unwrap();
+        assert!(auto_report.native_serving_admitted, "{:?}", auto_report.hints);
+        assert_eq!(auto_report.onboard_layers, Some(40));
+        assert_eq!(auto_report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+    });
 }

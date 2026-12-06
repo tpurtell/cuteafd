@@ -2480,6 +2480,39 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
     manifest
 }
 
+/// Write a header-complete Qwen4-35B-A3B-FP8 snapshot (with bundled 2048-width vision tower)
+/// and sealed union `ProgramKit` sidecar beside `PROGRAMS.json`, returning the manifest path.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_qwen4_moe_fixture(
+    snapshot_dir: &Path,
+    kit_dir: &Path,
+    attach_spark: bool,
+) -> anyhow::Result<std::path::PathBuf> {
+    use crate::placement::families::qwen4::moe_plan::fixture::{
+        build_union_program_kit, synthetic_qwen4_moe_checkpoint,
+    };
+    use cuteafd_core::DType;
+    let ckpt = synthetic_qwen4_moe_checkpoint()?;
+    let tensors: Vec<_> = ckpt
+        .tensors
+        .iter()
+        .map(|entry| {
+            let dtype = match &entry.meta.dtype {
+                DType::Bf16 => "BF16",
+                DType::F32 => "F32",
+                DType::F8E4M3 => "F8_E4M3",
+                DType::I64 => "I64",
+                other => panic!("unexpected Qwen4 MoE dtype {other:?}"),
+            };
+            t(entry.meta.name.clone(), dtype, &entry.meta.shape)
+        })
+        .collect();
+    write_snapshot(snapshot_dir, &ckpt.config, &tensors, None);
+    fs::create_dir_all(kit_dir)?;
+    let (manifest_path, _lib_path) = build_union_program_kit(kit_dir, attach_spark)?;
+    Ok(manifest_path)
+}
+
 
 #[cfg(test)]
 mod template_measurements {

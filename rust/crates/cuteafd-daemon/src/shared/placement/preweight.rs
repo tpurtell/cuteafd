@@ -23,12 +23,41 @@ pub(crate) struct PostMedia {
     pub media_reserved_bytes: u64,
 }
 
-/// A family's retained media owner on one Spark rank. `reconcile` maps that
+/// A family's retained media owner on one physical Spark rank. `reconcile` maps that
 /// rank's post-media sample to the `Phase::Load` free baseline the family's
 /// recipe expects (its recipe charges the media owners itself).
 pub(crate) struct MediaOwner<'a> {
     pub rank: usize,
+    /// Exact `Phase::Load`-live planned Spark vision bytes (`weights + scratch + SM121 BLAS`),
+    /// published for two-interval qualification reconciliation.
+    pub planned_vision_bytes: Option<u64>,
+    /// Exact native vision ledger (`weights + scratch`) minimum reservation.
+    pub planned_native_ledger_bytes: Option<u64>,
+    /// Exact SM121 cuBLAS allowance on this media rank.
+    pub planned_blas_bytes: Option<u64>,
     pub reconcile: &'a dyn Fn(PostMedia) -> Result<u64>,
+}
+
+/// Session-bound per-rank pre-weight witness published into `memory_reconciliation_provenance`
+/// so the shared two-interval qualification checker joins the exact pre-media -> post-media
+/// interval and the post-media worker baseline -> ready interval without private receipts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PreweightRankWitness {
+    pub rank: usize,
+    pub session_id: u64,
+    pub arch: String,
+    pub physical_bytes: u64,
+    pub logical_bytes: u64,
+    pub reserve_bytes: u64,
+    pub phase: String,
+    pub admitted_free_bytes: u64,
+    pub sampled_free_bytes: u64,
+    pub pre_media_free_bytes: Option<u64>,
+    pub media_reserved_bytes: u64,
+    pub planned_vision_bytes: Option<u64>,
+    pub planned_native_ledger_bytes: Option<u64>,
+    pub planned_blas_bytes: Option<u64>,
+    pub source: String,
 }
 
 /// Validated live pre-weight samples of every Spark rank, in peer order.
@@ -68,40 +97,107 @@ impl SparkPreweight {
     }
 
     /// One `Phase::Load` sampled budget per rank. `cap` is `SPARK_MEMORY_CAP`,
-    /// `reserve` the named Spark reserve. A post-media sample is admitted only
-    /// on the rank `media` names.
-    pub(crate) fn budgets(&self, ranks: usize, media: Option<MediaOwner<'_>>, cap: Option<u64>, reserve: u64)
+    /// `reserve` the named Spark reserve. Every rank named in `media` must carry a
+    /// `PostMediaPreweight` sample, and every other rank must carry `PreMediaPreweight`.
+    #[allow(dead_code)]
+    pub(crate) fn budgets(&self, ranks: usize, media: &[MediaOwner<'_>], cap: Option<u64>, reserve: u64)
         -> Result<Vec<Budget>> {
+        Ok(self.budgets_with_witness(ranks, media, cap, reserve)?.0)
+    }
+
+    /// Same strict per-rank budget construction as [`Self::budgets`], also returning the
+    /// session-bound [`PreweightRankWitness`] records for reconciliation provenance.
+    pub(crate) fn budgets_with_witness(
+        &self,
+        ranks: usize,
+        media: &[MediaOwner<'_>],
+        cap: Option<u64>,
+        reserve: u64,
+    ) -> Result<(Vec<Budget>, Vec<PreweightRankWitness>)> {
         ensure!(self.samples.len() == ranks,
             "Spark pre-weight baseline measured {} ranks, plan needs {ranks}", self.samples.len());
-        self.samples.iter().enumerate().map(|(rank, sample)| {
-            let (free, source) = match sample.phase {
-                PreweightSamplePhase::PreMediaPreweight => (sample.free_bytes, sample.source.clone()),
-                PreweightSamplePhase::PostMediaPreweight => {
-                    let owner = media.as_ref().filter(|owner| owner.rank == rank).with_context(|| format!(
-                        "spark{rank} sampled after media owners ({} B reserved) but the plan puts no media there",
-                        sample.media_reserved_bytes))?;
+        let mut seen_media = std::collections::BTreeSet::new();
+        for owner in media {
+            ensure!(owner.rank < ranks,
+                "Spark media owner rank {} outside {ranks} measured ranks", owner.rank);
+            ensure!(seen_media.insert(owner.rank),
+                "duplicate Spark media owner for rank {}", owner.rank);
+        }
+        let mut budgets = Vec::with_capacity(ranks);
+        let mut witnesses = Vec::with_capacity(ranks);
+        for (rank, sample) in self.samples.iter().enumerate() {
+            let owner = media.iter().find(|owner| owner.rank == rank);
+            let (free, source, phase_name, planned_vision, planned_native, planned_blas) = match (sample.phase, owner) {
+                (PreweightSamplePhase::PreMediaPreweight, None) => (
+                    sample.free_bytes,
+                    sample.source.clone(),
+                    "pre_media_preweight",
+                    None,
+                    None,
+                    None,
+                ),
+                (PreweightSamplePhase::PreMediaPreweight, Some(_)) => anyhow::bail!(
+                    "spark{rank} is a selected media owner, but sampled before media owners loaded \
+                     (missing PostMediaPreweight sample)"
+                ),
+                (PreweightSamplePhase::PostMediaPreweight, None) => anyhow::bail!(
+                    "spark{rank} sampled after media owners ({} B reserved) but the plan puts no media there",
+                    sample.media_reserved_bytes
+                ),
+                (PreweightSamplePhase::PostMediaPreweight, Some(owner)) => {
                     let pre_media_free = sample.pre_media_free_bytes
                         .with_context(|| format!("spark{rank} post-media sample lacks its pre-media reading"))?;
-                    let free = (owner.reconcile)(PostMedia { physical_bytes: sample.physical_bytes, pre_media_free,
-                        post_media_free: sample.free_bytes, media_reserved_bytes: sample.media_reserved_bytes })?;
-                    (free, format!("{} [reconciled pre-media={pre_media_free}, post-media={}, media_reserved={}]",
-                        sample.source, sample.free_bytes, sample.media_reserved_bytes))
+                    let free = (owner.reconcile)(PostMedia {
+                        physical_bytes: sample.physical_bytes,
+                        pre_media_free,
+                        post_media_free: sample.free_bytes,
+                        media_reserved_bytes: sample.media_reserved_bytes,
+                    })?;
+                    (
+                        free,
+                        format!(
+                            "{} [reconciled pre-media={pre_media_free}, post-media={}, media_reserved={}]",
+                            sample.source, sample.free_bytes, sample.media_reserved_bytes
+                        ),
+                        "post_media_preweight",
+                        owner.planned_vision_bytes,
+                        owner.planned_native_ledger_bytes,
+                        owner.planned_blas_bytes,
+                    )
                 }
             };
             if let Some(cap) = cap {
                 ensure!(cap > 0 && cap <= sample.physical_bytes,
                     "SPARK_MEMORY_CAP ({cap}) exceeds spark{rank} physical capacity ({})", sample.physical_bytes);
             }
-            Ok(Budget {
+            let logical_bytes = cap.unwrap_or(sample.physical_bytes);
+            budgets.push(Budget {
                 id: format!("spark{rank}"),
                 locations: vec![Location { device: Device::Spark(u8::try_from(rank)?), domain: Domain::Managed }],
                 physical_bytes: sample.physical_bytes,
-                logical_bytes: cap.unwrap_or(sample.physical_bytes),
+                logical_bytes,
                 headroom: reserve,
-                baseline: Baseline::Sampled { free, phase: Phase::Load, source },
-            })
-        }).collect()
+                baseline: Baseline::Sampled { free, phase: Phase::Load, source: source.clone() },
+            });
+            witnesses.push(PreweightRankWitness {
+                rank,
+                session_id: sample.session_id,
+                arch: sample.arch.clone(),
+                physical_bytes: sample.physical_bytes,
+                logical_bytes,
+                reserve_bytes: reserve,
+                phase: phase_name.into(),
+                admitted_free_bytes: free,
+                sampled_free_bytes: sample.free_bytes,
+                pre_media_free_bytes: sample.pre_media_free_bytes,
+                media_reserved_bytes: sample.media_reserved_bytes,
+                planned_vision_bytes: planned_vision,
+                planned_native_ledger_bytes: planned_native,
+                planned_blas_bytes: planned_blas,
+                source,
+            });
+        }
+        Ok((budgets, witnesses))
     }
 }
 
@@ -156,7 +252,7 @@ mod tests {
         assert!(SparkPreweight::probe(&[], Duration::from_secs(1)).is_err());
         assert!(SparkPreweight::probe(&["rhea".into()], Duration::from_secs(1)).is_err());
         let preweight = SparkPreweight::from_samples(fixture()).unwrap();
-        let error = preweight.budgets(3, None, None, 0).unwrap_err().to_string();
+        let error = preweight.budgets(3, &[], None, 0).unwrap_err().to_string();
         assert!(error.contains("measured 2 ranks, plan needs 3"), "{error}");
         // Rank order, world, sessions and readings are all part of the measurement.
         let mut swapped = fixture();
@@ -174,43 +270,89 @@ mod tests {
     fn budgets_are_the_exact_sampled_load_baseline() {
         let preweight = SparkPreweight::from_samples(fixture()).unwrap();
         let reserve = 64 << 20;
-        assert_eq!(preweight.budgets(2, None, None, reserve).unwrap(), vec![
+        assert_eq!(preweight.budgets(2, &[], None, reserve).unwrap(), vec![
             budget(0, GB10, reserve, FREE[0], "live spark0 fixture"),
             budget(1, GB10, reserve, FREE[1], "live spark1 fixture")]);
         let cap = 118 << 30;
-        assert_eq!(preweight.budgets(2, None, Some(cap), 0).unwrap(), vec![
+        assert_eq!(preweight.budgets(2, &[], Some(cap), 0).unwrap(), vec![
             budget(0, cap, 0, FREE[0], "live spark0 fixture"),
             budget(1, cap, 0, FREE[1], "live spark1 fixture")]);
-        assert!(preweight.budgets(2, None, Some(GB10 + 1), 0).is_err());
-        assert!(preweight.budgets(2, None, Some(0), 0).is_err());
+        assert!(preweight.budgets(2, &[], Some(GB10 + 1), 0).is_err());
+        assert!(preweight.budgets(2, &[], Some(0), 0).is_err());
     }
 
     #[test]
-    fn post_media_samples_reconcile_only_on_the_media_rank() {
-        let mut samples = fixture();
+    fn post_media_samples_reconcile_only_on_selected_media_ranks_and_require_post_media_phase() {
+        let mut samples = vec![
+            sample(0, 3, 0x11, (12, 1)),
+            sample(1, 3, 0x22, (12, 1)),
+            sample(2, 3, 0x33, (12, 1)),
+        ];
         let reserved = 3 << 30;
         let pre = FREE[0];
-        samples[0].phase = PreweightSamplePhase::PostMediaPreweight;
-        samples[0].pre_media_free_bytes = Some(pre);
-        samples[0].free_bytes = pre - reserved;
-        samples[0].media_reserved_bytes = reserved;
+        // Selected media owner is nonzero rank 2 (ranks 0 and 1 stay PreMediaPreweight).
+        samples[2].phase = PreweightSamplePhase::PostMediaPreweight;
+        samples[2].pre_media_free_bytes = Some(pre);
+        samples[2].free_bytes = pre - reserved;
+        samples[2].media_reserved_bytes = reserved;
         let preweight = SparkPreweight::from_samples(samples).unwrap();
         let seen = std::cell::Cell::new(None);
         let reconcile = |media: PostMedia| -> Result<u64> {
             seen.set(Some(media));
             Ok(media.post_media_free + media.media_reserved_bytes)
         };
-        let budgets = preweight.budgets(2, Some(MediaOwner { rank: 0, reconcile: &reconcile }), None, 0).unwrap();
+        let owner = |rank, f: &'static dyn Fn(PostMedia) -> Result<u64>| MediaOwner {
+            rank,
+            planned_vision_bytes: Some(reserved + (128 << 20)),
+            planned_native_ledger_bytes: Some(reserved),
+            planned_blas_bytes: Some(128 << 20),
+            reconcile: f,
+        };
+        let owner2 = MediaOwner {
+            rank: 2,
+            planned_vision_bytes: Some(reserved + (128 << 20)),
+            planned_native_ledger_bytes: Some(reserved),
+            planned_blas_bytes: Some(128 << 20),
+            reconcile: &reconcile,
+        };
+        let (budgets, witnesses) = preweight.budgets_with_witness(3, &[owner2], None, 64 << 20).unwrap();
         assert_eq!(seen.get(), Some(PostMedia { physical_bytes: GB10, pre_media_free: pre,
             post_media_free: pre - reserved, media_reserved_bytes: reserved }));
-        assert_eq!(budgets[0], budget(0, GB10, 0, pre, &format!(
-            "live spark0 fixture [reconciled pre-media={pre}, post-media={}, media_reserved={reserved}]", pre - reserved)));
-        assert_eq!(budgets[1], budget(1, GB10, 0, FREE[1], "live spark1 fixture"));
-        // Without a media owner on that rank the sample is mislabeled for Phase::Load.
-        assert!(preweight.budgets(2, None, None, 0).is_err());
-        assert!(preweight.budgets(2, Some(MediaOwner { rank: 1, reconcile: &reconcile }), None, 0).is_err());
+        assert_eq!(budgets[0], budget(0, GB10, 64 << 20, FREE[0], "live spark0 fixture"));
+        assert_eq!(budgets[1], budget(1, GB10, 64 << 20, FREE[1], "live spark1 fixture"));
+        assert_eq!(budgets[2], budget(2, GB10, 64 << 20, pre, &format!(
+            "live spark2 fixture [reconciled pre-media={pre}, post-media={}, media_reserved={reserved}]", pre - reserved)));
+        assert_eq!(witnesses[0].phase, "pre_media_preweight");
+        assert_eq!(witnesses[0].session_id, 0x11);
+        assert_eq!(witnesses[2].phase, "post_media_preweight");
+        assert_eq!(witnesses[2].session_id, 0x33);
+        assert_eq!(witnesses[2].pre_media_free_bytes, Some(pre));
+        assert_eq!(witnesses[2].sampled_free_bytes, pre - reserved);
+        assert_eq!(witnesses[2].admitted_free_bytes, pre);
+
+        // Unexpected post-media sample (no media owner declared) fails closed.
+        assert!(preweight.budgets(3, &[], None, 0).is_err());
+        // Wrong rank declared (rank 0 lacks PostMediaPreweight AND rank 2 has unexpected PostMediaPreweight).
+        assert!(preweight.budgets(3, &[MediaOwner {
+            rank: 0, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            reconcile: &reconcile,
+        }], None, 0).is_err());
+        // Selected media rank that returned PreMediaPreweight fails closed even when no unexpected PostMedia exists.
+        let all_pre = SparkPreweight::from_samples(fixture()).unwrap();
+        assert!(all_pre.budgets(2, &[MediaOwner {
+            rank: 1, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            reconcile: &reconcile,
+        }], None, 0).is_err());
+        // Duplicate or out-of-range media ranks fail closed.
+        let dup_fn = &|m: PostMedia| Ok(m.post_media_free + m.media_reserved_bytes);
+        assert!(preweight.budgets(3, &[owner(2, dup_fn), owner(2, dup_fn)], None, 0).is_err());
+        assert!(preweight.budgets(3, &[owner(3, dup_fn)], None, 0).is_err());
+        // Reconciler refusal propagates.
         let refuse = |_: PostMedia| -> Result<u64> { anyhow::bail!("media ledger refuses") };
-        assert!(preweight.budgets(2, Some(MediaOwner { rank: 0, reconcile: &refuse }), None, 0).is_err());
+        assert!(preweight.budgets(3, &[MediaOwner {
+            rank: 2, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            reconcile: &refuse,
+        }], None, 0).is_err());
     }
 
     #[test]
@@ -238,7 +380,7 @@ mod tests {
         let preweight = SparkPreweight::probe(&peers, Duration::from_secs(3))?;
         for worker in workers { worker.join().unwrap()?; }
         assert_eq!(preweight.sessions(), sessions);
-        assert_eq!(preweight.budgets(2, None, None, 0)?, vec![
+        assert_eq!(preweight.budgets(2, &[], None, 0)?, vec![
             budget(0, GB10, 0, FREE[0], "live spark0 fixture"),
             budget(1, GB10, 0, FREE[1], "live spark1 fixture")]);
 

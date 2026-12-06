@@ -62,6 +62,9 @@ impl Family for Qwen4Moe {
     fn runtime(&self) -> RuntimeStatus {
         RuntimeStatus::Planned
     }
+    fn media_cache_headroom(&self) -> bool {
+        true
+    }
     fn optional(&self, component: Component) -> bool {
         matches!(component, Component::Speculator | Component::SpeculatorExpert | Component::Vision)
     }
