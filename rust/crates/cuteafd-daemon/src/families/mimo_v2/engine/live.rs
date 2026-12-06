@@ -50,7 +50,11 @@ impl Workspace<'_> {
 impl MimoEngine<'_> {
     pub(crate) fn configure_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<()> {
         self.bucketed = resolve_decode_graph_buckets(self.family, mode, self.decode_graphs,
-            zero_waste_row_buckets(DECODE_ROWS), || self.bucket_requirements(), check_thresholds)?;
+            zero_waste_row_buckets(DECODE_ROWS), || {
+                if mode == DecodeGraphBuckets::Auto {
+                    LiveDecodeRequirements::ineligible("MiMo Pro live buckets await end-to-end qualification")
+                } else { self.bucket_requirements() }
+            }, check_thresholds)?;
         Ok(())
     }
 
