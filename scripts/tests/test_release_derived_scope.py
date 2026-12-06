@@ -739,6 +739,22 @@ def test_release_all_includes_ernie_export_only_until_cards_are_ready():
     assert scoped[P + 'ERNIE55F_AOT'] == 'OFF'
 
 
+def test_release_all_includes_lfm3_export_only_until_cards_are_ready():
+    matrix = REPO / SCOPE.DEFAULT_MATRIX
+    result, entries = SCOPE.derive(REPO, matrix, 'all', {})
+    assert result[P + 'LFM3_AOT'] == 'ON'
+    assert not any(item.startswith('lfm3') for item in result[P + 'EXPERT_FAMILIES'].split(';'))
+    names = {e['name'] for e in entries if e['family'] == 'lfm3'}
+    assert names == {'lfm3-1.7b-export-min', 'lfm3-1.7b-export-max'}
+    smoke = json.loads(matrix.read_text())
+    assert not any(e['family'] == 'lfm3' for e in smoke['entries'])
+    wanted = SCOPE.requirements(REPO, matrix, 'lfm3')
+    assert {(entry['spark_count'], entry['dual']) for entry in wanted} == {(0, False), (0, True)}
+    assert all(entry['programs'] == ['lfm3'] and entry['experts'] == [] for entry in wanted)
+    scoped, _ = SCOPE.derive(REPO, matrix, 'mistral_large4', {})
+    assert scoped[P + 'LFM3_AOT'] == 'OFF'
+
+
 def test_release_all_includes_ml4_min_compact_and_max():
     matrix = REPO / SCOPE.DEFAULT_MATRIX
     result, _ = SCOPE.derive(REPO, matrix, 'all', {})

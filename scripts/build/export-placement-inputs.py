@@ -147,7 +147,7 @@ def export_jobs(ernie55f_target=False):
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
-                  "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f"]
+                  "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",

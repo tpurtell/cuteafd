@@ -115,7 +115,7 @@ CHECKPOINTS = {
 }
 FAMILY_DOCS = {"deepseek_v41": "deepseek_v41", "deepseek_v4": "deepseek_v4", "glm5": "glm5",
                "glm5_flash": "glm5_flash", "mimo_v2": "mimo_v2", "qwen4": "qwen4",
-               "kimi_k3": "kimi_k3", "qwen3_5": "qwen3_5", "step5": "step5"}
+               "kimi_k3": "kimi_k3", "qwen3_5": "qwen3_5", "step5": "step5", "lfm3": "lfm3"}
 # Launcher keys that select the speculator and the KV pool.
 SPECULATOR_KEYS = ("SPECULATOR", "SPECULATOR_MODEL_ID", "SPECULATOR_DEPTH")
 POOL_KEYS = ("POOL_TOKENS",)
@@ -1286,7 +1286,7 @@ def test_qualification_configs_exist_and_are_listed() -> None:
     ("min", "1", "0", None),
     ("max", "2", "0,1", "heads"),
 ])
-def test_lfm3_draft_configs_are_rtx_only_and_private_v9(profile, rtx, gpus, placement) -> None:
+def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, gpus, placement) -> None:
     name = f"lfm3-1.7b-nvfp4-{profile}.config"
     path = EXAMPLES / name
     text = path.read_text()
@@ -1316,6 +1316,12 @@ def test_lfm3_draft_configs_are_rtx_only_and_private_v9(profile, rtx, gpus, plac
     assert "SPARK_EXPERT_DOCKER_INFERENCE" not in values
     assert not any(k.startswith("SPARK_") and k != "SPARK_COUNT" for k in values)
     assert name in QUALIFICATION
+    assert "docs/models/lfm3.md" in text and "calibrated W4A4" in text and "92.78%" in text
+    # Release builds export LFM3 from export-only recipes; no card is published yet.
+    release = json.loads((ROOT / "scripts/bench/release-smoke-v7.json").read_text())
+    exports = {entry["config"]: entry["family"] for entry in release["export_only_entries"]}
+    assert exports[f"examples/configs/{name}"] == "lfm3"
+    assert not any(entry["family"] == "lfm3" for entry in release["entries"])
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert "lfm3" not in json.dumps(matrix).lower()
 

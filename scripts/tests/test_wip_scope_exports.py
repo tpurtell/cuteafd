@@ -87,7 +87,7 @@ def test_release_all_scope_is_unchanged_by_wip_only_switches():
     assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'ON'
     assert derived['CUTEAFD_RELEASE_ERGO_AOT'] == 'OFF'
     assert 'ernie55f:exl3-k45-mul1' in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')
-    assert derived['CUTEAFD_RELEASE_LFM3_AOT'] == 'OFF'
+    assert derived['CUTEAFD_RELEASE_LFM3_AOT'] == 'ON'
     # The release builder keeps both always on.
     release = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
     assert '-DCUTEAFD_ENABLE_V41_EXPERT_AOT=ON \\' in release

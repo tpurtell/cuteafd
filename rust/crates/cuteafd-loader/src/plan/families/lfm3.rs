@@ -166,8 +166,7 @@ impl Family for Lfm3 {
         Some(TensorRole::layer(role, layer))
     }
     fn component_hint(&self, _: Component) -> Option<Hint> {
-        Some(Hint { what: "LFM3 native execution is in development (#199)".into(),
-            how: "Requires native RTX recurrent convolution, gated full/sliding attention and ModelOpt W4A4 FFN execution.".into() })
+        None
     }
 }
 

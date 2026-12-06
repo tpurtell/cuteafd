@@ -25,6 +25,16 @@
       "name": "ernie55-flash-export-max",
       "family": "ernie55_flash",
       "config": "examples/configs/ernie55-flash-exl3-k4-mc-max.config"
+    },
+    {
+      "name": "lfm3-1.7b-export-min",
+      "family": "lfm3",
+      "config": "examples/configs/lfm3-1.7b-nvfp4-min.config"
+    },
+    {
+      "name": "lfm3-1.7b-export-max",
+      "family": "lfm3",
+      "config": "examples/configs/lfm3-1.7b-nvfp4-max.config"
     }
   ],
   "entries": [
