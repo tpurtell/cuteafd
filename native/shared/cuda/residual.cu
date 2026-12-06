@@ -14,6 +14,17 @@ __global__ void residual_add_f32_kernel(const float* residual, const float* delt
   out[idx] = residual[idx] + delta[idx];
 }
 
+// Zero-waste twin: elements of rows at or above `*live_rows_ptr` are untouched.
+__global__ void residual_add_f32_live_kernel(const float* residual, const float* delta, float* out,
+                                             uint32_t rows, uint32_t width, const uint32_t* live_rows_ptr) {
+  const uint32_t live = min(rows, *live_rows_ptr);
+  const size_t count = size_t(live) * width;
+  for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < count;
+       idx += size_t(gridDim.x) * blockDim.x) {
+    out[idx] = residual[idx] + delta[idx];
+  }
+}
+
 __global__ void residual_add_bf16_kernel(const uint16_t* residual, const uint16_t* delta,
                                          uint16_t* out, size_t count) {
   const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1404,6 +1415,22 @@ extern "C" cuteafd_status_t cuteafd_cuda_residual_add_f32_async(const float* res
   const int threads = 256;
   const int blocks = static_cast<int>((count + threads - 1) / threads);
   residual_add_f32_kernel<<<blocks, threads, 0, stream>>>(residual, delta, out, count);
+  return status_from_cuda(cudaGetLastError());
+}
+
+extern "C" cuteafd_status_t cuteafd_cuda_residual_add_f32_live_async(
+    const float* residual, const float* delta, float* out, uint32_t rows, uint32_t width,
+    const uint32_t* live_rows_ptr, void* cuda_stream) {
+  const size_t count = size_t(rows) * width;
+  if (!live_rows_ptr) return cuteafd_cuda_residual_add_f32_async(residual, delta, out, count, cuda_stream);
+  if (count == 0 || residual == nullptr || delta == nullptr || out == nullptr ||
+      reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 != 0) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  const int threads = 256;
+  const int blocks = static_cast<int>((count + threads - 1) / threads);
+  residual_add_f32_live_kernel<<<blocks, threads, 0, reinterpret_cast<cudaStream_t>(cuda_stream)>>>(
+      residual, delta, out, rows, width, live_rows_ptr);
   return status_from_cuda(cudaGetLastError());
 }
 
