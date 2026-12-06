@@ -17,22 +17,9 @@ from __future__ import annotations
 from functools import partial
 
 from live_programs import LiveExportContext
+from live_programs._shared import compile_dense_mxfp8_live, compile_dense_mxfp8_quant_live
 
 LIVE_OPS = frozenset({"dense_mxfp8", "dense_mxfp8_quant"})
-
-
-def compile_dense_mxfp8_live(**params):
-    from live_programs._shared import _bootstrap_pinned_sparkinfer
-    _bootstrap_pinned_sparkinfer()
-    from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_aot
-    return compile_dense_mxfp8_aot(**params)
-
-
-def compile_dense_mxfp8_quant_live(**params):
-    from live_programs._shared import _bootstrap_pinned_sparkinfer
-    _bootstrap_pinned_sparkinfer()
-    from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_quant_aot
-    return compile_dense_mxfp8_quant_aot(**params)
 
 
 def minimax_live_twins(work) -> list:
