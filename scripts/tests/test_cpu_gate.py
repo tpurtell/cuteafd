@@ -627,9 +627,12 @@ def test_scratch_report_groups_by_test_and_stem(tmp_path):
 
 def _scratch_tree(root):
     for side in ('head', 'base'):
-        for name in gate.SCRATCH:
+        for name in (*gate.SCRATCH, *gate.PRIMARY_TARGETS,
+                     'target-cpu-gate-kache-deadbeef1234', 'target-cpu-gate-release-plain-cafebabe5678'):
             (root / side / name / 'deep').mkdir(parents=True)
             (root / side / name / 'deep/file').write_text('x')
+        for primary in gate.PRIMARY_TARGETS:
+            (root / side / f'.{primary}.lock').write_text('')
         (root / side / 'logs').mkdir()
         (root / side / 'logs/pytest.log').write_text('kept')
     (root / 'head/tmp/deep').chmod(0o500)  # tests leave read-only directories behind
@@ -656,10 +659,252 @@ def test_scratch_is_removed_on_every_exit_unless_kept(tmp_path, monkeypatch, kee
         assert gate.main() == 0
     for side in ('head', 'base'):
         assert (root / side / 'logs/pytest.log').read_text() == 'kept'
-        for name in gate.SCRATCH:
+        for name in (*gate.SCRATCH, 'target-cpu-gate-kache-deadbeef1234', 'target-cpu-gate-release-plain-cafebabe5678'):
             assert (root / side / name).exists() == keep
+        for primary in gate.PRIMARY_TARGETS:
+            assert (root / side / primary / 'deep/file').read_text() == 'x'
+            assert (root / side / f'.{primary}.lock').is_file()
     if keep:
         (root / 'head/tmp/deep').chmod(0o700)  # let pytest's basetemp cleanup remove it
+
+
+def test_primary_target_reused_and_preserved_across_sequential_runs(tmp_path, monkeypatch):
+    """Sequential retries on the same --task reuse deterministic primary targets and preserve artifacts."""
+    (tmp_path / 'logs').mkdir()
+    ok = 'test result: ok. 2 passed; 0 failed; 0 ignored\n'
+    bench_ok = ('medians: round 37.1 us, plan 9.7 us, shape 12.6 us, observe 14.8 us\n'
+                'test result: ok. 1 passed; 0 failed; 0 ignored\n')
+
+    for mode, extra_env in (('plain', {}), ('kache', {'CUTEAFD_KACHE_ACTIVE': '/bin/true'})):
+        seen_targets = []
+        outputs = [(0, BUILD_OK), (0, ok), (1, 'error[E0425]: boom\n'), (0, BUILD_OK), (0, ok)]
+
+        def run_logged(cmd, log_path, env, cwd, timeout):
+            code, text = outputs[len(seen_targets)]
+            target = Path(env['CARGO_TARGET_DIR'])
+            seen_targets.append(target)
+            marker = target / 'incremental-marker.rlib'
+            marker.write_text((marker.read_text() if marker.exists() else '') + '1')
+            Path(log_path).write_text(text)
+            return code, 1.0
+
+        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, e=extra_env: {**env, **e})
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+        monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+        monkeypatch.setattr(gate, 'run_logged', run_logged)
+        monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+        monkeypatch.setattr(gate, 'checked', lambda cmd, **k: '')
+
+        r1 = gate.cargo(ROOT, tmp_path, ARGS, {})
+        r2 = gate.cargo(ROOT, tmp_path, ARGS, {})
+        r3 = gate.cargo(ROOT, tmp_path, ARGS, {})
+        expected = tmp_path / f'target-cpu-gate-{mode}'
+        assert r1['status'] == 'pass' and r2['status'] == 'failed' and r3['status'] == 'pass'
+        assert seen_targets == [expected] * 5
+        assert r1['compiler_cache']['target'] == r3['compiler_cache']['target'] == str(expected)
+        assert (expected / 'incremental-marker.rlib').read_text() == '11111'
+        assert (tmp_path / f'.target-cpu-gate-{mode}.lock').is_file()
+
+        # Release benches also reuse their deterministic per-mode primary target.
+        bench_targets = []
+        bench_outputs = [(0, BUILD_OK), (0, bench_ok), (0, BUILD_OK), (0, bench_ok)]
+
+        def bench_run_logged(cmd, log_path, env, cwd, timeout):
+            code, text = bench_outputs[len(bench_targets)]
+            bench_targets.append(Path(env['CARGO_TARGET_DIR']))
+            Path(log_path).write_text(text)
+            return code, 1.0
+
+        monkeypatch.setattr(gate, 'run_logged', bench_run_logged)
+        b1 = gate.benches(ROOT, tmp_path, ARGS, {})
+        b2 = gate.benches(ROOT, tmp_path, ARGS, {})
+        expected_rel = tmp_path / f'target-cpu-gate-release-{mode}'
+        assert b1['status'] == 'pass' and b2['status'] == 'pass'
+        assert bench_targets == [expected_rel] * 4
+        assert expected_rel.is_dir()
+
+
+def test_kache_and_plain_targets_are_strictly_separated(tmp_path, monkeypatch):
+    """Holding the kache primary flock never blocks or mixes with a plain build on the same --task."""
+    import fcntl as _fcntl
+
+    (tmp_path / 'logs').mkdir()
+    ok = 'test result: ok. 1 passed; 0 failed; 0 ignored\n'
+    kache_primary = tmp_path / 'target-cpu-gate-kache'
+    kache_primary.mkdir()
+    (kache_primary / 'ro-kache-blob.rlib').write_text('kache')
+    (kache_primary / 'ro-kache-blob.rlib').chmod(0o444)
+
+    kache_lock = tmp_path / '.target-cpu-gate-kache.lock'
+    fd = os.open(kache_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        seen = []
+
+        def run_logged(cmd, log_path, env, cwd, timeout):
+            seen.append(Path(env['CARGO_TARGET_DIR']))
+            Path(log_path).write_text(BUILD_OK if len(seen) == 1 else ok)
+            return 0, 1.0
+
+        monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+        monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+        monkeypatch.setattr(gate, 'run_logged', run_logged)
+        monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+        monkeypatch.setattr(gate, 'checked', lambda cmd, **k: '')
+
+        result = gate.cargo(ROOT, tmp_path, ARGS, {})
+        assert result['status'] == 'pass'
+        assert seen == [tmp_path / 'target-cpu-gate-plain'] * 2
+        assert (tmp_path / 'target-cpu-gate-plain').is_dir()
+        assert (kache_primary / 'ro-kache-blob.rlib').read_text() == 'kache'
+        assert not (kache_primary / 'ro-kache-blob.rlib').is_symlink()
+        assert not list(kache_primary.glob('*.lock'))
+    finally:
+        (kache_primary / 'ro-kache-blob.rlib').chmod(0o644)
+        os.close(fd)
+
+
+def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp_path, monkeypatch, capsys):
+    """Contention on primary flock falls back to -{run_id}, cleans overflow on pass/error, and recovers on death."""
+    (tmp_path / 'logs').mkdir()
+    ok = 'test result: ok. 1 passed; 0 failed; 0 ignored\n'
+    primary = tmp_path / 'target-cpu-gate-kache'
+    primary.mkdir()
+    (primary / 'keep.rlib').write_text('primary')
+    lock_path = tmp_path / '.target-cpu-gate-kache.lock'
+    ready_path = tmp_path / 'holder-ready'
+
+    # Hold the primary flock in a real child subprocess so we verify cross-process flock + kernel release on SIGKILL.
+    holder = subprocess.Popen(
+        [sys.executable, '-c',
+         'import fcntl, os, pathlib, sys, time\n'
+         'fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
+         'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+         'pathlib.Path(sys.argv[2]).write_text("ready")\n'
+         'time.sleep(60)\n',
+         str(lock_path), str(ready_path)],
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready_path.exists():
+            assert time.monotonic() < deadline and holder.poll() is None
+            time.sleep(0.01)
+
+        monkeypatch.setattr(gate, 'compiler_cache_env',
+                            lambda source, root, env: {**env, 'CUTEAFD_KACHE_ACTIVE': '/bin/true'})
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+        monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
+        monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+        monkeypatch.setattr(gate, 'checked', lambda cmd, **k: '')
+
+        # 1. Clean pass under contention: uses overflow -{run_id}, deletes overflow + its lock on exit, keeps primary.
+        seen_pass = []
+
+        def run_pass(cmd, log_path, env, cwd, timeout):
+            target = Path(env['CARGO_TARGET_DIR'])
+            seen_pass.append(target)
+            (target / 'artifact.o').write_text('overflow')
+            Path(log_path).write_text(BUILD_OK if len(seen_pass) == 1 else ok)
+            return 0, 1.0
+
+        monkeypatch.setattr(gate, 'run_logged', run_pass)
+        r_pass = gate.cargo(ROOT, tmp_path, ARGS, {})
+        assert r_pass['status'] == 'pass'
+        overflow_pass = seen_pass[0]
+        assert overflow_pass.name.startswith('target-cpu-gate-kache-') and overflow_pass != primary
+        assert seen_pass == [overflow_pass, overflow_pass]
+        assert not overflow_pass.exists(), 'overflow target must be removed on clean exit'
+        assert not (tmp_path / f'.{overflow_pass.name}.lock').exists()
+        assert (primary / 'keep.rlib').read_text() == 'primary'
+        assert 'using overflow target' in capsys.readouterr().err
+
+        # 2. Exception/error exit under contention: STILL deletes overflow target and preserves primary.
+        seen_err = []
+
+        def run_boom(cmd, log_path, env, cwd, timeout):
+            target = Path(env['CARGO_TARGET_DIR'])
+            seen_err.append(target)
+            (target / 'partial.o').write_text('boom')
+            raise RuntimeError('simulated compile crash')
+
+        monkeypatch.setattr(gate, 'run_logged', run_boom)
+        with pytest.raises(RuntimeError, match='simulated compile crash'):
+            gate.cargo(ROOT, tmp_path, ARGS, {})
+        overflow_err = seen_err[0]
+        assert overflow_err.name.startswith('target-cpu-gate-kache-') and overflow_err != primary
+        assert not overflow_err.exists(), 'overflow target must be removed on error exit'
+        assert not (tmp_path / f'.{overflow_err.name}.lock').exists()
+        assert (primary / 'keep.rlib').read_text() == 'primary'
+
+        # 3. With keep=True under contention: overflow target is kept for inspection.
+        seen_keep = []
+
+        def run_keep(cmd, log_path, env, cwd, timeout):
+            target = Path(env['CARGO_TARGET_DIR'])
+            seen_keep.append(target)
+            (target / 'inspect.o').write_text('kept')
+            Path(log_path).write_text(BUILD_OK if len(seen_keep) == 1 else ok)
+            return 0, 1.0
+
+        monkeypatch.setattr(gate, 'run_logged', run_keep)
+        assert gate.cargo(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), keep=True), {})['status'] == 'pass'
+        assert (seen_keep[0] / 'inspect.o').read_text() == 'kept'
+        assert not (tmp_path / f'.{seen_keep[0].name}.lock').exists()
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # 4. After SIGKILL of the lock holder, OS kernel releases flock immediately: next run re-acquires primary.
+    seen_after = []
+
+    def run_after(cmd, log_path, env, cwd, timeout):
+        seen_after.append(Path(env['CARGO_TARGET_DIR']))
+        Path(log_path).write_text(BUILD_OK if len(seen_after) == 1 else ok)
+        return 0, 1.0
+
+    monkeypatch.setattr(gate, 'run_logged', run_after)
+    assert gate.cargo(ROOT, tmp_path, ARGS, {})['status'] == 'pass'
+    assert seen_after == [primary, primary]
+
+
+def test_clean_scratch_skips_live_overflow_and_reclaims_dead_overflow(tmp_path):
+    """clean_scratch removes tmp/ and dead overflows, skips live locked overflows, and preserves all primaries."""
+    import fcntl as _fcntl
+
+    root = tmp_path / 'task'
+    head = root / 'head'
+    (head / 'tmp/pytest').mkdir(parents=True)
+    for primary in gate.PRIMARY_TARGETS:
+        (head / primary / 'deps').mkdir(parents=True)
+        (head / primary / 'deps/a.rlib').write_text('keep')
+
+    live_overflow = head / 'target-cpu-gate-kache-live11112222'
+    dead_overflow = head / 'target-cpu-gate-kache-dead33334444'
+    legacy_overflow = head / 'target-cpu-gate-plain-old55556666'
+    for d in (live_overflow, dead_overflow, legacy_overflow):
+        (d / 'debug').mkdir(parents=True)
+        (d / 'debug/x').write_text('x')
+
+    dead_lock = head / f'.{dead_overflow.name}.lock'
+    dead_lock.write_text('')  # unlocked -> dead/orphaned
+    live_lock = head / f'.{live_overflow.name}.lock'
+    fd = os.open(live_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        removed = gate.clean_scratch(root)
+        assert str(head / 'tmp') in removed
+        assert str(dead_overflow) in removed
+        assert str(legacy_overflow) in removed
+        assert str(live_overflow) not in removed
+        assert not (head / 'tmp').exists()
+        assert not dead_overflow.exists() and not dead_lock.exists()
+        assert not legacy_overflow.exists()
+        assert (live_overflow / 'debug/x').read_text() == 'x'
+        for primary in gate.PRIMARY_TARGETS:
+            assert (head / primary / 'deps/a.rlib').read_text() == 'keep'
+    finally:
+        os.close(fd)
 
 
 def test_interrupt_stops_running_suites(tmp_path):

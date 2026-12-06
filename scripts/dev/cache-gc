@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Delete idle build scratch under the cache root (peerswarm.state/caches; run daily).
 
-  scripts/dev/cache-gc [--days 7] [--dry-run] [--root DIR] [--no-docker-prune]
+  scripts/dev/cache-gc [--days 1] [--dry-run] [--root DIR] [--no-docker-prune]
   scripts/dev/cache-gc --check-pins [--root DIR]
 
 Candidates, each judged by the newest mtime of anything inside it (the entry
@@ -9,7 +9,7 @@ itself, every file and directory, symlinks not followed):
 
 - every entry of builds/ except the shared stores PROTECTED_BUILDS;
 - cpu-gate leftovers inside a still-active task: builds/*/{head,base}/
-  {tmp,target-cpu-gate,target-cpu-gate-release};
+  {tmp,target-cpu-gate,target-cpu-gate-*};
 - staged WIP run layouts in wip-run/ (a directory holding bin/, lib/ or
   share/, or a *.tmp staging directory), then empty wip-run directories.
 
@@ -108,7 +108,17 @@ import sys
 import time
 
 PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
-CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-release')
+CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
+CPU_GATE_SCRATCH_KNOWN = (
+    'tmp',
+    'target-cpu-gate',
+    'target-cpu-gate-release',
+    'target-cpu-gate-kache',
+    'target-cpu-gate-plain',
+    'target-cpu-gate-release-kache',
+    'target-cpu-gate-release-plain',
+)
+DEFAULT_DAYS = 1.0
 LAYOUT_CHILDREN = ('bin', 'lib', 'share')
 PINS_FILE = 'evidence-pins.json'
 PIN_TOP_DIRS = frozenset({'builds', 'wip-run'})
@@ -728,6 +738,13 @@ def _containment_error(path: Path, root: Path) -> str:
     return ''
 
 
+def _is_cpu_gate_scratch(name: str) -> bool:
+    return any(
+        name.startswith(pattern[:-1]) if pattern.endswith('*') else name == pattern
+        for pattern in CPU_GATE_SCRATCH
+    )
+
+
 def candidates(root):
     root = Path(root)
     real_root = Path(os.path.realpath(root))
@@ -762,8 +779,12 @@ def candidates(root):
                     continue
                 if not stat.S_ISDIR(side_mode):
                     continue
-                for name in CPU_GATE_SCRATCH:
-                    path = side_dir / name
+                try:
+                    side_entries = [p for p in sorted(side_dir.iterdir()) if _is_cpu_gate_scratch(p.name)]
+                except OSError:
+                    # Search-only (e.g. 0300) head/base dirs cannot be listed, but known names can still be lstat'd.
+                    side_entries = [side_dir / name for name in CPU_GATE_SCRATCH_KNOWN]
+                for path in side_entries:
                     path_mode = _lstat_mode(path)
                     if path_mode is None:
                         continue
@@ -1376,7 +1397,7 @@ def check_pins(root, *, now_utc=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--days', type=float, default=7.0, help='minimum idle age (default 7)')
+    parser.add_argument('--days', type=float, default=DEFAULT_DAYS, help='minimum idle age (default 1 = 24h)')
     parser.add_argument('--dry-run', action='store_true', help='print what would be deleted and its allocated size')
     parser.add_argument('--check-pins', action='store_true',
                         help='validate ROOT/evidence-pins.json read-only, print pin status, and exit without deleting')

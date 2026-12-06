@@ -73,7 +73,7 @@ def cache(tmp_path):
     return root
 
 
-def chosen(root, env=None, days=7):
+def chosen(root, env=None, days=gc.DEFAULT_DAYS):
     selected, kept = gc.plan(root, days, NOW, env or gc.Environment())
     return {str(c.path.relative_to(root)) for c in selected}, {str(c.path.relative_to(root)): c.reason for c in kept}
 
@@ -1702,3 +1702,82 @@ def test_collect_root_replaced_mid_run_aborts_fail_closed(tmp_path, monkeypatch,
     assert (moved_root / 'builds/bbb_pinned/blob').is_file()
     assert (moved_root / 'builds/ccc_after_swap/blob').is_file()
     assert fds_after == fds_before
+
+
+def test_default_days_is_one_day_24h(tmp_path):
+    """cache-gc defaults to 1.0 day (24h retention): deletes >24h idle dirs and keeps <24h dirs."""
+    assert gc.DEFAULT_DAYS == 1.0
+    help_run = subprocess.run([sys.executable, str(SCRIPT), '--help'], capture_output=True, text=True, timeout=30)
+    assert help_run.returncode == 0
+    assert 'default 1' in help_run.stdout
+
+    root = tmp_path / 'cache'
+    old_36h = NOW - 1.5 * 86400
+    fresh_12h = NOW - 0.5 * 86400
+    make(root / 'builds/idle-36h/target/a.rlib', age=old_36h)
+    backdate(root / 'builds/idle-36h', age=old_36h)
+    make(root / 'builds/recent-12h/target/b.rlib', age=fresh_12h)
+    backdate(root / 'builds/recent-12h', age=fresh_12h)
+
+    result = run_script(root, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert not (root / 'builds/idle-36h').exists()
+    assert (root / 'builds/recent-12h/target/b.rlib').is_file()
+    log_lines = (root / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1 and 'days=1 ' in log_lines[0] and 'deleted 1/1' in log_lines[0]
+
+
+def test_cpu_gate_scratch_globs_mode_and_overflow_targets_and_skips_symlinks(tmp_path):
+    """cache-gc globs target-cpu-gate-* (kache, plain, release, overflow) plus tmp & legacy target-cpu-gate."""
+    root = tmp_path / 'cache'
+    outside = tmp_path / 'outside'
+    make(outside / 'precious')
+    backdate(outside)
+
+    old_36h = NOW - 1.5 * 86400
+    fresh_12h = NOW - 0.5 * 86400
+    make(root / 'builds/active/STATUS.md', age=NOW)
+    make(root / 'builds/active/head/logs/pytest.log', age=old_36h)
+    backdate(root / 'builds/active/head/logs', age=old_36h)
+    make(root / 'builds/active/head/.target-cpu-gate-kache.lock', age=old_36h, size=0)
+
+    expected_pruned = (
+        'builds/active/head/tmp',
+        'builds/active/head/target-cpu-gate',
+        'builds/active/head/target-cpu-gate-kache',
+        'builds/active/head/target-cpu-gate-plain',
+        'builds/active/head/target-cpu-gate-kache-deadbeef1234',
+        'builds/active/head/target-cpu-gate-release-kache',
+        'builds/active/base/target-cpu-gate-plain',
+        'builds/active/base/target-cpu-gate-release-plain-cafebabe5678',
+    )
+    for rel in expected_pruned:
+        make(root / rel / 'debug/a.rlib', age=old_36h)
+        backdate(root / rel, age=old_36h)
+
+    # Fresh (<24h) target-cpu-gate-kache variant and non-matching dir name must stay.
+    make(root / 'builds/active/base/target-cpu-gate-kache/debug/fresh.rlib', age=fresh_12h)
+    backdate(root / 'builds/active/base/target-cpu-gate-kache', age=fresh_12h)
+    make(root / 'builds/active/head/target-cpu-gate2/debug/other.rlib', age=old_36h)
+    backdate(root / 'builds/active/head/target-cpu-gate2', age=old_36h)
+
+    # Symlink matching target-cpu-gate-* must be skipped without touching outside target.
+    sym = root / 'builds/active/head/target-cpu-gate-kache-sym'
+    sym.symlink_to(outside)
+    touch(sym, old_36h)
+
+    selected, kept = chosen(root)
+    assert selected == set(expected_pruned)
+    assert kept == {}
+
+    result = run_script(root, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert 'skipping symlink directory' in result.stderr
+    for rel in expected_pruned:
+        assert not (root / rel).exists(), f'expected pruned: {rel}'
+    assert (root / 'builds/active/STATUS.md').is_file()
+    assert (root / 'builds/active/head/logs/pytest.log').is_file()
+    assert (root / 'builds/active/head/.target-cpu-gate-kache.lock').is_file()
+    assert (root / 'builds/active/base/target-cpu-gate-kache/debug/fresh.rlib').is_file()
+    assert (root / 'builds/active/head/target-cpu-gate2/debug/other.rlib').is_file()
+    assert sym.is_symlink() and (outside / 'precious').is_file()

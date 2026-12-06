@@ -47,6 +47,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# Preserve file:line Rust backtraces while cutting dev/test DWARF debuginfo (~74%) and target dir size (~63%: 25.6 -> 9.4 GiB).
+[profile.dev]
+debug = "line-tables-only"
+
 # Full-plan tests spend most of their time in dependency JSON/map code.
 [profile.test.package."*"]
 opt-level = 2
