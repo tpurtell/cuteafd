@@ -1,6 +1,7 @@
 #include "cuteafd_native.h"
 #include "../shared/src/rdma_endpoint_destroy.h"
 #include "../shared/src/rdma_landing_slots.h"
+#include "../shared/src/rdma_pci_topology.h"
 
 #include <cassert>
 #include <cstring>
@@ -231,6 +232,35 @@ void test_rdma_landing_slots_rotate_independently_of_header_ring() {
   }
 }
 
+void test_rdma_pci_topology() {
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0") ==
+         "pci0000:00");
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/pci0000:10/0000:10:01.1/0000:11:00.0") ==
+         "pci0000:10");
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/platform/soc/pci0009:00/0009:01:00.0") ==
+         "pci0009:00");
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/pci00000000:E0/0000:e1:00.0") == "pci0000:e0");
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/virtual/infiniband/rxe0").empty());
+  assert(cuteafd::extract_pci_root_bus("/sys/devices/pci_bad/0000:00:01.0").empty());
+  assert(cuteafd::extract_pci_root_bus("").empty());
+
+  assert(cuteafd::normalize_pci_bus_id("0000:E1:00.0") == "0000:e1:00.0");
+  assert(cuteafd::normalize_pci_bus_id("00000000:11:00.0") == "0000:11:00.0");
+  assert(cuteafd::normalize_pci_bus_id("0009:01:00.7") == "0009:01:00.7");
+  assert(cuteafd::normalize_pci_bus_id("11:00.0").empty());
+  assert(cuteafd::normalize_pci_bus_id("../0000:11:00.0").empty());
+  assert(cuteafd::normalize_pci_bus_id("0000:11:00.8").empty());
+
+  assert(cuteafd::same_pci_root_complex("pci0000:00", "pci0000:00"));
+  assert(!cuteafd::same_pci_root_complex("pci0000:00", "pci0000:10"));
+  assert(!cuteafd::same_pci_root_complex("", "pci0000:10"));
+  assert(!cuteafd::same_pci_root_complex("pci0000:00", ""));
+  assert(!cuteafd::same_pci_root_complex("", ""));
+
+  assert(cuteafd_rdma_gpu_landing_probe("mlx5_0", 1, 0, 4096, 1, nullptr) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
+}
+
 void test_rdma_abi() {
   unsigned char endpoint_byte = 0;
   assert(cuteafd_rdma_rc_endpoint_post_recv_at(nullptr, 0, 1, 1) ==
@@ -337,6 +367,7 @@ int main() {
   test_nccl_abi();
   test_rdma_destroy_failure_retains_registrations();
   test_rdma_landing_slots_rotate_independently_of_header_ring();
+  test_rdma_pci_topology();
   test_rdma_abi();
   std::cout << "cuteafd_native_selftest passed\n";
   return 0;

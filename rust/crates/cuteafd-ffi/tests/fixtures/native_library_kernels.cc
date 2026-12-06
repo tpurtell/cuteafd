@@ -4,9 +4,15 @@
 
 #include "../../../../../native/shared/cuda/fp8_load_quant.h"
 #include "../../../../../native/families/deepseek_v41/include/cuteafd_v41_live_rows.h"
+#include "../../../../../native/shared/include/cuteafd_rdma_gpu_landing_probe.h"
+#include "../../../../../native/shared/src/rdma_pci_topology.h"
 
 #include <cmath>
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <mutex>
+#include <string>
 
 // Mirror fp8_gemv.cu's per-row scales and 16x32 A-fragment packing.
 // Allocation-only and lifetime tests retain the C fixture's no-math mode.
@@ -306,4 +312,139 @@ extern "C" int fixture_packed_head_pack(const void* source, void* const* planes,
 // The host check every V4.1 *_live wrapper runs, against one written range.
 extern "C" int fixture_v41_live_ptr_ok(const uint32_t* live, const void* written, uint64_t bytes) {
   return cuteafd_v41_live_ptr_ok(live, {{written, bytes}}) ? 1 : 0;
+}
+
+extern "C" int cuteafd_cuda_get_device(int* device);
+
+namespace {
+struct FixtureGpuLandingEntry {
+  bool configured = false;
+  cuteafd_rdma_gpu_landing_probe_t probe = {};
+  int return_status = 0;
+};
+
+std::mutex g_fixture_gpu_landing_mutex;
+FixtureGpuLandingEntry g_fixture_gpu_landing[8];
+size_t g_fixture_gpu_landing_calls = 0;
+
+void fixture_copy_cstr(char* dst, size_t dst_len, const char* src) {
+  if (dst == nullptr || dst_len == 0) return;
+  if (src == nullptr) {
+    dst[0] = '\0';
+    return;
+  }
+  const size_t n = std::min(dst_len - 1, std::strlen(src));
+  std::memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+}  // namespace
+
+extern "C" void fixture_configure_gpu_landing_probe(
+    int cuda_device, const cuteafd_rdma_gpu_landing_probe_t* probe, int return_status) {
+  std::lock_guard<std::mutex> lock(g_fixture_gpu_landing_mutex);
+  if (cuda_device < 0 || cuda_device >= 8) return;
+  if (probe == nullptr) {
+    g_fixture_gpu_landing[cuda_device] = {};
+    return;
+  }
+  g_fixture_gpu_landing[cuda_device].configured = true;
+  g_fixture_gpu_landing[cuda_device].probe = *probe;
+  g_fixture_gpu_landing[cuda_device].return_status = return_status;
+}
+
+extern "C" size_t fixture_gpu_landing_probe_calls(void) {
+  std::lock_guard<std::mutex> lock(g_fixture_gpu_landing_mutex);
+  return g_fixture_gpu_landing_calls;
+}
+
+extern "C" int cuteafd_rdma_gpu_landing_probe(const char* device_name, uint32_t port_num,
+                                              uint32_t gid_index, size_t bytes,
+                                              uint32_t iterations,
+                                              cuteafd_rdma_gpu_landing_probe_t* out) {
+  (void)port_num;
+  (void)gid_index;
+  (void)bytes;
+  (void)iterations;
+  if (out == nullptr) return 1;
+  std::memset(out, 0, sizeof(*out));
+  out->cuda_device = -1;
+  out->writes_ordering = -1;
+  int cuda_device = 0;
+  if (cuteafd_cuda_get_device(&cuda_device) != 0) {
+    fixture_copy_cstr(out->status, sizeof(out->status), "fixture CUDA unavailable");
+    return 3;
+  }
+  std::lock_guard<std::mutex> lock(g_fixture_gpu_landing_mutex);
+  ++g_fixture_gpu_landing_calls;
+  if (cuda_device >= 0 && cuda_device < 8 && g_fixture_gpu_landing[cuda_device].configured) {
+    *out = g_fixture_gpu_landing[cuda_device].probe;
+    if (out->cuda_device < 0) out->cuda_device = cuda_device;
+    if (out->device_name[0] == '\0' && device_name != nullptr) {
+      fixture_copy_cstr(out->device_name, sizeof(out->device_name), device_name);
+    }
+    return g_fixture_gpu_landing[cuda_device].return_status;
+  }
+  out->cuda_device = cuda_device;
+  out->dma_buf_supported = 1;
+  out->gpudirect_rdma_supported = 1;
+  out->writes_ordering = 100;
+  out->registered = 1;
+  out->gpu_gbps = 19.6;
+  out->host_gbps = 52.4;
+  fixture_copy_cstr(out->device_name, sizeof(out->device_name),
+                    device_name != nullptr ? device_name : "");
+  fixture_copy_cstr(out->status, sizeof(out->status), "fixture dma-buf landing verified");
+  out->can_flush_remote_writes = 0;
+  out->flush_writes_options = 0;
+  out->same_root_complex = 0;
+  fixture_copy_cstr(out->rdma_root_bus, sizeof(out->rdma_root_bus), "pci0000:00");
+  fixture_copy_cstr(out->gpu_root_bus, sizeof(out->gpu_root_bus), "pci0000:10");
+  return 0;
+}
+
+extern "C" void fixture_gpu_landing_probe_layout(size_t* size_out, size_t offsets_out[14]) {
+  if (size_out != nullptr) *size_out = sizeof(cuteafd_rdma_gpu_landing_probe_t);
+  if (offsets_out == nullptr) return;
+  offsets_out[0] = offsetof(cuteafd_rdma_gpu_landing_probe_t, cuda_device);
+  offsets_out[1] = offsetof(cuteafd_rdma_gpu_landing_probe_t, dma_buf_supported);
+  offsets_out[2] = offsetof(cuteafd_rdma_gpu_landing_probe_t, gpudirect_rdma_supported);
+  offsets_out[3] = offsetof(cuteafd_rdma_gpu_landing_probe_t, writes_ordering);
+  offsets_out[4] = offsetof(cuteafd_rdma_gpu_landing_probe_t, registered);
+  offsets_out[5] = offsetof(cuteafd_rdma_gpu_landing_probe_t, gpu_gbps);
+  offsets_out[6] = offsetof(cuteafd_rdma_gpu_landing_probe_t, host_gbps);
+  offsets_out[7] = offsetof(cuteafd_rdma_gpu_landing_probe_t, device_name);
+  offsets_out[8] = offsetof(cuteafd_rdma_gpu_landing_probe_t, status);
+  offsets_out[9] = offsetof(cuteafd_rdma_gpu_landing_probe_t, can_flush_remote_writes);
+  offsets_out[10] = offsetof(cuteafd_rdma_gpu_landing_probe_t, flush_writes_options);
+  offsets_out[11] = offsetof(cuteafd_rdma_gpu_landing_probe_t, same_root_complex);
+  offsets_out[12] = offsetof(cuteafd_rdma_gpu_landing_probe_t, rdma_root_bus);
+  offsets_out[13] = offsetof(cuteafd_rdma_gpu_landing_probe_t, gpu_root_bus);
+}
+
+extern "C" void fixture_extract_pci_root_bus(const char* sysfs_realpath, char* out,
+                                             size_t out_len) {
+  const std::string bus =
+      cuteafd::extract_pci_root_bus(sysfs_realpath != nullptr ? sysfs_realpath : "");
+  fixture_copy_cstr(out, out_len, bus.c_str());
+}
+
+extern "C" void fixture_normalize_pci_bus_id(const char* raw_bdf, char* out, size_t out_len) {
+  const std::string bdf = cuteafd::normalize_pci_bus_id(raw_bdf != nullptr ? raw_bdf : "");
+  fixture_copy_cstr(out, out_len, bdf.c_str());
+}
+
+extern "C" int fixture_resolve_rdma_gpu_root_topology(const char* sysfs_root,
+                                                      const char* rdma_device,
+                                                      const char* gpu_pci_bus_id,
+                                                      char* rdma_root_bus_out,
+                                                      size_t rdma_root_bus_len,
+                                                      char* gpu_root_bus_out,
+                                                      size_t gpu_root_bus_len) {
+  const cuteafd::PciRootTopology topology = cuteafd::resolve_rdma_gpu_root_topology(
+      rdma_device != nullptr ? rdma_device : "",
+      gpu_pci_bus_id != nullptr ? gpu_pci_bus_id : "",
+      sysfs_root != nullptr ? sysfs_root : "");
+  fixture_copy_cstr(rdma_root_bus_out, rdma_root_bus_len, topology.rdma_root_bus.c_str());
+  fixture_copy_cstr(gpu_root_bus_out, gpu_root_bus_len, topology.gpu_root_bus.c_str());
+  return topology.same_root_complex ? 1 : 0;
 }

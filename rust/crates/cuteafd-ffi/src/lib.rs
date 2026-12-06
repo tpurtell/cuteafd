@@ -1180,6 +1180,11 @@ pub struct CuteafdRdmaGpuLandingProbe {
     pub host_gbps: f64,
     pub device_name: [c_char; 64],
     pub status: [c_char; 256],
+    pub can_flush_remote_writes: i32,
+    pub flush_writes_options: i32,
+    pub same_root_complex: i32,
+    pub rdma_root_bus: [c_char; 32],
+    pub gpu_root_bus: [c_char; 32],
 }
 
 impl Default for CuteafdRdmaGpuLandingProbe {
@@ -1194,6 +1199,11 @@ impl Default for CuteafdRdmaGpuLandingProbe {
             host_gbps: 0.0,
             device_name: [0; 64],
             status: [0; 256],
+            can_flush_remote_writes: 0,
+            flush_writes_options: 0,
+            same_root_complex: 0,
+            rdma_root_bus: [0; 32],
+            gpu_root_bus: [0; 32],
         }
     }
 }
@@ -8917,6 +8927,180 @@ mod tests {
         library.free_device_buffer(&mut out_total)?;
         library.free_device_buffer(&mut out_nucleus)?;
         result
+    }
+
+    #[test]
+    fn rdma_gpu_landing_probe_abi_layout_matches_c_header() -> Result<()> {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (c_size, c_offsets) = fixture.gpu_landing_probe_layout(&library)?;
+        assert_eq!(std::mem::size_of::<CuteafdRdmaGpuLandingProbe>(), c_size);
+        let rust_offsets = [
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, cuda_device),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, dma_buf_supported),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, gpudirect_rdma_supported),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, writes_ordering),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, registered),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, gpu_gbps),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, host_gbps),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, device_name),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, status),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, can_flush_remote_writes),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, flush_writes_options),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, same_root_complex),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, rdma_root_bus),
+            std::mem::offset_of!(CuteafdRdmaGpuLandingProbe, gpu_root_bus),
+        ];
+        assert_eq!(rust_offsets, c_offsets);
+        Ok(())
+    }
+
+    #[test]
+    fn rdma_gpu_landing_probe_fixture_propagates_ordering_and_topology_fields() -> Result<()> {
+        fn copy_fixed<const N: usize>(value: &str) -> [c_char; N] {
+            let mut out = [0 as c_char; N];
+            for (dst, &src) in out.iter_mut().zip(value.as_bytes()).take(N - 1) {
+                *dst = src as c_char;
+            }
+            out
+        }
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+
+        let mut cross_rc = CuteafdRdmaGpuLandingProbe {
+            cuda_device: 0,
+            dma_buf_supported: 1,
+            gpudirect_rdma_supported: 1,
+            writes_ordering: 100,
+            registered: 1,
+            gpu_gbps: 19.65,
+            host_gbps: 52.4,
+            device_name: copy_fixed("mlx5_0"),
+            status: copy_fixed("dma-buf landing verified"),
+            can_flush_remote_writes: 0,
+            flush_writes_options: 0,
+            same_root_complex: 0,
+            rdma_root_bus: copy_fixed("pci0000:00"),
+            gpu_root_bus: copy_fixed("pci0000:10"),
+        };
+        fixture.configure_gpu_landing_probe(&library, 0, Some(&cross_rc), CUTEAFD_STATUS_OK)?;
+        cross_rc.cuda_device = 1;
+        cross_rc.writes_ordering = 200;
+        cross_rc.can_flush_remote_writes = 1;
+        cross_rc.flush_writes_options = 3;
+        cross_rc.same_root_complex = 1;
+        cross_rc.gpu_root_bus = copy_fixed("pci0000:00");
+        cross_rc.gpu_gbps = 25.2;
+        fixture.configure_gpu_landing_probe(&library, 1, Some(&cross_rc), CUTEAFD_STATUS_OK)?;
+
+        library.cuda_set_device(0)?;
+        let (p0, err0) = library.rdma_gpu_landing_probe("mlx5_0", 1, 3, 64 << 20, 8)?;
+        assert!(err0.is_none());
+        assert_eq!(p0.cuda_device, 0);
+        assert_eq!(p0.writes_ordering, 100);
+        assert_eq!(p0.can_flush_remote_writes, 0);
+        assert_eq!(p0.flush_writes_options, 0);
+        assert_eq!(p0.same_root_complex, 0);
+        assert_eq!(c_char_array_to_string(&p0.rdma_root_bus), "pci0000:00");
+        assert_eq!(c_char_array_to_string(&p0.gpu_root_bus), "pci0000:10");
+
+        library.cuda_set_device(1)?;
+        let (p1, err1) = library.rdma_gpu_landing_probe("mlx5_0", 1, 3, 64 << 20, 8)?;
+        assert!(err1.is_none());
+        assert_eq!(p1.cuda_device, 1);
+        assert_eq!(p1.writes_ordering, 200);
+        assert_eq!(p1.can_flush_remote_writes, 1);
+        assert_eq!(p1.flush_writes_options, 3);
+        assert_eq!(p1.same_root_complex, 1);
+        assert_eq!(c_char_array_to_string(&p1.rdma_root_bus), "pci0000:00");
+        assert_eq!(c_char_array_to_string(&p1.gpu_root_bus), "pci0000:00");
+        assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rdma_pci_topology_sysfs_parsing_and_same_root_complex() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+
+        // Direct string parsing cases.
+        for (path, expected) in [
+            ("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0", "pci0000:00"),
+            ("/sys/devices/pci0000:10/0000:10:01.1/0000:11:00.0", "pci0000:10"),
+            ("/sys/devices/pci0000:e0/0000:e0:01.1/0000:e1:00.0", "pci0000:e0"),
+            ("/sys/devices/platform/soc/pci0009:00/0009:00:00.0/0009:01:00.0", "pci0009:00"),
+            ("/sys/devices/pci00000000:E0/0000:e1:00.0", "pci0000:e0"),
+            ("/sys/devices/pci0000:00", "pci0000:00"),
+            ("/sys/devices/virtual/infiniband/rxe0", ""),
+            ("/sys/devices/pci_bad/0000:00:01.0", ""),
+            ("/sys/devices/pci0000:0/0000:00:01.0", ""),
+            ("", ""),
+        ] {
+            assert_eq!(fixture.extract_pci_root_bus(&library, path)?, expected, "path={path}");
+        }
+
+        for (raw, expected) in [
+            ("0000:E1:00.0", "0000:e1:00.0"),
+            ("00000000:11:00.0", "0000:11:00.0"),
+            (" 0009:01:00.7\n", "0009:01:00.7"),
+            ("11:00.0", ""),
+            ("../0000:11:00.0", ""),
+            ("0000:11:00.8", ""),
+            ("", ""),
+        ] {
+            assert_eq!(fixture.normalize_pci_bus_id(&library, raw)?, expected, "raw={raw}");
+        }
+
+        // End-to-end read-only sysfs symlink resolution (same RC, cross RC, indeterminate -> false).
+        let sysfs = tempfile::tempdir()?;
+        let root = sysfs.path();
+        let nic_real = root.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0");
+        let gpu_same_real = root.join("devices/pci0000:00/0000:00:02.1/0000:02:00.0");
+        let gpu_cross_real = root.join("devices/pci0000:10/0000:10:01.1/0000:11:00.0");
+        let virt_real = root.join("devices/virtual/infiniband/rxe0");
+        for dir in [&nic_real, &gpu_same_real, &gpu_cross_real, &virt_real] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::create_dir_all(root.join("class/infiniband/mlx5_0"))?;
+        std::fs::create_dir_all(root.join("class/infiniband/rxe0"))?;
+        std::fs::create_dir_all(root.join("bus/pci/devices"))?;
+        symlink(&nic_real, root.join("class/infiniband/mlx5_0/device"))?;
+        symlink(&virt_real, root.join("class/infiniband/rxe0/device"))?;
+        symlink(&gpu_same_real, root.join("bus/pci/devices/0000:02:00.0"))?;
+        symlink(&gpu_cross_real, root.join("bus/pci/devices/0000:11:00.0"))?;
+
+        // Same root complex (also exercises 8-digit uppercase BDF normalization).
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "mlx5_0", "00000000:02:00.0")?,
+            (true, "pci0000:00".to_string(), "pci0000:00".to_string())
+        );
+        // Cross root complex.
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "mlx5_0", "0000:11:00.0")?,
+            (false, "pci0000:00".to_string(), "pci0000:10".to_string())
+        );
+        // Missing GPU sysfs entry -> fail-closed false.
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "mlx5_0", "0000:e1:00.0")?,
+            (false, "pci0000:00".to_string(), String::new())
+        );
+        // Missing RDMA sysfs entry -> fail-closed false.
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "mlx5_missing", "0000:02:00.0")?,
+            (false, String::new(), "pci0000:00".to_string())
+        );
+        // Virtual/non-PCI RDMA + missing GPU (both empty) -> fail-closed false.
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "rxe0", "0000:e1:00.0")?,
+            (false, String::new(), String::new())
+        );
+        // Traversal attempt in RDMA device name -> fail-closed false.
+        assert_eq!(
+            fixture.resolve_rdma_gpu_root_topology(&library, root, "../mlx5_0", "0000:02:00.0")?,
+            (false, String::new(), "pci0000:00".to_string())
+        );
+        Ok(())
     }
 }
 

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "cuteafd_experts.h"
+#include "cuteafd_rdma_gpu_landing_probe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -259,20 +260,6 @@ typedef struct cuteafd_rdma_rc_endpoint_buffer_view_t {
   int device_id;
   uint64_t host_flags;
 } cuteafd_rdma_rc_endpoint_buffer_view_t;
-
-// Whether routed results can land in device memory over dma-buf, and a
-// loopback SEND measurement of landing in device vs pinned host memory.
-typedef struct cuteafd_rdma_gpu_landing_probe_t {
-  int cuda_device;
-  int dma_buf_supported;
-  int gpudirect_rdma_supported;
-  int writes_ordering;
-  int registered;
-  double gpu_gbps;
-  double host_gbps;
-  char device_name[64];
-  char status[256];
-} cuteafd_rdma_gpu_landing_probe_t;
 
 typedef struct cuteafd_rdma_rc_completion_stats_t {
   uint32_t expected_send_completions;

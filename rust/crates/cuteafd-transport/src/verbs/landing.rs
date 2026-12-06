@@ -182,6 +182,17 @@ pub struct GpuLandingProbe {
     /// `CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING`; 100 (owner) or
     /// more lets kernels launched after a completion read the landed bytes.
     pub writes_ordering: i32,
+    /// `CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES`.
+    pub can_flush_remote_writes: bool,
+    /// `CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS` bitmask.
+    pub flush_writes_options: i32,
+    /// True only when both RDMA and CUDA sysfs PCIe root-complex bus prefixes
+    /// resolve and match; false (fail-closed) when cross-RC or indeterminate.
+    pub same_root_complex: bool,
+    /// Resolved sysfs PCIe root-complex bus prefix (`pciDDDD:BB`) for the RDMA device.
+    pub rdma_root_bus: String,
+    /// Resolved sysfs PCIe root-complex bus prefix (`pciDDDD:BB`) for the CUDA device.
+    pub gpu_root_bus: String,
     pub registered: bool,
     /// Loopback SEND rate landing in device memory, GB/s.
     pub gpu_gbps: f64,
@@ -205,12 +216,22 @@ impl GpuLandingProbe {
 pub fn gpu_landing_probe(library: &NativeLibrary, rdma: &crate::fabric::RdmaSelection, bytes: usize,
     iterations: u32) -> Result<GpuLandingProbe> {
     let (probe, error) = library.rdma_gpu_landing_probe(&rdma.device, rdma.port, rdma.gid_index, bytes, iterations)?;
+    let rdma_root_bus = c_char_array_to_string(&probe.rdma_root_bus);
+    let gpu_root_bus = c_char_array_to_string(&probe.gpu_root_bus);
+    let same_root_complex = probe.same_root_complex != 0
+        && !rdma_root_bus.is_empty()
+        && rdma_root_bus == gpu_root_bus;
     Ok(GpuLandingProbe {
         rdma_device: c_char_array_to_string(&probe.device_name),
         cuda_device: probe.cuda_device,
         dma_buf: probe.dma_buf_supported != 0,
         gpudirect_rdma: probe.gpudirect_rdma_supported != 0,
         writes_ordering: probe.writes_ordering,
+        can_flush_remote_writes: probe.can_flush_remote_writes != 0,
+        flush_writes_options: probe.flush_writes_options,
+        same_root_complex,
+        rdma_root_bus,
+        gpu_root_bus,
         registered: probe.registered != 0,
         gpu_gbps: probe.gpu_gbps,
         host_gbps: probe.host_gbps,
@@ -333,5 +354,76 @@ mod tests {
         for (bytes, slots) in [(0, 2), (4096, 0), (4096, 3), (4096, 5)] {
             assert!(DeviceLanding::with_slots(CuteafdDeviceBuffer { bytes, ..Default::default() }, slots).is_err());
         }
+    }
+
+    #[test]
+    fn gpu_landing_probe_propagates_ordering_topology_and_fail_closed_rc() -> Result<()> {
+        fn copy_fixed<const N: usize>(value: &str) -> [std::ffi::c_char; N] {
+            let mut out = [0 as std::ffi::c_char; N];
+            for (dst, &src) in out.iter_mut().zip(value.as_bytes()).take(N - 1) {
+                *dst = src as std::ffi::c_char;
+            }
+            out
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let rdma = crate::fabric::RdmaSelection { device: "mlx5_0".into(), port: 1, gid_index: 3 };
+
+        // Cross-RC with writes_ordering=100, no remote flush -> usable() remains true.
+        let mut raw = cuteafd_ffi::CuteafdRdmaGpuLandingProbe {
+            cuda_device: 0,
+            dma_buf_supported: 1,
+            gpudirect_rdma_supported: 1,
+            writes_ordering: 100,
+            registered: 1,
+            gpu_gbps: 19.6,
+            host_gbps: 52.4,
+            device_name: copy_fixed("mlx5_0"),
+            status: copy_fixed("dma-buf landing verified"),
+            can_flush_remote_writes: 0,
+            flush_writes_options: 0,
+            same_root_complex: 0,
+            rdma_root_bus: copy_fixed("pci0000:00"),
+            gpu_root_bus: copy_fixed("pci0000:10"),
+        };
+        fixture.configure_gpu_landing_probe(&library, 0, Some(&raw), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+        library.cuda_set_device(0)?;
+        let probe = gpu_landing_probe(&library, &rdma, 64 << 20, 8)?;
+        assert!(probe.usable());
+        assert_eq!(probe.cuda_device, 0);
+        assert_eq!(probe.writes_ordering, 100);
+        assert!(!probe.can_flush_remote_writes);
+        assert_eq!(probe.flush_writes_options, 0);
+        assert!(!probe.same_root_complex);
+        assert_eq!(probe.rdma_root_bus, "pci0000:00");
+        assert_eq!(probe.gpu_root_bus, "pci0000:10");
+
+        // Same-RC with flush support.
+        raw.cuda_device = 1;
+        raw.writes_ordering = 200;
+        raw.can_flush_remote_writes = 1;
+        raw.flush_writes_options = 3;
+        raw.same_root_complex = 1;
+        raw.gpu_root_bus = copy_fixed("pci0000:00");
+        fixture.configure_gpu_landing_probe(&library, 1, Some(&raw), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+        library.cuda_set_device(1)?;
+        let same = gpu_landing_probe(&library, &rdma, 64 << 20, 8)?;
+        assert!(same.usable());
+        assert!(same.can_flush_remote_writes);
+        assert_eq!(same.flush_writes_options, 3);
+        assert!(same.same_root_complex);
+        assert_eq!(same.rdma_root_bus, "pci0000:00");
+        assert_eq!(same.gpu_root_bus, "pci0000:00");
+
+        // Fail-closed: empty or mismatched root buses cannot yield same_root_complex = true.
+        raw.same_root_complex = 1;
+        raw.gpu_root_bus = copy_fixed("");
+        raw.writes_ordering = 0;
+        fixture.configure_gpu_landing_probe(&library, 2, Some(&raw), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+        library.cuda_set_device(2)?;
+        let indeterminate = gpu_landing_probe(&library, &rdma, 64 << 20, 8)?;
+        assert!(!indeterminate.same_root_complex);
+        assert!(!indeterminate.usable(), "writes_ordering < 100 must remain unusable");
+        Ok(())
     }
 }

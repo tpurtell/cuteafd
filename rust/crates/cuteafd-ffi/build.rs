@@ -26,6 +26,8 @@ fn main() {
         "native/shared/cuda/load_scale_gather.h",
         "native/shared/include/memory_failure.h",
         "native/shared/include/cuteafd_memory_kind.h",
+        "native/shared/include/cuteafd_rdma_gpu_landing_probe.h",
+        "native/shared/src/rdma_pci_topology.h",
         "python/tools/lib/mxfp4_layouts.py",
         "scripts/build/mxfp4-layouts.json",
         "scripts/build/assert-build-filesystem.py",

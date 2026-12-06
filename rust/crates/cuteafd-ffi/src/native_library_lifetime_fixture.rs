@@ -479,6 +479,77 @@ impl Fixture {
         // performs no CUDA work. Only use with this fixture's NativeLibrary.
         unsafe { library.cuda_stream_synchronize(std::ptr::null_mut()) }
     }
+
+    pub fn configure_gpu_landing_probe(&self, library: &NativeLibrary, cuda_device: i32,
+        probe: Option<&CuteafdRdmaGpuLandingProbe>, return_status: CuteafdStatus) -> Result<()> {
+        let ptr = probe.map_or(std::ptr::null(), |p| p as *const CuteafdRdmaGpuLandingProbe);
+        // SAFETY: this CPU-only fixture export copies the probe struct synchronously.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32, *const CuteafdRdmaGpuLandingProbe, i32)> =
+                library.lib.get(b"fixture_configure_gpu_landing_probe")?;
+            configure(cuda_device, ptr, return_status);
+        }
+        Ok(())
+    }
+
+    pub fn gpu_landing_probe_calls(&self, library: &NativeLibrary) -> Result<usize> {
+        // SAFETY: this CPU-only fixture export returns its own call counter.
+        Ok(unsafe { library.lib.get::<unsafe extern "C" fn() -> usize>(b"fixture_gpu_landing_probe_calls")?() })
+    }
+
+    pub fn gpu_landing_probe_layout(&self, library: &NativeLibrary) -> Result<(usize, [usize; 14])> {
+        let mut size = 0usize;
+        let mut offsets = [0usize; 14];
+        // SAFETY: both output pointers are valid writable buffers for the synchronous call.
+        unsafe {
+            let query: Symbol<unsafe extern "C" fn(*mut usize, *mut usize)> =
+                library.lib.get(b"fixture_gpu_landing_probe_layout")?;
+            query(&mut size, offsets.as_mut_ptr());
+        }
+        Ok((size, offsets))
+    }
+
+    pub fn extract_pci_root_bus(&self, library: &NativeLibrary, sysfs_realpath: &str) -> Result<String> {
+        let path = CString::new(sysfs_realpath)?;
+        let mut out = [0 as c_char; 64];
+        // SAFETY: `path` is NUL-terminated and `out` is writable for `out.len()` bytes.
+        unsafe {
+            let call: Symbol<unsafe extern "C" fn(*const c_char, *mut c_char, usize)> =
+                library.lib.get(b"fixture_extract_pci_root_bus")?;
+            call(path.as_ptr(), out.as_mut_ptr(), out.len());
+        }
+        Ok(c_char_array_to_string(&out))
+    }
+
+    pub fn normalize_pci_bus_id(&self, library: &NativeLibrary, raw_bdf: &str) -> Result<String> {
+        let bdf = CString::new(raw_bdf)?;
+        let mut out = [0 as c_char; 64];
+        // SAFETY: `bdf` is NUL-terminated and `out` is writable for `out.len()` bytes.
+        unsafe {
+            let call: Symbol<unsafe extern "C" fn(*const c_char, *mut c_char, usize)> =
+                library.lib.get(b"fixture_normalize_pci_bus_id")?;
+            call(bdf.as_ptr(), out.as_mut_ptr(), out.len());
+        }
+        Ok(c_char_array_to_string(&out))
+    }
+
+    pub fn resolve_rdma_gpu_root_topology(&self, library: &NativeLibrary, sysfs_root: &std::path::Path,
+        rdma_device: &str, gpu_pci_bus_id: &str) -> Result<(bool, String, String)> {
+        let root = CString::new(sysfs_root.as_os_str().as_bytes())?;
+        let rdma = CString::new(rdma_device)?;
+        let gpu = CString::new(gpu_pci_bus_id)?;
+        let mut rdma_bus = [0 as c_char; 32];
+        let mut gpu_bus = [0 as c_char; 32];
+        // SAFETY: all input strings are NUL-terminated and both output buffers are writable.
+        let same = unsafe {
+            let call: Symbol<unsafe extern "C" fn(
+                *const c_char, *const c_char, *const c_char, *mut c_char, usize, *mut c_char, usize,
+            ) -> i32> = library.lib.get(b"fixture_resolve_rdma_gpu_root_topology")?;
+            call(root.as_ptr(), rdma.as_ptr(), gpu.as_ptr(),
+                rdma_bus.as_mut_ptr(), rdma_bus.len(), gpu_bus.as_mut_ptr(), gpu_bus.len())
+        };
+        Ok((same != 0, c_char_array_to_string(&rdma_bus), c_char_array_to_string(&gpu_bus)))
+    }
 }
 
 #[cfg(test)]

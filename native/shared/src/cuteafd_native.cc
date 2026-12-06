@@ -6,6 +6,7 @@
 #include "graph_census_path.h"
 #include "rdma_endpoint_destroy.h"
 #include "rdma_landing_slots.h"
+#include "rdma_pci_topology.h"
 #include "rdma_traffic_class.h"
 
 #include <algorithm>
@@ -4657,11 +4658,13 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_post_recv_at(
 namespace {
 // Registers device memory with the NIC through a dma-buf export of its whole
 // allocation (no nvidia-peermem needed); the MR keeps the export alive.
-cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, ibv_mr** out);
+cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, int access,
+                                                ibv_mr** out);
 
 // The export needs the owning device's context current; sessions may connect
 // on a thread (a prefill lane) that never selected it.
-cuteafd_status_t register_device_dmabuf(ibv_pd* pd, void* ptr, size_t bytes, ibv_mr** out) {
+cuteafd_status_t register_device_dmabuf(ibv_pd* pd, void* ptr, size_t bytes, int access,
+                                        ibv_mr** out) {
   int ordinal = -1;
   if (cuPointerGetAttribute(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
                             reinterpret_cast<CUdeviceptr>(ptr)) != CUDA_SUCCESS || ordinal < 0) {
@@ -4674,7 +4677,7 @@ cuteafd_status_t register_device_dmabuf(ibv_pd* pd, void* ptr, size_t bytes, ibv
   if (ordinal != previous && cudaSetDevice(ordinal) != cudaSuccess) {
     return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cannot select the GPU landing range's device");
   }
-  const cuteafd_status_t status = register_device_dmabuf_current(pd, ptr, bytes, out);
+  const cuteafd_status_t status = register_device_dmabuf_current(pd, ptr, bytes, access, out);
   const std::string message = g_last_error;
   if (ordinal != previous && previous >= 0) {
     cudaSetDevice(previous);
@@ -4682,7 +4685,8 @@ cuteafd_status_t register_device_dmabuf(ibv_pd* pd, void* ptr, size_t bytes, ibv
   return status == CUTEAFD_STATUS_OK ? ok() : fail(status, message);
 }
 
-cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, ibv_mr** out) {
+cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, int access,
+                                                ibv_mr** out) {
   CUdeviceptr base = 0;
   size_t size = 0;
   CUresult result = cuMemGetAddressRange(&base, &size, reinterpret_cast<CUdeviceptr>(ptr));
@@ -4718,8 +4722,7 @@ cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t by
                     " bytes=" + std::to_string(size) + " requested ptr=" +
                     std::to_string(reinterpret_cast<uint64_t>(ptr)) + " bytes=" + std::to_string(bytes));
   }
-  ibv_mr* mr = ibv_reg_dmabuf_mr(pd, 0, bytes, reinterpret_cast<uint64_t>(ptr), fd,
-                                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
+  ibv_mr* mr = ibv_reg_dmabuf_mr(pd, 0, bytes, reinterpret_cast<uint64_t>(ptr), fd, access);
   const int saved_errno = errno;
   close(fd);
   if (mr == nullptr) {
@@ -4809,7 +4812,10 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_set_recv_landing(
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "GPU landing extent is invalid");
   }
   ibv_mr* mr = nullptr;
-  const cuteafd_status_t status = register_device_dmabuf(endpoint->pd, device_ptr, bytes, &mr);
+  // Receive-only GPU BAR1 landing MR uses strict PCIe write ordering (RO=0):
+  // Phase 1 (#390) measured 1.00x bandwidth vs RO=1 with zero decode flush cost.
+  const cuteafd_status_t status =
+      register_device_dmabuf(endpoint->pd, device_ptr, bytes, IBV_ACCESS_LOCAL_WRITE, &mr);
   if (status != CUTEAFD_STATUS_OK) {
     return status;
   }
@@ -4851,12 +4857,35 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
   out->cuda_device = cuda_device;
   CUdevice dev = 0;
   if (cuDeviceGet(&dev, cuda_device) == CUDA_SUCCESS) {
-    cuDeviceGetAttribute(&out->dma_buf_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev);
-    cuDeviceGetAttribute(&out->gpudirect_rdma_supported,
-                         CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED, dev);
-    cuDeviceGetAttribute(&out->writes_ordering,
-                         CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev);
+    int attr_value = 0;
+    if (cuDeviceGetAttribute(&attr_value, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev) ==
+        CUDA_SUCCESS) {
+      out->dma_buf_supported = attr_value;
+    }
+    if (cuDeviceGetAttribute(&attr_value, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED, dev) ==
+        CUDA_SUCCESS) {
+      out->gpudirect_rdma_supported = attr_value;
+    }
+    if (cuDeviceGetAttribute(&attr_value, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
+                             dev) == CUDA_SUCCESS) {
+      out->writes_ordering = attr_value;
+    }
+    if (cuDeviceGetAttribute(&attr_value, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES, dev) ==
+        CUDA_SUCCESS) {
+      out->can_flush_remote_writes = attr_value;
+    }
+    if (cuDeviceGetAttribute(&attr_value,
+                             CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev) ==
+        CUDA_SUCCESS) {
+      out->flush_writes_options = attr_value;
+    }
   }
+  char gpu_pci_bus_id[64] = {};
+  if (cudaDeviceGetPCIBusId(gpu_pci_bus_id, sizeof(gpu_pci_bus_id), cuda_device) != cudaSuccess) {
+    gpu_pci_bus_id[0] = '\0';
+  }
+  const std::string gpu_root_bus = cuteafd::resolve_pci_device_root_bus(gpu_pci_bus_id);
+  set_fixed_string(out->gpu_root_bus, sizeof(out->gpu_root_bus), gpu_root_bus.c_str());
   if (!out->dma_buf_supported) {
     return finish(CUTEAFD_STATUS_RDMA_UNAVAILABLE, "CUDA reports no dma-buf support");
   }
@@ -4875,7 +4904,15 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
     }
     return finish(CUTEAFD_STATUS_RDMA_UNAVAILABLE, "no RDMA device for the GPU landing probe");
   }
-  set_fixed_string(out->device_name, sizeof(out->device_name), ibv_get_device_name(device));
+  const char* resolved_rdma_name = ibv_get_device_name(device);
+  set_fixed_string(out->device_name, sizeof(out->device_name),
+                   resolved_rdma_name != nullptr ? resolved_rdma_name : "");
+  const cuteafd::PciRootTopology topology = cuteafd::resolve_rdma_gpu_root_topology(
+      resolved_rdma_name != nullptr ? resolved_rdma_name : "", gpu_pci_bus_id);
+  set_fixed_string(out->rdma_root_bus, sizeof(out->rdma_root_bus),
+                   topology.rdma_root_bus.c_str());
+  set_fixed_string(out->gpu_root_bus, sizeof(out->gpu_root_bus), topology.gpu_root_bus.c_str());
+  out->same_root_complex = topology.same_root_complex ? 1 : 0;
   ibv_context* context = ibv_open_device(device);
   ibv_free_device_list(devices);
   ibv_pd* pd = nullptr;
@@ -4928,7 +4965,9 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
     return bail(CUTEAFD_STATUS_ALLOCATION_FAILED, cuda_allocation_failure(
         "cudaHostAlloc GPU landing probe recv failed", frame, "native/rdma-landing-probe-recv", allocation_error));
   }
-  const cuteafd_status_t registered = register_device_dmabuf(pd, gpu, bytes, &gpu_mr);
+  // Match production receive-only GPU landing MR flags (strict ordering, RO=0).
+  const cuteafd_status_t registered =
+      register_device_dmabuf(pd, gpu, bytes, IBV_ACCESS_LOCAL_WRITE, &gpu_mr);
   if (registered != CUTEAFD_STATUS_OK) {
     const std::string message = g_last_error;
     return bail(registered, message);
@@ -5020,6 +5059,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
 #else
   (void)device_name;
   (void)port_num;
+  (void)gid_index;
   (void)bytes;
   (void)iterations;
   set_fixed_string(out->status, sizeof(out->status), "built without RDMA or CUDA");
@@ -5575,7 +5615,8 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint has 64 regions already");
   }
   ibv_mr* mr = nullptr;
-  const cuteafd_status_t status = register_device_dmabuf(endpoint->pd, ptr, bytes, &mr);
+  const cuteafd_status_t status = register_device_dmabuf(
+      endpoint->pd, ptr, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING, &mr);
   if (status != CUTEAFD_STATUS_OK) return status;
   endpoint->regions.push_back(mr);
   *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
