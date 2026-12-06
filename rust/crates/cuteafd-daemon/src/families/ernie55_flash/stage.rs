@@ -45,7 +45,7 @@ impl<'a> Stages<'a> {
         Ok(self.arena.view(name, self.arena.layout().view(name).with_context(|| format!("ERNIE stage lacks {name}"))?.bytes())?.buffer)
     }
     fn block<'r>(&'r self, w: &'r RankProjections<'a>) -> BlockOps<'r, 'a> {
-        BlockOps { weights: w, native: &self.native, device: self.device, rowwise: &self.rowwise,
+        BlockOps { weights: w, native: &self.native, device: self.device, rowwise: &self.rowwise, live: None,
             query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS, namespace: "model.mtp" }
     }
 
