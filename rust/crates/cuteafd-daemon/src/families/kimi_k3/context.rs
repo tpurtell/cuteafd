@@ -20,12 +20,42 @@ pub(crate) struct Programs<'a> {
     pub sms: usize,
 }
 
-fn load_combine_live<'a>(programs: &'a cuteafd_ffi::programs::Programs<'a>, name: &'static str)
-    -> Result<Option<cuteafd_ffi::programs::BoundProgram<'a>>> {
+fn validate_combine_live_spec(
+    name: &str,
+    spec: &cuteafd_ffi::programs::ProgramSpec,
+    max_bucket_rows: usize,
+) -> Result<()> {
+    ensure!(
+        max_bucket_rows > 0,
+        "Kimi context combine {name} requires positive bucket capacity"
+    );
+    ensure!(
+        spec.scalar_kinds == b"i"
+            && spec.geometry["heads"] == 48
+            && spec.geometry["has_sink"] == false
+            && spec.geometry["live_rows"] == true,
+        "Kimi context combine {name} ABI differs"
+    );
+    ensure!(
+        usize::try_from(spec.capacity_rows).unwrap_or(0) >= max_bucket_rows,
+        "Kimi context combine {name} capacity_rows {} is smaller than largest admitted Context bucket {max_bucket_rows}",
+        spec.capacity_rows
+    );
+    ensure!(
+        spec.scratch.is_empty(),
+        "Kimi context combine {name} requires unsupported scratch: {:?}",
+        spec.scratch
+    );
+    Ok(())
+}
+
+fn load_combine_live<'a>(
+    programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    name: &'static str,
+    max_bucket_rows: usize,
+) -> Result<Option<cuteafd_ffi::programs::BoundProgram<'a>>> {
     let Some(spec) = programs.spec_optional(name)? else { return Ok(None); };
-    ensure!(spec.scalar_kinds == b"i" && spec.geometry["heads"] == 48
-        && spec.geometry["has_sink"] == false && spec.geometry["live_rows"] == true,
-        "Kimi context combine {name} ABI differs");
+    validate_combine_live_spec(name, spec, max_bucket_rows)?;
     Ok(Some(programs.bound(name, &["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"])?))
 }
 
@@ -50,6 +80,8 @@ impl<'a> Programs<'a> {
 
     fn load_variant(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout, dsa: bool, decode_rows: usize) -> Result<Self> {
+        let max_bucket = crate::shared::decode_graph::effective_zero_waste_row_buckets(decode_rows)
+            .last().copied().unwrap_or(decode_rows);
         if dsa {
             let combine = programs.spec("kimik31_lse_combine2")?;
             ensure!(combine.scalar_kinds == b"i" && combine.geometry["heads"] == 48
@@ -61,7 +93,7 @@ impl<'a> Programs<'a> {
                 "Kimi DSA context gather ABI differs");
             return Ok(Self { partial: None,
                 combine: programs.bound("kimik31_lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"] )?,
-                combine_live: load_combine_live(programs, "kimik31_lse_combine2_live")?,
+                combine_live: load_combine_live(programs, "kimik31_lse_combine2_live", max_bucket)?,
                 combine_live_name: "kimik31_lse_combine2_live",
                 gather: Some(programs.bound(&name, &["pool", "table", "staging"] )?),
                 sms: programs.library().sm_count()? });
@@ -94,7 +126,7 @@ impl<'a> Programs<'a> {
         Ok(Self {
             partial: Some(([first?, second?], tiles.context("Kimi context partial tile policy missing")?)),
             combine: programs.bound("kimik3_lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"] )?,
-            combine_live: load_combine_live(programs, "kimik3_lse_combine2_live")?,
+            combine_live: load_combine_live(programs, "kimik3_lse_combine2_live", max_bucket)?,
             combine_live_name: "kimik3_lse_combine2_live",
             gather: Some(programs.bound(&format!("kimik3_paged_staging_gather{tag}"), &["pool", "table", "staging"] )?),
             sms: programs.library().sm_count()?,
@@ -1016,6 +1048,89 @@ mod tests {
                 assert_eq!(fixture.mapped_bytes(&library)?, before);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn combine_live_validation_requires_bucket_capacity_and_zero_scratch() -> Result<()> {
+        use cuteafd_ffi::programs::ProgramSpec;
+        use std::collections::HashMap;
+        let base_spec = |capacity_rows: u32, scratch: HashMap<String, u64>| ProgramSpec {
+            name: "kimik3_lse_combine2_live".into(),
+            pointers: ["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"]
+                .into_iter().map(String::from).collect(),
+            scalar_kinds: b"i".to_vec(),
+            scratch,
+            capacity_rows,
+            geometry: serde_json::json!({"heads": 48, "has_sink": false, "live_rows": true}),
+        };
+
+        // Valid exports covering 64 and 128 buckets with zero scratch pass.
+        validate_combine_live_spec("kimik3_lse_combine2_live", &base_spec(4096, HashMap::new()), 64)?;
+        validate_combine_live_spec("kimik3_lse_combine2_live", &base_spec(64, HashMap::new()), 64)?;
+        validate_combine_live_spec("kimik31_lse_combine2_live", &base_spec(128, HashMap::new()), 128)?;
+
+        // Undersized capacity_rows fails closed.
+        for (cap, required) in [(0u32, 64usize), (32, 64), (63, 64), (64, 128), (127, 128)] {
+            let err = validate_combine_live_spec(
+                "kimik3_lse_combine2_live",
+                &base_spec(cap, HashMap::new()),
+                required,
+            ).unwrap_err().to_string();
+            assert!(err.contains("capacity_rows") && err.contains(&required.to_string()),
+                "cap={cap} req={required}: {err}");
+        }
+
+        // Any scratch requirement fails closed (nonzero or declared scratch operand).
+        for scratch in [
+            HashMap::from([("scratch".to_string(), 4096u64)]),
+            HashMap::from([("scratch".to_string(), 0u64)]),
+        ] {
+            let err = validate_combine_live_spec(
+                "kimik3_lse_combine2_live",
+                &base_spec(4096, scratch),
+                64,
+            ).unwrap_err().to_string();
+            assert!(err.contains("scratch"), "{err}");
+        }
+
+        // End-to-end `load_combine_live` via CPU fixture rejects undersized or scratch-requiring records.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let ptrs: Vec<_> = ["o0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"]
+            .into_iter().map(|name| serde_json::json!({"name": name})).collect();
+        let entry = |cap: u32, scratch: serde_json::Value| serde_json::json!({
+            "name": "kimik3_lse_combine2_live",
+            "pointers": ptrs,
+            "scalars": [{"type": "int32"}],
+            "capacity_rows": cap,
+            "scratch_bytes_at_capacity": scratch,
+            "geometry": {"heads": 48, "has_sink": false, "live_rows": true},
+        });
+
+        let ok_entries = vec![entry(128, serde_json::json!({}))];
+        fixture.register_programs(&library, &ok_entries)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": ok_entries}))?;
+        assert!(load_combine_live(&programs, "kimik3_lse_combine2_live", 128)?.is_some());
+        assert!(load_combine_live(&programs, "kimik31_lse_combine2_live", 128)?.is_none());
+
+        let small_entries = vec![entry(64, serde_json::json!({}))];
+        fixture.register_programs(&library, &small_entries)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": small_entries}))?;
+        let err = match load_combine_live(&programs, "kimik3_lse_combine2_live", 128) {
+            Ok(_) => anyhow::bail!("undersized combine_live must fail closed"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("capacity_rows"), "{err}");
+
+        let scratch_entries = vec![entry(4096, serde_json::json!({"work": 1024}))];
+        fixture.register_programs(&library, &scratch_entries)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": scratch_entries}))?;
+        let err = match load_combine_live(&programs, "kimik3_lse_combine2_live", 64) {
+            Ok(_) => anyhow::bail!("scratch-requiring combine_live must fail closed"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("scratch"), "{err}");
         Ok(())
     }
 }

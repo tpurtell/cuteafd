@@ -236,8 +236,10 @@ pub(crate) struct ContextExchange<'a> {
     layout: ContextExchangeLayout,
     /// One allocation per GPU: the slots' buffers, then the control words.
     storage: [DeviceAllocation<'a>; 2],
-    /// Preloaded SM row-copy handles per rank for zero-waste `*live_rows_ptr` pushes.
-    row_copy: [Option<cuteafd_ffi::DeviceRowCopy<'a>>; 2],
+    /// Preloaded SM row-copy handles per rank for zero-waste `*live_rows_ptr` pushes,
+    /// preserving any per-rank initialization diagnostic so fixed-row mode still starts
+    /// cleanly while live Context admission fails closed with the real cause.
+    row_copy: [std::result::Result<cuteafd_ffi::DeviceRowCopy<'a>, String>; 2],
     /// Terminal abort words of the owning head split, per rank.
     abort: Option<[*const u32; 2]>,
 }
@@ -264,11 +266,11 @@ impl<'a> ContextExchange<'a> {
         ensure!(heads > 0 && heads * (PARTIAL_DIM as u64 * 2 + 4) == layout.partial_bytes && heads % 4 == 0,
             "partial rows of {} B are not [H, 512] BF16 + [H] FP32", layout.partial_bytes);
         let bytes = usize::try_from(layout.bytes().context("context exchange bytes overflow")?)?;
-        let side = |rank: usize| -> Result<(DeviceAllocation<'a>, Option<cuteafd_ffi::DeviceRowCopy<'a>>)> {
+        let side = |rank: usize| -> Result<(DeviceAllocation<'a>, std::result::Result<cuteafd_ffi::DeviceRowCopy<'a>, String>)> {
             on_device(library, ranks[rank].device, || {
                 library.cuda_enable_peer(ranks[1 - rank].device)?;
                 library.peer_exchange_initialize()?;
-                let row_copy = library.device_row_copy().ok();
+                let row_copy = library.device_row_copy().map_err(|error| format!("{error:#}"));
                 let allocation = DeviceAllocation::new(library, bytes, Tag::transport("shared/context-exchange"))?;
                 library.cuda_zero_bytes(allocation.buffer, bytes)?;
                 Ok((allocation, row_copy))
@@ -277,6 +279,13 @@ impl<'a> ContextExchange<'a> {
         let (storage0, copy0) = side(0)?;
         let (storage1, copy1) = side(1)?;
         Ok(Self { library, ranks, layout, storage: [storage0, storage1], row_copy: [copy0, copy1], abort })
+    }
+
+    /// Verify that both ranks initialized SM row-copy handles with live-row support.
+    /// Must be checked before admitting zero-waste `*live_rows_ptr` Context graphs so
+    /// an init failure on either rank surfaces its original diagnostic before any push.
+    pub fn check_live_ready(&self) -> Result<()> {
+        check_live_row_copy_handles(&self.row_copy, cuteafd_ffi::DeviceRowCopy::has_live)
     }
 
     /// Bytes allocated on each GPU (the solver charged exactly this).
@@ -377,8 +386,12 @@ impl<'a> ContextExchange<'a> {
         let live_addr = live_rows_ptr as usize;
         ensure!(live_addr.is_multiple_of(4) && live_addr.checked_add(4).is_some(),
             "context live-row push live_rows_ptr alignment/overflow");
-        let copy = self.row_copy[from].as_ref()
-            .context("context live-row push requires initialized DeviceRowCopy")?;
+        let copy = match &self.row_copy[from] {
+            Ok(copy) => copy,
+            Err(error) => anyhow::bail!(
+                "context live-row push rank {from} device_row_copy initialization failed: {error}"
+            ),
+        };
         ensure!(copy.has_live(), "native library lacks cuteafd_peer_copy_rows_live_async");
         let to = 1 - from;
         let link = (self.control(to, slot, exchange), self.control(from, slot, exchange).wrapping_add(1));
@@ -615,6 +628,30 @@ impl<'a> ContextExchange<'a> {
         let buffers = self.buffers(rank, slot)?;
         Ok((buffers.partial, buffers.lse))
     }
+}
+
+fn check_live_row_copy_handles<T>(
+    handles: &[std::result::Result<T, String>; 2],
+    has_live: impl Fn(&T) -> bool,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for (rank, handle) in handles.iter().enumerate() {
+        match handle {
+            Ok(copy) if has_live(copy) => {}
+            Ok(_) => errors.push(format!(
+                "rank {rank}: native library lacks cuteafd_peer_copy_rows_live_async"
+            )),
+            Err(error) => errors.push(format!(
+                "rank {rank}: device_row_copy initialization failed: {error}"
+            )),
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "context exchange live row-copy unavailable: {}",
+        errors.join("; ")
+    );
+    Ok(())
 }
 
 trait ContextPushSink {
@@ -1036,6 +1073,39 @@ mod tests {
             if planes.len() == 2 && planes[0][2] == 1 && planes[0][3] == (rows * partial_row) as u64
                 && planes[1][2] == 1 && planes[1][3] == (rows * lse_row) as u64));
         Ok(())
+    }
+
+    #[test]
+    fn context_live_ready_verifies_both_ranks_and_preserves_init_diagnostics() {
+        // Both ranks initialized with live symbol -> ready.
+        assert!(check_live_row_copy_handles(&[Ok(true), Ok(true)], |&live| live).is_ok());
+
+        // Rank 0 init failed while rank 1 succeeded -> surfaces rank 0 diagnostic.
+        let err0 = check_live_row_copy_handles(
+            &[Err("cudaFuncGetAttributes failed on gpu0".into()), Ok(true)],
+            |&live| live,
+        ).unwrap_err().to_string();
+        assert!(err0.contains("rank 0") && err0.contains("cudaFuncGetAttributes failed on gpu0"), "{err0}");
+
+        // Rank 0 succeeded while rank 1 init failed -> surfaces rank 1 diagnostic.
+        let err1 = check_live_row_copy_handles(
+            &[Ok(true), Err("peer copy initialization failed on gpu1".into())],
+            |&live| live,
+        ).unwrap_err().to_string();
+        assert!(err1.contains("rank 1") && err1.contains("peer copy initialization failed on gpu1"), "{err1}");
+
+        // Both ranks failed -> preserves diagnostics from both ranks.
+        let err_both = check_live_row_copy_handles::<bool>(
+            &[Err("gpu0 init err".into()), Err("gpu1 init err".into())],
+            |&live| live,
+        ).unwrap_err().to_string();
+        assert!(err_both.contains("rank 0") && err_both.contains("gpu0 init err")
+            && err_both.contains("rank 1") && err_both.contains("gpu1 init err"), "{err_both}");
+
+        // Initialized handle without live symbol on either rank -> fails closed.
+        let err_sym = check_live_row_copy_handles(&[Ok(true), Ok(false)], |&live| live)
+            .unwrap_err().to_string();
+        assert!(err_sym.contains("rank 1") && err_sym.contains("cuteafd_peer_copy_rows_live_async"), "{err_sym}");
     }
 }
 

@@ -709,7 +709,7 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
         let mut plain_ok = true;
         if !plain_keys.is_empty() {
             let (ok, added) = prewarm_width_unit(
-                store, rows, false, plain_keys, &[], &mut capture_key,
+                store, rows, false, plain_keys, &[], true, &mut capture_key,
             )?;
             plain_ok = ok;
             total_captured += added;
@@ -722,7 +722,7 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
             let shared_ffn: Vec<Key> = plain_keys.iter().copied()
                 .filter(|key| matches!(key.op, Op::Ffn(_))).collect();
             let (_, added) = prewarm_width_unit(
-                store, rows, true, spec_keys, &shared_ffn, &mut capture_key,
+                store, rows, true, spec_keys, &shared_ffn, true, &mut capture_key,
             )?;
             total_captured += added;
         }
@@ -779,11 +779,17 @@ fn prewarm_bucketed_explicit_verify_store<S: BucketPrewarmStore>(
         return Ok(ordered.len());
     }
 
-    let (ok, _added) = prewarm_width_unit(store, rows, true, &ordered, &[], &mut capture_key)?;
-    ensure!(ok,
-        "Kimi bucketed explicit verify width {rows} could not admit complete graph set; \
-         rolled back partial captures to prevent silent eager fallback");
-    Ok(ordered.iter().filter(|key| store.key_cached(key)).count())
+    let (ok, _added) = prewarm_width_unit(store, rows, true, &ordered, &[], false, &mut capture_key)?;
+    let resident = ordered.iter().filter(|key| store.key_cached(key)).count();
+    let deferred_missing = ordered.iter().filter(|key| !store.key_cached(key) && store.key_deferred(key)).count();
+    ensure!(
+        ok && resident == ordered.len(),
+        "Kimi bucketed explicit verify width {rows} could not admit complete graph set \
+         ({resident}/{} resident, {deferred_missing} deferred under GRAPH_PREWARM=off); \
+         rolled back partial captures to prevent silent eager fallback",
+        ordered.len()
+    );
+    Ok(resident)
 }
 
 fn prewarm_width_unit<S: BucketPrewarmStore>(
@@ -792,9 +798,11 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
     speculative: bool,
     width_keys: &[Key],
     extra_required: &[Key],
+    allow_defer: bool,
     capture_key: &mut impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
 ) -> Result<(bool, usize)> {
-    let extra_ready = extra_required.iter().all(|key| store.key_deferred(key) || store.key_cached(key));
+    let extra_ready = extra_required.iter()
+        .all(|key| store.key_cached(key) || (allow_defer && store.key_deferred(key)));
     if !extra_ready {
         store.record_width_incomplete(rows, speculative);
         tracing::warn!(
@@ -804,13 +812,13 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
         return Ok((false, 0));
     }
 
-    let uncached_non_deferred = width_keys.iter()
-        .filter(|key| !store.key_cached(key) && !store.key_deferred(key))
+    let uncached_required = width_keys.iter()
+        .filter(|key| !store.key_cached(key) && !(allow_defer && store.key_deferred(key)))
         .count();
-    if uncached_non_deferred > 0 && store.device_hard_stopped() {
+    if uncached_required > 0 && store.device_hard_stopped() {
         store.record_width_incomplete(rows, speculative);
         tracing::warn!(
-            rows, speculative, required = uncached_non_deferred,
+            rows, speculative, required = uncached_required,
             "Kimi bucketed prewarm width skipped after device-wide hard stop; excluded from runtime capture"
         );
         return Ok((false, 0));
@@ -823,8 +831,12 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
     for &key in width_keys {
         if store.key_cached(&key) { continue; }
         if store.key_deferred(&key) {
-            deferred += 1;
-            continue;
+            if allow_defer {
+                deferred += 1;
+                continue;
+            }
+            refused = true;
+            break;
         }
         let pinned = key.rows == 1;
         let Some(ticket) = store.take_ticket(&key, pinned) else {
@@ -832,17 +844,27 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
             ticket_refused = true;
             break;
         };
-        if capture_key(store, key, ticket)? {
-            newly_captured.push(key);
-        } else {
-            refused = true;
-            break;
+        match capture_key(store, key, ticket) {
+            Ok(true) => newly_captured.push(key),
+            Ok(false) => {
+                refused = true;
+                break;
+            }
+            Err(error) => {
+                let removed = store.remove_keys_drained(&newly_captured);
+                store.record_width_incomplete(rows, speculative);
+                tracing::warn!(
+                    rows, speculative, rolled_back = removed, required = width_keys.len(), %error,
+                    "Kimi bucketed prewarm width errored during capture; rolled back partial captures and excluded width from runtime capture"
+                );
+                return Err(error);
+            }
         }
     }
 
     let complete = !refused
         && width_keys.iter().chain(extra_required.iter())
-            .all(|key| store.key_deferred(key) || store.key_cached(key));
+            .all(|key| store.key_cached(key) || (allow_defer && store.key_deferred(key)));
     if !complete {
         let removed = store.remove_keys_drained(&newly_captured);
         store.record_width_incomplete(rows, speculative);
@@ -1812,6 +1834,159 @@ mod tests {
             .unwrap_err().to_string();
         assert!(off_plain_err.contains("expected at least two"),
             "GRAPH_PREWARM=off plain decode must still lazily capture FFN: {off_plain_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_prewarm_rolls_back_newly_captured_keys_on_capture_error() -> Result<()> {
+        let ffn0 = Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(0) };
+        let ffn1 = Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(1) };
+        let attn0_spec = Key { lane: 0, rank: 0, rows: 8, op: Op::Attention { layer: 0, speculative: true } };
+        let attn1_spec = Key { lane: 0, rank: 0, rows: 8, op: Op::Attention { layer: 1, speculative: true } };
+
+        // 1. Explicit verify: shared FFN(0) captures first, then Attention(0, spec) errors.
+        //    Shared FFN(0) MUST be rolled back (must not survive an Err!) and (8, true) marked incomplete.
+        let mut verify_store = TestBucketStore::new(-993, 200, 10, false);
+        let verify_keys = [ffn0, attn0_spec];
+        let err = prewarm_bucketed_explicit_verify_store(&mut verify_store, 8, &verify_keys, |s, key, ticket| {
+            if key == ffn0 {
+                s.commit(key, ticket);
+                return Ok(true);
+            }
+            let _ = ticket;
+            anyhow::bail!("injected verify capture failure")
+        }).unwrap_err().to_string();
+        assert!(err.contains("injected verify capture failure"), "{err}");
+        assert!(!verify_store.key_cached(&ffn0), "earlier shared FFN capture must roll back on Err");
+        assert!(!verify_store.key_cached(&attn0_spec));
+        assert_eq!(verify_store.bank.count(|k| k.rows == 8), 0);
+        assert!(verify_store.width_is_incomplete(8, true));
+
+        // 2. Explicit verify with pre-existing plain FFN(0): only newly captured Attention(0, spec)
+        //    rolls back on Attention(1, spec) error, leaving pre-existing plain FFN(0) intact.
+        let mut mixed_store = TestBucketStore::new(-994, 200, 10, false);
+        let plain_keys = [ffn0];
+        assert_eq!(prewarm_bucketed_store(&mut mixed_store, &plain_keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 1);
+        assert!(mixed_store.key_cached(&ffn0));
+        let err = prewarm_bucketed_explicit_verify_store(&mut mixed_store, 8, &[ffn0, attn0_spec, attn1_spec], |s, key, ticket| {
+            if key == attn0_spec {
+                s.commit(key, ticket);
+                return Ok(true);
+            }
+            let _ = ticket;
+            anyhow::bail!("injected second spec capture error")
+        }).unwrap_err().to_string();
+        assert!(err.contains("injected second spec capture error"), "{err}");
+        assert!(mixed_store.key_cached(&ffn0), "pre-existing plain FFN must stay intact");
+        assert!(!mixed_store.key_cached(&attn0_spec), "newly captured spec key must roll back on Err");
+        assert!(mixed_store.width_is_incomplete(8, true) && !mixed_store.width_is_incomplete(8, false));
+
+        // 3. Startup prewarm: FFN(0) captures, then FFN(1) errors -> FFN(0) rolls back & width marked incomplete.
+        let mut startup_store = TestBucketStore::new(-995, 200, 10, false);
+        let err = prewarm_bucketed_store(&mut startup_store, &[ffn0, ffn1], |s, key, ticket| {
+            if key == ffn0 {
+                s.commit(key, ticket);
+                return Ok(true);
+            }
+            let _ = ticket;
+            anyhow::bail!("injected startup capture error")
+        }).unwrap_err().to_string();
+        assert!(err.contains("injected startup capture error"), "{err}");
+        assert!(!startup_store.key_cached(&ffn0), "startup partial capture must roll back on Err");
+        assert_eq!(startup_store.bank.count(|k| k.rows == 8), 0);
+        assert!(startup_store.width_is_incomplete(8, false) && startup_store.width_is_incomplete(8, true));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_verify_under_graph_prewarm_off_requires_all_keys_resident_and_rolls_back() -> Result<()> {
+        let ffn0 = Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(0) };
+        let attn0_spec = Key { lane: 0, rank: 0, rows: 8, op: Op::Attention { layer: 0, speculative: true } };
+        let ctx1_plain = Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: false } };
+        let ctx1_spec = Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: true } };
+
+        // 1. GRAPH_PREWARM=off + sites::startup(true): rank-local FFN/Attention are deferred while
+        //    spanning Context keys are resident from startup prewarm. Startup deferral succeeds,
+        //    but explicit verify MUST fail closed (never Ok(1) or Ok(0) with missing local graphs!).
+        let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+        let _startup = crate::shared::decode_graph::sites::startup(true);
+        let mut store = TestBucketStore::new(-996, 200, 10, false);
+        let startup_keys = [ffn0, ctx1_plain, attn0_spec, ctx1_spec];
+        let startup_captured = prewarm_bucketed_store(&mut store, &startup_keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(startup_captured, 2, "startup prewarm captures spanning Context keys and defers local keys");
+        assert!(store.key_cached(&ctx1_plain) && store.key_cached(&ctx1_spec));
+        assert!(!store.key_cached(&ffn0) && !store.key_cached(&attn0_spec));
+        assert!(store.incomplete.is_empty(), "startup deferral must not mark widths incomplete");
+
+        let verify_keys = [ffn0, attn0_spec, ctx1_spec];
+        let mut explicit_calls = 0usize;
+        let err = prewarm_bucketed_explicit_verify_store(&mut store, 8, &verify_keys, |s, key, ticket| {
+            explicit_calls += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        }).unwrap_err().to_string();
+        assert!(err.contains("resident") && err.contains("deferred"), "{err}");
+        assert_eq!(explicit_calls, 0);
+        assert!(store.width_is_incomplete(8, true));
+        assert!(!store.key_cached(&ffn0) && !store.key_cached(&attn0_spec));
+
+        // 2. If an earlier key IS newly captured before encountering a deferred key in explicit verify,
+        //    the newly captured key MUST be rolled back before returning Err.
+        struct PartialDeferStore {
+            inner: TestBucketStore,
+            deferred_key: Key,
+        }
+        impl BucketPrewarmStore for PartialDeferStore {
+            fn key_cached(&self, key: &Key) -> bool { self.inner.key_cached(key) }
+            fn key_deferred(&self, key: &Key) -> bool { *key == self.deferred_key }
+            fn width_is_incomplete(&self, rows: usize, speculative: bool) -> bool {
+                self.inner.width_is_incomplete(rows, speculative)
+            }
+            fn device_hard_stopped(&self) -> bool { self.inner.device_hard_stopped() }
+            fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
+                if *key == self.deferred_key { return None; }
+                self.inner.take_ticket(key, pinned)
+            }
+            fn remove_keys_drained(&mut self, keys: &[Key]) -> usize { self.inner.remove_keys_drained(keys) }
+            fn record_width_warmed(&mut self, rows: usize, speculative: bool) {
+                self.inner.record_width_warmed(rows, speculative)
+            }
+            fn record_width_incomplete(&mut self, rows: usize, speculative: bool) {
+                self.inner.record_width_incomplete(rows, speculative)
+            }
+            fn warmed_widths_snapshot(&self) -> Vec<(usize, bool)> { self.inner.warmed_widths_snapshot() }
+            fn rollback_warmed_width(&mut self, rows: usize, speculative: bool) -> usize {
+                self.inner.rollback_warmed_width(rows, speculative)
+            }
+        }
+        // Use a spans_devices=true store so `ffn0` takes a real ticket and captures first,
+        // while `PartialDeferStore` marks `attn0_spec` as deferred.
+        let mut partial = PartialDeferStore {
+            inner: TestBucketStore::new(-997, 200, 10, true),
+            deferred_key: attn0_spec,
+        };
+        // Pre-seed resident Context key as well.
+        let ctx_ticket = partial.inner.take_ticket(&ctx1_spec, false).expect("context ticket");
+        partial.inner.commit(ctx1_spec, ctx_ticket);
+        assert!(partial.key_cached(&ctx1_spec));
+
+        let mut captured_during_verify = Vec::new();
+        let err = prewarm_bucketed_explicit_verify_store(&mut partial, 8, &[ffn0, attn0_spec, ctx1_spec], |s, key, ticket| {
+            captured_during_verify.push(key);
+            s.inner.commit(key, ticket);
+            Ok(true)
+        }).unwrap_err().to_string();
+        assert!(err.contains("resident") && err.contains("deferred"), "{err}");
+        assert_eq!(captured_during_verify, vec![ffn0], "ffn0 captured before hitting deferred attn0_spec");
+        assert!(!partial.key_cached(&ffn0), "newly captured ffn0 must be rolled back on deferred-key refusal");
+        assert!(partial.key_cached(&ctx1_spec), "pre-existing resident Context key stays untouched by local rollback");
+        assert!(partial.width_is_incomplete(8, true));
         Ok(())
     }
 }

@@ -363,8 +363,9 @@ impl KvFormats {
     pub fn charged_programs_from_manifest(self, manifest: &serde_json::Value,
         scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
         let mut split = self.split_programs(scope)?;
-        let available: BTreeSet<&str> = manifest["programs"].as_array()
-            .context("Kimi program manifest has no programs")?
+        let entries = manifest["programs"].as_array()
+            .context("Kimi program manifest has no programs")?;
+        let available: BTreeSet<&str> = entries
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
@@ -374,12 +375,27 @@ impl KvFormats {
             .filter(|live| available.contains(live.as_str()))
             .collect();
         split.extend(live_extras);
-        self.charged_programs_with_split(
+        let mut set = self.charged_programs_with_split(
             ProgramSet::from_manifest(manifest, program_families(scope.is_k31)),
             scope,
             split,
             native,
-        )
+        )?;
+        // Collect manifest scratch metadata for explicitly selected out-of-family programs
+        // (split, native, and their `*_live` twins) not already captured by `ProgramSet::from_manifest`.
+        let selected: BTreeSet<&str> = set.names.iter().map(String::as_str).collect();
+        let mut seen_scratch: BTreeSet<String> = set.scratch.iter().map(|(name, _)| name.clone()).collect();
+        for entry in entries {
+            let Some(name) = entry["name"].as_str().filter(|name| selected.contains(name)) else { continue };
+            if seen_scratch.contains(name) { continue; }
+            let bytes = entry["scratch_bytes_at_capacity"].as_object().into_iter().flatten()
+                .filter_map(|(_, value)| value.as_u64()).max().unwrap_or(0);
+            if bytes > 0 {
+                seen_scratch.insert(name.to_string());
+                set.scratch.push((name.to_string(), bytes));
+            }
+        }
+        Ok(set)
     }
 
     /// Runtime startup entry point: selects [`program_families`] from loaded program names,
@@ -1101,5 +1117,52 @@ mod tests {
         assert!(charged.names.contains(&"kda_core_h96_m64_live".to_string()));
         assert!(charged.names.contains(&"native_attention_n7168_k12288_m4096_live".to_string()));
         assert!(!charged.names.contains(&"kda_core_h48_m64_live".to_string()));
+    }
+
+    #[test]
+    fn charged_programs_from_manifest_preserves_scratch_for_out_of_family_live_twins() -> Result<()> {
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent)?;
+        let scope = ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 1, decode_rows: 64 };
+        let split = fp8.split_programs(scope)?;
+        let native_proj = "native_attention_fp8_n7168_k12288_m64";
+        let native_proj_live = "native_attention_fp8_n7168_k12288_m64_live";
+        let unrelated_live = "native_attention_fp8_unrelated_m64_live";
+        let mut entries: Vec<serde_json::Value> = split.iter().map(|name| serde_json::json!({
+            "name": name,
+            "scratch_bytes_at_capacity": {},
+        })).collect();
+        entries.extend([
+            serde_json::json!({
+                "name": "kimik3_rmsnorm_h7168",
+                "scratch_bytes_at_capacity": {"scratch": 1024},
+            }),
+            serde_json::json!({
+                "name": "kda_core_h96_m64_live",
+                "scratch_bytes_at_capacity": {"scratch": 4096},
+            }),
+            serde_json::json!({
+                "name": native_proj,
+                "scratch_bytes_at_capacity": {"scratch": 16384},
+            }),
+            serde_json::json!({
+                "name": native_proj_live,
+                "scratch_bytes_at_capacity": {"scratch": 32768, "aux": 8192},
+            }),
+            serde_json::json!({
+                "name": unrelated_live,
+                "scratch_bytes_at_capacity": {"scratch": 99999},
+            }),
+        ]);
+        let manifest = serde_json::json!({"programs": entries});
+        let charged = fp8.charged_programs_from_manifest(&manifest, scope, &[native_proj.to_string()])?;
+        let scratch: BTreeMap<&str, u64> = charged.scratch.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        assert_eq!(charged.scratch.len(), scratch.len(), "scratch entries must not duplicate");
+        assert_eq!(scratch.get("kimik3_rmsnorm_h7168"), Some(&1024));
+        assert_eq!(scratch.get("kda_core_h96_m64_live"), Some(&4096));
+        assert_eq!(scratch.get(native_proj), Some(&16384));
+        assert_eq!(scratch.get(native_proj_live), Some(&32768));
+        assert!(!scratch.contains_key(unrelated_live));
+        assert!(!charged.names.iter().any(|n| n == unrelated_live));
+        Ok(())
     }
 }

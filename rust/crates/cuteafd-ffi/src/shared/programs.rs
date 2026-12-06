@@ -848,6 +848,10 @@ pub struct BoundProgram<'a> {
     spec: ProgramSpec,
 }
 impl BoundProgram<'_> {
+    pub fn spec(&self) -> &ProgramSpec {
+        &self.spec
+    }
+
     /// # Safety
     /// Pointers have the program's documented extents and outlive `stream`.
     pub unsafe fn launch(&self, pointers: &[*mut c_void], scalars: &[Scalar], stream: *mut c_void) -> Result<()> {
