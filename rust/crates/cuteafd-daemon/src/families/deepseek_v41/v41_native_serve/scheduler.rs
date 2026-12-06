@@ -1398,93 +1398,165 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
 pub(super) mod sampling_stats {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Sampled rounds routed into the device terminal rather than the CPU path.
-    pub(super) static DEVICE_ROUNDS: AtomicU64 = AtomicU64::new(0);
-    /// Rounds whose every row was a fallback (today: every request stochastic
-    /// with `top_k >= 257`). Those stay on the CPU path; the device is not
-    /// launched for a round it would only serve as no-ops.
-    pub(super) static CPU_ROUNDS: AtomicU64 = AtomicU64::new(0);
-    /// Rows the device selected.
-    pub(super) static DEVICE_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Rows the host routed to the CPU sampler before the launch.
-    pub(super) static PLANNED_FALLBACK_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Rows the device launched but reported a non-OK, non-request-fault status
-    /// for (`INTERNAL`), and which the host re-sampled on the CPU.
-    pub(super) static REFUSED_FALLBACK_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Finishing frontier rows whose full row was downloaded from the device
-    /// because retention needed it (prefix caching enabled and the row was not
-    /// already on the host).
-    pub(super) static FRONTIER_DOWNLOAD_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Finishing frontier rows the retention gate **skipped**: prefix caching is
-    /// disabled and no frontier will be stored, or the finishing client has
-    /// disconnected. Each skipped row is one `ROW_BYTES` full-row transfer the
-    /// pre-chunk-4b code issued unconditionally (design §10.4).
-    pub(super) static FRONTIER_GATED_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Bytes [`FRONTIER_GATED_ROWS`] would have cost. This is the **gate**
-    /// removal only (serial and independent lane both paid it before 4b).
-    pub(super) static FRONTIER_GATED_BYTES: AtomicU64 = AtomicU64::new(0);
-    /// Finishing frontier rows retained in place from bytes the round had already
-    /// downloaded (a fallback row). On the **serial** lane the pre-4b code never
-    /// transferred these (`retain_from_device` short-circuited on packed bytes);
-    /// on the **independent** lane it did (`download_logits` downloaded every
-    /// entry of `frontier_downloads`), so only the independent-lane rows are a
-    /// byte saving. The two cases are therefore counted separately.
-    pub(super) static FRONTIER_PACKED_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Independent-lane packed-frontier transfers removed. Kept apart from
-    /// [`FRONTIER_GATED_BYTES`] so no number is presented as the total saving
-    /// (chunk-4b review FIX 2).
-    pub(super) static FRONTIER_PACKED_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Target-sampling round and fallback counters. Serving uses [`GLOBAL`];
+    /// unit tests can construct an isolated instance so parallel tests never
+    /// race process-global atomics.
+    pub(super) struct SamplingStats {
+        /// Sampled rounds routed into the device terminal rather than the CPU path.
+        device_rounds: AtomicU64,
+        /// Rounds that took the whole-round CPU logits path (every row
+        /// unservable such as `top_k >= 257`, `probe_rows_wanted` recording
+        /// raw decode rows, or a layout without the sampled terminal). Compact
+        /// all-greedy rounds run device checked argmax without downloading
+        /// logits and are not counted here.
+        cpu_rounds: AtomicU64,
+        /// Rows the device selected.
+        device_rows: AtomicU64,
+        /// Rows the host routed to the CPU sampler before the launch.
+        planned_fallback_rows: AtomicU64,
+        /// Rows the device launched but reported a non-OK, non-request-fault status
+        /// for (`INTERNAL`), and which the host re-sampled on the CPU.
+        refused_fallback_rows: AtomicU64,
+        /// Finishing frontier rows whose full row was downloaded from the device
+        /// because retention needed it (prefix caching enabled and the row was not
+        /// already on the host).
+        frontier_download_rows: AtomicU64,
+        /// Finishing frontier rows the retention gate **skipped**: prefix caching is
+        /// disabled and no frontier will be stored, or the finishing client has
+        /// disconnected. Each skipped row is one `ROW_BYTES` full-row transfer the
+        /// pre-chunk-4b code issued unconditionally (design §10.4).
+        frontier_gated_rows: AtomicU64,
+        /// Bytes `frontier_gated_rows` would have cost. This is the **gate**
+        /// removal only (serial and independent lane both paid it before 4b).
+        frontier_gated_bytes: AtomicU64,
+        /// Finishing frontier rows retained in place from bytes the round had already
+        /// downloaded (a fallback row). On the **serial** lane the pre-4b code never
+        /// transferred these (`retain_from_device` short-circuited on packed bytes);
+        /// on the **independent** lane it did (`download_logits` downloaded every
+        /// entry of `frontier_downloads`), so only the independent-lane rows are a
+        /// byte saving. The two cases are therefore counted separately.
+        frontier_packed_rows: AtomicU64,
+        /// Independent-lane packed-frontier transfers removed. Kept apart from
+        /// `frontier_gated_bytes` so no number is presented as the total saving
+        /// (chunk-4b review FIX 2).
+        frontier_packed_saved_bytes: AtomicU64,
+    }
+
+    pub(super) static GLOBAL: SamplingStats = SamplingStats::new();
+
+    impl SamplingStats {
+        pub(super) const fn new() -> Self {
+            const ZERO: AtomicU64 = AtomicU64::new(0);
+            Self {
+                device_rounds: ZERO,
+                cpu_rounds: ZERO,
+                device_rows: ZERO,
+                planned_fallback_rows: ZERO,
+                refused_fallback_rows: ZERO,
+                frontier_download_rows: ZERO,
+                frontier_gated_rows: ZERO,
+                frontier_gated_bytes: ZERO,
+                frontier_packed_rows: ZERO,
+                frontier_packed_saved_bytes: ZERO,
+            }
+        }
+
+        pub(super) fn record_frontier_download(&self, rows: usize) {
+            self.frontier_download_rows.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+
+        /// Record `rows` frontiers the gate skipped, and the bytes they would have cost.
+        pub(super) fn record_frontier_gated(&self, rows: usize, row_bytes: usize) {
+            self.frontier_gated_rows.fetch_add(rows as u64, Ordering::Relaxed);
+            self.frontier_gated_bytes
+                .fetch_add(rows as u64 * row_bytes as u64, Ordering::Relaxed);
+        }
+
+        /// Record `rows` packed frontier retentions. `transferred_before` is true only
+        /// on the independent lane, which downloaded every frontier row before 4b.
+        pub(super) fn record_frontier_packed(&self, rows: usize, row_bytes: usize, transferred_before: bool) {
+            self.frontier_packed_rows.fetch_add(rows as u64, Ordering::Relaxed);
+            if transferred_before {
+                self.frontier_packed_saved_bytes
+                    .fetch_add(rows as u64 * row_bytes as u64, Ordering::Relaxed);
+            }
+        }
+
+        pub(super) fn record_round(&self, device_round: bool, device_rows: usize, planned: usize) {
+            if device_round {
+                self.device_rounds.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.cpu_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            self.device_rows.fetch_add(device_rows as u64, Ordering::Relaxed);
+            self.planned_fallback_rows.fetch_add(planned as u64, Ordering::Relaxed);
+        }
+
+        /// Account for a round that did not enter the device sampling terminal.
+        ///
+        /// `CompactGreedy` runs device checked argmax (`execute_greedy` /
+        /// `execute_shared_greedy`) and downloads only ids + scores — never full
+        /// logits and never host sampling — so it must not increment
+        /// `cpu_fallback_rounds` (and because it bypasses `SamplingPlan`, it is
+        /// outside `device_rounds` as well). Only `CpuFallback` downloads full
+        /// logits for CPU selection and increments `cpu_fallback_rounds`.
+        pub(super) fn record_logits_path(&self, path: super::RoundSamplingPath) {
+            debug_assert_ne!(path, super::RoundSamplingPath::DeviceSampled);
+            if path == super::RoundSamplingPath::CpuFallback {
+                self.record_round(false, 0, 0);
+            }
+        }
+
+        pub(super) fn record_refused(&self, rows: usize) {
+            self.refused_fallback_rows.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+
+        /// The exported snapshot: the device-terminal counters under the stats
+        /// JSON's `target_sampling` key. A fallback is therefore visible to an
+        /// operator, not only in the `WARN` log line.
+        pub(super) fn snapshot(&self) -> serde_json::Value {
+            let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+            serde_json::json!({
+                "device_rounds": get(&self.device_rounds),
+                "cpu_fallback_rounds": get(&self.cpu_rounds),
+                "device_rows": get(&self.device_rows),
+                "planned_fallback_rows": get(&self.planned_fallback_rows),
+                "refused_fallback_rows": get(&self.refused_fallback_rows),
+                "frontier_download_rows": get(&self.frontier_download_rows),
+                "frontier_gated_rows": get(&self.frontier_gated_rows),
+                "frontier_gated_bytes": get(&self.frontier_gated_bytes),
+                "frontier_packed_rows": get(&self.frontier_packed_rows),
+                "frontier_packed_saved_bytes": get(&self.frontier_packed_saved_bytes),
+            })
+        }
+    }
 
     pub(super) fn record_frontier_download(rows: usize) {
-        FRONTIER_DOWNLOAD_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
+        GLOBAL.record_frontier_download(rows);
     }
 
-    /// Record `rows` frontiers the gate skipped, and the bytes they would have cost.
     pub(super) fn record_frontier_gated(rows: usize, row_bytes: usize) {
-        FRONTIER_GATED_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
-        FRONTIER_GATED_BYTES.fetch_add(rows as u64 * row_bytes as u64, Ordering::Relaxed);
+        GLOBAL.record_frontier_gated(rows, row_bytes);
     }
 
-    /// Record `rows` packed frontier retentions. `transferred_before` is true only
-    /// on the independent lane, which downloaded every frontier row before 4b.
     pub(super) fn record_frontier_packed(rows: usize, row_bytes: usize, transferred_before: bool) {
-        FRONTIER_PACKED_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
-        if transferred_before {
-            FRONTIER_PACKED_SAVED_BYTES.fetch_add(rows as u64 * row_bytes as u64, Ordering::Relaxed);
-        }
+        GLOBAL.record_frontier_packed(rows, row_bytes, transferred_before);
     }
 
     pub(super) fn record_round(device_round: bool, device_rows: usize, planned: usize) {
-        if device_round {
-            DEVICE_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        } else {
-            CPU_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        }
-        DEVICE_ROWS.fetch_add(device_rows as u64, Ordering::Relaxed);
-        PLANNED_FALLBACK_ROWS.fetch_add(planned as u64, Ordering::Relaxed);
+        GLOBAL.record_round(device_round, device_rows, planned);
+    }
+
+    pub(super) fn record_logits_path(path: super::RoundSamplingPath) {
+        GLOBAL.record_logits_path(path);
     }
 
     pub(super) fn record_refused(rows: usize) {
-        REFUSED_FALLBACK_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
+        GLOBAL.record_refused(rows);
     }
 
-    /// The exported snapshot: the device-terminal counters under the stats
-    /// JSON's `target_sampling` key. A fallback is therefore visible to an
-    /// operator, not only in the `WARN` log line.
     pub(super) fn snapshot() -> serde_json::Value {
-        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        serde_json::json!({
-            "device_rounds": get(&DEVICE_ROUNDS),
-            "cpu_fallback_rounds": get(&CPU_ROUNDS),
-            "device_rows": get(&DEVICE_ROWS),
-            "planned_fallback_rows": get(&PLANNED_FALLBACK_ROWS),
-            "refused_fallback_rows": get(&REFUSED_FALLBACK_ROWS),
-            "frontier_download_rows": get(&FRONTIER_DOWNLOAD_ROWS),
-            "frontier_gated_rows": get(&FRONTIER_GATED_ROWS),
-            "frontier_gated_bytes": get(&FRONTIER_GATED_BYTES),
-            "frontier_packed_rows": get(&FRONTIER_PACKED_ROWS),
-            "frontier_packed_saved_bytes": get(&FRONTIER_PACKED_SAVED_BYTES),
-        })
+        GLOBAL.snapshot()
     }
 }
 
@@ -1504,10 +1576,11 @@ pub(super) mod sampling_stats {
 /// | [`SamplingRoute::DeviceOrdered`] | `top_k in 1..=256` (ordered path), or `top_k == 0 && top_p < 1.0` (K5 case 3) | K1 → K3 → K4 → K5 |
 /// | [`SamplingRoute::CpuFallback`] | the device cannot serve this row (below) | CPU sampler on the downloaded row |
 ///
-/// The all-greedy, unconstrained, untraced round never reaches the router: it is
-/// the `compact` flag that selects the existing compact lane (K1 argmax + two
-/// small D2H) without building a `SamplingPlan` at all, so there is no plan-level
-/// route for it.
+/// The all-greedy, unconstrained, untraced round (without probe rows) never
+/// reaches the router: [`RoundSamplingPath::CompactGreedy`] selects the compact
+/// greedy lane (`cuda_logits_argmax_checked_f32_async` + two small D2H copies)
+/// without building a `SamplingPlan` at all, so there is no plan-level route
+/// for it.
 ///
 /// `DeviceOrdered` deliberately does **not** distinguish `top_k < survivor_count`
 /// from `top_k >= survivor_count`: K3/K4 are a per-row no-op in the second case
@@ -1853,13 +1926,80 @@ pub(super) fn probe_rows_wanted<'a>(active: &[Option<Active<'a>>], members: &[us
         request.job.probe.as_ref().is_some_and(|p| request.generated < p.spec.record_rows)))
 }
 
-fn round_has_device_rows<'a>(active: &[Option<Active<'a>>], members: &[usize]) -> bool {
-    !probe_rows_wanted(active, members) && !members.is_empty()
-        && members.iter().any(|&slot| {
+/// Which terminal execution path a decode round takes.
+///
+/// Shared by both `single_lane_round` and `independent::lane` so the single-lane
+/// and dual-lane schedulers cannot drift on execution or `sampling_stats`
+/// accounting:
+///
+/// - [`RoundSamplingPath::CompactGreedy`]: all-greedy, unconstrained, untraced,
+///   no probe rows. Runs `cuda_logits_argmax_checked_f32_async` on the device
+///   and downloads only ids + scores (`8 B/row`). Never downloads full logits
+///   and never samples on the host, so it is **not** a CPU fallback.
+/// - [`RoundSamplingPath::DeviceSampled`]: layout supports the sampled terminal
+///   and at least one row is device-servable (and no probe rows requested).
+///   Builds a [`SamplingRound`], runs the device sampler, and records
+///   `device_rounds` plus per-row planned/refused fallback counts.
+/// - [`RoundSamplingPath::CpuFallback`]: every other non-compact shape (every
+///   row unservable such as `top_k >= 257`, `probe_rows_wanted` requiring raw
+///   decode logits, or a layout without the sampled terminal). Downloads full
+///   logits for CPU selection and increments `cpu_fallback_rounds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoundSamplingPath {
+    CompactGreedy,
+    DeviceSampled,
+    CpuFallback,
+}
+
+/// Pure round-level terminal classifier shared by `single_lane_round` and
+/// `independent::lane`.
+pub(super) fn classify_round_sampling(
+    supports_sampled_terminal: bool,
+    logit_trace: bool,
+    probe_rows: bool,
+    members: impl IntoIterator<Item = (bool, cuteafd_core::TargetSamplingParams)>,
+) -> RoundSamplingPath {
+    let mut any_member = false;
+    let mut all_unconstrained_greedy = true;
+    let mut any_device_servable = false;
+    for (constrained, params) in members {
+        any_member = true;
+        if constrained || !params.is_greedy() {
+            all_unconstrained_greedy = false;
+        }
+        if sampling_route(params).device_served() {
+            any_device_servable = true;
+        }
+    }
+    if !logit_trace && !probe_rows && any_member && all_unconstrained_greedy {
+        RoundSamplingPath::CompactGreedy
+    } else if use_sampled_terminal(
+        supports_sampled_terminal,
+        !probe_rows && any_member && any_device_servable,
+    ) {
+        RoundSamplingPath::DeviceSampled
+    } else {
+        RoundSamplingPath::CpuFallback
+    }
+}
+
+/// Classify a decode lane round from the live `active` slots.
+pub(super) fn round_sampling_path<'a>(
+    supports_sampled_terminal: bool,
+    active: &[Option<Active<'a>>],
+    members: &[usize],
+    logit_trace: bool,
+) -> RoundSamplingPath {
+    classify_round_sampling(
+        supports_sampled_terminal,
+        logit_trace,
+        probe_rows_wanted(active, members),
+        members.iter().filter_map(|&slot| {
             active[slot]
                 .as_ref()
-                .is_some_and(|request| sampling_route(request.job.sampling).device_served())
-        })
+                .map(|request| (request.constraint.is_some(), request.job.sampling))
+        }),
+    )
 }
 
 /// Everything one sampled round needs, built once per lane round.
@@ -2233,26 +2373,29 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     }
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
-    let compact = !tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG)
-        && !probe_rows_wanted(active, members)
-        && members.iter().all(|&slot| {
-            let request = active[slot].as_ref().unwrap();
-            request.constraint.is_none() && request.job.sampling.is_greedy()
-        });
-    // Chunk-4a scope: a round is device-selected whenever the layout supports
-    // the terminal and at least one row is device-servable. Each row's own
-    // parameters then decide its kernels (K1, K1->K2 or K1->K3->K4->K5), and a
-    // row the device cannot serve is re-sampled on the CPU inside the same
-    // round. Only two shapes still take the whole-round CPU path: the `compact`
-    // greedy lane above (which never reaches the sampler), and a round in which
-    // **every** row is unservable — there the device launch would select nothing
-    // and the rows' logits have to be downloaded anyway.
-    //
-    // A traced round still takes this path, but `SamplingRound::trace_rows` then
-    // downloads every row for `top_two`.
-    let sampling_round = (!compact && round_has_device_rows(active, members)).then(||
-        build_sampling_round(active, members, &inputs,
-            tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG))).transpose()?;
+    // Chunk-4a scope: every decode round takes one of three paths decided once
+    // by `round_sampling_path` (shared with `independent::lane`):
+    // - `CompactGreedy`: all-greedy, unconstrained, untraced, no probe rows ->
+    //   device checked argmax (`execute_greedy`), no full logits download, not
+    //   a CPU fallback;
+    // - `DeviceSampled`: at least one device-servable row -> device sampler
+    //   terminal (`execute_sampled_rows`), with per-row CPU fallback for any
+    //   unservable/refused row (and full-row downloads when traced);
+    // - `CpuFallback`: every row unservable or `probe_rows_wanted` -> full
+    //   logits download + host selection (`cpu_fallback_rounds`).
+    let logit_trace = tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG);
+    let path = round_sampling_path(
+        <TargetPass<'_, '_> as VerificationTarget<'_>>::SUPPORTS_SAMPLED_TERMINAL,
+        active,
+        members,
+        logit_trace,
+    );
+    let sampling_round = match path {
+        RoundSamplingPath::DeviceSampled => {
+            Some(build_sampling_round(active, members, &inputs, logit_trace)?)
+        }
+        RoundSamplingPath::CompactGreedy | RoundSamplingPath::CpuFallback => None,
+    };
     let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative)?);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
@@ -2308,12 +2451,19 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             total_us=started.elapsed().as_micros() as u64, "native scheduler round");
         return Ok(());
     }
-    // No device terminal ran on this branch, so **no** rows were device-selected:
-    // the round is a CPU round with zero device rows, exactly what the counter
-    // must say. Counting the rows that merely *would have been* servable would
-    // make the export claim device work that never happened.
-    sampling_stats::record_round(false, 0, 0);
-    let next = runtime.block_on(execute_logits(lib, pass, requests, &mut batch, transport, capture, compact));
+    // Compact greedy runs checked argmax on the device and never downloads
+    // logits; only `CpuFallback` downloads logits for host selection and
+    // increments `cpu_fallback_rounds` (with zero device rows).
+    sampling_stats::record_logits_path(path);
+    let next = runtime.block_on(execute_logits(
+        lib,
+        pass,
+        requests,
+        &mut batch,
+        transport,
+        capture,
+        path == RoundSamplingPath::CompactGreedy,
+    ));
     let executed_us = started.elapsed().as_micros() as u64;
     let result = (|| -> Result<()> {
         let next = next?;
@@ -3482,6 +3632,327 @@ mod sampling_tests {
         assert_eq!(field(&after, "refused_fallback_rows"),
             field(&before, "refused_fallback_rows") + 2);
         assert_eq!(field(&after, "cpu_fallback_rounds"), field(&before, "cpu_fallback_rounds"));
+    }
+
+    /// Compact all-greedy rounds execute device checked argmax (`execute_greedy`
+    /// / `execute_shared_greedy`) without downloading full logits, so they must
+    /// never increment `cpu_fallback_rounds`. Actual whole-round CPU fallbacks
+    /// (all rows unservable, probe row capture, or layouts lacking the sampled
+    /// terminal for non-compact rounds) must still increment `cpu_fallback_rounds`.
+    #[test]
+    fn compact_greedy_rounds_are_not_counted_as_cpu_fallbacks() {
+        use cuteafd_core::TargetSamplingParams as P;
+        let field = |value: &serde_json::Value, name: &str| value[name].as_u64().unwrap();
+        let greedy = P::greedy();
+        let fast = P::new(0.7, 1.0, None, 0.05, 2).unwrap();
+        let ordered = P::new(0.7, 0.9, Some(40), 0.0, 3).unwrap();
+        let unservable = P::new(0.7, 1.0, Some(300), 0.0, 4).unwrap();
+
+        // Compact rounds: all-greedy, unconstrained, untraced, no probe rows —
+        // regardless of whether the layout has the sampled terminal.
+        for supports_terminal in [true, false] {
+            assert_eq!(
+                classify_round_sampling(supports_terminal, false, false, [(false, greedy)]),
+                RoundSamplingPath::CompactGreedy
+            );
+            assert_eq!(
+                classify_round_sampling(
+                    supports_terminal,
+                    false,
+                    false,
+                    [(false, greedy), (false, P::new(0.9, 1.0, Some(1), 0.0, 9).unwrap())],
+                ),
+                RoundSamplingPath::CompactGreedy
+            );
+        }
+
+        // Non-compact device-servable shapes use the device sampled terminal.
+        for members in [
+            vec![(true, greedy)],
+            vec![(false, fast)],
+            vec![(false, ordered)],
+            vec![(true, ordered)],
+            vec![(false, greedy), (false, unservable)],
+            vec![(false, fast), (false, unservable)],
+        ] {
+            assert_eq!(
+                classify_round_sampling(true, false, false, members.clone()),
+                RoundSamplingPath::DeviceSampled
+            );
+            // Without a sampled terminal, non-compact shapes fall back to CPU.
+            assert_eq!(
+                classify_round_sampling(false, false, false, members),
+                RoundSamplingPath::CpuFallback
+            );
+        }
+        // Traced greedy leaves compact so `top_two` can be logged, taking the
+        // device terminal when available and CPU fallback otherwise.
+        assert_eq!(
+            classify_round_sampling(true, true, false, [(false, greedy)]),
+            RoundSamplingPath::DeviceSampled
+        );
+        assert_eq!(
+            classify_round_sampling(false, true, false, [(false, greedy)]),
+            RoundSamplingPath::CpuFallback
+        );
+
+        // Actual whole-round CPU fallback shapes:
+        let cpu_cases: Vec<(&str, RoundSamplingPath)> = vec![
+            (
+                "all-unservable stochastic (top_k > 256)",
+                classify_round_sampling(true, false, false, [(false, unservable)]),
+            ),
+            (
+                "multiple constrained unservable members",
+                classify_round_sampling(true, false, false, [(true, unservable), (false, unservable)]),
+            ),
+            (
+                "traced all-unservable round",
+                classify_round_sampling(true, true, false, [(false, unservable)]),
+            ),
+            (
+                "probe rows wanted even for unconstrained greedy",
+                classify_round_sampling(true, false, true, [(false, greedy)]),
+            ),
+            (
+                "no sampled terminal for constrained greedy",
+                classify_round_sampling(false, false, false, [(true, greedy)]),
+            ),
+            (
+                "no sampled terminal for stochastic",
+                classify_round_sampling(false, false, false, [(false, fast)]),
+            ),
+            (
+                "empty member set never claims compact",
+                classify_round_sampling(true, false, false, std::iter::empty()),
+            ),
+        ];
+
+        // Use an isolated `SamplingStats` instance so asserting both the
+        // no-op compact half and the incrementing CPU-fallback half can never
+        // race process-global tests running in parallel.
+        let stats = sampling_stats::SamplingStats::new();
+        for _ in 0..5 {
+            stats.record_logits_path(RoundSamplingPath::CompactGreedy);
+        }
+        let after_compact = stats.snapshot();
+        assert_eq!(field(&after_compact, "cpu_fallback_rounds"), 0,
+            "compact greedy rounds must not increment cpu_fallback_rounds");
+        assert_eq!(field(&after_compact, "device_rounds"), 0,
+            "compact greedy bypasses SamplingPlan and does not increment device_rounds");
+        assert_eq!(field(&after_compact, "device_rows"), 0);
+        assert_eq!(field(&after_compact, "planned_fallback_rows"), 0);
+        assert_eq!(field(&after_compact, "refused_fallback_rows"), 0);
+
+        for (index, (label, path)) in cpu_cases.iter().enumerate() {
+            assert_eq!(*path, RoundSamplingPath::CpuFallback, "{label}");
+            stats.record_logits_path(*path);
+            let snap = stats.snapshot();
+            assert_eq!(
+                field(&snap, "cpu_fallback_rounds"),
+                (index + 1) as u64,
+                "{label} must increment cpu_fallback_rounds"
+            );
+            assert_eq!(field(&snap, "device_rounds"), 0, "{label}");
+            assert_eq!(field(&snap, "device_rows"), 0, "{label}");
+        }
+
+        // Also verify the process-global forwarding path is a strict no-op for
+        // `CompactGreedy` (safe in parallel because it does not mutate GLOBAL).
+        let global_before = sampling_stats::snapshot();
+        sampling_stats::record_logits_path(RoundSamplingPath::CompactGreedy);
+        let global_after = sampling_stats::snapshot();
+        assert_eq!(
+            field(&global_after, "cpu_fallback_rounds"),
+            field(&global_before, "cpu_fallback_rounds"),
+            "global record_logits_path(CompactGreedy) must leave cpu_fallback_rounds unchanged"
+        );
+    }
+
+    /// `round_sampling_path` wires `Active` constraints, sampling parameters,
+    /// and `probe_rows_wanted` transitions into `classify_round_sampling`.
+    #[test]
+    fn round_sampling_path_reads_live_active_probes_and_sampling() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use cuteafd_core::TargetSamplingParams as P;
+        let dir = tempfile::tempdir().unwrap();
+        let vocab: serde_json::Map<String, serde_json::Value> =
+            [("a", 0u32), ("b", 1)].into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+        let tok = serde_json::json!({"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,
+            "decoder":null,"model":{"type":"WordLevel","vocab":vocab,"unk_token":"a"}});
+        std::fs::write(dir.path().join("tokenizer.json"), tok.to_string()).unwrap();
+
+        let make_active = |id: u64, sampling: P, probe: Option<std::sync::Arc<Probe>>, generated: usize| {
+            let (events, _rx) = mpsc::unbounded_channel();
+            let job = NativeRequest {
+                image_groups: Vec::new(), prefix_cache_source: Default::default(),
+                finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
+                constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
+                max_tokens: 16, sampling, stop_token_ids: Vec::new(), events, usage: None, probe,
+            };
+            let loop_abort = crate::shared::loop_abort::LoopAbortConfig::default()
+                .guard(job.finish_detail.clone(), id);
+            Active {
+                constraint: None,
+                ticket: console::Ticket::new(id, 0, None),
+                lease: CacheLease::unbound_for_test(id as usize),
+                job,
+                decoder: cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap(),
+                anchor: 0, generated, buffered: 0, finished: false, cacheable: false, failed: false,
+                tokens: Vec::new(), image_keys: super::super::prefix::media_keys(&[], &[]).unwrap(),
+                next_after_commit: None,
+                reserve: KvReserve::new(
+                    cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 4).unwrap(),
+                    UNIT_TOKENS,
+                ).lease(1, 4, 1, usize::MAX).unwrap(),
+                stalled: false,
+                loop_abort,
+            }
+        };
+
+        let greedy = P::greedy();
+        let servable = P::new(0.7, 1.0, None, 0.0, 1).unwrap();
+        let unservable = P::new(0.7, 1.0, Some(300), 0.0, 2).unwrap();
+        let probe = Some(Probe::new(ProbeSpec { record_rows: 2, ..Default::default() }));
+
+        let mut active: [Option<Active<'static>>; 4] = [
+            Some(make_active(1, greedy, None, 0)),
+            Some(make_active(2, greedy, probe, 0)),
+            Some(make_active(3, servable, None, 0)),
+            Some(make_active(4, unservable, None, 0)),
+        ];
+        // Pure unconstrained greedy -> CompactGreedy.
+        assert_eq!(round_sampling_path(true, &active, &[0], false), RoundSamplingPath::CompactGreedy);
+        // Greedy with active probe recording rows (generated 0 < record_rows 2) -> CpuFallback.
+        assert_eq!(round_sampling_path(true, &active, &[1], false), RoundSamplingPath::CpuFallback);
+        assert_eq!(round_sampling_path(true, &active, &[0, 1], false), RoundSamplingPath::CpuFallback);
+        // Once probe finishes recording (generated == record_rows), returns to CompactGreedy.
+        active[1].as_mut().unwrap().generated = 2;
+        assert_eq!(round_sampling_path(true, &active, &[1], false), RoundSamplingPath::CompactGreedy);
+        // Servable stochastic -> DeviceSampled; all-unservable -> CpuFallback; mixed -> DeviceSampled.
+        assert_eq!(round_sampling_path(true, &active, &[2], false), RoundSamplingPath::DeviceSampled);
+        assert_eq!(round_sampling_path(true, &active, &[3], false), RoundSamplingPath::CpuFallback);
+        assert_eq!(round_sampling_path(true, &active, &[0, 3], false), RoundSamplingPath::DeviceSampled);
+    }
+
+    /// Inside a device-sampled round, `INTERNAL` status becomes a counted
+    /// `refused_fallback_rows` fallback while `NONFINITE_LOGIT` / `EMPTY_CANDIDATES`
+    /// stay hard errors rather than silent refusals or `cpu_fallback_rounds`.
+    #[test]
+    fn device_round_accounting_tracks_refused_and_rejects_nonfinite_status() {
+        use cuteafd_core::TargetSamplingParams as P;
+        let field = |value: &serde_json::Value, name: &str| value[name].as_u64().unwrap();
+        let members = vec![
+            SamplingMember { params: P::greedy(), base_position: 0, row_masks: vec![None] },
+            SamplingMember {
+                params: P::new(0.7, 0.9, Some(40), 0.0, 5).unwrap(),
+                base_position: 10,
+                row_masks: vec![None],
+            },
+            SamplingMember {
+                params: P::new(0.7, 1.0, Some(300), 0.0, 6).unwrap(),
+                base_position: 20,
+                row_masks: vec![None],
+            },
+        ];
+        let inputs = vec![vec![0], vec![0], vec![0]];
+        let plan = build_target_sampling_plan(&members, &inputs).unwrap();
+        let round = SamplingRound { plan, arena: Vec::new(), trace_rows: Vec::new() };
+        let logits = cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: std::ptr::null_mut(),
+            bytes: 0,
+            ..Default::default()
+        };
+
+        // Row 0 OK, Row 1 INTERNAL (refused -> CPU re-sample), Row 2 planned fallback.
+        let sampled_refused = crate::families::deepseek_v41::v41_target_head::SampledTargetRows {
+            ids: vec![11, 22, 33],
+            scores: vec![1.0, 1.0, 1.0],
+            status: vec![
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK,
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_INTERNAL,
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK,
+            ],
+            status_detail: vec![0; 3],
+            logits,
+        };
+        let (device_rows, refused) = admit_device_rows(&round, &sampled_refused).unwrap();
+        assert_eq!(device_rows, vec![0]);
+        assert_eq!(refused, vec![1]);
+        sampled_refused.check_status(&device_rows).unwrap();
+        assert_eq!(round.fallback_rows(&refused), vec![1, 2]);
+
+        let stats = sampling_stats::SamplingStats::new();
+        let planned = (0..round.plan.rows.len()).filter(|&r| round.plan.planned_fallback(r)).count();
+        stats.record_refused(refused.len());
+        stats.record_round(true, device_rows.len(), planned);
+        let snap = stats.snapshot();
+        assert_eq!(field(&snap, "device_rounds"), 1);
+        assert_eq!(field(&snap, "cpu_fallback_rounds"), 0);
+        assert_eq!(field(&snap, "device_rows"), 1);
+        assert_eq!(field(&snap, "planned_fallback_rows"), 1);
+        assert_eq!(field(&snap, "refused_fallback_rows"), 1);
+
+        // Non-finite logit status stays a hard request fault, never a refusal.
+        let sampled_nonfinite = crate::families::deepseek_v41::v41_target_head::SampledTargetRows {
+            ids: vec![11, 22, 33],
+            scores: vec![f32::NAN, 1.0, 1.0],
+            status: vec![
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_NONFINITE_LOGIT,
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK,
+                cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK,
+            ],
+            status_detail: vec![0; 3],
+            logits,
+        };
+        let (device_rows, refused) = admit_device_rows(&round, &sampled_nonfinite).unwrap();
+        assert_eq!(device_rows, vec![0, 1]);
+        assert!(refused.is_empty(), "non-finite status is a hard error, not a device refusal");
+        assert!(sampled_nonfinite.check_status(&device_rows).is_err());
+    }
+
+    /// Both `single_lane_round` and `independent::lane` must route through the
+    /// shared `round_sampling_path` + `sampling_stats::record_logits_path`
+    /// helpers and never call `sampling_stats::record_round(false, ...)`
+    /// directly — otherwise compact single-lane rounds silently drift back
+    /// into incrementing `cpu_fallback_rounds`.
+    #[test]
+    fn single_lane_and_independent_share_round_sampling_accounting() {
+        let scheduler = include_str!("scheduler.rs");
+        let code = scheduler.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
+        let single = code
+            .split_once("\nfn single_lane_round<")
+            .expect("single_lane_round")
+            .1
+            .split_once("\nfn sample_target_rows(")
+            .expect("end of single_lane_round")
+            .0;
+        assert!(single.contains("let path = round_sampling_path("));
+        assert!(single.contains("sampling_stats::record_logits_path(path);"));
+        assert!(single.contains("path == RoundSamplingPath::CompactGreedy"));
+        assert!(
+            !single.contains("sampling_stats::record_round(false"),
+            "single_lane_round must route through record_logits_path, never unconditional record_round(false, ...)"
+        );
+
+        let independent = include_str!("scheduler/independent.rs");
+        let independent_code = independent.split("#[cfg(test)]").next().unwrap();
+        assert!(independent_code.contains("let path = round_sampling_path("));
+        assert!(independent_code.contains("sampling_stats::record_logits_path(path);"));
+        assert!(
+            !independent_code.contains("sampling_stats::record_round(false"),
+            "independent::lane must route through record_logits_path"
+        );
+        let compact_arm = independent_code
+            .split_once("RoundSamplingPath::CompactGreedy => {")
+            .expect("independent compact arm")
+            .1
+            .split_once("RoundSamplingPath::DeviceSampled => {")
+            .expect("independent sampled arm")
+            .0;
+        assert!(compact_arm.contains("execute_shared_greedy("));
+        assert!(!compact_arm.contains("record_logits_path") && !compact_arm.contains("record_round"));
     }
 
     /// Chunk-4b retention gate: a finishing frontier is downloaded **only** when

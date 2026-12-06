@@ -299,42 +299,41 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let current = batch.as_mut().unwrap();
                 let batch_id = current.cache()?.identity();
                 let selected: Vec<_> = (0..current.cache()?.positions().len()).collect();
-                let active_borrow = active.borrow();
-                let compact = !tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG)
-                    && !super::probe_rows_wanted(&active_borrow, &members)
-                    && members.iter().all(|&slot| {
-                        let request = active_borrow[slot].as_ref().unwrap();
-                        request.constraint.is_none() && request.job.sampling.is_greedy()
-                    });
-                drop(active_borrow);
-                // Chunk 4a: a lane round is device-selected whenever the layout
-                // supports the terminal and at least one row is servable; each
-                // row's parameters then decide its kernels, and an unservable
-                // row is re-sampled on the CPU inside the same round. A round
-                // whose every row is unservable, or a layout without the
-                // terminal, keeps the whole-round CPU path.
+                let logit_trace = tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG);
+                let path = round_sampling_path(
+                    P::SUPPORTS_SAMPLED_TERMINAL,
+                    &active.borrow(),
+                    &members,
+                    logit_trace,
+                );
+                // Chunk 4a: a lane round is classified once by
+                // `round_sampling_path` (shared with `single_lane_round`):
+                // compact greedy runs device checked argmax without touching
+                // `cpu_fallback_rounds`, device-sampled rounds run the sampler
+                // terminal with per-row fallback, and only `CpuFallback`
+                // downloads full logits and increments `cpu_fallback_rounds`.
                 let mut round = None;
-                let next = if compact {
-                    let greedy = unsafe { pass.execute_shared_greedy(requests, current, transport, 0, &selected).await? };
-                    if tracing::enabled!(target: "cuteafd::timing", tracing::Level::DEBUG) {
-                        tracing::debug!(target: "cuteafd::timing", lane,
-                            pass_us=started.elapsed().as_micros() as u64 - prepared_us, "independent greedy pass returned");
+                let next = match path {
+                    RoundSamplingPath::CompactGreedy => {
+                        let greedy = unsafe { pass.execute_shared_greedy(requests, current, transport, 0, &selected).await? };
+                        if tracing::enabled!(target: "cuteafd::timing", tracing::Level::DEBUG) {
+                            tracing::debug!(target: "cuteafd::timing", lane,
+                                pass_us=started.elapsed().as_micros() as u64 - prepared_us, "independent greedy pass returned");
+                        }
+                        ScoreRows::from_greedy(scores::VOCAB, greedy)?
                     }
-                    ScoreRows::from_greedy(scores::VOCAB, greedy)?
-                } else if use_sampled_terminal(P::SUPPORTS_SAMPLED_TERMINAL,
-                    round_has_device_rows(&active.borrow(), &members)) {
-                    let built = build_sampling_round(&active.borrow(), &members, &inputs,
-                        tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG))?;
-                    let scored = execute_shared_sampled_rows(pass, requests, current,
-                        transport, &built).await?;
-                    round = Some(built);
-                    scored
-                } else {
-                    // No device terminal ran, so no row was device-selected: the
-                    // counter must not claim the servable rows as device work.
-                    sampling_stats::record_round(false, 0, 0);
-                    unsafe { pass.execute_shared(requests, current, transport, 0, &selected).await?; }
-                    ScoreRows::new(scores::VOCAB, pass.download_logits(current, &selected).await?)?
+                    RoundSamplingPath::DeviceSampled => {
+                        let built = build_sampling_round(&active.borrow(), &members, &inputs, logit_trace)?;
+                        let scored = execute_shared_sampled_rows(pass, requests, current,
+                            transport, &built).await?;
+                        round = Some(built);
+                        scored
+                    }
+                    RoundSamplingPath::CpuFallback => {
+                        sampling_stats::record_logits_path(path);
+                        unsafe { pass.execute_shared(requests, current, transport, 0, &selected).await?; }
+                        ScoreRows::new(scores::VOCAB, pass.download_logits(current, &selected).await?)?
+                    }
                 };
                 let verify_us = started.elapsed().as_micros() as u64 - prepared_us;
                 tracing::debug!(target: "cuteafd::cost_model", batch=batch_id, lane, round_id,
