@@ -259,6 +259,18 @@ impl Fixture {
 
     pub fn module_path(&self) -> &std::path::Path { &self.module }
 
+    /// Report a measured device identity: SM count, compute capability and driver text.
+    pub fn configure_device_identity(&self, library: &NativeLibrary, sms: i32, major: i32, minor: i32,
+        driver: &str) -> Result<()> {
+        let driver = CString::new(driver)?;
+        // SAFETY: this private fixture export copies the bounded driver text synchronously.
+        unsafe {
+            library.lib.get::<unsafe extern "C" fn(i32, i32, i32, *const c_char)>(
+                b"fixture_configure_device_identity")?(sms, major, minor, driver.as_ptr());
+        }
+        Ok(())
+    }
+
     /// Register program ABI metadata; launches fail unless a reply behavior is registered.
     pub fn register_programs(&self, library: &NativeLibrary, entries: &[serde_json::Value]) -> Result<()> {
         for (index, entry) in entries.iter().enumerate() {

@@ -242,6 +242,21 @@ pub struct SparkRings {
     pub alignment: usize,
 }
 
+/// Bytes one admitted row lands in a Spark worker's intake owners: the coordinator's
+/// report check, the planner's Spark charge and Ergo's owner sizing all use this.
+/// Sum-reply workers land the request row, F32-route pairs and a BF16 accumulation
+/// row. Ergo's per-expert partial ranks land the request row, U32 expert ids and a
+/// U32 identity map, and reply partials from the mapped ring (no accumulation row);
+/// Ergo EXL3 owner I/O holds these planes plus its F32 planes.
+pub fn spark_worker_intake_row_bytes(geometry: ExpertGeometry, request_row_bytes: u64, partial_reply: bool) -> u64 {
+    let topk = geometry.topk as u64;
+    if partial_reply && geometry.family() == Some("ergo") {
+        request_row_bytes + topk * 4 + 4
+    } else {
+        request_row_bytes + topk * 8 + geometry.hidden as u64 * 2
+    }
+}
+
 impl SparkEndpoint {
     /// The planner and both transport peers use the same admitted ring depth.
     pub fn resolved_rings(self, rings: SparkRings) -> Option<SparkRings> {

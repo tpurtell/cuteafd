@@ -285,6 +285,8 @@ FULL_TESTS = (
     'families::kimi_k3::serve::tests::shared_prefill_policy_matches_planner_and_runtime_admission',
     'plan::families::kimi::tests::direct_layout_uses_shared_host_mark_rule_and_preserves_overrides',
     'plan::tests::v41_32gib_counts_share_pool_and_local_layer_admission',
+    # Four child-process expertd workers load and admit the 50-layer witness selection.
+    'families::ergo::serve::dry_run_tests::ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu',
     *INSTALLED_PLANNERS,
 )
 SLOW_TESTS = (('cuteafd-hostcache', 'stability_hc_5::soak_has_no_leak_and_balances_the_counters'),

@@ -498,7 +498,8 @@ impl SparkWorkingSet {
             let ring = SparkRingGeometry { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
                 slot_bytes: rings.slot_bytes, alignment: rings.alignment, endpoints: 1 };
             let io = self.rank_io_rows(rank, geometry, endpoint.capacity,
-                endpoint.ingress.request_row_bytes(geometry.hidden as usize), ring)?;
+                endpoint.ingress.request_row_bytes(geometry.hidden as usize),
+                endpoint.partial_reply_bytes.is_some(), ring)?;
             bytes.intake = bytes.intake.max(io.intake);
             if let cuteafd_core::SparkIngress::Bf16Decode { rows } = endpoint.ingress {
                 let decode = self.rank_io(rank, geometry, rows, true, ring)?;
@@ -553,15 +554,14 @@ impl SparkWorkingSet {
     pub fn rank_io(&self, rank: usize, geometry: ExpertGeometry, capacity: u32,
         bf16: bool, rings: SparkRingGeometry) -> Result<SparkIoBytes, PlacementError> {
         let hidden = geometry.hidden as usize;
-        self.rank_io_rows(rank, geometry, capacity, if bf16 { hidden * 2 } else { hidden + hidden / 32 }, rings)
+        self.rank_io_rows(rank, geometry, capacity, if bf16 { hidden * 2 } else { hidden + hidden / 32 }, false, rings)
     }
 
     /// [`Self::rank_io`] for `row_bytes`-wide request rows (any ingress).
     pub fn rank_io_rows(&self, rank: usize, geometry: ExpertGeometry, capacity: u32,
-        row_bytes: usize, rings: SparkRingGeometry) -> Result<SparkIoBytes, PlacementError> {
+        row_bytes: usize, partial_reply: bool, rings: SparkRingGeometry) -> Result<SparkIoBytes, PlacementError> {
         if !self.selected_ranks().contains(&rank) { return Ok(SparkIoBytes::default()); }
         let rows = capacity as u64;
-        let hidden = geometry.hidden as u64;
         let routes = geometry.topk as u64 * 8;
         let input = row_bytes as u64;
         let multiply = |stride: u64| rows.checked_mul(stride)
@@ -570,7 +570,7 @@ impl SparkWorkingSet {
             rings.depth, rings.slot_bytes, rings.alignment, rings.endpoints, row_bytes)
             .ok_or(PlacementError::Inventory("Spark ring geometry exceeds frame budget"))?;
         Ok(SparkIoBytes {
-            intake: multiply(input + routes + hidden * 2)?,
+            intake: multiply(cuteafd_core::spark_worker_intake_row_bytes(geometry, input, partial_reply))?,
             host_exchange: multiply(routes + geometry.reply_row_bytes().ok_or(PlacementError::Overflow("Spark reply row"))? as u64)?,
             row_indices: multiply(4)?,
             mapped_rings: mapped as u64,

@@ -209,13 +209,24 @@ struct device_info {
     uint64_t total_memory_bytes;
     char name[128], driver_version[64], runtime_version[64];
 };
+/* Opt-in measured identity (SM count, architecture, driver text); defaults keep one
+   synthetic SM, SM120 and no driver text, as before. */
+static int identity_sms = 1, identity_major = 12, identity_minor;
+static char identity_driver[64];
+void fixture_configure_device_identity(int sms, int major, int minor, const char *driver) {
+    identity_sms = sms; identity_major = major; identity_minor = minor;
+    snprintf(identity_driver, sizeof(identity_driver), "%s", driver ? driver : "");
+}
+/* A synthetic device count keeps owner construction CPU-only. */
+int cuteafd_sm_count(void) { return identity_sms; }
 int cuteafd_cuda_device_info(int device, struct device_info *info) {
     memset(info, 0, sizeof(*info));
     info->device_id = device;
     info->cuda_available = 1;
-    info->compute_capability_major = 12;
-    info->compute_capability_minor = 0;
+    info->compute_capability_major = identity_major;
+    info->compute_capability_minor = identity_minor;
     info->total_memory_bytes = memory_total[device];
+    snprintf(info->driver_version, sizeof(info->driver_version), "%s", identity_driver);
     return 0;
 }
 
@@ -1170,6 +1181,8 @@ int cuteafd_cuda_set_device(int device) {
     current_device = device;
     return 0;
 }
+/* Host-ordered fixture: every queued operation has completed when it returns. */
+int cuteafd_cuda_device_synchronize(void) { return 0; }
 
 static int fail_h2d_after = -1;
 void fixture_fail_h2d_after(int successful) { fail_h2d_after = successful; }

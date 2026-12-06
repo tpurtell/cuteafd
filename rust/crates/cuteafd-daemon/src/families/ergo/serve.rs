@@ -195,17 +195,19 @@ impl ServeArgs {
     }
 }
 
-fn open_spark<'a>(
-    library: &'a Arc<NativeLibrary>,
-    device: Device<'a>,
+/// Header-derived Spark admission of an admitted Ergo fit, up to the workers'
+/// validated reports and before any transport: every worker receives its
+/// selection, loads, builds its owners and reports. serve-ergo and the CPU
+/// dry-run (`dry_run_tests`) share it.
+pub(super) fn admit_spark(
     input: &PlanInput,
-    fit: &fit::AdmittedErgo,
+    spark: &placement::SparkWorkingSet,
     cfg: &ErgoConfig,
     prefill: PrefillPlan,
     decode: usize,
     peers: &[SocketAddr],
     policy: ErgoPartialPolicy,
-) -> Result<SparkLink<'a>> {
+) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
     let geometry = ExpertGeometry::ERGO;
     let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len())?;
@@ -233,20 +235,38 @@ fn open_spark<'a>(
         .as_ref()
         .context("Ergo selected checkpoint view absent")?;
     ensure!(
-        fit.spark.spark_ranks == peers.len() && !fit.spark.spark_layers.is_empty(),
+        spark.spark_ranks == peers.len() && !spark.spark_layers.is_empty(),
         "Ergo solved remote world mismatch"
     );
     SparkAdmission::plan_view(
         view,
         geometry,
         Some(catalog),
-        &fit.spark,
+        spark,
         peers.len(),
         admission,
         None,
     )?
     .with_execution_owners(vec![workspace; peers.len()])?
     .select(peers)?;
+    Ok(prepared)
+}
+
+fn open_spark<'a>(
+    library: &'a Arc<NativeLibrary>,
+    device: Device<'a>,
+    input: &PlanInput,
+    fit: &fit::AdmittedErgo,
+    cfg: &ErgoConfig,
+    prefill: PrefillPlan,
+    decode: usize,
+    peers: &[SocketAddr],
+    policy: ErgoPartialPolicy,
+) -> Result<SparkLink<'a>> {
+    let geometry = ExpertGeometry::ERGO;
+    let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy)?;
+    let spec = prepared.geometry();
+    let endpoint = spec.endpoints.endpoint;
     device.run(|| {
         let mut link = SparkLink::prepared(
             library,
@@ -1251,3 +1271,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "dry_run_tests.rs"]
+mod dry_run_tests;
