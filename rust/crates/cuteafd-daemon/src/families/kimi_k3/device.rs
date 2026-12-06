@@ -985,8 +985,18 @@ impl<'a> LocalLane<'a> {
     pub(super) fn rows(&self) -> usize { self.lane.rows() }
     pub(super) fn decode_rows(&self) -> usize { self.programs.decode_rows }
     fn decode_cap(&self) -> usize { cuteafd_loader::families::kimi_k3::decode_capacity(self.programs.decode_rows) }
+    pub(crate) fn check_context_live_ready(&self) -> Result<()> {
+        if let Some((context, _)) = &self.context {
+            context.exchange.check_live_ready()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_decode_buckets_active(&mut self, active: bool) -> Result<()> {
         ensure!(self.graph_untouched(), "Kimi decode graph bucket selection after graph capture");
+        if active {
+            self.check_context_live_ready()?;
+        }
         self.decode_buckets_active = active;
         Ok(())
     }
@@ -1407,7 +1417,14 @@ impl<'a> LocalLane<'a> {
         let staged = self.attention.take();
         let result = upload.and_then(|()| {
             if self.decode_buckets_active {
-                graphs.prewarm_bucketed_explicit_verify(&stream, rows, &keys, |key| self.submit_startup_graph(key))
+                let resident = graphs.prewarm_bucketed_explicit_verify(&stream, rows, &keys, |key| self.submit_startup_graph(key))?;
+                ensure!(
+                    resident == keys.len(),
+                    "Kimi bucketed explicit verify width {rows} left {} of {} graphs uncached",
+                    keys.len().saturating_sub(resident),
+                    keys.len()
+                );
+                Ok(resident)
             } else {
                 graphs.prewarm_explicit(&stream, &keys, |key| self.submit_startup_graph(key))
             }
@@ -1859,7 +1876,13 @@ impl<'a> LocalLane<'a> {
             if !live.is_null() {
                 ensure!(live as usize % 4 == 0, "Kimi context combine unaligned live_rows_ptr");
                 let combine = programs.combine_live.as_ref().context("Kimi context combine *_live program missing")?;
-                // SAFETY: startup validated the live no-sink h48 ABI and aligned live_rows_ptr;
+                let spec = combine.spec();
+                ensure!(
+                    rows <= usize::try_from(spec.capacity_rows).unwrap_or(0) && spec.scratch.is_empty(),
+                    "Kimi context combine live export {} cannot execute {rows} rows without scratch (capacity_rows={}, scratch={:?})",
+                    spec.name, spec.capacity_rows, spec.scratch
+                );
+                // SAFETY: startup validated the live no-sink h48 ABI, capacity, zero scratch, and aligned live_rows_ptr;
                 // fixed owners retain both partials and output through this exact stream.
                 unsafe { combine.launch(&[first.values, first.lse, second.values, second.lse,
                     batch.attention.ptr, batch.attention.ptr, live.cast_mut().cast()],

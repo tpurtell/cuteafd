@@ -571,6 +571,13 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    pub(crate) fn check_context_live_ready(&self) -> Result<()> {
+        for local in self.lanes.try_borrow()?.local.iter().flatten() {
+            local.check_context_live_ready()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_decode_graph_buckets(&self, active: bool) -> Result<()> {
         for local in self.lanes.try_borrow_mut()?.local.iter_mut().flatten() {
             local.set_decode_buckets_active(active)?;

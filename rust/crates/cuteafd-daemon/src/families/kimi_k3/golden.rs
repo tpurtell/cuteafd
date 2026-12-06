@@ -298,7 +298,9 @@ impl GoldenArgs {
             "decode": self.decode,
             "wide_batch": self.wide_batch,
             "decode_rows": self.resolved_decode_rows().ok(),
-            "verify_rows": self.verify_rows, "graphs": (self.decode || self.verify_rows.is_some() || self.wide_batch || self.resolved_attention() == cuteafd_loader::placement::AttentionPlacement::Context).then_some(&self.graphs), "grouped_kda": self.grouped_kda,
+            "verify_rows": self.verify_rows, "graphs": (self.decode || self.verify_rows.is_some() || self.wide_batch || self.resolved_attention() == cuteafd_loader::placement::AttentionPlacement::Context).then_some(&self.graphs),
+            "decode_graph_buckets": self.decode_graph_buckets.as_str(),
+            "grouped_kda": self.grouped_kda,
             "verify_limit": self.verify_limit, "prefill_rows": self.prefill_rows, "prefill_waves": self.prefill_waves})
     }
 
@@ -311,9 +313,11 @@ impl GoldenArgs {
     }
 
     fn loaded_provenance(&self, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
-        full: &KimiK3Config, cfg: &KimiK3Config, ownership: &super::startup::Ownership) -> Value {
+        full: &KimiK3Config, cfg: &KimiK3Config, ownership: &super::startup::Ownership,
+        decode_graph_buckets_active: bool) -> Value {
         let mut provenance = self.selected_provenance(view);
         provenance["resolved_ownership"] = serde_json::json!(ownership);
+        provenance["decode_graph_buckets_active"] = serde_json::json!(decode_graph_buckets_active);
         if self.last_layer.is_some() {
             provenance["diagnostic_only"] = serde_json::json!(true);
             provenance["partial_prefix"] = serde_json::json!(true);
@@ -709,7 +713,7 @@ fn score_windows(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engi
     use std::io::Write;
     let root = args.save_logits.as_deref().context("--nll requires --save-logits")?;
     std::fs::create_dir(root).context("Kimi logits output must be a new directory")?;
-    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership);
+    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership, engine.decode_buckets_active()?);
     let capture = Capture::new(args, windows, capacity, args.prefill()?.unit_rows as usize,
         provenance.clone())?;
     if let Some(capture) = &capture { engine.attach_capture(capture.clone())?; }
@@ -789,7 +793,7 @@ fn score_decode(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engin
     use std::io::Write;
     let root = args.save_logits.as_deref().context("--nll requires --save-logits")?;
     std::fs::create_dir(root).context("Kimi logits output must be a new directory")?;
-    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership);
+    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership, engine.decode_buckets_active()?);
     let family = engine.prefix_family()?;
     let library = engine.library();
     let mut records = Vec::new();
@@ -863,7 +867,7 @@ fn score_verify(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engin
     use std::io::Write;
     let root = args.save_logits.as_deref().context("--nll requires --save-logits")?;
     std::fs::create_dir(root).context("Kimi logits output must be a new directory")?;
-    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership);
+    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership, engine.decode_buckets_active()?);
     let family = engine.prefix_family()?;
     let library = engine.library();
     if graphs && verify > 64 {
@@ -963,7 +967,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
     ensure!(!windows.is_empty(), "Kimi --wide-batch needs at least one reference window");
     let root = args.save_logits.as_deref().context("--wide-batch requires --save-logits")?;
     std::fs::create_dir(root).context("Kimi wide-batch output must be a new directory")?;
-    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership);
+    let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership, engine.decode_buckets_active()?);
     let family = engine.prefix_family()?;
     let library = engine.library();
     let head_device = args.split_device.unwrap_or(args.device);
@@ -2065,6 +2069,56 @@ mod tests {
             parse(&["--mla-kv-cache", kv])?.validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
             parse(&["--split-device", "1", "--mla-kv-cache", kv])?.validate_integer_kv(&k3_bf16_cp, &k3_cfg)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn golden_provenance_records_decode_graph_buckets_mode_and_active_state() -> Result<()> {
+        use clap::Parser;
+        use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+
+        let parse = |extra: &[&str]| -> Result<GoldenArgs> {
+            let base = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
+                "--golden", "/reference", "--save-logits", "/output", "--decode"];
+            let crate::cli::Commands::KimiGolden(args) =
+                crate::cli::Cli::try_parse_from(base.into_iter().chain(extra.iter().copied()))?.command
+                else { panic!("Kimi golden") };
+            Ok(args)
+        };
+
+        let default_args = parse(&[])?;
+        let on_args = parse(&["--decode-graph-buckets", "on"])?;
+        let off_args = parse(&["--decode-graph-buckets", "off"])?;
+        assert_eq!(default_args.provenance()["decode_graph_buckets"], "auto");
+        assert_eq!(on_args.provenance()["decode_graph_buckets"], "on");
+        assert_eq!(off_args.provenance()["decode_graph_buckets"], "off");
+        assert_ne!(on_args.provenance(), off_args.provenance());
+        assert!(default_args.provenance().get("decode_graph_buckets_active").is_none());
+
+        let snap = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_kimi_snapshot(snap.path(), false);
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let ownership = super::super::startup::Ownership {
+            rtx_expert_layers: 0,
+            spark_layers: vec![],
+            inactive_seeded_layers: 0,
+            inactive_loaded_layers: 0,
+        };
+        let auto_active = default_args.loaded_provenance(&view, &cfg, &cfg, &ownership, true);
+        let auto_fallback = default_args.loaded_provenance(&view, &cfg, &cfg, &ownership, false);
+        assert_eq!(auto_active["decode_graph_buckets"], "auto");
+        assert_eq!(auto_active["decode_graph_buckets_active"], true);
+        assert_eq!(auto_fallback["decode_graph_buckets"], "auto");
+        assert_eq!(auto_fallback["decode_graph_buckets_active"], false);
+        assert_ne!(auto_active, auto_fallback);
+
+        let on_loaded = on_args.loaded_provenance(&view, &cfg, &cfg, &ownership, true);
+        let off_loaded = off_args.loaded_provenance(&view, &cfg, &cfg, &ownership, false);
+        assert_eq!(on_loaded["decode_graph_buckets"], "on");
+        assert_eq!(on_loaded["decode_graph_buckets_active"], true);
+        assert_eq!(off_loaded["decode_graph_buckets"], "off");
+        assert_eq!(off_loaded["decode_graph_buckets_active"], false);
         Ok(())
     }
 }

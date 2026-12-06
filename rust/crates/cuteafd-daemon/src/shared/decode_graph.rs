@@ -196,6 +196,16 @@ pub(crate) enum DecodeGraphBuckets {
     On,
 }
 
+impl DecodeGraphBuckets {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::On => "on",
+        }
+    }
+}
+
 /// Programs explicitly audited to be row-agnostic/zero-work on masked padding rows when no
 /// `{name}_live` variant is exported. Kept empty unless a program is proven zero-work on padded
 /// rows without `*d_live_rows`; every other program launched inside a bucketed capture MUST

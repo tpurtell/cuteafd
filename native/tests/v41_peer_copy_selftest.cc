@@ -92,18 +92,25 @@ int main() {
   }
 
   // Zero-waste `*live_rows_ptr` pitched copy: inactive rows `>= *live_rows_ptr`
-  // must stay untouched across CUDA graph replay as `*live_rows_ptr` varies.
+  // must stay untouched across CUDA graph replay as `*live_rows_ptr` varies,
+  // including count 0 (all sentinel rows unchanged) and count > bucket (clamped
+  // to `bucket` with a trailing guard row unchanged).
   {
     Check(cudaSetDevice(0));
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_initialize()));
-    const size_t width=32,bucket=8;
+    const size_t width=32,bucket=8,guard_rows=bucket+1;
     uint8_t *gate,*up,*dst;uint32_t *live_rows;
     cudaStream_t stream;
-    Check(cudaMalloc(&gate,bucket*width));Check(cudaMalloc(&up,bucket*width));
-    Check(cudaMalloc(&dst,bucket*2*width));Check(cudaMalloc(&live_rows,sizeof(uint32_t)));
+    Check(cudaMalloc(&gate,guard_rows*width));Check(cudaMalloc(&up,guard_rows*width));
+    Check(cudaMalloc(&dst,guard_rows*2*width));Check(cudaMalloc(&live_rows,sizeof(uint32_t)));
     Check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    std::vector<uint8_t> h_gate(bucket*width),h_up(bucket*width),h_dst(bucket*2*width);
-    for(size_t i=0;i<bucket*width;++i){h_gate[i]=uint8_t((i*13+7)&0xff);h_up[i]=uint8_t((i*29+11)&0xff);}
+    std::vector<uint8_t> h_gate(guard_rows*width),h_up(guard_rows*width),h_dst(guard_rows*2*width);
+    for(size_t i=0;i<guard_rows*width;++i) {
+      uint8_t g=uint8_t((i*13+7)&0xff),u=uint8_t((i*29+11)&0xff);
+      if(g==0xa5)g^=0x11;
+      if(u==0xa5)u^=0x11;
+      h_gate[i]=g;h_up[i]=u;
+    }
     Check(cudaMemcpy(gate,h_gate.data(),h_gate.size(),cudaMemcpyHostToDevice));
     Check(cudaMemcpy(up,h_up.data(),h_up.size(),cudaMemcpyHostToDevice));
     if(cuteafd_peer_copy_rows_live_async(dst,gate,width,bucket,2*width,width,
@@ -114,16 +121,17 @@ int main() {
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_rows_live_async(dst,gate,width,bucket,2*width,width,live_rows,stream)));
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_rows_live_async(dst+width,up,width,bucket,2*width,width,live_rows,stream)));
     Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
-    for(uint32_t live: {1u,5u,8u}) {
-      Check(cudaMemset(dst,0xa5,bucket*2*width));
+    for(uint32_t live: {0u,1u,5u,8u,9u}) {
+      Check(cudaMemset(dst,0xa5,guard_rows*2*width));
       Check(cudaMemcpy(live_rows,&live,sizeof(uint32_t),cudaMemcpyHostToDevice));
       Check(cudaGraphLaunch(executable,stream));Check(cudaStreamSynchronize(stream));
       Check(cudaMemcpy(h_dst.data(),dst,h_dst.size(),cudaMemcpyDeviceToHost));
-      for(size_t row=0;row<bucket;++row)for(size_t col=0;col<width;++col) {
-        const uint8_t want_gate=row<live?h_gate[row*width+col]:uint8_t(0xa5);
-        const uint8_t want_up=row<live?h_up[row*width+col]:uint8_t(0xa5);
+      const size_t copied=size_t(live)<bucket?size_t(live):bucket;
+      for(size_t row=0;row<guard_rows;++row)for(size_t col=0;col<width;++col) {
+        const uint8_t want_gate=row<copied?h_gate[row*width+col]:uint8_t(0xa5);
+        const uint8_t want_up=row<copied?h_up[row*width+col]:uint8_t(0xa5);
         if(h_dst[row*2*width+col]!=want_gate || h_dst[row*2*width+width+col]!=want_up)
-          throw std::runtime_error("live pitched interleave payload or inactive-row guard mismatch");
+          throw std::runtime_error("live pitched interleave payload or inactive/guard-row mismatch");
       }
     }
     Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
