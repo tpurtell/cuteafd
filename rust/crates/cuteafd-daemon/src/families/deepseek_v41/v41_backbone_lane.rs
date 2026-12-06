@@ -875,6 +875,10 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     self.router.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    if let Some(shared) = &mut self.shared {
+                        shared.capture_startup(rows as u32)?;
+                        crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    }
                     if !decode { continue; }
                     // SAFETY: only host phase is armed; sparse capture records
                     // stable geometry and never executes its descriptor storage.
@@ -1589,6 +1593,22 @@ mod tests {
         assert!(select.find("self.window = window;").unwrap()
             < select.find("self.phase = Phase::WindowSelectedIdle").unwrap());
         Ok(())
+    }
+
+    #[test]
+    fn startup_warms_the_shared_expert_for_every_width_the_router_warms() {
+        // A width warmed for the router and query sites but not the shared
+        // expert still captures backbone.shared eagerly inside timed work.
+        let lane = include_str!("v41_backbone_lane.rs");
+        let startup = lane.split("fn capture_startup_kind(").nth(1).unwrap()
+            .split("pub fn workspace_bytes(").next().unwrap();
+        let per_width = startup.split("for &rows in &prewarm {").nth(1).unwrap()
+            .split("if !decode { continue; }").next().unwrap();
+        assert!(per_width.contains("self.router.capture_startup(rows as u32)?"));
+        assert!(per_width.contains("shared.capture_startup(rows as u32)?"),
+            "startup warms router/query widths without the backbone.shared graph");
+        let shared = include_str!("v41_backbone_shared.rs").split("#[cfg(test)]\nmod").next().unwrap();
+        assert!(shared.contains("pub(crate) fn capture_startup(&mut self, rows: u32)"));
     }
 
     #[test]

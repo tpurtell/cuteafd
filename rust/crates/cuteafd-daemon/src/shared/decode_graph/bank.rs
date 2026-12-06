@@ -5,11 +5,14 @@ use std::hash::Hash;
 
 /// One distinct shape that ran eagerly, with every reported execution of it.
 /// Kept process-wide rather than per bank so /v1/stats reports
-/// it without threading a bank handle through the scheduler.
+/// it without threading a bank handle through the scheduler. The reporting
+/// bank's cycle is part of the variant: a prefill slot and a verify pass can
+/// miss the same shape on different banks, and those are separate variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MissingVariant {
     pub family: &'static str,
     pub shape: String,
+    pub cycle: Option<super::device::Cycle>,
     pub runs: u64,
 }
 
@@ -18,11 +21,11 @@ static MISSING: std::sync::Mutex<Vec<MissingVariant>> = std::sync::Mutex::new(Ve
 /// Counts one eager execution of `shape` and reports whether it is the first,
 /// which is the only occurrence that warns. Every caller goes through
 /// `note_eager`, so reported misses are recorded and warned about in one place.
-fn note_missing(family: &'static str, shape: &str) -> bool {
+fn note_missing(family: &'static str, shape: &str, cycle: Option<super::device::Cycle>) -> bool {
     let mut missing = MISSING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match missing.iter_mut().find(|entry| entry.family == family && entry.shape == shape) {
+    match missing.iter_mut().find(|entry| entry.family == family && entry.shape == shape && entry.cycle == cycle) {
         Some(entry) => { entry.runs += 1; false }
-        None => { missing.push(MissingVariant { family, shape: shape.to_owned(), runs: 1 }); true }
+        None => { missing.push(MissingVariant { family, shape: shape.to_owned(), cycle, runs: 1 }); true }
     }
 }
 
@@ -35,14 +38,21 @@ pub(crate) fn missing_variants() -> Vec<MissingVariant> {
 /// The context is built only on its first miss; family owners share this
 /// diagnostic entry point and /v1/stats inventory.
 pub(crate) fn note_eager(family: &'static str, shape: &str, context: impl FnOnce() -> String) -> bool {
+    note_eager_in(family, shape, None, context)
+}
+
+/// `note_eager` for a bank-owned miss: `cycle` is the reporting bank's
+/// attributed cycle (`GraphBank::cache_site_cycle`), kept in the variant key.
+pub(crate) fn note_eager_in(family: &'static str, shape: &str, cycle: Option<super::device::Cycle>,
+    context: impl FnOnce() -> String) -> bool {
     // `GRAPH_PREWARM=off` defers rank-local startup shapes; they are not misses.
     if super::sites::deferring() { return false; }
-    if !note_missing(family, shape) { return false; }
+    if !note_missing(family, shape, cycle) { return false; }
     // Built outside the macro so the description is produced even when the
     // current subscriber filters this target out.
     let context = context();
     tracing::warn!(target: "cuteafd::graph_capture", family = family, key = %shape,
-        context = %context,
+        cycle = ?cycle, context = %context,
         "graph cache selected eager; consider adding this shape to prewarm");
     true
 }
@@ -342,6 +352,11 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
 
     pub fn cache_attached(&self) -> bool { self.device.is_some() }
 
+    /// The cycle this bank's hits and misses are attributed to, if attached.
+    pub fn cache_site_cycle(&self) -> Option<super::device::Cycle> {
+        self.device.as_ref().map(|binding| binding.site.cycle)
+    }
+
     /// A capture reservation independent of the bank borrow. Dropping it on any
     /// failed path cancels the ticket, without synchronizing a peer segment.
     pub fn cache_ticket(&mut self, key: &K, pinned: bool, estimate: Option<super::device::Estimate>) -> Option<CaptureTicket> {
@@ -582,6 +597,40 @@ impl<K, E> Drop for GraphBank<K, E> {
             cache.remove_bank(binding.bank);
         }
 
+    }
+}
+
+#[cfg(test)]
+mod missing_variant_tests {
+    use super::*;
+    use super::super::device::Cycle;
+
+    #[test]
+    fn prefill_and_verify_misses_of_one_shape_are_separate_variants() {
+        // One prefill-slot miss and one verify miss of the same shape are two
+        // first misses, not one variant that ran twice.
+        let family = "missing-variant-cycle-test";
+        let shape = "backbone_shared rows=62 layer=0";
+        assert!(note_eager_in(family, shape, Some(Cycle::Prefill), String::new));
+        assert!(note_eager_in(family, shape, Some(Cycle::Verify), String::new),
+            "a verify miss merged into the prefill variant of the same shape");
+        assert!(!note_eager_in(family, shape, Some(Cycle::Verify), String::new));
+        let ours: Vec<_> = missing_variants().into_iter().filter(|variant| variant.family == family)
+            .map(|variant| (variant.shape, variant.cycle, variant.runs)).collect();
+        assert_eq!(ours, vec![(shape.to_owned(), Some(Cycle::Prefill), 1), (shape.to_owned(), Some(Cycle::Verify), 2)]);
+    }
+
+    #[test]
+    fn a_bank_reports_its_attributed_cycle() -> anyhow::Result<()> {
+        use super::super::device::{Basis, Preference, Site};
+        let mut bank = GraphBank::<u32, ()>::with_family("deepseek_v41");
+        assert_eq!(bank.cache_site_cycle(), None);
+        bank.attach_device_for_test(-88551, 64 << 20, Site { name: "missing-variant-cycle", cycle: Cycle::Prefill,
+            preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: false })?;
+        assert_eq!(bank.cache_site_cycle(), Some(Cycle::Prefill));
+        bank.cache_cycle(Cycle::Verify);
+        assert_eq!(bank.cache_site_cycle(), Some(Cycle::Verify));
+        Ok(())
     }
 }
 

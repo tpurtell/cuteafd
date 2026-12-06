@@ -94,7 +94,7 @@ pub(crate) use binding::BindingGraphs;
 mod watch;
 pub(crate) use watch::CaptureWatch;
 pub(crate) use native::{LayerGraphs, RowGraphs};
-pub(crate) use bank::{missing_variants, note_eager, CaptureTicket, GraphBank};
+pub(crate) use bank::{missing_variants, note_eager, note_eager_in, CaptureTicket, GraphBank};
 pub(crate) use owner::GraphOwner;
 
 /// Recording runs host code without executing device work. Restore the complete
