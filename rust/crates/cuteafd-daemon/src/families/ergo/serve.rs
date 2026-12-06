@@ -263,36 +263,45 @@ fn open_spark<'a>(
     peers: &[SocketAddr],
     policy: ErgoPartialPolicy,
 ) -> Result<SparkLink<'a>> {
-    let geometry = ExpertGeometry::ERGO;
     let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy)?;
+    device.run(|| link_spark(library, prepared, peers))
+}
+
+/// serve-ergo's post-admission half of `open_spark`: builds the Spark link on the
+/// admitted geometry and bootstraps every rank's session (the workers' ready handshake).
+/// Runs on the coordinator's current device.
+pub(super) fn link_spark<'a>(
+    library: &'a Arc<NativeLibrary>,
+    prepared: placement::PreparedSparkLink,
+    peers: &[SocketAddr],
+) -> Result<SparkLink<'a>> {
+    let geometry = ExpertGeometry::ERGO;
     let spec = prepared.geometry();
     let endpoint = spec.endpoints.endpoint;
-    device.run(|| {
-        let mut link = SparkLink::prepared(
-            library,
-            SparkWorld::canonical(peers.len())?,
-            peers,
-            TcpTransportConfig {
-                max_frame_bytes: spec.endpoints.rings.max_frame_bytes,
-                ..Default::default()
-            },
-            prepared,
-        )?;
-        link.enable_terminal_ownership(Arc::clone(library))?;
-        let mut shape = SparkSessionShape::for_geometry(
-            endpoint.capacity,
-            geometry,
-            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
-        )?;
-        shape.flags |= cuteafd_transport::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
-        let (send, recv) = endpoint
-            .wire_bytes(geometry)
-            .context("Ergo partial endpoint wire geometry")?;
-        shape.request_wire_bytes = send;
-        shape.response_wire_bytes = recv;
-        link.bootstrap(&shape)?;
-        Ok(link)
-    })
+    let mut link = SparkLink::prepared(
+        library,
+        SparkWorld::canonical(peers.len())?,
+        peers,
+        TcpTransportConfig {
+            max_frame_bytes: spec.endpoints.rings.max_frame_bytes,
+            ..Default::default()
+        },
+        prepared,
+    )?;
+    link.enable_terminal_ownership(Arc::clone(library))?;
+    let mut shape = SparkSessionShape::for_geometry(
+        endpoint.capacity,
+        geometry,
+        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+    )?;
+    shape.flags |= cuteafd_transport::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
+    let (send, recv) = endpoint
+        .wire_bytes(geometry)
+        .context("Ergo partial endpoint wire geometry")?;
+    shape.request_wire_bytes = send;
+    shape.response_wire_bytes = recv;
+    link.bootstrap(&shape)?;
+    Ok(link)
 }
 
 pub(super) struct RuntimeRequest<'a> {

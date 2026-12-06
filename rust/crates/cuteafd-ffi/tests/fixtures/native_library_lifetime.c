@@ -281,6 +281,22 @@ int cuteafd_peer_exchange_initialize(void) { return 0; }
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
 int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return 1; }
 
+/* Compact-reply reductions: bound so link construction resolves them. Extent-only
+   mode accepts launches without computing anything (like its copies); otherwise
+   they fail rather than simulate math. */
+int32_t cuteafd_compact_routes_bf16_async(const float *routes, uint16_t *out, uint32_t rows, void *stream) {
+    (void)routes; (void)out; (void)rows; (void)stream; return extent_only ? 0 : 1;
+}
+int32_t cuteafd_reduce_compact_bf16_async(const uint16_t *const *planes, const uint16_t *shared, uint16_t *out,
+        uint32_t rows, void *stream) {
+    (void)planes; (void)shared; (void)out; (void)rows; (void)stream; return extent_only ? 0 : 1;
+}
+int32_t cuteafd_reduce_compact_bf16_eight_planes_async(const uint16_t *const *planes, const uint16_t *shared,
+        uint16_t *out, uint32_t rows, uint32_t ranks, void *stream) {
+    (void)planes; (void)shared; (void)out; (void)rows; (void)stream;
+    return extent_only && ranks >= 1 && ranks <= 8 ? 0 : 1;
+}
+
 /* Binding-only fold stubs must fail rather than simulate successful math. */
 int32_t cuteafd_cuda_residual_add_f32_async(const float *a, const float *b, float *out, size_t count, void *stream) {
     (void)a; (void)b; (void)out; (void)count; (void)stream; return 1;
@@ -1418,7 +1434,7 @@ int cuteafd_rdma_rc_endpoint_create_on_gid_with_buffer_flags(const char *name,
         uint32_t port, uint32_t gid, uint32_t psn, size_t send_frame, size_t recv_frame,
         size_t send_span, size_t recv_span, uint32_t send_wr, uint32_t recv_wr,
         uint32_t sge, uint64_t flags, struct fixture_endpoint_info *out) {
-    (void)name; (void)gid;
+    (void)gid;
     struct fixture_endpoint *endpoint = calloc(1, sizeof(*endpoint));
     if (!endpoint) return 1;
     endpoint->send = malloc(send_span);
@@ -1436,6 +1452,12 @@ int cuteafd_rdma_rc_endpoint_create_on_gid_with_buffer_flags(const char *name,
     out->psn = psn; out->send_frame_bytes = send_frame; out->recv_frame_bytes = recv_frame;
     out->send_registered_span_bytes = send_span; out->recv_registered_span_bytes = recv_span;
     out->max_send_wr = send_wr; out->max_recv_wr = recv_wr; out->max_sge = sge;
+    /* A describable RC endpoint: nonzero QP, the loopback RoCE v2 GID, its device. */
+    static atomic_uint next_qp = 0x100;
+    out->qp_num = atomic_fetch_add(&next_qp, 1); out->active_mtu = 4096;
+    snprintf(out->gid_hex, sizeof(out->gid_hex), "00000000000000000000ffff7f000001");
+    snprintf(out->device_name, sizeof(out->device_name), "%s", name ? name : "");
+    snprintf(out->status, sizeof(out->status), "fixture RC endpoint (control plane only)");
     return 0;
 }
 int cuteafd_rdma_rc_endpoint_buffer_view(void *handle, int receive,
@@ -1448,7 +1470,8 @@ int cuteafd_rdma_rc_endpoint_buffer_view(void *handle, int receive,
     out->host_ptr = receive ? endpoint->recv : endpoint->send;
     out->bytes = receive ? endpoint->recv_bytes : endpoint->send_bytes;
     out->host_flags = endpoint->flags; out->device_id = current_device;
-    if (endpoint->flags & 2) out->device_ptr = out->host_ptr;
+    /* CUTEAFD_HOST_BUFFER_FLAG_MAPPED (4): mapped pinned host memory has a device alias. */
+    if (endpoint->flags & 4) out->device_ptr = out->host_ptr;
     return 0;
 }
 int cuteafd_rdma_rc_endpoint_destroy(void *handle) {
@@ -1659,3 +1682,41 @@ int cuteafd_fixture_media_destroy_backings(void *p, uint32_t *released) {
     if (!o->weights && !o->workspace) free(o);
     return media_free_fails ? 1 : 0;
 }
+
+/* RDMA RC endpoint control plane beyond the create/view/register/destroy fixtures
+   above: a session handshake can also connect its QP, post receives, set a receive
+   landing and quiesce. Nothing moves on the wire (no send or completion), so a test
+   reaches the end of a bootstrap but never a dispatched wave. */
+static int fixture_endpoint_live(void *handle) {
+    struct fixture_endpoint *endpoint = fixture_endpoints;
+    while (endpoint && endpoint != handle) endpoint = endpoint->next;
+    return endpoint != NULL;
+}
+int cuteafd_rdma_rc_endpoint_connect(void *handle, uint32_t qp, uint32_t psn, uint32_t lid, const char *gid) {
+    (void)qp; (void)psn; (void)lid;
+    return !fixture_endpoint_live(handle) || !gid;
+}
+int cuteafd_rdma_rc_endpoint_connect_flow_label(void *handle, uint32_t qp, uint32_t psn, uint32_t lid,
+        const char *gid, uint32_t flow_label) {
+    return flow_label > 0xfffff || cuteafd_rdma_rc_endpoint_connect(handle, qp, psn, lid, gid);
+}
+int cuteafd_rdma_rc_endpoint_post_recv_at(void *handle, size_t offset, size_t bytes, uint64_t wr_id) {
+    (void)wr_id;
+    struct fixture_endpoint *endpoint = fixture_endpoints;
+    while (endpoint && endpoint != handle) endpoint = endpoint->next;
+    return !endpoint || offset > endpoint->recv_bytes || bytes > endpoint->recv_bytes - offset;
+}
+int cuteafd_rdma_rc_endpoint_post_recv(void *handle, size_t bytes, uint64_t wr_id) {
+    return cuteafd_rdma_rc_endpoint_post_recv_at(handle, 0, bytes, wr_id);
+}
+int cuteafd_rdma_rc_endpoint_set_recv_landing(void *handle, void *device_ptr, size_t bytes,
+        size_t header_bytes, size_t slot_bytes) {
+    (void)header_bytes; (void)slot_bytes;
+    return !fixture_endpoint_live(handle) || !device_ptr || !bytes;
+}
+int cuteafd_rdma_rc_endpoint_post_recv_landing_at(void *handle, size_t offset, size_t bytes, uint64_t wr_id,
+        size_t landing_offset, size_t landing_bytes) {
+    (void)landing_offset; (void)landing_bytes;
+    return cuteafd_rdma_rc_endpoint_post_recv_at(handle, offset, bytes, wr_id);
+}
+int cuteafd_rdma_rc_endpoint_quiesce(void *handle) { return !fixture_endpoint_live(handle); }

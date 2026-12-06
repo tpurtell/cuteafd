@@ -686,6 +686,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     ensure!(weights.len() == resident.len(), "worker loaded range differs from grouping report");
     let loaded = worker_selection.selection().clone();
     let expert_grouping = executions[owners.decode.len()].installed_grouping(loaded, worker_rank)?;
+    ensure!(expert_grouping.is_some() == cuteafd_core::expert_geometry().publishes_installed_grouping(),
+        "worker execution's installed grouping report differs from its family's handshake contract");
     thread::Builder::new()
         .name("v41-roce-bootstrap".into())
         .spawn(move || {

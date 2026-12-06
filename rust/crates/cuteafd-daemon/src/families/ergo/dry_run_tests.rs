@@ -7,8 +7,13 @@
 //! resolves the image-layout PROGRAMS.json, validates topology/recipe and its native
 //! exports, mounts its weights, builds its execution owners and reports; the
 //! coordinator reconciles every report (resident bytes, slices, rings, measured
-//! workspace). Nothing here launches a kernel, pushes through SparkNest (the snapshot
-//! is not a SparkNest namespace, so workers mount) or opens the expert transport.
+//! workspace). The coordinator then builds serve-ergo's Spark link (`link_spark`) and
+//! bootstraps every rank's session: the real control handshake on loopback, with the
+//! stub's control-plane RC endpoints behind a fixture RoCE port, up to each worker's
+//! ready message and the coordinator's checks of it, then the link's native warm-up
+//! (extent-only: launches compute nothing). Nothing here computes a kernel,
+//! pushes through SparkNest (the snapshot is not a SparkNest namespace, so workers
+//! mount) or moves data over RDMA.
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cuteafd_ffi::{ergo::PartialFormat, native_library_lifetime_fixture::Fixture};
@@ -18,6 +23,10 @@ const CHILD: &str = "CUTEAFD_ERGO_DRY_RUN_WORKER";
 const WORLD: usize = 4;
 /// The r5 witness's measured Spark worker budgets were 123.34-123.49 GB.
 const BUDGET: usize = 123_341_463_552;
+/// The witness's RTX PRO 6000 (96 GiB) coordinator device.
+const RTX_BYTES: usize = 96 << 30;
+/// Fixture RoCE device every loopback control connection selects.
+const RDMA_DEVICE: &str = "fixture_rdma0";
 
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
 /// FP8 input, every partial format, at the exact K32 widths of TP4 and TP6.
@@ -59,6 +68,10 @@ fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()>
     // GB10: 48 SMs of SM121, as the coordinator admits Spark ranks.
     fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
     fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
+    cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+    // The images' ENV: the transport opens its RDMA endpoints through this library.
+    // Set before this child starts its runtime threads.
+    std::env::set_var("CUTEAFD_NATIVE_LIB", fixture.module_path());
     let (rank, budget, listen) = (rank.to_string(), BUDGET.to_string(), format!("127.0.0.1:{port}"));
     let cli = crate::cli::Cli::try_parse_from([
         "cuteafd", "expertd", "--spark-carveout", "off", "--snapshot", snapshot.to_str().context("snapshot")?,
@@ -72,6 +85,12 @@ fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()>
     let result = tokio::runtime::Runtime::new()?.block_on(crate::shared::experts::service::run(args));
     drop(library);
     result
+}
+
+/// Child processes log like the daemon (warnings and refusals), captured by the parent.
+fn trace_to_stderr() {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false)
+        .with_max_level(tracing::Level::INFO).try_init();
 }
 
 /// Whether a local TCP socket listens on `port` (IPv4, `/proc/net/tcp` state 0A).
@@ -104,11 +123,16 @@ fn dry_run(onboard: usize) -> Result<()> {
             let output = child("coordinator".into())?.output()?;
             let logs = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             ensure!(output.status.success(), "Ergo dry-run coordinator failed ({}):\n{logs}", output.status);
-            println!("Ergo Spark dry-run, {onboard} onboarded: admitted in {:.1} s", started.elapsed().as_secs_f64());
+            for line in String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Ergo Spark dry-run")) {
+                println!("{line}");
+            }
+            println!("Ergo Spark dry-run, {onboard} onboarded: admitted and bootstrapped in {:.1} s",
+                started.elapsed().as_secs_f64());
             return Ok(());
         }
-        Some("coordinator") => {}
+        Some("coordinator") => trace_to_stderr(),
         Some(spec) => {
+            trace_to_stderr();
             let mut parts = spec.split('|');
             let (sandbox, snapshot) = (parts.next().context("sandbox")?, parts.next().context("snapshot")?);
             let (rank, port) = (parts.next().context("rank")?, parts.next().context("port")?);
@@ -176,18 +200,37 @@ fn dry_run(onboard: usize) -> Result<()> {
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
         let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested());
-        super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy)?;
+        let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy)?;
+        // serve-ergo's post-admission half, on the coordinator's own stub instance.
+        cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+        let library = std::sync::Arc::new(base.load()?);
+        base.extent_only(&library)?;
+        base.configure_memory(&library, 0, RTX_BYTES)?;
+        std::env::set_var("CUTEAFD_NATIVE_LIB", base.module_path());
+        // serve-ergo's PreWeight RuntimeInventory preloads native modules long before open_spark.
+        crate::shared::inventory::preload_native_modules(&library)?;
+        let link = super::link_spark(&library, prepared, &peers).context("Spark link bootstrap")?;
+        drop(link);
         Ok(())
     })();
-    // Admitted workers wait for the expert transport this dry-run never opens.
+    // Bootstrapped workers wait for waves this dry-run never dispatches.
     let mut logs = String::new();
+    let mut accepted = 0;
     for (rank, mut child) in children.drain(..).enumerate() {
         let _ = child.kill();
         let output = child.wait_with_output()?;
-        logs.push_str(&format!("--- rank {rank} ({})\n{}{}", output.status,
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // As on hardware: ready after admission, then the coordinator's session accepted.
+        accepted += usize::from(stderr.contains("native local RoCE expert worker ready")
+            && stderr.contains("expert RoCE endpoint selected from control address"));
+        logs.push_str(&format!("--- rank {rank} ({})\n{}{stderr}", output.status,
+            String::from_utf8_lossy(&output.stdout)));
     }
-    admitted.with_context(|| format!("Ergo Spark dry-run with {onboard} onboarded layers; worker logs:\n{logs}"))
+    admitted.and_then(|()| {
+        ensure!(accepted == WORLD, "{accepted}/{WORLD} workers logged a ready worker and an accepted session");
+        println!("Ergo Spark dry-run, {onboard} onboarded: {accepted}/{WORLD} worker sessions bootstrapped");
+        Ok(())
+    }).with_context(|| format!("Ergo Spark dry-run with {onboard} onboarded layers; worker logs:\n{logs}"))
 }
 
 /// Merge gate: TP4 with 61 onboarded layers (two Spark layers), the same code path.
