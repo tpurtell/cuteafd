@@ -1121,20 +1121,213 @@ mod tests {
         Ok(())
     }
 
-    /// Every push loader admits its serve peak while planning the offer, so a
-    /// refusal declines the group before any rank allocates.
+    /// Marks `root` as a SparkNest namespace (ADR-064 root identity) whose
+    /// safetensors shards carry hosts, so the real push loaders plan an offer.
+    fn sparknest_namespace(root: &std::path::Path) -> Result<()> {
+        let mark = |path: &std::path::Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: both strings are NUL-terminated and live across the call; the
+            // value pointer and length describe one live buffer.
+            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+            Ok(())
+        };
+        mark(root, c"user.sparknest.cluster", br#"{"me":"spark"}"#)?;
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() { directories.push(path); }
+                else if path.extension().is_some_and(|e| e == "safetensors") {
+                    mark(&path, c"user.sparknest.hosts", b"spark")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Two Spark ranks run a real push loader against one group driver over
+    /// the offer protocol. `plan` gives a rank's pushed arena and push load
+    /// peak. Live allocatable memory covers every load peak; one rank's serve
+    /// peak is then one byte over it, then exactly at it.
+    fn assert_serve_peak_declines_push_group_before_allocation(
+        fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture, library: &NativeLibrary,
+        snapshot: &std::path::Path, plan: impl Fn(&NativeExpertServiceConfig) -> Result<(usize, usize)>,
+        load: impl Fn(&NativeExpertServiceConfig, &SparkAdmissionBudget, &mut std::net::TcpStream) -> Result<bool> + Sync,
+    ) -> Result<()> {
+        use crate::shared::experts::rtx::push::PushStartupError;
+        use cuteafd_core::push_outcome::Outcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let configs = (0..2).map(|rank| {
+            let mut config = config(2, rank);
+            config.snapshot = snapshot.into();
+            config
+        }).collect::<Vec<_>>();
+        // Each rank's arena, headroom, and serve peak with no execution workspace.
+        let mut ranks = Vec::new();
+        for config in &configs {
+            let (resident, load) = plan(config)?;
+            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), resident)?;
+            let serve = spark_admission_budget(config, resident, 0, 0, 0, 0)?.serve_peak_for(resident, headroom)?;
+            ranks.push((resident, headroom, load, serve));
+        }
+        let available = ranks.iter().map(|&(_, _, load, serve)| load.max(serve)).max().context("no ranks")?;
+        // The workspace sets a rank's serve peak to `available + over`.
+        let admitted = |rank: usize, over: usize| -> Result<SparkAdmissionBudget> {
+            let (resident, headroom, _, serve) = ranks[rank];
+            let budget = spark_admission_budget(&configs[rank], resident, 0, 0, 0, available - serve + over)?;
+            assert_eq!(budget.serve_peak_for(resident, headroom)?, available + over);
+            Ok(budget)
+        };
+        fixture.configure_memory_usage(library, 0, 2 * available, available)?;
+        assert_eq!(library.cuda_allocatable_memory_info()?.0, available);
+        let events = fixture.events()?;
+        let load = &load;
+        for over in [1, 0] {
+            let budgets = [admitted(0, 0)?, admitted(1, over)?];
+            let prepared = AtomicUsize::new(0);
+            let (outcome, errors) = std::thread::scope(|scope| -> Result<_> {
+                let mut drivers = Vec::new();
+                let mut workers = Vec::new();
+                for (config, admitted) in configs.iter().zip(&budgets) {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                    let driver = std::net::TcpStream::connect(listener.local_addr()?)?;
+                    let (mut worker, _) = listener.accept()?;
+                    for stream in [&driver, &worker] {
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+                        stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+                    }
+                    drivers.push(driver);
+                    workers.push(scope.spawn(move || load(config, admitted, &mut worker)));
+                }
+                let outcome = cuteafd_transport::worker_selection::push::coordinate_outcome(&mut drivers, |offers| {
+                    prepared.store(offers.len(), Ordering::SeqCst);
+                    anyhow::bail!("fixture stops the group before any rank joins")
+                })?;
+                let errors = workers.into_iter().map(|worker| match worker.join() {
+                    Ok(Ok(pushed)) => panic!("rank finished a push (pushed={pushed}) without a committed group"),
+                    Ok(Err(error)) => error,
+                    Err(_) => panic!("rank panicked"),
+                }).collect::<Vec<_>>();
+                Ok((outcome, errors))
+            })?;
+            let uncommitted = |error: &anyhow::Error| matches!(error.downcast_ref::<PushStartupError>(),
+                Some(PushStartupError::Uncommitted));
+            let Outcome::Fallback { group: None, failures } = outcome else {
+                panic!("over={over}: the group must fall back before it opens: {outcome:?}");
+            };
+            if over == 1 {
+                // The refusal declines the group while planning: the driver never
+                // prepares, and the admitted rank leaves Begin uncommitted.
+                assert_eq!(prepared.load(Ordering::SeqCst), 0, "a declined group was prepared");
+                assert_eq!(failures.len(), 1, "{failures:?}");
+                let (rank, reason) = &failures[0];
+                assert_eq!(*rank, Some(1), "{reason}");
+                assert!(reason.contains("Spark worker push needs") && reason.contains(&format!(
+                    "/ {} at serve but only {available} bytes are available", available + 1)), "{reason}");
+                assert!(format!("{:#}", errors[1]).contains("Spark worker push needs"), "{:#}", errors[1]);
+                assert!(uncommitted(&errors[0]), "{:#}", errors[0]);
+            } else {
+                // Exactly live memory admits: both ranks offer to the driver.
+                assert_eq!(prepared.load(Ordering::SeqCst), 2, "{failures:?}");
+                assert_eq!(failures, vec![(None, "push setup: fixture stops the group before any rank joins".into())]);
+                assert!(errors.iter().all(uncommitted), "{errors:?}");
+            }
+            // No rank reached receive: no device or host allocation, no memory charged.
+            assert_eq!(fixture.events()?, events, "over={over}: a rank allocated before the group committed");
+            assert_eq!(library.cuda_allocatable_memory_info()?.0, available);
+        }
+        Ok(())
+    }
+
+    /// FP8 native push (shared by the MXFP4/NVFP4 and Ergo MXFP4 loaders).
     #[test]
-    fn every_push_loader_admits_the_serve_peak_before_its_offer() {
-        for (name, source) in [("push.rs", include_str!("service/push.rs")),
-            ("push_fp8.rs", include_str!("service/push_fp8.rs")),
-            ("push_native.rs", include_str!("service/push_native.rs")),
-            ("push_exlr8.rs", include_str!("service/push_exlr8.rs")),
+    fn fp8_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
+        use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Slicing};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(), ExpertFormat::Fp8Block128, false)?;
+        sparknest_namespace(root.path())?;
+        let layers = [(1, Slicing::Padded), (2, Slicing::Padded)];
+        let plan = |config: &NativeExpertServiceConfig| -> Result<_> {
+            crate::shared::memory::push_fp8::RankPlan::new(&catalog, &layers, config.world, config.rank, usize::MAX)
+        };
+        assert_serve_peak_declines_push_group_before_allocation(&fixture, &library, root.path(), |config| {
+            let plan = plan(config)?;
+            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
+            Ok((plan.layout.bytes(), push::load_peak(plan.layout.bytes(), plan.host_scratch, plan.host_scratch, headroom)?))
+        }, |config, admitted, stream| {
+            let scratch = plan(config)?.host_scratch;
+            Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, scratch, admitted, stream)?.is_some())
+        })
+    }
+
+    #[test]
+    fn exl3_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
+        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let (tensors, _) = qwen4_exl3(2, 4);
+        let tensors: Vec<_> = tensors.into_iter().filter(|tensor| !tensor.0.contains(".experts.")
+            || tensor.0.contains(".experts.0.")).collect();
+        let mut model = qwen4_config(2);
+        model["text_config"]["num_experts"] = serde_json::json!(1);
+        model["text_config"]["num_experts_per_tok"] = serde_json::json!(1);
+        write_snapshot(root.path(), &model, &tensors, None);
+        sparknest_namespace(root.path())?;
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let plan = |config: &NativeExpertServiceConfig| -> Result<_> {
+            let plan = crate::shared::memory::push_exl3::RankPlan::new(&catalog, &[0, 1], config.world, config.rank,
+                usize::MAX)?;
+            let budget = crate::shared::experts::layer::ExpertLoadBudget { resident_bytes: plan.layout.bytes(),
+                device_staging_bytes: 0, pinned_host_bytes: 0, read_scratch_bytes: plan.validation.bytes() };
+            Ok((plan, budget))
+        };
+        assert_serve_peak_declines_push_group_before_allocation(&fixture, &library, root.path(), |config| {
+            let (plan, _) = plan(config)?;
+            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
+            Ok((plan.layout.bytes(), push::load_peak(plan.layout.bytes(), plan.validation.bytes(),
+                plan.validation.bytes(), headroom)?))
+        }, |config, admitted, stream| {
+            let (_, budget) = plan(config)?;
+            Ok(push::load(&library, &catalog, config, &[0, 1], &[budget; 2], usize::MAX, admitted, stream)?.is_some())
+        })
+    }
+
+    #[test]
+    fn exlr8_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+        sparknest_namespace(root.path())?;
+        let plan = |config: &NativeExpertServiceConfig| {
+            crate::shared::memory::push_exlr8::RankPlan::new(root.path(), "mixed", &[3], config.world, config.rank,
+                usize::MAX)
+        };
+        assert_serve_peak_declines_push_group_before_allocation(&fixture, &library, root.path(), |config| {
+            let plan = plan(config)?;
+            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
+            Ok((plan.layout.bytes(), push::load_peak(plan.layout.bytes(), 0, 0, headroom)?))
+        }, |config, admitted, stream| {
+            let plan = plan(config)?;
+            let budgets = plan.residencies.iter().map(crate::shared::experts::exlr8::Exlr8Weights::plan).collect::<Result<Vec<_>>>()?;
+            Ok(push_exlr8::load(&library, config, &plan.residencies, &budgets, usize::MAX, 0, 0, 0, admitted,
+                stream)?.is_some())
+        })
+    }
+
+    /// Native planes and Qwen4 MoE have no CPU push fixture; the protocol tests
+    /// above cover the FP8, EXL3 and EXLR8 push loaders.
+    #[test]
+    fn native_planes_and_qwen4_push_admit_the_serve_peak_before_their_offer() {
+        for (name, source) in [("push_native.rs", include_str!("service/push_native.rs")),
             ("qwen4_moe.rs", include_str!("service/qwen4_moe.rs"))] {
             let admit = source.find("push::admit(library, config.rank, admitted,")
-                .or_else(|| source.find("admit(library, config.rank, admitted,"))
                 .unwrap_or_else(|| panic!("{name} skips the shared push admission"));
-            let offer = source[admit..].find("Offer {").map(|offset| admit + offset);
-            assert!(offer.is_some(), "{name} admits after its offer");
+            assert!(source[admit..].contains("Offer {"), "{name} admits after its offer");
         }
     }
 
