@@ -1667,7 +1667,8 @@ def test_a_process_started_by_a_rust_test_inherits_no_live_root(tmp_path):
     # The probe keeps answers only, in 0600 files in a 0700 folder that is gone when its test ends (review #462).
     assert not found_in(sandbox.raw, ('is not 0600', 'holds more than fixed answers', 'a new private folder',
                                       'the probe folder is open to others'))
-    assert (sandbox.builds / 't/head/tmp').is_dir() and not list((sandbox.builds / 't/head/tmp').glob('live-root-probe-*')), \
+    assert (sandbox.builds / 't/head/tmp').is_dir() and list((sandbox.builds / 't/head/tmp').glob('run-*')) \
+        and not list((sandbox.builds / 't/head/tmp').rglob('live-root-probe-*')), \
         'the probe left its folder behind'
     suite = sandbox.record['suites'][0]
     assert (sandbox.code, suite['passed'], suite['failed'], suite['ignored']) == (0, 1, 0, 1)

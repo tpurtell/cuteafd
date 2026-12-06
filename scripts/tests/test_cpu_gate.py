@@ -907,6 +907,315 @@ def test_clean_scratch_skips_live_overflow_and_reclaims_dead_overflow(tmp_path):
         os.close(fd)
 
 
+def test_clean_scratch_reclaims_unlocked_legacy_targets_and_preserves_locked(tmp_path):
+    """Exact legacy target-cpu-gate and target-cpu-gate-release are cleaned when unlocked and preserved when locked."""
+    import fcntl as _fcntl
+
+    root = tmp_path / 'task'
+    head, base = root / 'head', root / 'base'
+    for side in (head, base):
+        for primary in gate.PRIMARY_TARGETS:
+            (side / primary / 'deps').mkdir(parents=True)
+            (side / primary / 'deps/keep.rlib').write_text('primary')
+
+    head_legacy = head / 'target-cpu-gate'
+    head_legacy_rel = head / 'target-cpu-gate-release'
+    base_legacy_locked = base / 'target-cpu-gate'
+    base_legacy_rel_locked = base / 'target-cpu-gate-release'
+    for d in (head_legacy, head_legacy_rel, base_legacy_locked, base_legacy_rel_locked):
+        (d / 'debug').mkdir(parents=True)
+        (d / 'debug/old.rlib').write_text('legacy')
+
+    # Unlocked stale lock beside head_legacy_rel must be reclaimed along with the dir.
+    head_rel_lock = head / '.target-cpu-gate-release.lock'
+    head_rel_lock.write_text('')
+
+    # Active locks on base legacy targets must protect them from cleanup.
+    base_lock = base / '.target-cpu-gate.lock'
+    base_rel_lock = base / '.target-cpu-gate-release.lock'
+    fd_base = os.open(base_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    fd_base_rel = os.open(base_rel_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        _fcntl.flock(fd_base, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        _fcntl.flock(fd_base_rel, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+
+        removed = gate.clean_scratch(root)
+        assert str(head_legacy) in removed
+        assert str(head_legacy_rel) in removed
+        assert str(base_legacy_locked) not in removed
+        assert str(base_legacy_rel_locked) not in removed
+        assert not head_legacy.exists()
+        assert not head_legacy_rel.exists() and not head_rel_lock.exists()
+        assert (base_legacy_locked / 'debug/old.rlib').read_text() == 'legacy'
+        assert (base_legacy_rel_locked / 'debug/old.rlib').read_text() == 'legacy'
+        for side in (head, base):
+            for primary in gate.PRIMARY_TARGETS:
+                assert (side / primary / 'deps/keep.rlib').read_text() == 'primary'
+    finally:
+        os.close(fd_base)
+        os.close(fd_base_rel)
+
+    # Once locks are released, legacy targets on base are reclaimed too.
+    removed_after = gate.clean_scratch(root)
+    assert str(base_legacy_locked) in removed_after
+    assert str(base_legacy_rel_locked) in removed_after
+    assert not base_legacy_locked.exists() and not base_lock.exists()
+    assert not base_legacy_rel_locked.exists() and not base_rel_lock.exists()
+    for side in (head, base):
+        for primary in gate.PRIMARY_TARGETS:
+            assert (side / primary / 'deps/keep.rlib').read_text() == 'primary'
+
+
+def test_concurrent_same_task_scratch_is_isolated_and_clean_exit_preserves_sibling(tmp_path, monkeypatch):
+    """Concurrent invocations on the same --task get isolated tmp/run-<id> dirs and only clean their own."""
+    import threading
+
+    task_root = tmp_path / 'builds/shared-task'
+    head = task_root / 'head'
+    (head / 'logs').mkdir(parents=True)
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate, 'prepare', lambda source, root, owned=False: None)
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'deadbeef' if 'rev-parse' in cmd else '')
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/usr/bin/python3'))
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+
+    both_started = threading.Barrier(2, timeout=10)
+    run_a_cleaned = threading.Event()
+    observed = {}
+    obs_lock = threading.Lock()
+
+    def run_logged(cmd, log_path, env, cwd, timeout):
+        tmpdir = Path(env['TMPDIR'])
+        basetemp = Path(cmd[cmd.index('--basetemp') + 1])
+        marker = tmpdir / 'my-marker.txt'
+        pytest_file = basetemp / 'worker-file.txt'
+        pytest_file.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(tmpdir.name)
+        pytest_file.write_text(tmpdir.name)
+
+        with obs_lock:
+            slot = 'A' if 'A' not in observed else 'B'
+            observed[slot] = {
+                'tmpdir': tmpdir,
+                'basetemp': basetemp,
+                'ceiling': Path(env['GIT_CEILING_DIRECTORIES']),
+                'marker': marker,
+                'pytest_file': pytest_file,
+                'path_first': Path(env['PATH'].split(os.pathsep)[0]),
+            }
+        both_started.wait()
+        if slot == 'B':
+            assert run_a_cleaned.wait(timeout=10), 'Run A did not finish cleanup in time'
+            # Run A has already exited AND called clean_scratch(task_root); Run B's scratch must be untouched!
+            assert tmpdir.is_dir()
+            assert marker.read_text() == tmpdir.name
+            assert pytest_file.read_text() == tmpdir.name
+            (tmpdir / 'after-a-exit.txt').write_text('still-usable')
+        Path(log_path).write_text('=== 3 passed in 0.10s ===\n')
+        return 0, 0.1
+
+    monkeypatch.setattr(gate, 'run_logged', run_logged)
+    args = SimpleNamespace(**vars(ARGS), cargo=False, scripts=True, benches=False, jobs=1, keep=False)
+    results = {}
+
+    def run_one(label):
+        results[label] = gate.gate(ROOT, head, args)
+        with obs_lock:
+            if not run_a_cleaned.is_set():
+                # Simulate the first-finishing run's main() finally calling clean_scratch(task_root)
+                # while the sibling run is still mid-test.
+                gate.clean_scratch(task_root)
+                run_a_cleaned.set()
+
+    t_a = threading.Thread(target=run_one, args=('A',))
+    t_b = threading.Thread(target=run_one, args=('B',))
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15)
+    t_b.join(timeout=15)
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert results['A']['status'] == 'pass' and results['B']['status'] == 'pass'
+
+    a, b = observed['A'], observed['B']
+    assert a['tmpdir'] != b['tmpdir']
+    assert a['tmpdir'].parent == head / 'tmp' and a['tmpdir'].name.startswith('run-')
+    assert b['tmpdir'].parent == head / 'tmp' and b['tmpdir'].name.startswith('run-')
+    assert a['basetemp'] == a['tmpdir'] / 'pytest'
+    assert b['basetemp'] == b['tmpdir'] / 'pytest'
+    assert a['path_first'] == a['tmpdir'] / 'gate-bin'
+    assert b['path_first'] == b['tmpdir'] / 'gate-bin'
+    assert a['ceiling'] == b['ceiling'] == head / 'tmp'
+    # After both runs finish, both per-run scratch dirs and empty head/tmp are cleaned up cleanly.
+    gate.clean_scratch(task_root)
+    assert not a['tmpdir'].exists() and not b['tmpdir'].exists()
+    assert not (head / 'tmp').exists()
+
+
+def test_clean_scratch_respects_live_run_scratch_locks_and_reclaims_dead_runs(tmp_path):
+    """clean_scratch preserves live locked tmp/run-* dirs, reclaims crashed/unlocked run-* dirs, and recovers after SIGKILL."""
+    root = tmp_path / 'task'
+    head = root / 'head'
+    tmp_dir = head / 'tmp'
+    live_run = tmp_dir / 'run-live11112222'
+    dead_run = tmp_dir / 'run-dead33334444'
+    legacy_flat = tmp_dir / 'legacy-flat'
+    for d in (live_run, dead_run, legacy_flat):
+        (d / 'sub').mkdir(parents=True)
+        (d / 'sub/data').write_text(d.name)
+
+    dead_lock = tmp_dir / '.run-dead33334444.lock'
+    dead_lock.write_text('')  # unlocked -> crashed/orphaned
+    tmp_lock = head / '.tmp.lock'
+    live_lock = tmp_dir / '.run-live11112222.lock'
+    ready = tmp_path / 'holder-ready'
+
+    holder = subprocess.Popen(
+        [sys.executable, '-c',
+         'import fcntl, os, pathlib, sys, time\n'
+         'fd_tmp = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
+         'fcntl.flock(fd_tmp, fcntl.LOCK_SH)\n'
+         'fd_run = os.open(sys.argv[2], os.O_CREAT | os.O_RDWR, 0o600)\n'
+         'fcntl.flock(fd_run, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+         'pathlib.Path(sys.argv[3]).write_text("ready")\n'
+         'time.sleep(60)\n',
+         str(tmp_lock), str(live_lock), str(ready)],
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline and holder.poll() is None
+            time.sleep(0.02)
+
+        removed = gate.clean_scratch(root)
+        assert str(dead_run) in removed
+        assert str(live_run) not in removed
+        assert str(tmp_dir) not in removed
+        assert not dead_run.exists() and not dead_lock.exists()
+        assert (live_run / 'sub/data').read_text() == live_run.name
+        assert live_lock.is_file()
+        assert (legacy_flat / 'sub/data').read_text() == legacy_flat.name
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # After SIGKILL releases flocks, clean_scratch reclaims the crashed run, legacy entry, and empty head/tmp.
+    removed_after = gate.clean_scratch(root)
+    assert str(tmp_dir) in removed_after
+    assert not live_run.exists() and not live_lock.exists()
+    assert not legacy_flat.exists()
+    assert not tmp_dir.exists()
+    assert tmp_lock.is_file()  # shared .tmp.lock stays in place to preserve flock inode identity
+
+
+def test_concurrent_same_task_subprocesses_isolate_tmp_and_pytest_scratch(tmp_path):
+    """End-to-end: two real cpu-gate --scripts processes on the same --task run concurrently and clean only their own scratch."""
+    repo, builds = tmp_path / 'repo', tmp_path / 'builds'
+    for rel in ('scripts/dev/cpu-gate', 'scripts/dev/gate-requirements.txt', 'scripts/lib/cuteafd_paths.py',
+                'scripts/lib/gate_privacy.py', 'scripts/hw/peerswarm_resource.py', 'scripts/build/compiler-cache.sh'):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, repo / rel)
+    for stub in ('assert-build-filesystem.py', 'verify-sparkinfer-source.py'):
+        p = repo / 'scripts/build' / stub
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('')
+    (repo / 'peerswarm.toml').write_text('')
+    (repo / 'pytest.ini').write_text('[pytest]\n')
+    coord = tmp_path / 'coord'
+    coord.mkdir()
+    probe = f'''
+import os, pathlib, time
+COORD = pathlib.Path({str(coord)!r})
+def test_isolated_scratch(tmp_path):
+    tmpdir = pathlib.Path(os.environ['TMPDIR'])
+    assert tmpdir.parent.name == 'tmp' and tmpdir.name.startswith('run-')
+    assert tmp_path.is_relative_to(tmpdir / 'pytest')
+    marker = tmpdir / 'scratch.txt'
+    marker.write_text(tmpdir.name)
+    (tmp_path / 'case.txt').write_text(tmpdir.name)
+    # First run writes its run_dir and exits immediately; second run waits until the first exits,
+    # proving the first run's cleanup never removes the second run's TMPDIR or pytest basetemp.
+    first = COORD / 'first.txt'
+    try:
+        fd = os.open(first, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, str(tmpdir).encode())
+        os.close(fd)
+        # Wait until second has created its own marker before exiting.
+        deadline = time.monotonic() + 30
+        while not (COORD / 'second-ready').exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    except FileExistsError:
+        (COORD / 'second-dir.txt').write_text(str(tmpdir))
+        (COORD / 'second-ready').write_text('1')
+        deadline = time.monotonic() + 30
+        while not (COORD / 'first-exited').exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert marker.read_text() == tmpdir.name
+        assert (tmp_path / 'case.txt').read_text() == tmpdir.name
+'''
+    (repo / 'scripts/tests').mkdir(parents=True)
+    (repo / 'scripts/tests/test_probe.py').write_text(probe)
+    for d in ('home', 'caches', 'state', 'cargo-home'):
+        (tmp_path / d).mkdir()
+    (tmp_path / 'caches/gate-venv').symlink_to(sys.prefix)
+    fake_ps = tmp_path / 'peerswarm-fake'
+    fake_ps.write_text('#!/bin/sh\n[ "$1" = --version ] && echo peerswarm fake && exit 0\nexit 1\n')
+    fake_ps.chmod(0o755)
+    git_env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    for cmd in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'probe']):
+        subprocess.run(['git', '-C', str(repo), *cmd], check=True, capture_output=True, env=git_env)
+
+    env = {
+        'PATH': os.pathsep.join((os.environ['PATH'], '/usr/bin', '/bin', '/usr/sbin', '/sbin')),
+        'HOME': str(tmp_path / 'home'),
+        'CUTEAFD_CACHE_ROOT': str(tmp_path / 'caches'),
+        'CUTEAFD_BUILD_ROOT': str(builds),
+        'CARGO_HOME': str(tmp_path / 'cargo-home'),
+        'CUTEAFD_BUILD_CACHES': 'off',
+        'PEERSWARM_BIN': str(fake_ps),
+        'PEERSWARM_STATE_DIR': str(tmp_path / 'state'),
+    }
+    cmd = [sys.executable, str(repo / 'scripts/dev/cpu-gate'), '--task', 'same-task',
+           '--jobs', '1', '--scripts', 'scripts/tests/test_probe.py']
+    p1 = subprocess.Popen(cmd, env=env, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen(cmd, env=env, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        # Wait for whichever process claimed 'first' to exit completely, then signal the other to verify its scratch.
+        deadline = time.monotonic() + 60
+        first_proc = None
+        while time.monotonic() < deadline:
+            if p1.poll() is not None:
+                first_proc, second_proc = p1, p2
+                break
+            if p2.poll() is not None:
+                first_proc, second_proc = p2, p1
+                break
+            time.sleep(0.05)
+        assert first_proc is not None, 'neither concurrent cpu-gate process finished in time'
+        first_out, first_err = first_proc.communicate(timeout=10)
+        assert first_proc.returncode == 0, f'first failed:\n{first_out}\n{first_err}'
+        # First process is completely gone; verify its own run dir is cleaned while second's still exists.
+        first_dir = Path((coord / 'first.txt').read_text())
+        second_dir = Path((coord / 'second-dir.txt').read_text())
+        assert first_dir != second_dir
+        assert not first_dir.exists()
+        assert second_dir.is_dir()
+        (coord / 'first-exited').write_text('1')
+        second_out, second_err = second_proc.communicate(timeout=60)
+        assert second_proc.returncode == 0, f'second failed:\n{second_out}\n{second_err}'
+        assert not second_dir.exists()
+        assert not (builds / 'same-task/head/tmp').exists()
+    finally:
+        for p in (p1, p2):
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+
+
 def test_interrupt_stops_running_suites(tmp_path):
     log_path = tmp_path / 'log'
     import threading

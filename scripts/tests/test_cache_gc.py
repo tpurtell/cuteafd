@@ -1781,3 +1781,302 @@ def test_cpu_gate_scratch_globs_mode_and_overflow_targets_and_skips_symlinks(tmp
     assert (root / 'builds/active/base/target-cpu-gate-kache/debug/fresh.rlib').is_file()
     assert (root / 'builds/active/head/target-cpu-gate2/debug/other.rlib').is_file()
     assert sym.is_symlink() and (outside / 'precious').is_file()
+
+
+def _spawn_flock_holder(lock_specs, ready_path):
+    """Spawn a subprocess holding flocks specified as [(path, 'EX'|'SH'), ...] until killed."""
+    payload = [(str(p), mode) for p, mode in lock_specs]
+    proc = subprocess.Popen(
+        [sys.executable, '-c',
+         'import fcntl, json, os, pathlib, sys, time\n'
+         'fds = []\n'
+         'for path, mode in json.loads(sys.argv[1]):\n'
+         '    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)\n'
+         '    op = (fcntl.LOCK_EX if mode == "EX" else fcntl.LOCK_SH) | fcntl.LOCK_NB\n'
+         '    fcntl.flock(fd, op)\n'
+         '    fds.append(fd)\n'
+         'pathlib.Path(sys.argv[2]).write_text("ready")\n'
+         'time.sleep(60)\n',
+         json.dumps(payload), str(ready_path)],
+    )
+    deadline = time.monotonic() + 10
+    while not ready_path.exists():
+        assert time.monotonic() < deadline and proc.poll() is None
+        time.sleep(0.02)
+    return proc
+
+
+def test_nested_cpu_gate_target_flock_protects_dry_run_and_live_and_holds_through_deletion(tmp_path, monkeypatch):
+    """cache-gc coordinates with cpu-gate sibling .<target>.lock across dry-run, live check, and full rmtree."""
+    root = tmp_path / 'cache'
+    old_36h = NOW - 1.5 * 86400
+    make(root / 'builds/active/STATUS.md', age=NOW)
+
+    locked_primary = root / 'builds/active/head/target-cpu-gate-kache'
+    unlocked_primary = root / 'builds/active/head/target-cpu-gate-plain'
+    locked_overflow = root / 'builds/active/head/target-cpu-gate-kache-live11112222'
+    locked_legacy = root / 'builds/active/head/target-cpu-gate'
+    for d in (locked_primary, unlocked_primary, locked_overflow, locked_legacy):
+        make(d / 'debug/a.rlib', age=old_36h)
+        backdate(d, age=old_36h)
+
+    head = root / 'builds/active/head'
+    locks = [
+        (head / '.target-cpu-gate-kache.lock', 'EX'),
+        (head / '.target-cpu-gate-kache-live11112222.lock', 'EX'),
+        (head / '.target-cpu-gate.lock', 'EX'),
+    ]
+    unlocked_lock = head / '.target-cpu-gate-plain.lock'
+    make(unlocked_lock, age=old_36h, size=0)
+    for lp, _ in locks:
+        make(lp, age=old_36h, size=0)
+
+    holder = _spawn_flock_holder(locks, tmp_path / 'locks-ready')
+    try:
+        # 1. Even with empty held_inodes (stale /proc/locks snapshot), plan() skips all 3 locked targets.
+        selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+        assert selected == {'builds/active/head/target-cpu-gate-plain'}
+        for rel in ('builds/active/head/target-cpu-gate-kache',
+                    'builds/active/head/target-cpu-gate-kache-live11112222',
+                    'builds/active/head/target-cpu-gate'):
+            assert rel in kept and 'locked by active cpu-gate' in kept[rel]
+
+        # 2. Subprocess --dry-run reports locked targets as kept (never would delete) and leaves everything intact.
+        env_path = fake_docker(tmp_path, [])
+        dry = run_script(root, '--dry-run', path=env_path)
+        assert dry.returncode == 0, dry.stderr
+        would_delete_lines = [line for line in dry.stdout.splitlines() if line.startswith('would delete ')]
+        assert len(would_delete_lines) == 1 and would_delete_lines[0].endswith(f' {unlocked_primary}')
+        for locked_dir in (locked_primary, locked_overflow, locked_legacy):
+            assert not any(line.endswith(f' {locked_dir}') for line in would_delete_lines)
+            assert any(f'{locked_dir}: locked by active cpu-gate' in line
+                       for line in dry.stdout.splitlines())
+
+        # 3. Live cache-gc deletes ONLY unlocked_primary, preserves all 3 locked dirs and keeps sibling .lock file.
+        live = run_script(root, path=env_path)
+        assert live.returncode == 0, live.stderr
+        assert not unlocked_primary.exists()
+        assert unlocked_lock.is_file()  # primary sibling lock file is never unlinked on nested delete
+        assert (locked_primary / 'debug/a.rlib').is_file()
+        assert (locked_overflow / 'debug/a.rlib').is_file()
+        assert (locked_legacy / 'debug/a.rlib').is_file()
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # 4. Once unlocked, cache-gc MUST hold LOCK_EX on sibling .<target>.lock across the entire deletion,
+    #    leave the 0-byte .lock file in place, release the lock afterward, and leak zero fds.
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    observed_locked_during_delete = {}
+    real_remove_opened = gc._remove_opened_entry
+
+    def check_lock_held_during_remove(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        lock_file = head / f'.{name}.lock'
+        probe_fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            try:
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                observed_locked_during_delete[name] = False
+            except BlockingIOError:
+                observed_locked_during_delete[name] = True
+        finally:
+            os.close(probe_fd)
+        return real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', check_lock_held_during_remove)
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    assert rc == 0
+    assert observed_locked_during_delete == {
+        'target-cpu-gate-kache': True,
+        'target-cpu-gate-kache-live11112222': True,
+        'target-cpu-gate': True,
+    }
+    assert not locked_primary.exists()
+    assert not locked_overflow.exists()
+    assert not locked_legacy.exists()
+    for lp, _ in locks:
+        assert lp.is_file()  # sibling .lock files are preserved on nested delete to avoid flock unlink-races
+        fd = os.open(lp, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # lock released cleanly
+        finally:
+            os.close(fd)
+    assert fds_after == fds_before
+
+
+def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monkeypatch, capsys):
+    """If a target is locked or refreshed+released between plan() and collect() deletion, collect() keeps it."""
+    old_36h = NOW - 1.5 * 86400
+
+    # Case A: target becomes locked AFTER plan() chose it -> collect() gets BlockingIOError and keeps it.
+    root_a = tmp_path / 'race_locked'
+    make(root_a / 'builds/aaa_first/blob', age=old_36h)
+    backdate(root_a / 'builds/aaa_first', age=old_36h)
+    make(root_a / 'builds/bbb_active/STATUS.md', age=NOW)
+    target_a = root_a / 'builds/bbb_active/head/target-cpu-gate-kache'
+    lock_a = root_a / 'builds/bbb_active/head/.target-cpu-gate-kache.lock'
+    make(target_a / 'debug/a.rlib', age=old_36h)
+    backdate(target_a, age=old_36h)
+    make(lock_a, age=old_36h, size=0)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    held_fd = {'fd': None}
+    real_remove_opened = gc._remove_opened_entry
+
+    def lock_target_a_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first':
+            fd = os.open(lock_a, os.O_RDWR | os.O_CLOEXEC)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held_fd['fd'] = fd
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', lock_target_a_after_first)
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    try:
+        assert gc.collect(root_a, args) == 0
+    finally:
+        monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+        if held_fd['fd'] is not None:
+            os.close(held_fd['fd'])
+    assert len(os.listdir('/proc/self/fd')) == fds_before
+    assert not (root_a / 'builds/aaa_first').exists()
+    assert (target_a / 'debug/a.rlib').is_file()
+    assert 'locked by active cpu-gate (.target-cpu-gate-kache.lock)' in capsys.readouterr().out
+
+    # Case B: retry locked, refreshed mtime, and released lock AFTER plan() -> post-lock scan_fd sees 'used again'.
+    root_b = tmp_path / 'race_refreshed'
+    make(root_b / 'builds/aaa_first/blob', age=old_36h)
+    backdate(root_b / 'builds/aaa_first', age=old_36h)
+    make(root_b / 'builds/bbb_active/STATUS.md', age=NOW)
+    target_b = root_b / 'builds/bbb_active/head/target-cpu-gate-kache'
+    lock_b = root_b / 'builds/bbb_active/head/.target-cpu-gate-kache.lock'
+    make(target_b / 'debug/b.rlib', age=old_36h)
+    backdate(target_b, age=old_36h)
+    make(lock_b, age=old_36h, size=0)
+
+    def refresh_and_unlock_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first':
+            fd = os.open(lock_b, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                touch(target_b, time.time())
+            finally:
+                os.close(fd)
+
+    fds_before_b = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', refresh_and_unlock_after_first)
+    try:
+        assert gc.collect(root_b, args) == 0
+    finally:
+        monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+    assert len(os.listdir('/proc/self/fd')) == fds_before_b
+    assert not (root_b / 'builds/aaa_first').exists()
+    assert (target_b / 'debug/b.rlib').is_file()
+    assert 'used again' in capsys.readouterr().out
+
+
+def test_parent_task_dir_and_tmp_respect_nested_cpu_gate_flocks(tmp_path, monkeypatch):
+    """Whole parent builds/<task> and nested head/tmp both respect cpu-gate target, .tmp.lock, and .run-*.lock flocks."""
+    root = tmp_path / 'cache'
+    old_36h = NOW - 1.5 * 86400
+
+    # Task 1: whole task is >24h old, with locked head/.target-cpu-gate-kache.lock.
+    task_target_locked = root / 'builds/old-target-locked'
+    make(task_target_locked / 'STATUS.md', age=old_36h)
+    make(task_target_locked / 'head/target-cpu-gate-kache/debug/a.rlib', age=old_36h)
+    make(task_target_locked / 'head/.target-cpu-gate-kache.lock', age=old_36h, size=0)
+    backdate(task_target_locked, age=old_36h)
+
+    # Task 2: whole task is >24h old, with shared LOCK_SH on head/.tmp.lock (as held by live cpu-gate).
+    task_tmp_sh = root / 'builds/old-tmp-sh'
+    make(task_tmp_sh / 'head/tmp/run-live/data', age=old_36h)
+    make(task_tmp_sh / 'head/.tmp.lock', age=old_36h, size=0)
+    backdate(task_tmp_sh, age=old_36h)
+
+    # Task 3: active task with >24h old head/tmp holding an active head/tmp/.run-live.lock.
+    task_run_locked = root / 'builds/active-run-locked'
+    make(task_run_locked / 'STATUS.md', age=NOW)
+    make(task_run_locked / 'head/tmp/run-live/data', age=old_36h)
+    make(task_run_locked / 'head/tmp/.run-live.lock', age=old_36h, size=0)
+    backdate(task_run_locked / 'head', age=old_36h)
+
+    # Task 4: whole task is >24h old with primary target and NO pre-existing .lock file -> must still delete cleanly!
+    task_no_lock = root / 'builds/old-no-lock'
+    make(task_no_lock / 'head/target-cpu-gate-kache/debug/z.rlib', age=old_36h)
+    backdate(task_no_lock, age=old_36h)
+
+    locks = [
+        (task_target_locked / 'head/.target-cpu-gate-kache.lock', 'EX'),
+        (task_tmp_sh / 'head/.tmp.lock', 'SH'),
+        (task_run_locked / 'head/tmp/.run-live.lock', 'EX'),
+    ]
+    holder = _spawn_flock_holder(locks, tmp_path / 'parent-locks-ready')
+    try:
+        # Even with empty held_inodes, plan() keeps all 3 locked trees and selects only old-no-lock.
+        selected, kept = chosen(root, gc.Environment(held_inodes=set()))
+        assert selected == {'builds/old-no-lock'}
+        assert 'locked by active cpu-gate' in kept['builds/old-target-locked']
+        assert 'locked by active cpu-gate' in kept['builds/old-target-locked/head/target-cpu-gate-kache']
+        assert 'locked by active cpu-gate' in kept['builds/old-tmp-sh']
+        assert 'locked by active cpu-gate' in kept['builds/old-tmp-sh/head/tmp']
+        assert 'locked by active cpu-gate' in kept['builds/active-run-locked/head/tmp']
+
+        env_path = fake_docker(tmp_path, [])
+        live = run_script(root, path=env_path)
+        assert live.returncode == 0, live.stderr
+        assert not task_no_lock.exists(), 'idle task without pre-existing .lock must still be deleted'
+        assert (task_target_locked / 'head/target-cpu-gate-kache/debug/a.rlib').is_file()
+        assert (task_tmp_sh / 'head/tmp/run-live/data').is_file()
+        assert (task_run_locked / 'head/tmp/run-live/data').is_file()
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # Once unlocked, whole parent task deletion holds the nested target flock across rmtree and leaks zero fds.
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    observed_parent_lock = {}
+    real_remove_opened = gc._remove_opened_entry
+
+    def verify_parent_locks_held(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        if name == 'old-target-locked':
+            fd = os.open(task_target_locked / 'head/.target-cpu-gate-kache.lock', os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    observed_parent_lock[name] = False
+                except BlockingIOError:
+                    observed_parent_lock[name] = True
+            finally:
+                os.close(fd)
+        return real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', verify_parent_locks_held)
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    assert rc == 0
+    assert observed_parent_lock == {'old-target-locked': True}
+    assert not task_target_locked.exists()
+    assert not task_tmp_sh.exists()
+    assert not (task_run_locked / 'head/tmp').exists()
+    assert (task_run_locked / 'STATUS.md').is_file()
+    assert fds_after == fds_before

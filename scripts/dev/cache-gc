@@ -28,7 +28,11 @@ A candidate idle for at least --days is deleted unless any of these holds:
 - a process has its cwd, root, executable, an open file or a mapped file in
   it, or names a path inside it on its command line or in its environment
   (cmdline is readable for every user's processes; the rest only for ours);
-- a file inside it is held by a flock or POSIX lock (/proc/locks);
+- a file inside it is held by a flock or POSIX lock (/proc/locks), or a
+  cpu-gate target/scratch/task candidate has an active sibling flock
+  (`.<target-name>.lock`, `.tmp.lock`, or `tmp/.run-*.lock`); cache-gc probes
+  these flocks during planning/dry-run and holds non-blocking `LOCK_EX` across
+  re-scan and deletion without unlinking sibling `.lock` files on nested deletes;
 - it matches a protecting entry in ROOT/evidence-pins.json (explicit evidence
   pin with owner, UTC YYYY-MM-DD expiry at most 90 days ahead, and reason;
   malformed, unreadable, duplicate-key, or escaping manifests fail closed
@@ -109,6 +113,12 @@ import time
 
 PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
 CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
+CPU_GATE_PRIMARY_TARGETS = frozenset((
+    'target-cpu-gate-kache',
+    'target-cpu-gate-plain',
+    'target-cpu-gate-release-kache',
+    'target-cpu-gate-release-plain',
+))
 CPU_GATE_SCRATCH_KNOWN = (
     'tmp',
     'target-cpu-gate',
@@ -616,15 +626,24 @@ def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
     return a.st_dev == b.st_dev and a.st_ino == b.st_ino
 
 
-def scan_fd(candidate, cutoff, *, target_fd: int | None, target_stat: os.stat_result, stop_early=True):
+def scan_fd(candidate, cutoff, *, target_fd: int | None, target_stat: os.stat_result, stop_early=True,
+            ignore_inodes=(), adjusted_mtimes=None):
     """Descriptor-bound equivalent of scan() operating exclusively on an already-opened candidate."""
     me = os.getuid()
     seen = set()
+    ignored = set(ignore_inodes)
+    adjusted = adjusted_mtimes or {}
 
     def record(info: os.stat_result) -> bool:
-        candidate.newest = max(candidate.newest, info.st_mtime)
-        candidate.inodes.add(info.st_ino)
         key = (info.st_dev, info.st_ino)
+        if key not in ignored:
+            mtime = info.st_mtime
+            if key in adjusted:
+                expected_ns, prior_mtime = adjusted[key]
+                if info.st_mtime_ns == expected_ns:
+                    mtime = prior_mtime
+            candidate.newest = max(candidate.newest, mtime)
+        candidate.inodes.add(info.st_ino)
         if key not in seen:
             seen.add(key)
             candidate.allocated += info.st_blocks * 512
@@ -745,6 +764,23 @@ def _is_cpu_gate_scratch(name: str) -> bool:
     )
 
 
+def _is_cpu_gate_target(name: str) -> bool:
+    return name == 'target-cpu-gate' or name.startswith('target-cpu-gate-')
+
+
+def _is_cpu_gate_side_lock(name: str) -> bool:
+    """True for sibling lock files in head/ or base/ guarding cpu-gate targets or tmp/."""
+    if name == '.tmp.lock':
+        return True
+    if not name.startswith('.') or not name.endswith('.lock'):
+        return False
+    return _is_cpu_gate_target(name[1:-len('.lock')])
+
+
+def _is_run_scratch_lock(name: str) -> bool:
+    return name.startswith('.run-') and name.endswith('.lock')
+
+
 def candidates(root):
     root = Path(root)
     real_root = Path(os.path.realpath(root))
@@ -828,7 +864,114 @@ def layouts(directory, depth=0):
             yield from layouts(entry, depth + 1)
 
 
-def protection(candidate, env):
+def _probe_flock_at(parent_fd: int, lock_name: str, held_inodes, *, label: str = '') -> str:
+    """Non-creating probe: return a protection reason if lock_name in parent_fd is held or unsafe, else ''."""
+    shown = label or lock_name
+    try:
+        fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return ''
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return f'refusing symlink lock file: {shown}'
+        return f'unreadable lock file: {shown} ({error})'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return f'non-regular lock file: {shown}'
+        if info.st_ino in held_inodes:
+            return f'locked by active cpu-gate ({shown})'
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return f'locked by active cpu-gate ({shown})'
+        return ''
+    finally:
+        os.close(fd)
+
+
+def _probe_tmp_run_locks_at(tmp_fd: int, held_inodes, *, prefix: str = 'tmp/') -> str:
+    try:
+        names = sorted(os.listdir(tmp_fd))
+    except OSError:
+        return ''
+    for name in names:
+        if not _is_run_scratch_lock(name):
+            continue
+        reason = _probe_flock_at(tmp_fd, name, held_inodes, label=f'{prefix}{name}')
+        if reason:
+            return reason
+    return ''
+
+
+def _probe_cpu_gate_locks(candidate, env) -> str:
+    """Check cpu-gate flock files protecting a nested cpu-gate candidate or whole build task (read-only)."""
+    if candidate.kind == 'cpu-gate':
+        child_name = candidate.path.name
+        try:
+            parent_fd = os.open(candidate.path.parent, _PATH_DIR_OPEN_FLAGS)
+        except OSError:
+            return ''
+        try:
+            if _is_cpu_gate_target(child_name):
+                return _probe_flock_at(parent_fd, f'.{child_name}.lock', env.held_inodes)
+            if child_name == 'tmp':
+                reason = _probe_flock_at(parent_fd, '.tmp.lock', env.held_inodes)
+                if reason:
+                    return reason
+                try:
+                    tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+                except OSError:
+                    return ''
+                try:
+                    return _probe_tmp_run_locks_at(tmp_fd, env.held_inodes)
+                finally:
+                    os.close(tmp_fd)
+        finally:
+            os.close(parent_fd)
+        return ''
+
+    if candidate.kind == 'build':
+        try:
+            task_fd = os.open(candidate.path, _DIR_OPEN_FLAGS)
+        except OSError:
+            return ''
+        try:
+            for side in ('head', 'base'):
+                try:
+                    side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=task_fd)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        names = sorted(os.listdir(side_fd))
+                    except OSError:
+                        names = []
+                    for name in names:
+                        if not _is_cpu_gate_side_lock(name):
+                            continue
+                        reason = _probe_flock_at(side_fd, name, env.held_inodes, label=f'{side}/{name}')
+                        if reason:
+                            return reason
+                    try:
+                        tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
+                    except OSError:
+                        tmp_fd = None
+                    if tmp_fd is not None:
+                        try:
+                            reason = _probe_tmp_run_locks_at(tmp_fd, env.held_inodes, prefix=f'{side}/tmp/')
+                            if reason:
+                                return reason
+                        finally:
+                            os.close(tmp_fd)
+                finally:
+                    os.close(side_fd)
+        finally:
+            os.close(task_fd)
+    return ''
+
+
+def protection(candidate, env, *, skip_cpu_gate_locks=False, ignore_held_inodes=()):
     """Why this candidate must stay, or '' when nothing protects it."""
     pin_reason = pin_protection_reason(candidate.path, env.pins)
     if pin_reason:
@@ -840,9 +983,13 @@ def protection(candidate, env):
     for path in env.busy:
         if inside(path, target):
             return f'in use by a process: {path}'
-    held = candidate.inodes & env.held_inodes
+    held = (candidate.inodes & env.held_inodes) - set(ignore_held_inodes)
     if held:
         return f'holds a locked file (inode {min(held)})'
+    if not skip_cpu_gate_locks:
+        lock_reason = _probe_cpu_gate_locks(candidate, env)
+        if lock_reason:
+            return lock_reason
     return ''
 
 
@@ -972,6 +1119,8 @@ _O_PATH = getattr(os, 'O_PATH', 0)
 _ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 _PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_LOCK_OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 
 
 def _open_dir_nofollow(parent_fd: int, name: str, *, context: str, flags: int = _DIR_OPEN_FLAGS) -> int:
@@ -1192,8 +1341,79 @@ def _verify_root_identity(root: Path, root_fd: int, root_stat: os.stat_result):
         raise PinError(f'cache root manifest identity diverged from pinned root: {root}')
 
 
-def _open_candidate_fd(root_fd: int, root: Path, path: Path):
-    """Open (parent_fd, child_name, target_fd, target_stat, ancestor_inodes) anchored at root_fd."""
+def _acquire_flock_at(parent_fd: int, lock_name: str, *, create_if_missing: bool = False, label: str = ''):
+    """Acquire non-blocking LOCK_EX on lock_name in parent_fd.
+
+    Returns (fd, created_inode, reason).
+    - fd is an open int holding LOCK_EX, or None when lock_name does not exist (with create_if_missing=False)
+      or when reason is non-empty (locked or unsafe -> caller must skip deletion).
+    - created_inode is (st_dev, st_ino) when this call created lock_name via O_CREAT|O_EXCL, else None.
+    """
+    shown = label or lock_name
+    created = False
+    try:
+        fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create_if_missing:
+            return None, None, ''
+        try:
+            fd = os.open(lock_name, _LOCK_CREATE_FLAGS, 0o600, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(lock_name, _LOCK_OPEN_FLAGS, dir_fd=parent_fd)
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None, None, f'refusing symlink lock file: {shown}'
+                return None, None, f'cannot open lock file: {shown} ({error})'
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                return None, None, f'refusing symlink lock file: {shown}'
+            return None, None, f'cannot create lock file: {shown} ({error})'
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return None, None, f'refusing symlink lock file: {shown}'
+        return None, None, f'cannot open lock file: {shown} ({error})'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return None, None, f'non-regular lock file: {shown}'
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None, None, f'locked by active cpu-gate ({shown})'
+        return fd, ((info.st_dev, info.st_ino) if created else None), ''
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _acquire_tmp_run_locks_at(tmp_fd: int, lock_fds: list, *, prefix: str = 'tmp/') -> str:
+    """Acquire non-blocking LOCK_EX on every .run-*.lock inside tmp_fd."""
+    try:
+        names = sorted(os.listdir(tmp_fd))
+    except OSError:
+        return ''
+    for name in names:
+        if not _is_run_scratch_lock(name):
+            continue
+        fd, _, reason = _acquire_flock_at(tmp_fd, name, create_if_missing=False, label=f'{prefix}{name}')
+        if reason:
+            return reason
+        if fd is not None:
+            lock_fds.append(fd)
+    return ''
+
+
+def _open_candidate_fd(root_fd: int, root: Path, path: Path, *, kind: str = ''):
+    """Open candidate descriptors anchored at root_fd and acquire cpu-gate flocks before scanning.
+
+    Returns (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+             lock_fds, created_inodes, adjusted_mtimes, lock_reason).
+    When lock_reason is non-empty, all fds are already closed (parent_fd=target_fd=None, lock_fds=[]).
+    """
     parts = _relative_candidate_parts(path, root)
     parent_fd, ancestor_inodes = _open_rel_dir_fd(
         root_fd, parts[:-1], enum_leaf=False, collect_inodes=True,
@@ -1202,20 +1422,144 @@ def _open_candidate_fd(root_fd: int, root: Path, path: Path):
         ancestor_inodes = []
     child_name = parts[-1]
     target_fd = None
+    lock_fds = []
+    created_inodes = set()
+    adjusted_mtimes = {}
+
+    def close_all():
+        if target_fd is not None:
+            os.close(target_fd)
+        for fd in lock_fds:
+            os.close(fd)
+        os.close(parent_fd)
+
     try:
         info = os.lstat(child_name, dir_fd=parent_fd)
         if stat.S_ISLNK(info.st_mode):
             raise PermissionError(f'refusing symlink target: {child_name!r}')
+
+        if kind == 'cpu-gate' and _is_cpu_gate_target(child_name):
+            fd, _, lock_reason = _acquire_flock_at(
+                parent_fd,
+                f'.{child_name}.lock',
+                create_if_missing=(child_name in CPU_GATE_PRIMARY_TARGETS),
+            )
+            if lock_reason:
+                close_all()
+                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+            if fd is not None:
+                lock_fds.append(fd)
+            info = os.lstat(child_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(info.st_mode):
+                raise PermissionError(f'refusing symlink target: {child_name!r}')
+            if stat.S_ISDIR(info.st_mode):
+                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+                target_stat = os.fstat(target_fd)
+            else:
+                target_stat = info
+            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                    lock_fds, created_inodes, adjusted_mtimes, '')
+
+        if kind == 'cpu-gate' and child_name == 'tmp':
+            fd, _, lock_reason = _acquire_flock_at(parent_fd, '.tmp.lock', create_if_missing=True)
+            if lock_reason:
+                close_all()
+                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+            if fd is not None:
+                lock_fds.append(fd)
+            info = os.lstat(child_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(info.st_mode):
+                raise PermissionError(f'refusing symlink target: {child_name!r}')
+            if stat.S_ISDIR(info.st_mode):
+                target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+                lock_reason = _acquire_tmp_run_locks_at(target_fd, lock_fds)
+                if lock_reason:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                target_stat = os.fstat(target_fd)
+            else:
+                target_stat = info
+            return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                    lock_fds, created_inodes, adjusted_mtimes, '')
+
         if stat.S_ISDIR(info.st_mode):
             target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+            if kind == 'build':
+                for side in ('head', 'base'):
+                    try:
+                        side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=target_fd)
+                    except OSError:
+                        continue
+                    try:
+                        pre_side_stat = os.fstat(side_fd)
+                        any_created_in_side = False
+                        try:
+                            entries = sorted(os.listdir(side_fd))
+                        except OSError:
+                            entries = []
+                        locked_names = set()
+                        for entry in entries:
+                            if not _is_cpu_gate_side_lock(entry):
+                                continue
+                            fd, _, lock_reason = _acquire_flock_at(
+                                side_fd, entry, create_if_missing=False, label=f'{side}/{entry}',
+                            )
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                            if fd is not None:
+                                lock_fds.append(fd)
+                                locked_names.add(entry)
+                        for entry in entries:
+                            if entry != 'tmp' and entry not in CPU_GATE_PRIMARY_TARGETS:
+                                continue
+                            lock_name = f'.{entry}.lock'
+                            if lock_name in locked_names:
+                                continue
+                            try:
+                                entry_info = os.lstat(entry, dir_fd=side_fd)
+                            except OSError:
+                                continue
+                            if not stat.S_ISDIR(entry_info.st_mode):
+                                continue
+                            fd, created_inode, lock_reason = _acquire_flock_at(
+                                side_fd, lock_name, create_if_missing=True, label=f'{side}/{lock_name}',
+                            )
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                            if fd is not None:
+                                lock_fds.append(fd)
+                                locked_names.add(lock_name)
+                            if created_inode is not None:
+                                created_inodes.add(created_inode)
+                                any_created_in_side = True
+                        if any_created_in_side:
+                            post_side_stat = os.fstat(side_fd)
+                            adjusted_mtimes[(pre_side_stat.st_dev, pre_side_stat.st_ino)] = (
+                                post_side_stat.st_mtime_ns, pre_side_stat.st_mtime,
+                            )
+                        try:
+                            tmp_fd = os.open('tmp', _DIR_OPEN_FLAGS, dir_fd=side_fd)
+                        except OSError:
+                            tmp_fd = None
+                        if tmp_fd is not None:
+                            try:
+                                lock_reason = _acquire_tmp_run_locks_at(tmp_fd, lock_fds, prefix=f'{side}/tmp/')
+                            finally:
+                                os.close(tmp_fd)
+                            if lock_reason:
+                                close_all()
+                                return None, child_name, None, None, ancestor_inodes, [], set(), {}, lock_reason
+                    finally:
+                        os.close(side_fd)
             target_stat = os.fstat(target_fd)
         else:
             target_stat = info
-        return parent_fd, child_name, target_fd, target_stat, ancestor_inodes
+        return (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                lock_fds, created_inodes, adjusted_mtimes, '')
     except BaseException:
-        if target_fd is not None:
-            os.close(target_fd)
-        os.close(parent_fd)
+        close_all()
         raise
 
 
@@ -1504,19 +1848,31 @@ def collect(root, args, *, now_utc=None):
             if containment:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
                 continue
+            pin_reason = pin_protection_reason(candidate.path, active_pins)
+            if pin_reason:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=pin_reason))
+                continue
             try:
-                parent_fd, child_name, target_fd, target_stat, ancestor_inodes = _open_candidate_fd(
-                    root_fd, root, candidate.path,
+                (parent_fd, child_name, target_fd, target_stat, ancestor_inodes,
+                 lock_fds, created_inodes, adjusted_mtimes, lock_reason) = _open_candidate_fd(
+                    root_fd, root, candidate.path, kind=candidate.kind,
                 )
             except OSError as error:
                 errors.append(f'{candidate.path}: {error}')
                 log(f'could not delete {candidate.path}: {error}')
                 continue
+            if lock_reason:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=lock_reason))
+                continue
             try:
                 fresh = Candidate(candidate.path, candidate.kind)
-                scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat)
+                scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat,
+                        ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes)
+                own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
                 reason = 'docker query failed' if env is None else fresh.reason or (
-                    'used again' if fresh.newest >= cutoff else protection(fresh, env))
+                    'used again' if fresh.newest >= cutoff else protection(
+                        fresh, env, skip_cpu_gate_locks=True, ignore_held_inodes=own_lock_inodes,
+                    ))
                 if reason:
                     kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
                     continue
@@ -1549,6 +1905,8 @@ def collect(root, args, *, now_utc=None):
             finally:
                 if target_fd is not None:
                     os.close(target_fd)
+                for fd in lock_fds:
+                    os.close(fd)
                 os.close(parent_fd)
         for candidate in kept:
             print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')

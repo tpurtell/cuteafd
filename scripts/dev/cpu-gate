@@ -48,7 +48,7 @@ recording each bench's medians. Everything lives under
 <cache root>/builds/NAME (peerswarm.state/caches; asserted build filesystem): the Cargo target
 (reusable per-task target-cpu-gate-{kache,plain} / target-cpu-gate-release-{kache,plain}
 directories guarded by a non-blocking per-target flock, falling back to -{run_id} overflow only
-on concurrent contention for the same task+mode), TMPDIR and
+on concurrent contention for the same task+mode), per-invocation TMPDIR (tmp/run-<run_id>/) and
 pytest's basetemp. Submodules are initialized at their pinned commits first.
 Compiling (cargo test --no-run) holds a build slot (scripts/build/build-slot.sh,
 slot 0 is build.lock); running the tests holds none. Each suite has its own
@@ -159,13 +159,15 @@ fail the requested full gate; provenance must match the fork and export sources.
 Writes NAME/cpu-gate.json and NAME/cpu-gate.md; exit 0 only when every
 requested suite passed (or, with --base, introduced no new failing ids).
 Both list the largest scratch consumers (bytes allocated under TMPDIR when the
-suites end, grouped by pytest test or by top-level entry). The scratch (tmp/)
+suites end, grouped by pytest test or by top-level entry). Each run's isolated
+scratch (tmp/run-<run_id>/), legacy Cargo targets (target-cpu-gate{,-release}),
 and any concurrent overflow Cargo targets (target-cpu-gate-*-<run_id>) are
-deleted on every exit, failure and interrupt included; primary per-task Cargo
+deleted on every exit, failure and interrupt included (respecting active flocks
+so concurrent runs on the same --task never interfere); primary per-task Cargo
 targets (target-cpu-gate-{kache,plain} and target-cpu-gate-release-{kache,plain})
 are kept so retries on the same --task build incrementally (reclaimed on
-`peerswarm worktree remove` or 24h `cache-gc`). --keep leaves tmp/ and overflow
-targets too for inspection. Logs and receipts stay.
+`peerswarm worktree remove` or 24h `cache-gc`). --keep leaves this run's
+tmp/run-<run_id>/ and overflow targets too for inspection. Logs and receipts stay.
 """
 from __future__ import annotations
 
@@ -342,7 +344,9 @@ PRIMARY_TARGETS = frozenset((
     'target-cpu-gate-release-kache',
     'target-cpu-gate-release-plain',
 ))
-# Per-run scratch under head/ and base/, deleted on exit unless --keep.
+# Legacy exact target dir names from older cpu-gate runs, reclaimed by lock-aware cleanup.
+LEGACY_TARGETS = ('target-cpu-gate', 'target-cpu-gate-release')
+# Per-run scratch root under head/ and base/ (isolated per invocation in tmp/run-<run_id>/).
 SCRATCH = ('tmp',)
 SCRATCH_TOP = 10
 PYTEST_WORKER = re.compile(r'(?:popen-)?gw\d+\Z')
@@ -681,6 +685,115 @@ def _target_lock_path(directory, target_name):
     return directory / f'.{target_name}.lock'
 
 
+def _tmp_root_lock_path(side_dir):
+    return side_dir / '.tmp.lock'
+
+
+def _run_scratch_lock_path(tmp_dir, name):
+    return tmp_dir / f'.{name}.lock'
+
+
+def _is_run_scratch_lock(name):
+    return name.startswith('.run-') and name.endswith('.lock')
+
+
+def _scratch_dir(root, env=None):
+    """Return this invocation's isolated scratch dir under root/tmp/run-<id>."""
+    tmp_root = root / 'tmp'
+    tmpdir = (env or {}).get('TMPDIR')
+    if tmpdir:
+        candidate = Path(tmpdir)
+        if candidate.parent == tmp_root and candidate.name.startswith('run-'):
+            return candidate
+    return tmp_root / f'run-{RUN_ID}'
+
+
+@contextmanager
+def acquire_scratch_dir(root, run_id, *, keep=False):
+    """Acquire an isolated per-invocation scratch dir under root/tmp/run-<run_id> guarded by flock.
+
+    Holds a shared flock (`LOCK_SH`) on `root/.tmp.lock` so unlimited concurrent cpu-gate runs on
+    the same `--task` coexist without blocking each other while coordinating cleanly with `cache-gc`
+    (which takes `LOCK_EX | LOCK_NB` before deleting `root/tmp` or the whole task dir). Each
+    invocation also holds an exclusive flock (`LOCK_EX | LOCK_NB`) on `root/tmp/.run-<run_id>.lock`
+    created before `run-<run_id>/`, and on exit deletes only its own `run-<run_id>/` (removing
+    `root/tmp` only if upgrading `.tmp.lock` to `LOCK_EX | LOCK_NB` proves no sibling run is active).
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_lock_path = _tmp_root_lock_path(root)
+    tmp_fd = os.open(tmp_lock_path, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(tmp_fd).st_mode):
+            raise SystemExit(f'cpu-gate: unsafe-scratch: lock file is not a regular file ({tmp_lock_path.name})')
+        fcntl.flock(tmp_fd, fcntl.LOCK_SH)
+    except BaseException:
+        os.close(tmp_fd)
+        raise
+
+    tmp_root = root / 'tmp'
+    name = f'run-{run_id}'
+    run_tmp = tmp_root / name
+    run_lock_path = _run_scratch_lock_path(tmp_root, name)
+    run_fd = None
+    try:
+        for _ in range(8):
+            if tmp_root.is_symlink():
+                raise SystemExit(f'cpu-gate: unsafe-scratch: scratch root is a symlink ({tmp_root.name})')
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            try:
+                run_fd = os.open(
+                    run_lock_path,
+                    os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    0o600,
+                )
+                break
+            except FileNotFoundError:
+                continue
+        else:
+            raise OSError(f'could not create run scratch lock under {tmp_root}')
+        try:
+            if not stat.S_ISREG(os.fstat(run_fd).st_mode):
+                raise SystemExit(f'cpu-gate: unsafe-scratch: lock file is not a regular file ({run_lock_path.name})')
+            fcntl.flock(run_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(run_fd)
+            run_fd = None
+            try:
+                run_lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        if run_tmp.is_symlink():
+            raise SystemExit(f'cpu-gate: unsafe-scratch: scratch dir is a symlink ({run_tmp.name})')
+        run_tmp.mkdir(parents=True, exist_ok=True)
+        yield run_tmp
+    finally:
+        try:
+            if run_fd is not None:
+                try:
+                    if not keep:
+                        remove_tree(run_tmp)
+                    try:
+                        run_lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(run_fd)
+            if not keep:
+                try:
+                    fcntl.flock(tmp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    try:
+                        tmp_root.rmdir()
+                    except OSError:
+                        pass
+        finally:
+            os.close(tmp_fd)
+
+
 @contextmanager
 def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
     """Acquire a deterministic per-task, per-mode Cargo target dir guarded by non-blocking flock.
@@ -700,10 +813,12 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
         raise ValueError(f'unexpected primary target: {primary_name}')
     root.mkdir(parents=True, exist_ok=True)
     primary_lock = _target_lock_path(root, primary_name)
-    fd = os.open(primary_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(primary_lock, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     is_overflow = False
     overflow_lock = None
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SystemExit(f'cpu-gate: unsafe-target: lock file is not a regular file ({primary_lock.name})')
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -719,8 +834,10 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
         target_name = f'{primary_name}-{run_id}'
         target = root / target_name
         overflow_lock = _target_lock_path(root, target_name)
-        fd = os.open(overflow_lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        fd = os.open(overflow_lock, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise SystemExit(f'cpu-gate: unsafe-target: lock file is not a regular file ({overflow_lock.name})')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
             os.close(fd)
@@ -753,24 +870,35 @@ def acquire_target_dir(root, prefix, mode, run_id, *, keep=False):
             os.close(fd)
 
 
-def _try_clean_overflow_target(path):
-    """Remove an unlocked overflow/legacy target dir; skip if another live run holds its flock."""
+def _try_clean_locked_dir(path, lock_path):
+    """Remove an unlocked dir/entry guarded by sibling lock_path; skip if a live run holds its flock."""
+    if not path.exists() and not path.is_symlink():
+        return False
     if path.is_symlink() or not path.is_dir():
         remove_tree(path)
         return True
-    lock_path = _target_lock_path(path.parent, path.name)
     try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
+        if not path.exists() and not path.is_symlink():
+            return False
         remove_tree(path)
         return True
     except OSError:
         return False
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False  # live concurrent run owns this overflow target
+            return False  # live concurrent run owns this directory
+        if not path.exists() and not path.is_symlink():
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
         remove_tree(path)
         try:
             lock_path.unlink(missing_ok=True)
@@ -781,6 +909,69 @@ def _try_clean_overflow_target(path):
         os.close(fd)
 
 
+def _try_clean_overflow_target(path):
+    """Remove an unlocked overflow/legacy target dir; skip if another live run holds its flock."""
+    return _try_clean_locked_dir(path, _target_lock_path(path.parent, path.name))
+
+
+def _clean_tmp_scratch(side_dir, tmp_dir):
+    """Clean unlocked run-* scratch dirs (and legacy flat scratch when no sibling run is live)."""
+    if tmp_dir.is_symlink() or not tmp_dir.is_dir():
+        remove_tree(tmp_dir)
+        return [str(tmp_dir)]
+    removed = []
+    has_live = False
+    legacy = []
+    try:
+        info = os.lstat(tmp_dir)
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
+            os.chmod(tmp_dir, stat.S_IMODE(info.st_mode) | 0o700)
+        entries = sorted(tmp_dir.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if _is_run_scratch_lock(entry.name):
+            # Never unlink a lockfile directly: a concurrent run may be between open(O_CREAT) and flock().
+            continue
+        if entry.name.startswith('run-'):
+            if _try_clean_locked_dir(entry, _run_scratch_lock_path(tmp_dir, entry.name)):
+                removed.append(str(entry))
+            elif entry.exists() or entry.is_symlink():
+                has_live = True
+        else:
+            legacy.append(entry)
+    if has_live:
+        return removed
+    tmp_lock_path = _tmp_root_lock_path(side_dir)
+    tmp_fd = None
+    try:
+        tmp_fd = os.open(tmp_lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        tmp_fd = None
+    except OSError:
+        return removed
+    try:
+        if tmp_fd is not None:
+            if not stat.S_ISREG(os.fstat(tmp_fd).st_mode):
+                return removed
+            try:
+                fcntl.flock(tmp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return removed  # another live invocation holds LOCK_SH on .tmp.lock
+        for entry in legacy:
+            if entry.exists() or entry.is_symlink():
+                remove_tree(entry)
+                removed.append(str(entry))
+        try:
+            tmp_dir.rmdir()
+            return [str(tmp_dir)]
+        except OSError:
+            return removed
+    finally:
+        if tmp_fd is not None:
+            os.close(tmp_fd)
+
+
 def clean_scratch(root):
     removed = []
     for side in ('head', 'base'):
@@ -789,12 +980,23 @@ def clean_scratch(root):
             continue
         for name in SCRATCH:
             path = side_dir / name
-            if path.exists() or path.is_symlink():
+            if not path.exists() and not path.is_symlink():
+                continue
+            if name == 'tmp':
+                removed.extend(_clean_tmp_scratch(side_dir, path))
+            else:
                 remove_tree(path)
                 removed.append(str(path))
+        target_candidates = []
+        for legacy in LEGACY_TARGETS:
+            path = side_dir / legacy
+            if path.exists() or path.is_symlink():
+                target_candidates.append(path)
         for path in sorted(side_dir.glob('target-cpu-gate-*')):
-            if path.name in PRIMARY_TARGETS:
+            if path.name in PRIMARY_TARGETS or path.name in LEGACY_TARGETS:
                 continue
+            target_candidates.append(path)
+        for path in target_candidates:
             if _try_clean_overflow_target(path):
                 removed.append(str(path))
     return removed
@@ -1805,9 +2007,10 @@ def pytest_ids(source, root, args, env, python, lines):
     modules = sorted({line.split('::', 1)[0].split(' - ', 1)[0] for line in lines} & set(names.files))
     collected, unreadable = [], []
     if modules:
+        run_tmp = _scratch_dir(root, env)
         path = private_logs(root) / 'pytest-collect.log'
         code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
-                    '-p', 'no:randomly', '--basetemp', str(root / 'tmp/pytest-collect'), *modules],
+                    '-p', 'no:randomly', '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
                    path, env, source, args.scripts_timeout)
         text = path.read_text(errors='replace')
         collected = [line for line in text.splitlines() if line.split('::', 1)[0] in modules and '::' in line]
@@ -1843,18 +2046,19 @@ def scripts(source, root, args, env):
     # and a new worktree has no build. They get a guard in a folder of its own, and no
     # PEERSWARM_* setting. It starts the checked binary only for the resource commands and
     # only with a private state folder under this TMPDIR, which conftest.py sets.
-    tools = root / 'tmp' / f'gate-bin-{RUN_ID}'
+    run_tmp = _scratch_dir(root, env)
+    tools = run_tmp / 'gate-bin'
     program = script_tools(env.get('PATH', ''))
     tools.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (tools / 'peerswarm').exists():
-        privacy.write_peerswarm_guard(tools, program, root / 'tmp', sys.executable)
+        privacy.write_peerswarm_guard(tools, program, run_tmp, sys.executable)
     env['PATH'] = os.pathsep.join([str(tools), env['PATH']]) if env.get('PATH') else str(tools)
     # Launch helpers that look for a Python try this one first.
     env['CUTEAFD_TEST_PYTHON'] = str(python)
     test_log = private_logs(root) / 'pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp',
-           str(root / 'tmp/pytest'), '-n', str(getattr(args, 'pytest_jobs', 16)),
+           str(run_tmp / 'pytest'), '-n', str(getattr(args, 'pytest_jobs', 16)),
            '-p', 'no:randomly', getattr(args, 'pytest_target', 'scripts/tests')]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     text = test_log.read_text(errors='replace')
@@ -1892,6 +2096,11 @@ def gate(source, root, args, owned=False):
     if args.scripts or args.cargo:
         python_for(source)
     builds = build_folder(root)
+    with acquire_scratch_dir(root, uuid.uuid4().hex[:12], keep=getattr(args, 'keep', False)) as run_tmp:
+        return _gate_body(source, root, args, owned, builds, run_tmp)
+
+
+def _gate_body(source, root, args, owned, builds, run_tmp):
     prepare(source, root, owned)
     # Record the gated commit before running: a checkout that moves during the
     # gate would otherwise be credited with tests that ran against older source.
@@ -1899,9 +2108,9 @@ def gate(source, root, args, owned=False):
     # Never bypass Cargo caches unless TJ asks, release requires it, or disk is short.
     # Only script fixtures scrub ambient launchers; BUILD_CACHES=off is global.
     # The scratch root lives in peerswarm.state/caches, inside the main checkout's work
-    # tree: stop Git discovery at TMPDIR so a test's non-repository temp directory never
-    # resolves to that checkout (its HEAD, status or config).
-    own = {'TMPDIR': str(root / 'tmp'), 'GIT_CEILING_DIRECTORIES': str(root / 'tmp')}
+    # tree: stop Git discovery at root/tmp (the parent of TMPDIR) so both TMPDIR itself
+    # and any non-repository temp subdir never resolve to that checkout.
+    own = {'TMPDIR': str(run_tmp), 'GIT_CEILING_DIRECTORIES': str(root / 'tmp')}
     fetch_env = {**child_env(privacy.BUILD), **own}
     fetch_env.setdefault('CARGO_HOME', str(persistent_cargo_home(lookup_env(fetch_env))))
     env = {**child_env(privacy.BUILD, privacy.RUST), **own, **privacy.NO_LOGINS,
@@ -1939,7 +2148,7 @@ def gate(source, root, args, owned=False):
     for suite in suites:
         suite['scrubbed_env'] = listed({*suite.get('scrubbed_env', []), *scrubbed_env, *held})
     suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
-    scratch = scratch_usage(root / 'tmp')
+    scratch = scratch_usage(run_tmp)
     moved = checked(['git', '-C', str(source), 'rev-parse', 'HEAD']).strip() != head
     dirty = bool(checked(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).strip())
     passed = suites and all(s['status'] == 'pass' for s in suites) and not moved
