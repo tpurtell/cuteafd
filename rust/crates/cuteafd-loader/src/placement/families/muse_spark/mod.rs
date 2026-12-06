@@ -27,7 +27,7 @@ const HEAD_SPLIT: &[LayerMode] = &[LayerMode::HeadSplit];
 const WHOLE: &[LayerMode] = &[LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }];
 /// Every layer head-split on an RTX pair, or whole on one RTX.
 pub const MUSE_SPARK: ExecutorModes = ExecutorModes { family: "muse_spark",
-    modes: &[LayerMode::HeadSplit, LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }], hops: false,
+    modes: &[LayerMode::HeadSplit, LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }], draft_experts: &[], hops: false,
     attention: AttentionPlacement::Heads };
 
 /// Program namespaces a coordinator layout binds (`muse_` geometry-free and

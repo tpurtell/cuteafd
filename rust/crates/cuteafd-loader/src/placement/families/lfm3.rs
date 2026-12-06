@@ -17,6 +17,7 @@ const SINGLE_RTX: LayerMode = LayerMode::Whole {
 pub const EXECUTOR: placement::ExecutorModes = placement::ExecutorModes {
     family: "lfm3",
     modes: &[SINGLE_RTX, LayerMode::HeadSplit],
+    draft_experts: &[],
     hops: false,
     attention: placement::AttentionPlacement::Heads,
 };

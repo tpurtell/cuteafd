@@ -1,5 +1,7 @@
 """Validate the MTP reference contract on CPU. No model activations are generated."""
+import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference/families/qwen4_moe"))
+import mtp_lossless as lossless
 import mtp_oracle as mtp
 import mtp_replay as replay
 
@@ -48,6 +51,49 @@ class StateContract(unittest.TestCase):
                     mtp.inspect_pilot(path)
                 with self.assertRaisesRegex(ValueError, "sealed receipt"):
                     mtp.inspect_pilot(path, hashlib.sha256(b"changed").hexdigest())
+
+
+class LosslessEvidence(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Exercise the wire format with a real archived ten-case probe pair.
+        # Its server identity must always fail the Qwen4 MoE qualification gate.
+        fixture = ROOT / "benchmarks/qwen3_5/2026-11-15-tp2-qualification-2rtx-dspark/report.json"
+        cls.report = json.loads(fixture.read_bytes())
+        cls.cases = json.loads(lossless.CASES.read_bytes())
+        panel = next(p for p in cls.report["panels"] if p["id"] == "spec_lossless_set")
+        cls.evidence = panel["passes"][0]["evidence"]
+        cls.engine = cls.report["server"]["family"]
+
+    def test_real_case_pairs_and_foreign_checkpoint(self):
+        for case in self.cases:
+            lossless.check_case(case, self.evidence[case["id"]], self.engine)
+        with self.assertRaisesRegex(ValueError, "target identity"):
+            lossless.check(self.report)
+
+    def test_incomplete_matching_arms_and_divergence_fail(self):
+        case = self.cases[0]
+        for corruption, message in [("short", "missing generated tokens"), ("gap", "incomplete generated rows"),
+                                    ("duplicate", "duplicate generated position"), ("no_hash", "invalid raw f32"),
+                                    ("token", "emitted token differs"), ("logit", "target logit hash differs")]:
+            with self.subTest(corruption=corruption):
+                e = copy.deepcopy(self.evidence[case["id"]])
+                for arm in ("on", "off"):
+                    rows = e[arm]["rows"]
+                    if corruption == "short":
+                        e[arm]["generated"].pop()
+                    elif corruption == "gap":
+                        rows.pop()
+                    elif corruption == "duplicate":
+                        rows[-1]["position"] = rows[0]["position"]
+                    elif corruption == "no_hash":
+                        rows[-1]["hash"] = ""
+                    elif arm == "on" and corruption == "token":
+                        e[arm]["generated"][-1] ^= 1
+                    elif arm == "on" and corruption == "logit":
+                        rows[-1]["hash"] = f"{int(rows[-1]['hash'], 16) ^ 1:016x}"
+                with self.assertRaisesRegex(ValueError, message):
+                    lossless.check_case(case, e, self.engine)
 
 
 @unittest.skipUnless(os.environ.get("QWEN4_REFERENCE_SNAPSHOT"), "requires actual official checkpoint/source")

@@ -615,6 +615,7 @@ fn solve_once(request: &PlacementRequest, flips: &[(AttentionClass, AttentionPla
         residual,
         hops,
         tp2: tp2_range,
+        draft_experts: None,
         items,
     })
 }

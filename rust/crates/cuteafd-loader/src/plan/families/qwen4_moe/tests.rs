@@ -130,7 +130,8 @@ fn open_parses_the_official_geometry_and_refuses_other_publications() {
     assert!(matches!(spec.speculator, Some(SpeculatorSpec::NativeMtp { layers: 1 })));
     assert_eq!(spec.tables[0].layers, [1]);
     assert!(model.contract_admission());
-    assert!(model.accepts(&TensorRole::new(Component::Speculator), "mtp.fc_hidden", &mut bf16(&[2048, 2048])).is_err());
+    assert!(model.accepts(&TensorRole::new(Component::Speculator), "mtp.fc_hidden", &mut bf16(&[2048, 2048])).is_ok());
+    assert!(model.accepts(&TensorRole::new(Component::Speculator), "mtp.layers.1.self_attn.q_proj", &mut bf16(&[8192, 2048])).is_err());
     let mut norm = bf16(&[8192]);
     assert!(model.accepts(&TensorRole::layer(Component::Norm, 0), "model.language_model.layers.0.input_layernorm",
         &mut norm).is_ok());
@@ -431,4 +432,191 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         .unwrap();
     assert!(!vision.fits && !vision.placement_supported);
     assert!(!vision.native_serving_admitted && !vision.wip_launchable() && !vision.executable());
+}
+
+fn fp8_block_f32(logical: &[usize]) -> QuantOperand {
+    QuantOperand {
+        encoding: Encoding::E4m3,
+        container: "F8_E4M3".into(),
+        logical: logical.to_vec(),
+        stored: logical.to_vec(),
+        scale: Some(crate::plan::format::BlockScale {
+            tensor: "weight_scale_inv".into(),
+            encoding: ScaleEncoding::F32,
+            direction: crate::plan::format::ScaleDirection::Multiply,
+            rows: crate::plan::format::RowTiling::Uniform { rows: 128 },
+            cols: 128,
+            grid: vec![logical[0].div_ceil(128), logical[1].div_ceil(128)],
+        }),
+        global_scale: None,
+        input_scale: None,
+        companions: Vec::new(),
+        expert_scale: None,
+    }
+}
+
+#[test]
+fn native_mtp_descriptor_validates_all_1565_tensors_and_rejects_mutations() {
+    let model = QWEN4_MOE.open(&checkpoint(official())).unwrap();
+    let dense_tensors: &[(&str, &[usize])] = &[
+        ("mtp.pre_fc_norm_hidden", &[8192]),
+        ("mtp.pre_fc_norm_embedding", &[2048]),
+        ("mtp.fc_hidden", &[2048, 2048]),
+        ("mtp.fc_embedding", &[2048, 2048]),
+        ("mtp.hyper_connection_mixer.hc_norm", &[8192]),
+        ("mtp.hyper_connection_mixer.input_mix_weight_down", &[256, 8192]),
+        ("mtp.hyper_connection_mixer.input_mix_weight_up", &[8192, 256]),
+        ("mtp.layers.0.attn_hyper_connection.hc_norm", &[8192]),
+        ("mtp.layers.0.attn_hyper_connection.input_mix_weight_down", &[256, 8192]),
+        ("mtp.layers.0.attn_hyper_connection.block_inject_weight", &[4, 8192]),
+        ("mtp.layers.0.attn_hyper_connection.input_mix_weight_up", &[8192, 256]),
+        ("mtp.layers.0.mlp_hyper_connection.hc_norm", &[8192]),
+        ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down", &[256, 8192]),
+        ("mtp.layers.0.mlp_hyper_connection.block_inject_weight", &[4, 8192]),
+        ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up", &[8192, 256]),
+        ("mtp.layers.0.self_attn.q_norm", &[256]),
+        ("mtp.layers.0.self_attn.k_norm", &[256]),
+        ("mtp.layers.0.self_attn.indexer.q_layernorm", &[128]),
+        ("mtp.layers.0.self_attn.indexer.k_layernorm", &[128]),
+        ("mtp.layers.0.self_attn.q_proj", &[8192, 2048]),
+        ("mtp.layers.0.self_attn.k_proj", &[512, 2048]),
+        ("mtp.layers.0.self_attn.v_proj", &[512, 2048]),
+        ("mtp.layers.0.self_attn.indexer.index_qk_proj", &[640, 2048]),
+        ("mtp.layers.0.self_attn.o_proj", &[2048, 4096]),
+        ("mtp.layers.0.mlp.gate", &[256, 2048]),
+        ("mtp.layers.0.mlp.shared_expert.gate_proj", &[512, 2048]),
+        ("mtp.layers.0.mlp.shared_expert.up_proj", &[512, 2048]),
+        ("mtp.layers.0.mlp.shared_expert_gate", &[1, 2048]),
+        ("mtp.layers.0.mlp.shared_expert.down_proj", &[2048, 512]),
+    ];
+    assert_eq!(dense_tensors.len(), 29);
+    for &(stem, shape) in dense_tensors {
+        let mut op = bf16(shape);
+        assert!(
+            model.accepts(&TensorRole::new(Component::Speculator), stem, &mut op).is_ok(),
+            "{stem} {shape:?} should be accepted"
+        );
+        // Mutating shape or dtype must fail closed.
+        let mut wrong_shape = bf16(&[shape[0] + 1]);
+        assert!(model.accepts(&TensorRole::new(Component::Speculator), stem, &mut wrong_shape).is_err());
+        let mut wrong_dtype = bf16(shape);
+        wrong_dtype.encoding = Encoding::F32;
+        assert!(model.accepts(&TensorRole::new(Component::Speculator), stem, &mut wrong_dtype).is_err());
+    }
+    // All 256 routed experts x 3 projections = 768 weight+scale pairs (1,536 checkpoint tensors; 29 + 1,536 = 1,565).
+    let mut routed_pairs = 0usize;
+    for expert in 0..256 {
+        for (proj, shape) in [
+            ("gate_proj", &[512usize, 2048][..]),
+            ("up_proj", &[512, 2048]),
+            ("down_proj", &[2048, 512]),
+        ] {
+            let stem = format!("mtp.layers.0.mlp.experts.{expert}.{proj}");
+            let mut op = fp8_block_f32(shape);
+            assert!(
+                model.accepts(&TensorRole::new(Component::SpeculatorExpert), &stem, &mut op).is_ok(),
+                "{stem} should be accepted"
+            );
+            routed_pairs += 1;
+        }
+    }
+    assert_eq!(dense_tensors.len() + routed_pairs * 2, 1565);
+
+    // Negative cases: extra MTP layer, out-of-range expert, wrong scale dtype/block, unknown stem.
+    for (component, stem, mut op) in [
+        (Component::Speculator, "mtp.layers.1.self_attn.q_proj", bf16(&[8192, 2048])),
+        (Component::Speculator, "mtp.unknown_tensor", bf16(&[2048])),
+        (Component::SpeculatorExpert, "mtp.layers.1.mlp.experts.0.gate_proj", fp8_block_f32(&[512, 2048])),
+        (Component::SpeculatorExpert, "mtp.layers.0.mlp.experts.256.gate_proj", fp8_block_f32(&[512, 2048])),
+        (Component::SpeculatorExpert, "mtp.layers.0.mlp.experts.bad.gate_proj", fp8_block_f32(&[512, 2048])),
+        (Component::SpeculatorExpert, "mtp.layers.0.mlp.experts.0.other_proj", fp8_block_f32(&[512, 2048])),
+        (Component::SpeculatorExpert, "mtp.layers.0.mlp.experts.0.gate_proj", bf16(&[512, 2048])),
+        (Component::SpeculatorExpert, "mtp.layers.0.mlp.experts.0.gate_proj", fp8_block_f32(&[1024, 2048])),
+    ] {
+        assert!(
+            model.accepts(&TensorRole::new(component), stem, &mut op).is_err(),
+            "expected refusal for {component:?} {stem}"
+        );
+    }
+    let mut bf16_scale = fp8_block_f32(&[512, 2048]);
+    bf16_scale.scale.as_mut().unwrap().encoding = ScaleEncoding::Bf16;
+    assert!(model
+        .accepts(&TensorRole::new(Component::SpeculatorExpert), "mtp.layers.0.mlp.experts.0.gate_proj", &mut bf16_scale)
+        .is_err());
+    let mut wrong_block = fp8_block_f32(&[512, 2048]);
+    wrong_block.scale.as_mut().unwrap().rows = crate::plan::format::RowTiling::Uniform { rows: 64 };
+    assert!(model
+        .accepts(&TensorRole::new(Component::SpeculatorExpert), "mtp.layers.0.mlp.experts.0.gate_proj", &mut wrong_block)
+        .is_err());
+}
+
+#[test]
+fn native_mtp_draft_ownership_manifest_counts_and_host_cache_geometry() {
+    use crate::plan::{
+        files::{required_tensors, ReadRole},
+        layout::LayoutOptions,
+        spec::DraftOwnership,
+        testing::{t, write_snapshot},
+        PlanInput, PlanOptions, Status,
+    };
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+
+    assert_eq!(DraftOwnership::selected("qwen4_moe", "mtp"), DraftOwnership::NativeMtp);
+    assert_eq!(DraftOwnership::selected("qwen4_moe", "off"), DraftOwnership::None);
+    assert_eq!(DraftOwnership::selected("qwen4_moe", "dspark"), DraftOwnership::None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = vec![
+        t("lm_head.weight", "BF16", &[248320, 2048]),
+        t("model.language_model.embed_tokens.weight", "BF16", &[248320, 2048]),
+        t("mtp.fc_hidden.weight", "BF16", &[2048, 2048]),
+        t("mtp.pre_fc_norm_embedding.weight", "BF16", &[2048]),
+        t("mtp.layers.0.mlp.experts.0.gate_proj.weight", "F8_E4M3", &[512, 2048]),
+        t("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv", "F32", &[4, 16]),
+    ];
+    write_snapshot(dir.path(), &official(), &tensors, None);
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+
+    // Role inventories include MTP tensors when speculator=true and exclude them when false or Spark.
+    let with_mtp = required_tensors(&checkpoint, ReadRole::Coordinator { local_experts: false, speculator: true }).unwrap();
+    assert!(with_mtp.contains("mtp.fc_hidden.weight"));
+    assert!(with_mtp.contains("mtp.layers.0.mlp.experts.0.gate_proj.weight"));
+    assert!(with_mtp.contains("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+    for role in [
+        ReadRole::Coordinator { local_experts: true, speculator: false },
+        ReadRole::Spark { rank: 0, world: 4 },
+    ] {
+        let req = required_tensors(&checkpoint, role).unwrap();
+        assert!(!req.iter().any(|name| name.starts_with("mtp.")), "{role:?} must omit mtp.*");
+    }
+
+    // Plan components: Planned with rejected == 0 and bytes > 0 when NativeMtp, Disabled with bytes == 0 when None.
+    let input = PlanInput::open(dir.path()).unwrap();
+    let on = input.plan(&PlanOptions { draft_ownership: Some(DraftOwnership::NativeMtp), ..Default::default() }).unwrap();
+    let off = input.plan(&PlanOptions { draft_ownership: Some(DraftOwnership::None), ..Default::default() }).unwrap();
+    for which in [Component::Speculator, Component::SpeculatorExpert] {
+        let c_on = on.components.iter().find(|c| c.component == which).unwrap();
+        let c_off = off.components.iter().find(|c| c.component == which).unwrap();
+        assert_eq!(c_on.status, Status::Planned, "{which:?} on");
+        assert_eq!(c_on.rejected, 0, "{which:?} on rejected");
+        assert!(c_on.bytes > 0, "{which:?} on bytes");
+        assert_eq!(c_off.status, Status::Disabled, "{which:?} off");
+        assert_eq!(c_off.bytes, 0, "{which:?} off bytes");
+    }
+
+    // Host-cache geometry includes MTP KV and mark deltas across all 5 KV formats without widening 1 layer into depth.
+    let model = QWEN4_MOE.open(&checkpoint).unwrap();
+    for &kv in GqaRowServingLayout::ALL {
+        let mut opts_off = LayoutOptions::default();
+        opts_off.qwen_kv = kv;
+        opts_off.native_mtp_layers = 0;
+        let mut opts_on = opts_off.clone();
+        opts_on.native_mtp_layers = 3; // recursive depth 3 still maps to 1 stored native MTP layer
+        let mut report_off = off.clone();
+        let mut report_on = on.clone();
+        let (geom_off, _, _) = crate::plan::layout::selected_host_geometry(&mut report_off, &opts_off, &checkpoint, model.as_ref(), &input).unwrap();
+        let (geom_on, _, _) = crate::plan::layout::selected_host_geometry(&mut report_on, &opts_on, &checkpoint, model.as_ref(), &input).unwrap();
+        assert!(geom_on.page_bytes > geom_off.page_bytes, "{kv}: MTP adds full-attention KV unit bytes");
+        assert_eq!(geom_on.mark_bytes - geom_off.mark_bytes, 8192 * 2, "{kv}: MTP adds 1 pending stream row mark");
+    }
 }

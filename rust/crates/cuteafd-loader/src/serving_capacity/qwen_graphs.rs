@@ -781,6 +781,18 @@ pub struct QwenWorkspaceRequests {
 }
 
 impl QwenWorkspaceRequests {
+    /// Every physical request except the pool-scaled record/pool page maps, for
+    /// callers that model `record-page-map` and `pool-page-map` as separate page curves.
+    pub fn non_table_requests(&self) -> Vec<u64> {
+        self.activation.iter().chain(&self.router_sampler).copied()
+            .chain([self.program_scratch, self.index_scratch]).collect()
+    }
+
+    pub fn non_table_bytes(&self) -> u64 {
+        self.activation.iter().chain(&self.router_sampler).sum::<u64>()
+            + self.program_scratch + self.index_scratch
+    }
+
     /// Every physical request, for one aggregate owner whose payload is `bytes()`.
     pub fn requests(&self) -> Vec<u64> {
         self.activation.iter().chain(&self.router_sampler).copied()
@@ -973,23 +985,24 @@ pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'
     let decode_rows = inputs.decode_capacity();
     let mapped = inputs.ple.map(|p| p.0);
     let ple_fp8 = inputs.ple.is_some_and(|p| p.1);
-    let scratch = |decode: bool| inputs.manifest
+    let scratch = |decode: bool, ple_fp8: bool| inputs.manifest
         .map_or((0, 0), |m| qwen_step_scratch_rows(m, decode, decode_rows, ple_fp8, inputs.kv_format));
-    let step = |rows: u64, waves: u64, decode: bool, terminal: u64| {
-        let (scratch, topk) = scratch(decode);
+    let step = |rows: u64, waves: u64, decode: bool, terminal: u64, mapped: Option<u64>, ple_fp8: bool| {
+        let (scratch, topk) = scratch(decode, ple_fp8);
         qwen_step_workspace_requests(inputs.cfg, rows, waves, decode, terminal, mapped, scratch, topk)
     };
     // Page tables follow the pool (`per_token`), so every map here is its 256 B minimum.
-    let mut steps = vec![("decode step", step(decode_rows as u64, 1, true, 0))];
+    let mut steps = vec![("decode step", step(decode_rows as u64, 1, true, 0, mapped, ple_fp8))];
     match inputs.prefill_shape {
         Some(shape) => {
             let terminal = if inputs.mtp { inputs.prefill_rows } else { 0 };
-            steps.push(("prefill step", step(shape.unit_rows, shape.waves, false, terminal)));
+            steps.push(("prefill step", step(shape.unit_rows, shape.waves, false, terminal, mapped, ple_fp8)));
             if inputs.mtp {
-                steps.push(("prefill MTP step", step(shape.unit_rows, 1, false, 0)));
+                // Native MTP layer 0 never executes PLE; omit unused PLE gather ring and scratch.
+                steps.push(("prefill MTP step", step(shape.unit_rows, 1, false, 0, None, false)));
             }
         }
-        None => steps.push(("prefill step", step(inputs.prefill_rows.max(1), 1, false, 0))),
+        None => steps.push(("prefill step", step(inputs.prefill_rows.max(1), 1, false, 0, mapped, ple_fp8))),
     }
     steps
 }
@@ -1136,7 +1149,7 @@ mod tests {
         inputs.prefill_shape = Some(PrefillShape { unit_rows: 2048, waves: 2 });
         let units = qwen_admission(&inputs).unwrap();
         let bytes = |name| units.items.iter().find(|item| item.1 == name).unwrap().2;
-        assert_eq!(bytes("prefill MTP step"), qwen_workspace_bytes(&cfg, 2048, false, 1, 0, Some(160), 0, 0));
+        assert_eq!(bytes("prefill MTP step"), qwen_workspace_bytes(&cfg, 2048, false, 1, 0, None, 0, 0));
         let geometry = crate::serving_capacity::qwen_cache_geometry(&cfg, 48, true, GqaRowServingLayout::Fp8).unwrap();
         let rank = &geometry.ranks[0];
         let pool_bytes = rank.persistent_unit_bytes + rank.pool_metadata_unit_bytes;

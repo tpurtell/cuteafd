@@ -44,6 +44,7 @@ pub const HY4_FLASH: ExecutorModes = ExecutorModes {
         WHOLE,
         LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner },
     ],
+    draft_experts: &[],
     hops: true,
     attention: AttentionPlacement::Context,
 };
@@ -394,6 +395,7 @@ impl Hy4Inputs {
             residual,
             hops,
             tp2,
+            draft_experts: None,
             items: (0..self.gpus)
                 .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<_, _>>()?,

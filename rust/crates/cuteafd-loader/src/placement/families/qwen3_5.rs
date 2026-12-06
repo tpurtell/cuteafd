@@ -14,7 +14,7 @@ const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 /// Native dense blocks keep whole-layer ownership on one or two RTX ranks.
 pub const EXECUTOR: ExecutorModes = ExecutorModes { family: "qwen3_5",
     modes: &[WHOLE, LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner }],
-    hops: true, attention: AttentionPlacement::Layers };
+    draft_experts: &[], hops: true, attention: AttentionPlacement::Layers };
 
 /// Drafter-owned allocations, excluding the target embedding and vocabulary head.
 #[derive(Debug, Clone, Default)]

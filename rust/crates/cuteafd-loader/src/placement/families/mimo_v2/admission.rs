@@ -570,6 +570,7 @@ impl MimoRecipe<'_> {
             residual,
             hops,
             tp2,
+            draft_experts: None,
             items,
         };
         super::super::MIMO_V2.check(&placement).map_err(|error| invalid(error))?;

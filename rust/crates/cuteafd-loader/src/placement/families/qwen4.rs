@@ -321,7 +321,7 @@ impl<'a> QwenSingle<'a> {
                 .collect(),
             movables: Vec::new(),
             expert_ranges: vec![ExpertRange { first: 0, layers: 0, peak_bytes: 0 }],
-            residual, hops, tp2: None,
+            residual, hops, tp2: None, draft_experts: None,
             items: vec![solved.items(Location::coordinator(0))?] })
     }
 }
@@ -1069,6 +1069,7 @@ impl<'a> QwenDual<'a> {
                 .collect(),
             residual, hops,
             tp2: (!local.is_empty()).then_some(Tp2Range { first: 0, layers: local.len(), peak_bytes: peak }),
+            draft_experts: None,
             items: (0..2).map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<Vec<_>, Refusal>>()? })
     }

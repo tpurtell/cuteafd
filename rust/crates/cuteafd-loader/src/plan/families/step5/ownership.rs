@@ -71,7 +71,7 @@ impl ExecutionOwnership {
             layers: modes.iter().enumerate().map(|(layer, &mode)| LayerAssignment { mode,
                 experts: if cfg.moe[layer] { ExpertHome::Spark } else { ExpertHome::Dense } }).collect(),
             movables: vec![], expert_ranges: vec![], residual: residual_homes(modes, &spec)?,
-            hops: plan_hops(modes, &spec)?, tp2: None, items: vec![],
+            hops: plan_hops(modes, &spec)?, tp2: None, draft_experts: None, items: vec![],
         };
         Self::new(cfg, ranks, LayerExecutionPlan::new(&placement, spec)?)
     }
@@ -172,6 +172,6 @@ pub(crate) fn plan(modes: &[LayerMode], entry: u8, head: u8) -> LayerExecutionPl
         peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
         layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Spark }).collect(),
         movables: vec![], expert_ranges: vec![], residual: residual_homes(modes, &spec).unwrap(),
-        hops: plan_hops(modes, &spec).unwrap(), tp2: None, items: vec![] };
+        hops: plan_hops(modes, &spec).unwrap(), tp2: None, draft_experts: None, items: vec![] };
     LayerExecutionPlan::new(&placement, spec).unwrap()
 }

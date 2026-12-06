@@ -466,7 +466,7 @@ const S0: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Split };
 const S1: LayerMode = LayerMode::Whole { gpu: 1, ffn: FfnMode::Split };
 /// V4/V4.1-sized mHC hop: `[4096,4,4096]` BF16 per lane slot = 128 MiB.
 const MHC: HopSpec = HopSpec { storage: crate::placement::HopStorage::ReceiveSlots, row_bytes: 4 * 4096 * 2, rows: 4096, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
-const ANY: ExecutorModes = ExecutorModes { family: "test", modes: &[LayerMode::HeadSplit, W0, W1, S0, S1], hops: true, attention: AttentionPlacement::Heads };
+const ANY: ExecutorModes = ExecutorModes { family: "test", modes: &[LayerMode::HeadSplit, W0, W1, S0, S1], draft_experts: &[], hops: true, attention: AttentionPlacement::Heads };
 
 #[test]
 fn residual_transitions_follow_the_section_3_table() {
@@ -574,7 +574,7 @@ fn executors_refuse_modes_they_cannot_run_at_plan_time() {
     // An executor without hop points refuses modes that need them (ranges need a boundary hop).
     let mut req = request(2, 44 * GIB, 4, 4, Onboard::Layers(0));
     req.hops.terminal = TerminalHome::AttentionOwner;
-    req.executor = ExecutorModes { family: "nohops", modes: &[W0, W1], hops: false, attention: AttentionPlacement::Heads };
+    req.executor = ExecutorModes { family: "nohops", modes: &[W0, W1], draft_experts: &[], hops: false, attention: AttentionPlacement::Heads };
     req.policy.default = vec![W0];
     req.layers[3].modes = vec![W1];
     assert!(matches!(solve(&req), Err(PlacementError::UnsupportedHop { family: "nohops",
@@ -734,7 +734,7 @@ fn attention_selectors_follow_declared_executor_capabilities() {
 }
 
 const CONTEXT: ExecutorModes = ExecutorModes { family: "fixture", modes: &[
-    LayerMode::HeadSplit, LayerMode::ContextSplit, S0, S1, W0], hops: true, attention: AttentionPlacement::Heads };
+    LayerMode::HeadSplit, LayerMode::ContextSplit, S0, S1, W0], draft_experts: &[], hops: true, attention: AttentionPlacement::Heads };
 
 #[test]
 fn context_residuals_and_buffers_match_heads_and_section_6() {
@@ -807,7 +807,7 @@ fn only_auto_uses_the_memory_lever_and_colocate_groups_keep_their_owner() {
 
 #[test]
 fn layers_selector_supports_gqa_gdn_owner_reduction_and_prefers_split() {
-    const OWNERS: ExecutorModes = ExecutorModes { family: "owner", modes: &[W0, W1], hops: true, attention: AttentionPlacement::Heads };
+    const OWNERS: ExecutorModes = ExecutorModes { family: "owner", modes: &[W0, W1], draft_experts: &[], hops: true, attention: AttentionPlacement::Heads };
     let mut req = request(2, 96 * GIB, 4, 0, Onboard::Auto);
     req.executor = OWNERS;
     req.attention_placement = Some(AttentionPlacement::Layers);
@@ -826,7 +826,7 @@ fn layers_selector_supports_gqa_gdn_owner_reduction_and_prefers_split() {
     assert_eq!(plan.hops[0].at, HopPoint::BeforeLayer(2));
     assert_eq!(plan.hops[1].at, HopPoint::Exit);
     assert!(OWNERS.check_attention(req.attention_placement, 1, true).is_err());
-    req.executor = ExecutorModes { family: "both", modes: &[W0, W1, S0, S1], hops: true, attention: AttentionPlacement::Heads };
+    req.executor = ExecutorModes { family: "both", modes: &[W0, W1, S0, S1], draft_experts: &[], hops: true, attention: AttentionPlacement::Heads };
     for layer in &mut req.layers { layer.modes = vec![W0, W1, S0, S1]; }
     assert_eq!(req.executor.whole_mode(0), Some(S0));
     req.hops.terminal = TerminalHome::Replicated;
@@ -1102,6 +1102,39 @@ fn qwen4_moe_executor_registers_2rtx_layers_and_hops_while_staying_planned() {
         assert!(matches!(executor.check(&unsupported),
             Err(PlacementError::UnsupportedMode { family: "qwen4_moe", layer: 0, mode: refused }) if refused == mode));
     }
+
+    // Shared ExecutorModes::draft_experts check: QWEN4_MOE permits Whole rank-0 draft
+    // experts with non-empty fingerprints, and refuses TP2, GPU1, Spark, mismatched mode,
+    // missing fingerprints, or zero arena bytes. Families with draft_experts=&[] refuse all.
+    assert_eq!(executor.draft_experts, &[ExpertHome::RtxWhole { gpu: 0 }]);
+    let valid_draft = DraftExpertPlacement {
+        mode: W0,
+        experts: ExpertHome::RtxWhole { gpu: 0 },
+        layers: vec![40],
+        arena_bytes: 805_503_488,
+        unit_map_fingerprints: vec!["layer40-u4-fp".into()],
+    };
+    let mut with_draft = local.clone();
+    with_draft.draft_experts = Some(valid_draft.clone());
+    executor.check(&with_draft).unwrap();
+    for bad in [
+        DraftExpertPlacement { experts: ExpertHome::RtxTp2, ..valid_draft.clone() },
+        DraftExpertPlacement { experts: ExpertHome::RtxWhole { gpu: 1 }, mode: W1, ..valid_draft.clone() },
+        DraftExpertPlacement { experts: ExpertHome::Spark, ..valid_draft.clone() },
+        DraftExpertPlacement { mode: W1, ..valid_draft.clone() },
+        DraftExpertPlacement { layers: vec![], unit_map_fingerprints: vec![], ..valid_draft.clone() },
+        DraftExpertPlacement { arena_bytes: 0, ..valid_draft.clone() },
+        DraftExpertPlacement { unit_map_fingerprints: vec![], ..valid_draft.clone() },
+        DraftExpertPlacement { unit_map_fingerprints: vec![String::new()], ..valid_draft.clone() },
+    ] {
+        let mut p = local.clone();
+        p.draft_experts = Some(bad);
+        assert!(matches!(executor.check(&p), Err(PlacementError::UnsupportedDraftExperts { family: "qwen4_moe", .. })));
+    }
+    assert!(matches!(families::QWEN4.check(&with_draft),
+        Err(PlacementError::UnsupportedDraftExperts { family: "qwen4", .. })));
+    assert!(matches!(families::DEEPSEEK_V41.check(&with_draft),
+        Err(PlacementError::UnsupportedDraftExperts { family: "deepseek_v41", .. })));
 }
 
 #[test]

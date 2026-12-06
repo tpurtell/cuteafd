@@ -1261,6 +1261,7 @@ mod tests {
                 residual: Vec::new(),
                 hops: Vec::new(),
                 tp2: None,
+                draft_experts: None,
                 items: Vec::new(),
             };
             cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();

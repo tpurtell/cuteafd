@@ -28,9 +28,10 @@ use crate::{
         hop_buffer_bytes,
         plan_hops,
         planner::{serving::{blas_components, BlasHead, BlasOwners}, *},
-        prepare_pool, residual_homes, AttentionClass, AttentionPlacement, ExpertHome as ExecExpertHome, ExpertRange,
-        FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolFacts, PoolLimits,
-        PoolMemory, PoolPolicy, ResidentWeights, TerminalHome, Tp2Range,
+        prepare_pool, residual_homes, AttentionClass, AttentionPlacement, DraftExpertPlacement,
+        ExpertHome as ExecExpertHome, ExpertRange, FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment,
+        LayerMode, MovableId, Placement, PoolFacts, PoolLimits, PoolMemory, PoolPolicy, ResidentWeights,
+        TerminalHome, Tp2Range,
     },
     plan::checkpoint::Checkpoint,
     serving_capacity::{
@@ -160,10 +161,37 @@ impl Shape {
 }
 
 /// The solved layer owners and onboarded prefix one admitted plan executes.
+/// One admitted coordinator routed-expert set (target prefix or Whole rank-0 MTP)
+/// extracted directly from the solved `ResolvedPlan` owner ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedExpertSet {
+    pub rank: usize,
+    pub arena_id: String,
+    pub arena_bytes: u64,
+    pub lifetime: Lifetime,
+    pub layers: Vec<usize>,
+    pub unit_map_fingerprints: Vec<String>,
+    pub slot_rows: usize,
+    pub slot_scratch_bytes: u64,
+    pub slot_out_bytes: u64,
+    pub slot_wire_route_bytes: u64,
+    pub load_staging_bytes: u64,
+}
+
+/// Complete coordinator routed-expert admission extracted from `ResolvedPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedMoeExperts {
+    pub rtx: usize,
+    pub mount_mode: MountMode,
+    pub target: Vec<AdmittedExpertSet>,
+    pub mtp: Option<AdmittedExpertSet>,
+}
+
 struct MoeLoadGeometry {
     placement: Placement,
     owners: Vec<usize>,
     onboard_layers: Vec<usize>,
+    experts: AdmittedMoeExperts,
 }
 
 /// Admitted execution descriptor derived mechanically from an admitted `QwenMoe` `ResolvedPlan`.
@@ -171,6 +199,7 @@ pub struct MoeExecution {
     pub placement: Placement,
     pub owners: Vec<usize>,
     pub onboard_layers: Vec<usize>,
+    pub experts: AdmittedMoeExperts,
     pub host: QwenHost,
     pub graph_reserves: Vec<graph_reserve::Resolved>,
 }
@@ -614,8 +643,9 @@ impl Model {
     /// The programs coordinator `rank` loads: the shape's core set (startup loads the same
     /// selected core programs, filtered by KV layout, on every rank), plus the routed program
     /// bound to each layer the rank can hold at its serial slot capacity and actual
-    /// `ExpertHome` (`_u2` TP2 bindings on 2 RTX), with the MTP set where it lives. A rank
-    /// with no local routed set (`onboard == Some(0)` and no MTP here) binds none.
+    /// `ExpertHome` (`_u2` TP2 target bindings on 2 RTX, `_u4` Whole MTP binding on rank 0
+    /// only). A rank with no local routed set (`onboard == Some(0)` and no MTP on that rank)
+    /// binds none.
     pub fn selected_programs(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms,
         rank: usize) -> Result<crate::placement::ProgramSet> {
         ensure!(rank < shape.rtx, "Qwen4 MoE rank {rank} outside {} RTX ranks", shape.rtx);
@@ -630,7 +660,7 @@ impl Model {
         };
         let draft = shape.mtp && !shape.mtp_on_sparks;
         let rows = shape.prefill_rows.max(shape.decode_rows);
-        for arena in &self.model.expert_arenas(ExpertHome::Rtx { world: shape.rtx, rank }, 0..prefix, draft)? {
+        for arena in &self.model.coordinator_expert_arenas(shape.rtx, rank, 0..prefix, draft)? {
             for layer in &arena.layers {
                 names.insert(expert.offline.bind(layer, 120, rows)?.declaration().name());
             }
@@ -1066,19 +1096,30 @@ impl<'a> QwenMoe<'a> {
         let mut ranks = Vec::new();
         for (remote, world) in [(false, s.rtx), (true, s.sparks)] {
             for rank in 0..world {
-                let (home, location, arch, range) = if remote {
-                    (
+                let (location, arch, has_target, draft_here, arenas) = if remote {
+                    let range = prefix..layers;
+                    let has_target = !range.is_empty();
+                    let arenas = self.model.model.expert_arenas(
                         ExpertHome::Spark { world, rank },
+                        range,
+                        false,
+                    )?;
+                    (
                         Location { device: Device::Spark(rank as u8), domain: Domain::Managed },
                         121,
-                        prefix..layers,
+                        has_target,
+                        false,
+                        arenas,
                     )
                 } else {
-                    (ExpertHome::Rtx { world, rank }, Location::coordinator(rank as u8), 120, 0..prefix)
+                    let range = 0..prefix;
+                    let has_target = !range.is_empty();
+                    // Native layer-40 MTP stays Whole on coordinator rank 0 across both
+                    // 1-RTX and 2-RTX; rank 1 never holds an MTP expert arena or slot.
+                    let draft_here = s.mtp && !s.mtp_on_sparks && rank == 0;
+                    let arenas = self.model.model.coordinator_expert_arenas(world, rank, range, draft_here)?;
+                    (Location::coordinator(rank as u8), 120, has_target, draft_here, arenas)
                 };
-                let draft_here = s.mtp && remote == s.mtp_on_sparks;
-                let has_target = !range.is_empty();
-                let arenas = self.model.model.expert_arenas(home, range, draft_here)?;
                 if !arenas.is_empty() {
                     ranks.push(RankExperts { remote, rank, location, arch, arenas, has_target, draft_here });
                 }
@@ -1358,10 +1399,11 @@ impl<'a> QwenMoe<'a> {
                 c.components.push(component);
             }
 
-            // Dual RTX local routed TP2 exchange (when any local target or local MTP set exists)
-            // or minimal terminal PeerExchange (when 0 local sets).
+            // Dual RTX local routed TP2 exchange (only when local target experts exist)
+            // or minimal terminal PeerExchange (when 0 local target experts, independent of
+            // Whole rank-0 MTP).
             if s.rtx == 2 {
-                let local_routed = prefix > 0 || (s.mtp && !s.mtp_on_sparks);
+                let local_routed = prefix > 0;
                 if local_routed {
                     let tp2 = OwnerTp2Rows::with_partial(cfg.hidden as u64, cfg.topk as u64, tp2_rows, false, 2)?;
                     let demands = tp2
@@ -1430,7 +1472,8 @@ impl<'a> QwenMoe<'a> {
                                 (rank.draft_here, "mtp", Phase::DraftLoad),
                             ] {
                                 if active {
-                                    rank.arenas[0].add_mount_bank(
+                                    let arena_idx = if scope == "mtp" { usize::from(rank.has_target) } else { 0 };
+                                    rank.arenas[arena_idx].add_mount_bank(
                                         &mut c,
                                         &format!("qwen4moe:fp8.mount.{scope}.{host_label}"),
                                         Lifetime { first: phase, last: phase },
@@ -1607,14 +1650,28 @@ impl<'a> QwenMoe<'a> {
         if s.rtx == 2 && !local.is_empty() {
             for alloc in solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
                 if let Device::Coordinator(rank) = alloc.location.device {
-                    if alloc.category == Category::Experts
-                        || alloc.id.starts_with("qwen4moe:fp8.rtx.")
+                    if !alloc.id.contains(".mtp.")
+                        && (alloc.category == Category::Experts
+                            || alloc.id.starts_with("qwen4moe:fp8.rtx."))
                     {
                         tp2_peak[rank as usize] += alloc.bytes;
                     }
                 }
             }
         }
+        let experts = self.admitted_coordinator_experts(solved, local.len())?;
+        let draft_experts = experts.mtp.as_ref().map(|mtp| DraftExpertPlacement {
+            mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
+            experts: ExecExpertHome::RtxWhole { gpu: 0 },
+            layers: mtp.layers.clone(),
+            arena_bytes: mtp.arena_bytes,
+            unit_map_fingerprints: mtp.unit_map_fingerprints.clone(),
+        });
+        let movables = if experts.mtp.is_some() {
+            vec![(MovableId::Drafter, 0)]
+        } else {
+            Vec::new()
+        };
         let items = (0..s.rtx)
             .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
             .collect::<Result<Vec<_>, Refusal>>()?;
@@ -1642,7 +1699,7 @@ impl<'a> QwenMoe<'a> {
                     },
                 })
                 .collect(),
-            movables: Vec::new(),
+            movables,
             expert_ranges: (0..s.rtx).map(|_| ExpertRange { first: 0, layers: 0, peak_bytes: 0 }).collect(),
             residual,
             hops,
@@ -1651,17 +1708,213 @@ impl<'a> QwenMoe<'a> {
                 layers: local.len(),
                 peak_bytes: tp2_peak,
             }),
+            draft_experts,
             items,
         };
         crate::placement::families::QWEN4_MOE.check(&placement)?;
-        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local })
+        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts })
+    }
+
+    /// Extract and fail-closed verify every coordinator routed-expert owner (target
+    /// and optional Whole rank-0 MTP) directly from the solved `ResolvedPlan` ledger.
+    fn admitted_coordinator_experts(&self, solved: &ResolvedPlan, prefix: usize) -> Result<AdmittedMoeExperts> {
+        let s = self.shape;
+        let cfg = &self.model.model.geometry;
+        let rows = s.prefill_rows.max(s.decode_rows);
+        let ranks = self.rank_experts(prefix)?;
+        let find_unique = |id: &str, loc: Location, life: Lifetime| -> Result<u64> {
+            let matches: Vec<_> = solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.view.is_none() && a.id == id && a.location == loc && a.lifetime == life)
+                .collect();
+            ensure!(
+                matches.len() == 1,
+                "Qwen4 MoE solved ledger expected exactly 1 owner for {id} at {loc:?}/{life:?}, found {}",
+                matches.len()
+            );
+            Ok(matches[0].bytes)
+        };
+        let staging_bytes = |rank: usize, scope: &str, phase: Phase| -> Result<u64> {
+            let life = Lifetime { first: phase, last: phase };
+            match s.mount_mode {
+                MountMode::DirectMount => {
+                    let source = find_unique(&format!("qwen4moe:fp8.mount.{scope}.host.source"), Location::HOST, life)?;
+                    let unit = find_unique(&format!("qwen4moe:fp8.mount.{scope}.host.unit"), Location::PINNED, life)?;
+                    source.checked_add(unit).context("Qwen4 MoE direct mount staging overflow")
+                }
+                MountMode::PushGroup => {
+                    let ring = find_unique(&format!("qwen4moe:fp8.push.{scope}.rtx{rank}.ring"), Location::PINNED, life)?;
+                    let lookup =
+                        find_unique(&format!("qwen4moe:fp8.push.{scope}.rtx{rank}.first_unit"), Location::PINNED, life)?;
+                    ring.checked_add(lookup).context("Qwen4 MoE push staging overflow")
+                }
+            }
+        };
+
+        let mut target = Vec::new();
+        let mut mtp = None;
+        let mut expected_arenas = BTreeSet::new();
+        for rank in ranks.iter().filter(|r| !r.remote) {
+            if rank.has_target {
+                let arena = &rank.arenas[0];
+                ensure!(!arena.is_mtp(), "Qwen4 MoE target arena slot unexpectedly holds MTP");
+                let arena_id = arena.layout.id().to_owned();
+                let arena_bytes = find_unique(&arena_id, rank.location, Lifetime::RESIDENT)?;
+                ensure!(
+                    arena_bytes == arena.layout.bytes() as u64,
+                    "Qwen4 MoE target arena {arena_id} bytes ({arena_bytes}) differ from layout ({})",
+                    arena.layout.bytes()
+                );
+                expected_arenas.insert((rank.location, arena_id.clone()));
+                let slot_id = rank.slot_id("serial");
+                let expected_slot = SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas[..1], rank.arch, rows)?;
+                let slot_scratch_bytes =
+                    find_unique(&format!("qwen4moe:fp8.{slot_id}.scratch"), rank.location, Lifetime::RESIDENT)?;
+                ensure!(
+                    slot_scratch_bytes == expected_slot.scratch_bytes && slot_scratch_bytes > 0,
+                    "Qwen4 MoE target slot scratch {slot_id} differs from bound export"
+                );
+                let slot_out_bytes =
+                    find_unique(&format!("qwen4moe:fp8.{slot_id}.out"), rank.location, Lifetime::RESIDENT)?;
+                ensure!(
+                    slot_out_bytes == (rows * cfg.hidden * 2) as u64,
+                    "Qwen4 MoE target slot output {slot_id} differs from ABI"
+                );
+                let slot_wire_route_bytes = find_unique(
+                    &format!("qwen4moe:fp8.{slot_id}.wire_routes_bf16"),
+                    rank.location,
+                    Lifetime::RESIDENT,
+                )?;
+                ensure!(slot_wire_route_bytes > 0, "Qwen4 MoE target slot wire routes missing");
+                let load_staging_bytes = staging_bytes(rank.rank, "target", Phase::Load)?;
+                target.push(AdmittedExpertSet {
+                    rank: rank.rank,
+                    arena_id,
+                    arena_bytes,
+                    lifetime: Lifetime::RESIDENT,
+                    layers: arena.layer_ids(),
+                    unit_map_fingerprints: arena.unit_map_fingerprints(),
+                    slot_rows: rows,
+                    slot_scratch_bytes,
+                    slot_out_bytes,
+                    slot_wire_route_bytes,
+                    load_staging_bytes,
+                });
+            }
+            if rank.draft_here {
+                ensure!(
+                    rank.rank == 0 && s.mtp && !s.mtp_on_sparks,
+                    "Qwen4 MoE MTP expert set is allowed only as Whole on coordinator rank 0"
+                );
+                let start = usize::from(rank.has_target);
+                let arena = &rank.arenas[start];
+                ensure!(arena.is_mtp(), "Qwen4 MoE MTP arena slot does not hold DrafterWeights");
+                ensure!(
+                    arena.layout.id() == "qwen4moe:fp8.mtp.rtx.tp1.rank0"
+                        && arena.layer_ids() == [cfg.layers],
+                    "Qwen4 MoE MTP arena {} must be Whole tp1 rank 0 layer {}",
+                    arena.layout.id(),
+                    cfg.layers
+                );
+                let arena_id = arena.layout.id().to_owned();
+                let arena_bytes = find_unique(&arena_id, Location::coordinator(0), DRAFT)?;
+                ensure!(
+                    arena_bytes == arena.layout.bytes() as u64,
+                    "Qwen4 MoE MTP arena {arena_id} bytes ({arena_bytes}) differ from layout ({})",
+                    arena.layout.bytes()
+                );
+                expected_arenas.insert((Location::coordinator(0), arena_id.clone()));
+                let slot_id = rank.slot_id("mtp.serial");
+                let expected_slot =
+                    SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas[start..], rank.arch, rows)?;
+                let slot_scratch_bytes =
+                    find_unique(&format!("qwen4moe:fp8.{slot_id}.scratch"), Location::coordinator(0), DRAFT)?;
+                ensure!(
+                    slot_scratch_bytes == expected_slot.scratch_bytes && slot_scratch_bytes > 0,
+                    "Qwen4 MoE MTP slot scratch {slot_id} differs from bound export"
+                );
+                let slot_out_bytes =
+                    find_unique(&format!("qwen4moe:fp8.{slot_id}.out"), Location::coordinator(0), DRAFT)?;
+                ensure!(
+                    slot_out_bytes == (rows * cfg.hidden * 2) as u64,
+                    "Qwen4 MoE MTP slot output {slot_id} differs from ABI"
+                );
+                let slot_wire_route_bytes = find_unique(
+                    &format!("qwen4moe:fp8.{slot_id}.wire_routes_bf16"),
+                    Location::coordinator(0),
+                    DRAFT,
+                )?;
+                ensure!(slot_wire_route_bytes > 0, "Qwen4 MoE MTP slot wire routes missing");
+                let load_staging_bytes = staging_bytes(0, "mtp", Phase::DraftLoad)?;
+                ensure!(mtp.is_none(), "duplicate Qwen4 MoE MTP expert set");
+                mtp = Some(AdmittedExpertSet {
+                    rank: 0,
+                    arena_id,
+                    arena_bytes,
+                    lifetime: DRAFT,
+                    layers: arena.layer_ids(),
+                    unit_map_fingerprints: arena.unit_map_fingerprints(),
+                    slot_rows: rows,
+                    slot_scratch_bytes,
+                    slot_out_bytes,
+                    slot_wire_route_bytes,
+                    load_staging_bytes,
+                });
+            }
+        }
+
+        // Fail closed on any unexpected, missing, or foreign-rank MTP or coordinator expert arena.
+        ensure!(mtp.is_some() == s.mtp, "Qwen4 MoE MTP expert admission disagrees with shape.mtp");
+        let actual_arenas: BTreeSet<(Location, String)> = solved
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.view.is_none()
+                    && matches!(a.location.device, Device::Coordinator(_))
+                    && a.id.starts_with("qwen4moe:fp8.")
+                    && matches!(a.category, Category::Experts | Category::Drafter)
+            })
+            .map(|a| (a.location, a.id.clone()))
+            .collect();
+        ensure!(
+            actual_arenas == expected_arenas,
+            "Qwen4 MoE coordinator expert arenas ({actual_arenas:?}) differ from admitted sets ({expected_arenas:?})"
+        );
+        for alloc in solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+            let is_mtp_owner = alloc.id == "qwen4/mtp/rank0"
+                || (alloc.id.starts_with("qwen4moe.rtx") && alloc.id.contains(".mtp."))
+                || (alloc.id.starts_with("qwen4moe:fp8.") && alloc.id.contains(".mtp."));
+            if !is_mtp_owner {
+                continue;
+            }
+            ensure!(s.mtp, "Qwen4 MoE solved ledger carries MTP owner {} when MTP is disabled", alloc.id);
+            ensure!(
+                !matches!(alloc.location.device, Device::Coordinator(gpu) if gpu != 0)
+                    && !matches!(alloc.location.device, Device::Spark(_)),
+                "Qwen4 MoE MTP owner {} placed on disallowed device {:?}",
+                alloc.id,
+                alloc.location.device
+            );
+        }
+        if s.mtp {
+            let expected_drafts = (64 * s.decode_rows * 4) as u64;
+            let drafts_bytes = find_unique("qwen4moe.rtx0.mtp.drafts", Location::coordinator(0), DRAFT)?;
+            ensure!(
+                drafts_bytes == expected_drafts,
+                "Qwen4 MoE MTP deferred drafts bytes ({drafts_bytes}) differ from {expected_drafts}"
+            );
+        }
+        Ok(AdmittedMoeExperts { rtx: s.rtx, mount_mode: s.mount_mode, target, mtp })
     }
 
     /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving). The
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
-        let MoeLoadGeometry { placement, owners, onboard_layers: local } = self.load_geometry(solved)?;
+        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
         let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
@@ -1692,7 +1945,7 @@ impl<'a> QwenMoe<'a> {
         } else {
             Ok(graph_reserve::disabled(rank))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(MoeExecution { placement, owners, onboard_layers: local, host, graph_reserves })
+        Ok(MoeExecution { placement, owners, onboard_layers: local, experts, host, graph_reserves })
     }
 }
 
@@ -1835,6 +2088,23 @@ impl Model {
                         c.components.push(tail);
                     }
                 }
+                if s.mtp && rank == 0 {
+                    let mtp_seq = (b.active_state_per_sequence_bytes - a.active_state_per_sequence_bytes)
+                        .checked_mul(sequences)
+                        .context("MTP sequence bytes")?;
+                    let mtp_mark = (b.retained_mark_bytes - a.retained_mark_bytes)
+                        .checked_mul(marks)
+                        .context("MTP mark bytes")?;
+                    for (name, bytes) in [("sequence-state", mtp_seq), ("prefix-marks", mtp_mark)] {
+                        if bytes == 0 { continue; }
+                        let id = format!("qwen4moe.rtx0.mtp.{name}");
+                        if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc, DRAFT,
+                            vec![bytes], max)? {
+                            tail.activation = act.clone();
+                            c.components.push(tail);
+                        }
+                    }
+                }
             }
             if a.pool_metadata_unit_bytes > 0 {
                 add(
@@ -1931,21 +2201,39 @@ impl Model {
                 tail.activation = act.clone();
                 c.components.push(tail);
             }
-            // Separate MTP prefill step workspace on rank 0 (`engine.rs::prepare_prefill_units`
-            // allocates `self.workspace(unit_rows, false, 1)` whenever MTP is enabled, independent
-            // of `separate_prefill_slot`).
+            // Separate MTP prefill step workspace and deferred token drafts buffer on rank 0:
+            // - `prepare_prefill_units` allocates `mtp_prefill_workspace` at `s.prefill_rows`
+            //   WITHOUT PLE gather planes (MTP layer 0 has no PLE).
+            // - Its `page_table` and `pool_table` scale with the admitted KV pool (`record-page-map`
+            //   and `pool-page-map`), so they are modeled as independent page curves and excluded
+            //   from `prefill-step-workspace` (zero double counting).
+            // - `mtp_drafts` (`U32 [64, decode_rows]`) is allocated only when MTP is enabled and
+            //   charged with its exact SM120 2 MiB backing tail (`Forecast`).
             if s.mtp && rank == 0 {
+                let mtp_tables = StepTableBytes::new(s.prefill_rows, false, QWEN_UNIT_PAGES, 1, cfg.ple_rows())?;
+                for (name, unit) in [("record-page-map", mtp_tables.page_table), ("pool-page-map", mtp_tables.pool_table)] {
+                    add_grouped(
+                        c,
+                        format!("qwen4moe.rtx0.mtp.prefill.{name}"),
+                        format!("MTP prefill {name}"),
+                        loc,
+                        Category::Workspace,
+                        DRAFT,
+                        shared_step_table_curve(unit, max)?,
+                        act,
+                    )?;
+                }
                 let (general_mtp, index_mtp) = core.workspace(
                     s.prefill_rows,
                     has(Qwen4Attention::Full) || s.mtp,
                     has(Qwen4Attention::Gdn),
-                    ple,
+                    false,
                     true,
                     true,
                     s.kv_format,
                     true,
                 )?;
-                let mtp_step = qwen_step_workspace_requests(cfg, s.prefill_rows as u64, 1, false, 0, mapped,
+                let mtp_step = qwen_step_workspace_requests(cfg, s.prefill_rows as u64, 1, false, 0, None,
                     general_mtp, index_mtp);
                 let id = "qwen4moe.rtx0.mtp.prefill-step-workspace";
                 add_grouped(
@@ -1955,16 +2243,40 @@ impl Model {
                     loc,
                     Category::Workspace,
                     DRAFT,
-                    ByteCurve::fixed(mtp_step.bytes(), max),
+                    ByteCurve::fixed(mtp_step.non_table_bytes(), max),
                     act,
                 )?;
-                // Its buffers are separate cudaMallocs beside the slot workspaces: one
+                // Its non-table buffers are separate cudaMallocs beside the slot workspaces: one
                 // tail on the same owner, rank and DRAFT lifetime rounds each above 1 MiB.
                 if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id.into(), loc, DRAFT,
-                    mtp_step.requests(), max)? {
+                    mtp_step.non_table_requests(), max)? {
                     tail.activation = act.clone();
                     c.components.push(tail);
                 }
+                let drafts_bytes = (64 * s.decode_rows * 4) as u64;
+                let drafts_id = "qwen4moe.rtx0.mtp.drafts";
+                add_grouped(
+                    c,
+                    drafts_id.into(),
+                    "MTP deferred drafts".into(),
+                    loc,
+                    Category::Drafter,
+                    DRAFT,
+                    ByteCurve::fixed(drafts_bytes, max),
+                    act,
+                )?;
+                let mut drafts_tail = allocation_granularity_component(AllocationGranularity {
+                    id: format!("{drafts_id}.tail"),
+                    location: loc,
+                    lifetime: DRAFT,
+                    backings: vec![GranularityBacking {
+                        backing: drafts_id.into(),
+                        requests: vec![drafts_bytes],
+                    }],
+                    evidence: GranularityEvidence::Forecast,
+                }, max)?;
+                drafts_tail.activation = act.clone();
+                c.components.push(drafts_tail);
             }
         }
         Ok(())
@@ -2901,7 +3213,8 @@ pub(crate) mod tests {
                     for rank in 0..rtx {
                         let routed = model.selected_programs(&s, &expert, &core, rank)?.names.iter()
                             .filter(|name| name.starts_with("qwen4moe_fp8_")).count();
-                        assert_eq!(routed > 0, mtp, "rank {rank}: routed programs only for the local MTP set");
+                        assert_eq!(routed > 0, mtp && rank == 0,
+                            "rank {rank}: routed programs only for Whole rank-0 local MTP set");
                     }
                 }
             }
@@ -3293,7 +3606,6 @@ pub(crate) mod tests {
         let (_dir, expert, core, model) = fixture()?;
         let cfg = model.geometry().clone();
         assert_eq!(cfg.hidden, 2048);
-        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
         let id = "qwen4moe.rtx0.mtp.prefill-step-workspace";
         let tail_id = format!("{id}.tail");
         for (rtx, mtp) in [(1, true), (2, true), (1, false)] {
@@ -3334,9 +3646,9 @@ pub(crate) mod tests {
             assert_eq!(independent_backing_slack(requests[..2].iter().copied())?, 2 * 1_048_576);
             assert_eq!(tail.bytes()?, independent_backing_slack(requests.iter().copied())?);
             if rtx == 1 {
-                let (general, index) = core.workspace(2752, true, true, true, true, true, s.kv_format, true)?;
+                let (general, index) = core.workspace(2752, true, true, false, true, true, s.kv_format, true)?;
                 assert_eq!(*requests,
-                    qwen_step_workspace_requests(&cfg, 2752, 1, false, 0, mapped, general, index).requests());
+                    qwen_step_workspace_requests(&cfg, 2752, 1, false, 0, None, general, index).non_table_requests());
             }
             let bytes = crate::placement::planner::assert_tails_bind(&solved, &[tail_id.as_str()],
                 Location::coordinator(0));
@@ -3360,8 +3672,9 @@ pub(crate) mod tests {
                 let owners: Vec<_> = solved.facts.allocations.iter()
                     .filter(|a| a.id.starts_with(&prefix) && a.category == Category::Workspace).collect();
                 assert!(!owners.iter().any(|a| a.id.contains(".decode.") || a.id.contains(".prefill.")), "{owners:?}");
-                assert_eq!(owners.len(), (usize::from(onboard > 0) + usize::from(mtp)) * 3, "{owners:?}");
-                for (active, slot, lifetime) in [(onboard > 0, "serial", Lifetime::RESIDENT), (mtp, "mtp.serial", DRAFT)] {
+                let mtp_here = mtp && gpu == 0;
+                assert_eq!(owners.len(), (usize::from(onboard > 0) + usize::from(mtp_here)) * 3, "{owners:?}");
+                for (active, slot, lifetime) in [(onboard > 0, "serial", Lifetime::RESIDENT), (mtp_here, "mtp.serial", DRAFT)] {
                     if !active { continue; }
                     for suffix in ["scratch", "out", "wire_routes_bf16"] {
                         let id = format!("{prefix}{slot}.{suffix}");
@@ -4383,6 +4696,172 @@ pub(crate) mod tests {
                 "expected golden trial cap refusal for {label}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_rank0_mtp_placement_deployment_spec_and_dual_rtx_zero_onboard_exchange() -> Result<()> {
+        use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry();
+        let expected_mtp_arena = ExpertArena::coordinator_assigned(cfg, 1, 0, 0..0, true)?.pop().unwrap();
+        assert_eq!(expected_mtp_arena.layout.id(), "qwen4moe:fp8.mtp.rtx.tp1.rank0");
+        assert_eq!(expected_mtp_arena.layers[0].map().resident_units(), 1024);
+        assert_eq!(expected_mtp_arena.layers[0].program(), "qwen4moe_w8a8_h2048_i512_u4");
+        let expected_fp = expected_mtp_arena.unit_map_fingerprints();
+
+        // 1. 1-RTX local, 2-RTX local, and 2-RTX + 4 Sparks with 0 onboarded target layers.
+        for (rtx, sparks, onboard, mtp) in [
+            (1usize, 0usize, 40usize, true),
+            (2, 0, 40, true),
+            (2, 4, 0, true),
+            (2, 4, 0, false),
+            (2, 4, 12, true),
+        ] {
+            let s = text(rtx, sparks, Some(onboard), mtp, 2048, 1, GqaRowServingLayout::Fp8);
+            let r = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?;
+            let solved = r.admit()?;
+            let exec = r.execution(&solved)?;
+
+            // Rank 1 never holds an MTP arena, MTP slot, or MTP routed program.
+            assert!(!solved.facts.allocations.iter().any(|a|
+                a.location == Location::coordinator(1) && a.id.contains(".mtp.")),
+                "rtx={rtx} sparks={sparks} onboard={onboard} mtp={mtp}: rank 1 must have zero MTP owners");
+            if rtx == 2 && onboard == 0 {
+                // Dual-RTX with 0 onboarded target layers prices terminal exchange ONLY (never OwnerTp2),
+                // independent of whether Whole rank-0 MTP is enabled.
+                assert!(!solved.facts.allocations.iter().any(|a| a.id.starts_with("qwen4moe.tp2.")),
+                    "2-RTX prefix=0 mtp={mtp} must not price OwnerTp2");
+                assert!(solved.facts.allocations.iter().any(|a| a.id.contains("terminal")),
+                    "2-RTX prefix=0 mtp={mtp} must price terminal exchange");
+                let r1_routed = model.selected_programs(&s, &expert, &core, 1)?.names.iter()
+                    .filter(|n| n.starts_with("qwen4moe_fp8_")).count();
+                assert_eq!(r1_routed, 0, "rank 1 with 0 onboarded layers binds zero routed programs");
+            }
+            if mtp {
+                let expected_u4_decl = expert.offline
+                    .bind(&expected_mtp_arena.layers[0], 120, s.prefill_rows.max(s.decode_rows))?
+                    .declaration()
+                    .name();
+                let r0_routed: Vec<_> = model.selected_programs(&s, &expert, &core, 0)?.names.iter()
+                    .filter(|n| n.starts_with("qwen4moe_fp8_")).cloned().collect();
+                assert!(r0_routed.iter().any(|n| n == expected_u4_decl),
+                    "rank 0 with MTP must bind Whole u4 declaration {expected_u4_decl}: {r0_routed:?}");
+                assert_eq!(exec.placement.movables, vec![(MovableId::Drafter, 0)]);
+                let draft = exec.placement.draft_experts.as_ref().expect("Placement::draft_experts");
+                assert_eq!(draft.mode, LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner });
+                assert_eq!(draft.experts, ExecExpertHome::RtxWhole { gpu: 0 });
+                assert_eq!(draft.layers, vec![40]);
+                assert_eq!(draft.arena_bytes, expected_mtp_arena.layout.bytes() as u64);
+                assert_eq!(draft.unit_map_fingerprints, expected_fp);
+                let budget = exec.experts.mtp.as_ref().expect("AdmittedMoeExperts::mtp");
+                assert_eq!(budget.rank, 0);
+                assert_eq!(budget.arena_id, "qwen4moe:fp8.mtp.rtx.tp1.rank0");
+                assert_eq!(budget.arena_bytes, expected_mtp_arena.layout.bytes() as u64);
+                assert_eq!(budget.lifetime, DRAFT);
+                assert_eq!(budget.unit_map_fingerprints, expected_fp);
+                assert!(budget.slot_scratch_bytes > 0 && budget.slot_out_bytes > 0 && budget.load_staging_bytes > 0);
+            } else {
+                assert!(exec.placement.movables.is_empty());
+                assert!(exec.placement.draft_experts.is_none());
+                assert!(exec.experts.mtp.is_none());
+            }
+
+            // For local topologies (0 Sparks), DeploymentSpec carries typed draft_experts
+            // with fingerprints, enforces ExecutorModes::check_draft_experts, and keeps
+            // zero Spark drafter roles. Spark topologies use the separate union-kit typed
+            // recipe and are deliberately refused by generic fixed-width spark_recipe.
+            if sparks == 0 {
+                let mut report = crate::plan::PlanInput::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)
+                    .plan(&crate::plan::PlanOptions {
+                        placement: crate::plan::ExpertPlacement::from_spark_ranks(0),
+                        ..Default::default()
+                    })?;
+                report.solver_placement = Some(exec.placement.clone());
+                report.memory_layout = Some(cuteafd_core::memory_layout::MemoryLayout {
+                    devices: Vec::new(),
+                    pool_tokens: solved.pool_tokens,
+                    waste: Vec::new(),
+                    notes: Vec::new(),
+                });
+                let dep_opts = DeploymentOptions {
+                    rtx_gpus: rtx,
+                    peers: Vec::new(),
+                    speculator: if mtp { "mtp".into() } else { "off".into() },
+                    admission: Default::default(),
+                    ..Default::default()
+                };
+                let spec = DeploymentSpec::from_report(&report, &dep_opts)?;
+                assert_eq!(spec.draft_experts, exec.placement.draft_experts.as_ref());
+                assert!(spec.spark_roles.iter().all(|role| role.drafter.is_none()));
+                if mtp {
+                    let mut bad_report = report.clone();
+                    bad_report.solver_placement.as_mut().unwrap().draft_experts.as_mut().unwrap().experts =
+                        ExecExpertHome::RtxTp2;
+                    assert!(
+                        DeploymentSpec::from_report(&bad_report, &dep_opts).is_err(),
+                        "DeploymentSpec must fail closed when draft_experts violates ExecutorModes"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_workspace_models_page_pool_curves_omits_ple_and_charges_drafts_and_state_tails() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+        // 1. MTP prefill record-page-map and pool-page-map scale with pool size.
+        let mut small_pool = text(1, 0, Some(40), true, 4096, 1, GqaRowServingLayout::Fp8);
+        small_pool.pool_pin = Some(32_768);
+        let mut large_pool = small_pool.clone();
+        large_pool.pool_pin = Some(524_288);
+        let solved_small = recipe(&model, &small_pool, sampled_budgets(&small_pool), &expert, &core)?.admit()?;
+        let solved_large = recipe(&model, &large_pool, sampled_budgets(&large_pool), &expert, &core)?.admit()?;
+        let find = |plan: &ResolvedPlan, id: &str| {
+            plan.facts.allocations.iter().find(|a| a.view.is_none() && a.id == id).map(|a| a.bytes)
+        };
+        for map in ["qwen4moe.rtx0.mtp.prefill.record-page-map", "qwen4moe.rtx0.mtp.prefill.pool-page-map"] {
+            let b_small = find(&solved_small, map).with_context(|| format!("missing {map} on small pool"))?;
+            let b_large = find(&solved_large, map).with_context(|| format!("missing {map} on large pool"))?;
+            assert!(b_large > b_small, "{map} must grow with admitted KV pool ({b_small} -> {b_large})");
+        }
+
+        // 2. Unused PLE gather workspace is omitted from MTP-only prefill workspace.
+        let (general, index) = core.workspace(4096, true, true, false, true, true, GqaRowServingLayout::Fp8, true)?;
+        let expected_no_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, None, general, index).non_table_bytes();
+        let with_ple = qwen_step_workspace_requests(&cfg, 4096, 1, false, 0, Some(128), general, index).non_table_bytes();
+        assert_eq!(find(&solved_small, "qwen4moe.rtx0.mtp.prefill-step-workspace"), Some(expected_no_ple));
+        assert!(with_ple - expected_no_ple == 4096 * 16 * 128 + 4096 * 16 * 8, "PLE gather omission delta");
+
+        // 3. Deferred token drafts buffer and its exact SM120 2 MiB tail exist iff MTP is enabled.
+        let drafts_id = "qwen4moe.rtx0.mtp.drafts";
+        assert_eq!(find(&solved_small, drafts_id), Some(64 * 64 * 4));
+        let drafts_tail = solved_small.facts.allocation_granularity.iter()
+            .find(|g| g.id == "qwen4moe.rtx0.mtp.drafts.tail").expect("mtp_drafts 2 MiB tail");
+        assert_eq!(drafts_tail.bytes()?, (2 << 20) - 64 * 64 * 4);
+        assert_eq!(drafts_tail.lifetime, DRAFT);
+
+        let off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        let solved_off = recipe(&model, &off, sampled_budgets(&off), &expert, &core)?.admit()?;
+        assert!(find(&solved_off, drafts_id).is_none());
+        assert!(!solved_off.facts.allocation_granularity.iter().any(|g| g.id.contains(".mtp.")));
+        assert!(!solved_off.facts.allocations.iter().any(|a| a.id.contains(".mtp.")));
+
+        // 4. MTP sequence-state and prefix-marks tails bind on odd sequence / large mark counts.
+        let mut tailed = text(1, 0, Some(40), true, 2048, 1, GqaRowServingLayout::Fp8);
+        tailed.sequences = 17; // 17 * 1 MiB = 17 MiB -> 1 MiB SM120 tail
+        tailed.retained_marks = 96; // 96 * 16 KiB = 1.5 MiB -> 0.5 MiB SM120 tail
+        let solved_tailed = recipe(&model, &tailed, sampled_budgets(&tailed), &expert, &core)?.admit()?;
+        let seq_tail = solved_tailed.facts.allocation_granularity.iter()
+            .find(|g| g.id == "qwen4moe.rtx0.mtp.sequence-state.tail").expect("mtp.sequence-state.tail");
+        assert_eq!(seq_tail.bytes()?, 1 << 20);
+        assert_eq!(seq_tail.lifetime, DRAFT);
+        let mark_tail = solved_tailed.facts.allocation_granularity.iter()
+            .find(|g| g.id == "qwen4moe.rtx0.mtp.prefix-marks.tail").expect("mtp.prefix-marks.tail");
+        assert_eq!(mark_tail.bytes()?, 512 << 10);
+        assert_eq!(mark_tail.lifetime, DRAFT);
         Ok(())
     }
 }

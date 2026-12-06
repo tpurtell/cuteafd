@@ -798,6 +798,7 @@ impl<'a> PreparedV4<'a> {
             residual,
             hops,
             tp2,
+            draft_experts: None,
             items,
         };
         super::super::DEEPSEEK_V4
