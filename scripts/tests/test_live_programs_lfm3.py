@@ -128,3 +128,28 @@ def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
     cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
     assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")' in cmake
     assert 'MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"' in cmake
+
+
+def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
+    """wip_aot_scopes.lfm3_manifest_ok seals the 50 exact programs plus exactly the twins this
+    exporter appends: a live-row build seals, a build missing or adding any twin does not."""
+    lfm3_programs, live = lfm3
+    sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+    try:
+        import wip_aot_scopes
+    finally:
+        sys.path.remove(str(ROOT / "scripts" / "lib"))
+    work = _worklist(lfm3_programs)
+    exact = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params} for f, s, op, params, _ in work]
+    twins = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params}
+             for f, s, op, params, _ in live.lfm3_live_twins(work)]
+    manifest = lambda programs: {"families": {"lfm3": {"decode_rows": 64, "prefill_rows": 4096}},
+                                 "programs": programs}
+    assert wip_aot_scopes.lfm3_manifest_ok(manifest(exact))
+    assert wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins))
+    for i in range(len(twins)):
+        assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins[:i] + twins[i + 1:])), twins[i]["name"]
+    rope = next(p for p in exact if p["name"] == "lfm3_rope_tables")
+    extra = dict(rope, name="lfm3_rope_tables_live", params={**rope["params"], "live_rows": True})
+    assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins + [extra]))
+    assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact[1:] + twins))

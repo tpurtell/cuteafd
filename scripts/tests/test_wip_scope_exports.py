@@ -475,6 +475,17 @@ def test_lfm3_scope_is_rtx_only_and_validates_50_fused_programs(tmp_path, monkey
         aot.check_programs('lfm3', manifest)
     manifest.write_text(json.dumps(manifest_data))
     aot.check_programs('lfm3', manifest)
+    # #322: a CUTEAFD_LIVE_ROW_FAMILIES=...,lfm3 build adds one *_live twin per program but the rope tables.
+    twins = [{'family': 'lfm3', 'name': f'{p["name"]}_live', 'params': {'live_rows': True}}
+             for p in manifest_data['programs'] if p['name'] != 'lfm3_rope_tables']
+    assert len(twins) == 49
+    manifest.write_text(json.dumps(dict(manifest_data, programs=manifest_data['programs'] + twins)))
+    aot.check_programs('lfm3', manifest)
+    for bad in (twins[:-1], twins + [{'family': 'lfm3', 'name': 'lfm3_rope_tables_live', 'params': {'live_rows': True}}],
+                twins[:-1] + [dict(twins[-1], name='lfm3_other_live')], twins + [twins[0]]):
+        manifest.write_text(json.dumps(dict(manifest_data, programs=manifest_data['programs'] + bad)))
+        with pytest.raises(ValueError, match='fused SM120 LFM3 programs'):
+            aot.check_programs('lfm3', manifest)
     # Scoped release builds derive CUTEAFD_RELEASE_LFM3_AOT=ON and validate coordinator PROGRAMS.json only.
     scope_spec = importlib.util.spec_from_file_location('release_scope_lfm3', ROOT / 'scripts/build/release-scope.py')
     scope_mod = importlib.util.module_from_spec(scope_spec)
