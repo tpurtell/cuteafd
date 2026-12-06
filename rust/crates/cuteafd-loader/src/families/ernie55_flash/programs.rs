@@ -466,7 +466,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         // before the same measured module inventory and allocation-time fit.
         // Both exact-row and qualification arms on this kit charge them once.
         // On-mode runtime still checks every required variant, not just suffixes.
-        if request.decode_graphs {
+        if !request.graph_reserve.is_empty() {
             let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
             let available: BTreeSet<&str> = entries.iter()
                 .filter_map(|entry| entry["name"].as_str()).collect();
