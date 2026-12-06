@@ -5,7 +5,7 @@ use crate::shared::decode_graph::sites::{Scope, Table};
 
 // (site, scope, capture and host-issue-order evidence).
 pub(super) const SITES: &Table = &[
-    ("mimo_v2.segment", Scope::Declared, "engine.rs:2228 graph(1, ..) captures wait(1, DIRECT) :2234 and push/wait(1, attended) :2249-2250; one rank has no peer"),
+    ("mimo_v2.segment", Scope::Declared, "engine.rs peer_segment captures TP2 push/wait in exact mode; engine/live.rs queues all exchanges outside local_graph"),
 ];
 
 pub(super) fn spans(name: &str, declared: bool) -> bool {
