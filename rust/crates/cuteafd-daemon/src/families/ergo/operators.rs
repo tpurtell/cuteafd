@@ -117,6 +117,11 @@ impl<'a> Mxfp4Rank<'a> {
         self.scratch_bytes
     }
 
+    /// The `_live` twin a bucketed local-expert section needs and the package lacks.
+    pub(crate) fn missing_live(&self) -> Option<String> {
+        self.kernel.missing_live()
+    }
+
     /// # Safety
     /// The caller keeps all arena/row/graph owners live on the active stream device.
     /// `identity_map` must be the ascending U32 indexes 0..rows. IDs are U32.
@@ -149,8 +154,9 @@ impl<'a> Mxfp4Rank<'a> {
             out: b.partials,
             scratch: b.scratch,
         };
-        // SAFETY: kernel checks the four packed-plane extents and all device/alias contracts.
-        unsafe { self.kernel.launch(&batch, stream) }
+        // SAFETY: kernel checks the four packed-plane extents and all device/alias contracts;
+        // inside a bucketed section the twin skips rows at or above the live count.
+        unsafe { self.kernel.launch_live(&batch, super::live_rows::current(), stream) }
     }
 }
 
@@ -167,6 +173,11 @@ impl<'a> CoordinatorCombine<'a> {
         })
     }
 
+    /// The `_live` twin a bucketed local combine needs and the package lacks.
+    pub(crate) fn missing_live(&self) -> Option<String> {
+        self.kernel.missing_live()
+    }
+
     /// # Safety
     /// Every pointer in the device table must reference the valid rank-ordered,
     /// unweighted plane of [rows,8] records on the coordinator device. The
@@ -176,8 +187,9 @@ impl<'a> CoordinatorCombine<'a> {
             b.region_rows == b.rows && b.scale.bytes >= EXPERTS * HIDDEN * 4,
             "Ergo combine requires every row and all direct learned expert scales"
         );
-        // SAFETY: E1 checks scalar bounds and validates every visible buffer.
-        unsafe { self.kernel.launch(b, stream) }
+        // SAFETY: E1 checks scalar bounds and validates every visible buffer; inside
+        // a bucketed section the twin combines only the rows below the live count.
+        unsafe { self.kernel.launch_live(b, super::live_rows::current(), stream) }
     }
 }
 

@@ -20,6 +20,13 @@ pub const STEP_PLANES: [&str; 6] = [
     "page_table",
 ];
 
+/// The decode bank's step header plane: the 16-byte `DecodeStepHeader`
+/// (`cuteafd_decode_step.h`) whose first word is the `*d_live_rows` every
+/// zero-waste kernel of a bucketed decode graph reads (#300). Ordered on the
+/// rank stream with the step metadata, at a stable address graphs capture.
+pub const STEP_HEADER_PLANE: &str = "step_header";
+pub const STEP_HEADER_BYTES: usize = 16;
+
 impl StepTables {
     pub fn new(rows: usize, decode_rows: usize, context: u64, waves: usize) -> Result<Self> {
         ensure!(
@@ -58,8 +65,10 @@ impl StepTables {
         let mut at = 0;
         STEP_PLANES
             .iter()
+            .copied()
             .zip(extents)
-            .map(|(&name, bytes)| {
+            .chain(decode.then_some((STEP_HEADER_PLANE, STEP_HEADER_BYTES)))
+            .map(|(name, bytes)| {
                 let plane = (name, at, bytes);
                 at += bytes.next_multiple_of(ALIGN);
                 plane
@@ -200,6 +209,31 @@ impl LanePlanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_decode_bank_carries_one_aligned_step_header() {
+        let tables = StepTables::new(2752, MAX_DECODE_ROWS, 4096, 3).unwrap();
+        for bank in 0..tables.banks() {
+            let planes = tables.planes(bank);
+            let headers: Vec<_> = planes.iter().filter(|(name, ..)| *name == STEP_HEADER_PLANE).collect();
+            if bank == tables.decode_bank() {
+                assert_eq!(headers.len(), 1);
+                let (_, at, bytes) = *headers[0];
+                assert_eq!((at % ALIGN, bytes), (0, STEP_HEADER_BYTES));
+                assert_eq!(planes.last().unwrap().0, STEP_HEADER_PLANE, "appended after the row planes");
+            } else {
+                assert!(headers.is_empty());
+                assert_eq!(planes.len(), STEP_PLANES.len());
+            }
+        }
+        // Device bytes grow by one aligned plane, staging by the 16 header bytes.
+        let without = |t: &StepTables| (0..t.banks()).map(|b| t.planes(b).iter()
+            .filter(|(name, ..)| *name != STEP_HEADER_PLANE).map(|(_, _, n)| n.next_multiple_of(ALIGN)).sum::<usize>())
+            .sum::<usize>();
+        assert_eq!(tables.bytes(), without(&tables) + ALIGN);
+        let rows: usize = (0..tables.banks()).flat_map(|b| tables.planes(b)).map(|(_, _, n)| n).sum();
+        assert_eq!(tables.ordered_upload_bytes(), rows);
+    }
 
     #[test]
     fn shared_up_intermediate_plane_covers_dense_and_shared_ffn_widths() {

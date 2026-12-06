@@ -100,6 +100,13 @@ pub(crate) struct ServeArgs {
     pub swa_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long,action=clap::ArgAction::Set)]
     pub decode_graphs: Option<bool>,
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`).
+    /// `on` captures the shared ladder `[1, 4, 8, 16, 32, 48, 64]` (clamped at the
+    /// decode width) with live kernels, failing closed on a missing `*_live`
+    /// program or symbol, a static FP8/trellis core or a straddled route; `auto`
+    /// and `off` keep the padded ladder until Ergo qualifies.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value = "127.0.0.1:8000")]
     pub listen: SocketAddr,
     #[arg(long)]
@@ -320,6 +327,7 @@ pub(super) struct RuntimeRequest<'a> {
     pub packing: crate::shared::prefill_packing::PackingMode,
     pub kv: ErgoKvFormats,
     pub decode_graphs: bool,
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     pub prefix: &'a PrefixArgs,
     pub embed_placement: Option<EmbedPlacement>,
     pub mark_slots: Option<usize>,
@@ -365,6 +373,7 @@ fn start(
         packing: args.prefill_packing,
         kv,
         decode_graphs: graphs,
+        decode_graph_buckets: args.decode_graph_buckets,
         prefix: &prefix,
         embed_placement: args.embed_placement,
         mark_slots: None,
@@ -896,6 +905,7 @@ pub(super) fn with_runtime<T>(
         selector_owners,
         is_exl3,
     )?;
+    executor.resolve_live_rows(req.decode_graph_buckets, graphs, is_exl3)?;
     executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing)?;
@@ -1079,7 +1089,7 @@ mod tests {
         // the planner input therefore carries no BLAS head choice at all.
         let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
         assert!(!source.contains("BlasHead"));
-        assert!(include_str!("core.rs").contains("self.math.logits(x, w.buffer, out, rows, stream)"));
+        assert!(include_str!("core.rs").contains("self.math.logits_live(x, w.buffer, out, rows, live, stream)"));
     }
     #[test]
     fn private_cli_uses_allocating_auto_embedding_onboard_and_decode_graphs_default() -> Result<()> {
