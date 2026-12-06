@@ -114,6 +114,17 @@ impl<'a> Layer<'a> {
         edges.dedup();
         Ok(edges)
     }
+    /// Twins this layer's bucketed sections up to `rows` lack, and their program route edges.
+    fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+        match &self.attention {
+            Attention::Sliding(l) => l.live_audit(rows, missing, edges),
+            Attention::Sparse(l) => l.live_audit(rows, missing, edges),
+        }
+        match &self.ffn {
+            Ffn::Dense(l) => l.live_audit(rows, missing, edges),
+            Ffn::Routed(l) => l.live_audit(rows, missing, edges),
+        }
+    }
 }
 
 /// The native owner retains component operands and one sequential arena per rank.
@@ -962,8 +973,12 @@ impl Drop for GraphEnableRestore<'_> {
 
 impl<'e, 'a> Execution<'e, 'a> {
 
-    pub(super) fn configure_graphs(&mut self, enabled: bool,
-        layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<()> {
+    /// Attaches the section banks and resolves `--decode-graph-buckets` through
+    /// the shared switch; returns the bucketed decode width when active.
+    pub(super) fn configure_graphs(&mut self, enabled: bool, buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+        layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<Option<usize>> {
+        let width = super::live_rows::decode_rows(self.main.rows);
+        let bucketed = self.resolve_buckets(buckets, enabled, width)?.then_some(width);
         if enabled {
             let ranks = self.main.graphs.len();
             for rank in 0..ranks {
@@ -976,16 +991,53 @@ impl<'e, 'a> Execution<'e, 'a> {
                 }
                 thresholds.sort_unstable();
                 thresholds.dedup();
-                self.main.graphs[rank].attach(device.library, device.id, rank, ranks, layout, self.main.rows, &thresholds)?;
+                let live = match bucketed {
+                    Some(width) => Some((width, self.main.stages.get(rank).context("Step-5 bucketed rank staging")?.live_rows_ptr())),
+                    None => None,
+                };
+                self.main.graphs[rank].attach(device.library, device.id, rank, ranks, layout, self.main.rows, &thresholds, live)?;
             }
         }
+        for stage in &self.main.stages { stage.upload_live_rows(bucketed); }
         if enabled {
             let streams = self.main.stages.iter().map(|stage| (stage.stream.device.id, stage.stream.raw)).collect::<Vec<_>>();
             *self.main.graph_cycles.borrow_mut() = Some(crate::shared::decode_graph::device::EventCycles::new(self.main.device(0)?.library, &streams)?);
         }
         self.main.graph_enabled.set(enabled);
-        Ok(())
+        Ok(bucketed)
     }
+
+    /// The shared resolver over this execution's requirements: every section
+    /// owner's `*_live` twins and native live routes, the live router symbol,
+    /// and every native and program route edge registered as a threshold.
+    fn resolve_buckets(&self, requested: crate::shared::decode_graph::DecodeGraphBuckets, enabled: bool,
+        width: usize) -> Result<bool> {
+        let layers = || self.main.native.ranks.iter().flat_map(|layers| layers.iter().flatten());
+        let mut native = Vec::new();
+        let mut missing = Vec::new();
+        let mut programs = Vec::new();
+        for layer in layers() {
+            native.extend(layer.decode_route_thresholds(width)?);
+            layer.live_audit(width, &mut missing, &mut programs);
+        }
+        for edges in [&mut native, &mut programs] { edges.sort_unstable(); edges.dedup(); }
+        let thresholds = super::live_rows::thresholds(&native, &programs);
+        let library = self.main.device(0)?.library;
+        let ranks = self.main.graphs.len();
+        let staged = self.main.stages.len();
+        super::live_rows::resolve(requested, super::live_rows::QUALIFIED, enabled, width, || {
+            let mut ineligible = Vec::new();
+            if staged < ranks { ineligible.push(format!("{staged} staging lanes for {ranks} ranks")); }
+            if layers().next().is_none() { ineligible.push("no bound target layers".into()); }
+            missing.extend(super::live_rows::missing_abi(library));
+            missing.sort_unstable();
+            missing.dedup();
+            crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, missing)
+        }, &thresholds)
+    }
+
+    /// The bucketed decode width, when zero-waste section graphs are active.
+    pub(super) fn graph_buckets(&self) -> Option<usize> { self.main.graphs.first().and_then(|bank| bank.bucketed()) }
 
     pub(super) fn graph_capture_ready_per_rank(&self, rows: usize) -> Result<Vec<(i32, bool)>> {
         self.main.graphs.iter().enumerate()
@@ -1540,10 +1592,10 @@ impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
                     self.step.compose(rank, ffn, |ffn, meta| {
                         execution.graphs[rank].run(super::graphs::Key {
                             layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
-                        }, meta.stream, || {
-                            copy_post_to_ffn(local, meta.rows, meta.stream)?;
-                            ffn.frontend_on(meta.rows, meta.stream)?;
-                            ffn.shared_on(meta.rows, meta.stream)
+                        }, meta.stream, |rows| {
+                            copy_post_to_ffn(local, rows, meta.stream)?;
+                            ffn.frontend_on(rows, meta.stream)?;
+                            ffn.shared_on(rows, meta.stream)
                         })
                     })?;
                 } else {
@@ -1797,9 +1849,9 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
                             self.step.compose(rank, ffn, |ffn, meta| {
                                 execution.graphs[rank].run(super::graphs::Key {
                                     layer, rows: meta.rows, section: super::graphs::Section::Dense, prev_finish: false,
-                                }, meta.stream, || {
-                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
-                                    ffn.enqueue_on(meta.rows, meta.stream)
+                                }, meta.stream, |rows| {
+                                    copy_post_to_ffn(local, rows, meta.stream)?;
+                                    ffn.enqueue_on(rows, meta.stream)
                                 })
                             })?;
                         } else {
@@ -1817,19 +1869,19 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
                             self.step.compose(rank, ffn, |ffn, meta| {
                                 execution.graphs[rank].run(super::graphs::Key {
                                     layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
-                                }, meta.stream, || {
-                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
-                                    ffn.frontend_on(meta.rows, meta.stream)?;
-                                    ffn.shared_on(meta.rows, meta.stream)
+                                }, meta.stream, |rows| {
+                                    copy_post_to_ffn(local, rows, meta.stream)?;
+                                    ffn.frontend_on(rows, meta.stream)?;
+                                    ffn.shared_on(rows, meta.stream)
                                 })
                             })?;
                         } else if dispatch && graphing {
                             self.step.compose(rank, ffn, |ffn, meta| {
                                 execution.graphs[rank].run(super::graphs::Key {
                                     layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
-                                }, meta.stream, || {
-                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
-                                    ffn.frontend_on(meta.rows, meta.stream)
+                                }, meta.stream, |rows| {
+                                    copy_post_to_ffn(local, rows, meta.stream)?;
+                                    ffn.frontend_on(rows, meta.stream)
                                 })
                             })?;
                         } else if dispatch && onboarded {

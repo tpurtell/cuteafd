@@ -9,8 +9,9 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, FfnActivation};
+use super::live_rows::LiveProgram;
 use cuteafd_ffi::{
-    programs::{Program, Programs, Scalar},
+    programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
 use cuteafd_loader::plan::{
@@ -324,13 +325,13 @@ fn definitions(activation: &str) -> [(&str, &[&str], &[u8]); 9] {
 
 struct RoutedWeights<'a> {
     weights: Vec<Allocation<'a>>,
-    programs: Vec<Program<'a>>,
+    programs: Vec<LiveProgram<'a>>,
     epsilon: f32,
     layer: usize,
     bf16_input: bool,
     quantize_grid: Fp8QuantizeGrid,
     /// EXL3 shared gate, up, down and the split activation program.
-    native: Option<([super::native::NativeLinear<'a>; 3], Program<'a>)>,
+    native: Option<([super::native::NativeLinear<'a>; 3], LiveProgram<'a>)>,
 }
 
 pub(super) struct RoutedFfn<'a> {
@@ -356,6 +357,16 @@ impl<'a> RoutedFfn<'a> {
         edges.sort_unstable();
         edges.dedup();
         Ok(edges)
+    }
+
+    /// Twins a bucketed front end, shared expert and join up to `rows` lack, and their route edges.
+    pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+        let weights = &self.immutable;
+        super::live_rows::audit(weights.programs.iter().chain(weights.native.iter().map(|(_, split)| split)),
+            rows, missing, edges);
+        for linear in weights.native.iter().flat_map(|(linears, _)| linears) {
+            missing.extend(linear.missing_live(rows));
+        }
     }
 
     pub(super) fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -406,7 +417,7 @@ impl<'a> RoutedFfn<'a> {
             .map(|(name, pointers, _)| {
                 let name = if native_set && matches!(*name, "step5_shared_gate_up" | "step5_shared_down") {
                     "step5_router" } else { name };
-                device.run(|| programs.program(name, if name == "step5_router" { &["x", "w", "out"] } else { pointers }))
+                device.run(|| LiveProgram::load(programs, name, if name == "step5_router" { &["x", "w", "out"] } else { pointers }))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut scratch_out = None;
@@ -427,7 +438,7 @@ impl<'a> RoutedFfn<'a> {
                 let linears = [take(&names[0])?, take(&names[1])?, take(&names[2])?];
                 let split = format!("step5_post_silu_split_w1536_c{}",
                     plan.activation.rsplit('c').next().context("activation limit")?);
-                Some((linears, device.run(|| programs.program(&split, &["gate", "up", "out"]))?))
+                Some((linears, device.run(|| LiveProgram::load(programs, &split, &["gate", "up", "out"]))?))
             }
         };
         let weights = plan
@@ -627,6 +638,7 @@ impl<'a> RoutedFfn<'a> {
         let p = |i: usize| self.plane(i).ptr;
         let w = |i: usize| self.immutable.weights[i].buffer.ptr;
         self.launch(1, &[p(NORM), w(1), p(LOGITS)], rows, stream)?;
+        let live_rows = super::live_rows::current();
         stream.device.run(|| {
             // SAFETY: disjoint admitted logits planes and routes remain live through the stream drain.
             unsafe {
@@ -636,20 +648,15 @@ impl<'a> RoutedFfn<'a> {
                     rows * E * 4,
                     stream.raw,
                 )?;
-                stream.device.library.router_select(
-                    p(SELECT_LOGITS),
-                    w(2),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    p(IDS),
-                    p(ROUTES),
-                    rows,
-                    E,
-                    K,
-                    3.0,
-                    true,
-                    stream.raw,
-                )
+                if live_rows.is_null() {
+                    stream.device.library.router_select(p(SELECT_LOGITS), w(2), std::ptr::null(), std::ptr::null(),
+                        p(IDS), p(ROUTES), rows, E, K, 3.0, true, stream.raw)
+                } else {
+                    // Bucketed capture: padded rows get ids UINT32_MAX and weight 0
+                    // and never read their stale logits; the header outlives replays.
+                    stream.device.library.router_select_live(p(SELECT_LOGITS), w(2), std::ptr::null(),
+                        std::ptr::null(), p(IDS), p(ROUTES), rows, E, K, 3.0, true, live_rows, stream.raw)
+                }
             }
         })?;
         // The selector mutates only its copy. Recompute official (sigmoid+bias)-bias weights from raw logits.

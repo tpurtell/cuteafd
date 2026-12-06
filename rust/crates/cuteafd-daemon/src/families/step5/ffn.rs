@@ -5,7 +5,8 @@ use super::weights::load_operand;
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, FfnActivation};
-use cuteafd_ffi::programs::{Program, Programs, Scalar};
+use super::live_rows::LiveProgram;
+use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_loader::plan::{
     checkpoint::Checkpoint,
     families::step5::{Config, coordinator::{LayerContract, RankWeightLayout, WeightOperand}},
@@ -78,7 +79,7 @@ impl Admission {
 
 struct DenseWeights<'a> {
     weights: Vec<Allocation<'a>>,
-    programs: Vec<Program<'a>>,
+    programs: Vec<LiveProgram<'a>>,
     epsilon: f32,
     /// EXL3 gate, up, down; programs are then [norm, split activation, residual].
     native: Option<[super::native::NativeLinear<'a>; 3]>,
@@ -396,7 +397,7 @@ impl<'a> DenseFfn<'a> {
                 ("step5_residual_bf16", &["residual", "delta", "out"], b"i"),
             ];
             let resolved = definitions.iter()
-                .map(|(name, pointers, _)| device.run(|| programs.program(name, pointers)))
+                .map(|(name, pointers, _)| device.run(|| LiveProgram::load(programs, name, pointers)))
                 .collect::<Result<Vec<_>>>()?;
             let mut core = super::native::NativeLayer::load(device, programs, checkpoint, &layout, admission.rows,
                 |name| names.iter().any(|n| n == name), weights_arena)?;
@@ -432,7 +433,7 @@ impl<'a> DenseFfn<'a> {
         ];
         let resolved = definitions
             .iter()
-            .map(|(name, pointers, _)| device.run(|| programs.program(name, pointers)))
+            .map(|(name, pointers, _)| device.run(|| LiveProgram::load(programs, name, pointers)))
             .collect::<Result<Vec<_>>>()?;
         let loaded = weights
             .into_iter()
@@ -482,6 +483,14 @@ impl<'a> DenseFfn<'a> {
 
     pub fn validate_live_weights(&self, device: Device<'_>) -> Result<()> {
         super::weights::validate_live_weights(device.id, &self.immutable.weights)
+    }
+
+    /// Twins a bucketed dense section up to `rows` lacks, and its programs' route edges.
+    pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+        super::live_rows::audit(&self.immutable.programs, rows, missing, edges);
+        for linear in self.immutable.native.iter().flatten() {
+            missing.extend(linear.missing_live(rows));
+        }
     }
 
     pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
