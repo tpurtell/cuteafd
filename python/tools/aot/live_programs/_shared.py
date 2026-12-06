@@ -128,6 +128,43 @@ def compile_dense_mxfp8_quant_live(**params):
     return compile_dense_mxfp8_quant_aot(**params)
 
 
+def compile_ergo_wire_quantizer_live():
+    _bootstrap_pinned_sparkinfer()
+    from dataclasses import replace
+    from b12x.integration.cuteafd import MIMO_V2_FLASH
+    from b12x.integration.cuteafd.mimo_ffn import compile_mimo_expert_input_quant_aot
+    return compile_mimo_expert_input_quant_aot(replace(MIMO_V2_FLASH, hidden=8192), live_rows=True)
+
+
+def compile_ergo_static_bf16_projection_live(k: int, n: int, output: str):
+    """Ergo's ``draft_bf16_k{K}_n{N}{_f32}_static_live``: the static schedule (no decode
+    tiles, the single K16 prefill kernel) with a trailing ``live_rows_ptr``; key
+    and geometry are the exact ``_static`` program's plus the live marker."""
+    _bootstrap_pinned_sparkinfer()
+    import cutlass
+    import torch
+    from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd._live_rows import with_live_rows
+    from b12x.integration.cuteafd.native_projection import _Bf16LaunchLive
+
+    if output not in ("bf16", "f32"):
+        raise ValueError("projection output is bf16 or f32")
+    dtype = torch.bfloat16 if output == "bf16" else torch.float32
+    tiles = ()
+    projection = TmaBf16Projection(n, k, out_dtype=cutlass.BFloat16 if output == "bf16" else cutlass.Float32,
+                                   tiles_by_rows=tiles)
+    launch = _Bf16LaunchLive(projection)
+    key = (output, launch.key()) if output != "bf16" else launch.key()
+    return compile_program(launch, name="draft_bf16_projection", operands=with_live_rows((
+        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        Operand("w", torch.bfloat16, f"[{n},{k}]"),
+        Operand("out", dtype, f"[rows,{n}]", "out")), True),
+        scalars=(Scalar("rows"),), key=key + ("live_rows",), geometry=dict(
+            width=k, outputs=n, output_dtype=str(dtype), reduction="ordered_k16",
+            tiles_by_rows=tiles, live_rows=True))
+
+
 def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], stem: str) -> str | None:
     """Mirror of ``b12x.gemm.trellis_linear._native.live_rows_unsupported`` on export params."""
     if params.get("groups", 1) != 1:
