@@ -1522,7 +1522,7 @@ sync_seed_source() {{ :; }}
 release_die() {{ exit 2; }}
 slot=test seed_host=rhea spark_container=owned SPARK_EXPERT_DOCKER_DEV=image
 wip_spark_image_layers='[]'; declare -A wip_spark_image_ids=([rhea]=image)
-wip_spark_tp_roles='tp3;tp6' bf16_families= audio_aot=OFF
+wip_spark_tp_roles='tp3;tp6' bf16_families= audio_aot=OFF wip_pmul_spark=
 '''
     subprocess.run(['bash', '-c', setup + function + '\nbuild_expert'], check=True,
                    env={**os.environ, 'HOME': str(home), 'PATH': str(tools) + ':' + os.environ['PATH'], 'TRACE': str(trace)})
@@ -3615,7 +3615,7 @@ sync_seed_source() {{ :; }}
 release_die() {{ exit 2; }}
 slot=test seed_host=kakapo spark_container=owned SPARK_EXPERT_DOCKER_DEV=image
 wip_spark_image_layers='[]'; declare -A wip_spark_image_ids=([kakapo]=image)
-wip_spark_tp_roles='tp3;tp6' bf16_families= audio_aot=OFF
+wip_spark_tp_roles='tp3;tp6' bf16_families= audio_aot=OFF wip_pmul_spark=
 '''
     stub = f'''
 native_store_has() {{ local rc; rc="$(head -1 {str(answers)!r})"; sed -i 1d {str(answers)!r}; printf 'has %s\\n' "$rc" >> "$TRACE"; return "$rc"; }}

@@ -172,7 +172,7 @@ echo ACCEPTED
 def test_docker_exported_role_manifest_is_checksummed_per_role():
     """Both roles' built-role manifest must be exported and hashed."""
     text = BUILD.read_text(encoding="utf-8")
-    block = text.split("sha256sum \\", 1)[1].split(">SHA256SUMS")[0]
+    block = text.split(">SHA256SUMS", 1)[0].rsplit("\n  sha256sum ", 1)[1]
     for role in ("coordinator", "spark-expert"):
         assert f"{role}/V41_EXPERT_TP_AOT.json" in block, role
     assert 'docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json"' in text

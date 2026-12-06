@@ -214,7 +214,7 @@ def test_remote_release_export_without_build_root_uses_the_hosts_cache_root(tmp_
     text = (ROOT / "build.sh").read_text()
     call, body = text.split('build_spark_release_leg() {', 1)[1].split("<<'REMOTE'\n", 1)
     body = body.split('\nREMOTE', 1)[0]
-    assert call.rstrip().endswith('"$(release_remote_cache_root)"')
+    assert call.rstrip().endswith('"$(release_remote_cache_root)" "${CUTEAFD_PMUL_AOT_ROOT:+pmul}"')
     caches = Path(env["HOME"]) / REMOTE_CACHES
     staged = caches / "builds/release-source-test"
     for relative in ("scripts/build/build-caches.sh", "scripts/build/build-cache-plan.py",
@@ -232,7 +232,7 @@ def test_remote_release_export_without_build_root_uses_the_hosts_cache_root(tmp_
     script += f'release_build_root=; remote_dir="{staged}"; export_container=test; dev_image=image\n'
     script += 'compiler_cache_args=(); native_build_env_args=(); release_build_root_args=(); spark_tp_roles=; expert_families=; bf16_families=; audio_aot=OFF\n'
     script += body[begin:body.index('(( spark_export_status == 0 ))')] + '\n'
-    args = ['__legacy__'] * 22 + [str(caches)]
+    args = ['__legacy__'] * 22 + [str(caches), '']
     result = subprocess.run(['bash', '-c', script, 'remote', *args], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())

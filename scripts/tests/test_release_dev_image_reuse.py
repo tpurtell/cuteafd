@@ -217,7 +217,8 @@ class DevImageReuseTest(unittest.TestCase):
 
     def test_build_branch_reuses_only_after_verification_and_forced_build(self):
         text = (ROOT / 'build.sh').read_text()
-        branch = text[text.index('release_dev_reuse_label_args=()'):text.index('echo "== compiling coordinator')]
+        leg = text.split('build_coordinator_release() (', 1)[1]
+        branch = leg[leg.index('if [[ -n "${CUTEAFD_RELEASE_DEV_IMAGE:-}" ]'):leg.index('echo "== compiling coordinator')]
         for image, refuses in (('', False), (IMAGE, False), (IMAGE, True)):
             commands = []
             script = 'release_die() { printf "%s\\n" "$*" >&2; exit 2; }\n' + branch + '\nprintf "%s\\n" "$COORDINATOR_DOCKER_DEV"\n'

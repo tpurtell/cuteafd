@@ -223,7 +223,7 @@ def test_build_sh_verifies_the_exported_root():
 def test_build_sh_checksums_real_exl3_manifest_paths():
     """The dist checksum list must not name a flat manifest that never exists."""
     text = (REPO / "build.sh").read_text()
-    checksum_block = text.split("sha256sum \\", 1)[1].split(">SHA256SUMS", 1)[0]
+    checksum_block = text.split(">SHA256SUMS", 1)[0].rsplit("\n  sha256sum ", 1)[1]
     assert "coordinator/exl3/manifest.json" not in checksum_block
     assert "spark-expert/exl3/manifest.json" not in checksum_block
     assert '"${dist_exl3_manifests[@]}"' in checksum_block
