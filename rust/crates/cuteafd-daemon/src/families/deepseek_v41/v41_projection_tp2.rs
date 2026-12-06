@@ -514,6 +514,10 @@ mod tests {
                 devices[0].run(||unsafe { lib.v41_fp8_matrix_kernel(1,k as u32,n as u32)?
                     .pack_scales(full.get().get(&names[1])?,scales.buffer,stream.raw) })?;
                 stream.drain()?;
+                // Exact-row graphs, then bucketed graphs (rows 6 replays the rung-8
+                // graph): both must match the full projection on the live rows.
+                for buckets in [false,true] {
+                let _buckets=super::super::graph_policy::buckets_for_test(buckets);
                 let mut first_graphs=None;
                 for (rows,seed) in [(1,0),(6,7),(16,3),(1,5)] {
                     let host:Vec<u8>=(0..capacity as usize*k).flat_map(|i| {
@@ -539,12 +543,18 @@ mod tests {
                     let (a,b)=runtime.block_on(async { tokio::join!(
                         unsafe { left.execute(layer,rows,inputs[1].buffer) },
                         unsafe { right.execute(layer,rows,inputs[0].buffer) }) });
+                    // Look up with the key execute captured and replays at.
+                    let key=super::super::graph_policy::graph_rows(rows,capacity);
+                    assert_eq!(key, if buckets && rows==6 { 8 } else { rows });
                     let graph_handles:Vec<_>=lanes.iter().flat_map(|lane| {
                         lane.ranks.iter().map(|rank| {
                             let weights=rank.weights.iter().find(|w|w.layer==layer).unwrap();
-                            rank.graphs.get_shape(layer,weights,rows).unwrap().0
+                            Some(rank.graphs.get_shape(layer,weights,key).expect("rank projection graph").0)
+                        // The gather is two pitched copies: at or below the native
+                        // two-node floor (CUTEAFD_STATUS_GRAPH_TOO_SMALL) it stays
+                        // eager, so it may have no graph.
                         }).chain(std::iter::once(lane.gather_graphs.get_shape(0,
-                            &lane.ranks[lane.owner].weights[0],rows).unwrap().0))
+                            &lane.ranks[lane.owner].weights[0],key).map(|graph|graph.0)))
                     }).collect();
                     if rows==1 {
                         if let Some(first)=&first_graphs { assert_eq!(first,&graph_handles); }
@@ -560,8 +570,9 @@ mod tests {
                                 "projection differs: {kind:?} layer={layer} rows={rows} {a} vs {b}");
                             max_error=max_error.max((a-b).abs());
                         }
-                        eprintln!("projection owner {kind:?} layer={layer} rows={rows} gpu={} max_error={max_error}",device.id);
+                        eprintln!("projection owner {kind:?} layer={layer} rows={rows} buckets={buckets} gpu={} max_error={max_error}",device.id);
                     }
+                }
                 }
             }
         }
