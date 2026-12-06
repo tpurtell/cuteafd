@@ -25,8 +25,11 @@ impl Ffn {
 }
 
 type ReluSquared = unsafe extern "C" fn(*mut u16, usize, *mut c_void) -> i32;
+type ReluSquaredLive = unsafe extern "C" fn(*mut u16, u32, u32, *const u32, *mut c_void) -> i32;
 type Router =
     unsafe extern "C" fn(*mut f32, *const f32, *mut u32, *mut f32, i32, *mut c_void) -> i32;
+type RouterLive =
+    unsafe extern "C" fn(*mut f32, *const f32, *mut u32, *mut f32, i32, *const u32, *mut c_void) -> i32;
 type Embed =
     unsafe extern "C" fn(*const f32, *const u32, *mut f32, usize, usize, usize, *mut c_void) -> i32;
 
@@ -38,6 +41,9 @@ pub struct CoreOps<'a> {
     embedding: Embed,
     relu_squared: ReluSquared,
     router: Router,
+    /// Zero-waste entry points (#300), absent from older libraries.
+    relu_squared_live: Option<ReluSquaredLive>,
+    router_live: Option<RouterLive>,
     pub pre_norm: Norm<'a>,
     post_norm: Norm<'a>,
     gate: ResidualGate<'a>,
@@ -94,6 +100,13 @@ impl<'a> CoreOps<'a> {
                 )
             })
             .transpose()?;
+        // SAFETY: the optional live symbols use the signatures in cuteafd_native.h and cuteafd_router.h.
+        let (relu_squared_live, router_live) = unsafe {
+            (
+                library.lib.get::<ReluSquaredLive>(b"cuteafd_cuda_relu_squared_bf16_inplace_live_async").ok().map(|s| *s),
+                library.lib.get::<RouterLive>(b"cuteafd_ergo_router_select_live").ok().map(|s| *s),
+            )
+        };
         // SAFETY: these three native symbols use the signatures in cuteafd_native.h and cuteafd_router.h.
         let (embedding, relu_squared, router) = unsafe {
             (
@@ -126,6 +139,8 @@ impl<'a> CoreOps<'a> {
             embedding,
             relu_squared,
             router,
+            relu_squared_live,
+            router_live,
             pre_norm: Norm::load(programs, NormKind::Pre)?,
             post_norm: Norm::load(programs, NormKind::Post)?,
             gate: ResidualGate::load(programs)?,
@@ -141,17 +156,46 @@ impl<'a> CoreOps<'a> {
             .chain(self.head.iter().flat_map(|h| h.program_names()))
     }
 
+    /// `*_live` programs and native entry points this core's bucketed decode
+    /// sections launch and the package or library lacks (#300). The head is
+    /// probed separately ([`Self::head_missing_live`]): it runs inside a
+    /// bucketed graph only under a family's live-inside tail policy.
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = self.bf16.missing_live();
+        missing.extend(self.f32.missing_live());
+        missing.extend([self.pre_norm.missing_live(), self.post_norm.missing_live(), self.gate.missing_live()]
+            .into_iter().flatten());
+        missing.extend(self.library.ergo_missing_live_symbols());
+        missing
+    }
+
+    /// The BF16 vocabulary head's `_live` twin, when this rank owns it and the package lacks it.
+    pub fn head_missing_live(&self) -> Vec<String> {
+        self.head.iter().flat_map(DraftProjections::missing_live).collect()
+    }
+
     /// # Safety
     /// Same rank device and live, disjoint buffers through stream completion.
     pub unsafe fn project_selected(&self, x: Buffer, weight: Buffer, out: Buffer, rows: usize,
         k: usize, n: usize, dtype: ProjectionOutput, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.project_selected_live(x, weight, out, rows, k, n, dtype, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::project_selected`]: a non-null `live_rows_ptr` launches the
+    /// shape's `_live` twin at bucket `rows`.
+    /// # Safety
+    /// As [`Self::project_selected`]; a non-null `live_rows_ptr` outlives every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn project_selected_live(&self, x: Buffer, weight: Buffer, out: Buffer, rows: usize,
+        k: usize, n: usize, dtype: ProjectionOutput, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.check_rows(rows)?;
         let p = match dtype {
             ProjectionOutput::Bf16 => &self.bf16,
             ProjectionOutput::F32 => &self.f32,
         };
         // SAFETY: the projection validates all typed extents/aliases.
-        unsafe { project(p, x, weight, out, rows, k, n, stream) }
+        unsafe { project(p, x, weight, out, rows, k, n, live_rows_ptr, stream) }
     }
 
     /// Apply the native BF16 squared ReLU to a rank-owned dense/shared up activation.
@@ -159,12 +203,29 @@ impl<'a> CoreOps<'a> {
     /// Activation storage and stream stay live and are on the current device.
     pub unsafe fn relu_squared(&self, rows: usize, width: usize, activation: Buffer,
         stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact kernel.
+        unsafe { self.relu_squared_live(rows, width, activation, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::relu_squared`]: rows at or above `*live_rows_ptr` are untouched.
+    /// # Safety
+    /// As [`Self::relu_squared`]; a non-null `live_rows_ptr` outlives every replay.
+    pub unsafe fn relu_squared_live(&self, rows: usize, width: usize, activation: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.check_rows(rows)?;
         ensure!([Ffn::Dense.width(self.ranks), Ffn::Shared.width(self.ranks)].contains(&width),
             "Ergo ReLU2 activation width differs from rank");
         validate_program_operands(&self.pre_norm.program, "Ergo BF16 ReLU2", &[OperandCheck::inout(activation, rows * width * 2, 16)])?;
-        // SAFETY: exact in-place BF16 active span and caller-owned stream.
-        let rc = unsafe { (self.relu_squared)(activation.ptr.cast(), rows * width, stream) };
+        let rc = if live_rows_ptr.is_null() {
+            // SAFETY: exact in-place BF16 active span and caller-owned stream.
+            unsafe { (self.relu_squared)(activation.ptr.cast(), rows * width, stream) }
+        } else {
+            let live = self.relu_squared_live.context(
+                "native library lacks cuteafd_cuda_relu_squared_bf16_inplace_live_async")?;
+            ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for Ergo ReLU2");
+            // SAFETY: as above; the caller keeps the live word valid through every replay.
+            unsafe { live(activation.ptr.cast(), u32::try_from(rows)?, u32::try_from(width)?, live_rows_ptr, stream) }
+        };
         self.library.status_to_result("Ergo BF16 squared ReLU", rc)
     }
 
@@ -231,6 +292,7 @@ impl<'a> CoreOps<'a> {
                 rows,
                 HIDDEN,
                 10240 / self.ranks,
+                std::ptr::null(),
                 stream,
             )
         }
@@ -257,6 +319,7 @@ impl<'a> CoreOps<'a> {
                 rows,
                 HIDDEN / self.ranks,
                 HIDDEN,
+                std::ptr::null(),
                 stream,
             )
         }
@@ -315,6 +378,16 @@ impl<'a> CoreOps<'a> {
     /// # Safety
     /// Inputs are finite device tensors. All owners outlive execution on the caller's stream.
     pub unsafe fn route(&self, b: &RouteBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact router.
+        unsafe { self.route_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::route`]: the live F32 router projection and
+    /// `cuteafd_ergo_router_select_live`, which gives padded rows
+    /// `ids = UINT32_MAX`, `weights = 0`.
+    /// # Safety
+    /// As [`Self::route`]; a non-null `live_rows_ptr` outlives every replay.
+    pub unsafe fn route_live(&self, b: &RouteBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.check_rows(b.rows)?;
         validate_program_operands(self.f32.admitted_program(HIDDEN, EXPERTS)?,
             "Ergo router",
@@ -329,17 +402,23 @@ impl<'a> CoreOps<'a> {
         )?;
         // SAFETY: the shared projection and selector are stream ordered, with checked disjoint buffers.
         unsafe {
-            self.f32.launch_checked(
-                b.x.ptr, b.gate.ptr, b.scores, b.rows, HIDDEN, EXPERTS, stream,
+            self.f32.launch_live(
+                b.x.ptr, b.gate.ptr, b.scores, b.rows, HIDDEN, EXPERTS, live_rows_ptr, stream,
             )?;
-            let rc = (self.router)(
-                b.scores.ptr.cast(),
-                b.bias.ptr.cast(),
-                b.ids.ptr.cast(),
-                b.weights.ptr.cast(),
-                b.rows as i32,
-                stream,
-            );
+            let rc = if live_rows_ptr.is_null() {
+                (self.router)(
+                    b.scores.ptr.cast(),
+                    b.bias.ptr.cast(),
+                    b.ids.ptr.cast(),
+                    b.weights.ptr.cast(),
+                    b.rows as i32,
+                    stream,
+                )
+            } else {
+                let live = self.router_live.context("native library lacks cuteafd_ergo_router_select_live")?;
+                live(b.scores.ptr.cast(), b.bias.ptr.cast(), b.ids.ptr.cast(), b.weights.ptr.cast(),
+                    b.rows as i32, live_rows_ptr, stream)
+            };
             self.library.status_to_result("Ergo sigmoid router", rc)
         }
     }
@@ -349,6 +428,14 @@ impl<'a> CoreOps<'a> {
     /// # Safety
     /// The caller orders preceding TP combine and reduction on this stream and retains all buffers.
     pub unsafe fn add_shared(&self, b: &SharedBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact chain.
+        unsafe { self.add_shared_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::add_shared`] over the rows below `*live_rows_ptr`.
+    /// # Safety
+    /// As [`Self::add_shared`]; a non-null `live_rows_ptr` outlives every replay.
+    pub unsafe fn add_shared_live(&self, b: &SharedBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.check_rows(b.rows)?;
         let n = b.rows * HIDDEN;
         validate_program_operands(&self.post_norm.program,
@@ -364,25 +451,41 @@ impl<'a> CoreOps<'a> {
         )?;
         // SAFETY: graph-stable, disjoint storage; all three kernels run in stream order.
         unsafe {
-            self.post_norm.launch(
+            self.post_norm.launch_live(
                 &NormBatch {
                     rows: b.rows,
                     x: b.shared,
                     weight: b.scale,
                     out: b.normalized_f32,
                 },
+                live_rows_ptr,
                 stream,
             )?;
-            self.narrow
-                .launch(b.normalized_f32.ptr, b.normalized_bf16.ptr, n, stream)?;
-            self.shared_add
-                .launch(b.routed, b.normalized_bf16, b.out, n, stream)
+            if live_rows_ptr.is_null() {
+                self.narrow
+                    .launch(b.normalized_f32.ptr, b.normalized_bf16.ptr, n, stream)?;
+                self.shared_add
+                    .launch(b.routed, b.normalized_bf16, b.out, n, stream)
+            } else {
+                self.narrow.launch_live(b.normalized_f32.ptr, b.normalized_bf16.ptr, b.rows, HIDDEN,
+                    live_rows_ptr, stream)?;
+                self.shared_add.launch_live(b.routed, b.normalized_bf16, b.out, b.rows, HIDDEN,
+                    live_rows_ptr, stream)
+            }
         }
     }
 
     /// # Safety
     /// All owners survive the launches. `residual` holds the F32 state and is updated in place.
     pub unsafe fn finish_branch(&self, b: &BranchBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact chain.
+        unsafe { self.finish_branch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::finish_branch`] over the rows below `*live_rows_ptr`.
+    /// # Safety
+    /// As [`Self::finish_branch`]; a non-null `live_rows_ptr` outlives every replay.
+    pub unsafe fn finish_branch_live(&self, b: &BranchBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.check_rows(b.rows)?;
         let n = b.rows * HIDDEN;
         let ops = [
@@ -397,16 +500,17 @@ impl<'a> CoreOps<'a> {
         validate_program_operands(&self.gate.program, "Ergo gated residual gate", &ops)?;
         // SAFETY: normalized is temporary F32 storage. Only the documented residual alias is used.
         unsafe {
-            self.post_norm.launch(
+            self.post_norm.launch_live(
                 &NormBatch {
                     rows: b.rows,
                     x: b.branch,
                     weight: b.norm,
                     out: b.normalized,
                 },
+                live_rows_ptr,
                 stream,
             )?;
-            self.gate.launch(
+            self.gate.launch_live(
                 &ResidualGateBatch {
                     rows: b.rows,
                     branch: b.normalized,
@@ -415,6 +519,7 @@ impl<'a> CoreOps<'a> {
                     r: b.r,
                     out: b.residual,
                 },
+                live_rows_ptr,
                 stream,
             )
         }
@@ -430,6 +535,22 @@ impl<'a> CoreOps<'a> {
         rows: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact head.
+        unsafe { self.logits_live(x, weight, out, rows, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::logits`]: the static head's `_live` twin at bucket `rows`.
+    /// # Safety
+    /// As [`Self::logits`]; a non-null `live_rows_ptr` outlives every replay.
+    pub unsafe fn logits_live(
+        &self,
+        x: Buffer,
+        weight: Buffer,
+        out: Buffer,
+        rows: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         self.check_rows(rows)?;
         ensure!(rows <= 64, "head unit exceeds 64 selected logits rows");
         let head = self
@@ -437,10 +558,11 @@ impl<'a> CoreOps<'a> {
             .as_ref()
             .context("vocabulary head lives on the last RTX")?;
         // SAFETY: verifies every device span before launching.
-        unsafe { project(head, x, weight, out, rows, HIDDEN, VOCAB, stream) }
+        unsafe { project(head, x, weight, out, rows, HIDDEN, VOCAB, live_rows_ptr, stream) }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn project(
     op: &DraftProjections<'_>,
     x: Buffer,
@@ -449,6 +571,7 @@ unsafe fn project(
     rows: usize,
     k: usize,
     n: usize,
+    live_rows_ptr: *const u32,
     stream: *mut c_void,
 ) -> Result<()> {
     validate_program_operands(op.admitted_program(k, n)?,
@@ -460,7 +583,8 @@ unsafe fn project(
         ],
     )?;
     // SAFETY: callers use bounded checkpoint shapes and rows; all spans including output dtype checked.
-    Ok(unsafe { op.launch_checked(x.ptr, weight.ptr, out, rows, k, n, stream)? })
+    // A null `live_rows_ptr` is `launch_checked`; a non-null one requires the `_live` twin.
+    Ok(unsafe { op.launch_live(x.ptr, weight.ptr, out, rows, k, n, live_rows_ptr, stream)? })
 }
 
 pub struct FfnBatch {
@@ -525,6 +649,12 @@ impl<'a> AttentionOps<'a> {
         })
     }
 
+    /// `_live` twins a bucketed decode graph's attention needs and the package lacks.
+    pub fn missing_live(&self) -> Vec<String> {
+        [self.full_post.missing_live(), self.full.missing_live(), self.swa_post.missing_live(),
+            self.swa.missing_live(), self.commit.missing_live()].into_iter().flatten().collect()
+    }
+
     /// Validate an [`AttentionFullBatch`] against native operand rules without launching.
     pub fn validate_full(&self, batch: &AttentionFullBatch) -> Result<()> {
         self.full.validate_launch(batch)
@@ -566,6 +696,25 @@ impl<'a> AttentionOps<'a> {
         out: Buffer,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact pair.
+        unsafe { self.full_live(post, pages, table_stride, shared_page_table, out, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::full`]: both `_live` twins at bucket rows; rows at or above
+    /// `*live_rows_ptr` write no pool record and no output.
+    /// # Safety
+    /// As [`Self::full`]; a non-null `live_rows_ptr` outlives every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn full_live(
+        &self,
+        post: &QkvPostBatch,
+        pages: Buffer,
+        table_stride: usize,
+        shared_page_table: bool,
+        out: Buffer,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         let batch = AttentionFullBatch {
             rows: post.rows,
             table_stride,
@@ -580,8 +729,8 @@ impl<'a> AttentionOps<'a> {
         self.full.validate_launch(&batch)?;
         // SAFETY: both kernels run in order on the caller-owned stream and pool.
         unsafe {
-            self.full_post.launch(post, stream)?;
-            self.full.launch(&batch, stream)
+            self.full_post.launch_live(post, live_rows_ptr, stream)?;
+            self.full.launch_live(&batch, live_rows_ptr, stream)
         }
     }
 
@@ -597,6 +746,25 @@ impl<'a> AttentionOps<'a> {
         out: Buffer,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact pair.
+        unsafe { self.sliding_live(post, ring, ring_slots, seq_first, out, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::sliding`]: both `_live` twins at bucket rows; rows at or
+    /// above `*live_rows_ptr` write no step record and no output.
+    /// # Safety
+    /// As [`Self::sliding`]; a non-null `live_rows_ptr` outlives every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sliding_live(
+        &self,
+        post: &QkvPostBatch,
+        ring: Buffer,
+        ring_slots: Buffer,
+        seq_first: Buffer,
+        out: Buffer,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         let batch = AttentionSwaBatch {
             rows: post.rows,
             q: post.query,
@@ -610,8 +778,8 @@ impl<'a> AttentionOps<'a> {
         self.swa.validate_launch(&batch)?;
         // SAFETY: the post writes the step keys/values read by the SWA kernel on the same stream.
         unsafe {
-            self.swa_post.launch(post, stream)?;
-            self.swa.launch(&batch, stream)
+            self.swa_post.launch_live(post, live_rows_ptr, stream)?;
+            self.swa.launch_live(&batch, live_rows_ptr, stream)
         }
     }
 }
