@@ -147,20 +147,23 @@ pub(super) fn check(
     let before = compare_marks(&source, &restored)?;
     let continuation = &tokens[frontier..tokens.len().min(frontier + 64)];
     let mut digest = Sha256::new();
-    let step = if check_graphs { 1 } else { chunk };
-    if check_graphs {
+    let head_rows = engine.ranks[0].work.head_rows;
+    let verify = check_graphs || head_rows > 1;
+    let step = if verify { head_rows } else { chunk };
+    if verify {
         ensure!(
-            continuation.len() >= 4,
-            "graph qualification needs at least four continuation tokens"
+            continuation.len() >= head_rows.max(if check_graphs { 4 } else { 1 }),
+            "LFM3 qualification needs a full real-token verify batch"
         );
     }
+    let mut max_verified_rows = 0;
     for input in continuation.chunks(step) {
-        append_with_decode(engine, &mut source, input, check_graphs)?;
+        append_with_decode(engine, &mut source, input, verify)?;
         let mut direct = Vec::with_capacity(input.len());
         for i in 0..input.len() {
             direct.push(bytes(engine, 0, engine.head(i..i + 1, input.len())?)?);
         }
-        if check_graphs {
+        if verify {
             let (unit, tables, end) = build_unit(engine, &restored, input, true)?;
             let logits = engine.verify_and_head(
                 &tables,
@@ -168,19 +171,29 @@ pub(super) fn check(
                 std::slice::from_ref(&unit),
                 0..input.len(),
                 input.len(),
-                Some(Cycle::Decode),
+                check_graphs.then_some(Cycle::Decode),
                 "decode",
                 1,
                 input.len(),
             )?;
             restored.len = end;
             let resumed = bytes(engine, 0, logits)?;
+            // A real multi-row verify/head must reproduce every singleton
+            // vocabulary row from the same restored continuation, not just
+            // the first row or the top token.
             ensure!(
-                resumed == direct[0],
-                "LFM3 prefix continuation differs at predictor {}",
-                source.len - input.len()
+                resumed.len() == input.len() * 128000 * 4,
+                "LFM3 verify logit extent differs from the continuation"
             );
-            digest.update(&direct[0]);
+            for (i, (actual, expected)) in resumed.chunks_exact(128000 * 4).zip(&direct).enumerate() {
+                ensure!(
+                    actual == expected.as_slice(),
+                    "LFM3 prefix continuation differs at predictor {}",
+                    source.len - input.len() + i
+                );
+                digest.update(expected);
+            }
+            max_verified_rows = max_verified_rows.max(input.len());
         } else {
             append(engine, &mut restored, input)?;
             for (i, expected) in direct.iter().enumerate() {
@@ -193,6 +206,9 @@ pub(super) fn check(
                 digest.update(expected);
             }
         }
+    }
+    if verify {
+        ensure!(max_verified_rows == head_rows, "LFM3 did not exercise the admitted verify rows");
     }
     let mut graph_counts = Vec::new();
     if check_graphs {
@@ -216,7 +232,7 @@ pub(super) fn check(
     let after = compare_marks(&source, &restored)?;
     prefix.drain().map_err(anyhow::Error::from_boxed)?;
     Ok(
-        serde_json::json!({"frontier":frontier,"tail_copied_rows":copied,"continued_rows":continuation.len(),
+        serde_json::json!({"frontier":frontier,"tail_copied_rows":copied,"continued_rows":continuation.len(),"max_verified_rows":max_verified_rows,
         "decode_graphs":graph_counts,"mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
     )
 }

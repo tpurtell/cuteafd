@@ -43,6 +43,11 @@ pub(crate) struct Args {
     /// Check that an independent restored slot and its copied partial page reproduce the source exactly.
     #[arg(long)]
     prefix_check_at: Option<usize>,
+    /// Retained head capacity for the real-token prefix/verify qualification.
+    /// Values above one require a prefix continuation and exercise multi-row
+    /// heads and short SM peer reductions without changing default goldens.
+    #[arg(long, default_value_t = 1)]
+    head_rows: usize,
     /// Replay the restored continuation through decode graphs and require real cache hits on every rank.
     #[arg(long, requires = "prefix_check_at")]
     check_decode_graphs: bool,
@@ -119,6 +124,13 @@ pub(crate) fn run(args: Args) -> Result<()> {
         "invalid LFM3 step size"
     );
     ensure!(
+        args.head_rows > 0
+            && args.head_rows <= 64
+            && args.head_rows <= args.prefill_chunk
+            && (args.head_rows == 1 || args.prefix_check_at.is_some()),
+        "LFM3 multi-row head qualification requires --prefix-check-at and 1..=64 head rows within the prefill chunk"
+    );
+    ensure!(
         !args.window.is_empty()
             && args
                 .window
@@ -177,13 +189,14 @@ pub(crate) fn run(args: Args) -> Result<()> {
     devices.extend(args.split_device);
     let context = *meta.positions.last().unwrap();
     let chunk = args.prefill_chunk.min(context);
+    ensure!(args.head_rows <= chunk, "LFM3 golden head rows exceed the reference window");
     let cap = Capacity {
         rows: chunk.max(control.as_ref().map_or(0, |c| c.rows())),
         pages: context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
         sequences: if args.prefix_check_at.is_some() { 2 } else { 1 },
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
         context,
-        head_rows: 1,
+        head_rows: args.head_rows,
     };
     let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
     if args.check_decode_graphs {
@@ -262,7 +275,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
-        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"head_rows":args.head_rows,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
         "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
         "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
     );
