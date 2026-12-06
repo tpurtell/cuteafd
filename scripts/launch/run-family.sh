@@ -2162,7 +2162,7 @@ case $family in
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
-if [[ -n "$decode_graph_buckets" ]] && family_supports_decode_graph_buckets "$family"; then
+if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
 if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
