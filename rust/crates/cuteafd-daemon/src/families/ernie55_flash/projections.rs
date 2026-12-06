@@ -45,6 +45,8 @@ enum Resident<'a> {
 pub(crate) struct RankProjections<'a> {
     device: Device<'a>,
     rows: usize,
+    live_rows: std::cell::Cell<*const u32>,
+    narrow: Option<cuteafd_ffi::F32Bf16Narrow<'a>>,
     programs: BTreeMap<String, LinearProgram<'a>>,
     resident: BTreeMap<String, Resident<'a>>,
     tensors: BTreeMap<String, Allocation<'a>>,
@@ -328,6 +330,8 @@ impl<'a> RankProjections<'a> {
             Ok(Self {
                 device,
                 rows,
+                live_rows: std::cell::Cell::new(std::ptr::null()),
+                narrow: device.library.f32_bf16_narrow().ok(),
                 programs: bound,
                 resident,
                 tensors,
@@ -380,6 +384,52 @@ impl<'a> RankProjections<'a> {
         edges.dedup();
         Ok(edges)
     }
+    /// Exact API from shared #309. Each selected bucket needs coverage of
+    /// its already-admitted projection route; no alternate route is chosen.
+    pub(super) fn missing_live_projections(&self, buckets: &[usize]) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.narrow.is_none() {
+            missing.push("ERNIE F32Bf16Narrow binding".into());
+        }
+        for bf16 in &self.bf16 {
+            missing.extend(bf16.missing_live());
+        }
+        for fp8 in &self.fp8 {
+            missing.extend(fp8.missing_live());
+        }
+        for p in self.programs.values() {
+            if let Some(trellis) = &p.trellis {
+                let route = if p.layout.partial {
+                    cuteafd_ffi::dense_trellis::TrellisRoute::Core
+                } else {
+                    cuteafd_ffi::dense_trellis::TrellisRoute::Local
+                };
+                for &rows in buckets {
+                    missing.extend(trellis.missing_live(route, rows));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// # Safety
+    /// The selected shared projection set has been fully admitted and the
+    /// header remains owned through the capture/replay lifetime.
+    pub(super) unsafe fn with_live<T>(&self, header: *const u32,
+        work: impl FnOnce() -> Result<T>) -> Result<T> {
+        ensure!(!header.is_null() && (header as usize).is_multiple_of(16)
+            && self.live_rows.get().is_null(), "ERNIE projection live scope");
+        struct Reset<'b>(&'b std::cell::Cell<*const u32>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(std::ptr::null()); }
+        }
+        self.live_rows.set(header);
+        let _reset = Reset(&self.live_rows);
+        work()
+    }
+
     pub fn scratch(&self) -> Result<Option<ProjectionScratch<'a>>> {
         if self.scratch_layout.extents.is_empty() {
             return Ok(None);
@@ -423,18 +473,13 @@ impl<'a> RankProjections<'a> {
         self.device.run(|| {
             match &self.resident[stem] {
                 Resident::Bf16(w) => unsafe {
-                    self.bf16[partial].launch_checked(
-                        input.ptr,
-                        w.buffer.ptr,
-                        output,
-                        rows,
-                        k,
-                        n,
-                        stream.raw,
+                    self.bf16[partial].launch_live(
+                        input.ptr, w.buffer.ptr, output, rows, k, n,
+                        self.live_rows.get(), stream.raw,
                     )?
                 },
                 Resident::Fp8(w, s) => unsafe {
-                    self.fp8[partial].launch(
+                    self.fp8[partial].launch_live(
                         input.ptr,
                         w.buffer.ptr,
                         s.buffer.ptr,
@@ -447,6 +492,7 @@ impl<'a> RankProjections<'a> {
                         rows,
                         k,
                         n,
+                        self.live_rows.get(),
                         stream.raw,
                     )?
                 },
@@ -454,21 +500,23 @@ impl<'a> RankProjections<'a> {
                     let program = p.trellis.as_ref().context("trellis program")?;
                     ensure!(codebook(w) == "mul1", "ERNIE target MUL1");
                     if p.layout.partial {
-                        program.core_into(
+                        program.core_into_live(
                             rows,
                             input,
                             w,
                             scratch.context("EXL3 projection scratch")?,
                             output,
+                            self.live_rows.get(),
                             stream.raw,
                         )?;
                     } else {
-                        program.local(
+                        program.local_live(
                             rows,
                             input,
                             w,
                             scratch.context("EXL3 projection scratch")?,
                             output,
+                            self.live_rows.get(),
                             stream.raw,
                         )?;
                     }
@@ -503,17 +551,22 @@ impl<'a> RankProjections<'a> {
         );
         self.device.run(|| match &self.resident[stem] {
             Resident::Trellis(w) => {
-                p.trellis
-                    .as_ref()
-                    .context("trellis egress")?
-                    .program
-                    .output(rows, sum, w.svh.buffer, output, stream.raw)?;
+                let program = &p.trellis.as_ref().context("trellis egress")?.program;
+                if self.live_rows.get().is_null() {
+                    program.output(rows, sum, w.svh.buffer, output, stream.raw)?;
+                } else {
+                    // Shared #309 output_live on the caller-owned complete F32 sum.
+                    program.output_live(rows, sum, w.svh.buffer, output, self.live_rows.get(), stream.raw)?;
+                }
                 Ok(())
             }
             _ => unsafe {
-                self.device
-                    .library
-                    .cuda_f32_to_bf16_async(sum, output, rows * n, stream.raw)
+                if self.live_rows.get().is_null() {
+                    self.device.library.cuda_f32_to_bf16_async(sum, output, rows * n, stream.raw)
+                } else {
+                    self.narrow.as_ref().context("ERNIE live narrowing ABI")?.launch_live(
+                        sum.ptr, output.ptr, rows, n, self.live_rows.get(), stream.raw)
+                }
             },
         })
     }

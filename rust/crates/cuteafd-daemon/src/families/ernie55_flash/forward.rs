@@ -148,7 +148,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         work: impl FnOnce() -> Result<T>) -> Result<T> {
         let ptr = header.ptr.cast::<u32>().cast_const();
         unsafe { self.native.with_live(ptr, || self.mla.with_live(ptr, ||
-            self.live_block.scoped(header, work))) }
+            self.weights.with_live(ptr, || self.live_block.scoped(header, work)))) }
     }
 
     fn target_block(&self) -> super::block::BlockOps<'_, 'a> {
@@ -751,7 +751,7 @@ impl OrdinaryRank<'_, '_, '_> {
         let route = unsafe { self.route_after_pre(layer, bucket_rows)? };
         // A one-row bucket cannot have inactive rows. For all wider buckets
         // this decision is static for the graph and reused unchanged.
-        if bucket_rows > 1 {
+        if bucket_rows > 1 && !self.graphs.live_active() {
             let stream = self.section.stream();
             let slots = self.section.buffer("swa_write_slots")?;
             unsafe { stream.device.run(|| self.forward.target_block().rowwise.mask_inactive_routes(
@@ -1518,11 +1518,11 @@ mod tests {
         }
         let resident = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!resident.contains("route_after_pre(layer, bucket_rows)"));
-        assert_eq!(resident.matches("route_after_pre_bucket(layer, bucket_rows)").count(), 4);
+        assert_eq!(resident.matches("route_after_pre_bucket(layer, section_rows)").count(), 4);
         let spark = include_str!("executor/spark.rs").split("#[cfg(test)]").next().unwrap();
         // Remote and resident dispatch consume only actual rows. The
         // captured frontend masks inactive route slots before eager dispatch.
-        assert_eq!(spark.matches("route_after_pre(layer, bucket_rows)").count(), 3);
+        assert_eq!(spark.matches("route_after_pre(layer, section_rows)").count(), 3);
         let local = spark.split("unsafe fn finish_local_routed(").nth(1).unwrap()
             .split("unsafe fn finish_local_front(").next().unwrap();
         assert!(local.contains("enqueue_resident(local, layer, rows, ffn.route_views()?"));
@@ -1533,13 +1533,13 @@ mod tests {
         assert!(remote.contains("RouteStaging::new(actual_rows,") && remote.contains("exchange.send(\n            actual_rows,"));
         let tail = include_str!("executor.rs").split("unsafe fn finish_tail_tp1(").nth(1).unwrap()
             .split("pub fn cache(").next().unwrap();
-        assert!(tail.contains("Section::Tail") && tail.contains("prepare_head_rows(residual, bucket_rows)"));
+        assert!(tail.contains("Section::Tail") && tail.contains("prepare_head_rows(residual, section_rows)"));
         assert!(tail.find("})?;").unwrap() < tail.find("head_project(&self.head, actual_rows").unwrap());
         assert!(tail.contains("head_finish(actual_rows"));
         let executor = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
         assert_eq!(executor.matches("self.meet.sum_live(").count(), 6);
         for call in executor.split("self.meet.sum_live(").skip(1) {
-            assert!(call.split(")?;").next().unwrap().contains("actual_rows, bucket_rows,"));
+            assert!(call.split(")?;").next().unwrap().contains("actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows),"));
         }
     }
 

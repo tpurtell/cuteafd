@@ -155,6 +155,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     native_library: &Path,
     program_manifest: &Path,
     prefix: Option<&crate::shared::prefix::PrefixArgs>,
+    bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
     session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit, StartupOwners) -> Result<T>,
 ) -> Result<T> {
     super::super::native::require_target_route()?;
@@ -241,6 +242,10 @@ pub(crate) unsafe fn with_resident_pair<T>(
         diagnostics.observe(&physical, Site::TargetExecution { rank: 1 }, ||
             RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &diagnostics))?,
     ];
+    for (i, rank) in ranks.iter().enumerate() {
+        rank.configure_decode_buckets(&programs[i], bucket_mode, request.decode_graphs,
+            request.attention == crate::placement::AttentionPlacement::Context)?;
+    }
     if request.drafter {
         ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
             "ERNIE pair draft and deferred target ownership");
@@ -426,12 +431,13 @@ pub(crate) fn serving_cache<'a>(
 pub(crate) unsafe fn with_resident_backend<T>(
     input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2], peers: &[std::net::SocketAddr],
     native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
+    bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
     session: impl FnOnce(&super::backend::TargetBackend<'_, '_, '_>) -> Result<T>,
 ) -> Result<T> {
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
     // SAFETY: caller supplies trusted packages. The backend and rank guard
     // drop before the executor drains and releases any device storage.
-    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, Some(prefix), |pair, fit, preweight| {
+    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, Some(prefix), bucket_mode, |pair, fit, preweight| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
         session(&super::backend::TargetBackend::new(pair, fit, preweight))
@@ -476,7 +482,7 @@ pub(crate) unsafe fn serve_resident(
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     unsafe { serve_target(input, request, Topology::Pair(devices, &[]), native_library, program_manifest, receive, stats,
-        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, decode_share, prefix, loop_abort, select, |_| initialized()) }
+        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, crate::shared::decode_graph::DecodeGraphBuckets::Off, decode_share, prefix, loop_abort, select, |_| initialized()) }
 }
 
 pub(crate) enum Topology<'p> { Pair([i32; 2], &'p [std::net::SocketAddr]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
@@ -511,6 +517,7 @@ pub(crate) unsafe fn serve_target(
     stats: &std::sync::Mutex<serde_json::Value>, max_sequences: usize, eos: Vec<u32>,
     draft_length: crate::shared::draft::length::DraftLength,
     decode_graphs: bool,
+    bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     mut prefix: crate::shared::prefix::PrefixArgs, loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce(&fit::Fit) -> Result<()>,
@@ -548,9 +555,9 @@ pub(crate) unsafe fn serve_target(
             })
     };
     match topology {
-        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, run) },
+        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, bucket_mode, run) },
         Topology::Spark { coordinator, peers } => unsafe {
-            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, &prefix, |spark, fit, preweight| {
+            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, &prefix, bucket_mode, |spark, fit, preweight| {
                 let device = spark.rank.stream.device;
                 let _current = device.enter()?;
                 run(&super::backend::TargetBackend::for_spark(spark, fit, preweight))
@@ -564,6 +571,7 @@ pub(crate) unsafe fn serve_target(
 /// borrowed cache and GPU consumers until each pass has drained.
 pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
     gpu: i32, peers: &[std::net::SocketAddr], native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
+    bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
     session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit, StartupOwners) -> Result<T>) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(gpu >= 0 && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len()
@@ -617,6 +625,8 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
             target.context, target.static_weights, request.attention))?;
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
+    rank.configure_decode_buckets(&programs, bucket_mode, request.decode_graphs,
+        request.attention == crate::placement::AttentionPlacement::Context)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
         let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };

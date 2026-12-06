@@ -456,10 +456,23 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
                 names.insert(contract.name);
             }
         }
+        let target_names = names.clone();
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {
             let world = request.draft_world();
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;
             add_draft(&manifest, &mut names, world, &plan, request.stage_rows)?;
+        }
+        // A role with live exports preloads the selected exact program twins
+        // before the same measured module inventory and allocation-time fit.
+        // Both exact-row and qualification arms on this kit charge them once.
+        // On-mode runtime still checks every required variant, not just suffixes.
+        if request.decode_graphs {
+            let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
+            let available: BTreeSet<&str> = entries.iter()
+                .filter_map(|entry| entry["name"].as_str()).collect();
+            let live: Vec<_> = target_names.iter().map(|name| format!("{name}_live"))
+                .filter(|name| available.contains(name.as_str())).collect();
+            names.extend(live);
         }
         // Scratch is already priced by exact target/draft workspace owners.
         // ProgramSet provides only the shared estimated module residency here.
