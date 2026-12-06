@@ -337,6 +337,50 @@ pub fn weight_arena_extent_components(
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Ledger proof for the named tails on one coordinator. Against the same
+    /// facts without them, every phase of that coordinator's budget inside a
+    /// tail's lifetime grows by exactly the active tails' bytes and every other
+    /// row is unchanged; a budget equal to the peak admits, one byte less
+    /// refuses, and the payload-only facts would still admit that tight
+    /// budget. Returns the tails' bytes.
+    pub(crate) fn assert_tails_bind(plan: &ResolvedPlan, tails: &[&str], location: Location) -> u64 {
+        let owners = plan.facts.allocation_granularity.iter()
+            .filter(|owner| tails.contains(&owner.id.as_str())).collect::<Vec<_>>();
+        assert_eq!(owners.len(), tails.len(), "every named tail is charged once");
+        assert!(owners.iter().all(|owner| owner.location == location));
+        let mut payload = plan.facts.clone();
+        payload.allocation_granularity.retain(|owner| !tails.contains(&owner.id.as_str()));
+        let with = evaluate(&plan.facts, &plan.budgets).unwrap();
+        let without = evaluate(&payload, &plan.budgets).unwrap();
+        let index = plan.budgets.iter().position(|budget| budget.locations.contains(&location)).unwrap();
+        let id = &plan.budgets[index].id;
+        for (after, before) in with.iter().zip(&without) {
+            assert_eq!((&after.budget, after.phase, after.owned), (&before.budget, before.phase, before.owned));
+            let active = if after.budget == *id {
+                owners.iter().filter(|owner| owner.lifetime.contains(after.phase, plan.facts.phase_order))
+                    .map(|owner| owner.bytes().unwrap()).sum()
+            } else { 0 };
+            assert_eq!(after.opaque - before.opaque, active, "{} {:?}", after.budget, after.phase);
+        }
+        let rows = with.iter().filter(|row| row.budget == *id).collect::<Vec<_>>();
+        let peak = rows.iter().map(|row| row.owned + row.opaque).max().unwrap();
+        let at = |less: u64| {
+            let mut budgets = plan.budgets.clone();
+            budgets[index].headroom += rows[0].available - peak + less;
+            budgets
+        };
+        evaluate(&plan.facts, &at(0)).expect("a budget equal to the peak admits");
+        assert!(matches!(evaluate(&plan.facts, &at(1)), Err(Refusal::Capacity { budget, .. }) if budget == *id),
+            "one byte below the peak refuses on {id}");
+        evaluate(&payload, &at(1)).expect("the tails bind: the payload-only plan admits one byte less");
+        owners.iter().map(|owner| owner.bytes().unwrap()).sum()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -11,12 +11,12 @@ use crate::placement::planner::{
     solve_prepared, Activation, Allocation, Allowance, Baseline as PlanBaseline, Budget, ByteCurve, BytePiece,
     Component, ComponentKind, Contract, Lifetime as PlanLifetime, Location, Operation, Phase, PhaseOrder,
     Pin, PrefillShape as PlanPrefill, Recipe, Refusal, Request, ResidentWeight, ResolvedPlan, Variable,
-    weight_arena_components, SM120_ALLOCATION_GRANULARITY_BYTES,
+    exact_owner_tail, weight_arena_components, SM120_ALLOCATION_GRANULARITY_BYTES,
 };
 use crate::placement::*;
 use crate::serving_capacity::qwen_graphs::{
-    qwen_admission, qwen_resolve_reserve, QwenAdmission, QwenAdmissionInputs, QwenGraphShapeKey,
-    QWEN_DECODE_ROWS, QWEN_UNIT_ROWS,
+    qwen_admission, qwen_admission_step_requests, qwen_resolve_reserve, QwenAdmission, QwenAdmissionInputs,
+    QwenGraphShapeKey, QWEN_DECODE_ROWS, QWEN_UNIT_ROWS,
 };
 use crate::serving_capacity::Exl3Epilogue;
 use cuteafd_core::memory_layout::{Basis, Category};
@@ -1154,16 +1154,25 @@ impl Recipe for QwenDual<'_> {
                 PlanLifetime::RESIDENT, self.maximum_pages));
             components.push(owner(format!("qwen.owner{gpu}.hops"), location, self.hop_bytes[gpu],
                 Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
-            let admitted = qwen_admission(&QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,
+            let owner_admission = QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,
                 layers: a.layers, mtp: gpu == 0 && a.mtp, kv_format: a.kv_format,
                 manifest: inputs.owner_manifests[gpu].or(a.manifest), prefill_rows: a.prefill_rows,
                 slots: a.slots, mark_bytes: a.mark_bytes,
-                ple: a.ple, future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows })
+                ple: a.ple, future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows };
+            let admitted = qwen_admission(&owner_admission)
                 .map_err(|error| Refusal::InvalidFact(format!("Qwen owner admission: {error}")))?;
+            let steps = qwen_admission_step_requests(&owner_admission);
             for (index, &(category, group, bytes)) in admitted.items.iter().enumerate() {
                 if !matches!(group, "decode step" | "prefill step" | "prefill MTP step") { continue; }
-                components.push(owner(format!("qwen.owner{gpu}.step.{index}"), location, bytes,
+                let id = format!("qwen.owner{gpu}.step.{index}");
+                components.push(owner(id.clone(), location, bytes,
                     category, group, PlanLifetime::RESIDENT, self.maximum_pages));
+                // Each retained workspace buffer is its own cudaMalloc: the owner's
+                // payload is their sum, and its SM120 tail rounds each one above 1 MiB.
+                let (_, step) = steps.iter().find(|(name, _)| *name == group)
+                    .ok_or_else(|| Refusal::InvalidFact(format!("Qwen {group} has no request list")))?;
+                components.extend(exact_owner_tail(format!("{id}.tail"), id, location,
+                    PlanLifetime::RESIDENT, step.requests(), self.maximum_pages)?);
             }
             if inputs.experts.is_none() {
                 let group = format!("TP2 expert layer halves 0..{}", a.layers);
@@ -2292,6 +2301,72 @@ mod tests {
                 .map(|item| item.bytes).collect::<Vec<_>>(), vec![reserves[gpu]]);
             // TP2: each device's breakdown carries one canonical graph row.
             assert_eq!(canonical_graph_reserve(&placement.items[gpu], gpu as u8), reserves[gpu]);
+        }
+    }
+
+    /// FlashNext on two RTX, 64-row decode at H2560: each owner's retained step
+    /// workspaces are aggregate payload owners whose buffers are separate
+    /// cudaMallocs. Each carries one exact SM120 tail on its own owner, rank and
+    /// lifetime; the decode pair of 1,310,720 B hyper-connection streams adds
+    /// 1,572,864 B per rank. An equal budget admits and one byte less refuses.
+    #[test]
+    fn dual_step_workspaces_charge_their_request_tails_per_rank() {
+        use crate::placement::planner::{GranularityBacking, GranularityEvidence, independent_backing_slack};
+        let config = crate::plan::testing::qwen4_config(4);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        assert_eq!(cfg.hidden, 2560);
+        let (_dir, arenas) = dual_fixture(&config, false);
+        let extra = vec![Vec::new(); 4];
+        let experts = vec![None; 4];
+        let gib = 1u64 << 30;
+        let admission = || QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
+            kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
+            mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 };
+        let inputs = QwenDualInputs { decode_graphs: true, target_pool: None, experts: None,
+            blas_head: crate::placement::planner::serving::BlasHead::Native, resident_weight_limit: None,
+            context: crate::placement::planner::Context::pinned(131_072),
+            admission: admission(),
+            owner_manifests: [None; 2],
+            gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+            arenas: &arenas, layer_experts: &experts, layer_extra: &extra, fixed: Vec::new(),
+            tp2_workspace: [1 << 20; 2], pending_code_bytes: [0; 2], mark_slots: 18,
+            max_context: 131072, requested_pool: Some(131072), spark_ranks: 0, onboard: Onboard::Auto,
+            host: QwenHost::ample(&cfg, 2, 4096).unwrap(), encoders: Default::default(),
+        };
+        let solved = dual_admitted(&inputs).unwrap().1;
+        let steps = qwen_admission_step_requests(&admission());
+        let decode = &steps.iter().find(|(group, _)| *group == "decode step").unwrap().1;
+        assert_eq!(decode.activation[..2], [64 * 4 * 2560 * 2; 2]);
+        assert_eq!(decode.activation[..2], [1_310_720; 2]);
+        assert_eq!(independent_backing_slack(decode.activation[..2].iter().copied()).unwrap(), 1_572_864);
+        for gpu in 0..2u8 {
+            let location = Location::coordinator(gpu);
+            let mut tails = Vec::new();
+            for owner in solved.facts.allocations.iter()
+                .filter(|owner| owner.id.starts_with(&format!("qwen.owner{gpu}.step."))) {
+                let step = &steps.iter().find(|(group, _)| *group == owner.group).unwrap().1;
+                // The typed payload is unchanged: the aggregate of its own requests.
+                assert_eq!((owner.location, owner.bytes, owner.lifetime, owner.view.is_none()),
+                    (location, step.bytes(), PlanLifetime::RESIDENT, true), "{}", owner.id);
+                let slack = independent_backing_slack(step.requests()).unwrap();
+                let tail = solved.facts.allocation_granularity.iter()
+                    .find(|tail| tail.id == format!("{}.tail", owner.id));
+                let Some(tail) = tail else { assert_eq!(slack, 0, "{}", owner.id); continue };
+                assert_eq!((tail.location, tail.lifetime, &tail.evidence), (location, owner.lifetime,
+                    &GranularityEvidence::IndependentLarge));
+                assert_eq!(tail.backings, [GranularityBacking { backing: owner.id.clone(), requests: step.requests() }]);
+                assert_eq!(tail.bytes().unwrap(), slack);
+                if owner.group == "decode step" {
+                    // Every other decode request of this H2560 fixture shares driver blocks.
+                    assert_eq!(slack, 1_572_864, "rank {gpu} decode streams");
+                }
+                tails.push(tail.id.clone());
+            }
+            assert!(tails.iter().any(|id| id.starts_with(&format!("qwen.owner{gpu}.step.0"))), "rank {gpu} decode tail");
+            let ids = tails.iter().map(String::as_str).collect::<Vec<_>>();
+            let bytes = crate::placement::planner::assert_tails_bind(&solved, &ids, location);
+            assert!(bytes >= 1_572_864, "rank {gpu}: {bytes}");
         }
     }
 }
