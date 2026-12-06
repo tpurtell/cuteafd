@@ -164,12 +164,16 @@ impl SparkExperts {
     }
     /// Decode/MTP owner identity, fixed at construction and kept on reconnect.
     pub fn execution_lane(&self) -> u32 { self.clients.execution_lane() }
+    /// First peer address used by [`Self::rdma_route`] to select the RoCE NIC.
+    pub fn rdma_route_peer(&self) -> Option<SocketAddr> {
+        self.clients.peers().first().copied()
+    }
     /// The RDMA device, port and source GID that reach this transport's first
     /// rank: the RoCE v2 GID of the address the kernel routes it from, as its
     /// control connection binds. Probes that run beside the transport (GPU
     /// landing) use it instead of any device or GID table order.
     pub fn rdma_route(&self) -> Result<crate::fabric::RdmaSelection> {
-        let peer = *self.clients.peers().first().context("Spark transport has no ranks")?;
+        let peer = self.rdma_route_peer().context("Spark transport has no ranks")?;
         crate::fabric::select_rdma_route(&crate::fabric::discover()?.ports, peer)
     }
     pub fn world_size(&self) -> usize {
@@ -621,8 +625,10 @@ mod tests {
         };
         let mut client = SparkExperts::new_world(crate::expert::SparkWorld::canonical(peers.len())?, &peers, 2, config.clone(), 0)?;
         assert_eq!(client.world_size(), 2);
+        assert_eq!(client.rdma_route_peer(), Some(peers[0]));
         client.reset_connections();
         assert_eq!(client.world_size(), 2);
+        assert_eq!(client.rdma_route_peer(), Some(peers[0]));
         assert!(SparkExperts::new_world(crate::expert::SparkWorld::canonical((&[peers[0]; 2]).len())?, &[peers[0]; 2], 2, config.clone(), 0).is_err());
         assert_eq!(client.world().topology().executor_ids(), [5, 6]);
         Ok(())
