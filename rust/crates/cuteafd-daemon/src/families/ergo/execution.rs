@@ -454,8 +454,13 @@ impl<'r, 'a> Mounted<'r, 'a> {
         section: Section,
         mut run: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        // A segment is rank-local work: it enqueues on its rank's device. The
+        // scheduler thread runs under the head GPU, so an eager segment that
+        // inherited the caller's device would launch rank 0's kernels on GPU 1.
+        // Captured segments enter the same scope in `graphs.run`.
+        let device = self.ranks.get(rank).context("Ergo segment rank outside owners")?.device();
         if !self.graph_active {
-            return run();
+            return device.run(run);
         }
         let work = self.work(wave)?;
         // Decode and verify share a persistent bank and always use slot zero.
@@ -1986,5 +1991,33 @@ mod tests {
         // The adapter routes every body failure to that terminal shutdown.
         let scheduler = include_str!("scheduler.rs");
         assert!(scheduler.contains("|| self.execution.borrow_mut().shutdown(),"));
+    }
+
+    /// Witness #6529: rank 0's TP2 local combine launched with the scheduler
+    /// thread's head GPU (device 1) current. Every rank segment, eager or
+    /// captured, enters its own rank's device scope, and each combine launch is
+    /// inside a rank segment or that same device scope.
+    #[test]
+    fn every_rank_segment_and_combine_runs_on_its_rank_device() {
+        let source = include_str!("execution.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let segment = source.split("    fn segment(").nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(!segment.contains("return run();"), "eager segments must not inherit the caller's device");
+        let eager = segment.split("if !self.graph_active {").nth(1).unwrap().split('}').next().unwrap();
+        assert!(eager.contains("device.run(run)"), "eager segment: {eager}");
+        assert!(segment.contains("let device = self.ranks.get(rank)"), "segment scopes the rank it names");
+        let graphs = include_str!("graphs.rs");
+        assert!(graphs.contains(".device\n            .run(|| unsafe { owner.run(key, stream, segment) })"));
+        let launches: Vec<_> = source.match_indices("combine.launch(").map(|(at, _)| at).collect();
+        assert_eq!(launches.len(), 3, "remote, single-rank local and TP2 local combines");
+        for at in launches {
+            let before = &source[..at];
+            let scope = ["self.segment(", ".device().run("].iter()
+                .filter_map(|opener| before.rfind(opener)).max().unwrap();
+            let function = before.rfind("\n    fn ").unwrap();
+            assert!(scope > function, "combine launch at byte {at} has no rank device scope in its function");
+        }
     }
 }
