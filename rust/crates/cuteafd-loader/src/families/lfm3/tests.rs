@@ -196,7 +196,7 @@ fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
 }
 
 #[test]
-fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
+fn serving_lfm3_admits_deployments_only_with_native_layout() -> Result<()> {
     use crate::placement::AttentionPlacement;
     use crate::plan::{
         deployment::{DeploymentOptions, DeploymentSpec},
@@ -205,7 +205,7 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
         ExpertPlacement, PlanOptions,
     };
 
-    assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+    assert_eq!(LFM3.runtime(), RuntimeStatus::Serving);
     assert_eq!(
         crate::placement::families::executor("lfm3"),
         Some(admission::EXECUTOR)
@@ -223,7 +223,7 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
         placement: ExpertPlacement::Local,
         ..Default::default()
     })?;
-    assert_eq!(inventory_only.runtime, Some(RuntimeStatus::Planned));
+    assert_eq!(inventory_only.runtime, Some(RuntimeStatus::Serving));
     assert!(!inventory_only.native_serving_admitted);
     assert!(!inventory_only.executable());
     assert!(!inventory_only.wip_launchable());
@@ -241,11 +241,11 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
             }),
             ..Default::default()
         })?;
-        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
         assert!(report.native_serving_admitted, "ranks={ranks}: {:?}", report.hints);
         assert!(report.fits && report.placement_supported, "ranks={ranks}: {:?}", report.hints);
-        assert!(!report.executable(), "Planned family must stay non-executable for release");
-        assert!(report.wip_launchable(), "Planned family with admitted layout must be WIP-launchable");
+        assert!(report.executable(), "ranks={ranks}: serving family with an admitted layout is executable");
+        assert!(report.wip_launchable());
         assert_eq!(report.attention_placement, AttentionPlacement::Heads);
 
         let deploy_opts = DeploymentOptions {
@@ -254,7 +254,7 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
             ..Default::default()
         };
         let deployment = DeploymentSpec::from_report(&report, &deploy_opts)?;
-        assert!(!deployment.executable);
+        assert!(deployment.executable);
         assert!(deployment.wip_launchable);
         assert_eq!(deployment.prefill_unit_rows, 4096);
         assert_eq!(deployment.prefill_waves, 1);
@@ -535,7 +535,7 @@ fn published_checkpoint_headers_roles_and_pages() -> Result<()> {
     assert_eq!(global_freq[31], 1.0 / 1_000_000f32.powf(62.0 / 128.0));
     assert!(global_freq[32..].iter().all(|&v| v == 0.0));
     assert!(cfg.rope_parameters.sliding_attention.frequencies(128)[63] > 0.0);
-    assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+    assert_eq!(LFM3.runtime(), RuntimeStatus::Serving);
 
     let model = LFM3.open(&checkpoint)?;
     for (stem, members) in plan::format::group_by_stem(&checkpoint.tensors) {

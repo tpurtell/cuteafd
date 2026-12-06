@@ -36,7 +36,7 @@ impl Family for Lfm3 {
                 .any(|a| a == "Lfm3ForCausalLM")
     }
     fn runtime(&self) -> RuntimeStatus {
-        RuntimeStatus::Planned
+        RuntimeStatus::Serving
     }
     fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
         // One resident unit per rank: one workspace and one packed table set,
