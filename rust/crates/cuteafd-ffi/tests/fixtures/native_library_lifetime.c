@@ -13,6 +13,39 @@
 #include "../../../../../native/shared/include/memory_failure.h"
 
 struct host_buffer { void *ptr; size_t bytes; uint64_t flags; };
+
+/* Fake device memory is host memory, and a dry run "uploads", zeroes and copies
+ * whole device footprints (tens of GiB per process). Writing a page only when
+ * its bytes change keeps a never-written page unbacked: reading one maps the
+ * kernel's shared zero page, so zeroes over zeroes and copies of zeroes cost no
+ * host RAM. Results are byte-identical to memset/memmove. */
+enum { FIXTURE_PAGE = 4096 };
+static const uint8_t fixture_zero_page[FIXTURE_PAGE];
+static size_t fixture_page_span(const void *at, size_t bytes) {
+    size_t room = FIXTURE_PAGE - (size_t)((uintptr_t)at % FIXTURE_PAGE);
+    return bytes < room ? bytes : room;
+}
+static void fixture_zero(void *dst, size_t bytes) {
+    for (uint8_t *at = dst; bytes;) {
+        size_t span = fixture_page_span(at, bytes);
+        if (memcmp(at, fixture_zero_page, span)) memset(at, 0, span);
+        at += span; bytes -= span;
+    }
+}
+static void fixture_copy(void *dst, const void *src, size_t bytes) {
+    uint8_t *to = dst;
+    const uint8_t *from = src;
+    if (to == from || !bytes) return;
+    if (to < from + bytes && from < to + bytes) { memmove(to, from, bytes); return; }
+    while (bytes) {
+        size_t span = fixture_page_span(to, bytes);
+        if (memcmp(to, from, span)) memcpy(to, from, span);
+        to += span; from += span; bytes -= span;
+    }
+}
+/* Device allocations from this size up are lazy anonymous mappings (zero-filled
+ * by the kernel, backed only once written); smaller ones stay on the heap. */
+enum { FIXTURE_LAZY_DEVICE_BYTES = 64 << 10 };
 static char *event_path;
 static int quiet_events;
 void fixture_quiet_events(int quiet) { quiet_events = quiet; }
@@ -534,13 +567,15 @@ static uint64_t device_flags = 1;
 void fixture_configure_device_flags(uint64_t flags) { device_flags = flags; }
 struct device_allocation {
     void *ptr;
-    int kind; /* 0: heap, 1: mapped extent, 2: reusable static storage */
+    size_t bytes;
+    int kind; /* 0: heap, 1: mapped extent, 2: reusable static storage, 3: lazy mapping */
     struct device_allocation *next;
 };
 static struct device_allocation *device_allocations;
 
 int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_t kind, const char *owner) {
     if (!valid_tag(kind, owner)) return 1;
+    int lazy = bytes >= FIXTURE_LAZY_DEVICE_BYTES;
     if (reuse_device_storage) {
         if (reused_device_live || bytes > sizeof(reused_device_storage)) return 1;
         out->ptr = reused_device_storage;
@@ -551,6 +586,11 @@ int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (out->ptr == MAP_FAILED) return 1;
         mapped_bytes += bytes;
+    } else if (lazy) {
+        /* Already zero (operand digests must not read unspecified padding). */
+        out->ptr = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (out->ptr == MAP_FAILED) return 1;
     } else {
         if (posix_memalign(&out->ptr, 256, bytes)) return 1;
         /* Operand digests must not read unspecified padding. */
@@ -558,15 +598,16 @@ int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_
     }
     out->bytes = bytes;
     out->device_id = current_device;
+    int backing = reuse_device_storage ? 2 : extent_only ? 1 : lazy ? 3 : 0;
     struct device_allocation *record = malloc(sizeof(*record));
     if (!record) {
-        if (reuse_device_storage) reused_device_live = 0;
-        else if (extent_only) { munmap(out->ptr, bytes); mapped_bytes -= bytes; }
+        if (backing == 2) reused_device_live = 0;
+        else if (backing == 1) { munmap(out->ptr, bytes); mapped_bytes -= bytes; }
+        else if (backing == 3) munmap(out->ptr, bytes);
         else free(out->ptr);
         return 1;
     }
-    *record = (struct device_allocation){out->ptr,
-        reuse_device_storage ? 2 : extent_only ? 1 : 0, device_allocations};
+    *record = (struct device_allocation){out->ptr, bytes, backing, device_allocations};
     device_allocations = record;
     out->flags = device_flags;
     memory_used[current_device] += bytes;
@@ -590,6 +631,8 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
         else if (record->kind == 1) {
             if (munmap(buffer->ptr, buffer->bytes)) return 1;
             mapped_bytes -= buffer->bytes;
+        } else if (record->kind == 3) {
+            if (munmap(record->ptr, record->bytes)) return 1;
         } else free(buffer->ptr);
         memory_used[buffer->device_id] -= buffer->bytes;
         *slot = record->next;
@@ -797,7 +840,7 @@ static void advance_queue(size_t until) {
         struct queued_op *op = &queued_ops[queued_done++];
         if (op->kind == 0) {
             for (size_t row = 0; row < op->rows; ++row)
-                memcpy((char *)op->dst + row * op->dst_pitch,
+                fixture_copy((char *)op->dst + row * op->dst_pitch,
                     (const char *)op->src + row * op->src_pitch, op->bytes);
         } else {
             const int32_t *ids = op->ptrs[1];
@@ -830,7 +873,7 @@ static size_t pending_count;
 static void finish_uploads(struct upload_event *upload) {
     for (size_t i = 0; i < upload->count; ++i) {
         struct upload *copy = &upload->copies[i];
-        memcpy(copy->dst, copy->src, copy->bytes);
+        fixture_copy(copy->dst, copy->src, copy->bytes);
     }
     free(upload->copies);
     upload->copies = NULL;
@@ -919,7 +962,7 @@ int cuteafd_cuda_stream_wait_event(void *stream, void *handle) {
 
 int cuteafd_cuda_zero_bytes_async(void *dst, size_t bytes, void *stream) {
     (void)stream;
-    if (!extent_only) memset(dst, 0, bytes);
+    if (!extent_only) fixture_zero(dst, bytes);
     return 0;
 }
 
@@ -938,7 +981,7 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
     }
     if (!immediate_copies) return cuteafd_copy_h2d_async(dst, src.ptr, bytes, stream);
     if (dst.device_id != current_device) return 1;
-    memcpy(dst.ptr, src.ptr, bytes);
+    fixture_copy(dst.ptr, src.ptr, bytes);
     event('C');
     return pack_status;
 }
@@ -949,7 +992,7 @@ int cuteafd_sm_copy_regions(void *const *destinations, const void *const *source
         !stream || count < 1 || count > 64) return 1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!destinations[i] || !sources[i]) return 1;
-        memcpy(destinations[i], sources[i], (size_t)bytes[i]);
+        fixture_copy(destinations[i], sources[i], (size_t)bytes[i]);
     }
     event('C');
     return pack_status;
@@ -984,7 +1027,7 @@ static int peer_model_drain(void *stream) {
                 if (!op->flag || !op->state || *op->flag <= *op->state) continue;
                 ++*op->state;
             } else {
-                if (op->bytes) memcpy(op->dst, op->src, op->bytes);
+                if (op->bytes) fixture_copy(op->dst, op->src, op->bytes);
                 if (op->kind == 1) {
                     if (!op->flag || !op->state) return 1;
                     *op->flag = ++*op->state;
@@ -1023,20 +1066,20 @@ static int peer_model_drain(void *stream) {
 
 int cuteafd_copy_d2h(void *dst, struct device_buffer src, size_t bytes, void *stream) {
     if (!stream || bytes > src.bytes) return 1;
-    memcpy(dst, src.ptr, bytes);
+    fixture_copy(dst, src.ptr, bytes);
     return 0;
 }
 
 int cuteafd_copy_d2h_quiescent(void *dst, struct device_buffer src, size_t bytes) {
     if (bytes > src.bytes) return 1;
-    memcpy(dst, src.ptr, bytes);
+    fixture_copy(dst, src.ptr, bytes);
     return 0;
 }
 
 int cuteafd_copy_d2h_async(void *dst, struct device_buffer src, size_t bytes, void *stream) {
     (void)stream;
     if (!immediate_copies || bytes > src.bytes || src.device_id != current_device) return 1;
-    memcpy(dst, src.ptr, bytes);
+    fixture_copy(dst, src.ptr, bytes);
     event('J');
     return 0;
 }
@@ -1050,7 +1093,7 @@ int cuteafd_copy_h2d_async(struct device_buffer dst, const void *source,
         .dst = dst.ptr, .src = source, .bytes = bytes, .rows = 1 });
     if (immediate_copies) {
         if (dst.device_id != current_device) return 1;
-        memcpy(dst.ptr, source, bytes);
+        fixture_copy(dst.ptr, source, bytes);
     } else {
         pthread_mutex_lock(&upload_mutex);
         if (pending_count == 65536) { pthread_mutex_unlock(&upload_mutex); return 1; }
@@ -1178,7 +1221,7 @@ int cuteafd_cuda_stream_synchronize(void *stream) {
     size_t retained = 0;
     for (size_t i = 0; i < pending_count; ++i) {
         struct upload *copy = &pending_uploads[i];
-        if (copy->stream == stream) memcpy(copy->dst, copy->src, copy->bytes);
+        if (copy->stream == stream) fixture_copy(copy->dst, copy->src, copy->bytes);
         else pending_uploads[retained++] = *copy;
     }
     pending_count = retained;
@@ -1207,23 +1250,23 @@ int cuteafd_copy_h2d(struct device_buffer dst, const void *source, size_t bytes)
     if (fail_h2d_after >= 0 && fail_h2d_after-- == 0) return 1;
     if (bytes > dst.bytes) return 1;
     if (extent_only) return 0;
-    memcpy(dst.ptr, source, bytes);
+    fixture_copy(dst.ptr, source, bytes);
     event('H');
     return 0;
 }
 
 int cuteafd_copy_d2d(struct device_buffer dst, struct device_buffer src, size_t bytes) {
     if (bytes > dst.bytes || bytes > src.bytes) return 1;
-    memcpy(dst.ptr, src.ptr, bytes); return 0;
+    fixture_copy(dst.ptr, src.ptr, bytes); return 0;
 }
-int cuteafd_cuda_zero_bytes(void *dst, size_t bytes) { if (!extent_only) memset(dst, 0, bytes); return 0; }
+int cuteafd_cuda_zero_bytes(void *dst, size_t bytes) { if (!extent_only) fixture_zero(dst, bytes); return 0; }
 int cuteafd_zero_pitched_async(void *dst, uint64_t bytes, uint64_t pitch,
     uint64_t width, uint64_t rows, void *stream) {
     (void)stream;
     if (!dst || !width || !rows || pitch < width || width > bytes ||
         rows - 1 > (bytes - width) / pitch) return 1;
     for (uint64_t row = 0; row < rows; ++row)
-        memset((uint8_t *)dst + row * pitch, 0, width);
+        fixture_zero((uint8_t *)dst + row * pitch, width);
     event('Z');
     return pack_status;
 }
@@ -1295,7 +1338,7 @@ int cuteafd_copy_d2d_2d_async(struct device_buffer dst, size_t dst_pitch,
         .dst = dst.ptr, .src = src.ptr, .bytes = width,
         .dst_pitch = dst_pitch, .src_pitch = src_pitch, .rows = rows });
     for (size_t r = 0; r < rows; ++r)
-        memcpy((char *)dst.ptr + r * dst_pitch,
+        fixture_copy((char *)dst.ptr + r * dst_pitch,
                (const char *)src.ptr + r * src_pitch, width);
     event('C');
     return pack_status;

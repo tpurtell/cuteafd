@@ -665,6 +665,87 @@ mod device_free_tests {
         Ok(())
     }
 
+    /// Host RAM backing the mappings that overlap `ranges` (smaps `Rss`, which never
+    /// counts the kernel's shared zero page that reads of untouched memory map).
+    fn backed_bytes(ranges: &[(usize, usize)]) -> Result<usize> {
+        let mut total = 0;
+        let mut overlaps = false;
+        for line in fs::read_to_string("/proc/self/smaps")?.lines() {
+            let head = line.split_whitespace().next().unwrap_or("");
+            let span = head.split_once('-').and_then(|(start, end)|
+                Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?)));
+            if let Some((start, end)) = span {
+                overlaps = ranges.iter().any(|&(at, bytes)| start < at + bytes && at < end);
+            } else if let (true, Some(kib)) = (overlaps, line.strip_prefix("Rss:")) {
+                total += kib.trim().trim_end_matches("kB").trim().parse::<usize>()? << 10;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Dry runs allocate, upload, copy and zero whole device footprints on this
+    /// fixture; one Ergo dry-run rank once held ~28 GiB, and four OOM-killed the
+    /// gate host. Fake device memory costs host RAM only where a test writes
+    /// non-zero bytes, and those bytes still round-trip exactly.
+    #[test]
+    fn untouched_fake_device_memory_costs_no_host_ram() -> Result<()> {
+        const BYTES: usize = 1 << 30;
+        const WRITTEN: usize = 1 << 20;
+        const SLACK: usize = 64 << 20;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 4 * BYTES)?;
+        fixture.immediate_copies(&library)?;
+        // Private DSO calls, not the process-global allocation ledger.
+        // SAFETY: exports of this fixture with their exact native signatures.
+        let (allocate, free, upload) = unsafe {
+            (*library.lib.get::<unsafe extern "C" fn(usize, *mut CuteafdDeviceBuffer, u32, *const c_char) -> i32>(b"cuteafd_alloc_device_buffer")?,
+             *library.lib.get::<unsafe extern "C" fn(*mut CuteafdDeviceBuffer) -> i32>(b"cuteafd_free_device_buffer")?,
+             *library.lib.get::<unsafe extern "C" fn(CuteafdDeviceBuffer, *const c_void, usize) -> i32>(b"cuteafd_copy_h2d")?)
+        };
+        let (mut a, mut b) = (CuteafdDeviceBuffer::default(), CuteafdDeviceBuffer::default());
+        for (buffer, owner) in [(&mut a, c"test/lazy-a"), (&mut b, c"test/lazy-b")] {
+            // SAFETY: writes one fresh fixture-owned allocation descriptor.
+            assert_eq!(unsafe { allocate(BYTES, buffer, crate::memory_ledger::MemoryKind::Workspace.as_raw(), owner.as_ptr()) }, 0);
+        }
+        let ranges = [(a.ptr as usize, BYTES), (b.ptr as usize, BYTES)];
+        let zeros = vec![0u8; BYTES];
+        // SAFETY: `zeros` holds BYTES readable bytes for this synchronous upload.
+        assert_eq!(unsafe { upload(a, zeros.as_ptr().cast(), BYTES) }, 0);
+        library.copy_d2d(b, a, BYTES)?;
+        library.cuda_zero_bytes(a, BYTES)?;
+        let mut read = vec![0u8; BYTES];
+        library.copy_d2h_quiescent(&mut read, b)?;
+        assert!(read.iter().all(|&byte| byte == 0));
+        let untouched = backed_bytes(&ranges)?;
+        assert!(untouched < SLACK, "2 GiB of zeroed fake device memory holds {untouched} bytes of host RAM");
+
+        let offset = BYTES / 2 + 123;
+        let pattern = (0..WRITTEN).map(|index| (index * 7 + 1) as u8).collect::<Vec<_>>();
+        let view = |buffer: CuteafdDeviceBuffer| CuteafdDeviceBuffer {
+            // SAFETY: offset + WRITTEN stays inside the BYTES-long allocation.
+            ptr: unsafe { buffer.ptr.cast::<u8>().add(offset).cast() }, bytes: WRITTEN, ..buffer };
+        // SAFETY: `pattern` holds WRITTEN readable bytes.
+        assert_eq!(unsafe { upload(view(a), pattern.as_ptr().cast(), WRITTEN) }, 0);
+        library.copy_d2d(view(b), view(a), WRITTEN)?;
+        let mut back = vec![0u8; WRITTEN];
+        library.copy_d2h_quiescent(&mut back, view(b))?;
+        assert_eq!(back, pattern);
+        library.copy_d2h_quiescent(&mut back, CuteafdDeviceBuffer { bytes: WRITTEN, ..b })?;
+        assert!(back.iter().all(|&byte| byte == 0), "bytes outside the written range stay zero");
+        let written = backed_bytes(&ranges)?;
+        assert!(written >= untouched + 2 * WRITTEN && written < SLACK + 4 * WRITTEN,
+            "written fake device memory holds {written} bytes of host RAM (untouched {untouched})");
+        library.cuda_zero_bytes(view(b), WRITTEN)?;
+        library.copy_d2h_quiescent(&mut back, view(b))?;
+        assert!(back.iter().all(|&byte| byte == 0), "zeroing a written range clears it");
+        for buffer in [&mut a, &mut b] {
+            // SAFETY: frees each exact still-live fixture allocation on its device.
+            assert_eq!(unsafe { free(buffer) }, 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn physical_query_restores_device_and_outlives_library() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;

@@ -27,6 +27,16 @@ const BUDGET: usize = 123_341_463_552;
 const RTX_BYTES: usize = 96 << 30;
 /// Fixture RoCE device every loopback control connection selects.
 const RDMA_DEVICE: &str = "fixture_rdma0";
+/// Peak resident set of each rank and of the coordinator. Fake device memory is
+/// unbacked until written: ranks once held ~28 GiB each and OOM-killed the gate host.
+const PEAK_RSS_BYTES: usize = 3 << 30;
+
+/// A live process's peak resident set (`VmHWM`), in bytes.
+fn peak_rss(pid: &str) -> Result<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let kib = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).context("VmHWM")?;
+    Ok(kib.trim().trim_end_matches("kB").trim().parse::<usize>()? << 10)
+}
 
 /// The routed-expert package a dry-run's workers and coordinator load.
 #[derive(Clone, Copy, Debug)]
@@ -321,12 +331,17 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         crate::shared::inventory::preload_native_modules(&library)?;
         let link = super::link_spark(&library, prepared, &peers).context("Spark link bootstrap")?;
         drop(link);
+        let peak = peak_rss("self")?;
+        ensure!(peak <= PEAK_RSS_BYTES, "coordinator peak RSS {peak} bytes exceeds {PEAK_RSS_BYTES}");
         Ok(())
     })();
     // Bootstrapped workers wait for waves this dry-run never dispatches.
     let mut logs = String::new();
     let mut accepted = 0;
+    let mut peaks = Vec::new();
     for (rank, mut child) in children.drain(..).enumerate() {
+        // Read before the kill: a reaped rank has no status left.
+        peaks.push(peak_rss(&child.id().to_string()).map_err(|error| format!("rank {rank}: {error:#}")));
         let _ = child.kill();
         let output = child.wait_with_output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -338,6 +353,9 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
     }
     admitted.and_then(|()| {
         ensure!(accepted == WORLD, "{accepted}/{WORLD} workers logged a ready worker and an accepted session");
+        let peaks = peaks.into_iter().map(|peak| peak.map_err(anyhow::Error::msg)).collect::<Result<Vec<_>>>()?;
+        println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: rank peak RSS {peaks:?} bytes");
+        ensure!(peaks.iter().all(|&peak| peak <= PEAK_RSS_BYTES), "rank peak RSS {peaks:?} exceeds {PEAK_RSS_BYTES} bytes");
         println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: {accepted}/{WORLD} worker sessions bootstrapped");
         Ok(())
     }).with_context(|| format!("Ergo Spark dry-run ({package:?}) with {onboard} onboarded layers; worker logs:\n{logs}"))
