@@ -140,3 +140,22 @@ def test_hy4_program_loaders_require_router_logits_abi(family, hidden, experts):
     src = (ROOT / f"rust/crates/cuteafd-daemon/src/families/{family}/programs.rs").read_text()
     assert 'load("router", &["x", "w", "logits"])?' in src
     assert f"validate_router_spec(proj_router.spec(), {hidden}, {experts})?" in src
+
+
+@pytest.mark.parametrize("family,tp", [("hy4", 1), ("hy42", 2), ("hy4f", 1), ("hy4f2", 2)])
+def test_live_registry_keeps_projection_shape_dtype_and_exact_tail(hy4_exporter, monkeypatch, family, tp):
+    monkeypatch.syspath_prepend(str(EXPORTER.parent))
+    namespace = "hy4f" if family.startswith("hy4f") else "hy4"
+    registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
+    builders = hy4_exporter.builders if family.startswith("hy4f") else hy4_exporter.hy4_builders
+    projections = builders(tp, "projections")
+    entries = [(family, name, name, {"max_rows": 64}, build) for name, build in projections.items()]
+    entries.append((family, "draft_proj_gate_up", "projection", {}, None))
+    ctx = types.SimpleNamespace(geometries=(family,))
+    registry.append_live_work(entries, ctx)
+    live = {name: (params, build) for _, name, _, params, build in entries if name.endswith("_live")}
+    assert set(live) == {name + "_live" for name in projections if name != "router"}
+    for name, (params, build) in live.items():
+        exact_op, exact_compiler, args, kwargs = projections[name.removesuffix("_live")]()
+        assert build() == (exact_op, exact_compiler, args, dict(kwargs, live_rows=True))
+        assert params == {"max_rows": 64, "live_rows": True}
