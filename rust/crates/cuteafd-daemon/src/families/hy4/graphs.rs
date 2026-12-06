@@ -29,11 +29,11 @@ pub(crate) enum Section {
     /// + optional full-indexer `index_post` & `index_topk_decode` + `mla_dsa_decode` + sink/UV + o_proj
     /// + post-attn iHC + router.
     DsaSpark,
-    /// TP1 local DSA post-indexer: `mla_dsa_decode` + sink/UV + o_proj + post-attn + Dense/MoE+EXL3+post-FFN.
+    /// TP1 local DSA post-indexer: `mla_dsa_decode` + sink/UV + o_proj + post-attn + Dense/MoE frontend.
     DsaLocalPost,
     /// DSA attention output only (TP2 before peer reduce).
     DsaAttnOut,
-    /// Post-attn iHC + Dense/MoE frontend (TP2 local/dense; includes TP2 local EXL3 when onboarded).
+    /// Post-attn iHC + Dense/MoE frontend (TP2 local/dense; the local experts follow eagerly).
     FfnFrontend,
     /// Spark-routed post-attention + router on rank 0, or post-attention + shared FFN on rank 1 (TP2).
     SparkRouter,
