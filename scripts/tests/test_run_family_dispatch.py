@@ -9305,6 +9305,34 @@ def test_v4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, gr
     ("on", None, None),
     ("on", "auto", None),
     ("on", "off", None),
+    ("on", "on", None),
+    ("off", "auto", None),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_step5_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    from test_serve_launch_new_families import STEP5
+    keys = f"DECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(tmp_path, STEP5, "test/step5-buckets", keys)
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert "serve-step5 --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-step5 --snapshot" in line)
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == buckets
+
+
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
     ("off", "auto", None),
     ("off", "off", None),
     ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for mimo_v2"),

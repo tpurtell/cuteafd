@@ -257,8 +257,10 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
     /// Run the real joins, but never publish a scratch proposal or prefix mark.
     pub(super) fn warm_decode_graphs(&self,
         layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<()> {
-        let selected = cuteafd_loader::serving_capacity::step5_graphs::selected_rows(
-            layout, self.prefill.0.min(self.rows).min(self.context))?;
+        // Bucketed sections warm each rung once, at the rung width.
+        let selected = super::live_rows::startup_rows(self.execution.graph_buckets(),
+            &cuteafd_loader::serving_capacity::step5_graphs::selected_rows(
+                layout, self.prefill.0.min(self.rows).min(self.context))?);
         if selected.is_empty() { return Ok(()); }
         // Every Step-5 section is rank-local: `GRAPH_PREWARM=off` leaves them to
         // first-use capture (#2303).

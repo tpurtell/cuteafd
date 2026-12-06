@@ -12,43 +12,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
 
-def builders(heads, group, summary_capacity=131072, max_staged_regions=513):
-    """Shared compiler definitions for diagnostics and the generic native table."""
+def builders(heads, group, summary_capacity=131072, max_staged_regions=513, *, live=False):
+    """Shared compiler definitions for diagnostics and the generic native table.
+
+    ``live`` builds each program's zero-waste ``*_live`` twin instead (the same
+    compiler and arguments plus ``live_rows=True``, #319). Load-time rope tables
+    have no live route and are omitted; the exact programs are unchanged.
+    """
     if heads not in (32, 64) or min(summary_capacity, max_staged_regions) <= 0:
         raise ValueError("Step-5 requires heads32/64 and positive summary capacities")
     groups = heads // 16
+    kw = {"live_rows": True} if live else {}
     if group in ("attention", "region-scores"):
         from b12x.integration.cuteafd import region_attention as a
         if group == "region-scores":
             return {"region_scores": lambda: a.compile_region_scores_aot(
-                groups=groups, capacity=summary_capacity)}
+                groups=groups, capacity=summary_capacity, **kw)}
         result = {
-            "region_compress": a.compile_region_compress_aot,
-            "region_scores": lambda: a.compile_region_scores_aot(groups=groups, capacity=summary_capacity),
+            "region_compress": lambda: a.compile_region_compress_aot(**kw),
+            "region_scores": lambda: a.compile_region_scores_aot(groups=groups, capacity=summary_capacity, **kw),
         }
         for kv_format in ("bf16", "fp8"):
             suffix = "_fp8" if kv_format == "fp8" else ""
             result[f"swa_attention{suffix}"] = lambda kv_format=kv_format: a.compile_selected_gqa_aot(
                 query_heads=heads, kv_heads=groups, selection_width=512, selection_groups=1,
-                kv_format=kv_format)
+                kv_format=kv_format, **kw)
             result[f"csa_attention{suffix}"] = lambda kv_format=kv_format: a.compile_selected_gqa_aot(
-                query_heads=heads, kv_heads=groups, kv_format=kv_format)
+                query_heads=heads, kv_heads=groups, kv_format=kv_format, **kw)
         return result
     if group == "metadata":
         from b12x.integration.cuteafd import cache_transactions as c, region_selection as s
         return {
-            "sliding_positions": s.compile_sliding_positions_aot,
-            "region_selection": lambda: s.compile_region_selection_aot(groups=groups, capacity=summary_capacity),
-            "sliding_commit": lambda: c.compile_sliding_commit_aot(kv_heads=groups),
+            "sliding_positions": lambda: s.compile_sliding_positions_aot(**kw),
+            "region_selection": lambda: s.compile_region_selection_aot(groups=groups, capacity=summary_capacity, **kw),
+            "sliding_commit": lambda: c.compile_sliding_commit_aot(kv_heads=groups, **kw),
             "region_commit": lambda: c.compile_region_commit_aot(
-                max_staged_regions=max_staged_regions, capacity=summary_capacity),
+                max_staged_regions=max_staged_regions, capacity=summary_capacity, **kw),
         }
     if group == "native":
         # Native K6/K4 gate and up are separate projections; this group is last,
         # so every earlier program keeps its table index and object.
         from b12x.integration.cuteafd import pointwise as p
         return {f"post_silu_split_w{width}_c{int(limit)}": (
-                    lambda width=width, limit=limit: p.compile_post_silu_split_aot(width=width, limit=limit))
+                    lambda width=width, limit=limit: p.compile_post_silu_split_aot(width=width, limit=limit, **kw))
                 for width in (1536, 13824) for limit in (7.0, 10.0)}
     if group not in ("pointwise", "projections"):
         raise ValueError(f"unknown Step-5 export group: {group}")
@@ -71,29 +77,29 @@ def builders(heads, group, summary_capacity=131072, max_staged_regions=513):
             "mtp_eh": (8192, 4096, torch.bfloat16),
         }
         return {name: (lambda width=width, outputs=outputs, dtype=dtype:
-                p.compile_bf16_projection_aot(width=width, outputs=outputs, output_dtype=dtype))
+                p.compile_bf16_projection_aot(width=width, outputs=outputs, output_dtype=dtype, **kw))
                 for name, (width, outputs, dtype) in shapes.items()}
     from types import SimpleNamespace
     from b12x.integration.cuteafd.dsv4_ffn import compile_dsv4_expert_input_quant_aot
     result = {
-        "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=4096)),
-        "pack_fp8_kv_plane": lambda: p.compile_pack_fp8_kv_plane_aot(kv_heads=groups, head_dim=192),
-        "residual_bf16": lambda: p.compile_residual_add_aot(width=4096),
-        "residual_f32": lambda: p.compile_residual_add_aot(width=4096, delta_dtype=torch.float32),
-        "hidden_norm": lambda: p.compile_affine_norm_aot(width=4096, zero_centered=True, eps=None),
+        "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=4096), **kw),
+        "pack_fp8_kv_plane": lambda: p.compile_pack_fp8_kv_plane_aot(kv_heads=groups, head_dim=192, **kw),
+        "residual_bf16": lambda: p.compile_residual_add_aot(width=4096, **kw),
+        "residual_f32": lambda: p.compile_residual_add_aot(width=4096, delta_dtype=torch.float32, **kw),
+        "hidden_norm": lambda: p.compile_affine_norm_aot(width=4096, zero_centered=True, eps=None, **kw),
         "final_norm": lambda: p.compile_affine_norm_aot(width=4096, zero_centered=True,
-            eps=None, input_dtype=torch.bfloat16),
+            eps=None, input_dtype=torch.bfloat16, **kw),
         "index_q_norm": lambda: p.compile_affine_norm_aot(width=256, heads=groups * 4,
             eps=None, zero_centered=True, rotary=32,
-            input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16),
+            input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, **kw),
         "index_k_norm": lambda: p.compile_affine_norm_aot(width=256, eps=None,
             subtract_mean=True, bias=True, rotary=32,
-            input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16),
-        "index_weight": lambda: p.compile_bf16_scaled_projection_aot(width=4096, outputs=groups * 4, prescale=0.5),
-        "head_gate": lambda: p.compile_head_gate_aot(heads=heads, dim=192),
-        "route_weights": lambda: p.compile_route_weights_aot(experts=352, topk=8),
+            input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, **kw),
+        "index_weight": lambda: p.compile_bf16_scaled_projection_aot(width=4096, outputs=groups * 4, prescale=0.5, **kw),
+        "head_gate": lambda: p.compile_head_gate_aot(heads=heads, dim=192, **kw),
+        "route_weights": lambda: p.compile_route_weights_aot(experts=352, topk=8, **kw),
     }
-    for span in (32, 64, 192):
+    for span in (32, 64, 192) if not live else ():
         for scaling in (False, True):
             def table(span=span, scaling=scaling):
                 from b12x.integration.cuteafd.rope import compile_rope_tables_aot
@@ -102,29 +108,33 @@ def builders(heads, group, summary_capacity=131072, max_staged_regions=513):
     for kind, rotary in (("swa", 192), ("csa", 64)):
         for name, count in (("q", heads), ("k", groups)):
             result[f"{kind}_{name}_norm_rope"] = lambda count=count, rotary=rotary: p.compile_affine_norm_aot(
-                width=192, heads=count, rotary=rotary, zero_centered=True, eps=None, input_dtype=torch.bfloat16)
+                width=192, heads=count, rotary=rotary, zero_centered=True, eps=None, input_dtype=torch.bfloat16,
+                **kw)
     for width in (1536, 13824):
         for limit in (7.0, 10.0):
             result[f"post_silu_w{width}_c{int(limit)}"] = lambda width=width, limit=limit: p.compile_post_silu_aot(
-                width=width, limit=limit)
+                width=width, limit=limit, **kw)
     return result
 
 
-def k3_kv_programs(heads, max_rows):
-    """Additional K3 selected GQA readers and independently packed K/V planes."""
+def k3_kv_programs(heads, max_rows, *, live=False):
+    """Additional K3 selected GQA readers and independently packed K/V planes.
+
+    ``live`` returns the readers' ``*_live`` twins (the packers run in eager staging)."""
     from functools import partial
     from b12x.integration.cuteafd import region_attention as a, pointwise as p
     groups = heads // 16
     out = []
-    for code in ("i8", "i4"):
+    for code in ("i8", "i4") if not live else ():
         name = f"pack_int_kv_plane_{code}"
         out.append((name, name, {"max_rows": max_rows, "kv_format": code},
                     partial(p.compile_pack_int_kv_plane_aot, kv_heads=groups, head_dim=192, kv_format=code)))
     for kind, choices in (("swa", ("i8",)), ("csa", ("i8", "i8:i4", "i4"))):
         for kv in choices:
-            name = f"{kind}_attention_kv_{kv.replace(':','_')}"
+            name = f"{kind}_attention_kv_{kv.replace(':','_')}" + ("_live" if live else "")
             kwargs = {"selection_width": 512, "selection_groups": 1} if kind == "swa" else {}
-            out.append((name, name, {"max_rows": max_rows, "kv_format": kv},
+            kwargs.update({"live_rows": True} if live else {})
+            out.append((name, name, {"max_rows": max_rows, "kv_format": kv, **({"live_rows": True} if live else {})},
                         partial(a.compile_selected_gqa_aot, query_heads=heads, kv_heads=groups, kv_format=kv, **kwargs)))
     return out
 

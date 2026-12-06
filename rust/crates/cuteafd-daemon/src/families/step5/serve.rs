@@ -72,6 +72,12 @@ pub(crate) struct ServeArgs {
     /// Replay bounded persistent decode/verify sections (prefill remains eager).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` section graphs (`auto`, `on`, `off`): `on`
+    /// keys sections on the shared rung ladder and fails closed when a
+    /// `*_live` program, symbol or aligned route is missing; `auto` stays
+    /// exact-row until Step-5 qualifies.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
@@ -589,7 +595,7 @@ fn with_backend<T>(args: &ServeArgs,
     library.cuda_set_device(args.device)?;
     let mut execution = Execution::bind_native(&checkpoint, ownership, native, caches_ref, stages_ref, inputs.rows,
         transport, 92, 1)?;
-    execution.configure_graphs(args.decode_graphs, graph_layout)?;
+    execution.configure_graphs(args.decode_graphs, args.decode_graph_buckets, graph_layout)?;
     let backend = Step5Backend::new(&execution, caches.iter().collect(), &embedding, &target_input)?
         .with_served_context(usize::try_from(admission.solved.served_context())?)?
         .with_admitted_host(admission.host_cache_bytes, admission.host_geometry)
@@ -761,6 +767,22 @@ mod tests {
         let crate::cli::Commands::ServeStep5(args) = cli.command else { panic!("Step-5 dispatch") };
         assert!(args.peers.is_empty());
         args.validate().unwrap();
+    }
+
+    #[test]
+    fn decode_graph_buckets_default_auto_and_parse_every_mode() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert_eq!(args().decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (value, mode) in [("auto", DecodeGraphBuckets::Auto), ("on", DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off)] {
+            let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-step5", "--snapshot", "/m",
+                "--native-lib", "/lib.so", "--decode-graph-buckets", value]).unwrap();
+            let crate::cli::Commands::ServeStep5(args) = cli.command else { panic!("Step-5 dispatch") };
+            assert_eq!(args.decode_graph_buckets, mode);
+        }
+        // Startup resolves the mode through the shared switch; `on` reaches it.
+        let serve = include_str!("serve.rs");
+        assert!(serve.contains("execution.configure_graphs(args.decode_graphs, args.decode_graph_buckets, graph_layout)?;"));
     }
 
     #[test]

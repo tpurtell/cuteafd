@@ -11,8 +11,9 @@ use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
+use super::live_rows::LiveProgram;
 use cuteafd_ffi::{
-    programs::{Program, Programs, Scalar},
+    programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
 use cuteafd_loader::plan::{
@@ -155,7 +156,7 @@ struct SwaWeights<'a> {
     layer: usize,
     extent: usize,
     weights: Vec<Option<Allocation<'a>>>,
-    programs: Vec<Program<'a>>,
+    programs: Vec<LiveProgram<'a>>,
     epsilon: f32,
     heads: usize,
     /// EXL3 q, k, v, o (replacing operand slots 1, 2, 3, 7, which then hold
@@ -459,7 +460,7 @@ impl<'a> SwaLayer<'a> {
             .iter()
             .map(|(full, pointers, _)| {
                 let name = if *full == "step5_attn_out" { output.to_owned() } else { name(full) };
-                device.run(|| programs.program(&name, pointers))
+                device.run(|| LiveProgram::load(programs, &name, pointers))
             })
             .collect::<Result<Vec<_>>>()?;
         let rope = match rope {
@@ -826,6 +827,19 @@ impl<'a> SwaLayer<'a> {
         })
     }
 
+    /// Twins the bucketed projection and attention sections up to `rows` lack
+    /// (with an embedded dense FFN), and their route edges.
+    pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
+        let weights = &self.immutable;
+        super::live_rows::audit(&weights.programs, rows, missing, edges);
+        if let Some(native) = &weights.native { missing.extend(native.missing_live(rows)); }
+        if let Some(output) = &weights.native_output {
+            missing.extend(output.missing_live());
+            edges.extend(output.decode_route_thresholds(rows));
+        }
+        if let Some(ffn) = &self.ffn { ffn.live_audit(rows, missing, edges); }
+    }
+
     pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
         self.immutable.native.as_ref().map_or_else(|| Ok(Vec::new()), |native| native.decode_route_thresholds(max_rows))
     }
@@ -841,20 +855,20 @@ impl<'a> SwaLayer<'a> {
         step.project(rank, self.immutable.layer, self, |layer, input| {
             layer.check_input(&input)?;
             graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection, prev_finish },
-                input.stream, || {
-                    pre_project(input.rows, input.stream)?;
-                    layer.project_on(input.rows, input.positions, input.stream)
+                input.stream, |rows| {
+                    pre_project(rows, input.stream)?;
+                    layer.project_on(rows, input.positions, input.stream)
                 })
         })?;
         step.stage(rank, self.immutable.layer, &self.planes[KPAGES], &self.planes[VPAGES], None)?;
         let batched = step.attend_batched(rank, self.immutable.layer, self, |layer, read| {
-            let rows = read.inputs.rows;
             let stream = read.inputs.stream;
-            graphs.run(Key { layer: self.immutable.layer, rows, section: Section::Attention, prev_finish: false }, stream, || {
-                layer.read_attention_on(read.clone())?;
-                layer.finish_on(rows, stream)?;
-                post_attention(rows, stream)
-            })
+            graphs.run(Key { layer: self.immutable.layer, rows: read.inputs.rows, section: Section::Attention, prev_finish: false },
+                stream, |rows| {
+                    layer.read_attention_on(read.at_rows(rows))?;
+                    layer.finish_on(rows, stream)?;
+                    post_attention(rows, stream)
+                })
         })?;
         ensure!(batched, "Step-5 SWA graph path requires a whole decode wave");
         Ok(batched)
