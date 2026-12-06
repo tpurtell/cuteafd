@@ -849,9 +849,129 @@ def test_verify_reconcile_records_passing_qualification_and_fails_closed(tmp_pat
             **passing_report, "passed": "true"}}}, "schema invalid"),
         ("bad_schema_bound", {"memory_reconciliation": {"qualification": {
             **passing_report, "spark_bound_bytes": 0}}}, "schema invalid"),
+        ("missing_first_request", {"memory_reconciliation": {"qualification": {
+            **passing_report, "require_first_request": False}}}, "did not cover first_request"),
+        ("empty_first_request_deltas", {"memory_reconciliation": {"qualification": {
+            **passing_report, "rtx_first_request_deltas": []}}}, "missing rtx_first_request_deltas"),
     ]:
         with pytest.raises(ValueError, match=pattern):
             run_capture(name, bad_stats)
         assert (tmp_path / name / "out" / "reconciliation.json").exists()
         assert not (tmp_path / name / "out" / "capture.json").exists()
+
+    # Direct `check_qualification_report` fails closed on `require_first_request=False` or empty
+    # `rtx_first_request_deltas` by default, while permitting an explicit ready-only opt-out.
+    ready_only_report = {**passing_report, "require_first_request": False, "rtx_first_request_deltas": []}
+    with pytest.raises(ValueError, match="did not cover first_request"):
+        module.check_qualification_report(ready_only_report)
+    with pytest.raises(ValueError, match="missing rtx_first_request_deltas"):
+        module.check_qualification_report({**passing_report, "rtx_first_request_deltas": []})
+    assert module.check_qualification_report(ready_only_report, require_first_request=False) == ready_only_report
+
+
+def test_compare_cli_accepts_require_reconcile(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["media-paired-probe.py", "compare", "--windows", "w",
+        "--native", "n", "--golden", "g", "--golden-seal", "s", "--out", "o", "--require-reconcile"])
+    seen = []
+    monkeypatch.setattr(module, "compare", lambda a: (seen.append(a), True)[1])
+    module.main()
+    assert seen[0].require_reconcile is True
+
+
+def test_compare_and_compare_towers_enforce_require_reconcile_and_first_request(tmp_path, monkeypatch):
+    from fidelity_windows import canonical
+    from types import SimpleNamespace
+    from safetensors.numpy import save_file
+
+    passing_report = {
+        "passed": True,
+        "violations": [],
+        "spark_bound_bytes": 52_428_800,
+        "require_first_request": True,
+        "rtx_ready_deltas": [["rtx0", 0]],
+        "rtx_first_request_deltas": [["rtx0", 0]],
+        "spark_ranks": [],
+    }
+
+    # 1. Golden-backed `compare` with `--require-reconcile`.
+    golden_root = tmp_path / "golden_mode"
+    golden_root.mkdir()
+    args, _ = compare_case(golden_root, monkeypatch, "mimo_v2")
+    args.require_reconcile = True
+    with pytest.raises(ValueError, match="native capture missing required memory_reconciliation_qualification"):
+        module.compare(args)
+    for root in (args.native, args.reference):
+        path = root / "capture.json"
+        doc = json.loads(path.read_text())
+        doc["memory_reconciliation_qualification"] = passing_report
+        path.write_bytes(canonical(doc))
+    assert module.compare(args)
+
+    # Re-validation rejects `require_first_request: False` and empty `rtx_first_request_deltas`
+    # even when `require_reconcile=False`.
+    args.require_reconcile = False
+    for bad_fields, pattern in [
+        ({"require_first_request": False}, "did not cover first_request"),
+        ({"rtx_first_request_deltas": []}, "missing rtx_first_request_deltas"),
+    ]:
+        path = args.native / "capture.json"
+        doc = json.loads(path.read_text())
+        doc["memory_reconciliation_qualification"] = {**passing_report, **bad_fields}
+        path.write_bytes(canonical(doc))
+        args.out = tmp_path / "golden_mode" / f"bad-{next(iter(bad_fields))}.json"
+        with pytest.raises(ValueError, match=pattern):
+            module.compare(args)
+
+    # 2. `--tower-only` (`compare_towers`) with `--require-reconcile`.
+    tower_root = tmp_path / "tower_mode"
+    tower_root.mkdir()
+    span = {"start": 0, "len": 1, "kind": "audio", "key": "a" * 64,
+            "samples": 1, "pcm_sha256": "b" * 64,
+            "fixture": {"path": "clip.wav", "sha256": "c" * 64}}
+    window = {"id": "clip0", "tokens": [9, 2], "roles": ["ctx", "gen"], "score_from": 1, "media": [span]}
+    panel = {"family": "muse_spark", "checkpoint": "model", "set_sha256": "d" * 64, "windows": [window]}
+    monkeypatch.setattr(module, "load_panel", lambda a: panel)
+    features = tower_root / "features"
+    features.mkdir()
+    payload = features / (span["key"] + ".bf16")
+    payload.write_bytes(b"bf16")
+    metadata = {"sha256": module.file_hash(payload), "fixture_sha256": span["fixture"]["sha256"],
+                "samples": 1, "pcm_sha256": span["pcm_sha256"]}
+    (features / (span["key"] + ".json")).write_text(json.dumps(metadata))
+    fields = ("start", "len", "key", "samples", "pcm_sha256")
+    for mode in ("native", "reference"):
+        root = tower_root / mode
+        dump = root / "clip0"
+        dump.mkdir(parents=True)
+        row_path = dump / "1.safetensors"
+        save_file({"log_probs": np.array([0., -1.], dtype=np.float32)}, str(row_path))
+        manifest = dump / "manifest.jsonl"
+        manifest.write_text(json.dumps({"file": row_path.name, "tensor": "log_probs", "dtype": "F32",
+                                        "byte_order": "little", "vocab_size": 2, "position": 1}) + "\n")
+        server = {"model": "model", "family": "muse_spark", "build": {"commit": "same", "image": mode}}
+        response = {"server": server, "probe": {"engine": "muse", "cold": True, "no_speculation": True,
+            "cached_tokens": 0, "score_path": "decode", "prompt_ids": window["tokens"],
+            "audio": [{k: span[k] for k in fields}], "scored": 1,
+            "rows": [{"position": 1, "finite": True}]}}
+        if mode == "reference":
+            response["probe"]["provenance"] = reference_provenance(metadata, "muse_spark")
+        resp_path = root / "clip0.json"
+        resp_path.write_text(json.dumps(response))
+        entry = {"id": "clip0", "path": str(dump), "response_sha256": module.file_hash(resp_path),
+                 "manifest_sha256": module.file_hash(manifest),
+                 "files": [{"position": 1, "sha256": module.file_hash(row_path)}]}
+        (root / "capture.json").write_text(json.dumps({"schema": "cuteafd.media.paired.capture/1",
+            "mode": mode, "checkpoint": "model", "set_sha256": panel["set_sha256"], "quick": False,
+            "server": server, "windows": [entry]}))
+    tower_args = SimpleNamespace(tower_only=True, native=tower_root / "native", reference=tower_root / "reference",
+        golden=None, golden_seal=None, features=features, expert_bpw=4, out=tower_root / "result.json",
+        require_reconcile=True)
+    with pytest.raises(ValueError, match="native capture missing required memory_reconciliation_qualification"):
+        module.compare(tower_args)
+    for mode in ("native", "reference"):
+        path = tower_root / mode / "capture.json"
+        doc = json.loads(path.read_text())
+        doc["memory_reconciliation_qualification"] = passing_report
+        path.write_text(json.dumps(doc))
+    assert module.compare(tower_args)
 

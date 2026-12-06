@@ -121,6 +121,8 @@ fn spark_row(id: &str, stage: &str, worker: Option<&Value>,
             .and_then(|(total, free)| total.checked_sub(free)))).flatten();
     let raw = (stage == "ready").then(|| worker.and_then(|value|
         value["physical_sample"]["cuda_used_bytes"].as_u64())).flatten();
+    let worker_session_id = (stage == "ready").then(|| worker.and_then(|value|
+        value["physical_sample"]["worker_session_id"].as_u64())).flatten();
     let reason = if stage != "ready" { Some("post-request Spark control-plane telemetry unavailable; see #1631; worker logs its own samples") }
         else if baseline.is_none() { Some("worker omitted pre-weight allocatable baseline; no absolute-occupancy fallback") }
         else if ready_free.is_none() { Some("worker omitted allocatable admission sample") } else { None };
@@ -142,6 +144,7 @@ fn spark_row(id: &str, stage: &str, worker: Option<&Value>,
     record["baseline_allocatable_free_bytes"] = json!(baseline);
     record["admitted_future_ring_bytes"] = json!(future_rings);
     record["raw_used_bytes"] = json!(raw);
+    record["worker_session_id"] = json!(worker_session_id);
     record["raw_measurement_method"] = "global GB10 CUDA occupancy including page cache; diagnostic only, never a drift-flag input; see #1568".into();
     record["drift_measurement_basis"] = "launch-relative allocatable consumption is diagnostic, not drift-flagged until #1568 resolves ownership and system-witness residuals".into();
     record["drift_flag_eligible"] = false.into();
@@ -206,7 +209,26 @@ pub(crate) fn capture(stage: &str) {
 }
 
 /// Derive a [`QualificationExpectation`] from published `memory_reconciliation_provenance`
-/// metadata (`devices`, `spark_world`, `spark_preweight`, `serving_encoder`).
+/// metadata (`devices`, `spark_world`, `bound_spark_sessions`, `spark_preweight`,
+/// `serving_encoder`) without comparing any provenance field against itself.
+///
+/// Live cross-source checks enforced by `capture()` -> `record_stage` -> `qualify_snapshot`:
+/// - `bound_spark_sessions` (published independently from `SparkPreweight::sessions()`, the
+///   exact vector bound onto `WorkerSelection`) is cross-checked against BOTH every
+///   `spark_preweight[r].session_id` witness AND every live Spark worker's ready-stage
+///   `row["worker_session_id"]` (from `ModelAdmissionResponse.runtime.detail.memory_reconciliation`),
+///   catching stale witness sets or a worker restart between pre-weight probe and `ready`.
+/// - `media_spark_ranks` is derived from `spark_preweight` entries whose
+///   `phase == "post_media_preweight"`, so `validate_serving_encoder` independently cross-checks
+///   `serving_encoder.spark_ranks` (from `EncoderPlacement`) against the ranks that actually
+///   produced `post_media_preweight` witnesses.
+/// - Live `spark_row` worker baselines, owner ledgers, and retained occupancy are cross-checked
+///   against the `spark_preweight` witness Interval 1 / Interval 2 contracts.
+///
+/// External ground-truth expectations (`rtx_ranks`, `spark_ranks`, `media_spark_ranks`,
+/// `expected_spark_sessions`, explicit `spark_interval_bound_bytes`, and
+/// `enforce_spark_delta_vs_measured`) can additionally be supplied directly to
+/// [`qualify_snapshot`] via a hand-constructed [`QualificationExpectation`] in tests or gates.
 ///
 /// Legacy Spark families that do not publish `spark_preweight` yet return `None` when
 /// `spark_world > 0` so unrelated families do not emit false warnings; any family that
@@ -230,27 +252,25 @@ pub(crate) fn expectation_from_provenance(
     if spark_ranks > 0 && spark_preweight.is_none() {
         return None;
     }
-    let media_spark_ranks = provenance
-        .get("serving_encoder")
-        .filter(|v| !v.is_null())
-        .and_then(|enc| enc.get("spark_ranks"))
-        .and_then(Value::as_array)
-        .map(|ranks| {
-            ranks
+    // Derive media ranks from `spark_preweight` post-media witnesses so `validate_serving_encoder`
+    // independently cross-checks `serving_encoder.spark_ranks` against actual post-media witnesses.
+    let media_spark_ranks = spark_preweight
+        .into_iter()
+        .flatten()
+        .filter(|w| w.get("phase").and_then(Value::as_str) == Some("post_media_preweight"))
+        .filter_map(|w| w.get("rank").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()))
+        .collect::<BTreeSet<usize>>();
+    // Read expected Spark worker sessions strictly from the independent `bound_spark_sessions`
+    // field (never from `spark_preweight`) so stale witnesses or missing bound sessions fail closed.
+    let expected_spark_sessions = match provenance.get("bound_spark_sessions").and_then(Value::as_array) {
+        Some(sessions) if spark_ranks > 0 || !sessions.is_empty() => Some(
+            sessions
                 .iter()
-                .filter_map(|r| r.as_u64().and_then(|v| usize::try_from(v).ok()))
-                .collect::<BTreeSet<usize>>()
-        })
-        .unwrap_or_default();
-    let expected_spark_sessions = if spark_ranks > 0 {
-        let sessions: Vec<u64> = spark_preweight
-            .into_iter()
-            .flatten()
-            .filter_map(|w| w.get("session_id").and_then(Value::as_u64))
-            .collect();
-        Some(sessions)
-    } else {
-        None
+                .map(|v| v.as_u64().unwrap_or(0))
+                .collect::<Vec<u64>>(),
+        ),
+        _ if spark_ranks > 0 => Some(Vec::new()),
+        _ => None,
     };
     Some(QualificationExpectation {
         rtx_ranks,
@@ -368,7 +388,11 @@ pub(crate) struct QualificationExpectation {
     pub rtx_ranks: usize,
     pub spark_ranks: usize,
     pub media_spark_ranks: BTreeSet<usize>,
-    /// Optional expected Spark worker session IDs (`0..spark_ranks`) from `SparkPreweight::sessions()`.
+    /// Optional expected Spark worker session IDs (`0..spark_ranks`) from the independent
+    /// `bound_spark_sessions` provenance field (`SparkPreweight::sessions()`, bound onto
+    /// `WorkerSelection`) on the live path or externally injected in tests. When `Some`,
+    /// `qualify_snapshot` cross-checks both `spark_preweight[r].session_id` and the live
+    /// worker's ready-stage `row["worker_session_id"]` against it.
     pub expected_spark_sessions: Option<Vec<u64>>,
     /// Require `first_request` stage RTX rows to be present and reconciled alongside `ready`.
     pub require_first_request: bool,
@@ -507,34 +531,45 @@ fn validate_serving_encoder(
     violations: &mut Vec<String>,
 ) {
     let Some(enc) = coord_prov.get("serving_encoder").filter(|v| !v.is_null()) else {
-        return;
-    };
-    if let Some(kind) = enc.get("kind") {
-        if !kind.is_object() {
+        if !expected.media_spark_ranks.is_empty() {
             violations.push(format!(
-                "provenance serving_encoder.kind must be a structured serde JSON object, got {kind}"
-            ));
-        }
-    }
-    if let Some(ranks) = enc.get("spark_ranks").and_then(Value::as_array) {
-        let mut declared = BTreeSet::new();
-        let mut valid = true;
-        for r in ranks {
-            match r.as_u64().and_then(|v| usize::try_from(v).ok()) {
-                Some(rank) => {
-                    declared.insert(rank);
-                }
-                None => {
-                    violations.push(format!("invalid serving_encoder spark rank: {r}"));
-                    valid = false;
-                }
-            }
-        }
-        if valid && declared != expected.media_spark_ranks {
-            violations.push(format!(
-                "provenance serving_encoder spark_ranks {declared:?} differs from expected media_spark_ranks {:?}",
+                "provenance missing serving_encoder for expected media_spark_ranks {:?}",
                 expected.media_spark_ranks
             ));
+        }
+        return;
+    };
+    match enc.get("kind") {
+        Some(kind) if kind.is_object() => {}
+        Some(kind) => violations.push(format!(
+            "provenance serving_encoder.kind must be a structured serde JSON object, got {kind}"
+        )),
+        None => violations.push("provenance serving_encoder missing kind object".into()),
+    }
+    match enc.get("spark_ranks").and_then(Value::as_array) {
+        Some(ranks) => {
+            let mut declared = BTreeSet::new();
+            let mut valid = true;
+            for r in ranks {
+                match r.as_u64().and_then(|v| usize::try_from(v).ok()) {
+                    Some(rank) => {
+                        declared.insert(rank);
+                    }
+                    None => {
+                        violations.push(format!("invalid serving_encoder spark rank: {r}"));
+                        valid = false;
+                    }
+                }
+            }
+            if valid && declared != expected.media_spark_ranks {
+                violations.push(format!(
+                    "provenance serving_encoder spark_ranks {declared:?} differs from expected media_spark_ranks {:?}",
+                    expected.media_spark_ranks
+                ));
+            }
+        }
+        None => {
+            violations.push("provenance serving_encoder missing spark_ranks array".into());
         }
     }
 }
@@ -707,6 +742,37 @@ pub(crate) fn qualify_snapshot(
                             "{name} witness session {:#018x} differs from expected {:#018x}",
                             witness.session_id,
                             expected_session
+                        ));
+                    }
+                }
+            }
+            match row["worker_session_id"].as_u64() {
+                Some(0) => {
+                    violations.push(format!("{name} stage ready worker_session_id must be nonzero"));
+                }
+                Some(live_session) => {
+                    if live_session != witness.session_id {
+                        violations.push(format!(
+                            "{name} stage ready worker_session_id {live_session:#018x} differs from pre-weight witness session {:#018x}",
+                            witness.session_id
+                        ));
+                    }
+                    if let Some(expected_session) = expected
+                        .expected_spark_sessions
+                        .as_ref()
+                        .and_then(|sessions| sessions.get(rank).copied())
+                    {
+                        if live_session != expected_session {
+                            violations.push(format!(
+                                "{name} stage ready worker_session_id {live_session:#018x} differs from expected bound session {expected_session:#018x}"
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    if expected.expected_spark_sessions.is_some() {
+                        violations.push(format!(
+                            "{name} stage ready missing worker_session_id for session-bound Spark reconciliation"
                         ));
                     }
                 }
@@ -1405,6 +1471,7 @@ mod tests {
                 "family": "qwen4_moe",
                 "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
                 "spark_world": 3,
+                "bound_spark_sessions": [0x1001u64, 0x1002u64, 0x1003u64],
                 "spark_preweight": witnesses,
                 "serving_encoder": {
                     "kind": &placement.kind,
@@ -1450,6 +1517,7 @@ mod tests {
                         "cuda_used_bytes": gb10 - ready_free,
                         "baseline_allocatable_free_bytes": base,
                         "endpoint_rings_allocated": true,
+                        "worker_session_id": 0x1001u64 + (rank as u64),
                     }
                 }));
             }
@@ -1708,6 +1776,7 @@ mod tests {
                 "family": "qwen4_moe",
                 "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
                 "spark_world": 2,
+                "bound_spark_sessions": [0x2001u64, 0x2002u64],
                 "spark_preweight": witnesses,
                 "serving_encoder": {
                     "kind": &placement.kind,
@@ -1750,6 +1819,7 @@ mod tests {
                         "cuda_used_bytes": gb10 - ready_free,
                         "baseline_allocatable_free_bytes": base,
                         "endpoint_rings_allocated": true,
+                        "worker_session_id": 0x2001u64 + (rank as u64),
                     }
                 }));
             }
@@ -1917,6 +1987,174 @@ mod tests {
         assert!(snap["first_request"].is_null(), "fresh ready capture resets prior first_request");
         let decoded_failed: QualificationReport = serde_json::from_value(snap["qualification"].clone())?;
         assert_eq!(decoded_failed, failed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn live_expectation_cross_checks_bound_sessions_live_worker_session_and_media_ranks() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        use cuteafd_loader::placement::families::qwen4::encoder;
+
+        let gb10 = 130_594_156_544u64;
+        let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = encoder::qwen_vision_scratch_bytes(
+            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 1 },
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "spark-first".into(),
+            shortfall: 0,
+        };
+        let planned = encoder::spark_planned_vision(&placement, 1)?;
+        let native = planned.native_ledger_bytes();
+        let blas = planned.blas_bytes;
+        let m_plan = planned.total_resident_bytes();
+        let pre = [120u64 << 30, 121 << 30];
+        let post1 = pre[1] - native;
+        let admitted1 = pre[1].min(post1.saturating_add(m_plan));
+
+        let witnesses = vec![
+            PreweightRankWitness {
+                rank: 0, session_id: 0x5001, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "pre_media_preweight".into(),
+                admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
+                pre_media_free_bytes: None, media_reserved_bytes: 0,
+                planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                source: "spark0".into(),
+            },
+            PreweightRankWitness {
+                rank: 1, session_id: 0x5002, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "post_media_preweight".into(),
+                admitted_free_bytes: admitted1, sampled_free_bytes: post1,
+                pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
+                planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
+                planned_blas_bytes: Some(blas),
+                source: "spark1".into(),
+            },
+        ];
+        let rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+            workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+        };
+        let spark_owner = |rank: usize| DeviceBreakdown {
+            device: format!("spark{rank}"), cap_bytes: gb10, weights_bytes: 10 << 30,
+            workspace_bytes: 1 << 30, kv_bytes: 0, other_bytes: 0,
+            reserve_overridden: false, reserve: vec![],
+        };
+        let base_inputs = json!({
+            "memory_reconciliation_provenance": {
+                "schema_version": 1,
+                "family": "qwen4_moe",
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                "spark_world": 2,
+                "bound_spark_sessions": [0x5001u64, 0x5002u64],
+                "spark_preweight": witnesses,
+                "serving_encoder": {
+                    "kind": &placement.kind,
+                    "spark_ranks": [1],
+                    "weights": weights,
+                    "scratch": scratch,
+                },
+            },
+            "device.rtx0": rtx_owners,
+            "device.spark0": spark_owner(0),
+            "device.spark1": spark_owner(1),
+        });
+        let make_workers = |sessions: [Option<u64>; 2]| {
+            let mut map = BTreeMap::new();
+            for (rank, base) in [(0u32, pre[0]), (1u32, post1)] {
+                let ready_free = base - (11u64 << 30);
+                let mut phys = json!({
+                    "cuda_used_bytes": gb10 - ready_free,
+                    "baseline_allocatable_free_bytes": base,
+                    "endpoint_rings_allocated": true,
+                });
+                if let Some(sid) = sessions[rank as usize] {
+                    phys["worker_session_id"] = json!(sid);
+                }
+                map.insert(rank, json!({
+                    "owners": spark_owner(rank as usize),
+                    "owner_ledger": {"mapped_ring_bytes": 0},
+                    "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                    "physical_sample": phys,
+                }));
+            }
+            map
+        };
+        let good_workers = make_workers([Some(0x5001), Some(0x5002)]);
+        let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+        let run = |inputs: &Value, workers: &BTreeMap<u32, Value>| -> QualificationReport {
+            let mut snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+            capture_and_qualify_with(
+                &mut snap,
+                "ready",
+                inputs,
+                workers,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0)),
+            ).expect("qualification report")
+        };
+
+        // Baseline: all independent sources agree -> PASSES.
+        let ok = run(&base_inputs, &good_workers);
+        assert!(ok.passed, "expected baseline pass, got {:?}", ok.violations);
+
+        // 1. Stale `spark_preweight` witness session_id differing from `bound_spark_sessions` FAILS CLOSED.
+        let mut stale_witness = base_inputs.clone();
+        stale_witness["memory_reconciliation_provenance"]["spark_preweight"][1]["session_id"] = json!(0x9999u64);
+        let r = run(&stale_witness, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("witness session") && v.contains("differs from expected")), "{:?}", r.violations);
+
+        // 2. Missing `bound_spark_sessions` while `spark_world > 0` FAILS CLOSED (never falls back to self-comparing `spark_preweight`).
+        let mut no_bound = base_inputs.clone();
+        no_bound["memory_reconciliation_provenance"].as_object_mut().unwrap().remove("bound_spark_sessions");
+        let r = run(&no_bound, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("expected_spark_sessions length 0 differs from spark_ranks 2")), "{:?}", r.violations);
+
+        // 3. Restarted Spark worker at `ready` (live `worker_session_id` differs from pre-weight/bound session) FAILS CLOSED.
+        let restarted = make_workers([Some(0x5001), Some(0x7777)]);
+        let r = run(&base_inputs, &restarted);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("worker_session_id") && v.contains("differs")), "{:?}", r.violations);
+
+        // 4. Worker omitting `worker_session_id` at `ready` when sessions are bound FAILS CLOSED.
+        let omitted_session = make_workers([Some(0x5001), None]);
+        let r = run(&base_inputs, &omitted_session);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("missing worker_session_id")), "{:?}", r.violations);
+
+        // 5. `serving_encoder.spark_ranks` disagreeing with `spark_preweight` `post_media_preweight` ranks FAILS CLOSED.
+        let mut mismatched_rank = base_inputs.clone();
+        mismatched_rank["memory_reconciliation_provenance"]["serving_encoder"]["spark_ranks"] = json!([0]);
+        let r = run(&mismatched_rank, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("serving_encoder spark_ranks {0} differs from expected media_spark_ranks {1}")), "{:?}", r.violations);
+
+        // 6. `serving_encoder` null while `spark_preweight` reports a `post_media_preweight` rank FAILS CLOSED.
+        let mut null_encoder = base_inputs.clone();
+        null_encoder["memory_reconciliation_provenance"]["serving_encoder"] = Value::Null;
+        let r = run(&null_encoder, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("missing serving_encoder for expected media_spark_ranks {1}")), "{:?}", r.violations);
+
+        // 7. `serving_encoder.spark_ranks` claims `[1]` while all `spark_preweight` witnesses are `pre_media_preweight` FAILS CLOSED.
+        let mut all_pre = base_inputs.clone();
+        all_pre["memory_reconciliation_provenance"]["spark_preweight"][1]["phase"] = json!("pre_media_preweight");
+        let r = run(&all_pre, &good_workers);
+        assert!(!r.passed);
+        assert!(r.violations.iter().any(|v| v.contains("serving_encoder spark_ranks {1} differs from expected media_spark_ranks {}")), "{:?}", r.violations);
 
         Ok(())
     }

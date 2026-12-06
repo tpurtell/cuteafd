@@ -248,7 +248,8 @@ fn worker_reconciliation_provenance(config: &NativeExpertServiceConfig) -> serde
 
 fn measured_worker_runtime(library: &NativeLibrary,
     baseline: &cuteafd_ffi::memory_ledger::Snapshot, resident: u64, census: &super::census::Census,
-    config: &NativeExpertServiceConfig, baseline_allocatable: Option<(usize, usize)>)
+    config: &NativeExpertServiceConfig, baseline_allocatable: Option<(usize, usize)>,
+    worker_session_id: u64)
     -> Result<cuteafd_core::SparkRuntimeInventory> {
     use cuteafd_ffi::memory_ledger::{self, Space};
     let device = library.cuda_get_device()?;
@@ -275,6 +276,7 @@ fn measured_worker_runtime(library: &NativeLibrary,
         "admission_measurement": "GB10 MemAvailable/cgroup-bounded headroom; discrete CUDA allocatable",
         "cuda_measurement": "raw CUDA physical total minus free; not NVML; page cache may differ",
         "device": device, "arch": sample.arch, "driver": sample.driver,
+        "worker_session_id": worker_session_id,
         "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
         "provenance": worker_reconciliation_provenance(config),
@@ -463,7 +465,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     library.release_sync_h2d_staging()?;
                     let baseline = cuteafd_ffi::memory_ledger::snapshot();
                     Some(cuteafd_core::ModelAdmissionResponse { rank: u32::try_from(config.rank)?,
-                        resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None)?,
+                        resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None, worker_session_id)?,
                         mapped_ring_bytes: 0, host_exchange_bytes: 0, row_indices_bytes: 0 })
                 };
                 cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
@@ -642,7 +644,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let model = selection.model().context("worker selection requires typed model admission")?;
                 weights.validate_ingress(&library, model)?;
                 let (resident_bytes, slices) = weights.loaded_residency(&library, config.compiled_capacity()?)?;
-                let mut runtime = measured_worker_runtime(&library, &baseline, resident_bytes, &census, &config, baseline_allocatable)?;
+                let mut runtime = measured_worker_runtime(&library, &baseline, resident_bytes, &census, &config, baseline_allocatable, worker_session_id)?;
                 runtime.detail.load_transient = weights.load_inventory();
                 runtime.detail.allocations.extend(weights.retained_host_inventory()?);
                 tracing::info!(target: "cuteafd::spark_memory", rank = config.rank,
