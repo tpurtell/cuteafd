@@ -88,8 +88,11 @@ impl NativeLibrary {
             mixes: unsafe { *self.lib.get::<Mixes>(b"cuteafd_v41_hc_mixes")? },
             pre: unsafe { *self.lib.get::<Pre>(b"cuteafd_v41_hc_pre")? },
             post: unsafe { *self.lib.get::<Post>(b"cuteafd_v41_hc_post")? },
-            pre_live: super::v41_live_rows::optional(self, b"cuteafd_v41_hc_pre_live"),
-            post_live: super::v41_live_rows::optional(self, b"cuteafd_v41_hc_post_live"),
+            // SAFETY: PreLive and PostLive are the cuteafd_v41_live_rows.h
+            // signatures, and V41Hc borrows the library (`_library`) for as
+            // long as it can call them.
+            pre_live: unsafe { super::v41_live_rows::optional(self, b"cuteafd_v41_hc_pre_live") },
+            post_live: unsafe { super::v41_live_rows::optional(self, b"cuteafd_v41_hc_post_live") },
         })
     }
 }

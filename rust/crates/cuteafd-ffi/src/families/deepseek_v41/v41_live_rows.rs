@@ -37,8 +37,16 @@ impl NativeLibrary {
 }
 
 /// Resolves an optional `*_live` entry point; absent in older libraries.
-pub(crate) fn optional<T: Copy>(library: &NativeLibrary, symbol: &[u8]) -> Option<T> {
-    // SAFETY: the caller names the C signature declared in cuteafd_v41_live_rows.h.
+///
+/// # Safety
+/// - `T` must be the exact C ABI signature of `symbol` as declared in
+///   `cuteafd_v41_live_rows.h`.
+/// - The returned function pointer is detached from `library`'s lifetime: the
+///   caller must not call it after `library` is dropped (hold it in an owner
+///   that borrows `library`).
+pub(crate) unsafe fn optional<T: Copy>(library: &NativeLibrary, symbol: &[u8]) -> Option<T> {
+    // SAFETY: the caller upholds the signature and lifetime contract above;
+    // the lookup itself only reads the dynamic symbol table.
     unsafe { library.lib.get::<T>(symbol).ok().map(|resolved| *resolved) }
 }
 
@@ -81,6 +89,39 @@ mod tests {
         assert!(header.contains("static inline bool cuteafd_v41_live_ptr_ok("));
         let exported = sources.matches("_live(").count();
         assert!(exported >= V41_LIVE_DECODE_SYMBOLS.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_pointer_check_rejects_overlap_and_wrapping_ranges_and_ignores_empty_ones() -> anyhow::Result<()> {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        // SAFETY: the fixture export has exactly this C signature, only reads
+        // the three integers it is given, and `library` outlives every call.
+        let check = unsafe { *library.lib.get::<unsafe extern "C" fn(*const u32, *const std::ffi::c_void, u64) -> i32>(
+            b"fixture_v41_live_ptr_ok")? };
+        let ok = |live: usize, written: usize, bytes: u64| unsafe {
+            // SAFETY: the check compares addresses only; nothing is dereferenced.
+            check(live as *const u32, written as *const std::ffi::c_void, bytes) == 1
+        };
+        // Disjoint ranges pass; a range ending exactly at the pointer does too.
+        assert!(ok(0x1000, 0x2000, 64));
+        assert!(ok(0x1000, 0x0f00, 0x100));
+        // Overlap at the start, inside and at the last byte is rejected.
+        assert!(!ok(0x1000, 0x1000, 4));
+        assert!(!ok(0x1000, 0x0f00, 0x101));
+        assert!(!ok(0x1000, 0x1003, 1));
+        // Null, misaligned and wrapping live pointers are rejected.
+        assert!(!ok(0, 0x2000, 64));
+        assert!(!ok(0x1002, 0x2000, 64));
+        assert!(!ok(usize::MAX - 3, 0x2000, 64));
+        // An empty range overlaps nothing, even at the live pointer itself.
+        assert!(ok(0x1000, 0x1000, 0));
+        assert!(ok(0x1000, 0x1002, 0), "an empty range inside the live word is not an overlap");
+        // A range that wraps the address space is invalid, not falsely disjoint.
+        assert!(!ok(0x1000, usize::MAX - 15, 64));
+        assert!(!ok(0x1000, 0x2000, u64::MAX));
+        Ok(())
     }
 
     #[test]

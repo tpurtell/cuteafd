@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "../../../../../native/shared/cuda/fp8_load_quant.h"
+#include "../../../../../native/families/deepseek_v41/include/cuteafd_v41_live_rows.h"
 
 #include <cmath>
 #include <algorithm>
@@ -292,4 +293,9 @@ extern "C" int fixture_packed_head_pack(const void* source, void* const* planes,
   }
   if (words[0] > uint64_t(capacity)) { words[1] = uint64_t(n); words[2] = 0; }
   return 0;
+}
+
+// The host check every V4.1 *_live wrapper runs, against one written range.
+extern "C" int fixture_v41_live_ptr_ok(const uint32_t* live, const void* written, uint64_t bytes) {
+  return cuteafd_v41_live_ptr_ok(live, {{written, bytes}}) ? 1 : 0;
 }

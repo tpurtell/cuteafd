@@ -79,7 +79,9 @@ static inline bool cuteafd_v41_live_ptr_ok(const uint32_t* live,
   const uintptr_t l = reinterpret_cast<uintptr_t>(live);
   if (!l || l % 4 || l > UINTPTR_MAX - 4) return false;
   for (const cuteafd_v41_written_range& range : written) {
+    if (range.bytes == 0) continue; /* an empty range overlaps nothing */
     const uintptr_t w = reinterpret_cast<uintptr_t>(range.pointer);
+    if (range.bytes > UINTPTR_MAX - w) return false; /* a wrapping range is invalid */
     if (l < w + range.bytes && w < l + 4) return false;
   }
   return true;

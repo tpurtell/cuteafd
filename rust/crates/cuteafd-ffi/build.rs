@@ -20,6 +20,7 @@ fn main() {
     for input in [
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_lifetime.c",
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_kernels.cc",
+        "native/families/deepseek_v41/include/cuteafd_v41_live_rows.h",
         "native/shared/cuda/expert_pack_layout.h",
         "native/shared/cuda/fp8_load_quant.h",
         "native/shared/cuda/load_scale_gather.h",
