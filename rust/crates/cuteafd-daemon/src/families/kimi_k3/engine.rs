@@ -570,6 +570,17 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    pub(crate) fn set_decode_graph_buckets(&self, active: bool) -> Result<()> {
+        for local in self.lanes.try_borrow_mut()?.local.iter_mut().flatten() {
+            local.set_decode_buckets_active(active)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_buckets_active(&self) -> Result<bool> {
+        Ok(self.lanes.try_borrow()?.local[0][0].decode_buckets_active())
+    }
+
     pub(crate) fn usage_phase(&self, phase: cuteafd_ffi::expert_usage::UsagePhase) {
         self.execution.usage_phase.set(phase);
     }
@@ -741,7 +752,7 @@ impl<'a> Engine<'a> {
             // Unit calls stage all metadata banks before the pipeline; a single
             // pass stages its whole step (at most one unit) here.
             let unit_call = !speculative && sequences.len() == 1 && rows > geometry.decode_rows;
-            if !unit_call { for local in &mut lanes.local[0] { local.stage_attention(&metadata, pool)?; } }
+            if !unit_call { for local in &mut lanes.local[0] { local.stage_attention_mode(&metadata, pool, speculative)?; } }
             let tokens = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
             lanes.io[0][0].embed(&tokens, lanes.local[0][0].buffer("delta")?)?;
             let mut offset = 0;

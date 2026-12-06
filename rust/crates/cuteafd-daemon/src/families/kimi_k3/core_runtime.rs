@@ -13,6 +13,12 @@ impl Projected<'_,'_> {
     fn run(&self,rows:usize,input:Buffer,output:Buffer,stream:*mut c_void)->Result<()> {
         self.projection.local(rows,input,self.weights,self.scratch,output,stream)
     }
+    fn run_live(&self,rows:usize,input:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.run(rows,input,output,stream);
+        }
+        self.projection.local_live(rows,input,self.weights,self.scratch,output,live_rows_ptr,stream)
+    }
 }
 
 /// q/k/v/g are independent calibrations: four rotations, four projections.
@@ -44,6 +50,22 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
     }
     core.launch(weights,batch,stream)?;Ok(())
 }
+
+/// Zero-waste `*live_rows_ptr` variant of [`kda_projected`].
+/// Grouped trellis has no `live_rows` kernel in SparkInfer; when `live_rows_ptr` is non-null,
+/// falls through to the four standalone `local_live` projections (bitwise-equal per above)
+/// followed by `core.launch_live`.
+pub(crate) fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;4],grouped:Option<&GroupedTrellis<'_>>,
+    weights:KimiKdaCoreWeights,batch:KimiKdaCoreBatch,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+    if live_rows_ptr.is_null() {
+        return kda_projected(core,projections,grouped,weights,batch,stream);
+    }
+    let outputs=[batch.q,batch.k,batch.v,batch.gate];
+    for (projection,output) in projections.iter().zip(outputs) {
+        projection.run_live(batch.rows,batch.input,output,live_rows_ptr,stream)?;
+    }
+    core.launch_live(weights,batch,live_rows_ptr,stream)?;Ok(())
+}
 /// Stored kv_a N640 is transformed in full; the split norm consumes its N576 prefix.
 #[cfg(test)]
 pub(crate) fn mla_rank_projected(core:&KimiMlaSplit<'_>,qa:Projected<'_,'_>,kv:Projected<'_,'_>,input:Buffer,
@@ -74,6 +96,52 @@ pub(crate) fn ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Proje
     copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
     situ.launch(rows,gate_up,activated,stream)?;
     down.projection.core(rows,activated,down.weights,down.scratch,stream)
+}
+
+/// Zero-waste `*live_rows_ptr` variant of [`ffn_projected`] for K-split TP2 (`side == 2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
+    copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
+    activated:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
+    if live_rows_ptr.is_null() {
+        return ffn_projected(gate,up,down,situ,copy,rows,input,gate_output,up_output,gate_up,activated,stream);
+    }
+    let width=gate.projection.program.policy().output;
+    ensure!(width==up.projection.program.policy().output && width==down.projection.program.policy().input,
+        "K6 FFN intermediate widths differ");
+    gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
+    up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
+    // Note: V41PeerCopy::interleave_bf16 has no _live ABI yet; buffers are sized for bucket rows
+    // and situ.launch_live masks rows >= *live_rows_ptr.
+    copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
+    situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    down.projection.core_live(rows,activated,down.weights,down.scratch,live_rows_ptr,stream)
+}
+
+/// Whole-FFN (`side == 1`, 1-RTX) projection using `down.projection.local` / `local_live`,
+/// matching `mla.output` / `kda.output` Whole: K8 takes the single fused-local (`_live`) launch
+/// and K6 takes the non-fused (`_live`) chain + H128 egress, keeping exact-row and bucketed
+/// arithmetic identical.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
+    copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
+    activated:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+    let width=gate.projection.program.policy().output;
+    ensure!(width==up.projection.program.policy().output && width==down.projection.program.policy().input,
+        "K6 FFN intermediate widths differ");
+    ensure!(down.projection.program.policy().side == 1, "whole Kimi FFN must have native local egress");
+    if live_rows_ptr.is_null() {
+        gate.run(rows,input,gate_output,stream)?;
+        up.run(rows,input,up_output,stream)?;
+        copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
+        situ.launch(rows,gate_up,activated,stream)?;
+        return down.projection.local(rows,activated,down.weights,down.scratch,output,stream);
+    }
+    gate.run_live(rows,input,gate_output,live_rows_ptr,stream)?;
+    up.run_live(rows,input,up_output,live_rows_ptr,stream)?;
+    copy.interleave_bf16(gate_up,gate_output,up_output,rows,width,stream)?;
+    situ.launch_live(rows,gate_up,activated,live_rows_ptr,stream)?;
+    down.projection.local_live(rows,activated,down.weights,down.scratch,output,live_rows_ptr,stream)
 }
 
 /// Resolve both possible MLA ownership geometries before placement samples CUDA.
@@ -227,6 +295,34 @@ impl<'a> CorePrograms<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_projection_live(&self, weight:&crate::shared::native_attention::NativeAttentionWeights<'_>,
+        rows:usize, input:Buffer, output:Buffer, scratch:Option<Buffer>, live_rows_ptr:*const u32,
+        stream:*mut c_void)->Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.native_projection(weight, rows, input, output, scratch, stream);
+        }
+        use cuteafd_loader::families::kimi_k3::core::CoreSplit;
+        let layout = &weight.layout;
+        let [n,k] = layout.shape;
+        let partial = layout.ranks == 2 && layout.split == CoreSplit::Input;
+        ensure!(input.device_id == weight.values.buffer.device_id && output.device_id == input.device_id
+            && input.bytes >= rows*k*2, "Kimi native projection input/device differs from retained owner");
+        // SAFETY: admitted lane and weight owners survive queued work and graph replay;
+        // the selected registry checks output precision, capacity, alignment, and live_rows_ptr.
+        unsafe {
+            if layout.fp8 {
+                self.native_fp8[usize::from(partial)].launch_live(input.ptr, weight.values.buffer.ptr,
+                    weight.scales.as_ref().context("Kimi native FP8 scales absent")?.buffer.ptr, output,
+                    scratch.context("Kimi native FP8 scratch not admitted")?, rows, k, n, live_rows_ptr, stream)?;
+            } else {
+                self.native_bf16[usize::from(partial)].launch_live(input.ptr, weight.values.buffer.ptr,
+                    output, rows, k, n, live_rows_ptr, stream)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn projection(&self,weights:&CoreWeights<'_>)->Result<&Projection<'a>> {
         self.projections.get(&projection_key(weights.shape,weights.side,weights.codebook,weights.bits))
             .ok_or_else(||anyhow::anyhow!("Kimi K6 weight geometry not resolved before admission"))
@@ -238,6 +334,96 @@ impl<'a> CorePrograms<'a> {
     pub(crate) fn set_grouped(&self,enabled:bool) { self.grouped_enabled.set(enabled); }
     pub(crate) fn projected<'b>(&'b self,weights:&'b CoreWeights<'a>,scratch:&'b ProjectionScratch<'a>)->Result<Projected<'a,'b>> {
         Ok(Projected{projection:self.projection(weights)?,weights,scratch})
+    }
+
+    /// Probes zero-waste `*d_live_rows` readiness for Kimi's split/compact core.
+    ///
+    /// Returns `(ineligible_reasons, missing_programs, needs_narrow_live_abi)`.
+    /// Covers fused K8, non-fused K6/K8 trellis (up to `TRELLIS_LIVE_MAX_ROWS`),
+    /// 1-RTX whole trellis FFN, and native BF16/FP8 body projections via `#309`.
+    pub(crate) fn live_decode_requirements(&self, ranks: usize, decode_rows: usize, max_bucket_rows: usize)
+        -> (Vec<String>, Vec<String>, bool) {
+        use cuteafd_ffi::dense_trellis::{TRELLIS_LIVE_MAX_ROWS, TrellisRoute};
+        let mut ineligible = Vec::new();
+        let mut missing = Vec::new();
+        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+
+        for registry in &self.native_bf16 {
+            missing.extend(registry.missing_live());
+        }
+        for registry in &self.native_fp8 {
+            missing.extend(registry.missing_live());
+        }
+
+        let mut has_split_body_trellis = false;
+        for (key, projection) in &self.projections {
+            // `lm_head` runs eager outside the bucketed decode graph (BucketedTailCapturePolicy::ExactRowOutsideGraph).
+            if key.1 == 163_840 {
+                continue;
+            }
+            if key.2 == 2 {
+                has_split_body_trellis = true;
+            }
+            let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+            if !projection.live_covers(route, max_bucket_rows) {
+                if max_bucket_rows > TRELLIS_LIVE_MAX_ROWS
+                    && projection.live_covers(route, TRELLIS_LIVE_MAX_ROWS)
+                {
+                    ineligible.push(format!(
+                        "Kimi non-fused trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
+                    ));
+                } else {
+                    missing.extend(projection.missing_live(route, max_bucket_rows));
+                }
+            }
+        }
+
+        missing.extend(self.kda[0].missing_live());
+        for (&(_, _, capacity), split) in &self.mla {
+            if capacity == decode_cap {
+                missing.extend(split.missing_live());
+            }
+        }
+        if !self.situ.has_live() {
+            missing.push(self.situ.live_name().to_owned());
+        }
+        if let Some(dense_situ) = &self.dense_situ {
+            if !dense_situ.has_live() {
+                missing.push(dense_situ.live_name().to_owned());
+            }
+        }
+        let needs_narrow_abi = ranks == 2 && has_split_body_trellis;
+        (ineligible, missing, needs_narrow_abi)
+    }
+
+    /// Collects arithmetic decode route crossover thresholds for all body trellis and native FP8
+    /// projections so [`crate::shared::decode_graph::check_bucket_thresholds`] proves zero bucket
+    /// straddling. Native BF16 (`DraftProjections`) enforces `reduction == "ordered_k16"` at load
+    /// time, so its `tiles_by_rows` breakpoints (e.g. `rows = 2` on `k1536_n9216`) are bitwise-equal
+    /// tile retiles rather than arithmetic route changes.
+    pub(crate) fn projection_thresholds(&self, max_rows: usize)
+        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+        use cuteafd_ffi::dense_trellis::TrellisRoute;
+        let mut thresholds = Vec::new();
+        for (key, projection) in &self.projections {
+            if key.1 == 163_840 {
+                continue;
+            }
+            let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+            for edge in projection.program.decode_route_thresholds(route, max_rows)? {
+                thresholds.push(crate::shared::decode_graph::ProjectionThreshold {
+                    name: "kimi.trellis",
+                    skinny_rows: edge,
+                });
+            }
+        }
+        if max_rows > 64 && self.native_fp8.iter().any(|registry| registry.program_names().next().is_some()) {
+            thresholds.push(crate::shared::decode_graph::ProjectionThreshold {
+                name: "kimi.native_fp8",
+                skinny_rows: 64,
+            });
+        }
+        Ok(thresholds)
     }
 }
 fn projection_key(shape:[usize;2],side:cuteafd_loader::formats::dense_trellis::TrellisSide,

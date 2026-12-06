@@ -15,13 +15,27 @@ pub enum KimiSplitError {
 type Result<T> = std::result::Result<T, KimiSplitError>;
 const RANK_CAPACITY: usize = 4096;
 const RANK: &[&str] = &["q_a", "kv_a", "q_a_norm", "kv_a_norm", "kv_slots", "q_resid", "kv_cache", "scratch"];
+const RANK_LIVE: &[&str] = &["q_a", "kv_a", "q_a_norm", "kv_a_norm", "kv_slots", "q_resid", "kv_cache", "scratch", "live_rows_ptr"];
 const QUERY: &[&str] = &["q", "w_uk", "query"];
+const QUERY_LIVE: &[&str] = &["q", "w_uk", "query", "live_rows_ptr"];
 const GATE: &[&str] = &["attn", "w_uv", "gates", "out"];
+const GATE_LIVE: &[&str] = &["attn", "w_uv", "gates", "out", "live_rows_ptr"];
 const KDA: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_log", "dt_bias", "o_norm",
     "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch"];
+const KDA_LIVE: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_log", "dt_bias", "o_norm",
+    "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch", "live_rows_ptr"];
+
+fn check_live_rows_ptr(ptr: *const u32) -> Result<*mut c_void> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
+        return Err(KimiSplitError::Invalid("unaligned or null live_rows_ptr"));
+    }
+    Ok(ptr.cast_mut().cast())
+}
 
 pub struct KimiMlaSplit<'a> {
     rank: Program<'a>, query: Program<'a>, gate: Program<'a>,
+    rank_live: Option<Program<'a>>, query_live: Option<Program<'a>>, gate_live: Option<Program<'a>>,
+    live_names: Option<[String; 3]>,
     heads: usize, rows: usize, kv_stride: usize, scratch: usize, cache_format: MlaKvLayout,
 }
 impl<'a> KimiMlaSplit<'a> {
@@ -56,17 +70,57 @@ impl<'a> KimiMlaSplit<'a> {
             return Err(KimiSplitError::Invalid("MLA geometry"));
         }
         let specs = [programs.spec(names[0])?, programs.spec(names[1])?, programs.spec(names[2])?];
-        let scratch = validate_mla_variant(specs, heads, rows, kv_stride, cache_format, k31)?;
+        let scratch = validate_mla_variant_with_live(specs, heads, rows, kv_stride, cache_format, k31, false)?;
         let rank = programs.program(names[0], RANK)?;
         let query = programs.program(names[1], QUERY)?;
         let gate = programs.program(names[2], GATE)?;
-        Ok(Self { rank, query, gate, heads, rows, kv_stride, scratch, cache_format })
+        let (rank_live, query_live, gate_live, live_names) = if rows <= 128 {
+            let live = [format!("{}_live", names[0]), format!("{}_live", names[1]), format!("{}_live", names[2])];
+            let rank_l = if let Some(spec) = programs.spec_optional(&live[0])? {
+                validate_mla_stage(spec, RANK_LIVE, RANK_CAPACITY, None, k31, true)?;
+                let scratch_bytes = |r: usize| (r * 2112 * 2).div_ceil(1024) * 1024;
+                if spec.geometry["kv_stride"].as_u64() != Some(kv_stride as u64)
+                    || spec.geometry["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true))
+                    || spec.scratch.get("scratch").copied() != Some(scratch_bytes(RANK_CAPACITY) as u64)
+                    || spec.scratch.len() != 1 {
+                    return Err(KimiSplitError::Invalid("MLA rank norm *_live stride/scratch"));
+                }
+                Some(programs.program(&live[0], RANK_LIVE)?)
+            } else { None };
+            let query_l = if let Some(spec) = programs.spec_optional(&live[1])? {
+                validate_mla_stage(spec, QUERY_LIVE, rows, Some(heads), k31, true)?;
+                if !spec.scratch.is_empty() {
+                    return Err(KimiSplitError::Invalid("MLA query *_live scratch"));
+                }
+                Some(programs.program(&live[1], QUERY_LIVE)?)
+            } else { None };
+            let gate_l = if let Some(spec) = programs.spec_optional(&live[2])? {
+                validate_mla_stage(spec, GATE_LIVE, rows, Some(heads), k31, true)?;
+                if !spec.scratch.is_empty() {
+                    return Err(KimiSplitError::Invalid("MLA gate output *_live scratch"));
+                }
+                Some(programs.program(&live[2], GATE_LIVE)?)
+            } else { None };
+            (rank_l, query_l, gate_l, Some(live))
+        } else { (None, None, None, None) };
+        Ok(Self { rank, query, gate, rank_live, query_live, gate_live, live_names,
+            heads, rows, kv_stride, scratch, cache_format })
     }
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    pub fn has_live(&self) -> bool {
+        self.rank_live.is_some() && self.query_live.is_some() && self.gate_live.is_some()
+    }
+    pub fn missing_live(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if let Some(names) = &self.live_names {
+            if self.rank_live.is_none() { missing.push(names[0].clone()); }
+            if self.query_live.is_none() { missing.push(names[1].clone()); }
+            if self.gate_live.is_none() { missing.push(names[2].clone()); }
+        }
+        missing
+    }
 
-    /// The rank-norm stage packs only the logical kv_a prefix (576 channels),
-    /// preserving the quantizer's complete stored H640 transform beforehand.
-    pub fn rank_norm(&self, b: KimiMlaRankBatch, stream: *mut c_void) -> Result<()> {
+    fn validate_rank_batch(&self, b: KimiMlaRankBatch) -> Result<()> {
         self.rows(b.rows)?;
         if b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
             return Err(KimiSplitError::Invalid("MLA cache pages"));
@@ -75,11 +129,29 @@ impl<'a> KimiMlaSplit<'a> {
             .ok_or(KimiSplitError::Invalid("MLA cache overflow"))?;
         checked(&[(b.q_a,b.rows*1536*2),(b.kv_a,b.rows*self.kv_stride*2),
             (b.q_norm,1536*2),(b.kv_norm,512*2),(b.slots,b.rows*8),
-            (b.q_resid,b.rows*1536*2),(b.cache,cache),(b.scratch,self.scratch)], &[5,6,7])?;
+            (b.q_resid,b.rows*1536*2),(b.cache,cache),(b.scratch,self.scratch)], &[5,6,7])
+    }
+
+    /// The rank-norm stage packs only the logical kv_a prefix (576 channels),
+    /// preserving the quantizer's complete stored H640 transform beforehand.
+    pub fn rank_norm(&self, b: KimiMlaRankBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_rank_batch(b)?;
         // SAFETY: capacities/devices and disjoint writers checked; the engine
         // owns valid slots and retains cache and all operands through replay.
         unsafe { self.rank.launch(&[b.q_a.ptr,b.kv_a.ptr,b.q_norm.ptr,b.kv_norm.ptr,b.slots.ptr,
             b.q_resid.ptr,b.cache.ptr,b.scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn rank_norm_live(&self, b: KimiMlaRankBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.rank_norm(b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let rank = self.rank_live.as_ref().ok_or(KimiSplitError::Invalid("MLA rank_norm *_live missing"))?;
+        self.validate_rank_batch(b)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint writers.
+        unsafe { rank.launch(&[b.q_a.ptr,b.kv_a.ptr,b.q_norm.ptr,b.kv_norm.ptr,b.slots.ptr,
+            b.q_resid.ptr,b.cache.ptr,b.scratch.ptr,live_ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
         Ok(())
     }
 
@@ -94,6 +166,19 @@ impl<'a> KimiMlaSplit<'a> {
         Ok(())
     }
 
+    pub fn query_live(&self, rows: usize, q_b: Buffer, uk: Buffer, query: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.query(rows, q_b, uk, query, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let prog = self.query_live.as_ref().ok_or(KimiSplitError::Invalid("MLA query *_live missing"))?;
+        self.rows(rows)?;
+        let h = self.heads;
+        checked(&[(q_b,rows*h*192*2),(uk,h*512*128*2),(query,rows*h*576*2)], &[2])?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        unsafe { prog.launch(&[q_b.ptr,uk.ptr,query.ptr,live_ptr], &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
     pub fn gate_output(&self, rows: usize, attention: Buffer, uv: Buffer, gates: Buffer,
         output: Buffer, stream: *mut c_void) -> Result<()> {
         self.rows(rows)?;
@@ -103,6 +188,21 @@ impl<'a> KimiMlaSplit<'a> {
         // SAFETY: projected gates, UV and writable output extents/devices
         // checked; caller retains live storage through completion/replay.
         unsafe { self.gate.launch(&[attention.ptr,uv.ptr,gates.ptr,output.ptr],
+            &[Scalar::I32(rows as i32)], stream)?; }
+        Ok(())
+    }
+
+    pub fn gate_output_live(&self, rows: usize, attention: Buffer, uv: Buffer, gates: Buffer,
+        output: Buffer, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.gate_output(rows, attention, uv, gates, output, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        let prog = self.gate_live.as_ref().ok_or(KimiSplitError::Invalid("MLA gate_output *_live missing"))?;
+        self.rows(rows)?;
+        let h = self.heads;
+        checked(&[(attention,rows*h*512*2),(uv,h*128*512*2),(gates,rows*h*128*2),
+            (output,rows*h*128*2)], &[3])?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        unsafe { prog.launch(&[attention.ptr,uv.ptr,gates.ptr,output.ptr,live_ptr],
             &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
@@ -133,19 +233,38 @@ pub struct KimiKdaCoreBatch {
     pub conv_state: Buffer, pub state: Buffer, pub slots: Buffer, pub first: Buffer,
     pub output: Buffer, pub replay: Buffer, pub scratch: Buffer,
 }
-pub struct KimiKdaCore<'a> { program: Program<'a>, geometry: KimiKdaGeometry, rows: usize, decode: bool, scratch: usize }
+pub struct KimiKdaCore<'a> {
+    program: Program<'a>, live: Option<Program<'a>>, live_name: Option<String>,
+    geometry: KimiKdaGeometry, rows: usize, decode: bool, scratch: usize,
+}
 impl<'a> KimiKdaCore<'a> {
     pub fn program_name(heads: usize, rows: usize) -> String {
         format!("kda_core_h{heads}_m{rows}")
     }
 
     pub fn load(programs: &'a Programs<'a>, name: &str, rows: usize, decode: bool) -> Result<Self> {
-        let (geometry, scratch) = validate_kda(programs.spec(name)?, rows, decode)?;
+        let (geometry, scratch) = validate_kda_with_live(programs.spec(name)?, rows, decode, false)?;
         let program = programs.program(name, KDA)?;
-        Ok(Self { program, geometry, rows, decode, scratch })
+        let (live, live_name) = if decode {
+            let live_n = format!("{name}_live");
+            let p = if let Some(spec) = programs.spec_optional(&live_n)? {
+                let (l_geom, l_scratch) = validate_kda_with_live(spec, rows, decode, true)?;
+                if l_geom != geometry || l_scratch != scratch {
+                    return Err(KimiSplitError::Invalid("KDA core *_live geometry/scratch differs"));
+                }
+                Some(programs.program(&live_n, KDA_LIVE)?)
+            } else { None };
+            (p, Some(live_n))
+        } else { (None, None) };
+        Ok(Self { program, live, live_name, geometry, rows, decode, scratch })
     }
     pub fn scratch_bytes(&self) -> usize { self.scratch }
-    pub fn launch(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch, stream: *mut c_void) -> Result<()> {
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+    pub fn missing_live(&self) -> Vec<String> {
+        self.live_name.iter().filter(|_| self.live.is_none()).cloned().collect()
+    }
+
+    fn validate_batch(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch) -> Result<()> {
         if b.rows == 0 || b.rows > self.rows || b.sequences == 0 || b.sequences > b.rows
             || b.sequences > b.state_slots || (!self.decode && (b.speculative || (b.rows > 64 && b.sequences != 1))) {
             return Err(KimiSplitError::Invalid("KDA batch/replay geometry"));
@@ -158,7 +277,11 @@ impl<'a> KimiKdaCore<'a> {
             (b.state,g.state_bytes(b.state_slots).map_err(|_|KimiSplitError::Invalid("KDA state slots"))?),
             (b.slots,b.rows*4),(b.first,b.rows*4),(b.output,b.rows*g.width()*2),
             (b.replay,g.replay_bytes_for(if self.decode { self.rows } else { 64 })),
-            (b.scratch,self.scratch)], &[11,12,15,16,17])?;
+            (b.scratch,self.scratch)], &[11,12,15,16,17])
+    }
+
+    pub fn launch(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_batch(w, b)?;
         // SAFETY: all operand/state/replay extents checked with disjoint writes;
         // the engine owns valid sequence metadata and graph-safe lifetimes.
         unsafe { self.program.launch(&[b.input.ptr,b.q.ptr,b.k.ptr,b.v.ptr,b.gate.ptr,w.fab.ptr,w.forget.ptr,
@@ -167,33 +290,65 @@ impl<'a> KimiKdaCore<'a> {
             &[Scalar::I32(b.rows as i32), Scalar::I32(i32::from(b.speculative))], stream)?; }
         Ok(())
     }
+
+    pub fn launch_live(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() { return self.launch(w, b, stream); }
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
+        if !self.decode {
+            return Err(KimiSplitError::Invalid("KDA core *_live requires decode program"));
+        }
+        let live = self.live.as_ref().ok_or(KimiSplitError::Invalid("KDA core *_live program missing"))?;
+        self.validate_batch(w, b)?;
+        // SAFETY: validated live program, aligned live_rows_ptr and disjoint writes.
+        unsafe { live.launch(&[b.input.ptr,b.q.ptr,b.k.ptr,b.v.ptr,b.gate.ptr,w.fab.ptr,w.forget.ptr,
+            w.convolution.ptr,w.a_log.ptr,w.dt_bias.ptr,w.norm.ptr,b.conv_state.ptr,b.state.ptr,
+            b.slots.ptr,b.first.ptr,b.output.ptr,b.replay.ptr,b.scratch.ptr,live_ptr],
+            &[Scalar::I32(b.rows as i32), Scalar::I32(i32::from(b.speculative))], stream)?; }
+        Ok(())
+    }
 }
 
-fn schema(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], rows: usize) -> Result<()> {
+fn schema(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], rows: usize, live: bool) -> Result<()> {
     if spec.capacity_rows as usize != rows || spec.scalar_kinds != scalars
         || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
-        || spec.geometry["max_rows"].as_u64() != Some(rows as u64) {
+        || spec.geometry["max_rows"].as_u64() != Some(rows as u64)
+        || (live && spec.geometry["live_rows"].as_bool() != Some(true)) {
         return Err(KimiSplitError::Invalid("manifest capacity/pointers/scalars"));
     }
     Ok(())
 }
+
+fn validate_mla_stage(spec: &ProgramSpec, pointers: &[&str], capacity: usize,
+    heads: Option<usize>, k31: bool, live: bool) -> Result<()> {
+    schema(spec, pointers, b"i", capacity, live)?;
+    if (heads.is_none() && !spec.geometry["heads"].is_null())
+        || heads.is_some_and(|h| spec.geometry["heads"].as_u64() != Some(h as u64))
+        || [("hidden",7168),("q_lora_rank",1536),("kv_lora_rank",512),
+        ("qk_nope_dim",128),("qk_rope_dim",64),("v_head_dim",128),("page_rows",64)]
+        .iter().any(|&(key,value)| spec.geometry[key].as_u64() != Some(value as u64))
+        || spec.geometry["norm_eps"].as_f64() != Some(if k31 { 1e-5 } else { 1e-6 }) {
+        return Err(KimiSplitError::Invalid("MLA manifest geometry"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn validate_mla(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
     cache_format: MlaKvLayout) -> Result<usize> {
-    validate_mla_variant(specs, heads, rows, kv_stride, cache_format, false)
+    validate_mla_variant_with_live(specs, heads, rows, kv_stride, cache_format, false, false)
 }
+#[cfg(test)]
 fn validate_mla_variant(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
     cache_format: MlaKvLayout, k31: bool) -> Result<usize> {
-    for (i, (spec, pointers)) in specs.iter().zip([RANK,QUERY,GATE]).enumerate() {
-        schema(spec,pointers,b"i",if i == 0 { RANK_CAPACITY } else { rows })?;
-        if (i == 0 && !spec.geometry["heads"].is_null())
-            || (i != 0 && spec.geometry["heads"].as_u64()!=Some(heads as u64))
-            || [("hidden",7168),("q_lora_rank",1536),("kv_lora_rank",512),
-            ("qk_nope_dim",128),("qk_rope_dim",64),("v_head_dim",128),("page_rows",64)]
-            .iter().any(|&(key,value)|spec.geometry[key].as_u64()!=Some(value as u64))
-            || spec.geometry["norm_eps"].as_f64()!=Some(if k31 { 1e-5 } else { 1e-6 }) {
-            return Err(KimiSplitError::Invalid("MLA manifest geometry"));
-        }
+    validate_mla_variant_with_live(specs, heads, rows, kv_stride, cache_format, k31, false)
+}
+fn validate_mla_variant_with_live(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
+    cache_format: MlaKvLayout, k31: bool, live: bool) -> Result<usize> {
+    let pointers = if live { [RANK_LIVE, QUERY_LIVE, GATE_LIVE] } else { [RANK, QUERY, GATE] };
+    for (i, (spec, pointers)) in specs.iter().zip(pointers).enumerate() {
+        validate_mla_stage(spec, pointers, if i == 0 { RANK_CAPACITY } else { rows },
+            if i == 0 { None } else { Some(heads) }, k31, live)?;
     }
     let scratch_bytes = |rows: usize| (rows*2112*2).div_ceil(1024)*1024;
     if specs[0].geometry["kv_stride"].as_u64()!=Some(kv_stride as u64)
@@ -205,8 +360,12 @@ fn validate_mla_variant(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_s
     // Only the calling row bucket is admitted, not the shared export's maximum.
     Ok(scratch_bytes(rows))
 }
+#[cfg(test)]
 fn validate_kda(spec: &ProgramSpec, rows: usize, decode: bool) -> Result<(KimiKdaGeometry, usize)> {
-    schema(spec,KDA,b"ii",rows)?;
+    validate_kda_with_live(spec, rows, decode, false)
+}
+fn validate_kda_with_live(spec: &ProgramSpec, rows: usize, decode: bool, live: bool) -> Result<(KimiKdaGeometry, usize)> {
+    schema(spec, if live { KDA_LIVE } else { KDA }, b"ii", rows, live)?;
     let g = &spec.geometry;
     let heads = g["kda_heads"].as_u64().and_then(|n| usize::try_from(n).ok())
         .ok_or(KimiSplitError::Invalid("KDA manifest heads"))?;
@@ -345,5 +504,74 @@ mod tests {
         a.geometry["state_dtype"]=serde_json::Value::Null;
         a.scratch.insert("scratch".into(),1);
         assert!(validate_kda(&a,64,true).is_err());
+    }
+
+    #[test]
+    fn split_live_manifests_require_live_rows_flag_and_trailing_pointer() {
+        let mut a = spec(RANK_LIVE, RANK_CAPACITY);
+        a.geometry.as_object_mut().unwrap().remove("heads");
+        a.geometry["kv_stride"] = json!(640);
+        a.geometry["kv_cache"] = json!("fp8");
+        a.geometry["live_rows"] = json!(true);
+        a.scratch.insert("scratch".into(), (RANK_CAPACITY * 2112 * 2).div_ceil(1024) as u64 * 1024);
+        let mut b = spec(QUERY_LIVE, 64);
+        let mut c = spec(GATE_LIVE, 64);
+        b.geometry["live_rows"] = json!(true);
+        c.geometry["live_rows"] = json!(true);
+        assert!(validate_mla_variant_with_live([&a, &b, &c], 48, 64, 640, MlaKvLayout::Fp8, false, true).is_ok());
+        b.geometry["live_rows"] = json!(false);
+        assert!(validate_mla_variant_with_live([&a, &b, &c], 48, 64, 640, MlaKvLayout::Fp8, false, true).is_err());
+        b.geometry["live_rows"] = json!(true);
+        c.pointers.pop();
+        assert!(validate_mla_variant_with_live([&a, &b, &c], 48, 64, 640, MlaKvLayout::Fp8, false, true).is_err());
+
+        let mut k = spec(KDA_LIVE, 64);
+        k.scalar_kinds = b"ii".to_vec();
+        let align = |v: usize| v.div_ceil(1024) * 1024;
+        let fab = align(64 * 24752 * 2) + align(64 * 2 * 6144 * 2) + align(64 * 3 * 6144 * 2) + 2 * align(64 * 6144 * 2);
+        k.geometry = json!({"hidden":7168,"kda_heads":48,"kda_head_dim":128,"conv_kernel":4,
+            "gate_lower_bound":-5.,"norm_eps":1e-5,"output_gate":"full_rank","o_norm_dtype":"float32",
+            "output_kind":"norm","decode":true,"max_rows":64,"fab_offset":fab,"live_rows":true});
+        k.scratch.insert("scratch".into(), (fab + align(64 * 176 * 2)) as u64);
+        assert!(validate_kda_with_live(&k, 64, true, true).is_ok());
+        k.geometry["live_rows"] = json!(false);
+        assert!(validate_kda_with_live(&k, 64, true, true).is_err());
+        assert!(check_live_rows_ptr(std::ptr::null()).is_err());
+        assert!(check_live_rows_ptr(0x1002usize as *const u32).is_err());
+        assert!(check_live_rows_ptr(0x1004usize as *const u32).is_ok());
+    }
+
+    #[test]
+    fn split_kda_live_propagates_corrupt_record_lookup_errors() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let align = |v: usize| v.div_ceil(1024) * 1024;
+        let fab = align(64 * 24752 * 2) + align(64 * 2 * 6144 * 2) + align(64 * 3 * 6144 * 2) + 2 * align(64 * 6144 * 2);
+        let scratch = (fab + align(64 * 176 * 2)) as u64;
+        let entry = json!({
+            "name": "kda_core_h48_m64",
+            "capacity_rows": 64,
+            "pointers": KDA.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": scratch},
+            "geometry": {
+                "hidden": 7168, "kda_heads": 48, "kda_head_dim": 128, "conv_kernel": 4,
+                "gate_lower_bound": -5.0, "norm_eps": 1e-5, "output_gate": "full_rank",
+                "o_norm_dtype": "float32", "output_kind": "norm", "decode": true,
+                "max_rows": 64, "fab_offset": fab,
+            },
+        });
+        let entries = vec![entry];
+        fixture.register_programs(&library, &entries).unwrap();
+        let mut programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let loaded = KimiKdaCore::load(&programs, "kda_core_h48_m64", 64, true).unwrap();
+        assert!(!loaded.has_live());
+        assert_eq!(loaded.missing_live(), vec!["kda_core_h48_m64_live".to_string()]);
+        programs.insert_record_abi_error_for_test("kda_core_h48_m64_live", "corrupt split live record");
+        let err = match KimiKdaCore::load(&programs, "kda_core_h48_m64", 64, true) {
+            Ok(_) => panic!("expected corrupt live lookup error to propagate"),
+            Err(err) => err,
+        };
+        assert!(matches!(&err, KimiSplitError::Program(e) if e.to_string().contains("corrupt split live record")), "{err}");
     }
 }
