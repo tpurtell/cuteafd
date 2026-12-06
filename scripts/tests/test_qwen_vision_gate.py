@@ -368,14 +368,17 @@ def test_qwen_graph_stats_are_collected_on_request_not_every_update():
     assert "state.profile.stats_diagnostics" in http
 
 
-def test_qwen_verify_histogram_uses_existing_timer_and_exact_rows():
+def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
     serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
     family = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/serve.rs").read_text()
     timer = serve[serve.index("    let elapsed = timer.elapsed().as_secs_f64();"):]
     assert timer.index("lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec)") < timer.index("policy.observe_timed(&outcomes,")
     assert '"verify": verify.snapshot()' in serve
     assert serve.count("&cache, media, preparer, &lane.stats,\n") == 2
-    assert "fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {\n        rows\n    }" in family
+    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    assert "self.engine.last_verify_rows(rows)" in family
+    assert "self.last_verify_bucket.set(tables.positions.len())" in engine
+    assert "if self.bucketed { self.last_verify_bucket.get() } else { rows }" in engine
     assert "fn verify_explore_bucket(" not in family
     assert '"by_real_rows"' in serve and '"by_bucket"' in serve
 
