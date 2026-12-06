@@ -428,7 +428,7 @@ impl<'a> IndexSelectionWave<'a> {
             super::graph_policy::pinned_shape(self.storage.buffers[0].buffer.device_id, fingerprint[1] as u32)
                 && fingerprint[fingerprint.len()-3] == DECODE_WIDTH_BUCKET, None);
         if self.capture_ticket.is_none() {
-            super::graph_policy::note_miss(format!("index_selection rows={} width={}", fingerprint[1], fingerprint[fingerprint.len()-3]),
+            super::graph_policy::note_miss(format!("index_selection rows={} width={}", fingerprint[1], fingerprint[fingerprint.len()-3]), self.graphs.cache_site_cycle(),
                 || format!("key={fingerprint:?} cache admission"));
         }
         Ok(self.capture_ticket.is_some())

@@ -13,6 +13,7 @@ macro_rules! cache_methods {
             self.bank.attach_device(library, device, reserve, site)
         }
         pub fn cache_cycle(&mut self, cycle: Cycle) { self.bank.cache_cycle(cycle); }
+        pub fn cache_site_cycle(&self) -> Option<Cycle> { self.bank.cache_site_cycle() }
         pub fn launch_tally(&self) -> Option<&super::device::BankLaunches> { self.bank.launch_tally() }
         pub fn record_launch(&self) { self.bank.record_launch(); }
         pub fn cache_needs_boundary(&self) -> bool { self.bank.cache_needs_boundary() }
