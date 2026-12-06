@@ -703,11 +703,29 @@ mod device_free_tests {
              *library.lib.get::<unsafe extern "C" fn(*mut CuteafdDeviceBuffer) -> i32>(b"cuteafd_free_device_buffer")?,
              *library.lib.get::<unsafe extern "C" fn(CuteafdDeviceBuffer, *const c_void, usize) -> i32>(b"cuteafd_copy_h2d")?)
         };
-        let (mut a, mut b) = (CuteafdDeviceBuffer::default(), CuteafdDeviceBuffer::default());
-        for (buffer, owner) in [(&mut a, c"test/lazy-a"), (&mut b, c"test/lazy-b")] {
-            // SAFETY: writes one fresh fixture-owned allocation descriptor.
-            assert_eq!(unsafe { allocate(BYTES, buffer, crate::memory_ledger::MemoryKind::Workspace.as_raw(), owner.as_ptr()) }, 0);
+        /// Frees its live fixture allocation on drop, so a failed step never
+        /// leaves a GiB mapping in the process running the remaining tests.
+        struct Allocation(CuteafdDeviceBuffer, unsafe extern "C" fn(*mut CuteafdDeviceBuffer) -> i32);
+        impl Drop for Allocation {
+            fn drop(&mut self) {
+                // SAFETY: frees this exact still-live fixture allocation; declared
+                // after the library, so the DSO is still loaded. No assert: a
+                // second panic while unwinding would abort the test process.
+                let status = unsafe { (self.1)(&mut self.0) };
+                if status != 0 && !std::thread::panicking() {
+                    panic!("fixture free of a live allocation failed: {status}");
+                }
+            }
         }
+        let allocation = |owner: &std::ffi::CStr| -> Result<Allocation> {
+            let mut buffer = CuteafdDeviceBuffer::default();
+            // SAFETY: writes one fresh fixture-owned allocation descriptor.
+            let status = unsafe { allocate(BYTES, &mut buffer, crate::memory_ledger::MemoryKind::Workspace.as_raw(), owner.as_ptr()) };
+            anyhow::ensure!(status == 0, "fixture allocation {owner:?} failed");
+            Ok(Allocation(buffer, free))
+        };
+        let (a_owner, b_owner) = (allocation(c"test/lazy-a")?, allocation(c"test/lazy-b")?);
+        let (a, b) = (a_owner.0, b_owner.0);
         let ranges = [(a.ptr as usize, BYTES), (b.ptr as usize, BYTES)];
         let zeros = vec![0u8; BYTES];
         // SAFETY: `zeros` holds BYTES readable bytes for this synchronous upload.
@@ -739,10 +757,7 @@ mod device_free_tests {
         library.cuda_zero_bytes(view(b), WRITTEN)?;
         library.copy_d2h_quiescent(&mut back, view(b))?;
         assert!(back.iter().all(|&byte| byte == 0), "zeroing a written range clears it");
-        for buffer in [&mut a, &mut b] {
-            // SAFETY: frees each exact still-live fixture allocation on its device.
-            assert_eq!(unsafe { free(buffer) }, 0);
-        }
+        drop((a_owner, b_owner));
         Ok(())
     }
 
