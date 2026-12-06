@@ -8,6 +8,7 @@ pub mod config;
 pub mod core;
 pub mod lane;
 pub mod replies;
+pub mod rope;
 pub mod tp2;
 pub mod weight_layout;
 
