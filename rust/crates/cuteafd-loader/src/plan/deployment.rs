@@ -99,6 +99,10 @@ pub struct DeploymentSpec<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spark_requirements: Option<&'a super::exlr8::SparkRequirements>,
     pub estimated_placement: Option<&'a Placement>,
+    /// Independently placed draft/MTP expert residency (mode, home, layers,
+    /// arena bytes, and per-layer unit-map fingerprints), when solved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_experts: Option<&'a crate::placement::DraftExpertPlacement>,
     pub memory_layout: &'a cuteafd_core::memory_layout::MemoryLayout,
     pub encoder: Option<&'a EncoderPlacement>,
     pub audio_encoder: Option<&'a EncoderPlacement>,
@@ -198,6 +202,20 @@ impl<'a> DeploymentSpec<'a> {
         // Canonical TP4 has no namespaced role; every other native V4.1 TP does.
         let spark_tp_role = (family == "deepseek_v41" && !exl3 && ranks != 0 && ranks != 4)
             .then(|| format!("tp{ranks}"));
+        let draft_experts = report.solver_placement.as_ref().and_then(|placement| placement.draft_experts.as_ref());
+        if let Some(placement) = report.solver_placement.as_ref() {
+            if let Some(draft) = draft_experts {
+                let exec = crate::placement::families::executor(family)
+                    .with_context(|| format!("{family}: draft experts placed but no executor modes are registered"))?;
+                exec.check_draft_experts(placement)?;
+                if matches!(draft.experts, crate::placement::ExpertHome::RtxWhole { .. } | crate::placement::ExpertHome::RtxTp2) {
+                    ensure!(
+                        spark_roles.iter().all(|role| role.drafter.is_none()),
+                        "{family}: RTX-resident draft experts conflict with a Spark drafter role"
+                    );
+                }
+            }
+        }
         Ok(Self { version: 1, family, snapshot: &report.snapshot,
             rtx_gpus: options.rtx_gpus, spark_ranks: physical, spark_expert_world: ranks,
             replay_records: report.replay_records, spark_roles,
@@ -213,7 +231,7 @@ impl<'a> DeploymentSpec<'a> {
             spark_admission: SparkAdmission::CoordinatorAuthoritative,
             launch: report.launch.as_ref(), exlr8: native.map(|n| &n.selection),
             spark_requirements: native.map(|n| &n.sparks),
-            estimated_placement: report.solver_placement.as_ref(), memory_layout,
+            estimated_placement: report.solver_placement.as_ref(), draft_experts, memory_layout,
             encoder: report.encoder.as_ref(), audio_encoder: report.audio_encoder.as_ref(),
             encoder_plan_hash: &report.encoder_plan_hash,
             artifact_requirements: ArtifactRequirements { pmul_roles, spark_packages, verify_live_identity: true,

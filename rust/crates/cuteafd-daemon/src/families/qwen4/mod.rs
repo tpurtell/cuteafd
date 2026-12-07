@@ -164,7 +164,8 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
     /// Directory with tokens.bin, optional layerNN.bin and logits.bin from
-    /// python/reference/families/qwen4/golden.py, or a published shared fidelity set.
+    /// python/reference/families/qwen4/golden.py, a published Flash Next fidelity set,
+    /// or the sealed Qwen4 MoE generated-target pilot (reference.json and rows/).
     #[arg(long)]
     pub golden: PathBuf,
     /// Compare exact-row graphed decode/verify logits and persistent state byte
@@ -224,7 +225,8 @@ pub(crate) struct GoldenArgs {
     pub token_check: Option<usize>,
     /// Greedy-decode this many tokens after the golden prompt (--prefill N
     /// truncates it) plainly and with MTP speculation at depth --mtp; the
-    /// outputs must match. Reports acceptance and step costs, then stops.
+    /// emitted target IDs and full row hashes must match. Qwen4 MoE takes
+    /// the sealed pilot prompt. Reports diagnostic acceptance and step costs.
     #[arg(long)]
     pub spec_decode: Option<usize>,
     /// Prefix-cache restore check at each token P (comma separated): prefill the first P tokens
@@ -985,12 +987,14 @@ mod weight_representation_tests {
                 residual: vec![],
                 hops: vec![],
                 tp2: None,
+                draft_experts: None,
                 items: vec![],
             },
             candidate: None,
             moe_layers: Some((0..10).collect()),
+            moe_experts: None,
             spark_sessions: None,
-            draft_budget: 1,
+            draft_budget: 0,
         };
         admitted.validate_layers(&(0..10).collect::<Vec<_>>())?;
         assert!(admitted.validate_layers(&(0..9).collect::<Vec<_>>()).is_err());
@@ -1523,7 +1527,7 @@ impl Opened {
 
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref())?;
+                &exec.owners, &exec.placement, &exec.onboard_layers, &exec.experts, spark_sessions.as_deref())?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so
@@ -1604,7 +1608,9 @@ impl Opened {
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         owners: &[usize], placement: &cuteafd_loader::placement::Placement,
-        onboard_layers: &[usize], spark_sessions: Option<&[u64]>)
+        onboard_layers: &[usize],
+        admitted_experts: &cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts,
+        spark_sessions: Option<&[u64]>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -1704,8 +1710,9 @@ impl Opened {
             placement: placement.clone(),
             candidate: None,
             moe_layers: Some(onboard_layers.to_vec()),
+            moe_experts: Some(admitted_experts.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
-            draft_budget: usize::from(plan.mtp),
+            draft_budget: 0,
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
@@ -1806,10 +1813,33 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         args.engine.slots = args.engine.slots.max(2 * members);
     }
     ensure!(args.step_rows > 0, "Qwen golden --step-rows must be nonzero");
-    let windows = if args.golden.join("manifest.json").try_exists()? && args.packed_check.is_some() {
+    let architecture = Qwen4Config::read(&args.engine.snapshot)?.architecture;
+    let published = args.golden.join("manifest.json").try_exists()?;
+    ensure!(!published || architecture == Qwen4Architecture::FlashNext,
+        "published Flash Next fidelity cannot score Qwen4 MoE; use its sealed generated-target pilot");
+    let moe_pilot = architecture == Qwen4Architecture::Moe && args.golden.join("reference.json").try_exists()?;
+    ensure!(args.mtp_oracle.is_none() || architecture == Qwen4Architecture::FlashNext,
+        "independent Qwen4 MoE draft oracle unavailable; use the target reference and native MTP LosslessSet");
+    ensure!(architecture != Qwen4Architecture::Moe || args.spec_decode.is_none() || moe_pilot,
+        "Qwen4 MoE spec-decode requires the sealed official target reference.json");
+    if moe_pilot {
+        ensure!(args.packed_check.is_none() && !args.wide_batch && !args.replay_check
+            && args.prefill.is_none() && !args.teacher_force && args.spec_keep.is_none() && args.token_check.is_none()
+            && args.resume_at.is_empty() && args.bench_prefill == 0 && args.bench_decode == 0,
+            "the Qwen4 MoE pilot supports generated target scoring or spec-decode");
+        ensure!(args.spec_decode.is_none() || (!args.nll && args.save_logits.is_none() && args.window.is_none()),
+            "spec-decode and generated target scoring are separate diagnostic runs");
+    }
+    let moe_reference = if moe_pilot { Some(mtp_golden::moe_target(&args.golden, &args.engine.snapshot)?) } else { None };
+    let windows = if published && args.packed_check.is_some() {
         Some(fidelity_windows(&args.golden, None,
             args.engine.prefill_packing == crate::shared::prefill_packing::PackingMode::Unrestricted)?)
-    } else if args.golden.join("manifest.json").try_exists()? {
+    } else if let Some(reference) = moe_reference.as_ref().filter(|_| args.spec_decode.is_none()) {
+        ensure!(args.nll && args.save_logits.is_some(), "Qwen4 MoE target scoring needs --nll --save-logits DIR");
+        let window = reference.windows.first().context("missing official Qwen4 MoE pilot window")?;
+        ensure!(args.window.as_ref().is_none_or(|id| id == &window.id), "unknown Qwen4 MoE pilot window");
+        Some(vec![window.clone()])
+    } else if published {
         ensure!(args.nll && args.save_logits.is_some(), "shared Qwen fidelity needs --nll --save-logits DIR");
         ensure!(args.prefill.is_none() && !args.teacher_force && args.spec_keep.is_none()
             && args.mtp_oracle.is_none() && args.token_check.is_none() && args.spec_decode.is_none()
@@ -1876,13 +1906,13 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         }
         if let Some(windows) = &windows {
             if args.wide_batch { return score_wide_batch(&args, &opened, engine, windows); }
-            return score_fidelity(&args, &opened, engine, windows);
+            return score_fidelity(&args, &opened, engine, windows, moe_reference.as_ref());
         }
         if let Some(dir) = &args.mtp_oracle {
             return mtp_golden::mtp_oracle(&args, &opened, engine, dir);
         }
         if let Some(count) = args.spec_decode {
-            return mtp_golden::spec_decode(&args, &opened, engine, count, args.engine.mtp);
+            return mtp_golden::spec_decode(&args, &opened, engine, count, args.engine.mtp, moe_reference.as_ref());
         }
         if let Some(steps) = args.token_check {
             return token_check(&args, &opened, engine, steps);
@@ -2041,11 +2071,19 @@ fn fidelity_chunks(tokens: usize, capacity: usize) -> Result<Vec<std::ops::Range
 }
 
 fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'_>,
-    windows: &[cuteafd_bench::reference::Window]) -> Result<()> {
+    windows: &[cuteafd_bench::reference::Window], moe_reference: Option<&cuteafd_bench::reference::Reference>) -> Result<()> {
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     use cuteafd_bench::{fidelity_dataset, fidelity_rows, reference::Fidelity};
     ensure!(engine.weights.layers.len() == opened.cfg.layers && opened.cfg.vocab_size == 248320,
         "Qwen fidelity needs every target layer and the published vocabulary");
+    let started = Instant::now();
+    let moe = moe_reference.is_some();
+    let rows = if moe { Some(mtp_golden::moe_rows(&args.golden, windows)?) } else { None };
+    let (label, revision, digest, kind) = if moe {
+        ("private-qwen4-moe-generated-pilot", mtp_golden::MOE_SNAPSHOT, mtp_golden::MOE_REFERENCE_SHA256, "full-vocabulary")
+    } else {
+        (fidelity_dataset::QWEN_CONFIG, fidelity_dataset::QWEN_REVISION, fidelity_dataset::QWEN_MANIFEST_SHA256, "top1024+tail")
+    };
     let root = args.save_logits.as_deref().context("shared Qwen fidelity requires --save-logits")?;
     std::fs::create_dir(root).context("Qwen fidelity output must be a new directory with an existing parent")?;
     let provenance = serde_json::json!({"prefill_rows":engine.prefill_rows,
@@ -2062,7 +2100,7 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
             prompt_ids: Some(window.tokens.clone()), score_from: Some(window.score_from),
             score_positions: Some(window.positions.iter().map(|p| p.pos).collect()), top_k: 32,
             want: window.want(), dump_rows: Some(dump.clone()), ..Default::default() });
-        probe.admitted("qwen4", &window.tokens, 0);
+        probe.admitted(if moe { "qwen4_moe" } else { "qwen4" }, &window.tokens, 0);
         probe.selected_score_path("prefill");
         probe.provenance(provenance.clone());
         let consumer = Some(probe.clone());
@@ -2077,8 +2115,12 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
         let mut score = window.score(&record.rows);
         ensure!(score.missing == 0 && score.non_finite == 0 && score.records.len() == window.positions.len(),
             "Qwen fidelity did not cover every finite scored row");
-        fidelity_rows::score_compact(vocab, window, &dump, &mut score)?;
-        println!("Qwen window {}: rows={} top-1={:.4}% mean NLL={:.8} mean KL(top1024+tail)={:.8}",
+        if let Some(rows) = &rows {
+            fidelity_rows::score(&args.golden.join("rows"), rows, window, &dump, &mut score)?;
+        } else {
+            fidelity_rows::score_compact(vocab, window, &dump, &mut score)?;
+        }
+        println!("Qwen window {}: rows={} top-1={:.4}% mean NLL={:.8} mean KL({kind})={:.8}",
             window.id, score.positions, score.top1 * 100.0, score.nll, score.kl);
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(root.join(format!("{}.json", window.id)))?;
         serde_json::to_writer(file, &serde_json::json!({"probe":record,"score":score}))?;
@@ -2087,13 +2129,30 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
         allocator.release(placement);
     }
     let score = Fidelity::from_records(records);
-    println!("Qwen prefill logits: rows={} top-1 agreement {:.4}% | mean NLL engine {:.8} | mean KL(top1024+tail) {:.8}",
+    println!("Qwen prefill logits: rows={} top-1 agreement {:.4}% | mean NLL engine {:.8} | mean KL({kind}) {:.8}",
         score.positions, score.top1 * 100.0, score.nll, score.kl);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("fidelity.json"))?;
+    if let Some(reference) = moe_reference {
+        use cuteafd_bench::fidelity::{Run, verdict};
+        let precision = cuteafd_bench::fidelity_precision::resolve(&reference.checkpoint,
+            Some(&args.engine.snapshot), &provenance, &reference.checkpoint, None)?;
+        let run = Run {
+            schema: "cuteafd.fidelity.run/2".into(), arm: "qwen4-golden".into(), family: Some("qwen4_moe".into()),
+            checkpoint: reference.checkpoint.clone(), set_sha256: reference.set_sha256.clone(), reference_sha256: digest.into(),
+            tier: "private-pilot".into(), path_shape: "prefill-shaped".into(), kl_kind: kind.into(), verify_rows: None,
+            dataset: Some(serde_json::json!({"config": label, "snapshot_revision": revision, "qualification": "private-pilot"})),
+            reference_selection: None, standard_balance: None, engine: "qwen4_moe".into(), settings: provenance,
+            seconds: started.elapsed().as_secs_f64(), score, floor_top1: reference.expect.top1_min,
+            floor_kl: reference.expect.kl_max, precision: Some(precision), tripwire_expect: reference.expect.tripwires.clone(),
+        };
+        let decision = verdict(&run);
+        serde_json::to_writer(file, &serde_json::json!({"run":run,"verdict":decision}))?;
+        ensure!(decision.pass, "Qwen4 MoE generated-target pilot failed: {:?}", decision.reasons);
+        return Ok(());
+    }
     serde_json::to_writer(file, &serde_json::json!({"schema":"cuteafd.qwen4.golden/1",
-        "reference_config":fidelity_dataset::QWEN_CONFIG,"reference_revision":fidelity_dataset::QWEN_REVISION,
-        "reference_manifest_sha256":fidelity_dataset::QWEN_MANIFEST_SHA256,
-        "path_shape":"prefill-shaped","kl_kind":"top1024+tail","provenance":provenance,"score":score}))?;
+        "reference_config":label,"reference_revision":revision,"reference_manifest_sha256":digest,
+        "path_shape":"prefill-shaped","kl_kind":kind,"provenance":provenance,"score":score}))?;
     Ok(())
 }
 

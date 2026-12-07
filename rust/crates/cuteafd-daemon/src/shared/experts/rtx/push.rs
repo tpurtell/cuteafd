@@ -446,10 +446,10 @@ pub(crate) enum CoordinatorExperts {
     Native { owners: Vec<WholeOwner> },
     /// Independently retired expert sets, in publication order on every GPU.
     Sets(Vec<CoordinatorExperts>),
-    /// Qwen4 MoE rank sets of every coordinator GPU (world `world`): the target prefix
-    /// `0..target` and, with `mtp`, the MTP shard, read from the checkpoint's own sources.
+    /// Qwen4 MoE rank sets of every active coordinator push GPU: admitted per-rank
+    /// target and (on rank 0 only) Whole MTP arenas, read from the checkpoint's own sources.
     Qwen4Moe { sources: std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>,
-        world: usize, target: usize, mtp: bool },
+        ranks: Vec<Vec<cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena>> },
 }
 
 impl CoordinatorExperts {
@@ -465,7 +465,11 @@ impl CoordinatorExperts {
                 && programs.role() == cuteafd_ffi::pmul1x::Role::Rtx, "PMUL push requires qualified RTX whole/TP2 programs"),
             Self::Exlr8 { budgets, .. } => ensure!(budgets.len() == gpus,
                 "coordinator EXLR8 budgets differ from dense ranks"),
-            Self::Qwen4Moe { world, .. } => ensure!(*world == gpus, "Qwen4 MoE rank sets differ from coordinator ranks"),
+            Self::Qwen4Moe { ranks, .. } => ensure!(
+                ranks.len() == gpus && ranks.iter().all(|sets| !sets.is_empty()),
+                "Qwen4 MoE push rank sets ({}) differ from active coordinator push ranks ({gpus})",
+                ranks.len()
+            ),
             Self::Whole { owners } | Self::Native { owners } => {
                 ensure!(!owners.is_empty(), "whole coordinator push needs expert owners");
                 let mut ranks = std::collections::BTreeSet::new();
@@ -493,11 +497,10 @@ impl CoordinatorExperts {
                 plans.extend(set.plans(catalog, gpu)?);
                 Ok(plans)
             }),
-            Self::Qwen4Moe { sources, world, target, mtp } => {
-                use cuteafd_loader::placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome};
+            Self::Qwen4Moe { sources, ranks } => {
                 use crate::shared::memory::push_coordinator::Qwen4MoeSet;
-                ExpertArena::assigned(&sources.inventory().geometry, ExpertHome::Rtx { world: *world, rank: gpu },
-                    0..*target, *mtp)?.into_iter()
+                ranks.get(gpu).context("Qwen4 MoE push rank out of range")?
+                    .iter().cloned()
                     .map(|arena| CoordinatorExpertPlan::qwen4moe(Qwen4MoeSet { sources: sources.clone(), arena }, gpu))
                     .collect()
             }

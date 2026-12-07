@@ -66,7 +66,7 @@ const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 /// (stage 4) and names the rest as refusals.
 pub const INKLING2: ExecutorModes = ExecutorModes { family: "inkling2",
     modes: &[LayerMode::HeadSplit, LayerMode::ContextSplit, WHOLE, LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner }],
-    hops: true, attention: AttentionPlacement::Heads };
+    draft_experts: &[], hops: true, attention: AttentionPlacement::Heads };
 
 /// Per-layer modes for a resolved placement: one GPU runs whole layers;
 /// `heads` splits every layer; `context` page-splits the global layers and
@@ -390,7 +390,7 @@ impl InklingInputs {
                 * modes.iter().filter(|m| **m == LayerMode::ContextSplit).count() as u64 } else { 0 },
             onboard_layers: count, max_pool_tokens_no_onboard: None, layers,
             movables: solved.decisions.draft_home.map(|gpu| (MovableId::Drafter, gpu)).into_iter().collect(),
-            expert_ranges, residual, hops, tp2,
+            expert_ranges, residual, hops, tp2, draft_experts: None,
             items: (0..self.gpus).map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<_, _>>()? };
         INKLING2.check(&placement).map_err(|error| invalid(error))?;

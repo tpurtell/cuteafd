@@ -745,7 +745,7 @@ pub(super) fn split_ownership_lanes(cfg: &Config, rows: usize, lanes: u64)
         attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0,
         onboard_layers: 0, max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Spark }).collect(),
         movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?,
-        hops: plan_hops(&modes, &spec)?, tp2: None, items: vec![] };
+        hops: plan_hops(&modes, &spec)?, tp2: None, draft_experts: None, items: vec![] };
     cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership::new(cfg, 2, LayerExecutionPlan::new(&placement, spec)?)
 }
 

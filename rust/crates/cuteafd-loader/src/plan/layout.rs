@@ -1650,7 +1650,7 @@ pub(crate) fn qwen_scratch_bytes(tokens: u64) -> u64 {
 }
 
 /// Resolve the serving representation, not the inventory's target-only defaults.
-fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, checkpoint: &super::Checkpoint,
+pub(crate) fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, checkpoint: &super::Checkpoint,
     model: &dyn super::FamilyModel, input: &super::PlanInput)
     -> anyhow::Result<(cuteafd_core::prefix::HostCacheGeometry, u64, u64)> {
     use anyhow::{Context, ensure};
@@ -1688,7 +1688,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
     let ranks = if id == "deepseek_v41" || options.head_split { options.rtx_bytes.len().clamp(1, 2) } else { 1 };
     let selected = CacheOptions { coordinator_ranks: ranks,
         attention_placement: Some(report.attention_placement),
-        native_mtp_layers: if matches!(id, "deepseek_v4" | "qwen4") { shape.native_layers } else { 0 },
+        native_mtp_layers: if matches!(id, "deepseek_v4" | "qwen4" | "qwen4_moe") { shape.native_layers } else { 0 },
         mimo_kv: crate::families::mimo_v2::MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
         minimax_kv: options.minimax_kv, dense_qwen_kv: options.dense_qwen_kv, qwen_kv: options.qwen_kv, mla_kv: options.mla_kv,
         hy4_flash_kv: options.hy4_flash_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv, ergo_kv: options.ergo_kv,
@@ -1711,7 +1711,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         crate::serving_capacity::glm_flash_placed_cache_geometry_rows(&cfg, cfg.layers, ranks,
             index, options.glmf_kda_state.bytes(), glmf_program_rows, attention, 0)?
     } else {
-        model.cache_geometry(if id == "qwen4" { CacheOptions { coordinator_ranks: 1, ..selected } }
+        model.cache_geometry(if matches!(id, "qwen4" | "qwen4_moe") { CacheOptions { coordinator_ranks: 1, ..selected } }
             else { selected })?.context("host cache layout unavailable")?
     };
     ensure!(!cache.ranks.is_empty(), "host cache has no owners");

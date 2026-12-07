@@ -1733,6 +1733,7 @@ impl ErgoRecipe<'_> {
             residual,
             hops,
             tp2,
+            draft_experts: None,
             items: (0..self.gpus)
                 .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
                 .collect::<Result<_, _>>()?,

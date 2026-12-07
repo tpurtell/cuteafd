@@ -1067,6 +1067,7 @@ impl Step5Recipe<'_> {
             residual: crate::placement::residual_homes(&self.attention, &spec)?,
             hops: crate::placement::plan_hops(&self.attention, &spec)?,
             tp2,
+            draft_experts: None,
             items: (0..self.gpus)
                 .map(|rank| solved.items(Location::coordinator(rank as u8)))
                 .collect::<Result<Vec<_>, _>>()?,

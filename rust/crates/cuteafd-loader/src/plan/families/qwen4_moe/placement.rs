@@ -201,13 +201,17 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             Ok(crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?.forecast()
+        let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?;
+        let known = recipe.forecast()?;
+        let exec = recipe.execution(&known)?;
+        Ok((known, exec))
     })();
-    let known = match result {
-        Ok(known) => known,
+    let (known, exec) = match result {
+        Ok(solved) => solved,
         Err(error) => return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
             "Supported shapes are 1-2 RTX with 0-8 Sparks."),
     };
+    report.solver_placement = Some(exec.placement);
     let mut devices = Vec::new();
     for (kind, count, location) in [(DeviceKind::Rtx, gpus, Location::coordinator as fn(u8) -> Location),
         (DeviceKind::Spark, ranks, |rank| spark(rank as usize))] {

@@ -1370,7 +1370,7 @@ mod draft_cli_tests {
                 experts: if cfg.dense[layer] { ExpertHome::Dense } else { ExpertHome::Spark },
             }).collect(),
             movables: vec![], expert_ranges: vec![ExpertRange { first: 3, layers: 0, peak_bytes: 0 }],
-            residual: vec![], hops: vec![], tp2: None, items: vec![],
+            residual: vec![], hops: vec![], tp2: None, draft_experts: None, items: vec![],
         };
         assert_eq!(admitted_step_experts(&cfg, &placement, false, true)?,
             engine::StepExperts { local_fp8: false, spark: true, tp2: false });

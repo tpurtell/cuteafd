@@ -878,8 +878,78 @@ struct Workspace<'a> {
 /// Facts needed to construct exactly one serving step workspace. There are no
 /// model weights or state banks in this factory; the owner derives these facts
 /// before making the same allocation calls used by the retained serving slots.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkspacePle { fp8: bool, row_bytes: usize }
+
+/// Matches `moe_plan.rs` (`cfg.ple_layers.iter().any(|&layer| owners[layer] == rank)`)
+/// over the engine's loaded layer ownership map.
+fn owner_has_ple(ple_layers: &[usize], state_map: &LayerStateMap, owner: usize) -> bool {
+    ple_layers.iter().any(|&layer| state_map.layers.get(layer).is_some_and(|home| home.owner == owner))
+}
+
+fn workspace_ple_for_owner(
+    ple_layers: &[usize],
+    state_map: &LayerStateMap,
+    owner: usize,
+    engine_ple: Option<WorkspacePle>,
+    mtp_only: bool,
+) -> Option<WorkspacePle> {
+    if mtp_only || !owner_has_ple(ple_layers, state_map, owner) {
+        None
+    } else {
+        engine_ple
+    }
+}
+
+fn validate_rank_ple_access(
+    ple_layers: &[usize],
+    state_map: &LayerStateMap,
+    owner: usize,
+    has_ple_rows: bool,
+    op: &str,
+) -> Result<()> {
+    ensure!(
+        owner_has_ple(ple_layers, state_map, owner),
+        "{op} invoked on rank {owner} which owns no PLE layer"
+    );
+    ensure!(
+        has_ple_rows,
+        "{op} invoked on rank {owner} without PLE gathered-row workspace"
+    );
+    Ok(())
+}
+
+fn workspace_scratch_programs(
+    arch: Qwen4Architecture,
+    decode: bool,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    ple: Option<WorkspacePle>,
+    mtp_only: bool,
+) -> Result<Vec<String>> {
+    let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
+    let namespace = prefix(arch);
+    let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
+        FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+    if mtp_only {
+        ensure!(ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
+    } else if let Some(ple) = ple {
+        if ple.fp8 {
+            names.push(FixedProgram::PleFp8.name(arch).to_owned());
+        } else {
+            ensure!(arch == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
+            names.push("qwen4_ple_bf16".to_owned());
+        }
+    }
+    for stem in ["gdn", "attn_projection", "attn_o"] {
+        names.push(format!("{namespace}{stem}_{cap}"));
+        if arch == Qwen4Architecture::FlashNext {
+            names.push(format!("{namespace}{stem}_w8_{cap}"));
+        }
+    }
+    names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
+    Ok(names)
+}
 
 struct WorkspaceFactory<'a, 'b> {
     library: &'a NativeLibrary,
@@ -891,6 +961,9 @@ struct WorkspaceFactory<'a, 'b> {
     decode_rows: usize,
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
+    /// Stage raw `ple_ids` only when the engine has no mapped PLE table.
+    stage_ple_ids: bool,
+    mtp_only: bool,
     unit_prefill: bool,
     has_sparks: bool,
     mtp: bool,
@@ -916,25 +989,10 @@ impl<'a> WorkspaceFactory<'a, '_> {
         -> Result<Workspace<'a>> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
         let h = self.cfg.hidden;
-        let cap = if !decode { "m4096" } else if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
+        let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
-        let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
-            FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-        if self.ple.is_some_and(|ple| ple.fp8) {
-            names.push(FixedProgram::PleFp8.name(arch).to_owned());
-        } else if arch == Qwen4Architecture::FlashNext {
-            names.push("qwen4_ple_bf16".to_owned());
-        } else {
-            ensure!(self.ple.is_none(), "Qwen4 MoE requires the checkpoint FP8 PLE table");
-        }
-        for stem in ["gdn", "attn_projection", "attn_o"] {
-            names.push(format!("{namespace}{stem}_{cap}"));
-            if arch == Qwen4Architecture::FlashNext {
-                names.push(format!("{namespace}{stem}_w8_{cap}"));
-            }
-        }
-        names.push(format!("{namespace}sparse_gqa{}_{cap}", self.kv_format.program_suffix()));
+        let names = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
         let mut scratch = 0;
         for name in names {
             // Flash Next also probes optional FP8 exports across its supported weight modes.
@@ -954,7 +1012,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         } else {
             super::admission::HostWorkspaceBytes::new(&self.cfg, t, decode, self.pages, self.pool_pages,
                 units, self.has_sparks, self.mtp,
-                self.ple.is_none(), logit_rows, self.single_owner)?
+                self.stage_ple_ids, logit_rows, self.single_owner)?
         };
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
@@ -1241,7 +1299,8 @@ pub(crate) struct Qwen4Engine<'a> {
     /// Active decode/verify row capacity (`64` or `128`).
     pub decode_rows: usize,
     /// Deferred MTP drafts of a cycle: U32 [MTP_DEFERRED_STEPS, decode_rows].
-    mtp_drafts: Dev<'a>,
+    /// Allocated only when native MTP weights are loaded.
+    mtp_drafts: Option<Dev<'a>>,
     pub(super) attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
 }
 
@@ -1289,7 +1348,7 @@ type Forced<'h> = Option<&'h dyn Fn(usize) -> Option<Vec<u8>>>;
 
 impl<'a> Qwen4Engine<'a> {
     pub(crate) fn decode_cap(&self) -> &'static str {
-        if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
+        decode_cap_for(self.decode_rows)
     }
 
     fn is_decode_cap(cap: &str) -> bool {
@@ -1332,7 +1391,7 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
-        let decode_cap = if decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
+        let decode_cap = decode_cap_for(decode_rows);
         let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
         let gdn_commit_program = gdn_commit.name(cfg.architecture);
         ensure!(!ranks.is_empty() && ranks.len() <= 2, "Qwen supports one or two attention owners");
@@ -1406,9 +1465,11 @@ impl<'a> Qwen4Engine<'a> {
             ensure!(mtp.layer.device()? == home.id, "Qwen MTP must stay on owner zero");
         }
         let ple_owner = cfg.ple_layers.first().filter(|&&index| index < owners.len()).map(|&index| owners[index]);
-        if let (Some(table), Some(owner)) = (&ple, ple_owner) {
-            ensure!(table.device == ranks[owner].0.id,
-                "Qwen PLE table must load on its attention owner");
+        if let Some(table) = &ple {
+            for &index in cfg.ple_layers.iter().filter(|&&index| index < owners.len()) {
+                ensure!(table.device == ranks[owners[index]].0.id,
+                    "Qwen PLE table must load on its attention owner");
+            }
         }
         let (ple_state, ple_replay) = if weights.layers.len() > cfg.ple_layers.first().copied().unwrap_or(usize::MAX) {
             let _ple_scope = ranks[ple_owner.context("Qwen PLE state owner")?].0.enter()?;
@@ -1419,15 +1480,16 @@ impl<'a> Qwen4Engine<'a> {
         };
         // The MTP layer's own attention cache and its per-slot stash of target
         // rows (snapshotted with the rest of a slot's state) are drafter state.
-        let (mtp_kv, mtp_pending) = if weights.mtp.is_some() {
+        let (mtp_kv, mtp_pending, mtp_drafts) = if weights.mtp.is_some() {
             let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_record_bytes)?;
             let arena = zeroed(records + keys + pooled, Tag::drafter_kv("qwen4/mtp-kv-arena"))?;
             (Some((Rc::new(Allocation::view(&arena, 0, records)?),
                 Rc::new(Allocation::view(&arena, records, keys)?),
                 Rc::new(Allocation::view(&arena, records + keys, pooled)?))),
-             Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?))
+             Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?),
+             Some(zeroed(MTP_DEFERRED_STEPS * decode_rows * 4, Tag::drafter_workspace("qwen4/mtp-drafts"))?))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
         Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape: None, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
@@ -1446,7 +1508,7 @@ impl<'a> Qwen4Engine<'a> {
             packed_row_cap: Cell::new(None),
             l2: None, embedding,
             decode_rows,
-            mtp_drafts: zeroed(MTP_DEFERRED_STEPS * decode_rows * 4, Tag::drafter_workspace("qwen4/mtp-drafts"))?,
+            mtp_drafts,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -1673,6 +1735,12 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(experts.local_layers == planned
             && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
             "Qwen resident expert IDs differ from admitted homes");
+        validate_moe_mtp_mode(
+            self.cfg.architecture,
+            matches!(&experts.mtp, Some(MtpExperts::Tp2(_))),
+            placement.draft_experts.is_some(),
+            experts.mtp.is_some(),
+        )?;
         if let Some(mtp) = &experts.mtp {
             if matches!(mtp, MtpExperts::Tp2(_)) {
                 ensure!(self.gdn_banks.len() == 2, "Qwen TP2 MTP experts require two attention owners");
@@ -1800,14 +1868,14 @@ impl<'a> Qwen4Engine<'a> {
                 if slot.borrow().is_none() {
                     *slot.borrow_mut() = Some(self.workspace_rows(shape.unit_rows as usize, false,
                         1, shape.slot_rows() as usize,
-                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize)?);
+                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize, false)?);
                 }
                 Ok(())
             })?;
         }
         if self.weights.mtp.is_some() && self.mtp_prefill_workspace.borrow().is_none() {
             *self.mtp_prefill_workspace.borrow_mut() = Some(self.on_owner(0, ||
-                self.workspace(self.mtp_prefill_rows(), false, 1))?);
+                self.workspace_mtp_prefill(self.mtp_prefill_rows()))?);
         }
         Ok(())
     }
@@ -2213,6 +2281,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(crate) fn mtp_keep_last_pending(&self, slot: i32, last: usize) -> Result<()> {
+        self.require_mtp_owner0("mtp_keep_last_pending")?;
         let pending = self.mtp_pending.as_ref().context("MTP stash absent")?;
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots && last < MTP_PENDING_ROWS, "invalid MTP snapshot pending row");
@@ -2291,20 +2360,33 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn workspace(&self, t: usize, decode: bool, logit_rows: usize) -> Result<Workspace<'a>> {
-        self.workspace_rows(t, decode, logit_rows, t, 0, 0)
+        self.workspace_rows(t, decode, logit_rows, t, 0, 0, false)
     }
 
-    fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize)
+    /// Standalone prefill workspace for MTP layer 0: omits unused PLE gather storage and scratch.
+    fn workspace_mtp_prefill(&self, t: usize) -> Result<Workspace<'a>> {
+        self.workspace_rows(t, false, 1, t, 0, 0, true)
+    }
+
+    fn rank_owns_ple(&self, owner: usize) -> bool {
+        owner_has_ple(&self.cfg.ple_layers, &self.state_map, owner)
+    }
+
+    fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize, mtp_only: bool)
         -> Result<Workspace<'a>> {
         self.allow_workspace_creation()?;
+        let owner = self.active_owner.get();
+        let engine_ple = self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes });
         WorkspaceFactory {
             library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
             pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
             decode_rows: self.decode_rows, kv_format: self.kv_format,
-            ple: self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }),
+            ple: workspace_ple_for_owner(&self.cfg.ple_layers, &self.state_map, owner, engine_ple, mtp_only),
+            stage_ple_ids: self.ple.is_none(),
+            mtp_only,
             unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
             mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
-            bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
+            bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
         }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
 
@@ -2351,10 +2433,30 @@ impl<'a> Qwen4Engine<'a> {
             .with_context(|| format!("Qwen state stream missing for device {device_id}"))
     }
 
+    fn require_mtp_owner0(&self, op: &str) -> Result<()> {
+        validate_mtp_owner0(
+            self.active_owner.get(),
+            self.library.cuda_get_device()?,
+            self.gdn_banks[0].device.id,
+            self.execution_stream(),
+            self.gdn_banks[0].stream,
+            op,
+        )
+    }
+
+    fn mtp_drafts_buffer(&self) -> Result<&Dev<'a>> {
+        self.mtp_drafts.as_ref().context("MTP deferred drafts buffer absent (MTP is disabled)")
+    }
+
     fn download(&self, dev: &Dev<'_>, bytes: usize) -> Result<Vec<u8>> {
         let stream = &self.rank_streams[self.active_owner.get()];
-        stream.drain()?;
+        validate_download_buffer(dev.buffer.device_id, stream.device.id, bytes, dev.buffer.bytes)?;
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = vec![0u8; bytes];
+        // `Stream::copy_d2h` invokes `cuteafd_copy_d2h`, which enqueues an async D2H copy
+        // ordered on `stream` followed by one `cudaStreamSynchronize(stream)`.
         stream.copy_d2h(&mut out, cuteafd_ffi::CuteafdDeviceBuffer { bytes, ..dev.buffer })?;
         Ok(out)
     }
@@ -2542,7 +2644,7 @@ impl<'a> Qwen4Engine<'a> {
                     self.drain_state()?;
                     *slot.borrow_mut() = Some(self.workspace_rows(shape.unit_rows as usize, false,
                         retained_rows, shape.slot_rows() as usize,
-                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize)?);
+                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize, false)?);
                 }
                 Ok(())
             })?;
@@ -2886,6 +2988,7 @@ impl<'a> Qwen4Engine<'a> {
     /// workspace, else the prefill one) into the MTP stash: `(state slot,
     /// first step row, rows, first stash row)` per sequence.
     pub fn mtp_stash(&self, decode: bool, rows: &[(i32, usize, usize, usize)]) -> Result<()> {
+        self.require_mtp_owner0("mtp_stash")?;
         let pending = self.mtp_pending.as_ref().context("MTP is not loaded")?;
         let (last_decode, cur) = self.last_streams.get();
         ensure!(last_decode == decode, "the stash reads the last step's workspace");
@@ -2928,6 +3031,7 @@ impl<'a> Qwen4Engine<'a> {
     pub(super) fn mtp_step_with_tables(&self, decode: bool, groups: &[MtpGroup<'_>], source: MtpSource,
         heads: &[usize], tokens: MtpTokens<'_>, output: MtpOut, packed: Option<AttentionTables>)
         -> Result<(Vec<(u32, f32)>, Option<Vec<f32>>)> {
+        self.require_mtp_owner0("mtp_step")?;
         if packed.is_some() {
             ensure!(!decode && self.gdn_banks.len() == 1 && self.execution_stream() == self.gdn_banks[0].stream
                 && self.decode_workspace.try_borrow().is_err(), "Qwen MTP requires the packed decode-table lease");
@@ -2994,7 +3098,11 @@ impl<'a> Qwen4Engine<'a> {
         let separate = !decode && self.prefill_shape.is_some();
         let slot = if decode { &self.decode_workspace } else if separate { &self.mtp_prefill_workspace } else { &self.workspace };
         if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(self.workspace(capacity, decode, if decode { self.decode_rows } else { 1 })?);
+            *slot.borrow_mut() = Some(if separate {
+                self.workspace_mtp_prefill(capacity)?
+            } else {
+                self.workspace(capacity, decode, if decode { self.decode_rows } else { 1 })?
+            });
         }
         let workspace = slot.borrow();
         let w = workspace.as_ref().context("workspace")?;
@@ -3038,7 +3146,7 @@ impl<'a> Qwen4Engine<'a> {
                 ensure!(step < MTP_DEFERRED_STEPS && index.iter().all(|&i| (i as usize) < self.decode_rows),
                     "MTP chain step reads draft step {step}");
                 self.stage_table(w, &w.ids, index)?;
-                let drafts = Self::region(&self.mtp_drafts, step * self.decode_rows * 4, self.decode_rows * 4);
+                let drafts = Self::region(self.mtp_drafts_buffer()?, step * self.decode_rows * 4, self.decode_rows * 4);
                 // SAFETY: the drafts of `step` and the staged indices are ordered on this
                 // stream before the gather; `x` holds t rows.
                 unsafe { self.embedding.embed_device_ids(drafts, Some((w.ids.buffer.ptr.cast_const(), index)), t, 1,
@@ -3097,7 +3205,7 @@ impl<'a> Qwen4Engine<'a> {
         let logits = match output {
             MtpOut::Defer { step } => {
                 ensure!(step < MTP_DEFERRED_STEPS, "deferred MTP step {step}");
-                let at = Self::region(&self.mtp_drafts, step * self.decode_rows * 4, n * 4);
+                let at = Self::region(self.mtp_drafts_buffer()?, step * self.decode_rows * 4, n * 4);
                 // SAFETY: both regions are live; the stream orders the copy after the argmax.
                 unsafe { crate::shared::memory::device::copy_device_ordered(self.library, at, Self::region(&w.argmax, 0, n * 4), n * 4, self.execution_stream())? };
                 return Ok((Vec::new(), None));
@@ -3114,8 +3222,9 @@ impl<'a> Qwen4Engine<'a> {
     /// The deferred drafts of a cycle's steps: `counts[s]` drafts of step `s`
     /// (synchronizes).
     pub fn mtp_drafts(&self, counts: &[usize]) -> Result<Vec<Vec<u32>>> {
+        self.require_mtp_owner0("mtp_drafts")?;
         ensure!(counts.len() <= MTP_DEFERRED_STEPS && counts.iter().all(|&n| n <= self.decode_rows), "deferred drafts");
-        let bytes = self.download(&self.mtp_drafts, counts.len() * self.decode_rows * 4)?;
+        let bytes = self.download(self.mtp_drafts_buffer()?, counts.len() * self.decode_rows * 4)?;
         Ok(counts.iter().enumerate().map(|(s, &n)| (0..n).map(|i| {
             let at = (s * self.decode_rows + i) * 4;
             u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
@@ -3124,6 +3233,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// The last MTP step's output streams (BF16 [rows, 4, H]).
     pub fn mtp_output(&self, rows: usize) -> Result<Vec<u8>> {
+        self.require_mtp_owner0("mtp_output")?;
         let (decode, cur) = self.mtp_streams.get();
         let workspace = if decode { self.decode_workspace.borrow() }
             else if self.prefill_shape.is_some() { self.mtp_prefill_workspace.borrow() } else { self.workspace.borrow() };
@@ -3735,6 +3845,11 @@ impl<'a> Qwen4Engine<'a> {
     fn ple_consumed(&self, key: &GraphKey) -> Result<()> {
         if self.cfg.ple_layers.contains(&key.segment) {
             if let Some(ple) = &self.ple {
+                ensure!(
+                    self.rank_owns_ple(self.active_owner.get()),
+                    "ple_consumed invoked on rank {} which owns no PLE layer",
+                    self.active_owner.get()
+                );
                 // SAFETY: this segment is the last work queued on the stream.
                 unsafe { ple.mapped().consumed(self.execution_stream())?; }
             }
@@ -3802,9 +3917,12 @@ impl<'a> Qwen4Engine<'a> {
     /// Late landing, outside graph capture: preceding-layer work is already
     /// queued before waiting for this consumer's rows.
     fn finish_ple(&self, w: &Workspace<'_>) -> Result<()> {
-        let (Some(table), Some((rows, _))) = (self.ple.as_ref(), &w.ple_rows) else {
+        let Some(table) = self.ple.as_ref() else {
             return Ok(());
         };
+        validate_rank_ple_access(&self.cfg.ple_layers, &self.state_map, self.active_owner.get(),
+            w.ple_rows.is_some(), "finish_ple")?;
+        let (rows, _) = w.ple_rows.as_ref().context("PLE layer without gathered-row workspace")?;
         let pending = self.ple_pending.borrow_mut().take().context("the step's PLE rows were not gathered")?;
         let dst = w.ple_slot_buffer(rows, self.cfg.ple_rows(), table.row_bytes);
         // SAFETY: the engine owns this stream; each wave slot's PLE slice outlives the step.
@@ -3814,6 +3932,8 @@ impl<'a> Qwen4Engine<'a> {
 
     fn ple(&self, w: &Workspace<'_>, streams: &Dev<'_>, layer: &Qwen4Layer<'_>, rows: Scalar, spec: bool)
         -> Result<()> {
+        validate_rank_ple_access(&self.cfg.ple_layers, &self.state_map, self.active_owner.get(),
+            w.ple_rows.is_some(), "ple")?;
         let table = self.ple.as_ref().context("PLE layer without the n-gram table")?;
         let state = self.ple_state.as_ref().context("PLE conv state")?;
         let replay = self.ple_replay.as_ref().context("PLE replay record")?;
@@ -3863,12 +3983,11 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn kv_program(&self, stem: &str) -> String {
-        format!("{}{stem}{}", prefix(self.cfg.architecture), self.kv_format.program_suffix())
+        kv_program_name(self.cfg.architecture, self.kv_format, stem)
     }
 
     fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        let namespace = prefix(self.cfg.architecture);
-        if Self::w8(layer) { format!("{namespace}{stem}_w8_{cap}") } else { format!("{namespace}{stem}_{cap}") }
+        layer_program_name(self.cfg.architecture, Self::w8(layer), stem, cap)
     }
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)
@@ -4035,6 +4154,7 @@ impl<'a> Qwen4Engine<'a> {
                 ensure!(index == self.cfg.layers, "unknown Qwen expert layer {index}");
                 match experts.mtp.as_ref().context("Qwen independent MTP expert owner missing")? {
                     MtpExperts::Whole(whole) => {
+                        self.require_mtp_owner0("moe_mtp_whole")?;
                         let input = if whole.uses_fp8_input() { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
                             else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
                         // SAFETY: target and MTP share one serialized owner-zero stream,
@@ -4511,6 +4631,104 @@ fn validate_prefill_span(rows: usize, start: usize, admitted_span: usize, max_co
     Ok(())
 }
 
+pub(super) fn validate_mtp_owner0(
+    active_owner: usize,
+    current_device: i32,
+    owner0_device: i32,
+    active_stream: *mut c_void,
+    owner0_stream: *mut c_void,
+    op: &str,
+) -> Result<()> {
+    ensure!(
+        active_owner == 0,
+        "Qwen MTP {op} must execute on owner 0, got active owner {active_owner}"
+    );
+    ensure!(
+        current_device == owner0_device,
+        "Qwen MTP {op} active CUDA device {current_device} differs from owner 0 device {owner0_device}"
+    );
+    ensure!(
+        active_stream == owner0_stream,
+        "Qwen MTP {op} execution stream differs from owner 0 stream"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_download_buffer(
+    buffer_device: i32,
+    stream_device: i32,
+    requested: usize,
+    buffer_bytes: usize,
+) -> Result<()> {
+    ensure!(
+        buffer_device == stream_device,
+        "Qwen download buffer device {buffer_device} differs from active stream device {stream_device}"
+    );
+    ensure!(
+        requested <= buffer_bytes,
+        "Qwen download of {requested} bytes exceeds buffer extent {buffer_bytes}"
+    );
+    Ok(())
+}
+
+pub(super) const fn decode_cap_for(decode_rows: usize) -> &'static str {
+    if decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
+}
+
+pub(super) fn kv_program_name(
+    arch: Qwen4Architecture,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    stem: &str,
+) -> String {
+    format!("{}{stem}{}", prefix(arch), kv_format.program_suffix())
+}
+
+pub(super) fn layer_program_name(arch: Qwen4Architecture, w8: bool, stem: &str, cap: &str) -> String {
+    let namespace = prefix(arch);
+    if w8 {
+        format!("{namespace}{stem}_w8_{cap}")
+    } else {
+        format!("{namespace}{stem}_{cap}")
+    }
+}
+
+/// Largest live verify batch width whose forward math is guaranteed bitwise identical
+/// to serial 1-row decode (`verify_device(..., false)`).
+///
+/// - `Qwen4Architecture::Moe`: every operator (including `qwen4moe_ple_fp8`, which uses
+///   `TmaBf16Projection(..., tiles_by_rows=())`, direct-reduction `qwen4moe_sparse_gqa`,
+///   static-capacity `qwen4moe_w8a8`, and split-K-disabled `VocabularyHead::launch_tensor_invariant`)
+///   uses one row-count-invariant accumulation order across all `1..=DECODE_ROWS`.
+/// - `Qwen4Architecture::FlashNext`: without PLE, all decode operators are row-count invariant
+///   through `DECODE_ROWS`; with PLE loaded, `qwen4_ple_{fp8,bf16}` uses `RoutedBf16Projection(12800, 2560)`
+///   which switches from SIMT (`SkinnyBf16Gemv`) to MMA (`TmaBf16Projection`) above 24 rows
+///   (`ple_packed_cap`).
+pub(super) fn exact_verify_rows(arch: Qwen4Architecture, has_ple: bool) -> usize {
+    match arch {
+        Qwen4Architecture::Moe => DECODE_ROWS,
+        Qwen4Architecture::FlashNext => super::programs::ple_packed_cap(DECODE_ROWS, has_ple),
+    }
+}
+
+pub(super) fn validate_moe_mtp_mode(
+    arch: Qwen4Architecture,
+    is_tp2: bool,
+    draft_experts_present: bool,
+    mtp_present: bool,
+) -> Result<()> {
+    if arch == Qwen4Architecture::Moe {
+        ensure!(
+            !is_tp2,
+            "Qwen4 MoE native MTP runs Whole on rank 0; TP2 MTP experts are disallowed"
+        );
+        ensure!(
+            draft_experts_present == mtp_present,
+            "Qwen4 MoE hybrid MTP presence ({mtp_present}) disagrees with Placement::draft_experts ({draft_experts_present})"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod gather_recovery_tests {
     /// #1817: every Qwen submission boundary takes the request-local path,
@@ -4812,6 +5030,25 @@ mod prefill_unit_tests {
                     })?;
                     let planned = admitted.items.iter().find(|item| item.1 == "prefill step").unwrap().2;
                     assert_eq!(planned, runtime, "{shape:?}, MTP {mtp}, PLE {mapped:?}");
+                    if mtp {
+                        // Standalone MTP prefill workspace omits unused PLE gather storage and terminal rows.
+                        let mut mtp_buffers = vec![rows * 4 * h * 2, rows * 4 * h * 2, rows * 4 * 2,
+                            rows * h * 2, rows * h * 2, rows * h * 2, rows * h * 2,
+                            rows * heads * hd * 2, rows * heads * hd * 2,
+                            rows * cfg.index_heads as u64 * INDEX_DIM as u64 * 2, rows * heads * hd * 2,
+                            rows * (cfg.index_budget / BLOCK) as u64 * 4, rows * SPARSE_TOPK as u64 * 4,
+                            rows * 4, 0, 0, cfg.vocab_size as u64 * 4,
+                            rows * cfg.experts as u64 * 4, rows * topk * 4, rows * topk * 4,
+                            rows * (h + h / 32), rows * 4, 8, 8, VOCABULARY_HEAD_WORKSPACE as u64];
+                        mtp_buffers.extend([tables.positions, tables.rope_positions, tables.block_rope_positions,
+                            tables.kv_slots, tables.slots, tables.seq_first, tables.pool_slots,
+                            tables.cache_lengths, tables.page_table, tables.pool_table, tables.ple_ids, tables.ids]
+                            .map(|bytes| bytes as u64));
+                        mtp_buffers.push(rows * 4);
+                        let mtp_runtime = mtp_buffers.into_iter().map(|bytes| bytes.max(256)).sum::<u64>();
+                        let mtp_planned = admitted.items.iter().find(|item| item.1 == "prefill MTP step").unwrap().2;
+                        assert_eq!(mtp_planned, mtp_runtime, "MTP prefill {shape:?}, PLE {mapped:?}");
+                    }
                 }
             }
         }
@@ -4852,6 +5089,149 @@ mod prefill_unit_tests {
                 assert!(covered.windows(2).all(|pair| pair[0].end == pair[1].start));
             }
         }
+    }
+
+    #[test]
+    fn tp2_rank_ple_workspace_gates_on_rank_ple_ownership_and_fails_closed() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_loader::serving_capacity::qwen_graphs::qwen_step_workspace_requests;
+        use std::collections::BTreeMap;
+
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        assert_eq!(cfg.layers, 40);
+        // Checkpoint `ple_layer_ids: [2]` maps to 0-based decoder layer 1.
+        assert_eq!(cfg.ple_layers, vec![1]);
+
+        let manifest_rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let scratch_by_name: BTreeMap<String, usize> = manifest_rows.iter().map(|entry| {
+            let name = entry["name"].as_str().unwrap().to_owned();
+            let bytes = entry["scratch"].get("scratch").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            (name, bytes)
+        }).collect();
+        let max_scratch = |names: &[String]| -> usize {
+            names.iter().map(|name| *scratch_by_name.get(name).unwrap_or_else(|| panic!("missing {name}"))).max().unwrap_or(0)
+        };
+
+        // 2x RTX TP2 layout matching Gate B1: layers 0..16 on rank 0, 16..40 on rank 1.
+        let owners_r0_ple: Vec<usize> = (0..cfg.layers).map(|layer| usize::from(layer >= 16)).collect();
+        let state_map = hybrid_state_map(&cfg, &cfg.attention, Some(Qwen4Attention::Full), &owners_r0_ple, 2)?;
+        let row_bytes = cfg.ple_dim / cfg.ple_rows();
+        assert_eq!((cfg.ple_rows(), row_bytes), (16, 128));
+        let engine_ple = Some(WorkspacePle { fp8: true, row_bytes });
+
+        // Exact predicate parity with `moe_plan.rs:2121-2122`:
+        // `let ple = cfg.ple_layers.iter().any(|&layer| owners[layer] == rank);`
+        for rank in 0..2 {
+            let planner_ple = cfg.ple_layers.iter().any(|&layer| owners_r0_ple[layer] == rank);
+            assert_eq!(owner_has_ple(&cfg.ple_layers, &state_map, rank), planner_ple);
+            assert_eq!(
+                workspace_ple_for_owner(&cfg.ple_layers, &state_map, rank, engine_ple, false),
+                if planner_ple { engine_ple } else { None },
+            );
+            // Standalone MTP prefill workspace never attaches PLE on any rank.
+            assert_eq!(
+                workspace_ple_for_owner(&cfg.ple_layers, &state_map, rank, engine_ple, true),
+                None,
+            );
+        }
+
+        let r0_ple = workspace_ple_for_owner(&cfg.ple_layers, &state_map, 0, engine_ple, false);
+        let r1_ple = workspace_ple_for_owner(&cfg.ple_layers, &state_map, 1, engine_ple, false);
+        assert_eq!(r0_ple, engine_ple);
+        assert_eq!(r1_ple, None);
+
+        // Decode workspace: rank 0 includes `qwen4moe_ple_fp8` (234,881,024 B);
+        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
+        for decode_rows in [64usize, 128] {
+            let r0_names = workspace_scratch_programs(
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
+            )?;
+            let r1_names = workspace_scratch_programs(
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false,
+            )?;
+            assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+            assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+            assert_eq!(max_scratch(&r0_names), 234_881_024);
+            assert_eq!(max_scratch(&r1_names), 138_444_800);
+            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 96_436_224);
+
+            // Rank 1 decode workspace omits both `ple_rows` and `local` PLE IDs.
+            let r0_req = qwen_step_workspace_requests(
+                &cfg, decode_rows as u64, 1, true, 0,
+                r0_ple.map(|p| p.row_bytes as u64), max_scratch(&r0_names) as u64, 0,
+            );
+            let r1_req = qwen_step_workspace_requests(
+                &cfg, decode_rows as u64, 1, true, 0,
+                r1_ple.map(|p| p.row_bytes as u64), max_scratch(&r1_names) as u64, 0,
+            );
+            let ple_staging = decode_rows as u64 * cfg.ple_rows() as u64 * (8 + row_bytes as u64);
+            assert_eq!(r0_req.activation.len() - r1_req.activation.len(), 2);
+            assert_eq!(r0_req.bytes() - r1_req.bytes(), 96_436_224 + ple_staging);
+        }
+
+        // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
+        // MTP-only prefill also omits PLE and fails closed if handed `ple: Some(...)`.
+        let prefill_r1_names = workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false,
+        )?;
+        assert!(!prefill_r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+        let mtp_names = workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true,
+        )?;
+        assert!(!mtp_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+        assert!(workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true,
+        ).is_err());
+
+        let prefill_r0_req = qwen_step_workspace_requests(
+            &cfg, 4096, 1, false, 0, r0_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+        );
+        let prefill_r1_req = qwen_step_workspace_requests(
+            &cfg, 4096, 1, false, 0, r1_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+        );
+        assert_eq!(prefill_r0_req.activation.len() - prefill_r1_req.activation.len(), 2);
+        assert_eq!(
+            prefill_r0_req.bytes() - prefill_r1_req.bytes(),
+            4096 * cfg.ple_rows() as u64 * (8 + row_bytes as u64),
+        );
+
+        // Also cover explicit `ple_layers = [2]` (0-based) and inverted ownership where rank 1 owns PLE.
+        assert!(owner_has_ple(&[2], &state_map, 0));
+        assert!(!owner_has_ple(&[2], &state_map, 1));
+        let owners_r1_ple: Vec<usize> = (0..cfg.layers).map(|layer| usize::from(layer >= 1)).collect();
+        let state_map_r1 = hybrid_state_map(&cfg, &cfg.attention, Some(Qwen4Attention::Full), &owners_r1_ple, 2)?;
+        assert_eq!(workspace_ple_for_owner(&cfg.ple_layers, &state_map_r1, 0, engine_ple, false), None);
+        assert_eq!(workspace_ple_for_owner(&cfg.ple_layers, &state_map_r1, 1, engine_ple, false), engine_ple);
+
+        // FlashNext non-PLE rank omits both `qwen4_ple_fp8` and `qwen4_ple_bf16` scratch.
+        let flash_r0_fp8 = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
+            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false,
+        )?;
+        let flash_r0_bf16 = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
+            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false,
+        )?;
+        let flash_r1_none = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false,
+        )?;
+        assert!(flash_r0_fp8.iter().any(|n| n == "qwen4_ple_fp8") && !flash_r0_fp8.iter().any(|n| n == "qwen4_ple_bf16"));
+        assert!(flash_r0_bf16.iter().any(|n| n == "qwen4_ple_bf16") && !flash_r0_bf16.iter().any(|n| n == "qwen4_ple_fp8"));
+        assert!(!flash_r1_none.iter().any(|n| n == "qwen4_ple_fp8" || n == "qwen4_ple_bf16"));
+
+        // Fail-closed runtime PLE guard: non-PLE ranks and workspaces without `ple_rows` are rejected.
+        validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, true, "finish_ple")?;
+        validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, true, "ple")?;
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, false, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, false, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, true, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, false, "ple").is_err());
+        Ok(())
     }
 
     const LIVE: [&str; 6] = ["streams0", "streams1", "inject", "x", "delta", "shared"];
@@ -5197,5 +5577,241 @@ mod owner_state_tests {
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
             < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));
+    }
+
+    #[test]
+    fn mtp_owner0_download_and_moe_mode_guards_fail_closed() -> Result<()> {
+        let s0 = 0x1000usize as *mut c_void;
+        let s1 = 0x2000usize as *mut c_void;
+        validate_mtp_owner0(0, 0, 0, s0, s0, "mtp_step")?;
+        assert!(validate_mtp_owner0(1, 0, 0, s0, s0, "mtp_step").is_err());
+        assert!(validate_mtp_owner0(0, 1, 0, s0, s0, "mtp_step").is_err());
+        assert!(validate_mtp_owner0(0, 0, 0, s1, s0, "mtp_step").is_err());
+
+        validate_download_buffer(0, 0, 16, 64)?;
+        validate_download_buffer(0, 0, 0, 0)?;
+        assert!(validate_download_buffer(1, 0, 16, 64).is_err());
+        assert!(validate_download_buffer(0, 0, 65, 64).is_err());
+
+        validate_moe_mtp_mode(Qwen4Architecture::Moe, false, true, true)?;
+        validate_moe_mtp_mode(Qwen4Architecture::Moe, false, false, false)?;
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, true, true, true).is_err());
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, false, true, false).is_err());
+        assert!(validate_moe_mtp_mode(Qwen4Architecture::Moe, false, false, true).is_err());
+        // FlashNext retains independent behavior.
+        validate_moe_mtp_mode(Qwen4Architecture::FlashNext, true, false, true)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod verify_invariance_tests {
+    use super::*;
+    use cuteafd_core::{
+        coordinator_programs::AttentionReductionPlan, GqaRowServingLayout, PhysicalKvLayout,
+    };
+    use cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecodeVerifyDispatch {
+        decode_cap: &'static str,
+        hc_pre: &'static str,
+        hc_post_pre: &'static str,
+        hc_post: &'static str,
+        head: &'static str,
+        shared: &'static str,
+        router_scores: &'static str,
+        index_expand: &'static str,
+        add: &'static str,
+        ple: Option<&'static str>,
+        gdn: String,
+        attn_projection: String,
+        attn_post: String,
+        index_topk: String,
+        sparse_gqa: String,
+        attn_o: String,
+        attention_plan_rows: usize,
+        fp8_head_span_count: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_decode_verify_dispatch(
+        arch: Qwen4Architecture,
+        decode_rows: usize,
+        w8: bool,
+        kv_format: GqaRowServingLayout,
+        has_ple: bool,
+        ple_fp8: bool,
+        attention_plan: AttentionReductionPlan,
+        live_rows: usize,
+        _spec: bool,
+    ) -> Result<DecodeVerifyDispatch> {
+        let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        ensure!(live_rows > 0 && live_rows <= decode_rows, "decode step of {live_rows} rows");
+        let cap = decode_cap_for(decode_rows);
+        let ple = if !has_ple {
+            None
+        } else if ple_fp8 {
+            Some(FixedProgram::PleFp8.name(arch))
+        } else {
+            ensure!(arch == Qwen4Architecture::FlashNext, "Qwen4 MoE requires FP8 PLE");
+            Some("qwen4_ple_bf16")
+        };
+        Ok(DecodeVerifyDispatch {
+            decode_cap: cap,
+            hc_pre: FixedProgram::HcPre.name(arch),
+            hc_post_pre: FixedProgram::HcPostPre.name(arch),
+            hc_post: FixedProgram::HcPost.name(arch),
+            head: FixedProgram::Head.name(arch),
+            shared: FixedProgram::Shared.name(arch),
+            router_scores: FixedProgram::Scores.name(arch),
+            index_expand: FixedProgram::IndexExpand.name(arch),
+            add: FixedProgram::Add.name(arch),
+            ple,
+            gdn: layer_program_name(arch, w8, "gdn", cap),
+            attn_projection: layer_program_name(arch, w8, "attn_projection", cap),
+            attn_post: kv_program_name(arch, kv_format, "attn_post"),
+            index_topk: format!("{}index_topk_{cap}", prefix(arch)),
+            sparse_gqa: format!("{}_{cap}", kv_program_name(arch, kv_format, "sparse_gqa")),
+            attn_o: layer_program_name(arch, w8, "attn_o", cap),
+            attention_plan_rows: attention_plan.rows(),
+            fp8_head_span_count: fp8_head_spans(live_rows).count(),
+        })
+    }
+
+    #[test]
+    fn decode_verify_program_and_capacity_selection_is_row_count_invariant() -> Result<()> {
+        let test_rows = [1usize, 2, 4, 8, 16, 32, 64];
+        for arch in [Qwen4Architecture::Moe, Qwen4Architecture::FlashNext] {
+            let w8_modes: &[bool] = match arch {
+                Qwen4Architecture::Moe => &[false],
+                Qwen4Architecture::FlashNext => &[false, true],
+            };
+            let ple_modes: &[(bool, bool)] = match arch {
+                Qwen4Architecture::Moe => &[(false, false), (true, true)],
+                Qwen4Architecture::FlashNext => &[(false, false), (true, true), (true, false)],
+            };
+            for &w8 in w8_modes {
+                for &kv_format in GqaRowServingLayout::ALL {
+                    for &(has_ple, ple_fp8) in ple_modes {
+                        let plan = AttentionReductionPlan::new(DECODE_ROWS, Some(4), None)?;
+                        let baseline = resolve_decode_verify_dispatch(
+                            arch, DECODE_ROWS, w8, kv_format, has_ple, ple_fp8, plan, 1, false,
+                        )?;
+                        assert_eq!(baseline.decode_cap, "m64");
+                        assert_eq!(baseline.fp8_head_span_count, 1);
+                        for &rows in &test_rows {
+                            for spec in [false, true] {
+                                let actual = resolve_decode_verify_dispatch(
+                                    arch, DECODE_ROWS, w8, kv_format, has_ple, ple_fp8, plan, rows, spec,
+                                )?;
+                                assert_eq!(
+                                    actual, baseline,
+                                    "dispatch changed for arch={arch:?} w8={w8} kv={kv_format:?} rows={rows} spec={spec}"
+                                );
+                                // Single contiguous FP8 head launch for every width within DECODE_ROWS.
+                                let spans: Vec<_> = fp8_head_spans(rows).collect();
+                                assert_eq!(spans, vec![(0, rows)]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact verify row ceiling reflects kernel-level invariance boundaries.
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::Moe, true), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, false), DECODE_ROWS);
+        assert_eq!(exact_verify_rows(Qwen4Architecture::FlashNext, true), 24);
+
+        // Qwen4 MoE routed experts bind one static program & capacity per rank across all live widths.
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let moe_cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let bound_cap = super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS);
+        assert_eq!(bound_cap, 2048);
+        for (gpus, expected_target_prog) in [(1usize, "qwen4moe_w8a8_h2048_i512_u4"), (2, "qwen4moe_w8a8_h2048_i512_u2")] {
+            let arenas = ExpertArena::coordinator_assigned(&moe_cfg, gpus, 0, 0..14, true)?;
+            assert_eq!(arenas.len(), 2);
+            let target_programs: Vec<_> = arenas[0].layers.iter().map(|l| l.program()).collect();
+            let mtp_program = arenas[1].layers[0].program();
+            assert!(target_programs.iter().all(|&p| p == expected_target_prog));
+            assert_eq!(mtp_program, "qwen4moe_w8a8_h2048_i512_u4");
+            for &rows in &test_rows {
+                assert!(rows <= bound_cap);
+                assert_eq!(super::super::hybrid::moe_expert_bind_capacity(2048, DECODE_ROWS), bound_cap);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_exported_core_manifest_guarantees_row_count_invariant_decode() -> Result<()> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let mut saw_gdn_m64 = false;
+        let mut saw_sparse_gqa_m64 = 0usize;
+        let mut saw_router = false;
+        for entry in &rows {
+            let name = entry["name"].as_str().context("program name")?;
+            let geom = &entry["geometry"];
+            let cap = entry["capacity_rows"].as_u64().context("capacity_rows")? as usize;
+            if name == "qwen4moe_gdn_m64" {
+                saw_gdn_m64 = true;
+                assert_eq!(cap, DECODE_ROWS);
+                assert!(geom["chunked_min_rows"].is_null(), "qwen4moe_gdn_m64 must never switch to chunked recurrence");
+                assert_eq!(geom["replay_rows"].as_u64(), Some(DECODE_ROWS as u64));
+            } else if name.starts_with("qwen4moe_sparse_gqa") && name.ends_with("_m64") {
+                saw_sparse_gqa_m64 += 1;
+                assert_eq!(cap, DECODE_ROWS);
+                assert_eq!(geom["reduction"].as_str(), Some("direct"), "{name} must use direct per-query reduction");
+            } else if name == "qwen4moe_router_scores" {
+                saw_router = true;
+                assert!(cap >= DECODE_ROWS);
+                assert_eq!(geom["logits_rounding"].as_str(), Some("bf16_before_fp32_softmax"));
+            }
+        }
+        assert!(saw_gdn_m64 && saw_sparse_gqa_m64 == GqaRowServingLayout::ALL.len() && saw_router);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_device_runtime_dispatch_never_branches_on_batch_row_count() {
+        let source = include_str!("engine.rs");
+        let body = source.split("\n#[cfg(test)]\nmod gather_recovery_tests").next().unwrap();
+
+        let verify_step = body.split_once("    fn verify_step(").unwrap().1
+            .split_once("    /// Applies each sequence's accepted rows").unwrap().0;
+        assert!(verify_step.contains("let mut tables = StepTables { decode: true, spec,"));
+        assert!(verify_step.contains("ensure!(rows > 0 && rows <= self.decode_rows"));
+
+        let step_inner = body.split_once("    fn step_inner(").unwrap().1
+            .split_once("    fn stage_step_tables(").unwrap().0;
+        assert!(step_inner.contains("let cap = if tables.decode { self.decode_cap() } else { \"m4096\" };"));
+
+        let decode_graphed = body.split_once("    fn decode_graphed(").unwrap().1
+            .split_once("    fn replay(").unwrap().0;
+        assert!(decode_graphed.contains("self.gdn(w, index, layer, rows, self.decode_cap(), spec)?"));
+        assert!(decode_graphed.contains("self.full(w, index, layer, rows, self.decode_cap(), tables)?"));
+
+        let gdn = body.split_once("    fn gdn(").unwrap().1
+            .split_once("    fn full(").unwrap().0;
+        assert!(gdn.contains("let name = self.program(layer, \"gdn\", cap);"));
+        assert!(gdn.contains("self.run(&name, &pointers, &[rows, Scalar::I32(i32::from(spec))])"));
+
+        let ple = body.split_once("    fn ple(").unwrap().1
+            .split_once("    /// Layers whose projections are held FP8-only").unwrap().0;
+        assert!(ple.contains("&[rows, Scalar::I32(i32::from(spec))]"));
+
+        let attend = body.split_once("    fn attend(").unwrap().1
+            .split_once("    /// Router, shared expert and routed experts").unwrap().0;
+        assert!(attend.contains("Scalar::I32(self.attention_plan.rows() as i32)"));
+
+        let logits = body.split_once("    fn logits(").unwrap().1
+            .split_once("    /// Greedy tokens of the first `rows` logits rows").unwrap().0;
+        assert!(logits.contains("crate::shared::target_head::launch("));
     }
 }

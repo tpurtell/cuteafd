@@ -64,7 +64,7 @@ enum ExpertSet {
     Mtp,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LayerUnits {
     map: RankUnits,
     /// Ordered by global expert ID. Present experts each own the program's u consecutive packed slots.
@@ -161,7 +161,7 @@ impl LayerUnits {
 }
 
 /// Exactly one backing per physical rank and independently retired expert set.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExpertArena {
     geometry: cuteafd_core::ExpertGeometry,
     pub layout: WeightArenaLayout,
@@ -182,11 +182,58 @@ impl Qwen4MoeFp8 {
     ) -> Result<Vec<ExpertArena>, ArenaError> {
         ExpertArena::assigned(&self.geometry, home, target, mtp)
     }
+
+    /// Build the coordinator RTX expert sets for `rank` of `rtx_world` GPUs:
+    /// target layers use `ExpertHome::Rtx { world: rtx_world, rank }`, while
+    /// native layer-40 MTP stays Whole on rank 0 (`ExpertHome::Rtx { world: 1, rank: 0 }`)
+    /// on both 1-RTX and 2-RTX and never appears on rank 1.
+    pub fn coordinator_expert_arenas(
+        &self,
+        rtx_world: usize,
+        rank: usize,
+        target: Range<usize>,
+        mtp: bool,
+    ) -> Result<Vec<ExpertArena>, ArenaError> {
+        ExpertArena::coordinator_assigned(&self.geometry, rtx_world, rank, target, mtp)
+    }
 }
 
 impl ExpertArena {
     pub fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
     pub fn is_spark(&self) -> bool { matches!(self.location.device, Device::Spark(_)) }
+    pub fn is_mtp(&self) -> bool { self.kind == MemoryKind::DrafterWeights }
+    pub fn lifetime(&self) -> Lifetime { self.lifetime }
+    pub fn location(&self) -> Location { self.location }
+    pub fn layer_ids(&self) -> Vec<usize> { self.layers.iter().map(|layer| layer.map().layer).collect() }
+    pub fn unit_map_fingerprints(&self) -> Vec<String> {
+        self.layers.iter().map(|layer| layer.map().fingerprint()).collect()
+    }
+
+    /// The independently retired coordinator sets for RTX `rank` of `rtx_world`:
+    /// target prefix uses `world = rtx_world`; native MTP is always Whole on rank 0
+    /// (`world = 1, rank = 0`, `qwen4moe:fp8.mtp.rtx.tp1.rank0`, `u4`, 1024 units)
+    /// and never exists on rank 1.
+    pub fn coordinator_assigned(
+        geometry: &Qwen4Config,
+        rtx_world: usize,
+        rank: usize,
+        target: Range<usize>,
+        mtp: bool,
+    ) -> Result<Vec<Self>, ArenaError> {
+        let target_home = ExpertHome::Rtx { world: rtx_world, rank };
+        target_home.rank()?;
+        if target.start > target.end || target.end > geometry.layers {
+            return Err(ArenaError::Range(target));
+        }
+        let mut arenas = Vec::new();
+        if !target.is_empty() {
+            arenas.push(Self::build(geometry, target_home, ExpertSet::Target(target))?);
+        }
+        if mtp && rank == 0 {
+            arenas.push(Self::build(geometry, ExpertHome::Rtx { world: 1, rank: 0 }, ExpertSet::Mtp)?);
+        }
+        Ok(arenas)
+    }
 
     /// The independently retired sets of one physical rank, from the model geometry alone.
     pub fn assigned(
