@@ -27,7 +27,7 @@
 //! ([`MimoEngine::decode_layers`]), with exact-row or live-masked bucket keys.
 mod tp2;
 mod live;
-pub(crate) use live::live_requested;
+pub(crate) use live::{live_requested, twins_exported};
 use super::weights::{MimoLayer, MimoWeights};
 use super::head::BorrowedHead;
 use cuteafd_loader::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;

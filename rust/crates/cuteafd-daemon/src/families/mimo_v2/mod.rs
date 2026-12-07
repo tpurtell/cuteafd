@@ -195,7 +195,9 @@ pub(crate) struct EngineArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode graph buckets (#300, V2.6 Pro only): `on`
     /// preloads the `*_live` twins and keys graphs on the shared ladder, failing
-    /// closed when it cannot; `off` and unqualified `auto` keep exact-row graphs.
+    /// closed when it cannot; `auto` does the same when the build exports the
+    /// twins on a graphed launch and keeps exact-row graphs otherwise; `off`
+    /// keeps exact-row graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Expert input rows sent to the Spark ranks: FP8 K32 wire rows, BF16
@@ -228,6 +230,14 @@ pub(crate) enum DraftRepresentationArg {
 pub(crate) enum WeightPolicyArg { Auto, Checkpoint }
 
 impl EngineArgs {
+    /// Whether this launch binds the MiMo `*_live` twins ([`engine::live_requested`]):
+    /// `on`, or a qualified `auto` when `names` exports `family`'s twins and decode
+    /// graphs replay every layer (graphs on, every layer and routed expert resident).
+    pub(crate) fn binds_live_twins<'a>(&self, family: &str, names: impl Iterator<Item = &'a str>) -> bool {
+        engine::live_requested(self.decode_graph_buckets, self.decode_graphs && !self.skip_experts
+            && self.expert_window.is_none() && self.layers.is_none() && engine::twins_exported(family, names))
+    }
+
     fn expert_usage_enabled(&self) -> Result<bool> {
         self.expert_usage_reader.configure(self.expert_usage, self.skip_experts).map_err(anyhow::Error::msg)
     }
@@ -1209,6 +1219,7 @@ impl Opened {
         // Load only selected modules, then measure the admission baseline before tensors.
         // The configured bound remains a sanity cap, not a reserved GiB.
         let module_bound = cuteafd_loader::families::mimo_v2::admission::tensor_bytes("MiMo module sanity bound", &[args.runtime_reserve_mib, 1 << 20])?;
+        let bind_live = args.binds_live_twins(self.cfg.program_family()?, programs.names());
         for device in std::iter::once(args.device).chain(split_device) {
             crate::shared::peer_split::on_device(&self.library, device, || {
                 let before = self.library.cuda_memory_info()?.0;
@@ -1218,7 +1229,7 @@ impl Opened {
                     family, split_family: Some(split_cfg.program_family()?),
                 };
                 programs.load_matching(|name| selected.contains(name)
-                    && args.kv_formats().preloads(name, engine::live_requested(args.decode_graph_buckets)))?;
+                    && args.kv_formats().preloads(name, bind_live))?;
                 crate::shared::inventory::preload_native_modules(&self.library)?;
                 let after = self.library.cuda_memory_info()?.0;
                 let module_bytes = before.saturating_sub(after) as u64;
@@ -1420,7 +1431,7 @@ impl Opened {
                     bytes_per_token = per_token, tokens_per_gib = (1usize << 30) / per_token.max(1),
                     ring_mib_per_sequence = format!("{:.2}", ring_bytes as f64 / (1u64 << 20) as f64), "MiMo KV records");
             }
-            engine.request_buckets(args.decode_graph_buckets);
+            engine.request_buckets(args.decode_graph_buckets, bind_live);
             if let Some((device, ref peer_owner)) = peer_stream_owner {
                 engine.attach_peer(device, std::rc::Rc::clone(peer_owner), shares.pop().context("head-split shares")?,
                     usize::try_from(preflight.working_set.prefill_lanes)?)?;

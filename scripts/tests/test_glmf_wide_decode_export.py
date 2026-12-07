@@ -1569,7 +1569,7 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
     assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5" CACHE STRING' in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo" CACHE STRING' in top
 
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     cases = [
@@ -1699,14 +1699,15 @@ def test_mimo_live_namespace_imports_no_sparkinfer():
     assert imported == {"__future__", "functools", "live_programs"}, imported
 
 
-def test_mimo_live_twins_are_opt_in_and_sealed_exactly(exporter):
-    """CMake, WIP and placement builds export no MiMo twins unless asked; the WIP seal accepts
-    either none or exactly the twins the mimo namespace appends, with their exact params."""
+def test_mimo_live_twins_are_default_and_sealed_exactly(exporter):
+    """CMake and WIP builds export the MiMo twins by default (MiMo V2.6 Pro qualified, #312) and
+    placement builds never do; the WIP seal accepts either none or exactly the twins the mimo
+    namespace appends, with their exact params."""
     from live_programs import mimo as live
     import live_programs
     assert "mimo" in live_programs.available_namespaces()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
     assert "--live-rows" not in (ROOT / "scripts/build/placement-jobs.json").read_text()
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/mimo.py") == text.count(

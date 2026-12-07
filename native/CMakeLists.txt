@@ -119,7 +119,7 @@ set(CUTEAFD_DSV4_DECODE_ROWS "64")  # decode program capacity (below 96 keeps mH
 set(CUTEAFD_DSV4_PREFILL_ROWS "4096")  # prefill program capacity; recipe, not cached
 set(CUTEAFD_GLMF_WIDE_DECODE_ROWS "128" CACHE STRING
   "GLM 5.3 Flash wide decode and verify program capacity (serve --decode-rows 128); 0 exports none")
-set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5" CACHE STRING
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo" CACHE STRING
   "Semicolon-separated coordinator namespaces that export zero-waste *_live decode programs for bucketed decode graphs (#300; default: the qualified families; empty disables)")
 set(CUTEAFD_CONTEXT_SPLIT_AOT "OFF" CACHE STRING
   "Token-split attention primitives (scored top-k, candidate merge, partial, combine, gather) for the flash/pro/glm/glmf program geometries: OFF, ON (after every other program) or ONLY")

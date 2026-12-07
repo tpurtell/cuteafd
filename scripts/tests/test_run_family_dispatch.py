@@ -9342,8 +9342,9 @@ def test_step5_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path,
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_mimo_decode_graph_buckets_wired_not_qualified(tmp_path, graphs, buckets, expect_err):
-    """MiMo is wired but not qualified: explicit values reach serve, unset stays the serve default (auto)."""
+def test_mimo_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # MiMo is qualified (#312): unset reaches serve-mimo as its auto default (buckets on for V2.6
+    # Pro when the build exports its twins); explicit values are forwarded, `on` failing closed there.
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     keys = f"SPARK_COUNT=1\nRTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if buckets is not None:

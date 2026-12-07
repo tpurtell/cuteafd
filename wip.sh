@@ -51,7 +51,7 @@ CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
 namespaces that export zero-waste *_live decode programs for bucketed decode
-graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,ml4,step5)
+graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,ml4,step5,mimo)
 and empty exports none.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
@@ -278,7 +278,7 @@ if ((dry_run)); then
   echo "  Audio AOT: $audio_aot"
   echo "  FP8 BF16-input siblings: ${bf16_families:-<none>}"
   echo "  EXLR8 AOT: ${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
-  echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf,minimax,dsv4,glm,ml4,step5>}"
+  echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf,minimax,dsv4,glm,ml4,step5,mimo>}"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry >/dev/null
   echo "  Spark cache plan (host HOME template; states/admission and uid rechecked on each Spark, no SSH):"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry aarch64 >/dev/null
