@@ -1629,21 +1629,17 @@ fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, 
 /// logits end with the chunk's last row, the only one a replay uses.
 fn decode_replay<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
     pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
-    if engine.bms_sealer().is_none() {
-        let start = placement.len();
-        let logits = engine.score_device(&mut [(&mut *placement, chunk)], pool)?;
-        seal_appended(engine, placement, start, pool.page_rows())?;
-        return Ok(logits);
-    }
     let start = placement.len();
     let mut logits = None;
-    for piece in cuteafd_core::page_pieces(start, start + chunk.len()) {
+    for piece in append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some()) {
         logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
         seal_appended(engine, placement, piece.start, pool.page_rows())?;
     }
     Ok(logits)
 }
 
+/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
+/// completed, as the lane commit does for live decode.
 fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
     match engine.bms_sealer() {
         Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
@@ -2835,7 +2831,7 @@ mod probed_decode_tests {
     /// then appends row 64. Without BMS pages the chunk is one append and seals nothing; the
     /// replay keeps the chunk's last logit row either way.
     #[test]
-    fn bms_cold_replay_chunks_seal_at_each_page_end() -> Result<()> {
+    fn bms_eager_appends_seal_at_each_page_end() -> Result<()> {
         use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -2854,7 +2850,7 @@ mod probed_decode_tests {
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
                 (10, 4, vec![(10, 4, 0)])] {
                 let mut placement = Placed { len: start, slot: 3, pages: vec![40, 41, 42] };
-                let logits = decode_replay(&engine, &mut placement, &[7; 16][..rows], cache.pool())?.context("logits")?;
+                let logits = score_appended(&engine, &mut placement, &[7; 16][..rows], cache.pool())?.context("logits")?;
                 assert_eq!(placement.len, start + rows);
                 let last = if bms { appends.last().unwrap().1 } else { rows };
                 assert_eq!(logits.rows, last, "the last append holds the chunk's last row");

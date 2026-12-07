@@ -1680,10 +1680,8 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
         let logits = if decode {
             // A decode-shaped cold replay commits every row and seals the BMS pages it completed;
             // over BMS pages one launch per page piece, sealed before the next stages its rows.
-            let pieces = if engine.bms_pages() { cuteafd_core::page_pieces(start, start + count).collect() }
-                else { vec![start..start + count] };
             let mut logits = None;
-            for piece in pieces {
+            for piece in crate::shared::bms_seal::append_pieces(start..start + count, engine.bms_pages()) {
                 let tokens = &p.tokens[p.done + piece.start - start..p.done + piece.end - start];
                 logits = engine.verify_media_device(&mut [(&mut p.placement, piece.len())], tokens, None, Some(&p.media))?;
                 engine.seal_committed(&[(&p.placement, piece.start)])?;
@@ -1777,14 +1775,14 @@ mod bms_clamp_tests {
     /// 2-row chunk: row 63, seal page 0, row 64), and decode scoring steps end at page ends.
     #[test]
     fn bms_cold_replay_and_scoring_seal_at_each_page_end() {
-        assert_eq!(cuteafd_core::page_pieces(63, 65).collect::<Vec<_>>(), [63..64, 64..65]);
+        assert_eq!(crate::shared::bms_seal::append_pieces(63..65, true).collect::<Vec<_>>(), [63..64, 64..65]);
         let source = include_str!("serve.rs");
         let replay = source.split_once("let logits = if decode {").unwrap().1.split_once("} else {").unwrap().0;
-        let pieces = replay.find("cuteafd_core::page_pieces(start, start + count)").unwrap();
-        let body = replay.split_once("for piece in pieces {").unwrap().1;
+        let pieces = replay.find("append_pieces(start..start + count, engine.bms_pages())").unwrap();
+        let body = replay.split_once("engine.bms_pages()) {").unwrap().1;
         let launch = body.find("engine.verify_media_device(&mut [(&mut p.placement, piece.len())]").unwrap();
         let seal = body.find("engine.seal_committed(&[(&p.placement, piece.start)])?").unwrap();
-        assert!(pieces < replay.find("for piece in pieces").unwrap() && launch < seal);
+        assert!(pieces < replay.find("engine.verify_media_device(").unwrap() && launch < seal);
         let scoring = source.split_once("let scored = probe::score(").unwrap().1.split_once("match scored").unwrap().0;
         assert!(scoring.contains("true, engine.bms_pages(), &mut placement"), "BMS scoring steps end at page ends");
     }
