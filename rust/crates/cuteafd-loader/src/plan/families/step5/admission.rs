@@ -738,6 +738,47 @@ mod tests {
     }
 
     #[test]
+    fn bms_csa_admits_open_page_seal_list_and_launch_row_owners_by_name() -> Result<()> {
+        use cuteafd_core::{GqaPlaneServingLayout, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
+        let names = [KV_BMS_STAGING_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_LAUNCH_ROWS_OWNER];
+        for ranks in [1, 2] {
+            for (full, channels) in [(GqaPlaneServingLayout::I4m, 4 * 384), (GqaPlaneServingLayout::I8I4m, 4 * 192)] {
+                let mut input = inputs(ranks);
+                input.full_format = full;
+                let admitted = run(&input)?;
+                let mut charged_ranks = 0;
+                for rank in 0..ranks {
+                    let owners = crate::placement::families::step5::bms_owners(&admitted.cache, rank, &input)?;
+                    let regions = admitted.cache.ranks[rank].regions.len();
+                    if regions == 0 { assert!(owners.is_empty()); continue; }
+                    charged_ranks += 1;
+                    assert_eq!(owners.iter().map(|owner| owner.name.as_str()).collect::<Vec<_>>(), names);
+                    // [sequence][CSA layer][64][C] BF16; one entry per slot plus one per whole page
+                    // of a launch (one unit); the launch's rows.
+                    let expected = [(input.sequences * regions * 64 * channels * 2) as u64,
+                        ((input.sequences + input.unit_rows() / 64) * 16) as u64, (input.unit_rows() * channels * 2) as u64];
+                    for (owner, bytes) in owners.iter().zip(expected) {
+                        assert_eq!(owner.bytes, bytes, "{}", owner.name);
+                        let charged: u64 = admitted.placement.items[rank].iter().filter(|item| item.group == owner.name)
+                            .map(|item| item.bytes).sum();
+                        assert_eq!(charged, owner.bytes, "rank {rank} charges {} once", owner.name);
+                    }
+                }
+                assert!(charged_ranks > 0);
+            }
+            // K1 formats admit none of them.
+            let mut input = inputs(ranks);
+            input.full_format = GqaPlaneServingLayout::I4;
+            let admitted = run(&input)?;
+            for rank in 0..ranks {
+                assert!(crate::placement::families::step5::bms_owners(&admitted.cache, rank, &input)?.is_empty());
+                assert!(admitted.placement.items[rank].iter().all(|item| !names.contains(&item.group.as_str())));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn trellis_staging_is_shared_by_target_and_predictor_on_one_rank() -> Result<()> {
         use crate::{placement::{families::step5 as family, planner::Recipe}, serving_capacity::WeightArenaLayout};
         use cuteafd_core::memory_layout::MemoryKind;

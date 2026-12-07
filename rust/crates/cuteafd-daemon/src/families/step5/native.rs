@@ -341,7 +341,9 @@ mod push_tests {
 
 
 /// The exported selected-GQA program's physical record selector. CSA permits
-/// asymmetric K/V planes. SWA remains a windowed ring and may not use i4.
+/// asymmetric K/V planes and BMS pages (RFC #402: one selected reader serves prefill,
+/// decode and verify, so every route takes the same block-mean realization). SWA remains a
+/// windowed ring and may use neither i4 nor BMS; the RHT-128 values have no 192-dim export.
 pub(super) fn selected_gqa_name(heads: usize, swa: bool,
     format: cuteafd_core::GqaPlaneServingLayout) -> Option<String> {
     use cuteafd_core::GqaPlaneServingLayout::*;
@@ -349,6 +351,7 @@ pub(super) fn selected_gqa_name(heads: usize, swa: bool,
     let suffix = match format {
         Bf16 => "", Fp8 => "_fp8", I8 => "_kv_i8",
         I8I4 if !swa => "_kv_i8_i4", I4 if !swa => "_kv_i4",
+        I8I4m | I4m if !swa => format.bms_layout()?.program_suffix(),
         _ => return None,
     };
     Some(format!("{prefix}_{}{}",
@@ -369,14 +372,18 @@ pub(super) fn validate_selected_gqa_geometry(g: &serde_json::Value, heads: usize
     let head_stride = if integer { 0 } else { 192 };
     let k = stride(key);
     let v = stride(value);
+    // A page is 64 records, then a BMS plane's block-mean headers (RFC #402 C3).
+    let [key_page, value_page] = format.plane_page_bytes(groups, 192, 64).map(stride);
+    let bms = format.bms_layout().is_some();
     ensure!(g["query_heads"] == heads && g["kv_heads"] == groups
         && g["page_rows"] == 64 && g["head_dim"] == 192
         && g["selection_width"] == if swa { 512 } else { 4104 }
         && g["selection_groups"] == if swa { 1 } else { groups }
         && g["kv_format"] == format.label() && g["record_bytes"] == key
         && (!integer || g["value_record_bytes"] == value)
-        && g["key_strides"] == serde_json::json!([64*k, k, head_stride])
-        && g["value_strides"] == serde_json::json!([64*v, v, head_stride]),
+        && (!bms || g["kv_bms_page_version"] == cuteafd_core::KV_BMS_PAGE_VERSION)
+        && g["key_strides"] == serde_json::json!([key_page, k, head_stride])
+        && g["value_strides"] == serde_json::json!([value_page, v, head_stride]),
         "Step-5 selected GQA physical geometry differs from retained layout");
     Ok(())
 }
@@ -398,6 +405,49 @@ mod kv_program_tests {
                 else { assert_eq!(swa.unwrap(), format!("{prefix}_swa_attention{suffix}")); }
             }
         }
+    }
+
+    #[test]
+    fn bms_csa_has_one_selected_reader_for_every_route_and_no_windowed_or_rotated_export() {
+        // The selected reader is the only CSA attention program: prefill, decode and verify
+        // launch the same export, so spec == decode holds by construction (no route picks a
+        // widen-FMA tile the raw decode route would not). SWA rings never take BMS pages.
+        for (format, suffix) in [(I8I4m, "_kv_i8_i4m"), (I4m, "_kv_i4m")] {
+            assert_eq!(selected_gqa_name(64, false, format).unwrap(), format!("step5_csa_attention{suffix}"));
+            for heads in [32, 64] { assert!(selected_gqa_name(heads, true, format).is_none()); }
+            assert!(selected_gqa_name(32, false, format).is_none());
+        }
+        for rotated in [I8I4mr, I4mr] {
+            assert!(selected_gqa_name(64, false, rotated).is_none() && selected_gqa_name(64, true, rotated).is_none());
+        }
+    }
+
+    #[test]
+    fn bms_selected_reader_requires_header_page_strides_and_the_page_version() {
+        // i4m planes of 4 KV heads x 192: 400-B records, 400-B sealkv_i4 headers (4 x 96 codes
+        // + 4 FP16 scales, 16-B aligned), so a 64-row page is 64 x 400 + 4 x 400 = 27,200 B.
+        let [key, value] = I4m.plane_record_bytes(4, 192);
+        let [key_page, value_page] = I4m.plane_page_bytes(4, 192, 64);
+        assert_eq!((key, key_page), (key, 64 * key + 4 * 400));
+        let mut geometry = serde_json::json!({
+            "query_heads":64,"kv_heads":4,"head_dim":192,"page_rows":64,
+            "selection_width":4104,"selection_groups":4,"kv_format":"i4m",
+            "record_bytes":key,"value_record_bytes":value,"kv_bms_page_version":cuteafd_core::KV_BMS_PAGE_VERSION,
+            "key_strides":[key_page,key,0],"value_strides":[value_page,value,0]
+        });
+        validate_selected_gqa_geometry(&geometry, 64, false, I4m).unwrap();
+        for (field, bad) in [("key_strides", serde_json::json!([64 * key, key, 0])),
+            ("kv_bms_page_version", serde_json::json!(2)), ("kv_format", serde_json::json!("i4"))] {
+            let saved = geometry[field].clone();
+            geometry[field] = bad;
+            assert!(validate_selected_gqa_geometry(&geometry, 64, false, I4m).is_err(), "{field}");
+            geometry[field] = saved;
+        }
+        // i8:i4m: the i8 K plane pages carry no header; the V plane's do.
+        let [key, value] = I8I4m.plane_record_bytes(4, 192);
+        let [key_page, value_page] = I8I4m.plane_page_bytes(4, 192, 64);
+        assert_eq!(key_page, 64 * key);
+        assert!(value_page > 64 * value);
     }
 
     #[test]

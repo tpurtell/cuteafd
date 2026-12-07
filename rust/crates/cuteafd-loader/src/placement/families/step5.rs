@@ -88,6 +88,17 @@ fn checked_sum(values: impl IntoIterator<Item = u64>) -> Result<u64> {
         .context("Step-5 admission sum overflow")
 }
 
+/// One rank's BMS owners ([`Step5CacheLayout::bms_rank`]): none unless its CSA pages are BMS.
+/// Decode and verify run at most [`DECODE_ROWS`] rows; a launch is at most one unit.
+pub fn bms_owners(cache: &Step5CacheLayout, rank: usize, inputs: &RuntimeInputs)
+    -> Result<Vec<cuteafd_core::memory_policy::ReserveComponent>> {
+    let rank = cache.bms_rank(rank, inputs.sequences, inputs.rows.min(DECODE_ROWS), inputs.unit_rows())?;
+    Ok(rank.map(|rank| rank.owners()).transpose()?.map_or_else(Vec::new, Vec::from))
+}
+
+/// Rows one Step-5 decode or verify step carries at most.
+pub const DECODE_ROWS: usize = 64;
+
 fn exact(fixed: &mut Vec<Demand>, rank: usize, category: Category, group: &str, bytes: u64) {
     fixed.push(Demand::new(rank as u8, category, group, bytes, Basis::Exact));
 }
@@ -468,6 +479,11 @@ impl<'a> Step5Recipe<'a> {
                 vec![reservation.marks as u64])?;
             physical(&mut fixed, &mut backings, rank, Category::Staging, "Step-5 private transaction staging",
                 vec![staging_bytes(&cache, rank, inputs.sequences)? as u64])?;
+            // BMS CSA pages (RFC #402 C8): open-page staging, the seal list and the launch rows,
+            // each its own named owner.
+            for owner in bms_owners(&cache, rank, inputs)? {
+                physical(&mut fixed, &mut backings, rank, Category::Kv, &owner.name, vec![owner.bytes])?;
+            }
             exact(&mut fixed, rank, Category::Runtime, "Step-5 pending code", inputs.pending_code[rank]);
             if rank == 0 {
                 let rows = inputs.rows as u64;

@@ -2501,3 +2501,81 @@ fn mtp_host_staging_sizes_cover_full_unit_and_decode_waves() -> Result<()> {
     assert!(native::mtp_host_staging_bytes(256, 3, 0).is_err());
     Ok(())
 }
+
+#[test]
+fn bms_csa_pages_add_headers_staging_and_mark_segments_and_keep_k1_layouts_byte_identical() {
+    use cuteafd_core::{BmsPageLayout, GqaPlaneKvLayout, GqaPlaneServingLayout as F, KvRecords, KV_BMS_SEAL_ROWS};
+    use crate::serving_capacity::step5::{Step5CacheLayout, Step5KvFormats, PAGE_ROWS, SUMMARY_PAGE_BYTES};
+    let dir = snapshot("fp8");
+    let cfg = Model::open(&Checkpoint::open(dir.path()).unwrap()).unwrap().cfg;
+    let layout = |ranks, full| Step5CacheLayout::with_full_format(&cfg, ranks, 16384, 3, 64, 64, full, GqaPlaneKvLayout::Fp8).unwrap();
+    for ranks in [1, 2] {
+        let groups = cfg.groups / ranks;
+        // Existing formats: 64-record pages, record-only tails, no open-page segment or owner.
+        for full in [F::Bf16, F::Fp8, F::I8, F::I8I4, F::I4] {
+            let k1 = layout(ranks, full);
+            let [k, v] = full.plane_record_bytes(groups, cfg.dim).map(|bytes| bytes as u64);
+            for (rank, state) in k1.ranks.iter().enumerate() {
+                assert!(state.open_page.is_none());
+                assert!(k1.bms_rank(rank, 16, 64, 64).unwrap().is_none());
+                for region in &state.regions {
+                    assert_eq!([region.key_page_bytes, region.value_page_bytes], [PAGE_ROWS * k, PAGE_ROWS * v]);
+                    assert_eq!([region.key_record_bytes, region.value_record_bytes], [k, v]);
+                }
+                for rows in [0, 1, 37, 63, 64] {
+                    assert_eq!(k1.csa_tail_bytes(rank, rows).unwrap(), state.regions.iter().map(|r|
+                        (k + v) * rows + if r.summaries.is_some() { rows / 8 * 256 } else { 0 }).sum::<u64>());
+                }
+            }
+        }
+        for (full, k1_format) in [(F::I4m, F::I4), (F::I8I4m, F::I8I4)] {
+            let bms = full.bms_layout().unwrap();
+            let (k1, paged) = (layout(ranks, k1_format), layout(ranks, full));
+            let [key_page, value_page] = BmsPageLayout::gqa_planes(bms, groups, cfg.dim, KV_BMS_SEAL_ROWS);
+            let channels = bms.channels(groups, cfg.dim, cfg.dim);
+            for (rank, (state, old)) in paged.ranks.iter().zip(&k1.ranks).enumerate() {
+                // The rings, MTP state and positional mark components are those of the K1 format.
+                assert_eq!((&state.sliding, state.bytes), (&old.sliding, old.bytes));
+                for (region, before) in state.regions.iter().zip(&old.regions) {
+                    assert_eq!([region.key_record_bytes, region.value_record_bytes],
+                        [before.key_record_bytes, before.value_record_bytes], "token records are K1's");
+                    assert_eq!([region.key_page_bytes, region.value_page_bytes],
+                        [key_page.stride() as u64, value_page.stride() as u64]);
+                    assert_eq!(region.persistent_page_bytes(), (key_page.stride() + value_page.stride()) as u64
+                        + if region.summaries.is_some() { SUMMARY_PAGE_BYTES } else { 0 });
+                    // A tail copy carries the header region of both BMS planes.
+                    let headers = (key_page.headers() * key_page.header + value_page.headers() * value_page.header) as u64;
+                    assert_eq!(region.kv_tail_bytes(10), before.kv_tail_bytes(10) + headers);
+                }
+                if state.regions.is_empty() {
+                    assert!(state.open_page.is_none() && paged.bms_rank(rank, 16, 64, 64).unwrap().is_none());
+                    continue;
+                }
+                // The mark gains one fixed-width open-page segment after the K1 components.
+                let (offset, segment) = state.open_page.unwrap();
+                assert_eq!((segment.layers, segment.channels), (state.regions.len(), channels));
+                assert!(offset >= old.mark_bytes && offset % 16 == 0);
+                assert_eq!(state.mark_bytes, (offset + segment.bytes() as u64).next_multiple_of(256));
+                let storage = paged.bms_rank(rank, 16, 64, 2048).unwrap().unwrap();
+                assert_eq!(storage.staging.mark_segment(), segment);
+                assert_eq!(storage.staging.bytes().unwrap(), 16 * segment.bytes() as u64);
+                assert_eq!(storage.seal_list.entries, 16 + 2048 / 64);
+                assert_eq!(storage.launch_rows.bytes().unwrap(), (2048 * channels * 2) as u64);
+                assert!(paged.bms_rank(rank, 16, 65, 2048).is_err(), "verify rows past a page");
+            }
+            // BMS and K1 snapshots never cross-restore.
+            assert_ne!(paged.prefix_identity(), k1.prefix_identity());
+            assert_eq!(paged.prefix_identity().kv, KvRecords::gqa_serving_planes(full, cfg.groups, cfg.dim));
+        }
+    }
+    // Launch values: CSA takes i4m and i8:i4m; RHT-128 values and windowed BMS are refused.
+    let defaults = Step5KvFormats::from(GqaPlaneKvLayout::Fp8);
+    for (value, full) in [("i4m", F::I4m), ("i8:i4m", F::I8I4m)] {
+        assert_eq!(Step5KvFormats::resolve(defaults, Some(value.parse().unwrap()), None).unwrap().full, full);
+    }
+    for rotated in ["i4mr", "i8:i4mr"] {
+        let error = Step5KvFormats::resolve(defaults, Some(rotated.parse().unwrap()), None).unwrap_err();
+        assert!(error.to_string().contains("RHT-128"), "{error}");
+    }
+    assert!(Step5KvFormats::resolve(defaults, None, Some(cuteafd_core::KvPrecision::I4m)).is_err());
+}

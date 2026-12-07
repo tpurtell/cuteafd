@@ -141,6 +141,12 @@ impl<T> PrefixFamily<Frontier> for Step5Prefix<'_, '_, T> {
 
     fn layout(&self) -> FamilyLayout { self.layout }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
+    /// BMS CSA pages rewrite the open page when it seals (RFC #402 C6): a continuing writer
+    /// changes rows from the last sealed page boundary, so capture and fork copy that page.
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.ranks[0].borrow().layout().full_format.bms_layout().is_some() { cuteafd_core::bms_write_frontier(len) }
+        else { len }
+    }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
     /// Each wave uploads the placement's pages; growth happens between rounds only.
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {

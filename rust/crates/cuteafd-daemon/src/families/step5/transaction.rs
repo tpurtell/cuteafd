@@ -441,9 +441,50 @@ pub(super) struct Step<'e, 'a, E: CopyEngine> {
     failed: bool,
     inputs: Vec<&'e dyn BufferOwner>,
     submission: Rc<Cell<bool>>,
+    /// BMS CSA pages (RFC #402 C4): the seal launch, and whether this step is a prefill call
+    /// (seals around each CSA layer's attention) or an append (decode, verify, teacher-forced
+    /// rows: every row staged, sealed after the host commit by the shared scheduler).
+    bms: Option<StepBms<'e>>,
+}
+
+/// A step's BMS seal context.
+#[derive(Clone, Copy)]
+pub(super) struct StepBms<'e> {
+    pub sealer: &'e dyn crate::shared::bms_seal::BmsPageSealer,
+    pub prefill: bool,
 }
 
 impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
+    /// Bind the BMS seal context of a step over BMS CSA pages, before any layer is staged.
+    pub(super) fn with_bms(&mut self, bms: StepBms<'e>) -> Result<()> {
+        ensure!(self.complete.iter().all(BTreeSet::is_empty) && self.bms.is_none(),
+            "Step-5 BMS context after staging began");
+        self.bms = Some(bms);
+        Ok(())
+    }
+
+    /// The prefill seals of the selected unit: every member's unit and the end of its call,
+    /// its rows from the launch's first row (a unit's rows start at launch row zero).
+    fn unit_seals(&self) -> Result<crate::shared::bms_seal::PrefillSealer> {
+        let window = self.unit_rows();
+        let members = self.sequences.iter().map(|whole| {
+            let (unit, first_row) = if self.unit_mode() {
+                (whole.base + window.start..whole.base + window.end, 0)
+            } else { (whole.base..whole.base + whole.rows, whole.start) };
+            super::bms::Member { slot: whole.sequence, pages: &whole.pages, unit, end: whole.base + whole.rows, first_row }
+        }).collect::<Vec<_>>();
+        super::bms::unit_seals(&members)
+    }
+
+    /// The prefill seal context of a CSA layer on a BMS rank: `None` on every other layer and step.
+    fn prefill_seals(&self, cache: &CacheRank<'_>, layer: usize)
+        -> Result<Option<(crate::shared::bms_seal::PrefillSealer, &'e dyn crate::shared::bms_seal::BmsPageSealer)>> {
+        let Some(bms) = self.bms.filter(|bms| bms.prefill) else { return Ok(None) };
+        let csa = cache.layout().ranks[cache.rank()].regions.iter().any(|region| region.layer == layer);
+        if !csa || cache.bms().is_none() { return Ok(None); }
+        Ok(Some((self.unit_seals()?, bms.sealer)))
+    }
+
     pub(super) fn rows(&self) -> usize { self.rows }
 
     /// Rows of the selected unit (the whole step when it is one unit).
@@ -597,7 +638,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         let mut step = Self { ranks, staging, lease, base: sequences[0].base, extent,
             sequences, live: true, active: false, projected: complete.clone(), attended: complete.clone(),
             complete, units: vec![0..rows], unit: 0, finished_units: false, rows, failed: false, inputs: Vec::new(),
-            submission: Rc::new(Cell::new(false)) };
+            submission: Rc::new(Cell::new(false)), bms: None };
         for (owner, stage) in step.ranks.iter().zip(&step.staging) {
             let cache = owner.borrow();
             stage.validate_cache(&cache)?;
@@ -762,9 +803,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         let cache = self.ranks[rank].borrow();
         let state = &cache.layout().ranks[rank];
         let stage = self.staging[rank];
+        let seals = self.prefill_seals(&cache, layer)?;
         self.failed = true;
         let mut guard = stage.stream.cancellation_guard("Step-5 attention callback");
         guard.complete = self.submission.get();
+        // BMS prefill: the pages this unit completes below its call's last page seal before
+        // the layer's attention (RFC #402 C4).
+        if let Some((seals, sealer)) = &seals { seals.before_attention(*sealer, layer)?; }
         for (index, sequence) in self.sequences.iter().enumerate() {
             let (key, value, summaries, table, pages) =
                 if let Some(ring) = state.sliding.iter().find(|r| r.layer == layer && !r.mtp) {
@@ -795,6 +840,8 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             work(input_owner, AttentionRead { inputs, start, key, value, summaries, table,
                 table_width: stage.table_width, table_batch: 1, pages })?;
         }
+        // The call's final page, when the call ends on a page boundary, seals after it.
+        if let Some((seals, sealer)) = &seals { seals.after_attention(*sealer, layer)?; }
         self.attended[rank].insert((layer, self.unit));
         self.failed = false;
         guard.complete = true;
@@ -827,15 +874,18 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             };
         ensure!(!self.failed && self.complete[rank].contains(&(layer, self.unit)),
             "Step-5 batched attention requires staged layer");
+        let seals = self.prefill_seals(&cache, layer)?;
         self.failed = true;
         let mut guard = stage.stream.cancellation_guard("Step-5 batched attention callback");
         guard.complete = self.submission.get();
+        if let Some((seals, sealer)) = &seals { seals.before_attention(*sealer, layer)?; }
         work(input_owner, AttentionRead { inputs: StepInputs {
             stream: &stage.stream, positions: stage.positions.buffer, requests: stage.graph_requests.buffer,
             rows: self.rows, base: self.base, extent: self.extent,
             heads: cache.layout().query_heads(rank, layer)?, kv_format: cache.layout().target_record_layout(rank, layer)?,
         }, start: 0, key, value, summaries, table, table_width: stage.table_width,
             table_batch: stage.sequences, pages })?;
+        if let Some((seals, sealer)) = &seals { seals.after_attention(*sealer, layer)?; }
         self.attended[rank].insert((layer, self.unit));
         self.failed = false;
         guard.complete = true;
@@ -879,6 +929,8 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         // Projections remain BF16; only the selected compact outputs use the
         // retained cache's byte stride. The pair is reused in lane-stream order.
         let format = cache.layout().target_record_layout(rank, layer)?;
+        // The BF16 projections: a BMS CSA page stages these rows for its seal.
+        let projected = [key, value];
         let [key, value] = if format == cuteafd_core::GqaPlaneServingLayout::Bf16 { [key, value] }
             else {
                 stage.compact.as_ref().context("Step-5 compact staging missing for selected record")?
@@ -925,10 +977,11 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 .position(|r| r.layer == layer)
                 .context("Step-5 target layer")?;
             let region = &state.regions[at];
-            let rows_bytes = [
-                usize::try_from(region.key_page_bytes / 64)?,
-                usize::try_from(region.value_page_bytes / 64)?,
-            ];
+            // Records start each page; a BMS page's headers follow its 64 records.
+            let rows_bytes = [usize::try_from(region.key_record_bytes)?, usize::try_from(region.value_record_bytes)?];
+            let page_bytes = [usize::try_from(region.key_page_bytes)?, usize::try_from(region.value_page_bytes)?];
+            let bms = cache.bms().zip(format.bms_layout());
+            let mut bms_writes = Vec::new();
             let (ik_all, iz_all) = index.context("CSA requires indexer K/Z")?;
             let mut pre_copies = Vec::with_capacity(self.sequences.len() * 6);
             let mut compress_work = Vec::new();
@@ -970,12 +1023,21 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 while position < sequence.base + sequence.rows {
                     let page = sequence.pages[position / 64] as usize;
                     let count = (64 - position % 64).min(sequence.base + sequence.rows - position);
-                    for ((target, source), row) in [targets.0, targets.1].into_iter().zip([seq_key, seq_value]).zip(rows_bytes) {
-                        let dst = view(target, (page * 64 + position % 64) * row, count * row)?;
+                    for (((target, source), row), stride) in [targets.0, targets.1].into_iter().zip([seq_key, seq_value])
+                        .zip(rows_bytes).zip(page_bytes) {
+                        let dst = view(target, page * stride + position % 64 * row, count * row)?;
                         let src = view(source, (position - sequence.base) * row, count * row)?;
                         pre_copies.push((dst, src, src.bytes));
                     }
                     position += count;
+                }
+                if bms.is_some() {
+                    // A prefill unit stages its call's last page and a resumed page; an append
+                    // stages every row (RFC #402 C4).
+                    let prefill = self.bms.is_some_and(|bms| bms.prefill);
+                    bms_writes.push(super::bms::StageWrite { sequence: sequence.sequence, at, start: sequence.start,
+                        base: sequence.base, rows: sequence.rows, pages: sequence.pages.clone(),
+                        prefill: prefill.then(|| (sequence.base..sequence.base + sequence.rows, whole.base + whole.rows)) });
                 }
                 if let Some(summary) = region.summaries.filter(|_| !plan.regions.is_empty()) {
                     compress_work.push((whole, sequence, plan, raw, summary));
@@ -983,6 +1045,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             }
             // All raw indexer and paged KV copies land before any summary compression reads stage.raw.
             copy_batch(&stage.stream, &pre_copies)?;
+            if let Some((storage, layout)) = bms {
+                ensure!(self.bms.is_some(), "Step-5 BMS CSA step without its seal context");
+                let planes = cache.csa_planes(layer)?;
+                super::bms::stage_writes(&stage.stream, storage, layout, heads / 16, [planes.0, planes.1],
+                    [region.key_page_bytes, region.value_page_bytes], [region.key_record_bytes, region.value_record_bytes],
+                    projected, &bms_writes)?;
+            }
             if !compress_work.is_empty() {
                 let sparse = stage.sparse.as_ref().context("Step-5 CSA compressor owner")?;
                 let mut post_copies = Vec::with_capacity(compress_work.len());

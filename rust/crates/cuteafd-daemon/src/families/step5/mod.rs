@@ -21,6 +21,7 @@ mod prefix;
 mod rope;
 mod swa;
 mod scratch;
+mod bms;
 mod transaction;
 mod weights;
 #[cfg(test)]

@@ -277,7 +277,8 @@ pub fn p3c_staged_kv_program(name: &str) -> bool {
         "step5" | "step52" => matches!(stem,
             "pack_int_kv_plane_i8" | "pack_int_kv_plane_i4" |
             "swa_attention_kv_i8" | "csa_attention_kv_i8" |
-            "csa_attention_kv_i8_i4" | "csa_attention_kv_i4"),
+            "csa_attention_kv_i8_i4" | "csa_attention_kv_i4" |
+            "csa_attention_kv_i8_i4m" | "csa_attention_kv_i4m" | "bms_seal_kv_i8_i4m" | "bms_seal_kv_i4m"),
         "mimo" | "mimo2" | "mimof" | "mimof2" | "mimop" | "mimop2" => mimo_staged_kv_record(stem).is_some(),
         _ => false,
     }
@@ -614,7 +615,8 @@ mod tests {
         }
         for family in ["step5", "step52"] {
             for stem in ["pack_int_kv_plane_i8", "pack_int_kv_plane_i4",
-                "swa_attention_kv_i8", "csa_attention_kv_i8", "csa_attention_kv_i8_i4", "csa_attention_kv_i4"] {
+                "swa_attention_kv_i8", "csa_attention_kv_i8", "csa_attention_kv_i8_i4", "csa_attention_kv_i4",
+                "csa_attention_kv_i8_i4m", "csa_attention_kv_i4m", "bms_seal_kv_i8_i4m", "bms_seal_kv_i4m"] {
                 assert!(p3c_staged_kv_program(&format!("{family}_{stem}")));
             }
             for stem in ["pack_fp8_kv_plane", "swa_attention", "csa_attention_fp8", "new_projection"] {
