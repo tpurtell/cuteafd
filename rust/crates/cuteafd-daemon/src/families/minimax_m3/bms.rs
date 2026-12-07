@@ -3,7 +3,7 @@
 //!
 //! Every MiniMax layer is a BMS layer of the rank storing it. The writer (`minimax_kv_pack`,
 //! `minimax_kv_pack_h2`) stages a request's open page; the seal programs
-//! (`minimax[_h2]_bms_seal{suffix}` from staging, `minimax[_h2]_bms_seal_rows{suffix}` from a
+//! (`minimax[_h2]_bms_seal{suffix}` from staging, `minimax[_h2]_bms_seal_from_kv{suffix}` from a
 //! launch's rows) write a completed page's records and headers. Prefill
 //! seals around each layer's attention per segment ([`LayerSeal`]); decode and verify seal
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
@@ -118,11 +118,10 @@ impl<'s> LayerSeals<'s> {
     }
 }
 
-/// One rank's seal planes of one layer: `(channel offset, K or V pool)` per sealed plane;
-/// the K plane only when the keys carry means.
-fn sealed_planes(layout: GqaBmsKvLayout, kv_heads: usize) -> Vec<(usize, &'static str)> {
-    let value = if layout.key_means() { kv_heads * KV_HEAD_DIM } else { 0 };
-    layout.key_means().then_some((0, "keys")).into_iter().chain([(value, "values")]).collect()
+/// The pools of one layer's sealed planes, in staging plane order: the K plane only when the
+/// keys carry means.
+fn sealed_planes(layout: GqaBmsKvLayout) -> Vec<&'static str> {
+    layout.key_means().then_some("keys").into_iter().chain(["values"]).collect()
 }
 
 /// Every rank's seal launches: one [`ProgramSealer`] per rank (its prefill seals run in
@@ -141,22 +140,23 @@ impl<'a> Sealers<'a> {
             let [key, value] = BmsPageLayout::gqa_planes(plan.layout, plan.kv_heads as usize, KV_HEAD_DIM, PAGE_ROWS);
             ensure!(!plan.layout.key_means() || key == value, "MiniMax BMS K and V pages need one seal geometry");
             let staging = plan.staging()?;
-            let geometry = SealGeometry { kv_cache: plan.layout.label(), page: value, row_bytes: plan.channels() * 2 };
+            // Every sealed plane is a one-plane `i4m` page (`gqa_bms_seal.py`, `v_dim=0`) over
+            // its own plane-major staging and launch rows.
+            let plane = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
+            let geometry = SealGeometry { kv_format: plane.label(), page: value, channels: plan.plane_channels() };
             let program = bind_seals(programs, bms_seal_prefix(heads), plan.layout.program_suffix(), geometry)?;
-            let slot_stride = i64::try_from(staging.slot_bytes()? / 2)?;
-            let launch = plan.launch();
+            let plane_rows = plan.launch().rows * plan.plane_channels() * 2;
             let layers = bank.layers.clone().enumerate().map(|(local, layer)| {
-                let offset = staging.offset(0, local).context("MiniMax BMS staging layer outside its owner")?;
-                // Each plane is its own one-plane page: its launch-row block is both operands.
-                sealed_planes(plan.layout, plan.kv_heads as usize).into_iter().map(|(channel, pool)| {
-                    let rows = bms.launch_rows().ptr.wrapping_byte_add(launch.value_offset(channel)
-                        .context("MiniMax BMS launch rows")?);
-                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(offset + channel * 2),
-                        cache: bank.plane(&format!("layer.{layer}.{pool}"))?.ptr, k: rows, v: rows })
+                sealed_planes(plan.layout).into_iter().enumerate().map(|(plane, pool)| {
+                    let offset = staging.offset(0, local * plan.planes() + plane)
+                        .context("MiniMax BMS staging plane outside its owner")?;
+                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(offset),
+                        cache: bank.plane(&format!("layer.{layer}.{pool}"))?.ptr,
+                        rows: bms.launch_rows().ptr.wrapping_byte_add(plane * plane_rows) })
                 }).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
             ranks.push(ProgramSealer::new(vec![RankSealer::new(bank.stream.device, bank.stream.raw, vec![program],
-                bms.seal_list(), slot_stride, layers)?]));
+                bms.seal_list(), crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)?]));
         }
         Ok(Self { ranks })
     }
@@ -200,10 +200,10 @@ mod tests {
             }
         }
         assert_eq!(program_names(I4m, false, 64), ["minimax_kv_pack_kv_i4m", "minimax_attention_decode_kv_i4m",
-            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_rows_kv_i4m"]);
+            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_kv_i4m"]);
         assert_eq!(program_names(I8I4mr, true, 64), ["minimax_kv_pack_h2_kv_i8_i4mr",
             "minimax_attention_decode_h32_kv_i8_i4mr", "minimax_attention_extend_h32_kv_i8_i4mr",
-            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_rows_kv_i8_i4mr"]);
+            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_kv_i8_i4mr"]);
         for heads in [false, true] {
             assert_eq!(program_names(I4m, heads, 64)[3..], bms_seal_exports(heads, I4m));
             let [staging, rows] = crate::shared::bms_kernels::seal_names(bms_seal_prefix(heads), I4m.program_suffix());
@@ -228,10 +228,10 @@ mod tests {
 
     #[test]
     fn family_operand_lists_match_the_shared_bms_kernel_contract() {
-        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_ROWS_POINTERS, WRITER_POINTERS};
+        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_FROM_KV_POINTERS, WRITER_POINTERS};
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_WRITER_POINTERS, WRITER_POINTERS);
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_POINTERS, SEAL_POINTERS);
-        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_ROWS_POINTERS, SEAL_ROWS_POINTERS);
+        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_FROM_KV_POINTERS, SEAL_FROM_KV_POINTERS);
         for kind in [Kind::KvPack, Kind::KvPackHeads] {
             let base = kind.pointer_names(KvLayout::Fp8);
             assert_eq!(base, ["k", "v", "slots", "key_cache", "value_cache"], "K1 writers keep their operands");
@@ -239,9 +239,18 @@ mod tests {
                 assert_eq!(kind.pointer_names(KvLayout::Bms(layout)), writer_pointers(&base));
             }
         }
-        assert_eq!(sealed_planes(I4m, 4), [(0, "keys"), (512, "values")]);
-        assert_eq!(sealed_planes(I4mr, 2), [(0, "keys"), (256, "values")]);
-        assert_eq!(sealed_planes(I8I4m, 4), [(0, "values")], "the i8 K plane has no means");
+        assert_eq!(sealed_planes(I4m), ["keys", "values"]);
+        assert_eq!(sealed_planes(I4mr), ["keys", "values"]);
+        assert_eq!(sealed_planes(I8I4m), ["values"], "the i8 K plane has no means");
+        // Staging is plane-major: one staging layer per layer and sealed plane, same bytes.
+        for (layout, planes) in [(I4m, 2), (I8I4m, 1)] {
+            let plan = cuteafd_loader::families::minimax_m3::execution::MsaBms { layout, kv_heads: 4, layers: 3, slots: 2,
+                decode_rows: 64, launch_rows: 128, marks: 0 };
+            assert_eq!(plan.planes(), planes);
+            let staging = plan.staging().unwrap();
+            assert_eq!((staging.layers, staging.channels), (3 * planes, 512));
+            assert_eq!(staging.bytes().unwrap(), 2 * 3 * 64 * plan.channels() as u64 * 2);
+        }
     }
 
     #[test]

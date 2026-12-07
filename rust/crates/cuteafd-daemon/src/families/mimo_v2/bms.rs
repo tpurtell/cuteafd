@@ -166,31 +166,29 @@ impl<'a> MimoBms<'a> {
         Ok([storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), slots, storage.rows.buffer.ptr])
     }
 
+    /// The `staging_slot_stride` the writers and staging seals take.
+    pub fn staging_slot_stride(&self) -> Result<i64> { crate::shared::bms_kernels::staging_slot_stride(self.staging) }
+
     /// Bind each rank's seal program (`families[rank]`: the program family of its pages) over
     /// its storage, on its stream. Every rank's pages share one geometry.
     pub fn bind(&mut self, programs: &Programs<'a>, families: &[&str], streams: &[*mut c_void]) -> Result<()> {
         ensure!(families.len() == self.storage.len() && streams.len() == self.storage.len(),
             "MiMo BMS seal binding needs one family and stream per rank");
-        let geometry = SealGeometry { kv_cache: self.rank.layout.label(), page: self.rank.page,
-            row_bytes: self.rank.channels * 2 };
-        let slot_stride = i64::try_from(self.staging.slot_bytes()? / 2)?;
-        let launch = cuteafd_core::BmsLaunchRows { rows: self.launch_rows, channels: self.rank.channels };
-        let values = launch.value_offset(self.rank.key_channels).context("MiMo BMS launch rows")?;
+        let geometry = SealGeometry { kv_format: self.rank.layout.label(), page: self.rank.page,
+            channels: self.rank.channels };
         let mut sealers = Vec::with_capacity(self.storage.len());
         for ((storage, family), &stream) in self.storage.iter().zip(families).zip(streams) {
             let device = Device { library: programs.library(), id: storage.staging.buffer.device_id };
             let program = bind_seals(programs, family, self.rank.layout.program_suffix(), geometry)?;
-            // Launch rows: the keys' block (K 192 per head), then the values' (V 128).
-            let v = storage.rows.buffer.ptr.cast::<u8>().wrapping_add(values).cast();
-            let k = if self.rank.key_channels > 0 { storage.rows.buffer.ptr } else { v };
             let layers = storage.pools.iter().enumerate().map(|(layer, &cache)| {
                 let offset = self.staging.offset(0, layer).context("MiMo BMS layer past its staging")?;
-                // Row pages carry one header record per block: one plane at channel 0.
+                // Row pages carry one header record per block: one plane at channel 0, over
+                // the packed launch rows every layer reuses.
                 Ok(vec![SealPlane { program: 0, staging: storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
-                    cache, k, v }])
+                    cache, rows: storage.rows.buffer.ptr }])
             }).collect::<Result<Vec<_>>>()?;
             sealers.push(ProgramSealer::new(vec![RankSealer::new(device, stream, vec![program], storage.list.buffer,
-                slot_stride, layers)?]));
+                self.staging_slot_stride()?, layers)?]));
         }
         self.sealers = sealers;
         Ok(())
@@ -336,7 +334,7 @@ mod tests {
             assert_eq!(names, [format!("mimop_full_qkv_post{suffix}"), format!("mimop_full_attention{suffix}_decode_m64"),
                 format!("mimop_full_attention{suffix}_prefill_m4096"), format!("mimop2_full_qkv_post{suffix}"),
                 format!("mimop2_full_attention{suffix}_decode_m64"), format!("mimop2_full_attention{suffix}_prefill_m4096"),
-                format!("mimop2_bms_seal{suffix}"), format!("mimop2_bms_seal_rows{suffix}")]);
+                format!("mimop2_bms_seal{suffix}"), format!("mimop2_bms_seal_from_kv{suffix}")]);
             // Today's manifests export none of them: fail closed naming every one.
             let refused = require_kernels(kv, &["mimop", "mimop2"], "mimop2", |name| !name.contains("_kv_i")).unwrap_err();
             assert_eq!((refused.family, refused.choice), ("mimo_v2", layout.label()));
@@ -344,7 +342,7 @@ mod tests {
             assert!(refused.to_string().contains("PROGRAMS.json"));
             // One missing program (the seal) still refuses; all present pass the gate.
             let partial = require_kernels(kv, &["mimof"], "mimof", |name| !name.contains("bms_seal")).unwrap_err();
-            assert_eq!(partial.missing, format!("mimof_bms_seal{suffix}, mimof_bms_seal_rows{suffix}"));
+            assert_eq!(partial.missing, format!("mimof_bms_seal{suffix}, mimof_bms_seal_from_kv{suffix}"));
             assert_eq!(require_kernels(kv, &["mimof"], "mimof", |_| true), Ok(()));
             // A MiMo staged-program inventory keeps them for this record only.
             for name in &names { assert!(kv.program_enabled(name), "{name}"); }

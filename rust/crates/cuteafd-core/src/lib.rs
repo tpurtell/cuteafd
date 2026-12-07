@@ -126,7 +126,7 @@ pub use kv_cache::{
     geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity,
 };
 pub use kv_cache::{
-    bms_write_frontier, committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages,
+    bms_write_frontier, committed_seals, max_verify_drafts, page_pieces, prefill_seal_rows, prefill_seals, prefill_stages,
     prefill_unit_end, seal_page, BmsError, BmsLaunchRows, BmsMarkSegment, BmsSealList,
     bms_block_mean, BmsHeaderPlane, BmsPageLayout, BmsStaging, GqaBmsHeader, GqaBmsKvLayout, PrefillSeals, SealKvI4,
     KV_BMS_BLOCK_ROWS,
