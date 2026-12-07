@@ -29,8 +29,8 @@
 //! thresholds below, so an eager exact-row run and a bucketed replay agree.
 use anyhow::Result;
 use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
-    zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
-    ProjectionThreshold};
+    zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, DecodeGraphState,
+    LiveDecodeRequirements, ProjectionThreshold};
 use std::cell::Cell;
 
 /// Family name the shared resolver logs and errors with.
@@ -75,16 +75,18 @@ pub(crate) fn route_thresholds(has_exl3: bool) -> Vec<ProjectionThreshold> {
     [1, 16, 80].into_iter().map(|skinny_rows| ProjectionThreshold { name: "ergo.exl3", skinny_rows }).collect()
 }
 
-/// Resolves `--decode-graph-buckets` through the shared resolver. `on` fails
-/// closed on `--decode-graphs false`, an ineligible core, a missing `*_live`
-/// program or symbol and a straddled route; `auto` stays off until [`QUALIFIED`].
-pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
-    has_exl3: bool, requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
+/// Resolves `--decode-graph-buckets` through the shared resolver on the banks'
+/// [`DecodeGraphState`]. `on` fails closed on `--decode-graphs false`, a zero
+/// graph reserve on every rank, an ineligible core, a missing `*_live` program
+/// or symbol and a straddled route; `auto` stays off until [`QUALIFIED`]. Off
+/// and unqualified `auto` return before `requirements` probes anything.
+pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into<DecodeGraphState>,
+    max_rows: usize, has_exl3: bool, requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
     if mode != requested {
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps the padded ladder until Ergo qualifies");
     }
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
+    let active = resolve_decode_graph_buckets(FAMILY, mode, graphs, &ladder(max_rows), requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds(has_exl3)))?;
     if active { TAIL_CAPTURE_POLICY.validate("ergo head/greedy/sampling", None)?; }
     Ok(active)
@@ -137,6 +139,12 @@ mod tests {
         let watch = || { probed.set(true); ready() };
         assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, true, watch).unwrap());
         assert!(!probed.get(), "off never probes");
+        // Neither probes on any graph state: no twin is looked up, let alone loaded.
+        for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
+            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
+                assert!(!resolve(mode, QUALIFIED, graphs, 64, true, || panic!("{mode:?} probed")).unwrap());
+            }
+        }
         // A qualified auto and an explicit on admit both views at every decode width.
         for max_rows in [1, 4, 24, 32, 64] {
             for exl3 in [false, true] {
@@ -152,6 +160,15 @@ mod tests {
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, true, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true") && error.contains(FAMILY), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, false, 64, true, ready).unwrap());
+        // A zero reserve on every rank runs decode eagerly: `on` fails closed, `auto` stays exact.
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, DecodeGraphState::NoReserve, 64, true, ready)
+            .unwrap_err().to_string();
+        assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, DecodeGraphState::NoReserve, 64, true, ready).unwrap());
+        // The banks' state is the effective one: zero on every rank is no reserve.
+        use cuteafd_loader::placement::graph_reserve::disabled;
+        assert_eq!(DecodeGraphState::effective(true, [disabled(0), disabled(1)]), DecodeGraphState::NoReserve);
+        assert_eq!(DecodeGraphState::effective(false, Vec::new()), DecodeGraphState::Off);
         let missing = || LiveDecodeRequirements::checked(Vec::new(),
             vec!["ergo_attention_norm_pre_live".into(), "cuteafd_ergo_router_select_live".into()]);
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, true, missing).unwrap_err().to_string();

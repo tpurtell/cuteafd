@@ -876,6 +876,31 @@ impl<'a> Program<'a> {
         self.loaded_device
     }
 
+    /// `name`'s spec in this program's own table, `None` when the table lacks it.
+    /// Reads the manifest only: nothing loads.
+    pub fn sibling_spec(&self, name: &str) -> Result<Option<&'a ProgramSpec>> {
+        self.programs.spec_optional(name)
+    }
+
+    /// Loads `name` from this program's own table on the device this program was
+    /// loaded on, then restores the caller's device: for a zero-waste `*_live`
+    /// twin bound after startup resolves bucketed decode active, so that a run
+    /// that never resolves it loads no twin module.
+    pub fn load_sibling(&self, name: &str, pointer_names: &[&str]) -> Result<Program<'a>> {
+        let Some(device) = self.loaded_device else {
+            return self.programs.program(name, pointer_names);
+        };
+        let library = self.programs.library;
+        let previous = library.cuda_get_device()?;
+        library.cuda_set_device(device)?;
+        let loaded = self.programs.program(name, pointer_names);
+        let restored = library.cuda_set_device(previous);
+        let loaded = loaded?;
+        restored?;
+        ensure!(loaded.loaded_device == Some(device), "{name}: sibling loaded off device {device}");
+        Ok(loaded)
+    }
+
     /// Current active CUDA device ordinal when the library supports device queries.
     pub fn current_device_id(&self) -> Result<Option<i32>> {
         self.loaded_device

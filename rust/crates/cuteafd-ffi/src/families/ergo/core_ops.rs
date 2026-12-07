@@ -169,6 +169,16 @@ impl<'a> CoreOps<'a> {
         missing
     }
 
+    /// Loads the `_live` twins [`Self::missing_live`] probes, once bucketed decode
+    /// resolves active. The head keeps its exact program (`ExactRowOutsideGraph`).
+    pub fn bind_live(&mut self) -> Result<()> {
+        self.bf16.bind_live()?;
+        self.f32.bind_live()?;
+        self.pre_norm.bind_live()?;
+        self.post_norm.bind_live()?;
+        self.gate.bind_live()
+    }
+
     /// The BF16 vocabulary head's `_live` twin, when this rank owns it and the package lacks it.
     pub fn head_missing_live(&self) -> Vec<String> {
         self.head.iter().flat_map(DraftProjections::missing_live).collect()
@@ -653,6 +663,15 @@ impl<'a> AttentionOps<'a> {
     pub fn missing_live(&self) -> Vec<String> {
         [self.full_post.missing_live(), self.full.missing_live(), self.swa_post.missing_live(),
             self.swa.missing_live(), self.commit.missing_live()].into_iter().flatten().collect()
+    }
+
+    /// Loads every attention `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> {
+        self.full_post.bind_live()?;
+        self.full.bind_live()?;
+        self.swa_post.bind_live()?;
+        self.swa.bind_live()?;
+        self.commit.bind_live()
     }
 
     /// Validate an [`AttentionFullBatch`] against native operand rules without launching.

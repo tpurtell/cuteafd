@@ -92,10 +92,16 @@ impl<'a> DraftProjections<'a> {
             let name = schedule.name(output, k, n);
             let shape_error = |e: anyhow::Error| ProjectionError::Shape { k, n, reason: e.to_string() };
             let program = programs.program(&name, &["x", "w", "out"]).map_err(shape_error)?;
-            // A twin of either schedule keeps the exact ABI, geometry and route: a static
-            // twin (Ergo, `_static_live`) launches the same single K16 schedule as its base.
+            // A row-tiled twin loads with its exact program. A static twin (Ergo,
+            // `_static_live`) loads only through [`Self::bind_live`], once its
+            // family resolves bucketed decode active.
             let live_name = crate::live_program_name(&name);
-            if let Some(live_spec) = programs.spec_optional(&live_name).map_err(shape_error)? {
+            let live_spec = if schedule == ProjectionSchedule::RowTiled {
+                programs.spec_optional(&live_name).map_err(shape_error)?
+            } else {
+                None
+            };
+            if let Some(live_spec) = live_spec {
                 crate::validate_live_twin(program.spec(), live_spec, &[]).map_err(shape_error)?;
                 live.insert((k, n), programs.program(&live_name, &["x", "w", "out", crate::LIVE_ROWS_POINTER])
                     .map_err(shape_error)?);
@@ -111,9 +117,30 @@ impl<'a> DraftProjections<'a> {
     }
 
     /// `*_live` program names a bucketed decode graph needs but the package lacks (sorted).
+    /// An exported static twin not yet bound by [`Self::bind_live`] is not missing.
     pub fn missing_live(&self) -> Vec<String> {
         self.programs.iter().filter(|(shape, _)| !self.live.contains_key(shape))
-            .map(|(_, program)| crate::live_program_name(&program.spec().name)).collect()
+            .map(|(_, program)| (program, crate::live_program_name(&program.spec().name)))
+            .filter(|(program, name)| !matches!(program.sibling_spec(name), Ok(Some(_))))
+            .map(|(_, name)| name).collect()
+    }
+
+    /// Loads every admitted shape's `_live` twin not loaded yet (a static twin, Ergo's
+    /// `_static_live`, keeping its base's single K16 schedule) from the exact program's
+    /// table on its device, validated as the exact ABI, geometry and route plus the
+    /// trailing `live_rows_ptr`. Fails closed on a twin the package does not export.
+    pub fn bind_live(&mut self) -> Result<()> {
+        for (&(k, n), program) in &self.programs {
+            if self.live.contains_key(&(k, n)) { continue; }
+            let shape_error = |e: anyhow::Error| ProjectionError::Shape { k, n, reason: e.to_string() };
+            let name = crate::live_program_name(&program.spec().name);
+            let spec = program.sibling_spec(&name).map_err(shape_error)?.ok_or_else(|| ProjectionError::Shape {
+                k, n, reason: format!("bucketed decode requires {name}") })?;
+            crate::validate_live_twin(program.spec(), spec, &[]).map_err(shape_error)?;
+            let twin = program.load_sibling(&name, &["x", "w", "out", crate::LIVE_ROWS_POINTER]).map_err(shape_error)?;
+            self.live.insert((k, n), twin);
+        }
+        Ok(())
     }
 
     pub fn output(&self) -> ProjectionOutput { self.output }

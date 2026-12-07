@@ -39,22 +39,30 @@ impl crate::NativeLibrary {
     }
 }
 
-/// The validated zero-waste twin (`{name}_live`: the exact ABI plus a trailing
-/// `live_rows_ptr`, geometry plus `live_rows: true`) of a bound Ergo program,
-/// when the package exports it.
-fn load_live_twin<'a>(programs: &'a Programs<'a>, exact: &Program<'a>, pointers: &[&str])
-    -> Result<Option<Program<'a>>> {
+/// Binds the validated zero-waste twin (`{name}_live`: the exact ABI plus a
+/// trailing `live_rows_ptr`, geometry plus `live_rows: true`) of a bound Ergo
+/// program from its own table on its own device. Startup binds twins only once
+/// `--decode-graph-buckets` resolves active: unset, `auto` and `off` load no
+/// `*_live` module and launch exactly the exact programs.
+fn bind_live_twin<'a>(exact: &Program<'a>, live: &mut Option<Program<'a>>, pointers: &[&str]) -> Result<()> {
+    if live.is_some() {
+        return Ok(());
+    }
     let name = crate::live_program_name(&exact.spec().name);
-    let Some(spec) = programs.spec_optional(&name)? else { return Ok(None) };
+    let spec = exact.sibling_spec(&name)?
+        .with_context(|| format!("bucketed Ergo decode requires {name}, which the package does not export"))?;
     crate::validate_live_twin(exact.spec(), spec, &[])?;
     let mut names = pointers.to_vec();
     names.push(crate::LIVE_ROWS_POINTER);
-    Ok(Some(programs.program(&name, &names)?))
+    *live = Some(exact.load_sibling(&name, &names)?);
+    Ok(())
 }
 
-/// The twin a bucketed decode graph needs and the package lacks.
-fn missing_live_twin(exact: &Program<'_>, live: Option<&Program<'_>>) -> Option<String> {
-    live.is_none().then(|| crate::live_program_name(&exact.spec().name))
+/// The twin a bucketed decode graph needs and the package does not export.
+/// Reads the manifest only, so the probe loads nothing.
+fn missing_live_twin(exact: &Program<'_>) -> Option<String> {
+    let name = crate::live_program_name(&exact.spec().name);
+    (!matches!(exact.sibling_spec(&name), Ok(Some(_)))).then_some(name)
 }
 
 /// Launches `exact`, or with a non-null `live_rows_ptr` its `_live` twin at
@@ -596,8 +604,7 @@ impl<'a> Mxfp4Partials<'a> {
         let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
         let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
         Self::validate_manifest(program.spec(), slice_width, input, output, max_rows)?;
-        let live = load_live_twin(programs, &program, MXFP4_PARTIALS_POINTERS)?;
-        Ok(Self { program, live, slice_width, input, output, max_rows, scratch_at_capacity })
+        Ok(Self { program, live: None, slice_width, input, output, max_rows, scratch_at_capacity })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
@@ -657,7 +664,10 @@ impl<'a> Mxfp4Partials<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, MXFP4_PARTIALS_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -719,8 +729,7 @@ impl<'a> TpCombine<'a> {
         let name = format!("ergo_tp_combine_{}", format.label());
         let program = programs.program(&name, TP_COMBINE_POINTERS)?;
         Self::validate_manifest(program.spec(), format)?;
-        let live = load_live_twin(programs, &program, TP_COMBINE_POINTERS)?;
-        Ok(Self { program, live, format })
+        Ok(Self { program, live: None, format })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<()> {
@@ -756,7 +765,10 @@ impl<'a> TpCombine<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, TP_COMBINE_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -837,8 +849,7 @@ impl<'a> QkvPost<'a> {
         let name = Self::program_name(heads, kind, kv);
         let program = programs.program(&name, QKV_POST_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kind, kv)?;
-        let live = load_live_twin(programs, &program, QKV_POST_POINTERS)?;
-        Ok(Self { program, live, heads, kv_heads, kind, record_bytes })
+        Ok(Self { program, live: None, heads, kv_heads, kind, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kind: AttentionKind, kv: KvLayout) -> Result<()> {
@@ -855,7 +866,10 @@ impl<'a> QkvPost<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, QKV_POST_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -933,8 +947,7 @@ impl<'a> AttentionFull<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, ATTENTION_FULL_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        let live = load_live_twin(programs, &program, ATTENTION_FULL_POINTERS)?;
-        Ok(Self { program, live, heads, record_bytes })
+        Ok(Self { program, live: None, heads, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -963,7 +976,10 @@ impl<'a> AttentionFull<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, ATTENTION_FULL_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -1026,8 +1042,7 @@ impl<'a> AttentionSwa<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, ATTENTION_SWA_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        let live = load_live_twin(programs, &program, ATTENTION_SWA_POINTERS)?;
-        Ok(Self { program, live, heads, record_bytes })
+        Ok(Self { program, live: None, heads, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -1050,7 +1065,10 @@ impl<'a> AttentionSwa<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, ATTENTION_SWA_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -1111,8 +1129,7 @@ impl<'a> SwaCommit<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, SWA_COMMIT_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        let live = load_live_twin(programs, &program, SWA_COMMIT_POINTERS)?;
-        Ok(Self { program, live, record_bytes })
+        Ok(Self { program, live: None, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -1133,7 +1150,10 @@ impl<'a> SwaCommit<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, SWA_COMMIT_POINTERS) }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -1341,8 +1361,7 @@ impl<'a> Norm<'a> {
         let name = Self::program_name(kind);
         let program = programs.program(&name, NORM_POINTERS)?;
         Self::validate_manifest(program.spec(), kind)?;
-        let live = load_live_twin(programs, &program, NORM_POINTERS)?;
-        Ok(Self { program, live, kind })
+        Ok(Self { program, live: None, kind })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, kind: NormKind) -> Result<()> {
@@ -1368,7 +1387,10 @@ impl<'a> Norm<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, NORM_POINTERS) }
 
     /// # Safety
     /// Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -1416,8 +1438,7 @@ impl<'a> ResidualGate<'a> {
     pub fn load(programs: &'a Programs<'a>) -> Result<Self> {
         let program = programs.program("ergo_attention_residual_gate", RESIDUAL_GATE_POINTERS)?;
         Self::validate_manifest(program.spec())?;
-        let live = load_live_twin(programs, &program, RESIDUAL_GATE_POINTERS)?;
-        Ok(Self { program, live })
+        Ok(Self { program, live: None })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec) -> Result<()> {
@@ -1443,7 +1464,10 @@ impl<'a> ResidualGate<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, RESIDUAL_GATE_POINTERS) }
 
     /// # Safety
     /// Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -1533,8 +1557,7 @@ impl<'a> Exl3Grouped<'a> {
         let max_rows = program.spec().capacity_rows as usize;
         Self::validate_manifest(program.spec(), width, max_rows)?;
         ensure!((1..=max_rows).contains(&rows), "{name}: live capacity exceeds native export");
-        let live = load_live_twin(programs, &program, EXL3_GROUPED_POINTERS)?;
-        Ok(Self { program, live, width, max_rows })
+        Ok(Self { program, live: None, width, max_rows })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize) -> Result<()> {
@@ -1578,7 +1601,10 @@ impl<'a> Exl3Grouped<'a> {
     }
 
     /// The `_live` twin a bucketed decode graph needs and the package lacks.
-    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program, self.live.as_ref()) }
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, EXL3_GROUPED_POINTERS) }
 
     /// # Safety
     /// `addresses` is a startup-sealed exact TP1/TP2 array of 256x6
@@ -2193,6 +2219,90 @@ mod tests {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         assert_eq!(library.ergo_missing_live_symbols(), ERGO_LIVE_DECODE_SYMBOLS);
+        Ok(())
+    }
+
+    /// Fake-DSO trace of the off/auto launch path: loading an Ergo program and
+    /// probing its exported twin loads no `*_live` module, a null live word
+    /// launches the exact program with the exact operands, and a live word
+    /// before [`Norm::bind_live`] fails closed without launching anything. Only
+    /// a bound twin (a resolved `on`) dispatches the twin, and binding from
+    /// another current device loads it on the exact program's device.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbound_ergo_twins_load_nothing_and_launch_exact() -> anyhow::Result<()> {
+        use serde_json::json;
+        let exact = json!({
+            "name": "ergo_attention_norm_pre", "op": "ergo_norm",
+            "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "out"}],
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 4096,
+            "geometry": {"width": HIDDEN, "epsilon": NORM_EPS},
+        });
+        let mut twin = exact.clone();
+        twin["name"] = json!("ergo_attention_norm_pre_live");
+        twin["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+        twin["geometry"]["live_rows"] = json!(true);
+        let entries = [exact.clone(), twin];
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        fixture.configure_memory(&library, 1, 1 << 20)?;
+        library.cuda_set_device(0)?;
+        fixture.register_programs(&library, &entries)?;
+        let ready = 0x5eed_u32;
+        fixture.register_reply(&library, 0, ready, b'e')?;
+        fixture.register_reply(&library, 1, ready, b'l')?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        fixture.record_program_loads(&library)?;
+        let mut norm = Norm::load(&programs, NormKind::Pre)?;
+        let loaded = || fixture.loaded_programs(&library, &entries).map(|set| set.into_iter().collect::<Vec<_>>());
+        // The startup probe sees the exported twin and loads nothing.
+        assert_eq!(norm.missing_live(), None);
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre"]);
+        let rows = 4;
+        let mut x = vec![0u128; rows * HIDDEN * 4 / 16];
+        x[0] = u128::from(ready);
+        let batch = NormBatch {
+            rows,
+            x: Buffer { ptr: x.as_mut_ptr().cast(), bytes: rows * HIDDEN * 4, device_id: 0, flags: 0 },
+            weight: buf(0x200_0000, HIDDEN * 4),
+            out: buf(0x300_0000, rows * HIDDEN * 2),
+        };
+        let mark = || fixture.events().map(|events| events.len());
+        let since = |at: usize| fixture.events().map(|events| events[at..].replace(|c| !matches!(c, 'e' | 'l'), ""));
+        let live_word = 3u32;
+        let at = mark()?;
+        // SAFETY: fake DSO; it reads the ready word of `x` synchronously and nothing else.
+        unsafe {
+            norm.launch(&batch, std::ptr::null_mut())?;
+            norm.launch_live(&batch, std::ptr::null(), std::ptr::null_mut())?;
+            let error = norm.launch_live(&batch, &live_word, std::ptr::null_mut()).unwrap_err();
+            assert!(error.to_string().contains("refusing exact-row fallback"), "{error:#}");
+        }
+        assert_eq!(since(at)?, "ee", "off/auto launch only the exact program");
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre"]);
+        // A resolved `on` binds the twin on the exact program's device, restoring the caller's.
+        library.cuda_set_device(1)?;
+        norm.bind_live()?;
+        assert_eq!(library.cuda_get_device()?, 1);
+        library.cuda_set_device(0)?;
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre", "ergo_attention_norm_pre_live"]);
+        let at = mark()?;
+        // SAFETY: as above; the live word outlives the synchronous fake launch.
+        unsafe {
+            norm.launch_live(&batch, std::ptr::null(), std::ptr::null_mut())?;
+            norm.launch_live(&batch, &live_word, std::ptr::null_mut())?;
+        }
+        assert_eq!(since(at)?, "el");
+        // A package without the twin: the probe reports it and binding fails closed.
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, std::slice::from_ref(&exact))?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": [exact]}))?;
+        let mut norm = Norm::load(&programs, NormKind::Pre)?;
+        assert_eq!(norm.missing_live().as_deref(), Some("ergo_attention_norm_pre_live"));
+        assert!(norm.bind_live().unwrap_err().to_string().contains("does not export"));
         Ok(())
     }
 
