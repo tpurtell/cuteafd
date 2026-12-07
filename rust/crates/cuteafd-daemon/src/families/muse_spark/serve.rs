@@ -513,8 +513,9 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
         let admitted = projections.get(rank).context("Muse preload projections")?;
         device.run(|| {
             super::programs::bind_with_formats(rank_programs, ranks, full, sliding)?;
-            if let Some(seal) = super::programs::bms_seal_name(ranks, full)? {
+            if let Some([seal, rows]) = super::programs::bms_seal_names(ranks, full)? {
                 rank_programs.bound(&seal, crate::shared::bms_kernels::SEAL_POINTERS)?;
+                rank_programs.bound(&rows, crate::shared::bms_kernels::SEAL_ROWS_POINTERS)?;
             }
             rank_programs.program(super::programs::ROPE_TABLES, &["cos", "sin"])?;
             super::core::CorePrograms::preload(rank_programs, *device, admitted)

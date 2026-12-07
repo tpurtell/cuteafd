@@ -211,7 +211,7 @@ mod tests {
                 assert_eq!(refusal.choice, full.label());
                 assert_eq!(refusal.missing, [format!("{head}_qk_norm_nope_full{suffix}"),
                     format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
-                    format!("{head}_bms_seal{suffix}")].join(", "));
+                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_rows{suffix}")].join(", "));
                 // The gate is the manifest's: a fake exporter that has them all passes.
                 require_bms_programs(gpus, full, |_| true)?;
                 let mut exported = manifest(gpus);

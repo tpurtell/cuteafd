@@ -1353,13 +1353,16 @@ mod contract_tests {
         assert_eq!(selected.scratch.iter().map(|(_, bytes)| *bytes).sum::<u64>(), 3072);
         // BMS seals load only under their own full format.
         let mut sealed = manifest.clone();
-        sealed["programs"].as_array_mut().unwrap().extend([serde_json::json!({"name": "muse2_bms_seal_kv_i4m"}),
-            serde_json::json!({"name": "muse2_bms_seal_kv_i8_i4m"}), serde_json::json!({"name": "muse2_attention_full_decode_kv_i4m"})]);
-        for (full, expected) in [(GqaRowServingLayout::I8I4, None), (GqaRowServingLayout::I4m, Some("muse2_bms_seal_kv_i4m")),
-            (GqaRowServingLayout::I8I4m, Some("muse2_bms_seal_kv_i8_i4m"))] {
+        sealed["programs"].as_array_mut().unwrap().extend(["muse2_bms_seal_kv_i4m", "muse2_bms_seal_rows_kv_i4m",
+            "muse2_bms_seal_kv_i8_i4m", "muse2_bms_seal_rows_kv_i8_i4m", "muse2_attention_full_decode_kv_i4m"]
+            .map(|name| serde_json::json!({ "name": name })));
+        for (full, expected) in [(GqaRowServingLayout::I8I4, &[][..]),
+            (GqaRowServingLayout::I4m, &["muse2_bms_seal_kv_i4m", "muse2_bms_seal_rows_kv_i4m"][..]),
+            (GqaRowServingLayout::I8I4m, &["muse2_bms_seal_kv_i8_i4m", "muse2_bms_seal_rows_kv_i8_i4m"][..])] {
             let set = super::super::program_set_with_formats(&sealed, 2, full, GqaRowServingLayout::I8);
-            let seals = set.names.iter().filter(|name| name.contains("bms_seal")).map(String::as_str).collect::<Vec<_>>();
-            assert_eq!(seals, expected.into_iter().collect::<Vec<_>>(), "{full:?}");
+            let mut seals = set.names.iter().filter(|name| name.contains("bms_seal")).map(String::as_str).collect::<Vec<_>>();
+            seals.sort_unstable();
+            assert_eq!(seals, expected, "{full:?}");
             assert_eq!(set.names.iter().any(|name| name == "muse2_attention_full_decode_kv_i4m"), full == GqaRowServingLayout::I4m);
         }
 
