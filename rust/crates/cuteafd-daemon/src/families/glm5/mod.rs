@@ -73,7 +73,7 @@ fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if cfg.kv_cache.is_bms() {
-        bms::require_programs(cfg.family_id(), cfg.kv_cache, &serde_json::from_slice(&bytes)?, &bms_programs(cfg))?;
+        bms::require_launchable(cfg.family_id(), cfg.kv_cache, &serde_json::from_slice(&bytes)?, &bms_programs(cfg))?;
     }
     Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
         family: cfg.family_id(), record: cfg.kv_cache, precision: args.attention.attention_precision })?)

@@ -2027,7 +2027,7 @@ fn select_launch(args: &EngineArgs, record: cuteafd_core::MlaKvLayout)
     } else { &args.manifest };
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if record.is_bms() {
-        super::glm5::bms::require_programs("glm5_flash", record, &serde_json::from_slice(&bytes)?, &bms_programs(record))?;
+        super::glm5::bms::require_launchable("glm5_flash", record, &serde_json::from_slice(&bytes)?, &bms_programs(record))?;
     }
     Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
         family: "glm5_flash", record, precision: args.attention.attention_precision })?)

@@ -389,6 +389,13 @@ fn bms_records_charge_header_pages_and_their_named_owners() {
             assert!(ids.iter().all(|id| !id.contains("kv bms")), "{record}");
         }
     }
+    // A record page follows the checkpoint's own latent width, not BMS's 512-wide page.
+    let mut narrow = cfg();
+    narrow.kv_lora_rank = 256;
+    for &record in MlaKvLayout::ALL {
+        let narrow = narrow.clone().with_kv_cache(record);
+        assert_eq!(narrow.page_bytes(0), 64 * narrow.record_bytes(0), "{record}");
+    }
     let config = cfg().with_kv_cache(MlaKvLayout::I4mRopeI8);
     let target = |device| TargetBuffers { partitioned: false, ..target(device) };
     assert_eq!((config.page_bytes(0), config.record_bytes(0)), (64 * 352 + 4 * 272, 352));

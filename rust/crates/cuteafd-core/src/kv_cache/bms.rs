@@ -40,6 +40,12 @@ pub enum BmsError {
 /// Index of the 64-token page holding position `position`.
 pub const fn seal_page(position: usize) -> usize { position / KV_BMS_SEAL_ROWS }
 
+/// The end of the page holding `position` (saturating at `usize::MAX`, so a range ending there
+/// keeps its own end).
+const fn page_end(position: usize) -> usize {
+    position.saturating_add(KV_BMS_SEAL_ROWS - position % KV_BMS_SEAL_ROWS)
+}
+
 /// The pages one prefill unit seals in each BMS layer (RFC C4, R2): `before` its attention,
 /// every page below `(end - 1) / 64` that completes in this unit; `after` its attention, the
 /// final page when the call ends on a page boundary. `end` is the end of the request's whole
@@ -65,7 +71,7 @@ pub fn prefill_seals(unit: Range<usize>, end: usize) -> Result<PrefillSeals, Bms
     if unit.end != end && unit.end % KV_BMS_SEAL_ROWS != 0 {
         return Err(BmsError::UnalignedUnit { start: unit.start, end: unit.end, call_end: end });
     }
-    if unit.start % KV_BMS_SEAL_ROWS != 0 && unit.end > (seal_page(unit.start) + 1) * KV_BMS_SEAL_ROWS {
+    if unit.start % KV_BMS_SEAL_ROWS != 0 && unit.end > page_end(unit.start) {
         return Err(BmsError::StraddlingUnit { start: unit.start, end: unit.end });
     }
     // Pages completing in this unit: their last row is in it.
@@ -84,7 +90,7 @@ pub fn prefill_unit_end(start: usize, end: usize, rows: usize) -> Result<usize, 
     let error = BmsError::UnitOutsideCall { start, end: start.saturating_add(rows), call_end: end };
     if start >= end || rows < KV_BMS_SEAL_ROWS { return Err(error); }
     let limit = if start % KV_BMS_SEAL_ROWS != 0 {
-        ((seal_page(start) + 1) * KV_BMS_SEAL_ROWS).min(start.saturating_add(rows))
+        page_end(start).min(start.saturating_add(rows))
     } else {
         start.saturating_add(rows)
     };

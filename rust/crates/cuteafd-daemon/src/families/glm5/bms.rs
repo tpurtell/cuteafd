@@ -122,6 +122,19 @@ pub(crate) fn require_programs(family: &'static str, record: MlaKvLayout, raw: &
     Ok(())
 }
 
+/// Whether a launch of `record` may start: [`require_programs`], then, for a BMS record, a refusal
+/// even with every program exported, because the engines neither launch the open-page writer and
+/// seals nor allocate staging and the marks' open-page segment yet (INVENTORY gaps 1-10, 12, 13,
+/// 17, 18, 26, 27). Admission charges and the seal plan are in place, so serving BMS pages is the
+/// engine wiring alone.
+pub(crate) fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
+    programs: &[PageProgram]) -> Result<()> {
+    require_programs(family, record, raw, programs)?;
+    ensure!(!record.is_bms(), "{family} MLA_KV_CACHE={record}: this build exports the BMS programs, but its engine \
+        does not launch the BMS writer and seals yet (it would serve unsealed pages); pick another MLA_KV_CACHE value");
+    Ok(())
+}
+
 /// The BMS layer of each model layer: latent owners in layer order (`None` for a layer reading
 /// another's latent, or holding no attention on this rank).
 #[allow(dead_code, reason = "the engines bind it with the BMS writer and seal exports (#404, #422)")]
@@ -335,6 +348,13 @@ mod tests {
         entries.extend(bases.iter().map(|base| entry(&export(base, record))));
         let exported = |stride| { let mut all = entries.clone(); all.extend(programs.iter().map(|p| sparkinfer(p, stride))); manifest(&all) };
         require_programs("glm5", record, &exported(23_616), &programs).unwrap();
+        // Every program exported, the launch is still refused until the engine launches them.
+        let error = require_launchable("glm5", record, &exported(23_616), &programs).unwrap_err().to_string();
+        assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8: this build exports the BMS programs, but its engine does not launch")
+            && error.contains("unsealed"), "{error}");
+        for &record in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+            require_launchable("glm5", record, &today, &[]).unwrap();
+        }
         // An export at another page stride (the i4m RoPE page) is refused, naming it.
         let error = require_programs("glm5", record, &exported(27_712), &programs).unwrap_err().to_string();
         assert!(error.contains("glm_mla_bms_open_write_kvi4m_i8: BMS page geometry") && error.contains("23616 B pages"), "{error}");

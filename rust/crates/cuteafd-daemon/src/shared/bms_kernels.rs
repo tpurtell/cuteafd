@@ -119,23 +119,32 @@ pub(crate) struct SealPlane {
     pub pool: *mut c_void,
 }
 
-/// One rank's seal launches: its programs, its seal list and every BMS layer's planes.
+/// One rank's seal launches: its programs, its seal list and every BMS layer's planes. Built
+/// only by [`RankSealer::new`], whose contract the safe [`ProgramSealer::seal`] relies on.
 pub(crate) struct RankSealer<'a> {
-    pub device: Device<'a>,
-    pub stream: *mut c_void,
-    pub programs: Vec<BoundProgram<'a>>,
+    device: Device<'a>,
+    stream: *mut c_void,
+    programs: Vec<BoundProgram<'a>>,
     /// The seal list: `entries x 16` B, reserved for ordered uploads on `stream`.
-    pub list: Buffer,
+    list: Buffer,
     /// Per BMS layer (the family's BMS layer order), its planes.
-    pub layers: Vec<Vec<SealPlane>>,
+    layers: Vec<Vec<SealPlane>>,
 }
 
 impl<'a> RankSealer<'a> {
     /// Reserve the list's ordered upload on `stream` (startup, before readiness).
-    pub(crate) fn new(device: Device<'a>, stream: *mut c_void, programs: Vec<BoundProgram<'a>>, list: Buffer,
+    ///
+    /// # Safety
+    /// `stream`, `list` and every plane's `rows`, `staging` and `pool` belong to `device` and
+    /// stay allocated, unmoved, for this sealer's lifetime (and that of any [`ProgramSealer`]
+    /// holding it). Each plane's views span the extents its program's geometry
+    /// ([`SealGeometry`], checked by [`bind_seal`]) addresses: the launch's rows, every request
+    /// slot's staging, and every page of the plane's pool. `programs` are bound on `device`.
+    pub(crate) unsafe fn new(device: Device<'a>, stream: *mut c_void, programs: Vec<BoundProgram<'a>>, list: Buffer,
         layers: Vec<Vec<SealPlane>>) -> Result<Self> {
         ensure!(layers.iter().flatten().all(|plane| plane.program < programs.len()), "BMS seal plane without its program");
-        // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer.
+        // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer (the
+        // caller's contract).
         device.run(|| unsafe { device.library.reserve_h2d_ordered(list, stream) })?;
         Ok(Self { device, stream, programs, list, layers })
     }
@@ -177,8 +186,9 @@ impl BmsPageSealer for ProgramSealer<'_> {
                 }
                 for plane in layers.iter().flatten() {
                     let pointers = [plane.rows, plane.staging, plane.pool, rank.list.ptr];
-                    // SAFETY: the planes are views of this rank's admitted pool, staging and launch
-                    // rows, live for the sealer's lifetime; the list was uploaded above on `stream`.
+                    // SAFETY: `RankSealer::new`'s contract: the planes are views of this rank's
+                    // pool, staging and launch rows at their programs' extents, live for the
+                    // sealer's lifetime; the list was uploaded above on `stream`.
                     unsafe { rank.programs[plane.program].launch(&pointers, &[count], rank.stream)? };
                 }
                 Ok(())

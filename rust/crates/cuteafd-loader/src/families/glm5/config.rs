@@ -253,9 +253,14 @@ impl GlmDsaConfig {
     }
 
     /// Bytes of one 64-row page of `layer`'s latent records: 64 records, plus the four 272 B
-    /// block headers of a BMS page (`i4m`, `i4m:i8`, RFC #402 C9).
+    /// block headers of a BMS page (`i4m`, `i4m:i8`, RFC #402 C9). Other records keep this
+    /// checkpoint's own record stride; a BMS page is the one 512-latent page geometry.
     pub fn page_bytes(&self, layer: usize) -> usize {
-        self.kv_cache.page_bytes(if self.rope(layer) { self.qk_rope_head_dim } else { 0 }, cuteafd_core::KV_BMS_SEAL_ROWS)
+        let rows = cuteafd_core::KV_BMS_SEAL_ROWS;
+        match self.kv_cache.bms_page(if self.rope(layer) { self.qk_rope_head_dim } else { 0 }, rows) {
+            Some(page) => page.stride(),
+            None => rows * self.record_bytes(layer),
+        }
     }
 
     /// The widest latent page over every layer (staging reused across layers).
