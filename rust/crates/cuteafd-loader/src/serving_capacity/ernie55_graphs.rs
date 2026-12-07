@@ -28,6 +28,14 @@ impl ErnieGraphLayout {
 /// 833 execs / 21,785 nodes), rank 1 charged `136 MiB` (`142,606,336 B`,
 /// 824 execs / 22,015 nodes), largest single-step capture burst `24 MiB`
 /// (`25,165,824 B`), resolving to `234/232 MiB` soft and `282/280 MiB` hard.
+///
+/// One census for every `DECODE_GRAPH_BUCKETS` mode: live buckets capture the
+/// padded walk's own section keys at their bucket rows (only the MLA and
+/// FFN-landing sections bind `*_live` twins; HCA, the tail and dSpark capture
+/// their exact programs), so they need the padded arena. On the #314 round 2
+/// cards (C1..C16, pass 2) off charged 134/132 MiB on max and 90 MiB on min,
+/// while on, which then ran HCA, the tail and dSpark eagerly, charged 10/10 and
+/// 14 MiB; with those sections graphed, on returns to off's arena.
 const CENSUS: &[(ErnieGraphLayout, usize, WorkingSet)] = &[
     (
         ErnieGraphLayout::OneRtxTwoSparks,

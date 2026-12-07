@@ -309,6 +309,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     ) -> Result<()> {
         let thresholds = self.forward.weights.decode_route_thresholds(self.head_rows)?;
         let live = super::graphs::resolve_live_buckets(mode, graphs, context_split, self.head_rows, &thresholds,
+            self.cfg.layers > self.cfg.first_dense,
             |buckets| {
                 let mut missing = self.forward.weights.missing_live_projections(buckets);
                 missing.extend(self.forward.missing_native_live(programs));
@@ -350,32 +351,26 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         unsafe { self.forward.with_native_live(header, work) }
     }
 
-    /// Live sections keep bucket-static captures only where every operation
-    /// can consume the persistent header. HCA's exact RNE query norm and
-    /// strided group copies, the tail's DMA, and rank egress boundaries stay
-    /// eager at actual rows until their shared live counterparts qualify.
+    /// Every target section is a bucket graph. Live buckets bind the
+    /// persistent step header only for [`Section::live`] sections, whose
+    /// operations all have `*_live` twins. The rest (HCA's exact RNE query
+    /// norm and strided group copies, the tail's DMA, rank egress) capture
+    /// their exact programs at bucket rows, exactly like the padded ladder,
+    /// until their shared live counterparts qualify. Eager work between
+    /// sections covers the bucket rows in every mode, so padded rows read
+    /// by those exact programs carry the same finite operands as off.
+    ///
+    /// [`Section::live`]: super::graphs::Section::live
     unsafe fn run_target_section(
         &self, key: super::graphs::Key, actual_rows: usize,
         mut work: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        use super::graphs::Section;
-        if !self.graphs.live_active() {
+        if !self.graphs.live_active() || !key.section.live() {
             return unsafe { self.graphs.run(key, || work(key.rows)) };
         }
         ensure!((1..=key.rows).contains(&actual_rows), "ERNIE live section rows");
-        if matches!(key.section, Section::HcaLocal | Section::HcaSpark |
-            Section::HcaPre | Section::HcaPostLocal | Section::HcaPostSpark |
-            Section::HcaProduce | Section::HcaFinish | Section::HcaPostAndRoute |
-            Section::Tail) {
-            return work(actual_rows);
-        }
         let header = self.section.buffer("decode_step_header")?;
         unsafe { self.graphs.run(key, || self.with_native_live_step(header, || work(key.rows))) }
-    }
-
-    /// Eager readers only consume the real prefix in the live mode.
-    fn eager_rows(&self, actual_rows: usize, bucket_rows: usize) -> usize {
-        if self.graphs.live_active() { actual_rows } else { bucket_rows }
     }
 
     fn upload_step_metadata(&self, step: &PreparedStep) -> Result<()> {
@@ -387,8 +382,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     }
 
     /// A section ended by the work dev captures with it (resident expert
-    /// dispatch and local landing, or the TP1 head): one bucket graph without
-    /// live buckets; with them, the live frontend then `tail` at actual rows.
+    /// dispatch and local landing, or the TP1 head): one bucket graph, except
+    /// a live section under live buckets: its live frontend, then `tail`
+    /// eagerly at actual rows.
     unsafe fn run_section_then(
         &self, key: super::graphs::Key, actual_rows: usize,
         section: impl FnMut(usize) -> Result<()>, tail: impl FnMut(usize) -> Result<()>,
@@ -789,7 +785,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let bucket_rows = self.graphs.bucket_rows(actual_rows);
         let step = PreparedStep::new(input, bucket_rows, self.cache.page_count(), self.section.context())?;
         self.upload_step_metadata(&step)?;
-        self.embed_tokens(0, &step.tokens[..self.eager_rows(actual_rows, bucket_rows)], self.slot(0)?.buffer("residual")?)?;
+        self.embed_tokens(0, &step.tokens, self.slot(0)?.buffer("residual")?)?;
         let mut prev_ffn: Option<(usize, bool)> = None;
         let mut hca_ordinal = 0usize;
         let mut mla_ordinal = 0usize;
@@ -806,7 +802,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         ffn.finish_deferred_ffn_before_attn(prev, layer, section_rows, &attn)?;
                         attn.mla_pre(layer, owned_layer, section_rows)
                     })?;
-                    attn.mla_select(owned_layer, self.eager_rows(actual_rows, bucket_rows), step.mla_width, step.table_stride)?;
+                    attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
                     self.run_section_then(Key::new(layer, bucket_rows, Section::MlaPostLocal, false), actual_rows, |rows| {
                         attn.mla_post(layer, owned_layer, rows, attn.b("delta")?)?;
                         attn.post_pre(layer, true, rows, attn.b("delta")?)?;
@@ -1493,7 +1489,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         // them. Only eager ops touch the exchange; the one captured read of
         // a receive plane (the MLA non-owner post) is on OUTPUT, as modeled.
         self.enter(receive::Shape::BEGIN)?;
-        self.begin_resident_tokens(unit_slot, &step.tokens[..self.ranks[0].eager_rows(actual_rows, bucket_rows)], receive::BEGIN_SLOT)?;
+        self.begin_resident_tokens(unit_slot, &step.tokens, receive::BEGIN_SLOT)?;
         let cfg = self.ranks[0].cfg;
         let has_draft = self.ranks[0].draft.is_some();
         let mut prev_ffn: Option<(usize, bool)> = None;
@@ -1536,7 +1532,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             )?;
                         }
                     } else {
-                        unsafe { attn.pre(layer, self.ranks[other].eager_rows(actual_rows, bucket_rows))?; }
+                        unsafe { attn.pre(layer, bucket_rows)?; }
                     }
                 }
                 let local_delta = if context {
@@ -1547,13 +1543,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     let attn = self.ranks[owner].rank_view(unit_slot, false)?;
                     let delta = attn.b("delta")?;
                     unsafe {
-                        attn.mla_select(owned_layer, self.ranks[owner].eager_rows(actual_rows, bucket_rows), step.mla_width, step.table_stride)?;
+                        attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
                         self.ranks[owner].run_target_section(Key::new(layer, bucket_rows, Section::MlaPost, false),
                             actual_rows, |section_rows| attn.mla_post(layer, owned_layer, section_rows, delta))?;
                     }
                     delta
                 };
-                let bytes = self.ranks[owner].eager_rows(actual_rows, bucket_rows) * 4096 * 2;
+                let bytes = bucket_rows * 4096 * 2;
                 let slot = receive::ATTENTION_SLOTS[1];
                 self.exchange.push(owner, slot, local_delta.ptr, bytes)?;
                 self.exchange.wait(other, slot)?;
@@ -1608,8 +1604,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
-                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 2048, lat_partial, lat_sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], bucket_rows * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
                 }
                 prev_ffn = Some((layer, false));
             } else {
@@ -1623,7 +1619,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         Some(deferred.try_borrow_mut()?.advance_producer(
                             hca_index,
                             actual_rows,
-                            self.ranks[r].eager_rows(actual_rows, bucket_rows),
+                            bucket_rows,
                             &self.ranks[r].stream,
                         )?)
                     } else {
@@ -1653,7 +1649,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                 },
                             )?;
                             attn.hca_commit(layer, hca_index, compress_bufs, actual_rows, &input.batch.swa_commit)?;
-                            attn.hca_vha_partial_local(layer, self.ranks[r].eager_rows(actual_rows, bucket_rows))?;
+                            attn.hca_vha_partial_local(layer, bucket_rows)?;
                         }
                     }
                 }
@@ -1666,7 +1662,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("vha_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 16 * 512, vha_partial, vha_sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], bucket_rows * 16 * 512, vha_partial, vha_sum)?;
                 }
                 for r in 0..2 {
                     let attn = self.ranks[r].rank_view(unit_slot, false)?;
@@ -1686,7 +1682,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], bucket_rows * 4096, partial, sum)?;
                 }
                 // The FFN section: every attention read above is queued; its first
                 // push follows the captured egress/post/route launch below.
@@ -1733,7 +1729,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 ];
                 unsafe {
                     let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };
-                    self.meet.sum(&self.exchange, shared, self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, shared, bucket_rows * 4096, partial, sum)?;
                     if !dense {
                         let lat_partial = [
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
@@ -1743,7 +1739,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
                             self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                         ];
-                        self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 2048, lat_partial, lat_sum)?;
+                        self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
                     }
                 }
                 prev_ffn = Some((layer, dense));
@@ -2392,10 +2388,17 @@ mod tests {
                 assert!(inside == sections && body.matches(tail).count() == inside, "{tail} outside run_section_then");
             }
         }
-        // Rank meets keep dev's bucket extent off; live meets carry actual rows.
+        // Rank meets cover dev's bucket extent in every mode: exact sections
+        // read the padded rows they sum.
         let pair = method(executor, "unsafe fn execute_resident_graphed(");
-        assert_eq!(pair.matches("self.meet.sum(&self.exchange, ").count(), 6);
-        assert_eq!(pair.matches("self.ranks[0].eager_rows(actual_rows, bucket_rows) * ").count(), 6);
+        let meets = calls(pair, "self.meet.sum(");
+        assert_eq!(meets.len(), 6);
+        assert!(meets.iter().all(|meet| meet.contains(", bucket_rows * ")), "{meets:?}");
+        assert!(!executor.contains("eager_rows") && !spark.contains("eager_rows"));
+        // No target section runs outside a graph: only `live` sections bind the header.
+        let run = method(executor, "unsafe fn run_target_section(");
+        assert!(!run.contains("return work(") && run.matches("self.graphs.run(key, ").count() == 2, "{run}");
+        assert!(run.contains("if !self.graphs.live_active() || !key.section.live() {"), "{run}");
     }
 
     #[test]

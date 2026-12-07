@@ -331,7 +331,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             self.rank.section.context(),
         )?;
         self.rank.upload_step_metadata(&step)?;
-        self.rank.embed_tokens(0, &step.tokens[..self.rank.eager_rows(actual_rows, bucket_rows)], self.rank.slot(0)?.buffer("residual")?)?;
+        self.rank.embed_tokens(0, &step.tokens, self.rank.slot(0)?.buffer("residual")?)?;
         let descriptors = input
             .batch
             .positions
@@ -384,7 +384,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     attn.mla_pre(layer, owned_layer, section_rows)
                                 },
                             )?;
-                            attn.mla_select(owned_layer, rank.eager_rows(actual_rows, bucket_rows), step.mla_width, step.table_stride)?;
+                            attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
                         }
                     }
                     if is_local {
@@ -441,7 +441,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             deferred.try_borrow_mut()?.advance_producer(
                                 hca_index,
                                 actual_rows,
-                                rank.eager_rows(actual_rows, bucket_rows),
+                                bucket_rows,
                                 &rank.stream,
                             )?
                         };
@@ -861,7 +861,7 @@ unsafe fn send_and_land_spark(
     unsafe {
         exchange.land_sum_f32(ticket, route.sum, scratch, add, stream)?;
     }
-    if !rank.graphs.live_active() && actual_rows < bucket_rows {
+    if actual_rows < bucket_rows {
         let bytes = (bucket_rows - actual_rows) * 2048 * 4;
         let tail = view(route.sum, actual_rows * 2048 * 4, bytes)?;
         rank.stream.device.run(|| unsafe {
