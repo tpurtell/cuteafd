@@ -81,7 +81,8 @@ impl<'a> RankBms<'a> {
     pub(crate) fn layer(&self, index: usize) -> Result<BmsLayer> {
         let at = self.plan.staging.offset(0, index).context("Muse BMS layer outside the staging")?;
         Ok(BmsLayer { index, staging: view(self.staging.buffer, at, self.staging.buffer.bytes - at),
-            rows: self.launch_rows.buffer })
+            rows: self.launch_rows.buffer,
+            staging_slot_stride: crate::shared::bms_kernels::staging_slot_stride(self.plan.staging)? })
     }
 }
 

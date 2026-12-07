@@ -836,7 +836,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 // Diagnostic tails can be smaller than the pipeline's 512-row minimum.
                 let prefill_rows = engine.prefill_capacity();
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, prefill_rows,
-                    DECODE_ROWS, probe::verify_rows(&job.probe), true, &mut state,
+                    DECODE_ROWS, probe::verify_rows(&job.probe), true, false, &mut state,
                     |(placement, transport), chunk, rows, position| {
                         offer()?;
                         let experts = transport.as_deref_mut().map(|t| (t, runtime));

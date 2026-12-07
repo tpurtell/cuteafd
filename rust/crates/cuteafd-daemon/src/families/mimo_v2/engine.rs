@@ -3196,14 +3196,17 @@ impl<'a> MimoEngine<'a> {
                 ("cos_sin", bindings.cos_sin), ("kv_slots", bindings.kv_slots),
                 ("query", w.query.buffer.ptr), ("kv_cache", records)];
             // A BMS writer also stages the open page's rows and leaves the launch's rows for
-            // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]).
+            // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]), then takes the
+            // staging slot stride after `rows`.
+            let mut scalars = vec![rows];
             if let (Some(bms), Some(index)) = (&self.bms, self.bms_layer(rank, kv, layer)?) {
+                scalars.push(Scalar::I64(bms.staging_slot_stride()?));
                 let slots = w.bms_slots.as_ref().context("MiMo BMS workspace without staging slots")?.buffer.ptr;
                 let names = crate::shared::bms_kernels::writer_pointers(&pointers.iter().map(|(name, _)| *name).collect::<Vec<_>>());
                 let operands = pointers.iter().map(|(_, pointer)| *pointer).chain(bms.writer_operands(rank, index, slots)?);
                 pointers = names.into_iter().zip(operands).collect();
             }
-            return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{tag}"), &pointers, &[rows]);
+            return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{tag}"), &pointers, &scalars);
         }
         let name = attention_program(k, self.kv_cache.record_layout(layer.attention).program_tag(), tables, cap);
         match layer.attention {

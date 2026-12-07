@@ -725,10 +725,11 @@ impl<'a> PageBank<'a> {
             value_cache: self.plane(&format!("layer.{layer}.values"))?,
             index_cache: self.plane(&format!("layer.{layer}.index"))?,
             bms: self.bms.as_ref().map(|bms| -> Result<_> {
-                let offset = bms.plan.staging()?.offset(0, layer - self.layers.start)
+                let plan = bms.plan.staging()?;
+                let offset = plan.offset(0, (layer - self.layers.start) * bms.plan.planes())
                     .context("MiniMax BMS staging layer outside its owner")?;
                 let staging = bms.staging();
-                Ok(attention::BmsRequest {
+                Ok(attention::BmsRequest { staging_slot_stride: crate::shared::bms_kernels::staging_slot_stride(plan)?,
                     staging: view(staging, offset, staging.bytes - offset)?,
                     staging_slots: if decode { metadata.plane(BMS_SLOTS)? } else { plane(BMS_SLOTS, row * 4, prepared.rows * 4)? },
                     rows: bms.launch_rows() })
