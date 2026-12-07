@@ -1,0 +1,308 @@
+"""Verification of what the run wrote, always from the packed bytes in the output files.
+
+- ``heldout``: on the preflight's representative units, each module's held-out
+  NMSE from its packed bytes against the bars (K8 1e-4, K6 1e-3, K4 1e-2). The
+  held-out input of a unit is the boundary the preflight kept; inside the unit
+  the rows see the serialized reconstructions of the modules before them, as
+  calibration did. One routed expert per layer, the one with the most real
+  held-out rows, is measured on its own routed rows.
+- ``package``: the file layout rule, the ``cuteafd-mc-v1`` manifest with its
+  shared-inventory digests, ``required_features`` against the codebook, every
+  header and index against the plan, every module in every view (the bundled
+  drafter native in ``original`` and packed in the compact views), codebook
+  markers, and the shared native and ``original`` core bytes against the source.
+- ``golden_decode``: sampled real tiles decoded by the codebook plugin against
+  the engine's independent decode reference, bit for bit.
+- ``loader_views``: ``cuteafd plan --require-ready`` with the real loader on all
+  four views; ``fp8-compact`` is derived from ``original`` at load.
+
+Quant quality is still qualified only by the engine's generated-row verdict.
+Nothing here is a quality gate, and no weight byte is hashed.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import torch
+
+from . import calibrate, encode, journal as journaling
+from .fork import REPOSITORY, fork_module
+from .writer import MANIFEST, VIEW_BITS, file_layout, package as mc_package, packed_specs, required_features
+
+SAMPLE_BYTES = 1 << 20
+COMPARE_BYTES = 8 << 20
+TORCH_DTYPES = {"I16": torch.int16, "F16": torch.float16, "I32": torch.int32, "F32": torch.float32,
+                "BF16": torch.bfloat16}
+
+
+def _pread(fd, offset, size):
+    data = bytearray(size)
+    view, done = memoryview(data), 0
+    while done < size:
+        got = os.preadv(fd, [view[done:]], offset + done)
+        if got <= 0:
+            raise ValueError("output file is shorter than its planned tensors")
+        done += got
+    return data
+
+
+class Package:
+    """Planned tensors read back from the output files by offset."""
+
+    def __init__(self, output, plan):
+        self.output, self.plan = Path(output), plan
+        self._fds = {}
+
+    def fd(self, filename):
+        if filename not in self._fds:
+            self._fds[filename] = os.open(self.output / filename, os.O_RDONLY)
+        return self._fds[filename]
+
+    def read(self, kind, name):
+        entry = self.plan.entries[kind, name]
+        raw = _pread(self.fd(entry.file), entry.offset, entry.nbytes)
+        return torch.frombuffer(raw, dtype=TORCH_DTYPES[entry.dtype]).reshape(entry.shape)
+
+    def packed(self, codebook, module, bits):
+        kind = "shared" if module.expert else VIEW_BITS[bits]
+        return {suffix: self.read(kind, f"{module.name}.{suffix}") for suffix in packed_specs(codebook, module, bits)}
+
+    def close(self):
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+
+
+def projection_nmse(inputs, native, candidate):
+    """FP32 reference projection on held-out rows, bounded over outputs."""
+    x = inputs.reshape(-1, inputs.shape[-1]).float()
+    sums = torch.zeros(2, dtype=torch.float64, device=x.device)
+    for w, q in zip(native.split(2048), candidate.split(2048), strict=True):
+        expected = x @ w.float().T
+        sums[0].add_((x @ q.float().T - expected).square().sum(dtype=torch.float64))
+        sums[1].add_(expected.square().sum(dtype=torch.float64))
+    error, energy = sums.tolist()
+    if not (math.isfinite(error) and math.isfinite(energy) and energy > 0):
+        raise ValueError("invalid held-out projection energy")
+    return error / energy
+
+
+def _take(source, unit, scratch):
+    with source.open([unit], scratch) as prefetcher:
+        lease = prefetcher.take(unit.id)
+        tensors = {name: value.clone() for name, value in lease.tensors.items()}
+        lease.release()
+    return tensors
+
+
+@torch.inference_mode()
+def heldout(adapter, plan, codec, output, root, *, device):
+    """Held-out NMSE of every module of the preflight units present in ``plan``, from packed bytes.
+
+    ``adapter`` is built over the preflight's probes and units. Returns the
+    measurement rows; raises on the first module outside its bar.
+    """
+    root, device = Path(root), torch.device(device)
+    scratch = root / "verify"
+    shutil.rmtree(scratch, ignore_errors=True)
+    package, rows = Package(output, plan), []
+
+    def measure(module, bits, inputs, native):
+        restored = codec.reconstruct(package.packed(codec.codebook, module, bits), native.shape, device)
+        error, bar = projection_nmse(inputs, native, restored), encode.ERROR_BARS[bits]
+        rows.append(dict(module=module.name, bits=bits, heldout_nmse=error, heldout_bar=bar,
+                         heldout_rows=inputs.reshape(-1, inputs.shape[-1]).shape[0]))
+        if not 0 <= error <= bar:
+            raise ValueError(f"{module.name} K{bits} held-out NMSE {error} exceeds {bar}")
+        return restored
+
+    try:
+        for unit in adapter.units():
+            modules = [module for module in adapter.modules(unit) if module.name in plan.modules]
+            if not modules:
+                continue
+            store = journaling.RecordStore.load(root / "heldout" / unit)
+            context = calibrate.UnitContext(
+                unit, device, lambda *keys, start=0, store=store: store.records(*keys, start=start, device=device),
+                lambda name, unit=unit: journaling.RecordStore(scratch / "scratch" / unit / name, durable=False))
+            groups = adapter.read_plan(unit)
+            module = adapter.build(unit, _take(adapter.source, groups[0], scratch / "prefetch"), context)
+            for capture in adapter.stages(module, context):
+                inputs = torch.cat([value.reshape(-1, value.shape[-1]) for value in capture.rows()])
+                for name, weight in capture.modules.items():
+                    restored = [measure(plan.modules[name], bits, inputs, weight) for bits in plan.modules[name].bits]
+                    capture.install(name, restored[0])
+            spec = adapter.expert_groups(unit)
+            if spec is None:
+                continue
+            # No recovery rows here: only real held-out routes measure an expert.
+            bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
+                                        width=spec.width, experts=spec.count, top_k=spec.top_k, device=device,
+                                        input_dtype=spec.input_dtype, minimum=0)
+            bounds = bank.native.bounds
+            expert = max(range(spec.count), key=lambda e: (bounds[e + 1] - bounds[e], -e))
+            selected, gamma = bank.natural(expert)
+            if not len(selected):
+                raise ValueError(f"{unit} has no naturally routed held-out expert witness")
+            math_ = adapter.expert_math(module, context)
+            tensors = _take(adapter.source, groups[1 + expert // spec.group_size], scratch / "prefetch")
+            weights = {part: value.to(device) for part, value in math_.weights(tensors, expert).items()}
+            buffers, workspace = encode.GatherBuffers.allocate(spec, device), math_.workspace(device)
+            restored = {}
+            for stage, parts in enumerate(spec.stages):
+                offset, chunks = 0, []
+                for chunk in bank.chunks(selected, buffers.gather, native_buffer=buffers.native):
+                    chunks.append(math_.capture(stage, chunk, restored, gamma[offset:offset + len(chunk)],
+                                                workspace).clone())
+                    offset += len(chunk)
+                for part in parts:
+                    restored[part] = measure(plan.modules[math_.name(expert, part)], spec.bits,
+                                             torch.cat(chunks), weights[part])
+            del bank, module
+    finally:
+        package.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+    return rows
+
+
+def _source_bytes(adapter, package, entry, exhaustive):
+    """Compare one native tensor with its source extent: whole, or its first and last megabyte."""
+    extent = adapter.inventory[entry.name]
+    if (extent.dtype, tuple(extent.shape), extent.nbytes) != (entry.dtype, tuple(entry.shape), entry.nbytes):
+        raise ValueError(f"{entry.name} geometry differs from the source")
+    if exhaustive or entry.nbytes <= 2 * SAMPLE_BYTES:
+        windows = [(start, min(COMPARE_BYTES, entry.nbytes - start)) for start in range(0, entry.nbytes, COMPARE_BYTES)]
+    else:
+        windows = [(0, SAMPLE_BYTES), (entry.nbytes - SAMPLE_BYTES, SAMPLE_BYTES)]
+    fd = adapter.source.open_file(extent.file)
+    try:
+        for start, size in windows:
+            if _pread(package.fd(entry.file), entry.offset + start, size) != _pread(fd, extent.offset + start, size):
+                raise ValueError(f"{entry.name} differs from the source bytes at offset {start}")
+    finally:
+        os.close(fd)
+    return sum(size for _, size in windows)
+
+
+def package(adapter, plan, codebook, output, *, exhaustive=False):
+    """Check a complete package against the plan, the format and the source. Reads headers,
+    markers and native windows only."""
+    output = Path(output)
+    layout = file_layout.require_snapshot_layout(output, what="MC package")
+    manifest = json.loads((output / MANIFEST).read_text())
+    mc_package.mc_manifest.validate(manifest, output)
+    if manifest.get("required_features", []) != required_features(codebook):
+        raise ValueError("required_features differ from the codebook")
+    if [variant["name"] for variant in manifest["variants"]] != sorted(plan.views):
+        raise ValueError("manifest variants differ from the planned views")
+    if {path.name for path in output.glob("*.safetensors")} != set(plan.files):
+        raise ValueError("unplanned or missing weight files in the package")
+    reader, compared = Package(output, plan), 0
+    try:
+        for filename in plan.files:
+            header = plan.headers[filename]
+            if (output / filename).stat().st_size != plan.sizes[filename] \
+                    or _pread(reader.fd(filename), 0, len(header)) != header:
+                raise ValueError(f"{filename} differs from its planned header or length")
+        for view in plan.views:
+            index, _, _, bits = mc_package.mc_manifest.FILES[view]
+            weights = json.loads((output / index).read_text())["weight_map"]
+            if weights != plan.weight_map(view):
+                raise ValueError(f"{view} index differs from the plan")
+            # Every module in every view: native core in original, packed core in the compact
+            # views (the bundled drafter included), shared experts in all of them.
+            for module in plan.modules.values():
+                width = module.bits[0] if module.expert else bits
+                names = ([module.source] if view == "original" and not module.expert else
+                         [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)])
+                if not set(names) <= weights.keys() or (module.expert and module.source in weights):
+                    raise ValueError(f"{view} does not hold {module.name} as planned")
+        for module in plan.modules.values():
+            for bits in module.bits:
+                marker = codebook.marker(bits)
+                if marker is not None:
+                    stored = reader.read("shared" if module.expert else VIEW_BITS[bits],
+                                         f"{module.name}.{marker[0].removeprefix('.')}")
+                    if int(stored.view(torch.uint32).item()) != marker[1]:
+                        raise ValueError(f"{module.name} K{bits} codebook marker differs")
+        for (kind, name), entry in plan.entries.items():
+            if name in adapter.inventory and kind in ("shared", "original"):
+                compared += _source_bytes(adapter, reader, entry, exhaustive)
+    finally:
+        reader.close()
+    return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),
+                source_bytes_compared=compared, source_comparison="exhaustive" if exhaustive else "sampled",
+                required_features=required_features(codebook), fp8_source="original")
+
+
+def engine_reference(codebook):
+    """The engine's independent MSB-first decode oracle (no kernel imports)."""
+    path = REPOSITORY / "third_party/sparkinfer/tests/_reference/native_trellis.py"
+    spec = importlib.util.spec_from_file_location("_mcq_trellis_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.Reference(codebook.name)
+
+
+def plugin_tiles(codebook, raw, bits, device):
+    """Eight raw tiles through the codebook plugin's own decode: F16 ``[8, 16, 16]``."""
+    import numpy as np
+    packed = torch.from_numpy(np.frombuffer(raw, dtype="<i2").copy()).reshape(1, 8, -1).to(device)
+    decode = getattr(codebook, "decode_tiles", None)
+    if decode is not None:
+        output = decode(packed, bits)
+    else:
+        output = torch.empty((16, 128), dtype=torch.float16, device=device)
+        fork_module("exllamav3.modules.quant.exl3_lib.quantize").ext.reconstruct(
+            output, packed, bits, codebook.kernel_mcg, codebook.kernel_mul1)
+    return output.cpu().numpy().reshape(16, 8, 16).transpose(1, 0, 2).copy()
+
+
+def golden_decode(plan, codebook, output, module, bits, *, device, reference=None):
+    """Sampled real tiles of one module: plugin decode against the engine reference, bit for bit."""
+    import numpy as np
+    reference = reference or engine_reference(codebook)
+    entry = plan.entries["shared" if module.expert else VIEW_BITS[bits], module.name + ".trellis"]
+    count, tile_bytes = entry.shape[0] * entry.shape[1], bits * 32
+    indices = sorted({0, count - 1, *(i * (count - 1) // 7 for i in range(8))})
+    chosen = (indices * 8)[:8]       # the plugin decodes groups of eight output tiles
+    reader = Package(output, plan)
+    try:
+        raw = b"".join(bytes(_pread(reader.fd(entry.file), entry.offset + index * tile_bytes, tile_bytes))
+                       for index in chosen)
+    finally:
+        reader.close()
+    expected = reference.decode_tiles(raw, bits).astype(np.float16)
+    actual = plugin_tiles(codebook, raw, bits, device)
+    if not np.array_equal(actual.view(np.uint16), expected.view(np.uint16)):
+        raise ValueError(f"golden decode differs: {module.name} K{bits}")
+    return dict(module=module.name, bits=bits, tiles=chosen, comparison="plugin-F16-vs-engine-reference-exact")
+
+
+def golden_modules(plan):
+    """One module per stored width: the first core module at each core width, the first expert."""
+    core = next((m for m in plan.modules.values() if not m.expert), None)
+    expert = next((m for m in plan.modules.values() if m.expert), None)
+    return [*((core, bits) for bits in (core.bits if core else ())), *([(expert, expert.bits[0])] if expert else [])]
+
+
+def loader_views(plan, output, planner, arguments=()):
+    """``cuteafd plan --require-ready`` on all four views with the real loader."""
+    plans = {}
+    for view in (*plan.views, "fp8-compact"):
+        command = [str(planner), "plan", str(output), *arguments, "--json", "--require-ready", "--core-view", view]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        plans[view] = dict(command=command, exit_code=result.returncode)
+        if result.returncode:
+            raise ValueError(f"loader refused the {view} view: {result.stderr.strip()[-2000:]}")
+        parsed = json.loads(result.stdout)
+        if (not parsed["fits"] or parsed["config_error"] or parsed["missing_shards"]
+                or parsed["numerics_deviations"] or parsed.get("hints")):
+            raise ValueError(f"the {view} view is not ready: {result.stdout.strip()[-2000:]}")
+    return plans

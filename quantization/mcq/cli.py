@@ -1,0 +1,286 @@
+"""``python -m quantization.mcq {audit,corpus,preflight,run,verify} --recipe RECIPE --root RUN_ROOT``
+
+One recipe file names everything that decides the output: the adapter, the
+source snapshot path, one codebook, the expert width, the core widths, the
+panel revision, the pinned numerics contract and the output directory. Nothing
+else is configurable. The run root holds this run's journal, prefetch scratch,
+prepared corpus, preflight boundaries and receipts; it is orchestration.
+
+Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
+forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
+``verify``. Publishing is a separate step after a passed verification.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, fields
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sys
+import _thread
+import tomllib
+
+RECIPE_KEYS = ("adapter", "source", "codebook", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
+
+
+@dataclass(frozen=True)
+class Recipe:
+    adapter: str
+    source: Path
+    codebook: str
+    expert_bits: int
+    core_widths: tuple
+    panel_revision: str
+    numerics: dict
+    output: Path
+
+    @classmethod
+    def load(cls, path):
+        from .calibrate import NumericContract
+        document = tomllib.loads(Path(path).read_text())
+        if tuple(sorted(document)) != tuple(sorted(RECIPE_KEYS)):
+            raise ValueError(f"a recipe has exactly these keys: {', '.join(RECIPE_KEYS)}; "
+                             f"got {', '.join(sorted(document))}")
+        widths, bits, numerics = document["core_widths"], document["expert_bits"], document["numerics"]
+        if (not isinstance(widths, list) or not widths or any(type(width) is not int for width in widths)
+                or len(set(widths)) != len(widths) or type(bits) is not int
+                or not all(isinstance(document[key], str) and document[key]
+                           for key in ("adapter", "source", "codebook", "panel_revision", "output"))):
+            raise ValueError("invalid recipe field types")
+        allowed = {field.name for field in fields(NumericContract)}
+        if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
+            raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
+        return cls(document["adapter"], Path(document["source"]), document["codebook"], bits, tuple(widths),
+                   document["panel_revision"], dict(numerics), Path(document["output"]))
+
+    def contract(self):
+        from .calibrate import NumericContract
+        return NumericContract(**self.numerics)
+
+    def identity(self):
+        """The recipe as the numeric identity sees it: no locations."""
+        return dict(adapter=self.adapter, codebook=self.codebook, expert_bits=self.expert_bits,
+                    core_widths=list(self.core_widths), panel_revision=self.panel_revision)
+
+
+def _source(recipe):
+    from . import source as sourcing
+    return sourcing.SnapshotSource(recipe.source.resolve(strict=True))
+
+
+def _records(root, recipe, split):
+    """A prepared panel split, in corpus order, pinned to the recipe's panel revision."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import panel_corpus
+    corpus = Path(root) / "corpus"
+    manifest = json.loads((corpus / "manifest.json").read_text())
+    pin = panel_corpus.panel_pin(recipe.panel_revision)
+    if manifest["dataset"].get("revision") != pin.revision or manifest["dataset"].get("repo_id") != pin.repo_id:
+        raise ValueError("the prepared corpus was rendered from a different panel revision")
+    return panel_corpus.load_token_records(corpus, split, full=True), manifest
+
+
+def _options(recipe):
+    return dict(core_widths=recipe.core_widths, expert_bits=recipe.expert_bits)
+
+
+def _pilot(adapter_class, source, recipe, layers):
+    if layers is None:
+        return None
+    units = adapter_class(source, [], **_options(recipe)).units()
+    if not 0 < layers < len(units):
+        raise ValueError(f"--layers must leave a pilot shorter than the {len(units)}-unit pass")
+    return units[:1 + layers]
+
+
+def corpus(recipe, root, panel):
+    """Render the pinned panel with the checkpoint's own tokenizer into ``root/corpus``."""
+    from . import adapters
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import panel_corpus
+    adapter, source = adapters.load(recipe.adapter), _source(recipe)
+    manifest = panel_corpus.prepare_panel_corpus(
+        source.snapshot, panel, Path(root) / "corpus", source_repo=source.repo, source_revision=source.revision,
+        chat_kwargs=adapter.chat, panel_revision=recipe.panel_revision, full=True, long_context_mode="windowed",
+        heldout_length_witness=getattr(adapter, "heldout_length_witness", None))
+    return dict(dataset=manifest["dataset"], components=manifest["components"])
+
+
+def audit(recipe, root, *, layers=None):
+    """Roles for every source tensor, the planned files and the working set. Reads headers only."""
+    import torch
+    from . import adapters, encode, profiles, writer
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    prompts = []
+    if (Path(root) / "corpus/manifest.json").exists():
+        prompts = [torch.tensor(row["input_ids"]) for row in _records(root, recipe, "calibration")[0]]
+    adapter = adapter_class(source, prompts, units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    report = adapter.audit()
+    plan = writer.Plan(adapter, encode.ForkCodec(recipe.codebook).codebook)
+    stacks = {}
+    for filename in plan.files:
+        row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
+        row["files"] += 1
+        row["bytes"] += plan.sizes[filename]
+    report.update(views=list(plan.views), output_bytes=plan.total_bytes, stacks=stacks,
+                  working_set=adapter.working_set(profiles.profile(recipe.contract().host_class).workers)
+                  if prompts else None)
+    return report
+
+
+def preflight(recipe, root, *, device):
+    import torch
+    from . import adapters, preflight as preflighting
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    records, _ = _records(root, recipe, "heldout")
+    probes = adapter_class(source, [], **_options(recipe)).probes(records)
+    return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in probes], root, device=device,
+                            host_class=recipe.contract().host_class, **_options(recipe))
+
+
+def _admit(journal, adapter, plan, read_plan, profile, workers, recipe, root, device, budgets):
+    """Fail closed before layer 0: named memory owners and the disk peak. Budgets are injectable."""
+    import torch
+    from . import profiles, source as sourcing
+    working = adapter.working_set(workers)
+    if budgets is None:
+        budgets = dict(mem_available=profiles.mem_available(), container_remaining=profiles.container_remaining())
+        if profile.name == "discrete":
+            free, total = torch.cuda.mem_get_info(device)
+            budgets["device_free"] = profiles.device_budget(
+                free, total, torch.cuda.memory_reserved(device), wsl2="microsoft" in os.uname().release.lower())
+        budgets["disk_free"] = {str(path): shutil.disk_usage(path).free for path in (root, recipe.output)}
+    host = dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}
+    memory = profiles.admit(profile, device_owners=working["device"], host_owners=host,
+                            mem_available=budgets["mem_available"],
+                            container_remaining=budgets.get("container_remaining"),
+                            device_free=budgets.get("device_free"))
+    committed = journal.committed()
+    disk = {str(recipe.output): dict(output=plan.total_bytes - sum(committed.values())),
+            str(root): dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))}
+    if os.stat(root).st_dev == os.stat(recipe.output).st_dev:
+        disk = {str(root): {**disk[str(recipe.output)], **disk[str(root)]}}
+    for path, owners in disk.items():
+        free = budgets["disk_free"][path] if isinstance(budgets["disk_free"], dict) else budgets["disk_free"]
+        if sum(owners.values()) > free:
+            raise OSError(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
+    journal.event("admission", memory=memory, disk=disk)
+
+
+def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None):
+    """Run or resume the causal pass; a complete pass ends with the package metadata."""
+    import torch
+    from . import adapters, calibrate, encode, fork, journal as journaling, profiles, writer
+    root = Path(root).resolve()
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    receipt = json.loads((root / "preflight.json").read_text()) if (root / "preflight.json").exists() else {}
+    if receipt.get("status") != "passed" or receipt.get("source") != source.identity():
+        raise ValueError("run needs a passed reference-forward preflight of this source in the run root")
+    records, manifest = _records(root, recipe, "calibration")
+    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records],
+                            units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    adapter.audit()
+    contract, codec = recipe.contract(), encode.ForkCodec(recipe.codebook)
+    profile = profiles.profile(contract.host_class)
+    plan = writer.Plan(adapter, codec.codebook)
+    identity = journaling.numeric_identity(
+        source=source.identity(), corpus=journaling.file_digest(root / "corpus/manifest.json"),
+        recipe=dict(recipe.identity(), units=adapter.units()), fork_pin=fork.pin(),
+        numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files], contract=contract.identity())
+    provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
+                      source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
+                      recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
+                      components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"])
+    recipe.output.mkdir(parents=True, exist_ok=True)
+    journal = journaling.Journal(root / "journal", recipe.output, identity, plan.files)
+    sink = writer.Writer(journal, plan, adapter, codec.codebook, provenance=provenance)
+    read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
+    workers = profile.workers if workers is None else workers
+    watchdog = None
+    try:
+        if read_plan:
+            _admit(journal, adapter, plan, read_plan, profile, workers, recipe, root, device, budgets)
+            watchdog = journaling.Watchdog(
+                journal, lambda progress: (journal.event("stall", **progress),
+                                           print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
+                lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
+            with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
+                calibrate.CausalPass(adapter, prefetcher, journal, sink, codec=codec, contract=contract,
+                                     profile=profile, device=device, workers=workers, witness=witness,
+                                     hooks=dict(hooks or {}, seal=sink.seal)).run()
+        result = dict(status="pilot", units=journal.sealed, output=str(recipe.output))
+        if adapter.complete:
+            result = sink.finalize()
+        journaling.atomic_json(root / "run.json", dict(result, identity=journal.key, provenance=provenance))
+        return result
+    finally:
+        if watchdog is not None:
+            watchdog.close()
+        journal.close()
+
+
+def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=(), exhaustive=False):
+    """Held-out bars from packed bytes; for a complete package also format, source bytes, the
+    golden decode and, with ``planner``, the real loader on all four views."""
+    import torch
+    from . import adapters, encode, journal as journaling, verify as verifying, writer
+    root = Path(root).resolve()
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    codec = encode.ForkCodec(recipe.codebook)
+    subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    plan = writer.Plan(subject, codec.codebook)
+    records, _ = _records(root, recipe, "heldout")
+    probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
+    probe = adapter_class(source, probes, units=subject.preflight_units(), **_options(recipe))
+    report = dict(status="pilot-passed", output=str(recipe.output), source=source.identity(), loader="not run",
+                  heldout=verifying.heldout(probe, plan, codec, recipe.output, root, device=device))
+    if subject.complete:
+        report["package"] = verifying.package(subject, plan, codec.codebook, recipe.output, exhaustive=exhaustive)
+        report["golden_decode"] = [verifying.golden_decode(plan, codec.codebook, recipe.output, module, bits,
+                                                           device=device)
+                                   for module, bits in verifying.golden_modules(plan)]
+        report["status"] = "loader-pending"
+        if planner is not None:
+            report["loader"] = verifying.loader_views(plan, recipe.output, planner, plan_arguments)
+            report["status"] = "passed"
+    journaling.atomic_json(root / "verification.json", report)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("audit", "corpus", "preflight", "run", "verify"))
+    parser.add_argument("--recipe", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only")
+    parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
+    parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
+    parser.add_argument("--witness", action="store_true",
+                        help="run: record raw Hessian, route and boundary digests per layer (determinism matrix)")
+    parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the four-view loader check")
+    parser.add_argument("--plan-args", default="", help="verify: layout arguments passed to cuteafd plan")
+    parser.add_argument("--exhaustive", action="store_true",
+                        help="verify: compare every native byte with the source, not its first and last megabyte")
+    args = parser.parse_args(argv)
+    recipe = Recipe.load(args.recipe)
+    args.root.mkdir(parents=True, exist_ok=True)
+    if args.command == "corpus":
+        if args.panel is None:
+            parser.error("corpus needs --panel")
+        result = corpus(recipe, args.root, args.panel)
+    elif args.command == "audit":
+        result = audit(recipe, args.root, layers=args.layers)
+    elif args.command == "preflight":
+        result = preflight(recipe, args.root, device=args.device)
+    elif args.command == "run":
+        result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
+                     witness=args.witness)
+    else:
+        result = verify(recipe, args.root, device=args.device, layers=args.layers, planner=args.planner,
+                        plan_arguments=shlex.split(args.plan_args), exhaustive=args.exhaustive)
+    print(json.dumps(result, sort_keys=True), flush=True)

@@ -1,0 +1,546 @@
+"""GLM-5.3-Flash: the first MCQ family adapter and the worked example.
+
+Everything GLM Flash specific is here: the layer graph (KDA or MLA attention,
+dense or routed MLP, mHC streams), module naming, expert grouping, the bundled
+MTP drafter and the vocabulary head. The block arithmetic itself is the pinned
+fork's ``utils.glm5_flash_core`` and ``utils.glm5_flash_mtp`` over the pinned
+Transformers decoder, as in the ``glm5_flash/mul1_mc`` pipeline this replaces.
+
+Geometry comes from the source ``config.json`` and the safetensors headers, so
+the same code runs the published 45-layer checkpoint and a small test snapshot.
+
+Units, in causal order: ``embed`` (embedding and the bundled vision tower),
+``layer-00`` .. ``layer-NN`` (target decoder layers), ``head`` (final norm and
+vocabulary head; it writes the MTP input boundary) and ``layer-<N+1>`` (the MTP
+decoder layer). MTP follows the MUL1 MC recipe: its core is stored at the core
+widths, its routed experts at the expert width, and its input projection
+``eh_proj`` stays source-native in every view.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+from .. import calibrate, source as sourcing
+from ..fork import fork_module
+from . import Module
+
+PREFIX = "model.language_model."
+PARTS = ("gate_proj", "up_proj", "down_proj")
+EXPERT_STAGES = (("gate_proj", "up_proj"), ("down_proj",))
+KDA, MLA = "linear_attention", "deepseek_sparse_attention"
+MTP_NATIVE = ("enorm", "hnorm", "eh_proj")     # the MTP input envelope: read by the head unit, never quantized
+GROUP_SIZE = 16                                # experts per read unit: orchestration, not numerics
+CHUNK_ROWS = 2048
+PROBE_TOKENS = 256
+PROBES = 6
+REFERENCE_BAR = 1e-4
+ASSETS = ("LICENSE", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+          "generation_config.json", "processor_config.json")
+# How the panel is rendered for this family (panel_corpus does the rest).
+CHAT = dict(tokenize=True, add_generation_prompt=True, return_dict=False, padding=False, truncation=False,
+            reasoning_effort="max", date_string="2026-11-23")
+ORIGINAL_CORE_DTYPE = "BF16"
+
+flash = fork_module("utils.glm5_flash_core")
+
+
+class _LeaseSource(flash.GlmFlashBF16Source):
+    """The fork's block materialization, reading one lease's tensors instead of shards."""
+
+    def __init__(self, document, tensors):
+        self.document, self.config = document, document["text_config"]
+        self.tensors = tensors
+        # The fork orders a block's loads by shard; one lease has no shards.
+        self.weight_map = dict.fromkeys(tensors, "")
+
+    def tensor(self, name, device="cpu"):
+        # Always an owned copy: the leased buffer is refilled after release.
+        return self.tensors[name].to(device, copy=True)
+
+    def close(self):
+        pass
+
+
+class _Workspace:
+    """One worker's native SwiGLU buffers, shared by fitting, replay and held-out rows."""
+
+    def __init__(self, width, intermediate, device, rows=CHUNK_ROWS):
+        def bank(features, dtype):
+            return torch.empty((rows, features), dtype=dtype, device=device)
+        self.inputs, self.fused = bank(width, torch.bfloat16), bank(intermediate * 2, torch.bfloat16)
+        self.activated, self.scaled = bank(intermediate, torch.bfloat16), bank(intermediate, torch.float32)
+        self.outputs = bank(width, torch.bfloat16)
+        self._owner = self._gate_up = None
+
+    def activate(self, chunk, restored, limit):
+        if self._owner is not restored["gate_proj"]:
+            # One fused GEMM per chunk, as the native expert module computes it.
+            self._gate_up = torch.cat((restored["gate_proj"], restored["up_proj"]), dim=0)
+            self._owner = restored["gate_proj"]
+        count = len(chunk)
+        inputs, fused = self.inputs[:count], self.fused[:count]
+        inputs.copy_(chunk)
+        torch.mm(inputs, self._gate_up.T, out=fused)
+        gate, up = fused.chunk(2, dim=-1)
+        # Native order: clamp before SiLU, then multiply in BF16.
+        F.silu(gate.clamp_(max=limit), inplace=True)
+        torch.mul(gate, up.clamp_(min=-limit, max=limit), out=self.activated[:count])
+        return self.activated[:count]
+
+
+class _Experts:
+    """GLM Flash expert arithmetic: ``gate_proj`` and ``up_proj`` share the input, ``down_proj`` sees SwiGLU."""
+
+    def __init__(self, prefix, width, intermediate, limit):
+        self.prefix, self.width, self.intermediate, self.limit = prefix, width, intermediate, limit
+
+    def workspace(self, device):
+        return _Workspace(self.width, self.intermediate, device)
+
+    def name(self, expert, part):
+        return f"{self.prefix}mlp.experts.{expert}.{part}"
+
+    def weights(self, tensors, expert):
+        return {part: tensors[self.name(expert, part) + ".weight"] for part in PARTS}
+
+    def capture(self, stage, chunk, restored, gamma, workspace):
+        if stage == 0:
+            return chunk
+        # The linear down output is route weighted. Its Hessian observations carry the same
+        # weight, including the hypothetical candidate routes of low-row recovery.
+        activation = workspace.activate(chunk, restored, self.limit)
+        scaled = workspace.scaled[:len(chunk)]
+        torch.mul(activation, gamma[:, None], out=scaled)
+        return scaled
+
+    def forward(self, chunk, restored, workspace):
+        activation = workspace.activate(chunk, restored, self.limit)
+        out = workspace.outputs[:len(chunk)]
+        torch.mm(activation, restored["down_proj"].T, out=out)
+        return out
+
+
+class Adapter:
+    name = "glm5_flash"
+    assets = ASSETS
+    chat = CHAT
+    original_core_dtype = ORIGINAL_CORE_DTYPE
+    reference_bar = REFERENCE_BAR
+    numeric_files = (__file__,)
+
+    def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
+        """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
+        (a pilot's leading layers, or the preflight's representative ones)."""
+        self.source, self.inventory = source, source.inventory()
+        self.document = json.loads((source.snapshot / "config.json").read_text())
+        text = self.config = self.document["text_config"]
+        if self.document.get("model_type") != "glm5_next" or self.document.get("quantization_config") \
+                or text.get("quantization_config"):
+            raise ValueError("expected a native BF16 GLM Flash checkpoint")
+        if text.get("qk_rope_head_dim") != 0 or text.get("hc_mult") != 4:
+            raise ValueError("unreviewed GLM Flash attention or mHC geometry")
+        if (text["n_group"], text["topk_group"], text["num_experts_per_tok"], text["norm_topk_prob"],
+                text["routed_scaling_factor"]) != (1, 1, 8, True, 2.5) or text["num_nextn_predict_layers"] != 1:
+            raise ValueError("unreviewed GLM Flash router or MTP contract")
+        self.layers, self.width = text["num_hidden_layers"], text["hidden_size"]
+        self.kinds, self.mlps = list(text["layer_types"]), list(text["mlp_layer_types"])
+        if len(self.kinds) != self.layers or len(self.mlps) != self.layers or set(self.kinds) - {KDA, MLA} \
+                or set(self.mlps) - {"dense", "sparse"}:
+            raise ValueError("unreviewed GLM Flash layer schedule")
+        self.core_widths, self.expert_bits = tuple(core_widths), expert_bits
+        self.prompts = [ids.reshape(1, -1).to(torch.int64) for ids in prompts]
+        self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head", self._unit(self.layers)]
+        self._units = list(self._all if units is None else units)
+        if [unit for unit in self._all if unit in self._units] != self._units or self._units[:1] != ["embed"]:
+            raise ValueError("units must start at the embedding and keep the causal order")
+        self._roles = self._assign_roles()
+
+    # The layer graph.
+    @staticmethod
+    def _unit(index):
+        return f"layer-{index:02d}"
+
+    def _index(self, unit):
+        return int(unit.removeprefix("layer-"))
+
+    def _kind(self, index):
+        return MLA if index == self.layers else self.kinds[index]      # the MTP layer is MLA
+
+    def _sparse(self, index):
+        return index == self.layers or self.mlps[index] == "sparse"
+
+    def _core_leaves(self, index):
+        """A layer's quantized core projections, in the order they are captured and sealed."""
+        attention = (("q_proj", "k_proj", "v_proj", "o_proj") if self._kind(index) == KDA
+                     else ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj"))
+        mlp = "mlp.shared_experts." if self._sparse(index) else "mlp."
+        return [*("self_attn." + leaf for leaf in attention), *(mlp + part for part in PARTS)]
+
+    def _layer_prefix(self, index):
+        return f"{PREFIX}layers.{index}."
+
+    def units(self):
+        return list(self._units)
+
+    @property
+    def complete(self):
+        """Whether this pass covers the whole checkpoint: only then is there a package."""
+        return self._units == self._all
+
+    def tokens(self, unit):
+        # The MTP layer pairs each target with the next token: one row fewer per prompt.
+        shift = int(unit == self._unit(self.layers))
+        return sum(ids.numel() - shift for ids in self.prompts)
+
+    def modules(self, unit):
+        """Every quantized module of ``unit`` in sealing order: core captures, then experts ascending."""
+        if unit == "embed":
+            return []
+        if unit == "head":
+            return [self._module("lm_head", self.core_widths)]
+        index = self._index(unit)
+        prefix = self._layer_prefix(index)
+        rows = [self._module(prefix + leaf, self.core_widths) for leaf in self._core_leaves(index)]
+        if self._sparse(index):
+            rows += [self._module(f"{prefix}mlp.experts.{expert}.{part}", (self.expert_bits,), expert=True)
+                     for expert in range(self.config["n_routed_experts"]) for part in PARTS]
+        return rows
+
+    def _module(self, name, bits, expert=False):
+        extent = self.inventory.get(name + ".weight")
+        if extent is None or extent.dtype != "BF16" or len(extent.shape) != 2 or extent.shape[1] % 128:
+            raise ValueError(f"missing or unreviewed projection: {name}")
+        return Module(name, extent.shape[1], extent.shape[0], tuple(bits), expert)
+
+    # Audit: every source tensor gets exactly one role and one owning unit.
+    def _assign_roles(self):
+        roles, owners = {}, {}
+        selected = {module.source: module for unit in self._all for module in self.modules(unit)}
+        for name in self.inventory:
+            if name.startswith("model.visual.") or name == PREFIX + "embed_tokens.weight":
+                roles[name], owners[name] = "native", "embed"
+            elif name in (PREFIX + "norm.weight", "lm_head.weight"):
+                roles[name], owners[name] = "core" if name in selected else "native", "head"
+            elif name.startswith(PREFIX + "layers."):
+                index, leaf = name.removeprefix(PREFIX + "layers.").split(".", 1)
+                if not index.isdigit() or int(index) > self.layers:
+                    raise ValueError(f"source tensor outside the layer schedule: {name}")
+                envelope = int(index) == self.layers and leaf.removesuffix(".weight") in MTP_NATIVE
+                owners[name] = "head" if envelope else self._unit(int(index))
+                roles[name] = ("expert" if name in selected and selected[name].expert
+                               else "core" if name in selected else "native")
+            else:
+                raise ValueError(f"source tensor has no role: {name}")
+        missing = selected.keys() - roles.keys()
+        if missing:
+            raise ValueError(f"quantized projection is absent from the source: {sorted(missing)[:4]}")
+        self._owners = owners
+        return roles
+
+    def role(self, name):
+        """``core`` (quantized per view), ``expert`` (quantized, shared) or ``native`` (kept, shared)."""
+        return self._roles[name]
+
+    def audit(self):
+        """Fail-closed inventory: roles for every tensor, and each layer's native leaves against the
+        vendor module's own state (needs the pinned Transformers source)."""
+        for index in range(self.layers + 1):
+            prefix = self._layer_prefix(index)
+            block = self._meta_block(index)
+            expected = {prefix + name for key in block.state_dict() if not key.startswith("mlp.experts.")
+                        for name in flash.checkpoint_names(key)}
+            if index == self.layers:
+                expected |= {prefix + leaf + ".weight" for leaf in (*MTP_NATIVE, "shared_head.norm")}
+            actual = {name for name in self.inventory
+                      if name.startswith(prefix) and self._roles[name] != "expert"}
+            if actual != expected:
+                raise ValueError(f"layer {index} tensors differ from the vendor module: "
+                                 f"missing={sorted(expected - actual)[:4]} extra={sorted(actual - expected)[:4]}")
+        counts, sizes = {}, {}
+        for name, role in self._roles.items():
+            counts[role] = counts.get(role, 0) + 1
+            sizes[role] = sizes.get(role, 0) + self.inventory[name].nbytes
+        return dict(adapter=self.name, layers=self.layers, mtp_layer=self.layers, units=len(self._all),
+                    tensors=counts, source_bytes=sizes, prompts=len(self.prompts),
+                    tokens=sum(ids.numel() for ids in self.prompts))
+
+    def working_set(self, workers):
+        """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes."""
+        tokens, width, streams = self.tokens("embed"), self.width, self.config["hc_mult"]
+        intermediate = self.config["moe_intermediate_size"]
+        widest = max((module.in_features for unit in self._units for module in self.modules(unit)
+                      if not module.expert and module.name != "lm_head"), default=width)
+        edge = tokens * streams * width * 2
+        attention, o_input, mlp = tokens * width * 2, tokens * widest * 2, 2 * tokens * width * 2
+        chunk = CHUNK_ROWS * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
+        trellis = 2 * 4 * width * intermediate + 4 * 8 * width * width
+        device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
+                      routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
+                      weights=workers * GROUP_SIZE * 3 * width * intermediate * 2,
+                      hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
+        disk = dict(edge=2 * edge, scratch=max(attention + o_input, o_input + mlp))
+        return dict(device=device, disk=disk)
+
+    # Reading.
+    def read_plan(self, unit):
+        core = sorted((extent for name, extent in self.inventory.items()
+                       if self._owners[name] == unit and self._roles[name] != "expert"),
+                      key=lambda extent: (extent.file, extent.offset))
+        if unit == "head":
+            # The MTP input boundary needs the token embedding again; it is written once, by ``embed``.
+            core.append(self.inventory[PREFIX + "embed_tokens.weight"])
+        plan = [sourcing.ReadUnit(f"{unit}/core", tuple(core), unit)]
+        spec = self.expert_groups(unit)
+        if spec is not None:
+            prefix = self._layer_prefix(self._index(unit))
+            for start in range(0, spec.count, spec.group_size):
+                extents = tuple(self.inventory[f"{prefix}mlp.experts.{expert}.{part}.weight"]
+                                for expert in range(start, min(start + spec.group_size, spec.count))
+                                for part in PARTS)
+                plan.append(sourcing.ReadUnit(f"{unit}/experts-{start:03d}", extents, unit))
+        return plan
+
+    # Building the vendor modules from one lease.
+    def _native_config(self, index):
+        config = _LeaseSource(self.document, {}).native_config()
+        if index < self.layers:
+            return config
+        # The MTP decoder is one more non-mHC MLA layer with its own full indexer and routed MLP.
+        for attribute, kind in (("layer_types", MLA), ("mlp_layer_types", "sparse"), ("indexer_types", "full")):
+            setattr(config, attribute, [*getattr(config, attribute), kind])
+        config.num_hidden_layers += 1
+        return config
+
+    def _meta_block(self, index):
+        from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
+        flash.install_bounded_kda()
+        config = self._native_config(index)
+        with torch.device("meta"):
+            if index == self.layers:
+                return fork_module("utils.glm5_flash_mtp").FlashMTPDecoder(config, index)
+            return Glm5NextTextDecoderLayer(config, index)
+
+    def _norm(self, weight):
+        from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNorm
+        norm = Glm5NextTextRMSNorm(self.width, self.config["rms_norm_eps"]).to(weight.device)
+        norm.weight = torch.nn.Parameter(weight, requires_grad=False)
+        return norm
+
+    def build(self, unit, tensors, context):
+        device = context.device
+        def owned(name):
+            return tensors[name].to(device, copy=True)
+        if unit == "embed":
+            return SimpleNamespace(embedding=owned(PREFIX + "embed_tokens.weight"))
+        if unit == "head":
+            mtp = self._layer_prefix(self.layers)
+            eh_proj = owned(mtp + "eh_proj.weight")
+            return SimpleNamespace(
+                embedding=owned(PREFIX + "embed_tokens.weight"), norm=self._norm(owned(PREFIX + "norm.weight")),
+                head=owned("lm_head.weight"), enorm=self._norm(owned(mtp + "enorm.weight")),
+                hnorm=self._norm(owned(mtp + "hnorm.weight")), eh_proj=lambda rows: F.linear(rows, eh_proj))
+        index = self._index(unit)
+        block = self._meta_block(index)
+        _LeaseSource(self.document, tensors).materialize_block(block, index, device)
+        return block
+
+    # Calibration, in causal order.
+    def _mlp(self, block):
+        index = block.layer_idx
+        return (block.mlp.shared_experts, "mlp.shared_experts.") if self._sparse(index) else (block.mlp, "mlp.")
+
+    def stages(self, module, context):
+        unit, device = context.unit, context.device
+        if unit == "embed":
+            return
+        if unit == "head":
+            yield calibrate.Capture(
+                modules={"lm_head": module.head}, widths=self.core_widths, install=lambda name, restored: None,
+                rows=lambda: (module.norm(record["hidden"].mean(2)) for _, record in context.edge("hidden")))
+            return
+        block, prefix = module, self._layer_prefix(self._index(unit))
+        attention = block.self_attn
+
+        def capture(leaves, rows):
+            weights = {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
+            return calibrate.Capture(modules=weights, rows=rows, widths=self.core_widths,
+                                     install=lambda name, restored: weights[name].copy_(restored))
+
+        def rows(store, key, transform=lambda value: value):
+            return lambda: (transform(record[key]) for _, record in store.records(key, device=device))
+
+        def drop(store):
+            shutil.rmtree(store.directory)
+
+        inputs = context.scratch("attention")
+        for _, state in context.edge():
+            inputs.append(dict(x=flash.attention_inputs(block, state["hidden"]),
+                               **{key: value for key, value in state.items() if key == "position_ids"}))
+        inputs.complete()
+        if block.block_type == KDA:
+            yield capture(["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], rows(inputs, "x"))
+        else:
+            yield capture(["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"], rows(inputs, "x"))
+            yield capture(["self_attn.q_b_proj"],
+                          rows(inputs, "x", lambda x: attention.q_a_layernorm(attention.q_a_proj(x))))
+        o_input = context.scratch("o-input")
+        for _, state in inputs.records(device=device):
+            positions = flash.prepare_context(state["x"], position_ids=state.get("position_ids"))
+            o_input.append(dict(x=flash.capture_linear_input(
+                attention.o_proj, flash.attention_forward, block, state["x"], positions)))
+        o_input.complete()
+        drop(inputs)
+        yield capture(["self_attn.o_proj"], rows(o_input, "x"))
+        # Keep the attention output, not the mHC residual streams it expands to (four times the
+        # bytes): ``finish`` expands it again from the input boundary with the same native leaves.
+        mlp_input = context.scratch("mlp")
+        for (_, state), (_, o) in zip(context.edge("hidden"), o_input.records("x", device=device), strict=True):
+            output = attention.o_proj(o["x"])
+            mlp_input.append(dict(attention=output, normalized=flash.attention_finish(block, state["hidden"], output)[1]))
+        mlp_input.complete()
+        drop(o_input)
+        shared, leaf = self._mlp(block)
+        yield capture([leaf + "gate_proj", leaf + "up_proj"], rows(mlp_input, "normalized"))
+        yield capture([leaf + "down_proj"],
+                      rows(mlp_input, "normalized", lambda x: flash.shared_down_input(shared, x)))
+        context.state["mlp"] = mlp_input
+
+    def expert_groups(self, unit):
+        if not unit.startswith("layer-") or not self._sparse(self._index(unit)):
+            return None
+        return calibrate.ExpertSpec(
+            count=self.config["n_routed_experts"], top_k=self.config["num_experts_per_tok"], width=self.width,
+            group_size=GROUP_SIZE, stages=EXPERT_STAGES, bits=self.expert_bits, input_dtype=torch.bfloat16,
+            chunk_rows=CHUNK_ROWS)
+
+    def routes(self, module, context):
+        """The native unsorted top eight, then candidates ranked with the same correction bias."""
+        if context.device.type == "cuda":
+            torch.cuda.empty_cache()       # return the core fit's buffers before the routed phase
+        gate = module.mlp.gate
+        for _, record in context.state["mlp"].records("normalized", device=context.device):
+            hidden = record["normalized"].reshape(-1, self.width)
+            logits, gamma, ids = gate(hidden)
+            scores = logits.sigmoid()
+            near, near_gamma = calibrate.candidate_routes(
+                scores, scores + gate.e_score_correction_bias, ids, groups=1, topk_group=1,
+                norm_topk_prob=True, scale=self.config["routed_scaling_factor"])
+            yield hidden, ids, gamma, near, near_gamma
+
+    def expert_math(self, module, context):
+        return _Experts(self._layer_prefix(self._index(context.unit)), self.width,
+                        self.config["moe_intermediate_size"], module.mlp.experts.swiglu_limit)
+
+    def finish(self, module, context, combined, bank):
+        unit, device = context.unit, context.device
+        if unit == "embed":
+            for ids in self.prompts:
+                hidden = F.embedding(ids.to(device), module.embedding)
+                yield dict(hidden=hidden.unsqueeze(2).expand(-1, -1, self.config["hc_mult"], -1))
+            return
+        if unit == "head":
+            mtp = fork_module("utils.glm5_flash_mtp")
+            for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True):
+                aligned = mtp.aligned_inputs(record["hidden"], ids.to(device), module.embedding, module.norm)
+                envelope = torch.cat((module.enorm(aligned["inputs_embeds"]),
+                                      module.hnorm(aligned["target_hidden"])), dim=-1)
+                yield dict(hidden=module.eh_proj(envelope), position_ids=aligned["position_ids"])
+            return
+        block = module
+        shared, _ = self._mlp(block)
+        offset = 0
+        for (_, state), (_, kept) in zip(context.edge("hidden"), context.state["mlp"].records(device=device),
+                                         strict=True):
+            residual, x = flash.attention_finish(block, state["hidden"], kept["attention"])
+            if not torch.equal(x, kept["normalized"]):
+                raise ValueError(f"{unit} attention boundary is not reproducible on this device")
+            output = shared(x)
+            if combined is not None:
+                length = x.shape[1]
+                output = combined.narrow(0, offset, length).view_as(x).to(output.dtype) + output
+                offset += length
+            yield dict(hidden=flash._expand(block.ffn_hc, residual, output) if hasattr(block, "ffn_hc")
+                       else residual + output)
+
+    # Package metadata.
+    def expert_patterns(self):
+        """One anchored pattern for every routed expert projection of the pass."""
+        layers = [self._index(unit) for unit in self._units if self.expert_groups(unit) is not None]
+        if not layers:
+            return []
+        experts = "|".join(map(str, range(self.config["n_routed_experts"])))
+        return [rf"^model\.language_model\.layers\.(?:{'|'.join(map(str, layers))})\.mlp\.experts"
+                rf"\.(?:{experts})\.(?:{'|'.join(PARTS)})$"]
+
+    def view_config(self, view, config, index):
+        """GLM Flash reads its quantization declaration from the text config too."""
+        declaration = config["quantization_config"]
+        declaration["safetensors_index"] = index
+        if view != "original":
+            # MTP stores K4 routed experts beside its compact matrices; the loader applies this
+            # width to every EXL3 core module of that layer.
+            declaration["head_bits"] = declaration["core_bits"]
+        config["text_config"]["quantization_config"] = dict(declaration)
+        return config
+
+    # Reference-forward preflight and held-out probes.
+    def probes(self, records):
+        """Real held-out prompt tails; one is long enough for DSA to select a sparse subset."""
+        cutoff = self.config["index_topk"] + self.config["index_kpool"]
+        rows = [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
+        witness = next((record["input_ids"] for record in records if len(record["input_ids"]) >= cutoff), None)
+        if witness is None:
+            raise ValueError(f"no held-out record reaches the {cutoff}-token DSA witness length")
+        return [*rows, torch.tensor(witness[-cutoff:])]
+
+    def preflight_units(self):
+        """The shortest causal prefix that reaches every block kind, then the head and MTP."""
+        kinds, last = set(), 0
+        for index in range(self.layers):
+            kind = (self.kinds[index], self.mlps[index])
+            if kind not in kinds:
+                kinds.add(kind)
+                last = index
+        return ["embed", *[self._unit(i) for i in range(last + 1)], "head", self._unit(self.layers)]
+
+    def exact(self, unit):
+        """Dense layers and the MTP envelope must equal the vendor forward bit for bit. A routed
+        layer sums expert outputs in FP32 in ascending expert order, so it is held to a bar."""
+        return self.expert_groups(unit) is None
+
+    def load_experts(self, module, tensors):
+        """Reference only: copy one read unit's native experts into the vendor module."""
+        experts, intermediate = module.mlp.experts, self.config["moe_intermediate_size"]
+        if experts.gate_up_proj.is_meta:
+            device = module.mlp.gate.weight.device
+            for key, value in list(experts.state_dict().items()):
+                experts._parameters[key] = torch.nn.Parameter(
+                    torch.empty(value.shape, dtype=torch.bfloat16, device=device), requires_grad=False)
+        for name, value in tensors.items():
+            expert, part = name.removesuffix(".weight").rsplit(".", 2)[-2:]
+            target = (experts.down_proj[int(expert)] if part == "down_proj" else
+                      experts.gate_up_proj[int(expert), :intermediate] if part == "gate_proj" else
+                      experts.gate_up_proj[int(expert), intermediate:])
+            target.copy_(value)
+
+    def reference(self, unit, module, context):
+        """The vendor forward of ``unit`` for each input record, or None when it has no input."""
+        if unit == "embed":
+            return None
+        if unit == "head":
+            def envelope():
+                for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True):
+                    ids = ids.to(context.device)
+                    target = module.norm(record["hidden"].mean(2))
+                    rows = torch.cat((module.enorm(F.embedding(ids[:, 1:], module.embedding)),
+                                      module.hnorm(target[:, :-1])), dim=-1)
+                    yield dict(hidden=module.eh_proj(rows),
+                               position_ids=torch.arange(1, ids.shape[1], device=context.device).unsqueeze(0))
+            return envelope()
+        return (dict(hidden=flash.native_forward(module, state)["hidden"]) for _, state in context.edge())
+

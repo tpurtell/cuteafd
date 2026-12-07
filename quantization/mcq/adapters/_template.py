@@ -1,0 +1,169 @@
+"""A new family's adapter: copy this file to ``adapters/<family>.py`` and fill it in.
+
+The adapter is the only family-specific code in MCQ. It answers four kinds of
+question and never touches files, Hessians, codebooks or recovery itself:
+
+1. what the checkpoint holds (``audit``, ``role``, ``modules``, ``read_plan``);
+2. how one unit is computed, in causal order (``build``, ``stages``,
+   ``routes``, ``expert_math``, ``finish``);
+3. how the vendor would compute it (``reference``, ``load_experts``,
+   ``exact``): the reference-forward preflight compares the two before any
+   quantization;
+4. what the package metadata needs (``view_config``, ``expert_patterns``).
+
+``glm5_flash.py`` is the worked example; ``quantization/tests/mcq_synthetic.py``
+is the smallest runnable one. Rules that every adapter keeps:
+
+- Derive geometry from the source ``config.json`` and the safetensors headers.
+  No side files, no hard-coded tensor lists, so a small snapshot with the real
+  config shape runs the same code in the CPU suite.
+- Every source tensor gets exactly one role: ``core`` (a quantized projection,
+  stored at each core width and natively in ``original``), ``expert`` (a routed
+  projection, stored once at the expert width for every view) or ``native``
+  (kept byte for byte and shared). ``audit`` fails on a tensor without a role
+  and compares each layer's native leaves with the vendor module's own state.
+- A lease's tensors are views of a buffer that is refilled after release: copy
+  what you keep (``tensor.to(device, copy=True)``).
+- Each capture's rows are computed from the module as it stands, so later
+  captures see the serialized reconstruction of earlier ones. Keep the row
+  tensors, their order and their dtype stable: they are the numeric contract.
+- Use the pinned fork's or the vendor's own arithmetic for the block. Do not
+  re-derive attention or activation math here.
+- Per-unit intermediates go to ``context.scratch(name)`` (layer-local, on
+  disk); delete a store when its last reader is done. Nothing of calibration
+  size stays in memory across captures except the routed layer's input bank.
+"""
+from __future__ import annotations
+
+from .. import calibrate, source as sourcing
+from . import Module
+
+
+class Adapter:
+    name = "family"                       # the recipe's ``adapter`` value and this file's name
+    assets = ("tokenizer.json",)          # small source files copied into the package
+    chat = dict(tokenize=True, add_generation_prompt=True, return_dict=False, padding=False, truncation=False)
+    """How the panel is rendered: the family's thinking mode and template date go here."""
+    original_core_dtype = "BF16"          # the manifest's ``original_core_dtype``
+    reference_bar = 1e-4                  # NMSE allowed where ``exact(unit)`` is False
+    numeric_files = (__file__,)           # hashed into the numeric identity
+
+    def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
+        """``source`` is a ``SnapshotSource``; ``prompts`` the calibration token rows in corpus
+        order (empty for header-only commands); ``units`` restricts the pass to a causal subset
+        that starts at the first unit (a pilot's leading layers, the preflight's units)."""
+        self.source, self.inventory = source, source.inventory()
+        raise NotImplementedError("read config.json, validate the reviewed contract, assign roles")
+
+    # 1. What the checkpoint holds.
+    def units(self) -> list[str]:
+        """Unit names in causal order: the embedding first, layers, then head and drafter units.
+        Layer tensors must be named so ``file_layout.layer_unit`` finds their layer."""
+        raise NotImplementedError
+
+    @property
+    def complete(self) -> bool:
+        """True when ``units()`` is the whole checkpoint. Only then is a package written."""
+        raise NotImplementedError
+
+    def tokens(self, unit) -> int:
+        """Routed rows of ``unit``: what the expert input bank is sized for."""
+        raise NotImplementedError
+
+    def modules(self, unit) -> list[Module]:
+        """Every quantized projection of ``unit`` in the exact order it is sealed: core modules
+        in capture order (``bits=core_widths``), then experts ascending, each expert's parts in
+        ``ExpertSpec.stages`` order (``bits=(expert_bits,)``, ``expert=True``). The writer plans
+        file offsets from this order and refuses any other."""
+        raise NotImplementedError
+
+    def role(self, name) -> str:
+        """``core``, ``expert`` or ``native`` for one source tensor."""
+        raise NotImplementedError
+
+    def audit(self) -> dict:
+        """Fail closed on any tensor without a role or any difference from the vendor module's
+        state; return counts and bytes per role for the audit report."""
+        raise NotImplementedError
+
+    def working_set(self, workers) -> dict:
+        """``dict(device={owner: bytes}, disk={owner: bytes})`` at the peak, from geometry: the
+        routed layer's bank, sum, routes, weights, Hessians and workspaces; the two activation
+        boundaries and the largest scratch. Admission sums these before layer 0."""
+        raise NotImplementedError
+
+    def read_plan(self, unit) -> list[sourcing.ReadUnit]:
+        """``[core unit, then one unit per expert group, in order]``. The core unit holds every
+        non-expert tensor the unit owns, in (file, offset) order; a tensor another unit already
+        owns may be listed again when the arithmetic needs it (it is written once). An expert
+        group is ``ExpertSpec.group_size`` whole experts; use ``Extent.rows`` to slice experts
+        out of a stacked tensor."""
+        raise NotImplementedError
+
+    # 2. How one unit is computed.
+    def build(self, unit, tensors, context):
+        """The vendor module of ``unit`` with its core parameters copied from ``tensors`` and its
+        routed experts left on the meta device."""
+        raise NotImplementedError
+
+    def stages(self, module, context):
+        """Yield one ``calibrate.Capture`` per shared input, in causal order. The generator is
+        resumed only after the capture's modules are encoded and installed, so the code after a
+        ``yield`` already sees their serialized reconstruction."""
+        raise NotImplementedError
+        yield calibrate.Capture(modules={}, rows=lambda: (), install=lambda name, restored: None)
+
+    def expert_groups(self, unit) -> calibrate.ExpertSpec | None:
+        """The routed layer's geometry, or None for a unit without routed experts. ``stages``
+        lists the parts fitted from one input each, e.g. ``(("gate", "up"), ("down",))``."""
+        raise NotImplementedError
+
+    def routes(self, module, context):
+        """Yield ``(hidden, ids, gamma, candidate_ids, candidate_gamma)`` per prompt in corpus
+        order: the native top-k routes and, from ``calibrate.candidate_routes`` with the family's
+        ranking score, the next k candidates for low-row recovery."""
+        raise NotImplementedError
+
+    def expert_math(self, module, context) -> calibrate.ExpertMath:
+        """One expert's arithmetic, shared by fitting, replay and held-out rows: ``workspace``,
+        ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk) and ``forward``."""
+        raise NotImplementedError
+
+    def finish(self, module, context, combined, bank):
+        """Yield the next boundary's records in corpus order. ``combined`` is the summed routed
+        output (FP32, corpus row order) or None."""
+        raise NotImplementedError
+
+    # 3. The reference-forward preflight and held-out probes.
+    def probes(self, records) -> list:
+        """A few real held-out prompt tails (token id lists) that exercise every code path, for
+        example one long enough for a sparse attention selection."""
+        raise NotImplementedError
+
+    def preflight_units(self) -> list[str]:
+        """A causal subset that reaches every block kind, the head and any drafter unit."""
+        raise NotImplementedError
+
+    def reference(self, unit, module, context):
+        """The vendor's own forward of ``unit`` for each input record (experts are loaded), in
+        the same record layout ``finish`` yields; None for a unit without an input boundary."""
+        raise NotImplementedError
+
+    def load_experts(self, module, tensors) -> None:
+        """Reference only: copy one expert read unit's native weights into the vendor module."""
+        raise NotImplementedError
+
+    def exact(self, unit) -> bool:
+        """Whether the calibration path must equal the vendor forward bit for bit. A routed
+        layer's ordered FP32 sum usually is not; it is then held to ``reference_bar``."""
+        raise NotImplementedError
+
+    # 4. Package metadata.
+    def view_config(self, view, config, index) -> dict:
+        """Family-specific edits to one view's ``config.json`` (already carrying the shared
+        ``quantization_config``); return it."""
+        return config
+
+    def expert_patterns(self) -> list[str]:
+        """Anchored regular expressions that together match every routed expert projection."""
+        raise NotImplementedError
