@@ -95,13 +95,14 @@ def test_runtime_lists_the_same_segment_programs(dsv4):
     assert "mhc_head" not in bases and "prefill" not in bases
 
 
-def test_default_exports_are_unchanged_without_the_namespace(dsv4):
+def test_exports_are_unchanged_without_the_namespace_and_default_on(dsv4):
     exporter, live = dsv4
     import live_programs
     assert "dsv4" in live_programs.available_namespaces()
     assert live_programs.parse_live_rows_namespaces("glmf") == ("glmf",)
     cmake = (ROOT / "native" / "CMakeLists.txt").read_text()
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in cmake
+    # DeepSeek V4 is qualified (#317): release builds export its twins by default.
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4" CACHE STRING' in cmake
     work = _worklist(exporter)
     before = list(work)
     ctx = types.SimpleNamespace(geometries=("glm",), decode_rows=64)

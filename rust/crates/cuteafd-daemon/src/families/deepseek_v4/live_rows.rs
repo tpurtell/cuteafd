@@ -35,10 +35,11 @@ use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "deepseek_v4";
 
-/// Whether V4 bucketed decode graphs have cleared bitwise `spec == decode`, fidelity, graph
-/// VRAM and ABBA qualification. Until then `auto` keeps exact-row graphs and only an
-/// explicit `on` captures buckets (failing closed when anything is missing).
-pub(crate) const QUALIFIED: bool = false;
+/// V4 bucketed decode graphs have cleared bitwise `spec == decode` (10/10) and the
+/// paired-median card bar (#317), so `auto` captures buckets when every `*_live` program
+/// and symbol is present, the layout is eligible and thresholds align, and keeps exact-row
+/// graphs otherwise; `on` fails closed on anything missing; `off` stays exact-row.
+pub(crate) const QUALIFIED: bool = true;
 
 /// Head, taps and the dSpark drafter stay outside the bucketed graphs at exact rows.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
@@ -200,7 +201,8 @@ pub(crate) fn probe<'s>(layout: &Layout<'_>, lookup: impl Fn(&str) -> Result<Opt
 
 /// Resolves `--decode-graph-buckets` for this V4 instance through the shared resolver:
 /// `on` fails closed on `--decode-graphs false`, a missing `*_live` program or symbol, an
-/// ineligible layout or a straddled route; `auto` stays exact-row until [`QUALIFIED`].
+/// ineligible layout or a straddled route; `auto` resolves like `on` on a [`QUALIFIED`]
+/// family but falls back to exact-row graphs instead of failing.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
@@ -293,18 +295,24 @@ mod tests {
     }
 
     #[test]
-    fn v4_keeps_exact_rows_on_auto_until_qualified() {
+    fn v4_is_qualified_so_auto_captures_buckets() {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
+        assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, QUALIFIED), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, QUALIFIED), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, QUALIFIED), DecodeGraphBuckets::Off);
         let probed = std::cell::Cell::new(false);
-        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(probed.get(), "qualified auto probes the live requirements");
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Auto, false, true, 64, || { probed.set(true); ready() }).unwrap());
         assert!(!probed.get(), "unqualified auto never probes or captures buckets");
-        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready).unwrap());
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Off, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(!probed.get(), "off never probes");
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, false, 64, ready).unwrap());
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ready).unwrap());
-        assert!(resolve(DecodeGraphBuckets::Auto, true, true, 64, ready).unwrap());
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
     }
 
@@ -315,10 +323,10 @@ mod tests {
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["dsv4f_producer_m64_live".into()]);
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
         assert!(error.contains("dsv4f_producer_m64_live") && error.contains(FAMILY), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, missing).unwrap());
         let ineligible = || LiveDecodeRequirements::ineligible("row-FP8 embedding");
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible).is_err());
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, ineligible).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, ineligible).unwrap());
         // A 128-row workspace straddles nothing registered but its live router is skinny-only.
         let wide = Layout { decode_rows: 128, ..layout() };
         let table = table(&wide, true);
@@ -393,7 +401,7 @@ mod tests {
             || probe(&layout, |name| Ok(full.get(name)), |symbol| library.has_live_decode_symbol(symbol)))
             .unwrap_err().to_string();
         for symbol in &expected { assert!(error.contains(symbol.as_str()), "{symbol}: {error}"); }
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64,
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64,
             || probe(&layout, |name| Ok(full.get(name)), |symbol| library.has_live_decode_symbol(symbol)))?);
         Ok(())
     }

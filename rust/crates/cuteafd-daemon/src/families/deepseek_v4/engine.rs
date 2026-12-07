@@ -584,7 +584,7 @@ impl<'a> Engine<'a> {
 
     /// Startup: resolves `--decode-graph-buckets` once every rank, the head split, TP2
     /// experts and context attention are attached, before any graph is configured or
-    /// captured. `on` fails closed; unqualified `auto` stays exact-row.
+    /// captured. `on` fails closed; `auto` falls back to exact-row when anything is missing.
     pub fn configure_decode_buckets(&self, mode: crate::shared::decode_graph::DecodeGraphBuckets,
         decode_graphs: bool) -> Result<bool> {
         ensure!(self.graphs.borrow().len() == 0, "decode buckets resolve before any capture");
@@ -2880,7 +2880,7 @@ mod live_rows_tests {
 
     #[test]
     fn exact_row_mode_keeps_every_program_and_key() {
-        // Buckets off (auto on an unqualified family): every key is the live count and no
+        // Buckets off (`off`, or `auto` without every twin): every key is the live count and no
         // launch binds a live pointer, so run_on resolves the exact program.
         for rows in 1..=64 {
             assert_eq!(super::live_rows::segment_rows(false, rows, 64), rows);

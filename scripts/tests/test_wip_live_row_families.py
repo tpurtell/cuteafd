@@ -16,7 +16,7 @@ BUILD = ROOT / 'scripts/build/build-wip-artifacts.sh'
 def build_value(env):
     """build-wip-artifacts.sh's resolved CMake list for an environment (exit code, value or error)."""
     text = BUILD.read_text()
-    start = text.index('live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf}"')
+    start = text.index('live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4}"')
     block = text[start:text.index('lfm3_aot=', start)]
     result = subprocess.run(['bash', '-c', block + 'printf "%s" "$live_row_families"'],
                             env={'PATH': '/usr/bin:/bin', **env}, capture_output=True, text=True)
@@ -29,12 +29,12 @@ def cmake_call():
     return cmake[:cmake.index('\n', cmake.index('-DCUTEAFD_CUDA_ARCHITECTURES'))]
 
 
-def test_default_is_unchanged_glmf_and_always_explicit():
-    assert build_value({}) == (0, 'glmf')
+def test_default_is_the_qualified_families_and_always_explicit():
+    assert build_value({}) == (0, 'glmf;minimax;dsv4')
     # Explicit on every build, so a reused tree's CMake cache never keeps an earlier list.
     assert cmake_call().count('-DCUTEAFD_LIVE_ROW_FAMILIES="$live_row_families"') == 1
     # The CMake default the WIP default mirrors.
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in (ROOT / 'native/CMakeLists.txt').read_text()
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4" CACHE STRING' in (ROOT / 'native/CMakeLists.txt').read_text()
 
 
 def test_set_list_reaches_cmake_with_commas_as_list_separators():
@@ -74,7 +74,7 @@ def test_wip_forwards_to_the_coordinator_leg_only_when_set():
 
 def test_wip_dry_run_reports_validates_and_documents(tmp_path):
     path = config_file(tmp_path, 'glm5', 'GLM-5.3-FP8', 4)
-    assert 'Live-row families: <default glmf>' in dry_run(tmp_path, path)
+    assert 'Live-row families: <default glmf,minimax,dsv4>' in dry_run(tmp_path, path)
     assert 'Live-row families: glmf,dsv4' in dry_run(tmp_path, path, {'CUTEAFD_WIP_LIVE_ROW_FAMILIES': 'glmf,dsv4'})
     with pytest.raises(AssertionError, match='CUTEAFD_WIP_LIVE_ROW_FAMILIES must be a comma-separated list'):
         dry_run(tmp_path, path, {'CUTEAFD_WIP_LIVE_ROW_FAMILIES': 'glmf dsv4'})

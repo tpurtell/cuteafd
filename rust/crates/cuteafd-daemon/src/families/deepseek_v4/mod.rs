@@ -33,8 +33,9 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` bucketed decode segments (shared switch, #300): `on` captures
-    /// them and fails closed when a `*_live` program or symbol is missing; `auto` stays on
-    /// exact-row graphs until DeepSeek V4 qualifies; `off` forces exact-row graphs.
+    /// them and fails closed when a `*_live` program or symbol is missing; `auto` (DeepSeek V4
+    /// is qualified, #317) does the same but keeps exact-row graphs when anything is missing;
+    /// `off` forces exact-row graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed backbone expert routes by phase (disable with =false).

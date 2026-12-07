@@ -1,7 +1,7 @@
 """Zero-waste ``*_live`` decode/verify AOT programs for DeepSeek V4 Flash 0731 / Pro 0813 (#317).
 
-Opt-in namespace ``dsv4`` (``--live-rows dsv4`` / ``CUTEAFD_LIVE_ROW_FAMILIES``): without
-it every DeepSeek V4 export is unchanged. Each twin is derived from the exact-row entry
+Namespace ``dsv4`` (``--live-rows dsv4``; in the default ``CUTEAFD_LIVE_ROW_FAMILIES`` since
+V4 qualified): without it every DeepSeek V4 export is unchanged. Each twin is derived from the exact-row entry
 already in the worklist, so names, params and card plans stay in step with the exact
 programs: ``{suffix}_live`` with the exact params plus ``live_rows: true`` (sparse MLA's BF16
 alternate ``{suffix}_bf16`` becomes ``{suffix}_bf16_live``, the name the runtime's precision

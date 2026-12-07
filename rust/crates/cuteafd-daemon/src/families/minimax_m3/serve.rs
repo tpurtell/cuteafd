@@ -13,7 +13,8 @@ pub(crate) struct ServeArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode graph buckets (`DECODE_GRAPH_BUCKETS`): `on` keys
     /// the decode sections on the shared ladder with `*_live` kernels, failing closed when any
-    /// is missing; `auto` keeps the padded ladder until MiniMax qualifies (#321).
+    /// is missing; `auto` (MiniMax is qualified, #321) does the same but falls back to the padded
+    /// ladder when a twin is missing; `off` keeps the padded ladder.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Target MSA cache record in the native K and V planes.

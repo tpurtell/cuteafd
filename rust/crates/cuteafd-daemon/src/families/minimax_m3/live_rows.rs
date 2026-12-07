@@ -36,11 +36,12 @@ use cuteafd_ffi::LiveDecodeAbiRequirements;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "minimax_m3";
 
-/// Whether MiniMax bucketed decode graphs have cleared bitwise `spec == decode`,
-/// fidelity, graph VRAM and ABBA qualification. Until then `auto` keeps the
-/// pre-existing padded ladder (`graphs::row_key_for`) and only an explicit `on`
-/// captures zero-waste buckets, failing closed when anything is missing.
-pub(crate) const QUALIFIED: bool = false;
+/// MiniMax bucketed decode graphs have cleared bitwise `spec == decode` (10/10,
+/// drafts on and off) and the paired-median card bar (#321), so `auto` captures
+/// zero-waste buckets when every `*_live` program and symbol is present and
+/// thresholds align, and falls back to the padded ladder (`graphs::row_key_for`)
+/// otherwise; `on` fails closed on anything missing; `off` keeps the padded ladder.
+pub(crate) const QUALIFIED: bool = true;
 
 /// Head, greedy and drafter stay outside the bucketed graphs at exact rows.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
@@ -118,8 +119,8 @@ pub(crate) fn live_decode_requirements(library: &cuteafd_ffi::NativeLibrary, rou
 
 /// Resolves `--decode-graph-buckets` for this MiniMax instance through the shared
 /// resolver. `on` fails closed on `--decode-graphs false`, a missing `*_live`
-/// symbol or program, or a straddled route threshold; `auto` stays off until
-/// [`QUALIFIED`].
+/// symbol or program, or a straddled route threshold; `auto` resolves like `on` on a
+/// [`QUALIFIED`] family but falls back to the padded ladder instead of failing.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
@@ -214,27 +215,35 @@ mod tests {
     }
 
     #[test]
-    fn auto_is_unchanged_on_is_admitted_and_fails_closed() {
+    fn qualified_auto_is_on_on_is_admitted_and_fails_closed() {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
+        assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, QUALIFIED), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, QUALIFIED), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, QUALIFIED), DecodeGraphBuckets::Off);
+        // The qualified default probes and captures buckets when everything is present.
         let probed = std::cell::Cell::new(false);
-        let watch = || { probed.set(true); ready() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, watch).unwrap());
+        assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(probed.get(), "qualified auto probes the live requirements");
+        // An unqualified family's auto would never probe or capture buckets.
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Auto, false, true, 64, || { probed.set(true); ready() }).unwrap());
         assert!(!probed.get(), "unqualified auto never probes or captures buckets");
-        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready).unwrap());
+        // `off` keeps the padded ladder without probing; eager decode keeps auto off.
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Off, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(!probed.get(), "off never probes");
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, false, 64, ready).unwrap());
         for max_rows in [16, 64, 128] {
             assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
-            assert!(resolve(DecodeGraphBuckets::Auto, true, true, max_rows, ready).unwrap(), "{max_rows}");
+            assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
         }
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true"), "{error}");
         let missing = || LiveDecodeRequirements::checked(Vec::new(),
             vec!["exlr8_dense_mxfp8_k6144_n8192_s1_a8_live".into()]);
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, missing).unwrap(), "auto falls back when a twin is missing");
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
         assert!(error.contains("exlr8_dense_mxfp8_k6144_n8192_s1_a8_live") && error.contains(FAMILY), "{error}");
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
@@ -266,7 +275,7 @@ mod tests {
             let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64,
                 || live_decode_requirements(&library, router, whole, programs.clone())).unwrap_err().to_string();
             for name in &requirements.missing { assert!(error.contains(name.as_str()), "{name}: {error}"); }
-            assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64,
+            assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64,
                 || live_decode_requirements(&library, router, whole, programs.clone()))?);
         }
         // Even with every program twin present, the native symbols keep `on` closed.

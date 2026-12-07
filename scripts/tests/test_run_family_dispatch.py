@@ -9123,9 +9123,9 @@ def test_v41_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buc
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_minimax_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
-    # MiniMax is wired but not qualified (#321): `on` reaches serve-minimax, where the shared
-    # resolver fails closed on anything missing; unset/auto keep its padded ladder.
+def test_minimax_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # MiniMax is qualified (#321): unset reaches serve-minimax as its auto default (buckets on
+    # when every twin is present); explicit values are forwarded, `on` failing closed there.
     config = {"model_type": "minimax_m3_vl", "text_config": {
         "num_hidden_layers": 60, "moe_layer_freq": [0] * 3 + [1] * 57}}
     keys = f"DECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
@@ -9150,11 +9150,14 @@ def test_minimax_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, g
     ("on", "auto", None),
     ("on", "off", None),
     ("on", "on", None),
+    ("off", "auto", None),
     ("off", "off", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_v4_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+def test_v4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # DeepSeek V4 is qualified (#317): unset reaches serve-dsv4 as its auto default (buckets on
+    # when every twin is present); explicit values are forwarded, `on` failing closed there.
     keys = f"RTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if buckets is not None:
         keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"

@@ -72,8 +72,8 @@ impl<P> Drop for Graphs<'_, P> {
 /// ladder clamped at the admitted width (`zero_waste_row_bucket`), whose padded
 /// rows the `*_live` kernels skip. Otherwise the padded ladder MiniMax shipped
 /// before #321: the shared `decode_graph::ROW_BUCKETS` `[1, 4, 16, 64]`, then
-/// the admitted width. It stays the default until MiniMax qualifies because
-/// the measured graph reserve (loader `minimax_m3/admission.rs` `measured_graph_base`)
+/// the admitted width. It is the fallback (`off`, or `auto` without every `*_live`
+/// twin) because the measured graph reserve (loader `minimax_m3/admission.rs` `measured_graph_base`)
 /// was taken on these rungs, and it straddles the MXFP8 32-row route edge
 /// (`live_rows::route_thresholds`), which only the live twins route by live count.
 pub(crate) fn row_key_for(buckets: bool, live: usize, capacity: usize) -> usize {

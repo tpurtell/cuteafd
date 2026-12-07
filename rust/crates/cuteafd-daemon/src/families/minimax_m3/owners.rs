@@ -292,7 +292,7 @@ impl Owners<'_> {
     /// Startup, before prewarm or any decode: resolve `--decode-graph-buckets`
     /// through the shared resolver (`live_rows::resolve`). When active, arm every
     /// decode unit with its rank's step header and key every bank on the shared
-    /// ladder. Unqualified `auto` and `off` leave the padded ladder untouched.
+    /// ladder. `off`, and `auto` without every `*_live` twin, leave the padded ladder untouched.
     pub fn configure_buckets(&self, mode: crate::shared::decode_graph::DecodeGraphBuckets,
         decode_graphs: bool) -> Result<bool> {
         use super::live_rows::{live_decode_requirements, resolve, LiveRows, QUALIFIED};
