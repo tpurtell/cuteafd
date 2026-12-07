@@ -66,9 +66,22 @@ def test_seal_mirrors_the_namespace_selection(scopes):
     assert scopes.HY4_LIVE_RECORD_OPS == hy4._RECORD_OPS
 
 
+LIVE_PTR = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
+
+
 def _program(family, suffix, live=False):
-    name = f"{family}_{suffix}" + ("_live" if live else "")
-    return {"name": name, "family": family, "params": {"live_rows": True} if live else {}}
+    """An exact-row program, or its well-formed ``*_live`` twin."""
+    program = {"name": f"{family}_{suffix}", "family": family, "op": suffix, "params": {"max_rows": 4096},
+               "geometry": {"heads": 8}, "pointers": [{"name": "x", "dtype": "bfloat16", "shape": "[rows,8]",
+                                                       "role": "in"}],
+               "scalars": [{"name": "rows", "type": "int32"}], "capacity_rows": 4096,
+               "scratch_bytes_at_capacity": {}}
+    if live:
+        program["name"] += "_live"
+        program["params"] = {**program["params"], "live_rows": True}
+        program["geometry"] = {**program["geometry"], "live_rows": True}
+        program["pointers"] = [*program["pointers"], LIVE_PTR]
+    return program
 
 
 def _manifest(live=(), extra=()):
@@ -78,8 +91,8 @@ def _manifest(live=(), extra=()):
     programs = [_program(f, s) for f, s in exact]
     programs += [_program(f, s, live=True) for f, s in live]
     programs += list(extra)
-    programs.append({"name": "native_attention_n2048_k6144_m64_live", "family": "native_attention",
-                     "params": {"live_rows": True}})
+    programs += [_program("native_attention", "n2048_k6144_m64"),
+                 _program("native_attention", "n2048_k6144_m64", live=True)]
     return {"programs": programs}
 
 

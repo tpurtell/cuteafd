@@ -883,6 +883,88 @@ def ernie55_target_manifest_ok(manifest):
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
 
 
+# A live trellis core is compiled at the 64-row live decode limit
+# (live_programs._shared.TRELLIS_LIVE_MAX_ROWS); every other twin keeps its capacity.
+LIVE_TRELLIS_MAX_ROWS = 64
+LIVE_ROWS_POINTER = {'name': 'live_rows_ptr', 'dtype': 'int32', 'shape': '[1]', 'role': 'in'}
+
+
+def _is_live(program):
+    return bool((program.get('params') or {}).get('live_rows'))
+
+
+def live_twin_mismatch(exact, live):
+    """Why `live` is not the zero-waste `*_live` twin of exact-row `exact`, or None.
+
+    Mirrors cuteafd-ffi validate_live_twin on manifest entries: same family, name plus
+    `_live`, op equal (or op plus `_live`), the exact pointers in order plus one trailing
+    live_rows_ptr, the same scalars, and params and geometry equal to the exact ones plus
+    live_rows: true (KV record, layout, heads and shapes included). Only a trellis_linear
+    twin may lower max_rows to min(exact, 64) (params, geometry, capacity_rows) and shrink
+    its scratch extents with it.
+    """
+    name = str(live.get('name'))
+    if live.get('family') != exact.get('family') or name != f"{exact.get('name')}_live":
+        return 'name or family'
+    op = exact.get('op')
+    if live.get('op') not in (op, f'{op}_live'):
+        return f"op {live.get('op')!r} for exact {op!r}"
+    pointers = list(exact.get('pointers') or [])
+    if list(live.get('pointers') or []) != pointers + [LIVE_ROWS_POINTER]:
+        return 'pointers'
+    if live.get('scalars') != exact.get('scalars'):
+        return 'scalars'
+    trellis = op == 'trellis_linear'
+    exact_rows = (exact.get('params') or {}).get('max_rows')
+    live_rows = min(exact_rows, LIVE_TRELLIS_MAX_ROWS) if trellis and isinstance(exact_rows, int) else exact_rows
+    for field in ('params', 'geometry'):
+        base, twin = dict(exact.get(field) or {}), dict(live.get(field) or {})
+        if twin.pop('live_rows', None) is not True:
+            return f'{field}.live_rows'
+        if trellis:
+            if 'max_rows' in base and twin.get('max_rows') != live_rows:
+                return f'{field}.max_rows'
+            base.pop('max_rows', None)
+            twin.pop('max_rows', None)
+        if twin != base:
+            changed = sorted(k for k in set(base) | set(twin) if base.get(k) != twin.get(k))
+            return f'{field} {changed}'
+    capacity = live.get('capacity_rows')
+    if capacity != exact.get('capacity_rows') and not (trellis and capacity == live_rows):
+        return 'capacity_rows'
+    scratch, base_scratch = live.get('scratch_bytes_at_capacity') or {}, exact.get('scratch_bytes_at_capacity') or {}
+    if set(scratch) != set(base_scratch) or (scratch != base_scratch and not (
+            trellis and all(scratch[k] <= base_scratch[k] for k in scratch))):
+        return 'scratch_bytes_at_capacity'
+    return None
+
+
+def live_twin_mismatches(manifest, families=None):
+    """Every `*_live` entry (params.live_rows) of `families` (default all) that is not the
+    exact twin of its own exact-row program: {name: reason}. A twin without its exact
+    program, or a duplicate, is a mismatch. Shared by every family's seal."""
+    programs = [p for p in manifest.get('programs', []) if isinstance(p, dict)]
+    exact = {}
+    for p in programs:
+        if not _is_live(p):
+            exact.setdefault((p.get('family'), p.get('name')), p)
+    seen, bad = set(), {}
+    for p in programs:
+        if not _is_live(p) or (families is not None and p.get('family') not in families):
+            continue
+        key = (p.get('family'), p.get('name'))
+        if key in seen:
+            bad[str(p.get('name'))] = 'duplicate'
+            continue
+        seen.add(key)
+        name = str(p.get('name'))
+        base = exact.get((p.get('family'), name[:-len('_live')])) if name.endswith('_live') else None
+        reason = 'no exact-row program' if base is None else live_twin_mismatch(base, p)
+        if reason:
+            bad[name] = reason
+    return bad
+
+
 # Mirror of python/tools/aot/live_programs/_hy4.py (_OPS, _RECORD_OPS): the exact HY4 /
 # HY4-Flash programs whose `*_live` twin the hy4 / hy4f live-rows namespaces export.
 HY4_LIVE_OPS = frozenset("""
@@ -920,7 +1002,8 @@ def hy4_live_manifest_ok(manifest, family):
             twins.add(f'{name}_live')
     live_names = [p.get('name') for p in programs if live(p)]
     return (bool(programs) and len(live_names) == len(set(live_names))
-            and set(live_names) in (set(), twins))
+            and set(live_names) in (set(), twins)
+            and not live_twin_mismatches(manifest, groups))
 
 
 def lfm3_manifest_ok(manifest):
@@ -1082,6 +1165,11 @@ def check_programs(family, path, role='coordinator', *,
     if not isinstance(programs, list) or not programs:
         raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
+    mismatched = live_twin_mismatches(manifest)
+    if mismatched:
+        detail = ', '.join(f'{name} ({reason})' for name, reason in sorted(mismatched.items())[:5])
+        raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has {len(mismatched)} *_live '
+                         f'entries that are not the twin of their exact-row program: {detail}')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
     if family in HY4_PROGRAM_FAMILIES and not hy4_live_manifest_ok(manifest, family):

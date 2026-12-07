@@ -1,0 +1,1835 @@
+[
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "dense_trellis_k6",
+   "geometry": {
+    "abi_version": 1,
+    "bits": 6,
+    "codebook": "mul1",
+    "ctas_per_sm": 4,
+    "decode_route_thresholds": [
+     16,
+     32,
+     48
+    ],
+    "exact_row_cap": 129,
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "max_rows": 4096,
+    "output_features": 2048,
+    "rotation_count": 1,
+    "sharded_side": 1,
+    "split_k_blocks": 8,
+    "splits": 6
+   },
+   "name": "dense_trellis_k6_trellis_hy4_q_a_mul1",
+   "op": "trellis_linear",
+   "params": {
+    "bits": 6,
+    "codebook": "mul1",
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "max_rows": 4096,
+    "output_features": 2048,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[9437184]"
+    },
+    {
+     "dtype": "float16",
+     "name": "input_block_scales",
+     "role": "in",
+     "shape": "[48]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial",
+     "role": "scratch",
+     "shape": "[rows,6,2048]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,2048]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "partial": 201326592
+   }
+  },
+  "live": {
+   "capacity_rows": 64,
+   "family": "dense_trellis_k6",
+   "geometry": {
+    "abi_version": 1,
+    "bits": 6,
+    "codebook": "mul1",
+    "ctas_per_sm": 4,
+    "decode_route_thresholds": [
+     16,
+     32,
+     48
+    ],
+    "exact_row_cap": 129,
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "live_rows": true,
+    "max_rows": 64,
+    "output_features": 2048,
+    "rotation_count": 1,
+    "sharded_side": 1,
+    "split_k_blocks": 8,
+    "splits": 6
+   },
+   "name": "dense_trellis_k6_trellis_hy4_q_a_mul1_live",
+   "op": "trellis_linear",
+   "params": {
+    "bits": 6,
+    "codebook": "mul1",
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "live_rows": true,
+    "max_rows": 64,
+    "output_features": 2048,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[9437184]"
+    },
+    {
+     "dtype": "float16",
+     "name": "input_block_scales",
+     "role": "in",
+     "shape": "[48]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial",
+     "role": "scratch",
+     "shape": "[rows,6,2048]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,2048]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "partial": 3145728
+   }
+  },
+  "slot": "claude-hy4live318"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "hy4",
+   "geometry": {
+    "chunks_per_split": 2,
+    "heads": 64,
+    "kv_cache": "fp8",
+    "kv_lora_rank": 512,
+    "lse_base": "e",
+    "max_context": 2048,
+    "max_rows": 4096,
+    "mode": "decode",
+    "mrope_section": [
+     12,
+     10,
+     10
+    ],
+    "norm_eps": 1e-06,
+    "num_splits": 16,
+    "page_rows": 64,
+    "page_size": 1,
+    "partial_lse_bytes": 16777216,
+    "partial_output_bytes": 4294967296,
+    "q_lora_rank": 2048,
+    "qk_nope_dim": 192,
+    "qk_rope_dim": 64,
+    "scratch_bytes": 4311744512,
+    "v_head_dim": 256,
+    "window_size": null
+   },
+   "name": "hy4_mla_dsa_decode_fp8",
+   "op": "mla_dsa_decode_fp8",
+   "params": {
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "query",
+     "role": "in",
+     "shape": "[rows,64,576]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "kv_cache",
+     "role": "in",
+     "shape": "[pool_tokens,656]"
+    },
+    {
+     "dtype": "int32",
+     "name": "page_table",
+     "role": "in",
+     "shape": "[batch,page_table_width]"
+    },
+    {
+     "dtype": "int32",
+     "name": "cache_seqlens",
+     "role": "in",
+     "shape": "[batch]"
+    },
+    {
+     "dtype": "int32",
+     "name": "cu_seqlens_q",
+     "role": "in",
+     "shape": "[batch+1]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "attn",
+     "role": "out",
+     "shape": "[rows,64,512]"
+    },
+    {
+     "dtype": "float32",
+     "name": "lse",
+     "role": "out",
+     "shape": "[rows,64]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[attention_scratch_bytes]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "batch",
+     "type": "int32"
+    },
+    {
+     "name": "page_table_width",
+     "type": "int64"
+    },
+    {
+     "name": "active_splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 4311744512
+   }
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "hy4",
+   "geometry": {
+    "chunks_per_split": 2,
+    "heads": 64,
+    "kv_cache": "fp8",
+    "kv_lora_rank": 512,
+    "live_rows": true,
+    "lse_base": "e",
+    "max_context": 2048,
+    "max_rows": 4096,
+    "mode": "decode",
+    "mrope_section": [
+     12,
+     10,
+     10
+    ],
+    "norm_eps": 1e-06,
+    "num_splits": 16,
+    "page_rows": 64,
+    "page_size": 1,
+    "partial_lse_bytes": 16777216,
+    "partial_output_bytes": 4294967296,
+    "q_lora_rank": 2048,
+    "qk_nope_dim": 192,
+    "qk_rope_dim": 64,
+    "scratch_bytes": 4311744512,
+    "v_head_dim": 256,
+    "window_size": null
+   },
+   "name": "hy4_mla_dsa_decode_fp8_live",
+   "op": "mla_dsa_decode_fp8",
+   "params": {
+    "live_rows": true,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "query",
+     "role": "in",
+     "shape": "[rows,64,576]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "kv_cache",
+     "role": "in",
+     "shape": "[pool_tokens,656]"
+    },
+    {
+     "dtype": "int32",
+     "name": "page_table",
+     "role": "in",
+     "shape": "[batch,page_table_width]"
+    },
+    {
+     "dtype": "int32",
+     "name": "cache_seqlens",
+     "role": "in",
+     "shape": "[batch]"
+    },
+    {
+     "dtype": "int32",
+     "name": "cu_seqlens_q",
+     "role": "in",
+     "shape": "[batch+1]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "attn",
+     "role": "out",
+     "shape": "[rows,64,512]"
+    },
+    {
+     "dtype": "float32",
+     "name": "lse",
+     "role": "out",
+     "shape": "[rows,64]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[attention_scratch_bytes]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "batch",
+     "type": "int32"
+    },
+    {
+     "name": "page_table_width",
+     "type": "int64"
+    },
+    {
+     "name": "active_splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 4311744512
+   }
+  },
+  "slot": "claude-hy4live318"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "hy4f2",
+   "geometry": {
+    "hc_eps": 1e-06,
+    "hc_magnitude": 2.0,
+    "hc_mult": 4,
+    "hidden": 3072,
+    "rms_eps": 1e-05
+   },
+   "name": "hy4f2_ihc_post_pre",
+   "op": "ihc_post_pre",
+   "params": {
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "delta",
+     "role": "in",
+     "shape": "[rows,3072]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "residual",
+     "role": "in",
+     "shape": "[rows,4,3072]"
+    },
+    {
+     "dtype": "float32",
+     "name": "prev_post",
+     "role": "in",
+     "shape": "[rows,4]"
+    },
+    {
+     "dtype": "float32",
+     "name": "fn",
+     "role": "in",
+     "shape": "[8,12288]"
+    },
+    {
+     "dtype": "float32",
+     "name": "scale",
+     "role": "in",
+     "shape": "[2]"
+    },
+    {
+     "dtype": "float32",
+     "name": "base",
+     "role": "in",
+     "shape": "[8]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "norm",
+     "role": "in",
+     "shape": "[3072]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "residual_out",
+     "role": "out",
+     "shape": "[rows,4,3072]"
+    },
+    {
+     "dtype": "float32",
+     "name": "post_out",
+     "role": "out",
+     "shape": "[rows,4]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "y_out",
+     "role": "out",
+     "shape": "[rows,3072]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "hy4f2",
+   "geometry": {
+    "hc_eps": 1e-06,
+    "hc_magnitude": 2.0,
+    "hc_mult": 4,
+    "hidden": 3072,
+    "live_rows": true,
+    "rms_eps": 1e-05
+   },
+   "name": "hy4f2_ihc_post_pre_live",
+   "op": "ihc_post_pre",
+   "params": {
+    "live_rows": true,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "delta",
+     "role": "in",
+     "shape": "[rows,3072]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "residual",
+     "role": "in",
+     "shape": "[rows,4,3072]"
+    },
+    {
+     "dtype": "float32",
+     "name": "prev_post",
+     "role": "in",
+     "shape": "[rows,4]"
+    },
+    {
+     "dtype": "float32",
+     "name": "fn",
+     "role": "in",
+     "shape": "[8,12288]"
+    },
+    {
+     "dtype": "float32",
+     "name": "scale",
+     "role": "in",
+     "shape": "[2]"
+    },
+    {
+     "dtype": "float32",
+     "name": "base",
+     "role": "in",
+     "shape": "[8]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "norm",
+     "role": "in",
+     "shape": "[3072]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "residual_out",
+     "role": "out",
+     "shape": "[rows,4,3072]"
+    },
+    {
+     "dtype": "float32",
+     "name": "post_out",
+     "role": "out",
+     "shape": "[rows,4]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "y_out",
+     "role": "out",
+     "shape": "[rows,3072]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "slot": "claude-hy4live318"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "ernie55",
+   "geometry": {
+    "eps": 1e-06,
+    "kv_a_stride": 576,
+    "kv_cache": "fp8",
+    "kv_rank": 512,
+    "q_rank": 1024,
+    "record_bytes": 656
+   },
+   "name": "ernie55_mla_rank_pack_fp8",
+   "op": "mla_rank_pack_fp8",
+   "params": {
+    "kind": "fp8",
+    "kv_a_stride": 576,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q_a",
+     "role": "in",
+     "shape": "[rows,1024]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "kv_a",
+     "role": "in",
+     "shape": "[rows,576]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "q_weight",
+     "role": "in",
+     "shape": "[1024]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "kv_weight",
+     "role": "in",
+     "shape": "[512]"
+    },
+    {
+     "dtype": "int32",
+     "name": "positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "slots",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "phase",
+     "role": "in",
+     "shape": "[positions,64]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "q_c",
+     "role": "out",
+     "shape": "[rows,1024]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "cache",
+     "role": "inout",
+     "shape": "[pool_tokens,656]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "ernie55",
+   "geometry": {
+    "eps": 1e-06,
+    "kv_a_stride": 576,
+    "kv_cache": "fp8",
+    "kv_rank": 512,
+    "live_rows": true,
+    "q_rank": 1024,
+    "record_bytes": 656
+   },
+   "name": "ernie55_mla_rank_pack_fp8_live",
+   "op": "mla_rank_pack_fp8",
+   "params": {
+    "kind": "fp8",
+    "kv_a_stride": 576,
+    "live_rows": true,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q_a",
+     "role": "in",
+     "shape": "[rows,1024]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "kv_a",
+     "role": "in",
+     "shape": "[rows,576]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "q_weight",
+     "role": "in",
+     "shape": "[1024]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "kv_weight",
+     "role": "in",
+     "shape": "[512]"
+    },
+    {
+     "dtype": "int32",
+     "name": "positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "slots",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "phase",
+     "role": "in",
+     "shape": "[positions,64]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "q_c",
+     "role": "out",
+     "shape": "[rows,1024]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "cache",
+     "role": "inout",
+     "shape": "[pool_tokens,656]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "slot": "claude-ernielive314b"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "dense_trellis_k6",
+   "geometry": {
+    "abi_version": 1,
+    "bits": 6,
+    "codebook": "mul1",
+    "ctas_per_sm": 4,
+    "decode_route_thresholds": [
+     8,
+     16,
+     32,
+     48
+    ],
+    "exact_row_cap": 129,
+    "input_dtype": "bf16",
+    "input_features": 4096,
+    "max_rows": 4096,
+    "output_features": 1024,
+    "rotation_count": 1,
+    "sharded_side": 1,
+    "split_k_blocks": 8,
+    "splits": 4
+   },
+   "name": "dense_trellis_k6_trellis_ernie55f_q_a_group_mul1",
+   "op": "trellis_linear",
+   "params": {
+    "bits": 6,
+    "codebook": "mul1",
+    "input_dtype": "bf16",
+    "input_features": 4096,
+    "max_rows": 4096,
+    "output_features": 1024,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[3145728]"
+    },
+    {
+     "dtype": "float16",
+     "name": "input_block_scales",
+     "role": "in",
+     "shape": "[32]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial",
+     "role": "scratch",
+     "shape": "[rows,4,1024]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,1024]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "partial": 67108864
+   }
+  },
+  "live": {
+   "capacity_rows": 64,
+   "family": "dense_trellis_k6",
+   "geometry": {
+    "abi_version": 1,
+    "bits": 6,
+    "codebook": "mul1",
+    "ctas_per_sm": 4,
+    "decode_route_thresholds": [
+     8,
+     16,
+     32,
+     48
+    ],
+    "exact_row_cap": 129,
+    "input_dtype": "bf16",
+    "input_features": 4096,
+    "live_rows": true,
+    "max_rows": 64,
+    "output_features": 1024,
+    "rotation_count": 1,
+    "sharded_side": 1,
+    "split_k_blocks": 8,
+    "splits": 4
+   },
+   "name": "dense_trellis_k6_trellis_ernie55f_q_a_group_mul1_live",
+   "op": "trellis_linear",
+   "params": {
+    "bits": 6,
+    "codebook": "mul1",
+    "input_dtype": "bf16",
+    "input_features": 4096,
+    "live_rows": true,
+    "max_rows": 64,
+    "output_features": 1024,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[3145728]"
+    },
+    {
+     "dtype": "float16",
+     "name": "input_block_scales",
+     "role": "in",
+     "shape": "[32]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial",
+     "role": "scratch",
+     "shape": "[rows,4,1024]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,1024]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "partial": 1048576
+   }
+  },
+  "slot": "claude-ernielive314b"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "lfm3",
+   "geometry": {
+    "gated": true,
+    "head_dim": 128,
+    "heads": 16,
+    "kv_format": "bf16",
+    "kv_heads": 4,
+    "max_rows": 4096,
+    "max_splits": 32,
+    "page_rows": 64,
+    "record_bytes": 2048,
+    "split_row_capacity": 4096,
+    "window": 0
+   },
+   "name": "lfm3_tp1_full_gated_bf16",
+   "op": "gqa",
+   "params": {
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q",
+     "role": "in",
+     "shape": "[rows,16,128]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "cache",
+     "role": "in",
+     "shape": "[page_slots,1024]"
+    },
+    {
+     "dtype": "int64",
+     "name": "positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "pages",
+     "role": "in",
+     "shape": "[rows|1,table_stride]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "gate",
+     "role": "in",
+     "shape": "[rows,16]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "out",
+     "role": "out",
+     "shape": "[rows,16,128]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[attention_scratch_bytes]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "table_stride",
+     "type": "int32"
+    },
+    {
+     "name": "splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 33816576
+   }
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "lfm3",
+   "geometry": {
+    "gated": true,
+    "head_dim": 128,
+    "heads": 16,
+    "kv_format": "bf16",
+    "kv_heads": 4,
+    "live_rows": true,
+    "max_rows": 4096,
+    "max_splits": 32,
+    "page_rows": 64,
+    "record_bytes": 2048,
+    "split_row_capacity": 4096,
+    "window": 0
+   },
+   "name": "lfm3_tp1_full_gated_bf16_live",
+   "op": "gqa",
+   "params": {
+    "live_rows": true,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q",
+     "role": "in",
+     "shape": "[rows,16,128]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "cache",
+     "role": "in",
+     "shape": "[page_slots,1024]"
+    },
+    {
+     "dtype": "int64",
+     "name": "positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "pages",
+     "role": "in",
+     "shape": "[rows|1,table_stride]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "gate",
+     "role": "in",
+     "shape": "[rows,16]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "out",
+     "role": "out",
+     "shape": "[rows,16,128]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[attention_scratch_bytes]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "table_stride",
+     "type": "int32"
+    },
+    {
+     "name": "splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 33816576
+   }
+  },
+  "slot": "claude-lfm3live322c"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "step5",
+   "geometry": {
+    "head_dim": 192,
+    "key_strides": [
+     52224,
+     816,
+     0
+    ],
+    "kv_format": "i8:i4",
+    "kv_heads": 4,
+    "page_rows": 64,
+    "query_heads": 64,
+    "record_bytes": 816,
+    "selection_groups": 4,
+    "selection_width": 4104,
+    "value_record_bytes": 416,
+    "value_strides": [
+     26624,
+     416,
+     0
+    ]
+   },
+   "name": "step5_csa_attention_kv_i8_i4",
+   "op": "csa_attention_kv_i8_i4",
+   "params": {
+    "kv_format": "i8:i4",
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "query",
+     "role": "in",
+     "shape": "[rows,64,192]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "key_cache",
+     "role": "in",
+     "shape": "[num_cache_pages,64,816]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "value_cache",
+     "role": "in",
+     "shape": "[num_cache_pages,64,416]"
+    },
+    {
+     "dtype": "float32",
+     "name": "k_descale",
+     "role": "in",
+     "shape": "ignored: BF16 or inline token/head descales"
+    },
+    {
+     "dtype": "float32",
+     "name": "v_descale",
+     "role": "in",
+     "shape": "ignored: BF16 or inline token/head descales"
+    },
+    {
+     "dtype": "int32",
+     "name": "block_table",
+     "role": "in",
+     "shape": "[table_batch,table_width]"
+    },
+    {
+     "dtype": "int32",
+     "name": "request_ids",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "selected_positions",
+     "role": "in",
+     "shape": "[rows,4,4104]"
+    },
+    {
+     "dtype": "int64",
+     "name": "query_positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial_output",
+     "role": "in",
+     "shape": "ignored for direct output"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial_lse",
+     "role": "in",
+     "shape": "ignored for direct output"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,64,192]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_cache_pages",
+     "type": "int64"
+    },
+    {
+     "name": "table_batch",
+     "type": "int64"
+    },
+    {
+     "name": "table_width",
+     "type": "int64"
+    },
+    {
+     "name": "softmax_scale",
+     "type": "float32"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "step5",
+   "geometry": {
+    "head_dim": 192,
+    "key_strides": [
+     52224,
+     816,
+     0
+    ],
+    "kv_format": "i8:i4",
+    "kv_heads": 4,
+    "live_rows": true,
+    "page_rows": 64,
+    "query_heads": 64,
+    "record_bytes": 816,
+    "selection_groups": 4,
+    "selection_width": 4104,
+    "value_record_bytes": 416,
+    "value_strides": [
+     26624,
+     416,
+     0
+    ]
+   },
+   "name": "step5_csa_attention_kv_i8_i4_live",
+   "op": "csa_attention_kv_i8_i4_live",
+   "params": {
+    "kv_format": "i8:i4",
+    "live_rows": true,
+    "max_rows": 4096
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "query",
+     "role": "in",
+     "shape": "[rows,64,192]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "key_cache",
+     "role": "in",
+     "shape": "[num_cache_pages,64,816]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "value_cache",
+     "role": "in",
+     "shape": "[num_cache_pages,64,416]"
+    },
+    {
+     "dtype": "float32",
+     "name": "k_descale",
+     "role": "in",
+     "shape": "ignored: BF16 or inline token/head descales"
+    },
+    {
+     "dtype": "float32",
+     "name": "v_descale",
+     "role": "in",
+     "shape": "ignored: BF16 or inline token/head descales"
+    },
+    {
+     "dtype": "int32",
+     "name": "block_table",
+     "role": "in",
+     "shape": "[table_batch,table_width]"
+    },
+    {
+     "dtype": "int32",
+     "name": "request_ids",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "int32",
+     "name": "selected_positions",
+     "role": "in",
+     "shape": "[rows,4,4104]"
+    },
+    {
+     "dtype": "int64",
+     "name": "query_positions",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial_output",
+     "role": "in",
+     "shape": "ignored for direct output"
+    },
+    {
+     "dtype": "float32",
+     "name": "partial_lse",
+     "role": "in",
+     "shape": "ignored for direct output"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,64,192]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_cache_pages",
+     "type": "int64"
+    },
+    {
+     "name": "table_batch",
+     "type": "int64"
+    },
+    {
+     "name": "table_width",
+     "type": "int64"
+    },
+    {
+     "name": "softmax_scale",
+     "type": "float32"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "splits",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "slot": "claude-step5live319f"
+ },
+ {
+  "exact": {
+   "capacity_rows": 64,
+   "card_plans": [
+    {
+     "entry": "_mlir_cuteafd_dsv4p_sparse_mla_decode_win_m64_sm170__mlir_ciface_cutlass___call___b12xintegrationcuteafddsv4_sparse_mla_Decode_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem__CUstream0x0",
+     "geometry": {
+      "heads": 128,
+      "indexed_page_bytes": 0,
+      "indexed_page_rows": 0,
+      "indexed_width": 0,
+      "max_rows": 64,
+      "num_splits": 2,
+      "route": "decode"
+     },
+     "label": "dsv4p_sparse_mla_decode_win_m64_sm170",
+     "object_sha256": "99c31d5fe7d4935a5f82506fc812b94c9e729f541cfcd51c2841cc1965507fd1",
+     "scratch_bytes_at_capacity": {
+      "scratch": 16842752
+     },
+     "sm_count": 170
+    },
+    {
+     "entry": "_mlir_cuteafd_dsv4p_sparse_mla_decode_win_m64_sm188__mlir_ciface_cutlass___call___b12xintegrationcuteafddsv4_sparse_mla_Decode_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem__CUstream0x0",
+     "geometry": {
+      "heads": 128,
+      "indexed_page_bytes": 0,
+      "indexed_page_rows": 0,
+      "indexed_width": 0,
+      "max_rows": 64,
+      "num_splits": 1,
+      "route": "decode"
+     },
+     "label": "dsv4p_sparse_mla_decode_win_m64_sm188",
+     "object_sha256": "b05627bfefb9c9fdaa784cb8b3872cc5a5b8a3dced5477ad86e601c1af57bfac",
+     "scratch_bytes_at_capacity": {
+      "scratch": 8421376
+     },
+     "sm_count": 188
+    }
+   ],
+   "family": "dsv4p",
+   "geometry": {
+    "heads": 128,
+    "indexed_page_bytes": 0,
+    "indexed_page_rows": 0,
+    "indexed_width": 0,
+    "max_rows": 64,
+    "num_splits": 1,
+    "route": "decode"
+   },
+   "name": "dsv4p_sparse_mla_decode_win_m64",
+   "op": "sparse_mla",
+   "params": {
+    "indexed_page_rows": 64,
+    "indexed_width": 0,
+    "max_rows": 64,
+    "route": "decode"
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q",
+     "role": "in",
+     "shape": "[rows,128,512]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "swa_cache",
+     "role": "in",
+     "shape": "[pages,149760]"
+    },
+    {
+     "dtype": "int32",
+     "name": "swa_indices",
+     "role": "in",
+     "shape": "[rows,128]"
+    },
+    {
+     "dtype": "int32",
+     "name": "swa_lengths",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "indexed_cache",
+     "role": "in",
+     "shape": "[pages_c,0]"
+    },
+    {
+     "dtype": "int32",
+     "name": "indexed_indices",
+     "role": "in",
+     "shape": "[rows,0]"
+    },
+    {
+     "dtype": "int32",
+     "name": "indexed_lengths",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "attn_sink",
+     "role": "in",
+     "shape": "[128]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "out",
+     "role": "out",
+     "shape": "[rows,128,512]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[sparse_mla_scratch_bytes]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 16842752
+   }
+  },
+  "live": {
+   "capacity_rows": 64,
+   "card_plans": [
+    {
+     "entry": "_mlir_cuteafd_dsv4p_sparse_mla_decode_win_m64_live_sm170__mlir_ciface_cutlass___call___b12xintegrationcuteafddsv4_sparse_mla_DecodeLive_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem__CUstream0x0",
+     "geometry": {
+      "heads": 128,
+      "indexed_page_bytes": 0,
+      "indexed_page_rows": 0,
+      "indexed_width": 0,
+      "live_rows": true,
+      "max_rows": 64,
+      "num_splits": 2,
+      "route": "decode"
+     },
+     "label": "dsv4p_sparse_mla_decode_win_m64_live_sm170",
+     "object_sha256": "f965bae72686ed765b106453ccbfb96f9bdbea852172813e541fe7c3b9fbc8ee",
+     "scratch_bytes_at_capacity": {
+      "scratch": 16842752
+     },
+     "sm_count": 170
+    },
+    {
+     "entry": "_mlir_cuteafd_dsv4p_sparse_mla_decode_win_m64_live_sm188__mlir_ciface_cutlass___call___b12xintegrationcuteafddsv4_sparse_mla_DecodeLive_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem__CUstream0x0",
+     "geometry": {
+      "heads": 128,
+      "indexed_page_bytes": 0,
+      "indexed_page_rows": 0,
+      "indexed_width": 0,
+      "live_rows": true,
+      "max_rows": 64,
+      "num_splits": 1,
+      "route": "decode"
+     },
+     "label": "dsv4p_sparse_mla_decode_win_m64_live_sm188",
+     "object_sha256": "b1ccf808d05738d64a51f3130cfa45fdf86406f5d6dfe276e25fff8bef2b44b2",
+     "scratch_bytes_at_capacity": {
+      "scratch": 8421376
+     },
+     "sm_count": 188
+    }
+   ],
+   "family": "dsv4p",
+   "geometry": {
+    "heads": 128,
+    "indexed_page_bytes": 0,
+    "indexed_page_rows": 0,
+    "indexed_width": 0,
+    "live_rows": true,
+    "max_rows": 64,
+    "num_splits": 1,
+    "route": "decode"
+   },
+   "name": "dsv4p_sparse_mla_decode_win_m64_live",
+   "op": "sparse_mla",
+   "params": {
+    "indexed_page_rows": 64,
+    "indexed_width": 0,
+    "live_rows": true,
+    "max_rows": 64,
+    "route": "decode"
+   },
+   "pointers": [
+    {
+     "dtype": "bfloat16",
+     "name": "q",
+     "role": "in",
+     "shape": "[rows,128,512]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "swa_cache",
+     "role": "in",
+     "shape": "[pages,149760]"
+    },
+    {
+     "dtype": "int32",
+     "name": "swa_indices",
+     "role": "in",
+     "shape": "[rows,128]"
+    },
+    {
+     "dtype": "int32",
+     "name": "swa_lengths",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "indexed_cache",
+     "role": "in",
+     "shape": "[pages_c,0]"
+    },
+    {
+     "dtype": "int32",
+     "name": "indexed_indices",
+     "role": "in",
+     "shape": "[rows,0]"
+    },
+    {
+     "dtype": "int32",
+     "name": "indexed_lengths",
+     "role": "in",
+     "shape": "[rows]"
+    },
+    {
+     "dtype": "float32",
+     "name": "attn_sink",
+     "role": "in",
+     "shape": "[128]"
+    },
+    {
+     "dtype": "bfloat16",
+     "name": "out",
+     "role": "out",
+     "shape": "[rows,128,512]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scratch",
+     "role": "scratch",
+     "shape": "[sparse_mla_scratch_bytes]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {
+    "scratch": 16842752
+   }
+  },
+  "slot": "claude-dsv4live317c"
+ },
+ {
+  "exact": {
+   "capacity_rows": 4096,
+   "family": "minimax",
+   "geometry": {
+    "abi_version": 2,
+    "bits": 4,
+    "codebook": "e4m3",
+    "encoding": "mxfp8",
+    "exact_row_cap": 2147483647,
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "max_rows": 4096,
+    "output_features": 8192,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "name": "exlr8_dense_mxfp8_k6144_n8192_s1_a8",
+   "op": "dense_mxfp8",
+   "params": {
+    "decode": "auto",
+    "encoding": "mxfp8",
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "max_rows": 4096,
+    "output_features": 8192,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[50331648]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scales",
+     "role": "in",
+     "shape": "[1572864]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "records",
+     "role": "in",
+     "shape": "[record_bytes]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,8192]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "live": {
+   "capacity_rows": 4096,
+   "family": "minimax",
+   "geometry": {
+    "abi_version": 2,
+    "bits": 4,
+    "codebook": "e4m3",
+    "encoding": "mxfp8",
+    "exact_row_cap": 2147483647,
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "live_rows": true,
+    "max_rows": 4096,
+    "output_features": 8192,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "name": "exlr8_dense_mxfp8_k6144_n8192_s1_a8_live",
+   "op": "dense_mxfp8",
+   "params": {
+    "decode": "auto",
+    "encoding": "mxfp8",
+    "input_dtype": "bf16",
+    "input_features": 6144,
+    "live_rows": true,
+    "max_rows": 4096,
+    "output_features": 8192,
+    "rotation_count": 1,
+    "sharded_side": 1
+   },
+   "pointers": [
+    {
+     "dtype": "int64",
+     "name": "rotated_inputs",
+     "role": "in",
+     "shape": "[1]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "payload",
+     "role": "in",
+     "shape": "[50331648]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "scales",
+     "role": "in",
+     "shape": "[1572864]"
+    },
+    {
+     "dtype": "uint8",
+     "name": "records",
+     "role": "in",
+     "shape": "[record_bytes]"
+    },
+    {
+     "dtype": "float32",
+     "name": "output",
+     "role": "out",
+     "shape": "[rows,8192]"
+    },
+    {
+     "dtype": "int32",
+     "name": "live_rows_ptr",
+     "role": "in",
+     "shape": "[1]"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "rows",
+     "type": "int32"
+    },
+    {
+     "name": "rotation_id",
+     "type": "int32"
+    },
+    {
+     "name": "cta_limit",
+     "type": "int32"
+    }
+   ],
+   "scratch_bytes_at_capacity": {}
+  },
+  "slot": "claude-minimaxlive321"
+ }
+]
