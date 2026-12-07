@@ -245,6 +245,29 @@ mod tests {
     }
 
     #[test]
+    fn bucketed_startup_captures_key_through_startup_capture_key() {
+        // A startup width must capture the key serving replays (its bucket) and
+        // skip a resident rung; capturing the exact width leaves a graph no
+        // replay reaches, and the rung is then captured inside timed work.
+        let mut warmed = 0;
+        for (name, source) in BUCKETED {
+            let code = production(source);
+            for (at, _) in code.match_indices("fn capture_startup(") {
+                let body = &code[at..];
+                // Up to the next item at impl indentation.
+                let end = ["\n    fn ", "\n    pub", "\n    unsafe fn", "\n    //", "\n}"].iter()
+                    .filter_map(|item| body[1..].find(item)).min().map_or(body.len(), |end| end + 1);
+                let body = &body[..end];
+                assert!(body.contains("graph_policy::startup_capture_key("),
+                    "{name} startup capture does not key through startup_capture_key");
+                warmed += 1;
+            }
+        }
+        // Query, index query, window, router, shared FFN and engram gate.
+        assert!(warmed >= 6, "{warmed} bucketed startup capture sites");
+    }
+
+    #[test]
     fn padded_rows_cannot_reach_persistent_state() {
         // Commits run outside capture at the host live count; their kernels also
         // skip any destination at or beyond capacity (UINT64_MAX included).
