@@ -43,15 +43,17 @@ pub fn program_set(manifest: &serde_json::Value, gpus: usize,
     program_set_with_formats(manifest, gpus, format.into(), format.into())
 }
 
-/// Stem of a BMS page seal program (`{prefix}_bms_seal{suffix}`, the daemon's
-/// `shared::bms_kernels::SEAL_STEM`).
-pub const BMS_SEAL_STEM: &str = "bms_seal";
+/// Stems of the BMS page seal programs, from staging and from launch rows
+/// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_rows{suffix}`: the daemon's
+/// `shared::bms_kernels::SEAL_STEM`, `SEAL_ROWS_STEM`).
+pub const BMS_SEAL_STEMS: [&str; 2] = ["bms_seal_rows", "bms_seal"];
 
 /// Whether `name` is a BMS seal program the selected full format launches: a seal of another
 /// suffix (or any seal under a non-BMS format) is never loaded.
 pub fn bms_seal_program(name: &str, full: cuteafd_core::GqaRowServingLayout) -> Option<bool> {
     let (family, stem) = name.split_once('_')?;
-    let suffix = stem.strip_prefix(BMS_SEAL_STEM).filter(|_| matches!(family, "muse" | "muse2"))?;
+    let suffix = BMS_SEAL_STEMS.iter().find_map(|seal| stem.strip_prefix(seal))
+        .filter(|_| matches!(family, "muse" | "muse2"))?;
     Some(full.bms_layout().is_some_and(|bms| suffix == bms.program_suffix()))
 }
 

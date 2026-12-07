@@ -253,13 +253,15 @@ pub fn program_namespace(name: &str) -> Option<&str> {
 }
 
 /// Extract the attention role and physical record tag from an exact staged MiMo kernel stem.
-/// The BMS page seal (`bms_seal{tag}`) belongs to the full-attention pages it writes.
+/// The BMS page seals (`bms_seal{tag}`, `bms_seal_rows{tag}`) belong to the full-attention pages
+/// they write.
 pub fn mimo_staged_kv_record(stem: &str) -> Option<(&str, &str)> {
     let (role, kernel) = stem.split_once('_')?;
     let (role, tag) = if let Some(tag) = kernel.strip_prefix("qkv_post") {
         (role, tag)
     } else if role == "bms" {
-        ("full", kernel.strip_prefix("seal").filter(|tag| MIMO_BMS_TAGS.contains(tag))?)
+        ("full", kernel.strip_prefix("seal_rows").or_else(|| kernel.strip_prefix("seal"))
+            .filter(|tag| MIMO_BMS_TAGS.contains(tag))?)
     } else {
         let attention = kernel.strip_prefix("attention")?;
         (role, attention.strip_suffix("_decode_m64").or_else(|| attention.strip_suffix("_prefill_m4096"))?)
@@ -617,13 +619,14 @@ mod tests {
             assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kvfp8_decode_m64")));
             for dormant in ["swa_attention_kvfp8_decode_m64", "full_attention_kv_i8_decode_m640",
                 "full_qkv_post_kv_i8_i4_extra", "full_attention_kv_i4_prefill_m64", "other_qkv_post_kv_i8",
-                "swa_qkv_post_kv_i4m", "full_qkv_post_kv_i4mr", "bms_seal_kv_i4mr", "bms_seal_kv_i4", "bms_seal"] {
+                "swa_qkv_post_kv_i4m", "full_qkv_post_kv_i4mr", "bms_seal_kv_i4mr", "bms_seal_kv_i4", "bms_seal", "bms_seal_rows",
+                "bms_seal_rows_kv_i4"] {
                 assert!(!p3c_staged_kv_program(&format!("{family}_{dormant}")));
             }
             // BMS writers, readers and the page seal belong to the full-attention record they serve.
             for tag in ["_kv_i4m", "_kv_i8_i4m", "_kv_i8_i4mr"] {
                 for stem in [format!("full_qkv_post{tag}"), format!("full_attention{tag}_decode_m64"),
-                    format!("full_attention{tag}_prefill_m4096"), format!("bms_seal{tag}")] {
+                    format!("full_attention{tag}_prefill_m4096"), format!("bms_seal{tag}"), format!("bms_seal_rows{tag}")] {
                     assert!(p3c_staged_kv_program(&format!("{family}_{stem}")), "{stem}");
                     assert_eq!(mimo_staged_kv_record(&stem), Some(("full", tag)), "{stem}");
                 }

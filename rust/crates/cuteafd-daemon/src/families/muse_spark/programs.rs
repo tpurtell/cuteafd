@@ -82,7 +82,7 @@ pub(crate) fn required_with_format(ranks: usize, format: cuteafd_core::GqaRowKvL
 
 /// The layer programs a rank binds by stem. A BMS full format binds its writer and readers
 /// under the BMS suffix, the writer with [`crate::shared::bms_kernels::writer_pointers`]; its
-/// seal program binds apart ([`bms_seal_name`], `bms_kernels::bind_seal`).
+/// seal programs bind apart ([`bms_seal_names`], `bms_kernels::bind_seals`).
 pub(crate) fn required_with_formats(ranks: usize, full: GqaRowServingLayout,
     sliding: GqaRowServingLayout) -> Result<Vec<Required>> {
     ensure!(!matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) && sliding.bms_layout().is_none(),
@@ -97,20 +97,21 @@ pub(crate) fn required_with_formats(ranks: usize, full: GqaRowServingLayout,
         })).collect())
 }
 
-/// The seal program a BMS full format launches on a rank of `ranks` (`None` otherwise).
-pub(crate) fn bms_seal_name(ranks: usize, full: GqaRowServingLayout) -> Result<Option<String>> {
+/// The staging and launch-row seal programs a BMS full format launches on a rank of `ranks`
+/// (`None` otherwise).
+pub(crate) fn bms_seal_names(ranks: usize, full: GqaRowServingLayout) -> Result<Option<[String; 2]>> {
     let head = prefix(ranks)?;
-    Ok(full.bms_layout().map(|bms| crate::shared::bms_kernels::seal_name(head, bms.program_suffix())))
+    Ok(full.bms_layout().map(|bms| crate::shared::bms_kernels::seal_names(head, bms.program_suffix())))
 }
 
 /// Every BMS program a rank of `ranks` needs for `full` (none for a non-BMS format): the full
-/// layers' writer and readers under the BMS suffix, then the seal. The launch refuses unless the
+/// layers' writer and readers under the BMS suffix, then both seals. The launch refuses unless the
 /// manifest exports all of them (`bms_kernels::require_exported`).
 pub(crate) fn bms_programs(ranks: usize, full: GqaRowServingLayout) -> Result<Vec<String>> {
-    let Some(seal) = bms_seal_name(ranks, full)? else { return Ok(Vec::new()) };
+    let Some(seals) = bms_seal_names(ranks, full)? else { return Ok(Vec::new()) };
     let head = prefix(ranks)?;
     Ok(std::iter::once(FULL_WRITER).chain(FULL_READERS).map(|stem| format!("{head}_{stem}{}", full.program_suffix()))
-        .chain([seal]).collect())
+        .chain(seals).collect())
 }
 
 /// Exact lookup, using the same catalogue and KV suffix as startup binding.
@@ -286,8 +287,9 @@ mod tests {
             for (bms, k1, suffix) in [(I4m, I4, "_kv_i4m"), (I8I4m, I8I4, "_kv_i8_i4m")] {
                 assert_eq!(bms_programs(ranks, bms).unwrap(), [format!("{head}_qk_norm_nope_full{suffix}"),
                     format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
-                    format!("{head}_bms_seal{suffix}")]);
-                assert_eq!(bms_seal_name(ranks, bms).unwrap(), Some(format!("{head}_bms_seal{suffix}")));
+                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_rows{suffix}")]);
+                assert_eq!(bms_seal_names(ranks, bms).unwrap(),
+                    Some([format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_rows{suffix}")]));
                 let (bms_set, k1_set) = (required_with_formats(ranks, bms, I8).unwrap(), required_with_formats(ranks, k1, I8).unwrap());
                 assert_eq!(bms_set.len(), k1_set.len());
                 for ((name, pointers), (k1_name, k1_pointers)) in bms_set.iter().zip(&k1_set) {
@@ -317,7 +319,7 @@ mod tests {
         for ranks in [1, 2] {
             for full in [Bf16, Fp8, I8, I8I4, I4] {
                 for sliding in [Bf16, Fp8, I8] {
-                    assert!(bms_programs(ranks, full).unwrap().is_empty() && bms_seal_name(ranks, full).unwrap().is_none());
+                    assert!(bms_programs(ranks, full).unwrap().is_empty() && bms_seal_names(ranks, full).unwrap().is_none());
                     let catalogue = POINTWISE.iter().chain(PER_HEADS).map(|(_, pointers)| *pointers);
                     for ((name, pointers), expected) in required_with_formats(ranks, full, sliding).unwrap().into_iter().zip(catalogue) {
                         assert!(matches!(pointers, Cow::Borrowed(_)), "{name}");
