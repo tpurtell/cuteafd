@@ -176,19 +176,29 @@ impl GqaBmsHeader {
     }
 }
 
-/// The RFC C1 (R3) mean of one channel over one 16-token block: each value is sanitized like
-/// K1 and scaled by an exact `2^-4` *first*, then the 16 scaled values are summed in FP32
-/// (`add.rn`, no FMA, no reassociation) by the balanced pairwise tree in index order,
-/// `(((y0+y1)+(y2+y3))+((y4+y5)+(y6+y7))) + (((y8+y9)+(y10+y11))+((y12+y13)+(y14+y15)))`.
-/// Scaling first keeps every partial sum within `2^126` (16 x `2^126` would overflow), so
-/// `|mean| <= 2^126`. A scaled value is subnormal when `|x| < 2^-122` and loses low bits that
-/// sum-then-scale would keep: this tree is the definition, and kernels match it exactly.
+/// The RFC C1 (R3) mean of one channel over one 16-token block of BF16 rows: each value is
+/// rounded to BF16 (RNE, as the Torch oracle's `.to(bfloat16)`; a no-op on BF16 rows),
+/// sanitized like K1 and scaled by an exact `2^-4` *first*, then the 16 scaled values are summed
+/// in FP32 (`add.rn`, no FMA, no reassociation, no FTZ) by the balanced pairwise tree in index
+/// order, `(((y0+y1)+(y2+y3))+((y4+y5)+(y6+y7))) + (((y8+y9)+(y10+y11))+((y12+y13)+(y14+y15)))`,
+/// and the sum is sanitized once more (as the oracle and kernels do). Scaling first keeps every
+/// partial sum within `2^126` (16 x `2^126` would overflow), so `|mean| <= 2^126`. On BF16 rows
+/// every `y` is exact (8 significant bits, so even a subnormal `y` is a multiple of `2^-137`)
+/// and subnormal sums are exact, so the tree equals sum-then-scale whenever that does not
+/// overflow; the tree is still the definition, and kernels match it exactly.
 pub fn bms_block_mean(x: &[f32; KV_BMS_BLOCK_ROWS]) -> f32 {
-    let y = x.map(|v| SealKvI4::sanitize(v) * 0.0625);
+    let y = x.map(|v| SealKvI4::sanitize(round_bf16(v)) * 0.0625);
     let pair = |t: usize| y[t] + y[t + 1];
     let quad = |t: usize| pair(t) + pair(t + 2);
     let oct = |t: usize| quad(t) + quad(t + 4);
-    oct(0) + oct(8)
+    SealKvI4::sanitize(oct(0) + oct(8))
+}
+
+/// FP32 -> BF16 -> FP32 with round to nearest even; NaN stays NaN.
+fn round_bf16(x: f32) -> f32 {
+    if x.is_nan() { return x; }
+    let bits = x.to_bits();
+    f32::from_bits(bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000)
 }
 
 /// `cvt.rp.f16.f32` (round toward `+inf`) of a finite `x` in `[2^-24, 65504]`.
