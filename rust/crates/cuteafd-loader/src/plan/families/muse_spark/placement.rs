@@ -77,7 +77,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         }
     };
     // GPU marks follow the shared prefix rule: host-tier retention keeps only staging slots.
-    let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(cfg, gpus, opts.muse_kv.sliding);
+    let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(cfg, gpus, opts.muse_kv);
     let mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots,
         opts.mimo_prefix_entries, mark_bytes,
         opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));

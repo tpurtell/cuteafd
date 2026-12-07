@@ -27,18 +27,26 @@ pub struct StepTables {
     pub stride: usize,
     /// Prefill slot banks (the decode bank follows them).
     pub waves: usize,
+    /// BMS full pages: every bank ends with each row's open-page staging slot.
+    pub bms_staging: bool,
 }
 
 /// The planes of one bank, in order.
 pub const STEP_PLANES: [&str; 6] = ["positions", "ring_slots", "seq_first", "page_slots", "step_slots", "page_table"];
+
+/// The `i32` per-row open-page staging slot plane a BMS bank appends (`-1`: not staged).
+pub const BMS_STAGING_PLANE: &str = "bms_staging_slots";
 
 impl StepTables {
     pub fn new(rows: usize, decode_rows: usize, context: u64, waves: usize) -> Result<Self> {
         ensure!((1..=rows).contains(&decode_rows) && context > 0 && (1..=4).contains(&waves),
             "Muse step table geometry");
         let stride = usize::try_from(context.div_ceil(super::cache::PAGE_ROWS))?;
-        Ok(Self { rows, decode_rows, stride, waves })
+        Ok(Self { rows, decode_rows, stride, waves, bms_staging: false })
     }
+
+    /// These tables with the BMS staging-slot plane in every bank.
+    pub fn with_bms_staging(self) -> Self { Self { bms_staging: true, ..self } }
     pub fn banks(&self) -> usize { self.waves + 1 }
     /// The decode/verify bank's index.
     pub fn decode_bank(&self) -> usize { self.waves }
@@ -47,8 +55,9 @@ impl StepTables {
         let table_rows = if bank == self.decode_bank() { self.decode_rows } else { 1 };
         let extents = [self.rows * 8, self.rows * 8, self.rows * 4, self.rows * 8, self.rows * 8,
             table_rows * self.stride * 4];
+        let staging = self.bms_staging.then_some((BMS_STAGING_PLANE, self.rows * 4));
         let mut at = 0;
-        STEP_PLANES.iter().zip(extents).map(|(&name, bytes)| {
+        STEP_PLANES.iter().copied().zip(extents).chain(staging).map(|(name, bytes)| {
             let plane = (name, at, bytes);
             at += bytes.next_multiple_of(ALIGN);
             plane
