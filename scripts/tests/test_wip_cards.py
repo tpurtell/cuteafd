@@ -6141,3 +6141,22 @@ def test_summary_reports_contaminated_windows_k_repeats_and_backward_compat(entr
     cards.write_summary(legacy_out, [legacy_row], {'legacy': {}})
     assert 'window_health_summary' not in json.loads((legacy_out / 'summary.json').read_text())
     assert 'Timed Sweep Window Health' not in (legacy_out / 'summary.md').read_text()
+
+
+def test_inline_check_failure_shows_stderr_not_script():
+    error = subprocess.CalledProcessError(1, ['python3', '-c', 'SCRIPT BODY'], stderr='Traceback\nAssertionError: META seal mismatch\n')
+    message = str(cards.inline_check_error(error, 'raptor', 'owner marker'))
+    assert 'META seal mismatch' in message and 'SCRIPT BODY' not in message
+
+
+def test_claim_root_foreign_owner_names_task_and_remedy(tmp_path, monkeypatch):
+    root = cards.cuteafd_paths.builds_root(cards.REPO) / 'wip-fo-test'
+    script = cards.owner_marker_script(str(root), 'mine', 'fo-test', 's', 'a' * 40, local=True)
+    error = subprocess.CalledProcessError(1, ['python3', '-c', script], stderr="AssertionError: foreign WIP owner task='other-task'\n")
+    monkeypatch.setattr(cards, 'run', lambda *a, **k: (_ for _ in ()).throw(error))
+    arm = {'build_role': 'coordinator', 'instance': 'fo-test', 'slot': 's', 'seed_explicit': False}
+    with pytest.raises(ValueError) as caught:
+        cards.claim_root(str(root), 'mine', arm, 'a' * 40, [])
+    text = str(caught.value)
+    assert 'fo-test' in text and "'other-task'" in text and 'use a fresh instance name' in text and 'SCRIPT' not in text
+    assert 'foreign WIP owner task=' in script

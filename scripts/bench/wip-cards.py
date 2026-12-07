@@ -4309,7 +4309,7 @@ m=p/'.wip-card-owner.json'
 owner=OWNER
 got=marker(p)
 if got is not None:
-    assert got==owner, 'foreign WIP owner'
+    assert got==owner, 'foreign WIP owner task='+str(got.get('task') if isinstance(got,dict) else got)
 elif legacy!=p and marker(legacy) is not None:
     assert marker(legacy)==owner, 'foreign WIP owner (pre-PeerSwarm marker)'
     assert not any(p.iterdir()) or sealed_payload(p,INSTANCE), 'a pre-PeerSwarm marker vouches only for slots sealed for this instance'
@@ -4333,6 +4333,19 @@ m.write_text(json.dumps(owner))
 """.replace('ROOT_HERE', here).replace('ROOT_BASE', base).replace('ROOT_LEGACY', legacy_root).replace('OWNER', repr(dict(task=task, instance=instance))).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
 
 
+def inline_check_error(error, host, what, instance=None):
+    """A failed inline python check as a short error: the child's last stderr
+    lines, never the whole script. A foreign owner marker names the instance, the
+    owning task and the remedy."""
+    stderr = (error.stderr or '').strip()
+    foreign = re.search(r'foreign WIP owner[^\n]*?task=(\S+)', stderr)
+    if foreign:
+        return ValueError(f'{host}: WIP root wip-{instance} is owned by task {foreign.group(1)}; use a fresh instance name '
+                          '(--instance or the kit\'s instance setting); do not edit or remove another task\'s marker')
+    tail = ' | '.join(stderr.splitlines()[-3:]) or f'exit status {error.returncode}'
+    return ValueError(f'{host}: {what} check failed: {tail}')
+
+
 def claim_root(root, task, arm, revision, seed_candidates, dry=False):
     """Write this task's owner marker before any build work touches the root: on
     raptor and, for a both-role build, every host the slot is staged to plus any
@@ -4353,7 +4366,7 @@ def claim_root(root, task, arm, revision, seed_candidates, dry=False):
         except subprocess.CalledProcessError as error:
             # An unreachable automatic seed is skipped by wip.sh too; anything else stops.
             if arm['seed_explicit'] or host not in seed_hosts or error.returncode != 255:
-                raise
+                raise inline_check_error(error, host, 'owner marker', arm['instance']) from None
             print(f'# build seed {host} unreachable; wip.sh will not choose it')
 
 
