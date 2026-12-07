@@ -6,11 +6,13 @@ use crate::shared::decode_graph::{
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
 
-/// MiMo V2.6 Pro has not cleared the #300 bucket qualification (bitwise
-/// `on == off`, lossless C1/C5, ABBA): unset and `auto` keep exact-row graphs.
-pub(crate) const QUALIFIED: bool = false;
+/// MiMo V2.6 Pro bucketed decode graphs have cleared the #300 qualification
+/// (bitwise `on == off` 10/10 with drafts on and off, lossless C1/C5, and the
+/// paired-median ABBA card bar), so `auto` binds the twins when the build
+/// exports them on a graphed launch ([`live_requested`]).
+pub(crate) const QUALIFIED: bool = true;
 
-/// The mode MiMo resolves: `auto` on an unqualified family stays exact-row and
+/// The mode MiMo resolves: `auto` on an unqualified build stays exact-row and
 /// probes nothing.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBuckets {
     match requested {
@@ -19,12 +21,26 @@ pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBucket
     }
 }
 
-/// Whether this launch preloads and binds the MiMo `*_live` twins. Only an
-/// effective `on`: it either resolves bucketed graphs or fails startup closed
-/// ([`MimoEngine::resolve_buckets`]), so `off` and unqualified `auto` never load
-/// a twin module and keep dev's exact-row module set.
-pub(crate) fn live_requested(requested: DecodeGraphBuckets) -> bool {
-    effective_mode(requested) == DecodeGraphBuckets::On
+/// Whether this launch preloads and binds the MiMo `*_live` twins, decided
+/// before any module loads because the preload, the admission charge and the
+/// graph sites all follow it: an effective `on`, or a qualified `auto` on an
+/// `eligible` launch (the build exports this geometry's twins and decode graphs
+/// replay every layer, [`super::super::EngineArgs::binds_live_twins`]). A bound
+/// launch resolves bucketed graphs or fails startup closed
+/// ([`MimoEngine::resolve_buckets`]); `off` and an unbound `auto` never load a
+/// twin module and keep dev's exact-row module set and launches.
+pub(crate) fn live_requested(requested: DecodeGraphBuckets, eligible: bool) -> bool {
+    match effective_mode(requested) {
+        DecodeGraphBuckets::On => true,
+        DecodeGraphBuckets::Auto => eligible,
+        DecodeGraphBuckets::Off => false,
+    }
+}
+
+/// Whether the program set exports the `*_live` twins of `family` (the V2.6 Pro
+/// geometry only): the `mimo` live-rows namespace exports all of them or none.
+pub(crate) fn twins_exported<'a>(family: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
+    family == "mimop" && names.any(|name| name == "mimop_norm_live")
 }
 
 /// The pure bucket decision: unqualified `auto` and `off` stay exact-row without
@@ -82,10 +98,10 @@ impl MimoEngine<'_> {
     /// Records the requested bucket mode before the head split attaches and the
     /// graph cache registers its sites: the peer's twin preload and the
     /// rank-local (non-spanning) bucketed site follow it. Exact-row unless
-    /// [`live_requested`].
-    pub(crate) fn request_buckets(&mut self, mode: DecodeGraphBuckets) {
+    /// startup bound the twins (`bind`, [`live_requested`]).
+    pub(crate) fn request_buckets(&mut self, mode: DecodeGraphBuckets, bind: bool) {
         self.bucket_mode = effective_mode(mode);
-        self.bucketed = live_requested(mode);
+        self.bucketed = bind;
     }
 
     /// Resolves the requested mode through the shared resolver once experts,
@@ -99,7 +115,15 @@ impl MimoEngine<'_> {
             tracing::info!(family = self.family, mode = ?self.bucket_mode, "MiMo decode graph buckets requested");
         }
         let graphs = DecodeGraphState::effective(self.decode_graphs, policies.iter().copied());
-        let active = resolve(self.bucket_mode, graphs, || self.bucket_requirements())?;
+        // A bound launch resolves as `on`: its preload and graph sites are bucketed,
+        // so it cannot fall back to exact-row graphs and fails closed instead. An
+        // unbound launch resolves as `off` and keeps dev's exact-row graphs.
+        let mode = if self.bucketed { DecodeGraphBuckets::On } else { DecodeGraphBuckets::Off };
+        let auto = self.bucket_mode == DecodeGraphBuckets::Auto;
+        let active = resolve(mode, graphs, || self.bucket_requirements()).map_err(|error| if auto {
+            error.context("DECODE_GRAPH_BUCKETS=auto bound the MiMo *_live twins this build exports; \
+                set DECODE_GRAPH_BUCKETS=off to run exact-row graphs")
+        } else { error })?;
         ensure!(active == self.bucketed,
             "MiMo decode graph buckets resolved {active} after startup bound {}", self.bucketed);
         Ok(())
@@ -326,18 +350,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_and_off_stay_exact_without_probing_and_on_fails_closed() -> Result<()> {
+    fn auto_binds_eligible_launches_off_stays_exact_and_on_fails_closed() -> Result<()> {
         use cuteafd_loader::placement::graph_reserve::disabled;
-        assert!(!QUALIFIED);
-        let unprobed = || -> LiveDecodeRequirements { panic!("exact-row modes never probe live programs") };
-        for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
-            assert_eq!(effective_mode(mode), DecodeGraphBuckets::Off);
-            assert!(!live_requested(mode));
-            for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
-                assert!(!resolve(mode, graphs, unprobed)?);
-            }
+        assert!(QUALIFIED);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off), DecodeGraphBuckets::Off);
+        // `on` always binds the twins, qualified `auto` only on an eligible launch, `off` never.
+        for eligible in [false, true] {
+            assert!(live_requested(DecodeGraphBuckets::On, eligible));
+            assert_eq!(live_requested(DecodeGraphBuckets::Auto, eligible), eligible);
+            assert!(!live_requested(DecodeGraphBuckets::Off, eligible));
         }
-        assert!(live_requested(DecodeGraphBuckets::On));
+        // Only the V2.6 Pro geometry exports twins; a build without the namespace has none.
+        assert!(twins_exported("mimop", ["mimop_norm", "mimop_norm_live"].into_iter()));
+        assert!(!twins_exported("mimop", ["mimop_norm", "mimop2_norm"].into_iter()));
+        assert!(!twins_exported("mimof", ["mimof_norm", "mimop_norm_live"].into_iter()));
+        // Unbound launches resolve as `off`: exact-row, nothing probed.
+        let unprobed = || -> LiveDecodeRequirements { panic!("exact-row modes never probe live programs") };
+        for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
+            assert!(!resolve(DecodeGraphBuckets::Off, graphs, unprobed)?);
+        }
         let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
         assert!(resolve(DecodeGraphBuckets::On, true, ready)?);
         let error = resolve(DecodeGraphBuckets::On, false, ready).unwrap_err().to_string();
