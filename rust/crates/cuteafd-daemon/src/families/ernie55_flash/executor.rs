@@ -386,6 +386,19 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         self.section.upload_slots(&step.mla_slots)
     }
 
+    /// A section ended by the work dev captures with it (resident expert
+    /// dispatch and local landing, or the TP1 head): one bucket graph without
+    /// live buckets; with them, the live frontend then `tail` at actual rows.
+    unsafe fn run_section_then(
+        &self, key: super::graphs::Key, actual_rows: usize,
+        section: impl FnMut(usize) -> Result<()>, tail: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            self.graphs.run_then(key, actual_rows,
+                |section| self.run_target_section(key, actual_rows, section), section, tail)
+        }
+    }
+
     unsafe fn finish_tail_tp1(
         &self,
         prev_ffn: Option<(usize, bool)>,
@@ -393,22 +406,21 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         bucket_rows: usize,
         actual_rows: usize,
     ) -> Result<()> {
-        ensure!((1..=bucket_rows).contains(&actual_rows), "ERNIE TP1 tail live extent");
         let key = super::graphs::Key::new(0, bucket_rows, super::graphs::Section::Tail, prev_ffn.is_some());
         let ffn = self.rank_view(0, true)?;
+        let b = |name| self.head_unit.buffer(name);
+        let stream = &self.stream;
         unsafe {
-            self.run_target_section(key, actual_rows, |section_rows| {
+            self.run_section_then(key, actual_rows, |rows| {
                 if let Some((prev, dense)) = prev_ffn {
-                    ffn.finish_deferred_ffn(prev, dense, section_rows)?;
+                    ffn.finish_deferred_ffn(prev, dense, rows)?;
                 }
-                self.prepare_head_rows(residual, section_rows)
-            })?;
-            // Like TP2's eager head_pair, project only the contiguous live
-            // features. Never capture a live-row scalar in a bucket graph.
-            let b = |name| self.head_unit.buffer(name);
-            let stream = &self.stream;
-            self.forward.head_project(&self.head, actual_rows, b("features")?, b("logits")?, stream)?;
-            self.forward.head_finish(actual_rows, b("logits")?, b("transformed")?, stream)
+                self.prepare_head_rows(residual, rows)
+            }, |rows| {
+                // Live: like TP2's eager head_pair, only the contiguous live features.
+                self.forward.head_project(&self.head, rows, b("features")?, b("logits")?, stream)?;
+                self.forward.head_finish(rows, b("logits")?, b("transformed")?, stream)
+            })
         }
     }
 
@@ -795,19 +807,19 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         attn.mla_pre(layer, owned_layer, section_rows)
                     })?;
                     attn.mla_select(owned_layer, self.eager_rows(actual_rows, bucket_rows), step.mla_width, step.table_stride)?;
-                    self.run_target_section(Key::new(layer, bucket_rows, Section::MlaPostLocal, false), actual_rows, |section_rows| {
-                        attn.mla_post(layer, owned_layer, section_rows, attn.b("delta")?)?;
-                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                    self.run_section_then(Key::new(layer, bucket_rows, Section::MlaPostLocal, false), actual_rows, |rows| {
+                        attn.mla_post(layer, owned_layer, rows, attn.b("delta")?)?;
+                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                         if dense {
-                            ffn.dense_ffn_after_pre(layer, section_rows)
+                            ffn.dense_ffn_after_pre(layer, rows)
                         } else {
-                            ffn.route_after_pre_bucket(layer, section_rows).map(|_| ())
+                            ffn.route_after_pre(layer, rows).map(|_| ())
                         }
+                    }, |rows| {
+                        if dense { return Ok(()); }
+                        super::experts::enqueue_resident(experts, layer, rows, ffn.route_views()?, &self.stream)?;
+                        ffn.land_local(layer, rows)
                     })?;
-                    if !dense {
-                        super::experts::enqueue_resident(experts, layer, actual_rows, ffn.route_views()?, &self.stream)?;
-                        ffn.land_local(layer, actual_rows)?;
-                    }
                 }
             } else {
                 let hca_index = hca_ordinal;
@@ -819,20 +831,20 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         attn.hca_pre_commit(layer, hca_index, compress, section_rows, step.table_stride)
                     })?;
                     attn.hca_commit(layer, hca_index, compress, step.actual_rows, &input.batch.swa_commit)?;
-                    self.run_target_section(Key::new(layer, bucket_rows, Section::HcaPostLocal, false), actual_rows, |section_rows| {
-                        attn.hca_vha_partial_local(layer, section_rows)?;
-                        attn.hca_finish_local(layer, section_rows, attn.b("vha_partial")?, attn.b("delta")?)?;
-                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                    self.run_section_then(Key::new(layer, bucket_rows, Section::HcaPostLocal, false), actual_rows, |rows| {
+                        attn.hca_vha_partial_local(layer, rows)?;
+                        attn.hca_finish_local(layer, rows, attn.b("vha_partial")?, attn.b("delta")?)?;
+                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                         if dense {
-                            ffn.dense_ffn_after_pre(layer, section_rows)
+                            ffn.dense_ffn_after_pre(layer, rows)
                         } else {
-                            ffn.route_after_pre_bucket(layer, section_rows).map(|_| ())
+                            ffn.route_after_pre(layer, rows).map(|_| ())
                         }
+                    }, |rows| {
+                        if dense { return Ok(()); }
+                        super::experts::enqueue_resident(experts, layer, rows, ffn.route_views()?, &self.stream)?;
+                        ffn.land_local(layer, rows)
                     })?;
-                    if !dense {
-                        super::experts::enqueue_resident(experts, layer, actual_rows, ffn.route_views()?, &self.stream)?;
-                        ffn.land_local(layer, actual_rows)?;
-                    }
                 }
             }
             if dense {
@@ -1458,8 +1470,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         );
         let bucket_rows = self.ranks[0].graphs.bucket_rows(actual_rows);
         ensure!(
-            bucket_rows == self.ranks[1].graphs.bucket_rows(actual_rows),
-            "ERNIE pair bucket mismatch"
+            bucket_rows == self.ranks[1].graphs.bucket_rows(actual_rows)
+                && self.ranks[0].graphs.live_active() == self.ranks[1].graphs.live_active(),
+            "ERNIE pair bucket or live-row mode mismatch"
         );
         let step = PreparedStep::new(
             input,
@@ -1561,16 +1574,16 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         let ffn = ranks[r].rank_view(unit_slot, true)?;
                         let delta = if r == owner { local_delta } else { remote_delta };
                         unsafe {
-                            ranks[r].run_target_section(
+                            ranks[r].run_section_then(
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
-                                actual_rows, |section_rows| {
-                                    attn.post_pre(layer, true, section_rows, delta)?;
-                                    ffn.route_after_pre_bucket(layer, section_rows).map(|_| ())
+                                actual_rows, |rows| {
+                                    attn.post_pre(layer, true, rows, delta)?;
+                                    ffn.route_after_pre(layer, rows).map(|_| ())
                                 },
-                            )?;
-                            super::experts::enqueue_resident_half(
-                                &mut experts[r], r, layer, actual_rows, ffn.route_views()?,
-                                &ranks[r].stream, &mut abort,
+                                |rows| super::experts::enqueue_resident_half(
+                                    &mut experts[r], r, layer, rows, ffn.route_views()?,
+                                    &ranks[r].stream, &mut abort,
+                                ),
                             )?;
                         }
                     }
@@ -1595,8 +1608,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[0], actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 4096, partial, sum)?;
-                    self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1], actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 2048, lat_partial, lat_sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 2048, lat_partial, lat_sum)?;
                 }
                 prev_ffn = Some((layer, false));
             } else {
@@ -1653,7 +1666,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("vha_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[0], actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 16 * 512, vha_partial, vha_sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 16 * 512, vha_partial, vha_sum)?;
                 }
                 for r in 0..2 {
                     let attn = self.ranks[r].rank_view(unit_slot, false)?;
@@ -1673,7 +1686,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("sum")?,
                 ];
                 unsafe {
-                    self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[1], actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
                 }
                 // The FFN section: every attention read above is queued; its first
                 // push follows the captured egress/post/route launch below.
@@ -1688,24 +1701,25 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         let attn = ranks[r].rank_view(unit_slot, false)?;
                         let ffn = ranks[r].rank_view(unit_slot, true)?;
                         unsafe {
-                            ranks[r].run_target_section(
+                            ranks[r].run_section_then(
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
-                                actual_rows, |section_rows| {
-                                    attn.tp2_o_proj_egress(layer, section_rows)?;
-                                    attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                                actual_rows, |rows| {
+                                    attn.tp2_o_proj_egress(layer, rows)?;
+                                    attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                                     if dense {
-                                        ffn.dense_ffn_after_pre(layer, section_rows)
+                                        ffn.dense_ffn_after_pre(layer, rows)
                                     } else {
-                                        ffn.route_after_pre_bucket(layer, section_rows).map(|_| ())
+                                        ffn.route_after_pre(layer, rows).map(|_| ())
                                     }
                                 },
+                                |rows| {
+                                    if dense { return Ok(()); }
+                                    super::experts::enqueue_resident_half(
+                                        &mut experts[r], r, layer, rows, ffn.route_views()?,
+                                        &ranks[r].stream, &mut abort,
+                                    )
+                                },
                             )?;
-                            if !dense {
-                                super::experts::enqueue_resident_half(
-                                    &mut experts[r], r, layer, actual_rows, ffn.route_views()?,
-                                    &ranks[r].stream, &mut abort,
-                                )?;
-                            }
                         }
                     }
                 }
@@ -1719,7 +1733,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 ];
                 unsafe {
                     let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };
-                    self.meet.sum_live(&self.exchange, shared, actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, shared, self.ranks[0].eager_rows(actual_rows, bucket_rows) * 4096, partial, sum)?;
                     if !dense {
                         let lat_partial = [
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
@@ -1729,7 +1743,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
                             self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                         ];
-                        self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1], actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows), 2048, lat_partial, lat_sum)?;
+                        self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], self.ranks[0].eager_rows(actual_rows, bucket_rows) * 2048, lat_partial, lat_sum)?;
                     }
                 }
                 prev_ffn = Some((layer, dense));
@@ -2341,6 +2355,47 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Unset, `auto` and `off` keep the pre-live launches: in each graphed
+    /// decode body every resident dispatch, local landing and TP1 head is
+    /// the tail of a `run_section_then`, which captures it with its section
+    /// unless live buckets are active (the fake-DSO trace in graphs.rs).
+    #[test]
+    fn graphed_decode_tails_only_run_through_run_section_then() {
+        fn method<'s>(source: &'s str, signature: &str) -> &'s str {
+            source.split_once(signature).unwrap().1.split("\n    }\n").next().unwrap()
+        }
+        fn calls<'s>(body: &'s str, call: &str) -> Vec<&'s str> {
+            body.match_indices(call).map(|(at, needle)| {
+                let open = at + needle.len() - 1;
+                let mut depth = 0usize;
+                let close = body[open..].char_indices().find_map(|(i, c)| {
+                    match c { '(' => depth += 1, ')' => { depth -= 1; if depth == 0 { return Some(open + i); } } _ => {} }
+                    None
+                }).expect("balanced call");
+                &body[at..=close]
+            }).collect()
+        }
+        let executor = include_str!("executor.rs").split("\n#[cfg(test)]").next().unwrap();
+        let spark = include_str!("executor/spark.rs").split("\n#[cfg(test)]").next().unwrap();
+        for (body, tails, sections) in [
+            (method(executor, "unsafe fn execute_local_unit_graphed("), &["enqueue_resident(", "land_local("][..], 2),
+            (method(executor, "unsafe fn execute_resident_graphed("), &["enqueue_resident_half("][..], 2),
+            (method(spark, "unsafe fn unit_graphed("), &["finish_local_routed("][..], 3),
+            (method(executor, "unsafe fn finish_tail_tp1("), &["head_project(", "head_finish("][..], 1),
+        ] {
+            let wrapped = calls(body, "run_section_then(");
+            assert_eq!(wrapped.len(), sections);
+            for tail in tails {
+                let inside: usize = wrapped.iter().map(|call| call.matches(tail).count()).sum();
+                assert!(inside == sections && body.matches(tail).count() == inside, "{tail} outside run_section_then");
+            }
+        }
+        // Rank meets keep dev's bucket extent off; live meets carry actual rows.
+        let pair = method(executor, "unsafe fn execute_resident_graphed(");
+        assert_eq!(pair.matches("self.meet.sum(&self.exchange, ").count(), 6);
+        assert_eq!(pair.matches("self.ranks[0].eager_rows(actual_rows, bucket_rows) * ").count(), 6);
     }
 
     #[test]

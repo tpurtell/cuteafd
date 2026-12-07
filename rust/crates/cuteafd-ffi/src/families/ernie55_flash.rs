@@ -10,8 +10,6 @@ type Situ =
 type Latent =
     unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void, i32, *mut c_void) -> i32;
 
-type MaskRoutes = unsafe extern "C" fn(*const i32, *mut i32, *mut f32, i32, *mut c_void) -> i32;
-
 type MoePost = unsafe extern "C" fn(
     *const c_void, *const c_void, *const c_void, *const c_void, *const c_void,
     *mut c_void, i32, *mut c_void,
@@ -22,18 +20,16 @@ pub struct ErnieTargetOps<'a> {
     situ: Situ,
     latent: Latent,
     moe_post: MoePost,
-    mask_routes: MaskRoutes,
 }
 impl NativeLibrary {
     pub fn ernie_target_ops(&self) -> Result<ErnieTargetOps<'_>> {
-        // SAFETY: the symbols have the target_ops.cu signatures.
+        // SAFETY: the three symbols have the target_ops.cu signatures.
         unsafe {
             Ok(ErnieTargetOps {
                 _library: self,
                 situ: *self.lib.get(b"cuteafd_ernie55_target_situ")?,
                 latent: *self.lib.get(b"cuteafd_ernie55_target_latent_norm")?,
                 moe_post: *self.lib.get(b"cuteafd_ernie55_target_moe_post")?,
-                mask_routes: *self.lib.get(b"cuteafd_ernie55_mask_inactive_routes")?,
             })
         }
     }
@@ -70,35 +66,7 @@ fn check_moe_post(rows: usize, routed: Buffer, shared: Buffer, residual: Buffer,
         (residual, 4 * column_bytes), (post, rows * 4 * 4), (comb, rows * 16 * 4)])
 }
 
-fn check_mask_routes(rows: usize, slots: Buffer, ids: Buffer, weights: Buffer) -> Result<()> {
-    ensure!((1..=4096).contains(&rows), "ERNIE masked route rows");
-    let row_bytes = rows * 4;
-    let route_bytes = row_bytes * 10;
-    ensure!(ids.device_id >= 0 && [slots, ids, weights].iter()
-        .all(|b| b.flags == 0 && (b.ptr as usize).is_multiple_of(4)),
-        "ERNIE masked route device or alignment");
-    check(rows, ids, route_bytes, &[(slots, row_bytes), (weights, route_bytes)])?;
-    check(rows, weights, route_bytes, &[(slots, row_bytes), (ids, route_bytes)])
-}
-
 impl ErnieTargetOps<'_> {
-    /// Mask only rows with negative ordinary HCA write slots. The slot
-    /// plane is updated outside graph capture; IDs and weights retain their
-    /// bucket shape on every replay.
-    /// # Safety
-    /// The retained slot metadata and complete router outputs belong to
-    /// this stream; no concurrent reader may consume the routes until done.
-    pub unsafe fn mask_inactive_routes(
-        &self, slots: Buffer, ids: Buffer, weights: Buffer, rows: usize, stream: *mut c_void,
-    ) -> Result<()> {
-        check_mask_routes(rows, slots, ids, weights)?;
-        // SAFETY: validated disjoint extents; caller orders the router and dispatch.
-        let status = unsafe { (self.mask_routes)(slots.ptr.cast(), ids.ptr.cast(), weights.ptr.cast(),
-            rows as i32, stream) };
-        ensure!(status == 0, "ERNIE inactive-route mask launch: CUDA status {status}");
-        Ok(())
-    }
-
     /// # Safety
     /// The retained BF16 buffers and stream are on one device.
     pub unsafe fn situ(
@@ -179,23 +147,6 @@ impl ErnieTargetOps<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inactive_route_mask_validates_complete_disjoint_same_device_planes() {
-        let mut storage = vec![0u32; 4 * 21];
-        let base = storage.as_mut_ptr();
-        let b = |offset, bytes| Buffer {
-            ptr: base.wrapping_add(offset).cast(), bytes, device_id: 0, flags: 0,
-        };
-        let (slots, ids, weights) = (b(0, 16), b(4, 160), b(44, 160));
-        assert!(check_mask_routes(4, slots, ids, weights).is_ok());
-        assert!(check_mask_routes(5, slots, ids, weights).is_err());
-        assert!(check_mask_routes(0, slots, ids, weights).is_err());
-        assert!(check_mask_routes(4, slots, ids, b(43, 160)).is_err());
-        assert!(check_mask_routes(4, slots, ids, Buffer { device_id: 1, ..weights }).is_err());
-        assert!(check_mask_routes(4, slots, ids, Buffer { bytes: 156, ..weights }).is_err());
-        assert!(check_mask_routes(4, b(3, 16), ids, weights).is_err());
-    }
 
     #[test]
     fn moe_post_requires_complete_disjoint_rank_local_views() {

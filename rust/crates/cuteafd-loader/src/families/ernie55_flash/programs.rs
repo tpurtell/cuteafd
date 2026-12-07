@@ -369,6 +369,18 @@ fn add_draft(manifest: &serde_json::Value, names: &mut BTreeSet<String>,
     Ok(())
 }
 
+/// Present only in builds that export ERNIE's native live twins.
+const LIVE_FAMILY_MARKER: &str = "ernie55f_router_live";
+
+/// Live twins are charged only where live buckets can run: captured graphs
+/// with a nonzero reserve, no context split, and an ERNIE live export.
+fn preloads_live_twins(attention: crate::placement::AttentionPlacement,
+    reserve: &[crate::placement::graph_reserve::Resolved], available: &BTreeSet<&str>) -> bool {
+    attention != crate::placement::AttentionPlacement::Context
+        && reserve.iter().any(|policy| policy.bytes > 0)
+        && available.contains(LIVE_FAMILY_MARKER)
+}
+
 /// Header-only rank selection reused by offline placement and native startup.
 pub struct ActivePrograms {
     pub manifest: std::sync::Arc<serde_json::Value>,
@@ -402,14 +414,16 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;
             add_draft(&manifest, &mut names, world, &plan, request.stage_rows)?;
         }
-        // A role with live exports preloads the selected exact program twins
-        // before the same measured module inventory and allocation-time fit.
-        // Both exact-row and qualification arms on this kit charge them once.
+        // A build with ERNIE live exports preloads the selected exact program
+        // twins before the same measured module inventory and allocation-time
+        // fit, only where live buckets can run: captured graphs with a nonzero
+        // reserve and no context split. Default builds export no ERNIE twins,
+        // so overlapping shared (glmf) twins are never loaded for ERNIE there.
         // On-mode runtime still checks every required variant, not just suffixes.
-        if !request.graph_reserve.is_empty() {
-            let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
-            let available: BTreeSet<&str> = entries.iter()
-                .filter_map(|entry| entry["name"].as_str()).collect();
+        let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
+        let available: BTreeSet<&str> = entries.iter()
+            .filter_map(|entry| entry["name"].as_str()).collect();
+        if preloads_live_twins(request.attention, &request.graph_reserve, &available) {
             for name in &target_names {
                 let live = cuteafd_ffi::live_program_name(name);
                 if !available.contains(live.as_str()) { continue; }
@@ -435,6 +449,23 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_twins_preload_only_with_a_reserve_layer_attention_and_an_ernie_export() {
+        use crate::placement::{AttentionPlacement, graph_reserve::Resolved};
+        let policy = |bytes| Resolved { bytes, source: "test", base_bytes: bytes, base_source: "test",
+            extra_bytes: 0, extra_source: "test", cap_bytes: None, cap_source: "test",
+            effective_extra_bytes: 0, growth_headroom: None };
+        let ernie: BTreeSet<&str> = ["ernie55f_router", LIVE_FAMILY_MARKER, "dense_trellis_k6_live"].into();
+        // A default (glmf-only) build exports overlapping shared twins but no ERNIE twins.
+        let glmf: BTreeSet<&str> = ["ernie55f_router", "dense_trellis_k6_live"].into();
+        let reserved = [policy(256 << 20), policy(0)];
+        assert!(preloads_live_twins(AttentionPlacement::Layers, &reserved, &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, &reserved, &glmf));
+        assert!(!preloads_live_twins(AttentionPlacement::Context, &reserved, &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, &[policy(0), policy(0)], &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, &[], &ernie));
+    }
 
     #[test]
     fn mhc_post_pre_contract_matches_abi_and_belongs_to_target_and_draft_ranks() {
