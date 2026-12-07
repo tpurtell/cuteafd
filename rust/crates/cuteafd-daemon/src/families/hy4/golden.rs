@@ -496,7 +496,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         let policies: Vec<_> = (0..devices.len())
             .map(|rank| graph_reserve::reserve_policy(layout, devices.len(), rank, true))
             .collect::<std::result::Result<_, _>>()?;
-        engine.configure_graphs(&policies)?;
+        engine.configure_graphs(&policies, true)?;
     }
     engine.configure_live_buckets(args.decode_graph_buckets, &programs)?;
 

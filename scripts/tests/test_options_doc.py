@@ -536,6 +536,12 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
         wired = run_bash(f'release_check_decode_graph_buckets deepseek_v41 on "{value}"')
         assert wired.returncode == 0, (value, wired.stderr)
     assert run_bash("release_check_decode_graph_buckets deepseek_v41 off on").returncode == 2
+    # Hy4 and Hy4-flash (#318) are wired the same way: explicit values reach serve.
+    for family in ("hy4", "hy4_flash"):
+        assert run_bash(f"family_supports_decode_graph_buckets {family}").returncode != 0, family
+        assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode == 0, family
+        assert run_bash(f'release_check_decode_graph_buckets {family} on on').returncode == 0, family
+        assert run_bash(f'release_check_decode_graph_buckets {family} off on').returncode == 2, family
     for family in ("mimo_v2", "glm5", "kimi_k3", "qwen4"):
         unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
         assert unqualified.returncode != 0, family

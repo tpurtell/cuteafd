@@ -1151,7 +1151,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 inputs.expert_usage.as_ref(),
                 worker_args.expert_usage_reader.clone(),
             )?;
-            engine.configure_graphs(&graph_policies)?;
+            engine.configure_graphs(&graph_policies, worker_args.decode_graphs)?;
             engine.configure_live_buckets(worker_args.decode_graph_buckets, &programs)?;
 
             let coord_devices = CoordinatorDevices::new(&device_ids)?;

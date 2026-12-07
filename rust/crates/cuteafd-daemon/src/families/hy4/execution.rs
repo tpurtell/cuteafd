@@ -17,7 +17,7 @@
 //!   (256 experts top-8, `I=2048`, `routed_scaling_factor=2.827`, `swiglu_limit=10.0`,
 //!   1 shared expert `I=2048`, NO LatentMoE),
 //! - pages-only exact prefix cache (`MarkStore::None`), rank-local CUDA graphs.
-use crate::families::hy4_common::live::{pad_dsa_tables, LivePrograms};
+use crate::families::hy4_common::live::{missing_twins, pad_dsa_tables, resolve_live_buckets, LivePrograms};
 use crate::shared::decode_graph::{BucketedTailCapturePolicy, DecodeGraphBuckets};
 use cuteafd_ffi::DecodeStepHeader;
 use cuteafd_loader::serving_capacity::decode_graph_buckets::zero_waste_row_bucket;
@@ -1840,6 +1840,34 @@ struct DeferredFfn {
     reduce_routed_tp2: bool,
 }
 
+/// Exact programs a bucketed target section launches; each needs its `*_live` twin.
+fn live_target_programs<'p, 'a>(p: &'p Hy4Programs<'a>) -> Vec<&'p Program<'a>> {
+    vec![
+        &p.post_silu_split_dense,
+        &p.post_silu_split_shared,
+        &p.proj_dense_gate_up,
+        &p.proj_dense_down,
+        &p.proj_shared_gate_up,
+        &p.proj_shared_down,
+        &p.ihc_pre,
+        &p.ihc_post_pre,
+        &p.proj_q_a,
+        &p.proj_kv_a,
+        &p.proj_indexer_wk,
+        &p.proj_q_b_dsa,
+        &p.proj_linear_gate_dsa,
+        &p.proj_o_dsa,
+        &p.mla_q_absorb_dsa,
+        &p.mla_sink_gate_uv_dsa,
+        &p.mla_dsa_decode,
+        &p.mla_rank_norm_pack,
+        &p.proj_indexer_wq_b,
+        &p.proj_indexer_weights,
+        &p.index_post,
+        &p.index_topk_decode,
+    ]
+}
+
 struct ActiveBatch {
     live_bucket: Option<usize>,
     wave_slot: usize,
@@ -1879,6 +1907,9 @@ pub(crate) struct Hy4Engine<'a> {
     context_split: bool,
     admitted_pages: usize,
     graphs_enabled: Cell<bool>,
+    /// Whether [`Self::configure_graphs`] attached capturing graph caches (the
+    /// `--decode-graph-buckets on` admission input).
+    graph_state: crate::shared::decode_graph::DecodeGraphState,
     live_buckets: bool,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
     metadata_uploads: Vec<Vec<MetadataUpload<'a>>>,
@@ -2227,6 +2258,7 @@ impl<'a> Hy4Engine<'a> {
             context_split,
             admitted_pages: index_topk.admitted_pages,
             graphs_enabled: Cell::new(false),
+            graph_state: crate::shared::decode_graph::DecodeGraphState::Off,
             live_buckets: false,
             graph_cycles: RefCell::new(None),
             metadata_uploads,
@@ -2451,6 +2483,7 @@ impl<'a> Hy4Engine<'a> {
     pub(crate) fn configure_graphs(
         &mut self,
         policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        decode_graphs: bool,
     ) -> Result<()> {
         ensure!(policies.len() == self.ranks.len(), "Hy4 graph policy rank count mismatch");
         for (r, &policy) in self.ranks.iter_mut().zip(policies) {
@@ -2471,32 +2504,36 @@ impl<'a> Hy4Engine<'a> {
             *self.graph_cycles.borrow_mut() = None;
         }
         self.graphs_enabled.set(enabled);
+        self.graph_state = crate::shared::decode_graph::DecodeGraphState::effective(decode_graphs, policies.iter().copied());
         Ok(())
     }
 
+    /// Resolves `--decode-graph-buckets` through the shared resolver ([`resolve_live_buckets`]).
+    /// Only `on` loads the `*_live` twins; unset, `auto` and `off` keep dev's exact-row graphs.
     pub(crate) fn configure_live_buckets(&mut self, mode: DecodeGraphBuckets,
         programs: &'a Programs<'a>) -> Result<()> {
-        // Auto stays exact-row until physical model qualification.
-        if mode != DecodeGraphBuckets::On {
-            self.live_buckets = false;
+        let live = resolve_live_buckets("hy4", mode, self.graph_state, self.decode_rows,
+            |buckets| {
+                let mut missing = Vec::new();
+                for r in &self.ranks {
+                    missing.extend(r.weights.native.missing_live_target(buckets));
+                    missing.extend(missing_twins(programs, &live_target_programs(&r.programs)));
+                }
+                missing.sort();
+                missing.dedup();
+                missing
+            },
+            |buckets| self.ranks.iter()
+                .try_for_each(|r| r.weights.native.check_live_thresholds(buckets, self.decode_rows)))?;
+        self.live_buckets = false;
+        if live.is_none() {
             return Ok(());
         }
-        ensure!(self.graphs_active(), "HY4 live buckets require active decode graphs");
-        ensure!(self.decode_rows <= 64, "HY4 MLA decode exports support at most 64 rows");
         BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("HY4 DFly2", None)?;
+        let decode_rows = self.decode_rows;
         for r in &mut self.ranks {
-            r.weights.native.check_live_target(self.decode_rows)?;
-            let p = &r.programs;
-            r.live = r.device.run(|| LivePrograms::load(programs, &[
-                    &p.post_silu_split_dense, &p.post_silu_split_shared,
-                    &p.proj_dense_gate_up, &p.proj_dense_down, &p.proj_shared_gate_up, &p.proj_shared_down,
-                    &p.ihc_pre, &p.ihc_post_pre, &p.proj_q_a,
-                    &p.proj_kv_a, &p.proj_indexer_wk, &p.proj_q_b_dsa,
-                    &p.proj_linear_gate_dsa, &p.proj_o_dsa, &p.mla_q_absorb_dsa,
-                    &p.mla_sink_gate_uv_dsa, &p.mla_dsa_decode, &p.mla_rank_norm_pack,
-                    &p.proj_indexer_wq_b, &p.proj_indexer_weights, &p.index_post,
-                    &p.index_topk_decode,
-                ], self.decode_rows))?;
+            let required = live_target_programs(&r.programs);
+            r.live = r.device.run(|| LivePrograms::load(programs, &required, decode_rows))?;
         }
         self.live_buckets = true;
         Ok(())
@@ -5890,6 +5927,24 @@ mod tests {
         assert!(run.find("self.begin_graph_cycle()?").unwrap() < run.find("run_prefill_units(").unwrap());
         assert!(run.find("run_prefill_units(").unwrap() < run.find("self.graph_completed()").unwrap());
         assert!(run.contains("self.abandon_graph_cycle()"));
+    }
+    #[test]
+    fn off_and_auto_keep_the_exact_row_graphed_sections() {
+        // Only an `on` engine with live buckets leaves the exact graphed path: off and auto
+        // build no live bucket, keep dev's graphed sections (local experts, usage counters
+        // and the TP2 FfnFrontend inside capture) and record usage eagerly only ungraphed.
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(prod.contains("let live_bucket = (graphed && self.live_buckets).then("));
+        assert!(prod.contains("graphed: graphed && live_bucket.is_none(),"));
+        assert_eq!(prod.matches("self.live_buckets = true;").count(), 1);
+        let configure = prod.split("fn configure_live_buckets(").nth(1).unwrap()
+            .split("self.live_buckets = true;").next().unwrap();
+        let (resolve, load) = (configure.find("resolve_live_buckets(").unwrap(), configure.find("LivePrograms::load(").unwrap());
+        assert!(resolve < configure.find("if live.is_none()").unwrap() && configure.find("if live.is_none()").unwrap() < load);
+        assert_eq!(prod.matches("r.local_exl3(").count(), 4);
+        assert_eq!(prod.matches("record_expert_usage_local(").count(), 7);
+        assert_eq!(prod.matches("GraphSection::FfnFrontend").count(), 3);
+        assert_eq!(prod.matches("if !batch.graphed {\n").count(), 2);
     }
     #[test]
     fn spark_shared_runs_between_send_and_land() {
