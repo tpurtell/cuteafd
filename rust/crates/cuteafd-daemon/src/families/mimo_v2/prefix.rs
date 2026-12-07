@@ -74,6 +74,13 @@ impl RingState {
     }
 }
 
+/// How far below the committed frontier a capture may land: what the SWA rings keep past a
+/// step's rows (`kept`: the widest kept window). Over BMS pages none: the open page's staging
+/// and its pool page change when it seals, so only the committed frontier's are its own.
+fn capture_reach(kept: usize, bms: bool) -> usize {
+    if bms { 0 } else { RING_ROWS.saturating_sub(DECODE_ROWS + kept) }
+}
+
 pub(crate) struct MimoPrefix<'e, 'a> {
     engine: &'e MimoEngine<'a>,
     /// Full-attention record pools: (rank, buffer, record bytes, page bytes). A BMS page's
@@ -389,7 +396,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
     fn capture_reach(&self) -> usize {
         let kept = self.states.iter().filter(|s| !s.draft).map(|s| s.rows).max().unwrap_or(0);
-        RING_ROWS.saturating_sub(DECODE_ROWS + kept)
+        capture_reach(kept, self.engine.bms.is_some())
     }
 
     fn pages<'p>(&self, placement: &'p MimoPlacement) -> &'p [u32] {
@@ -496,7 +503,22 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{draft_mark_rows, runs, DECODE_ROWS, RING_ROWS};
+    use super::{capture_reach, draft_mark_rows, runs, DECODE_ROWS, RING_ROWS};
+
+    /// Over BMS pages a capture lands only at the committed frontier: a capture lagging across
+    /// a page end (committed 65..124, capture at 60) would copy a sealed page as open and the
+    /// next page's staged rows as its open-page segment. K1 records keep the ring's reach.
+    #[test]
+    fn bms_captures_never_lag_the_committed_frontier() {
+        for kept in [64, 128, RING_ROWS] {
+            assert_eq!(capture_reach(kept, true), 0);
+            assert_eq!(capture_reach(kept, false), RING_ROWS.saturating_sub(DECODE_ROWS + kept));
+        }
+        assert!(capture_reach(64, false) > 0, "K1 captures may lag the frontier");
+        let source = include_str!("prefix.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(source.contains("capture_reach(kept, self.engine.bms.is_some())"));
+        assert!(source.contains("placement.len - len > self.capture_reach()"), "capture enforces the reach");
+    }
 
     #[test]
     fn draft_marks_exclude_speculative_and_target_reach_overwrites() {

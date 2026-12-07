@@ -51,9 +51,13 @@ fn validate_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<
     } else { (&BMS_SEAL_POINTERS, b"lli", &["int64", "int64", "int32"]) };
     let scalars_match = entry["scalars"].as_array().is_some_and(|scalars| scalars.len() == types.len()
         && scalars.iter().zip(types).all(|(scalar, kind)| scalar["type"] == *kind));
-    // Each sealed plane is a one-plane page of its own format (`v_dim` 0).
+    // Each sealed plane is a one-plane 128-dim page of its own format (`v_dim` 0), read inside
+    // the `[K | V]` (`[V]`) staging rows; the export's mode names its source.
     let plane = if layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
-    if spec.geometry["kv_format"] != plane.label() || spec.scalar_kinds != kinds || !spec.scratch.is_empty()
+    let g = &spec.geometry;
+    let one_plane = g["kv_format"] == plane.label() && g["k_dim"] == KV_HEAD_DIM && g["v_dim"] == 0
+        && g["mode"] == if rows { "launch_rows" } else { "staging" };
+    if !one_plane || spec.scalar_kinds != kinds || !spec.scratch.is_empty()
         || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied()) || !scalars_match {
         return Err(invalid("BMS seal geometry, pointer or scalar contract"));
     }
@@ -1263,15 +1267,18 @@ mod tests {
         let staging_entry = json!({"scalars": [{"name": "staging_slot_stride", "type": "int64"},
             {"name": "num_pages", "type": "int64"}, {"name": "count", "type": "int32"}]});
         let rows_entry = json!({"scalars": [{"name": "num_pages", "type": "int64"}, {"name": "count", "type": "int32"}]});
-        for (name, pointers, kinds, entry, other) in [
-            (staging, &BMS_SEAL_POINTERS[..], &b"lli"[..], &staging_entry, &rows_entry),
-            (rows, &BMS_SEAL_FROM_POINTERS[..], &b"li"[..], &rows_entry, &staging_entry)] {
+        for (name, pointers, kinds, entry, other, mode) in [
+            (staging, &BMS_SEAL_POINTERS[..], &b"lli"[..], &staging_entry, &rows_entry, "staging"),
+            (rows, &BMS_SEAL_FROM_POINTERS[..], &b"li"[..], &rows_entry, &staging_entry, "launch_rows")] {
             let spec = ProgramSpec { name: name.clone(), pointers: pointers.iter().map(|&p| p.into()).collect(),
                 scalar_kinds: kinds.to_vec(), scratch: Default::default(), capacity_rows: 4096,
-                geometry: json!({"kv_format": "i4m", "v_dim": 0}) };
+                geometry: json!({"kv_format": "i4m", "k_dim": 128, "v_dim": 0, "mode": mode}) };
             assert!(EntryValidator::Seal.validate(&spec, entry).is_ok(), "{name}");
-            let mut wrong = spec.clone(); wrong.geometry["kv_format"] = "i8:i4m".into();
-            assert!(EntryValidator::Seal.validate(&wrong, entry).is_err());
+            for (key, value) in [("kv_format", json!("i8:i4m")), ("v_dim", json!(128)), ("k_dim", json!(256)),
+                ("mode", json!("from_kv"))] {
+                let mut wrong = spec.clone(); wrong.geometry[key] = value;
+                assert!(EntryValidator::Seal.validate(&wrong, entry).is_err(), "{key}");
+            }
             let mut wrong = spec.clone(); wrong.pointers.swap(0, 1);
             assert!(EntryValidator::Seal.validate(&wrong, entry).is_err());
             assert!(EntryValidator::Seal.validate(&spec, other).is_err(), "{name}: the other seal's scalars");

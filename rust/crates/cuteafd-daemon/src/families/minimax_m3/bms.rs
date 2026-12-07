@@ -139,28 +139,32 @@ impl<'a> Sealers<'a> {
             let plan = bms.plan;
             let [key, value] = BmsPageLayout::gqa_planes(plan.layout, plan.kv_heads as usize, KV_HEAD_DIM, PAGE_ROWS);
             ensure!(!plan.layout.key_means() || key == value, "MiniMax BMS K and V pages need one seal geometry");
+            ensure!(bank.readers().iter().all(|reader| reader.raw == bank.stream.raw),
+                "MiniMax BMS seals launch on the bank's one stream");
             let staging = plan.staging()?;
-            // Every sealed plane is a one-plane `i4m` page (`gqa_bms_seal.py`, `v_dim=0`) over
-            // its own plane-major staging and launch rows.
+            // Every sealed plane is a one-plane `i4m` page (`gqa_bms_seal.py`, `v_dim=0`) of
+            // `Cp` channels, read at its offset inside each `[K | V]` (`[V]`) row of `C` channels
+            // of the row-major staging and launch rows (agy's locked MiniMax BMS ABI).
             let plane = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
-            let geometry = SealGeometry { kv_format: plane.label(), page: value, channels: plan.plane_channels() };
-            let program = bind_seals(programs, bms_seal_prefix(heads), plan.layout.program_suffix(), geometry)?;
-            let plane_rows = plan.launch().rows * plan.plane_channels() * 2;
+            let geometry = SealGeometry { kv_format: plane.label(), kv_heads: plan.kv_heads as usize, k_dim: KV_HEAD_DIM,
+                v_dim: 0, page: value, channels: plan.channels() };
+            let program = bind_seals(bank.stream.device, programs, bms_seal_prefix(heads), plan.layout.program_suffix(), geometry)?;
             let layers = bank.layers.clone().enumerate().map(|(local, layer)| {
+                let at = staging.offset(0, local).context("MiniMax BMS staging layer outside its owner")?;
                 sealed_planes(plan.layout).into_iter().enumerate().map(|(plane, pool)| {
-                    let offset = staging.offset(0, local * plan.planes() + plane)
-                        .context("MiniMax BMS staging plane outside its owner")?;
+                    let channel = plan.plane_offset(plane) * 2;
                     let cache = bank.plane(&format!("layer.{layer}.{pool}"))?;
-                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(offset),
+                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(at + channel),
                         cache: cache.ptr, pages: i64::try_from(cache.bytes / value.stride())?,
-                        rows: bms.launch_rows().ptr.wrapping_byte_add(plane * plane_rows) })
+                        rows: bms.launch_rows().ptr.wrapping_byte_add(channel) })
                 }).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
             // SAFETY: the bank's stream, seal list, staging, launch rows and K/V planes are its
             // admitted owners on its device (`PageBank` checked each against admission), held by
-            // the storage whose `bms` sealers drop before its banks; each plane spans every slot's
-            // staging plane, the widest launch's plane rows and its whole pool; the programs were
-            // bound on that device after their geometry check.
+            // the storage whose `bms` sealers drop before its banks; each plane's `Cp` channels at
+            // its offset inside every `C`-channel row stay inside every slot's staging rows, the
+            // widest launch's rows and its whole pool; the programs were bound on that device
+            // after their geometry check.
             let rank = unsafe { RankSealer::new(bank.stream.device, bank.stream.raw, vec![program], bms.seal_list(),
                 crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)? };
             ranks.push(ProgramSealer::new(vec![rank]));
@@ -273,14 +277,19 @@ mod tests {
         assert_eq!(sealed_planes(I4m), ["keys", "values"]);
         assert_eq!(sealed_planes(I4mr), ["keys", "values"]);
         assert_eq!(sealed_planes(I8I4m), ["values"], "the i8 K plane has no means");
-        // Staging is plane-major: one staging layer per layer and sealed plane, same bytes.
+        // agy's locked ABI: row-major `[slot][layer][64][C]` staging and `[rows][C]` launch rows,
+        // `[K | V]` rows for `i4m` (C = 2 Cp) and `[V]` for `i8:i4m` (C = Cp); each sealed plane
+        // reads its Cp channels at `plane * Cp`, so the writer's strides are the shared ones.
         for (layout, planes) in [(I4m, 2), (I8I4m, 1)] {
             let plan = cuteafd_loader::families::minimax_m3::execution::MsaBms { layout, kv_heads: 4, layers: 3, slots: 2,
                 decode_rows: 64, launch_rows: 128, marks: 0 };
-            assert_eq!(plan.planes(), planes);
+            assert_eq!((plan.planes(), plan.plane_channels(), plan.channels()), (planes, 512, planes * 512));
+            assert_eq!(plan.plane_offset(1), 512);
             let staging = plan.staging().unwrap();
-            assert_eq!((staging.layers, staging.channels), (3 * planes, 512));
-            assert_eq!(staging.bytes().unwrap(), 2 * 3 * 64 * plan.channels() as u64 * 2);
+            assert_eq!((staging.layers, staging.channels), (3, planes * 512));
+            assert_eq!(crate::shared::bms_kernels::writer_scalars(staging, true).unwrap(),
+                [cuteafd_ffi::programs::Scalar::I64((3 * 64 * planes * 512) as i64), cuteafd_ffi::programs::Scalar::I64((planes * 512) as i64)]);
+            assert_eq!(plan.launch().channels, planes * 512);
         }
     }
 

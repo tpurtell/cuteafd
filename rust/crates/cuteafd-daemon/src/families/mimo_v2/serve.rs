@@ -836,7 +836,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     let chunks = group.iter().chain([next]).filter_map(packed_chunk).collect::<Vec<_>>();
                     // Over BMS pages each member must also be one legal launch unit.
                     crate::shared::prefill_packing::plan(&chunks, &limits).is_ok()
-                        && (!engine.bms_pages() || super::bms::packable(&chunks))
+                        && (!engine.bms_pages() || crate::shared::bms_seal::packable(&chunks))
                 },
                 |group| {
                     if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {

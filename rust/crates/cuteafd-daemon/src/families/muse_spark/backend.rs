@@ -467,9 +467,13 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome)
         -> Result<Vec<Result<()>>> {
         use crate::shared::prefill_packing;
+        // Over BMS pages each member is one unit of the launch: refuse an illegal one before
+        // the submission, whose failure would stop the engine.
+        let chunks = sequences.iter().map(|s| (s.placement.len, s.tokens.len())).collect::<Vec<_>>();
+        ensure!(!self.bms() || crate::shared::bms_seal::packable(&chunks),
+            "Muse packed BMS members {chunks:?} are not each one legal BMS unit");
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
             let limits = self.checked_packed_limits()?.context("Muse packing limits")?;
-            let chunks = sequences.iter().map(|s| (s.placement.len, s.tokens.len())).collect::<Vec<_>>();
             let segments = prefill_packing::plan(&chunks, &limits)?;
             let mut tokens = Vec::new();
             let mut packed = Vec::new();

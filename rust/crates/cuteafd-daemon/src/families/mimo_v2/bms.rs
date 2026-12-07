@@ -89,12 +89,6 @@ pub(crate) fn commit_list<'p>(commits: impl IntoIterator<Item = (&'p MimoPlaceme
     Ok(seals)
 }
 
-/// Whether packed members `(start, rows)` may share a unit over BMS pages: each member is one
-/// whole call in one launch, so its rows must form a legal BMS unit.
-pub(crate) fn packable(chunks: &[(usize, usize)]) -> bool {
-    chunks.iter().all(|&(start, rows)| rows > 0 && prefill_seals(start..start + rows, start + rows).is_ok())
-}
-
 /// One rank's BMS storage, allocated with its KV pages and charged by admission under the
 /// named owners (`kv bms open pages`, `kv bms seal list`, `kv bms launch rows`).
 struct RankStorage<'a> {
@@ -178,12 +172,12 @@ impl<'a> MimoBms<'a> {
     pub fn bind(&mut self, programs: &Programs<'a>, families: &[&str], streams: &[*mut c_void]) -> Result<()> {
         ensure!(families.len() == self.storage.len() && streams.len() == self.storage.len(),
             "MiMo BMS seal binding needs one family and stream per rank");
-        let geometry = SealGeometry { kv_format: self.rank.layout.label(), page: self.rank.page,
-            channels: self.rank.channels };
+        let geometry = SealGeometry { kv_format: self.rank.layout.label(), kv_heads: self.rank.kv_heads,
+            k_dim: self.rank.k_dim, v_dim: self.rank.v_dim, page: self.rank.page, channels: self.rank.channels };
         let mut sealers = Vec::with_capacity(self.storage.len());
         for ((storage, family), &stream) in self.storage.iter().zip(families).zip(streams) {
             let device = Device { library: programs.library(), id: storage.staging.buffer.device_id };
-            let program = bind_seals(programs, family, self.rank.layout.program_suffix(), geometry)?;
+            let program = bind_seals(device, programs, family, self.rank.layout.program_suffix(), geometry)?;
             let layers = storage.pools.iter().enumerate().map(|(layer, pool)| {
                 let pages = i64::try_from(pool.bytes / self.rank.page.stride())?;
                 let offset = self.staging.offset(0, layer).context("MiMo BMS layer past its staging")?;
@@ -349,12 +343,6 @@ mod tests {
             BmsSeal { slot: 3, unit: 102, row: 0, start: FROM_STAGING }])]);
         // A rewind below a page end seals nothing.
         assert!(commit_list([(&placement(70, 3), 75)]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn packed_members_must_each_be_a_legal_bms_unit() {
-        assert!(packable(&[(0, 64), (128, 300), (100, 20), (100, 28)]));
-        assert!(!packable(&[(0, 64), (100, 100)]), "a mid-page member past its page end needs two launches");
     }
 
     #[test]

@@ -890,18 +890,23 @@ fn packed_chunk<P: Placement, D>(p: &Prefill<'_, P, D>) -> Option<(usize, usize)
 }
 
 /// The production scheduler splits adjacent chunks against both the row plan
-/// and the family's admitted metadata planes before calling the backend.
+/// and the family's admitted metadata planes before calling the backend. Over BMS pages
+/// (`bms`) a member joins a group only as a legal BMS unit
+/// ([`crate::shared::bms_seal::packable`]); one that is not runs alone, split at its page end.
 #[allow(clippy::too_many_arguments)]
 fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::prefill_packing::Limits>,
-    budget: Option<crate::shared::prefill_packing::TableBudget>, most: usize,
+    budget: Option<crate::shared::prefill_packing::TableBudget>, most: usize, bms: bool,
     excluded: &std::cell::Cell<Duration>, shape: impl Fn(&P) -> Option<(usize, usize)>,
     entries: impl Fn(&P) -> [usize; 2], chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
     -> Vec<(P, Result<()>)> {
     queue.round_packed_excluding(limits.map_or(0, |l| l.rows), most, excluded,
         |p| shape(p).map(|(_, rows)| rows),
-        |group, next| limits.is_some_and(|limits| crate::shared::prefill_packing::plan(
-            &group.iter().chain([next]).filter_map(&shape).collect::<Vec<_>>(), &limits).is_ok())
-            && budget.is_none_or(|budget| budget.fits(group.iter().chain([next]).map(&entries))),
+        |group, next| {
+            let shapes = group.iter().chain([next]).filter_map(&shape).collect::<Vec<_>>();
+            limits.is_some_and(|limits| crate::shared::prefill_packing::plan(&shapes, &limits).is_ok())
+                && (!bms || crate::shared::bms_seal::packable(&shapes))
+                && budget.is_none_or(|budget| budget.fits(group.iter().chain([next]).map(&entries)))
+        },
         chunk)
 }
 
@@ -917,7 +922,7 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
     let limits = Limits { rows: 32, chunk_rows: 32, max_context: 4096, taps: None };
     let budget = TableBudget([10, 2]);
     for expected in [&[0, 1][..], &[2], &[3, 4]] {
-        let finished = round_packed(&mut queue, Some(limits), Some(budget), 8, &Default::default(),
+        let finished = round_packed(&mut queue, Some(limits), Some(budget), 8, false, &Default::default(),
             |_| Some((128, 1)), |&id| entries[id], |group| {
                 assert_eq!(group, expected);
                 assert!(budget.offsets(group.iter().map(|&id| entries[id])).is_ok());
@@ -927,6 +932,33 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
         assert!(finished.iter().all(|(_, result)| result.is_ok()));
     }
     assert!(queue.is_empty());
+}
+
+/// Over BMS pages a mid-page resume crossing its page end (60..70) never packs with another
+/// member: it runs alone (the unpacked call splits it at its page end), and the legal members
+/// behind it still pack. Without BMS pages the same members pack.
+#[cfg(test)]
+#[test]
+fn bms_packing_keeps_each_member_a_legal_bms_unit() {
+    use crate::shared::prefill_packing::Limits;
+    let shapes = [(60, 10), (0, 20), (128, 64)];
+    let limits = Limits { rows: 256, chunk_rows: 256, max_context: 4096, taps: None };
+    for (bms, groups) in [(true, vec![vec![0], vec![1, 2]]), (false, vec![vec![0, 1, 2]])] {
+        let mut queue = PrefillQueue::new(0.2).one_wave_rounds();
+        for id in 0..shapes.len() { queue.push(id); }
+        let mut seen = Vec::new();
+        while !queue.is_empty() {
+            round_packed(&mut queue, Some(limits), None, 8, bms, &Default::default(), |&id| Some(shapes[id]),
+                |_| [1, 1], |group| {
+                    seen.push(group.to_vec());
+                    if group.len() > 1 {
+                        assert!(!bms || crate::shared::bms_seal::packable(&group.iter().map(|&id| shapes[id]).collect::<Vec<_>>()));
+                    }
+                    group.iter().map(|_| Ok(Chunk::Done)).collect()
+                });
+        }
+        assert_eq!(seen, groups, "bms {bms}");
+    }
 }
 
 pub(crate) fn observe_prefill<T>(body: impl FnOnce() -> Result<T>) -> Result<(T, usize)> {
@@ -1305,7 +1337,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.checked_packed_limits()?;
             let finished = round_packed(&mut prefills, limits, engine.packed_table_budget(), max_sequences,
-                turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
+                engine.bms_sealer().is_some(), turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
                 |group| {
                     if group.len() > 1 {
                         if let Err(error) = offer() {

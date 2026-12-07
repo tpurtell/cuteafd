@@ -23,6 +23,14 @@ fn mark_bytes(draft: usize, banks: &[Rc<PageBank<'_>>], exact: bool) -> Result<u
     })
 }
 
+/// Whether a snapshot may end at `len`. BMS open-page rows live in the request's staging as
+/// well as its pool page (RFC #402 C6): only an exact mark (with a drafter) carries them, so
+/// without one a snapshot ends on a sealed page boundary, where the open page is empty, and
+/// partial matches resume on page boundaries ([`ReuseRule::paged`]).
+fn snapshot_frontier(bms: bool, marks: bool, len: usize) -> bool {
+    !bms || marks || len % PAGE_ROWS == 0
+}
+
 struct Inner<'a> {
     // Copy streams drain before the retained page planes or their readers retire.
     copies: PrefixCopies<'a>,
@@ -228,6 +236,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     }
     fn capture_meta(&self, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Reject before the cache reserves mark/pages or evicts an older entry.
+        if !snapshot_frontier(self.0.bms, self.0.draft.is_some(), len) {
+            return Err("MiniMax BMS snapshots without a positional mark end on a sealed page".into());
+        }
         if let Some(draft) = &self.0.draft {
             if !draft.complete(placement.slot, len)? {
                 return Err("MiniMax incomplete draft window cannot be snapshotted".into());
@@ -268,6 +279,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                 }
             }
         } else if mark.is_some() { return Err("MiniMax paged snapshots have no positional mark".into()); }
+        if !snapshot_frontier(self.0.bms, self.0.draft.is_some(), len) {
+            return Err("MiniMax BMS restore inside an open page without its staged rows".into());
+        }
         self.validate(placement, len)?;
         let next = Placement { len, ..placement.clone() };
         self.install(&next)?;
@@ -319,6 +333,26 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a drafter a MiniMax BMS snapshot has no positional mark for the open page's
+    /// staged rows: a 65-token snapshot restored exactly at 65 would seal page 1 from stale
+    /// staging. It refuses before the cache reserves anything, and restores refuse an open
+    /// page; page boundaries, exact marks and K1 records snapshot anywhere.
+    #[test]
+    fn bms_snapshots_without_marks_end_on_sealed_pages() {
+        for len in [1, 63, 65, 127, 200] {
+            assert!(!snapshot_frontier(true, false, len), "{len}");
+            assert!(snapshot_frontier(true, true, len), "{len}: exact marks carry the open page");
+            assert!(snapshot_frontier(false, false, len), "{len}: K1 records");
+        }
+        for len in [0, 64, 128, 4096] { assert!(snapshot_frontier(true, false, len), "{len}"); }
+        let source = include_str!("prefix.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let meta = source.split_once("fn capture_meta(").unwrap().1.split_once("\n    }\n").unwrap().0;
+        assert!(meta.contains("snapshot_frontier(self.0.bms, self.0.draft.is_some(), len)"));
+        let restore = source.split_once("    fn restore(&self").unwrap().1.split_once("\n    }\n").unwrap().0;
+        let check = restore.find("snapshot_frontier(self.0.bms, self.0.draft.is_some(), len)").unwrap();
+        assert!(check < restore.find("self.install(&next)").unwrap(), "refused before the install");
+    }
 
     #[test]
     fn scored_request_reusing_slot_discards_previous_intermediate_points() -> Result<()> {

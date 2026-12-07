@@ -56,12 +56,15 @@ pub(super) fn plane_channels(bms: GqaBmsKvLayout, groups: usize) -> Vec<(bool, u
 }
 
 /// The seal exports' geometry for one rank: every BMS plane of `i4m` and `i8:i4m` is a 192-dim
-/// `i4` plane of the rank's KV heads, so one pair of exports seals all of them.
+/// one-plane `i4m` page of the rank's KV heads (`v_dim` 0), read at its channel inside the
+/// `[K | V]` (`[V]`) staging and launch rows, so one pair of exports seals all of them (the
+/// planar seal ABI MiniMax shares).
 pub(super) fn seal_geometry(cache: &Step5CacheLayout, groups: usize, storage: Step5BmsRank) -> Result<SealGeometry> {
     let bms = cache.full_format.bms_layout().context("Step-5 BMS seal without BMS CSA pages")?;
     let [key, value] = cuteafd_core::BmsPageLayout::gqa_planes(bms, groups, HEAD_DIM, KV_BMS_SEAL_ROWS);
     ensure!(!bms.key_means() || key == value, "Step-5 BMS K and V plane pages differ");
-    Ok(SealGeometry { kv_format: cache.full_format.label(), page: value, channels: storage.staging.channels })
+    Ok(SealGeometry { kv_format: GqaBmsKvLayout::I4m.label(), kv_heads: groups, k_dim: HEAD_DIM, v_dim: 0, page: value,
+        channels: storage.staging.channels })
 }
 
 /// The units of a prefill call of `rows` rows from position `start`, relative to the call: the
@@ -210,7 +213,7 @@ pub(super) unsafe fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Progra
                 let state = &cache.layout().ranks[cache.rank()];
                 let groups = state.regions[0].query_heads / 16;
                 let geometry = seal_geometry(cache.layout(), groups, storage.plan)?;
-                let program = device.run(|| bind_seals(programs, CSA_PREFIX, suffix, geometry))?;
+                let program = bind_seals(device, programs, CSA_PREFIX, suffix, geometry)?;
                 let stride = geometry.page.stride();
                 for (at, region) in state.regions.iter().enumerate() {
                     let (key, value) = cache.csa_planes(region.layer)?;
@@ -423,7 +426,7 @@ mod tests {
             let geometry = seal_geometry(&layout, 4, storage).unwrap();
             assert_eq!((geometry.page.rows, geometry.page.header, geometry.channels), (64, 400, channels));
             assert_eq!(staging_slot_stride(storage.staging).unwrap(), (storage.staging.layers * 64 * channels) as i64);
-            assert_eq!(geometry.kv_format, full.label());
+            assert_eq!((geometry.kv_format, geometry.kv_heads, geometry.k_dim, geometry.v_dim), ("i4m", 4, 192, 0));
         }
     }
 }

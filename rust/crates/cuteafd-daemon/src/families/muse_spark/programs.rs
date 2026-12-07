@@ -231,11 +231,17 @@ pub(crate) fn bind_with_formats<'a>(programs: &'a Programs<'a>, ranks: usize,
 pub(crate) fn kv_geometry_matches(g: &serde_json::Value, format: GqaRowServingLayout, heads: usize, kv_heads: usize)
     -> bool {
     let Some(layout) = format.integer() else { return true };
+    // SparkInfer's `integer_record_layout` names each half's code: a BMS half is `i4m`, a K1
+    // half its K1 code (`i8:i4m` keys are `i8`).
+    let [k_format, v_format] = match format.bms_layout() {
+        Some(bms) => [if bms.key_means() { "i4m" } else { layout.k().label() }, "i4m"],
+        None => [layout.k().label(), layout.v().label()],
+    };
     let records = g["heads"] == heads && g["kv_heads"] == kv_heads
         && g["record_bytes"] == format.record_bytes(kv_heads, 64)
         && g["kv_layout_version"] == cuteafd_core::KV_INT_LAYOUT_VERSION
         && g["kv_group"] == cuteafd_core::KV_INT_GROUP
-        && g["k_format"] == layout.k().label() && g["v_format"] == layout.v().label();
+        && g["k_format"] == k_format && g["v_format"] == v_format;
     match format.bms_layout() {
         None => records && g["kv_cache"] == layout.label(),
         Some(bms) => {
@@ -331,10 +337,11 @@ mod tests {
     }
 
     /// A BMS export's geometry names its value and page; a K1 export's names its K1 label, so
-    /// neither binds for the other.
+    /// neither binds for the other. Code names follow SparkInfer's `integer_record_layout`: a BMS
+    /// half is `i4m` (`i4m`: both; `i8:i4m`: `i8` keys, `i4m` values).
     #[test]
     fn kv_geometry_binds_only_its_own_records_and_pages() {
-        use cuteafd_core::GqaRowServingLayout::{Bf16, I4, I4m};
+        use cuteafd_core::GqaRowServingLayout::{Bf16, I4, I4m, I8I4m};
         let k1 = serde_json::json!({"heads": 64, "kv_heads": 8, "kv_cache": "i4", "record_bytes": I4.record_bytes(8, 64),
             "kv_layout_version": cuteafd_core::KV_INT_LAYOUT_VERSION, "kv_group": 64, "k_format": "i4", "v_format": "i4"});
         assert!(kv_geometry_matches(&k1, I4, 64, 8));
@@ -343,9 +350,21 @@ mod tests {
         let mut bms = k1.clone();
         for (key, value) in [("kv_cache", serde_json::json!("i4m")), ("bms_version", serde_json::json!(cuteafd_core::KV_BMS_PAGE_VERSION)),
             ("page_rows", serde_json::json!(64)), ("header_bytes", serde_json::json!(page.header)),
-            ("page_stride_bytes", serde_json::json!(page.stride()))] { bms[key] = value; }
+            ("page_stride_bytes", serde_json::json!(page.stride())), ("k_format", serde_json::json!("i4m")),
+            ("v_format", serde_json::json!("i4m"))] { bms[key] = value; }
         assert!(kv_geometry_matches(&bms, I4m, 64, 8));
         assert!(!kv_geometry_matches(&bms, I4, 64, 8));
+        let mut k1_codes = bms.clone();
+        (k1_codes["k_format"], k1_codes["v_format"]) = (serde_json::json!("i4"), serde_json::json!("i4"));
+        assert!(!kv_geometry_matches(&k1_codes, I4m, 64, 8), "BMS halves are i4m, not K1 i4");
+        let mixed = cuteafd_core::BmsPageLayout::gqa_rows(cuteafd_core::GqaBmsKvLayout::I8I4m, 8, 64, 64, 64);
+        let mut i8_i4m = bms.clone();
+        for (key, value) in [("kv_cache", serde_json::json!("i8:i4m")), ("record_bytes", serde_json::json!(I8I4m.record_bytes(8, 64))),
+            ("header_bytes", serde_json::json!(mixed.header)), ("page_stride_bytes", serde_json::json!(mixed.stride())),
+            ("k_format", serde_json::json!("i8")), ("v_format", serde_json::json!("i4m"))] { i8_i4m[key] = value; }
+        assert!(kv_geometry_matches(&i8_i4m, I8I4m, 64, 8));
+        i8_i4m["v_format"] = serde_json::json!("i4");
+        assert!(!kv_geometry_matches(&i8_i4m, I8I4m, 64, 8), "i8:i4m values are i4m");
         bms["page_stride_bytes"] = serde_json::json!(64 * page.record);
         assert!(!kv_geometry_matches(&bms, I4m, 64, 8), "a K1 page stride");
         assert!(kv_geometry_matches(&serde_json::json!({}), Bf16, 64, 8));
