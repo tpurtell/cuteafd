@@ -1,20 +1,21 @@
 //! One coordinator rank's Muse storage, allocated exactly as admission charged
 //! it (plan == runtime): the full layers' paged K|V records (the pool), every
-//! sequence's sliding rings, and the per-layer views the device layer reads
+//! sequence's sliding rings, a BMS full format's open-page staging, seal list and
+//! launch rows ([`RankBms`]), and the per-layer views the device layer reads
 //! ([`LayerKv`]). Each allocation is checked against the placement item of the
 //! same group before it is made.
-use super::device::LayerKv;
+use super::device::{BmsLayer, LayerKv};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, PAGE_ROWS}, MuseAttention, MuseSparkConfig};
+use cuteafd_loader::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, PAGE_ROWS}, MuseAttention, MuseSparkConfig};
 use cuteafd_loader::placement::Placement;
 
 /// Byte extents of one rank's KV storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvExtents {
-    /// One full layer's pool: `pages x 64 x record`.
+    /// One full layer's pool: `pages x page` (64 records, plus a BMS page's headers).
     pub layer_pool: usize,
     /// One sliding layer's rings for every sequence slot.
     pub layer_rings: usize,
@@ -25,8 +26,8 @@ pub(crate) struct KvExtents {
 impl KvExtents {
     pub(crate) fn new(cfg: &MuseSparkConfig, cache: &MuseCacheLayout, pool_tokens: u64, slots: u64) -> Result<Self> {
         ensure!(pool_tokens % PAGE_ROWS == 0 && pool_tokens > 0 && slots > 0, "Muse pool/slots geometry");
-        let record = usize::try_from(cache.record_bytes)?;
-        let layer_pool = usize::try_from(pool_tokens)?.checked_mul(record).context("Muse pool bytes")?;
+        let page = usize::try_from(cache.page_bytes)?;
+        let layer_pool = usize::try_from(pool_tokens / PAGE_ROWS)?.checked_mul(page).context("Muse pool bytes")?;
         let layer_rings = usize::try_from(slots * cache.ring.rows)?.checked_mul(usize::try_from(cache.sliding_record_bytes)?).context("Muse ring bytes")?;
         let full = cfg.attention.iter().filter(|k| **k == MuseAttention::Full).count();
         Ok(Self { layer_pool, layer_rings, full_layers: full, sliding_layers: cfg.layers - full })
@@ -46,6 +47,42 @@ pub(crate) struct RankKv<'a> {
     pub extents: KvExtents,
     pub full_format: cuteafd_core::GqaRowServingLayout,
     pub sliding_format: cuteafd_core::GqaRowServingLayout,
+    /// A BMS full format's open-page owners.
+    pub bms: Option<RankBms<'a>>,
+}
+
+/// One rank's BMS open-page owners (RFC #402 C4, C8), allocated as admission charged them.
+pub(crate) struct RankBms<'a> {
+    pub plan: MuseBmsPlan,
+    /// `[request slot][full layer][64][channels]` BF16.
+    pub staging: Allocation<'a>,
+    /// The `i32 [entries][4]` list a seal launch reads.
+    pub seal_list: Allocation<'a>,
+    /// The BF16 BMS channels of a launch's rows, for its prefill seals.
+    pub launch_rows: Allocation<'a>,
+}
+
+impl<'a> RankBms<'a> {
+    /// Allocate `plan`'s owners after checking each against its admitted item.
+    fn allocate(device: Device<'a>, plan: MuseBmsPlan, charged: impl Fn(&str) -> u64) -> Result<Self> {
+        let [staging, seal_list, launch_rows] = plan.owners()?;
+        for owner in [&staging, &seal_list, &launch_rows] {
+            ensure!(charged(&owner.name) == owner.bytes, "Muse {} differs from admission ({} charged, {} allocated)",
+                owner.name, charged(&owner.name), owner.bytes);
+        }
+        let allocate = |bytes: u64, tag| -> Result<Allocation<'a>> { Allocation::new(device, usize::try_from(bytes)?, tag) };
+        Ok(Self { plan, staging: allocate(staging.bytes, Tag::kv("muse/kv-bms-open-pages"))?,
+            seal_list: allocate(seal_list.bytes, Tag::workspace("muse/kv-bms-seal-list"))?,
+            launch_rows: allocate(launch_rows.bytes, Tag::workspace("muse/kv-bms-launch-rows"))? })
+    }
+
+    /// The writer's and the seals' view of BMS layer `index`: its staging from slot 0 on (slots
+    /// `staging.slot_bytes()` apart) and the launch rows.
+    pub(crate) fn layer(&self, index: usize) -> Result<BmsLayer> {
+        let at = self.plan.staging.offset(0, index).context("Muse BMS layer outside the staging")?;
+        Ok(BmsLayer { index, staging: view(self.staging.buffer, at, self.staging.buffer.bytes - at),
+            rows: self.launch_rows.buffer })
+    }
 }
 
 impl<'a> RankKv<'a> {
@@ -74,9 +111,11 @@ impl<'a> RankKv<'a> {
         Ok(())
     }
 
-    /// `charged`: this rank's placement items, to check the extents against.
+    /// `charged`: this rank's placement items, to check the extents against. `decode_rows` and
+    /// `unit_rows` size a BMS format's staging and launch rows ([`MuseBmsPlan`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate(device: Device<'a>, cfg: &MuseSparkConfig, cache: &MuseCacheLayout, placement: &Placement,
-        rank: usize, slots: u64) -> Result<Self> {
+        rank: usize, slots: u64, decode_rows: usize, unit_rows: usize) -> Result<Self> {
         let extents = KvExtents::new(cfg, cache, placement.pool_tokens, slots)?;
         let items = placement.items.get(rank).context("Muse placement has no items for this rank")?;
         let charged = |prefix: &str| items.iter().filter(|item| item.group.starts_with(prefix)).map(|item| item.bytes)
@@ -84,6 +123,8 @@ impl<'a> RankKv<'a> {
         ensure!(charged("sliding rings") == extents.ring_bytes() as u64,
             "Muse sliding rings differ from admission ({} charged, {} allocated)", charged("sliding rings"),
             extents.ring_bytes());
+        let bms = MuseBmsPlan::new(cfg, cache, usize::try_from(slots)?, decode_rows, unit_rows)?
+            .map(|plan| RankBms::allocate(device, plan, charged)).transpose()?;
         let pool = {
             std::rc::Rc::new(Allocation::new(device, extents.pool_bytes().max(256), Tag::kv("muse/kv-records"))?)
         };
@@ -91,19 +132,20 @@ impl<'a> RankKv<'a> {
             Allocation::new(device, extents.ring_bytes().max(256), Tag::kv("muse/kv-rings"))?
         };
         let (mut full, mut sliding) = (0usize, 0usize);
-        let layers = cfg.attention.iter().map(|kind| match kind {
+        let layers = cfg.attention.iter().map(|kind| Ok(match kind {
             MuseAttention::Full => {
                 let at = full * extents.layer_pool;
+                let bms = bms.as_ref().map(|bms| bms.layer(full)).transpose()?;
                 full += 1;
-                LayerKv::Paged { cache: view(pool.buffer, at, extents.layer_pool) }
+                LayerKv::Paged { cache: view(pool.buffer, at, extents.layer_pool), bms }
             }
             MuseAttention::Sliding => {
                 let at = sliding * extents.layer_rings;
                 sliding += 1;
                 LayerKv::Ring { ring: view(rings.buffer, at, extents.layer_rings) }
             }
-        }).collect();
-        Ok(Self { pool, rings, layers, extents, full_format: cache.full_format, sliding_format: cache.sliding_format })
+        })).collect::<Result<_>>()?;
+        Ok(Self { pool, rings, layers, extents, full_format: cache.full_format, sliding_format: cache.sliding_format, bms })
     }
 }
 

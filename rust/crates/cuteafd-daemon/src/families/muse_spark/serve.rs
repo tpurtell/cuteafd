@@ -94,10 +94,12 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
     value.parse()
 }
 
+/// Every GQA value, the BMS pages (`i4m`, `i8:i4m`) included; [`ServeArgs::kv_formats`] refuses
+/// the RHT-128 ones and the program gate refuses a BMS value this build cannot serve.
 fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, cuteafd_core::KvFormatError> {
     use cuteafd_core::PhysicalKvLayout;
     let format = value.parse()?;
-    cuteafd_core::GqaRowServingLayout::resolve(format)
+    cuteafd_core::GqaRowServingLayout::resolve_with_bms(format)
 }
 
 impl ServeArgs {
@@ -258,7 +260,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: args.peers.len(), prefill: args.prefill()?,
          slots: u64::from(args.max_sequences), decode_rows,
         mark_slots: args.prefix.mark_rule(usize::from(args.max_sequences))
-            .slots(cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, gpus, formats.sliding) as usize) as u64,
+            .slots(cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, gpus, formats) as usize) as u64,
         max_context: args.max_context.filter(|&tokens| tokens > 0),
         pool_tokens: args.pool_tokens.filter(|&tokens| tokens > 0), onboard: args.rtx_expert_layers,
 
@@ -511,6 +513,9 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
         let admitted = projections.get(rank).context("Muse preload projections")?;
         device.run(|| {
             super::programs::bind_with_formats(rank_programs, ranks, full, sliding)?;
+            if let Some(seal) = super::programs::bms_seal_name(ranks, full)? {
+                rank_programs.bound(&seal, crate::shared::bms_kernels::SEAL_POINTERS)?;
+            }
             rank_programs.program(super::programs::ROPE_TABLES, &["cos", "sin"])?;
             super::core::CorePrograms::preload(rank_programs, *device, admitted)
         }).with_context(|| format!("Muse module preload on GPU {}", device.id))?;
@@ -698,6 +703,20 @@ mod tests {
         for value in ["int8", "fp8:bf16", "i8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--swa-kv-cache", "i4"]).and_then(|a| a.kv_formats().map_err(|e| clap::Error::raw(clap::error::ErrorKind::InvalidValue, e))).is_err());
         for value in ["i4", "bf16:bf16"] { assert!(args(&["--draft-kv-cache", value]).is_err(), "{value}"); }
+        // BMS pages: the full layers take i4m / i8:i4m and the rings keep their own value; the
+        // RHT-128 values parse and then refuse (64-dim heads); no BMS value reaches the rings.
+        for (value, full) in [("i4m", GqaRowServingLayout::I4m), ("i8:i4m", GqaRowServingLayout::I8I4m)] {
+            let bms = args(&["--gqa-kv-cache", value])?;
+            assert_eq!(bms.kv_cache, full);
+            let formats = bms.kv_formats().map_err(|e| clap::Error::raw(clap::error::ErrorKind::InvalidValue, e))?;
+            assert_eq!((formats.full, formats.sliding), (full, GqaRowServingLayout::I8));
+        }
+        for value in ["i4mr", "i8:i4mr"] {
+            let error = args(&["--gqa-kv-cache", value])?.kv_formats().unwrap_err();
+            assert!(error.downcast_ref::<cuteafd_loader::families::muse_spark::cache::MuseKvError>().is_some_and(|error|
+                matches!(error, cuteafd_loader::families::muse_spark::cache::MuseKvError::Rht128(_))), "{error:#}");
+        }
+        for value in ["i4m", "i4mr"] { assert!(args(&["--swa-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--kv-cache", "fp8"]).is_err());
         Ok(())
     }
