@@ -224,6 +224,28 @@ mod tests {
     use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
     use crate::shared::draft::length::DraftLength;
 
+    /// The engine's BMS layers are the full-attention layers in model order; every sliding
+    /// layer maps to none (its ring keeps its own format and never stages or seals).
+    #[test]
+    fn bms_layers_are_the_full_attention_layers() {
+        use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
+        let cfg = cuteafd_loader::families::mimo_v2::MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config())
+            .unwrap();
+        let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m), sliding: MimoKvLayout::Fp8.into() };
+        let rank = MimoBmsRank::new(&cfg, kv, cfg.layers).unwrap();
+        let bms = MimoBms::plan(rank, &cfg.attention[..cfg.layers], 4, 4096, 64).unwrap();
+        let mut next = 0;
+        for (layer, attention) in cfg.attention[..cfg.layers].iter().enumerate() {
+            match attention {
+                MimoAttention::Full => { assert_eq!(bms.layer(layer), Some(next)); next += 1; }
+                MimoAttention::Sliding => assert_eq!(bms.layer(layer), None, "layer {layer}"),
+            }
+        }
+        assert_eq!(next, rank.layers);
+        assert!(MimoBms::plan(rank, &cfg.attention[..cfg.layers - 1], 4, 4096, 64).is_err()
+            || cfg.attention[cfg.layers - 1] == MimoAttention::Sliding, "the admitted layers must match");
+    }
+
     fn placement(len: usize, pages: usize) -> MimoPlacement {
         MimoPlacement { pages: (0..pages as u32).map(|page| 100 + page).collect(), ring: 3, len }
     }
