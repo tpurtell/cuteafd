@@ -29,6 +29,8 @@ pub enum BmsError {
     UnitOutsideCall { start: usize, end: usize, call_end: usize },
     #[error("prefill unit {start}..{end} ends inside a 64-token page before its call ends at {call_end}")]
     UnalignedUnit { start: usize, end: usize, call_end: usize },
+    #[error("prefill unit {start}..{end} starts inside a 64-token page and runs past its end; it must end there")]
+    StraddlingUnit { start: usize, end: usize },
     #[error("BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got {0})")]
     DecodeRows(usize),
     #[error("BMS open-page staging of {slots} slots x {layers} layers x {channels} channels overflows")]
@@ -53,12 +55,18 @@ impl PrefillSeals {
 }
 
 /// [`PrefillSeals`] of the unit `unit` of a prefill call ending at `end`. A unit that is not
-/// the call's last must end on a page boundary.
+/// the call's last must end on a page boundary, and a unit starting inside a page (a call
+/// resuming mid-page) ends by that page's end ([`prefill_unit_end`]): its writer stages the
+/// page's new rows next to the rows staged before the call, and no row of a later page may
+/// overwrite those in the one open-page staging slot before the page seals.
 pub fn prefill_seals(unit: Range<usize>, end: usize) -> Result<PrefillSeals, BmsError> {
     let error = |call_end| BmsError::UnitOutsideCall { start: unit.start, end: unit.end, call_end };
     if unit.is_empty() || unit.end > end { return Err(error(end)); }
     if unit.end != end && unit.end % KV_BMS_SEAL_ROWS != 0 {
         return Err(BmsError::UnalignedUnit { start: unit.start, end: unit.end, call_end: end });
+    }
+    if unit.start % KV_BMS_SEAL_ROWS != 0 && unit.end > (seal_page(unit.start) + 1) * KV_BMS_SEAL_ROWS {
+        return Err(BmsError::StraddlingUnit { start: unit.start, end: unit.end });
     }
     // Pages completing in this unit: their last row is in it.
     let completing = seal_page(unit.start)..unit.end / KV_BMS_SEAL_ROWS;
@@ -66,6 +74,73 @@ pub fn prefill_seals(unit: Range<usize>, end: usize) -> Result<PrefillSeals, Bms
     let before = completing.start.min(last)..completing.end.min(last);
     let after = (unit.end == end && end % KV_BMS_SEAL_ROWS == 0).then_some(last);
     Ok(PrefillSeals { before, after })
+}
+
+/// The end of the prefill unit starting at `start` in a call ending at `end`, at most `rows`
+/// rows (a family's unit width, at least one page): the call's end when it fits, else the
+/// last page boundary within `rows`; a unit starting inside a page ends by that page's end
+/// ([`prefill_seals`]).
+pub fn prefill_unit_end(start: usize, end: usize, rows: usize) -> Result<usize, BmsError> {
+    let error = BmsError::UnitOutsideCall { start, end: start.saturating_add(rows), call_end: end };
+    if start >= end || rows < KV_BMS_SEAL_ROWS { return Err(error); }
+    let limit = if start % KV_BMS_SEAL_ROWS != 0 {
+        ((seal_page(start) + 1) * KV_BMS_SEAL_ROWS).min(start.saturating_add(rows))
+    } else {
+        start.saturating_add(rows)
+    };
+    Ok(if limit >= end { end } else { limit - limit % KV_BMS_SEAL_ROWS })
+}
+
+/// Whether a prefill writer stages the row at `position` of `unit` (a call ending at `end`)
+/// into its request's open-page staging (RFC C4): the rows of the pages sealed from staging,
+/// the call's last page and the page a mid-page unit resumes. Rows of pages a unit seals
+/// before its attention from the launch's own rows ([`prefill_seal_rows`]) are not staged.
+/// Decode and verify writers stage every row.
+pub fn prefill_stages(position: usize, unit: &Range<usize>, end: usize) -> bool {
+    seal_page(position) == seal_page(end - 1) || unit.start % KV_BMS_SEAL_ROWS != 0
+}
+
+/// Where a prefill seal of `page` (one of `unit`'s [`PrefillSeals`]) reads the page's 64 BF16
+/// rows: `Some(offset)`, the page's first row in the unit's own launch rows, for a page the
+/// unit holds whole and does not stage; `None` for a page read from open-page staging (the
+/// call's last page, and the page a mid-page unit resumes).
+pub fn prefill_seal_rows(page: usize, unit: &Range<usize>, end: usize) -> Option<usize> {
+    let first = page * KV_BMS_SEAL_ROWS;
+    (!prefill_stages(first, unit, end) && first >= unit.start).then(|| first - unit.start)
+}
+
+/// The one admission owner of every device seal list.
+pub const KV_BMS_SEAL_LIST_OWNER: &str = "kv bms seal list";
+
+/// Bytes of one seal-list entry: `i32` request slot, pool page, first row in that page and
+/// launch row (`-1`: from staging).
+pub const KV_BMS_SEAL_ENTRY_BYTES: usize = 16;
+
+/// One device's seal list (RFC C4): the stream-ordered `i32 [entries][4]` table a seal launch
+/// reads, uploaded before each launch. One launch seals at most one page per request slot
+/// after a commit (the verify clamp) and, in prefill, at most `launch_rows / 64` whole pages
+/// plus one page per request, so `slots + launch_rows / 64` entries cover both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsSealList {
+    pub entries: usize,
+}
+
+impl BmsSealList {
+    pub fn new(slots: usize, launch_rows: usize) -> Result<Self, BmsError> {
+        let entries = slots.checked_add(launch_rows / KV_BMS_SEAL_ROWS)
+            .ok_or(BmsError::Overflow { slots, layers: 1, channels: launch_rows })?;
+        Ok(Self { entries })
+    }
+
+    pub fn bytes(self) -> Result<u64, BmsError> {
+        self.entries.checked_mul(KV_BMS_SEAL_ENTRY_BYTES).and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(BmsError::Overflow { slots: self.entries, layers: 1, channels: 4 })
+    }
+
+    /// The admission owner of this list.
+    pub fn owner(self) -> Result<ReserveComponent, BmsError> {
+        Ok(ReserveComponent { name: KV_BMS_SEAL_LIST_OWNER.into(), bytes: self.bytes()? })
+    }
 }
 
 /// Pages a host commit (or rewind) completes when a request's committed length moves from

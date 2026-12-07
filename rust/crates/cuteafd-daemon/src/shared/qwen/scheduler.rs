@@ -2779,8 +2779,8 @@ mod probed_decode_tests {
                     assert_eq!(crossing, 0, "no window crosses a page end");
                     // A round's rows see every page below their own sealed and their own open.
                     for &(start, _, sealed) in &rounds { assert_eq!(sealed, start / 64, "round at {start}"); }
-                    assert_eq!(sealer.launches.take(), [(SealSite::Commit, vec![BmsSeal { slot: 0, unit: 10, row: 0 }]),
-                        (SealSite::Commit, vec![BmsSeal { slot: 0, unit: 11, row: 0 }])]);
+                    assert_eq!(sealer.launches.take(), [(SealSite::Commit, vec![BmsSeal { slot: 0, unit: 10, row: 0, start: -1 }]),
+                        (SealSite::Commit, vec![BmsSeal { slot: 0, unit: 11, row: 0, start: -1 }])]);
                 }
                 None => assert!(crossing > 0, "unclamped windows cross page ends"),
             }
@@ -2810,7 +2810,7 @@ mod probed_decode_tests {
         let mut accept = Accept { engine: &engine, verified, spec: true, page_rows: 64 };
         accept.begin()?;
         assert_eq!(engine.sealer.as_ref().unwrap().launches.take(),
-            [(SealSite::Commit, vec![BmsSeal { slot: 63, unit: 83, row: 0 }])]);
+            [(SealSite::Commit, vec![BmsSeal { slot: 63, unit: 83, row: 0, start: -1 }])]);
         Ok(())
     }
 }

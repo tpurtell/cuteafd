@@ -9,24 +9,31 @@
 //!   verify clamp keeps that to at most one page per request and commit.
 //!
 //! The seal is one direct, precompiled launch a family's BMS kernels provide through
-//! [`BmsPageSealer`]: never captured, so decode graphs and their census are unchanged, and only
-//! on steps that complete a page. A family without BMS pages has no sealer and nothing here runs.
+//! [`BmsPageSealer`] (bound from the program manifest by [`super::bms_kernels`]): never
+//! captured, so decode graphs and their census are unchanged, and only on steps that complete a
+//! page. A family without BMS pages has no sealer and nothing here runs.
 use anyhow::{Context, Result};
-use cuteafd_core::{committed_seals, prefill_seals, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{committed_seals, prefill_seal_rows, prefill_seals, KV_BMS_SEAL_ROWS};
 use std::ops::Range;
 
 /// One 64-token page of one request to seal: the pool page holding it, its first row in that
-/// page, and the request's open-page staging slot.
+/// page, the request's open-page staging slot, and where the page's 64 BF16 rows are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BmsSeal {
     pub slot: i32,
     pub unit: u32,
     pub row: u32,
+    /// The page's first row in the prefill launch's own BMS rows; `-1` reads the request's
+    /// open-page staging (every commit seal, and the prefill pages the writer staged:
+    /// [`cuteafd_core::prefill_seal_rows`]).
+    pub start: i32,
 }
+
+/// [`BmsSeal::start`] of a page read from open-page staging.
+pub(crate) const FROM_STAGING: i32 = -1;
 
 /// Where a seal launch runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "each family's BMS rollout seals its prefill layers")]
 pub(crate) enum SealSite {
     /// Every BMS layer, after a host commit.
     Commit,
@@ -45,14 +52,14 @@ pub(crate) trait BmsPageSealer {
 }
 
 /// The seal of the 64-token page `page` of a request in `slot` placed on `units` of
-/// `page_rows` rows.
+/// `page_rows` rows, reading its rows from staging.
 fn locate(slot: i32, units: &[u32], page_rows: usize, page: usize) -> Result<BmsSeal> {
     anyhow::ensure!(page_rows > 0 && page_rows % KV_BMS_SEAL_ROWS == 0,
         "BMS pages need whole 64-row seal blocks, not {page_rows}-row pages");
     let position = page * KV_BMS_SEAL_ROWS;
     let unit = *units.get(position / page_rows)
         .with_context(|| format!("BMS seal of page {page} past the request's {} pool pages", units.len()))?;
-    Ok(BmsSeal { slot, unit, row: u32::try_from(position % page_rows)? })
+    Ok(BmsSeal { slot, unit, row: u32::try_from(position % page_rows)?, start: FROM_STAGING })
 }
 
 /// The seals one request needs after its committed length moved from `before` to `after`.
@@ -71,21 +78,28 @@ pub(crate) fn seal_commits(sealer: &dyn BmsPageSealer, seals: &[BmsSeal]) -> Res
 /// layer and side of attention. A family's BMS prefill builds one per launch and calls it in
 /// every BMS layer.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "each family's BMS rollout seals its prefill layers")]
 pub(crate) struct PrefillSealer {
     before: Vec<BmsSeal>,
     after: Vec<BmsSeal>,
 }
 
-#[allow(dead_code, reason = "each family's BMS rollout seals its prefill layers")]
 impl PrefillSealer {
-    /// Add a member in `slot` on `units` running `unit` of a prefill call ending at `end`.
-    pub fn member(&mut self, slot: i32, units: &[u32], page_rows: usize, unit: Range<usize>, end: usize) -> Result<()> {
-        let seals = prefill_seals(unit, end)?;
-        for page in seals.before { self.before.push(locate(slot, units, page_rows, page)?); }
+    /// Add a member in `slot` on `units` running `unit` of a prefill call ending at `end`,
+    /// its rows starting at launch row `first_row`.
+    pub fn member(&mut self, slot: i32, units: &[u32], page_rows: usize, unit: Range<usize>, end: usize,
+        first_row: usize) -> Result<()> {
+        let seals = prefill_seals(unit.clone(), end)?;
+        for page in seals.before {
+            let mut seal = locate(slot, units, page_rows, page)?;
+            if let Some(offset) = prefill_seal_rows(page, &unit, end) { seal.start = i32::try_from(first_row + offset)?; }
+            self.before.push(seal);
+        }
         if let Some(page) = seals.after { self.after.push(locate(slot, units, page_rows, page)?); }
         Ok(())
     }
+
+    /// No seal in either list: the launch seals nothing.
+    pub fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_empty() }
 
     /// Before `layer`'s attention.
     pub fn before_attention(&self, sealer: &dyn BmsPageSealer, layer: usize) -> Result<()> {
@@ -120,14 +134,15 @@ impl BmsPageSealer for RecordingSealer {
 mod tests {
     use super::*;
 
-    /// Prefill of `prompt` rows in units ending at `ends`, `layers` BMS layers.
+    /// Prefill of `prompt` rows in units ending at `ends`, `layers` BMS layers; each unit is
+    /// its own launch, the member's rows first.
     fn prefill(prompt: usize, ends: &[usize], layers: usize) -> Vec<(SealSite, Vec<BmsSeal>)> {
         let sealer = RecordingSealer::default();
         let units: Vec<u32> = (0..prompt.div_ceil(64) as u32).map(|page| 100 + page).collect();
         let mut start = 0;
         for &end in ends {
             let mut seals = PrefillSealer::default();
-            seals.member(3, &units, 64, start..end, prompt).unwrap();
+            seals.member(3, &units, 64, start..end, prompt, 0).unwrap();
             for layer in 0..layers {
                 seals.before_attention(&sealer, layer).unwrap();
                 seals.after_attention(&sealer, layer).unwrap();
@@ -137,23 +152,33 @@ mod tests {
         sealer.launches.into_inner()
     }
 
-    fn pages(range: Range<u32>) -> Vec<BmsSeal> { range.map(|page| BmsSeal { slot: 3, unit: 100 + page, row: 0 }).collect() }
+    /// Pages `range` read from the launch's rows of a unit starting at `unit_start`.
+    fn launched(range: Range<u32>, unit_start: u32) -> Vec<BmsSeal> {
+        range.map(|page| BmsSeal { slot: 3, unit: 100 + page, row: 0, start: (64 * page - unit_start) as i32 }).collect()
+    }
+
+    /// Pages `range` read from staging.
+    fn staged(range: Range<u32>) -> Vec<BmsSeal> {
+        range.map(|page| BmsSeal { slot: 3, unit: 100 + page, row: 0, start: FROM_STAGING }).collect()
+    }
 
     #[test]
     fn prefill_seals_around_each_layers_attention() {
-        // prompt_len 64: only after attention.
-        assert_eq!(prefill(64, &[64], 2), [(SealSite::PrefillAfter { layer: 0 }, pages(0..1)),
-            (SealSite::PrefillAfter { layer: 1 }, pages(0..1))]);
-        // prompt_len 65: page 0 before attention, page 1 stays open.
-        assert_eq!(prefill(65, &[65], 1), [(SealSite::PrefillBefore { layer: 0 }, pages(0..1))]);
+        // prompt_len 64: only after attention, from the staged last page.
+        assert_eq!(prefill(64, &[64], 2), [(SealSite::PrefillAfter { layer: 0 }, staged(0..1)),
+            (SealSite::PrefillAfter { layer: 1 }, staged(0..1))]);
+        // prompt_len 65: page 0 before attention from the launch's rows, page 1 stays open.
+        assert_eq!(prefill(65, &[65], 1), [(SealSite::PrefillBefore { layer: 0 }, launched(0..1, 0))]);
         // prompt_len 128: page 0 before, page 1 after.
-        assert_eq!(prefill(128, &[128], 1), [(SealSite::PrefillBefore { layer: 0 }, pages(0..1)),
-            (SealSite::PrefillAfter { layer: 0 }, pages(1..2))]);
+        assert_eq!(prefill(128, &[128], 1), [(SealSite::PrefillBefore { layer: 0 }, launched(0..1, 0)),
+            (SealSite::PrefillAfter { layer: 0 }, staged(1..2))]);
         // prompt_len 8192 in four units: each page once, the last after attention.
         let launches = prefill(8192, &[2048, 4096, 6144, 8192], 1);
-        assert_eq!(launches, [(SealSite::PrefillBefore { layer: 0 }, pages(0..32)),
-            (SealSite::PrefillBefore { layer: 0 }, pages(32..64)), (SealSite::PrefillBefore { layer: 0 }, pages(64..96)),
-            (SealSite::PrefillBefore { layer: 0 }, pages(96..127)), (SealSite::PrefillAfter { layer: 0 }, pages(127..128))]);
+        assert_eq!(launches, [(SealSite::PrefillBefore { layer: 0 }, launched(0..32, 0)),
+            (SealSite::PrefillBefore { layer: 0 }, launched(32..64, 2048)),
+            (SealSite::PrefillBefore { layer: 0 }, launched(64..96, 4096)),
+            (SealSite::PrefillBefore { layer: 0 }, launched(96..127, 6144)),
+            (SealSite::PrefillAfter { layer: 0 }, staged(127..128))]);
         // Short prompts launch nothing.
         assert!(prefill(40, &[40], 4).is_empty());
     }
@@ -162,19 +187,26 @@ mod tests {
     fn packed_members_share_one_launch_and_find_their_pool_pages() {
         let sealer = RecordingSealer::default();
         let mut seals = PrefillSealer::default();
-        // 128-row pool pages hold two seal blocks each.
-        seals.member(0, &[7, 9], 128, 0..192, 192).unwrap();
-        seals.member(5, &[4], 128, 0..64, 64).unwrap();
+        // 128-row pool pages hold two seal blocks each; member 5's rows follow member 0's 192.
+        seals.member(0, &[7, 9], 128, 0..192, 192, 0).unwrap();
+        seals.member(5, &[4], 128, 0..64, 64, 192).unwrap();
+        // A mid-page resume (an exact restore at 100) seals its page from staging.
+        seals.member(6, &[2, 8], 128, 100..128, 300, 256).unwrap();
+        assert!(!seals.is_empty());
         seals.before_attention(&sealer, 0).unwrap();
         seals.after_attention(&sealer, 0).unwrap();
         assert_eq!(sealer.launches.into_inner(), [
-            (SealSite::PrefillBefore { layer: 0 }, vec![BmsSeal { slot: 0, unit: 7, row: 0 }, BmsSeal { slot: 0, unit: 7, row: 64 }]),
-            (SealSite::PrefillAfter { layer: 0 }, vec![BmsSeal { slot: 0, unit: 9, row: 0 }, BmsSeal { slot: 5, unit: 4, row: 0 }])]);
-        assert!(PrefillSealer::default().member(0, &[1], 48, 0..64, 64).is_err());
-        assert!(PrefillSealer::default().member(0, &[1], 0, 0..64, 64).is_err(), "zero-row pages");
+            (SealSite::PrefillBefore { layer: 0 }, vec![BmsSeal { slot: 0, unit: 7, row: 0, start: 0 },
+                BmsSeal { slot: 0, unit: 7, row: 64, start: 64 }, BmsSeal { slot: 6, unit: 2, row: 64, start: FROM_STAGING }]),
+            (SealSite::PrefillAfter { layer: 0 }, vec![BmsSeal { slot: 0, unit: 9, row: 0, start: FROM_STAGING },
+                BmsSeal { slot: 5, unit: 4, row: 0, start: FROM_STAGING }])]);
+        assert!(PrefillSealer::default().member(0, &[1], 48, 0..64, 64, 0).is_err());
+        assert!(PrefillSealer::default().member(0, &[1], 0, 0..64, 64, 0).is_err(), "zero-row pages");
         assert!(commit_seals(0, &[1], 0, 63, 64).is_err(), "zero-row pages");
-        assert!(PrefillSealer::default().member(0, &[1], 64, 0..128, 128).is_err(), "page past the request's units");
-        assert!(PrefillSealer::default().member(0, &[1, 2], 64, 0..100, 128).is_err(), "unaligned unit");
+        assert!(PrefillSealer::default().member(0, &[1], 64, 0..128, 128, 0).is_err(), "page past the request's units");
+        assert!(PrefillSealer::default().member(0, &[1, 2], 64, 0..100, 128, 0).is_err(), "unaligned unit");
+        assert!(PrefillSealer::default().member(0, &[1, 2, 3, 4, 5], 64, 100..300, 300, 0).is_err(), "straddling unit");
+        assert!(PrefillSealer::default().is_empty());
     }
 
     #[test]
@@ -184,8 +216,9 @@ mod tests {
         for (before, after) in [(60, 63), (63, 64), (64, 66), (100, 128), (128, 129)] {
             seal_commits(&sealer, &commit_seals(2, &units, 64, before, after).unwrap()).unwrap();
         }
-        assert_eq!(sealer.launches.into_inner(), [(SealSite::Commit, vec![BmsSeal { slot: 2, unit: 10, row: 0 }]),
-            (SealSite::Commit, vec![BmsSeal { slot: 2, unit: 11, row: 0 }])]);
+        assert_eq!(sealer.launches.into_inner(), [
+            (SealSite::Commit, vec![BmsSeal { slot: 2, unit: 10, row: 0, start: FROM_STAGING }]),
+            (SealSite::Commit, vec![BmsSeal { slot: 2, unit: 11, row: 0, start: FROM_STAGING }])]);
         assert!(commit_seals(2, &units, 64, 190, 260).is_err(), "page past the request's units");
     }
 }

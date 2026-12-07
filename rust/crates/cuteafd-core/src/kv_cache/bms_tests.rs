@@ -12,6 +12,13 @@ fn units(start: usize, ends: &[usize]) -> Vec<(Range<usize>, PrefillSeals)> {
     }).collect()
 }
 
+/// The unit ends a family plans for a call `start..end` of units of at most `rows` rows.
+fn unit_ends(start: usize, end: usize, rows: usize) -> Vec<usize> {
+    let mut ends = vec![prefill_unit_end(start, end, rows).unwrap()];
+    while *ends.last().unwrap() < end { ends.push(prefill_unit_end(*ends.last().unwrap(), end, rows).unwrap()); }
+    ends
+}
+
 #[test]
 fn prefill_seals_follow_the_worked_examples() {
     // prompt_len 64: nothing before attention, page 0 after it (row 63 saw page 0 open).
@@ -34,10 +41,17 @@ fn prefill_seals_follow_the_worked_examples() {
 
 #[test]
 fn prefill_seals_scope_end_to_the_call_and_reject_unaligned_units() {
-    // A call resuming mid-page (an exact restore at 100) completes page 1 with staged rows.
-    assert_eq!(prefill_seals(100..300, 300), Ok(PrefillSeals { before: 1..4, after: None }));
-    assert_eq!(prefill_seals(100..320, 320), Ok(PrefillSeals { before: 1..4, after: Some(4) }));
+    // A call resuming mid-page (an exact restore at 100) completes page 1 from staged rows in a
+    // first unit ending at the page's end; later units start on page boundaries.
+    assert_eq!(prefill_seals(100..128, 300), Ok(PrefillSeals { before: 1..2, after: None }));
+    assert_eq!(prefill_seals(128..300, 300), Ok(PrefillSeals { before: 2..4, after: None }));
+    assert_eq!(prefill_seals(128..320, 320), Ok(PrefillSeals { before: 2..4, after: Some(4) }));
+    assert_eq!(prefill_seals(100..128, 128), Ok(PrefillSeals { before: 1..1, after: Some(1) }));
     assert_eq!(prefill_seals(100..120, 120), Ok(PrefillSeals { before: 1..1, after: None }));
+    // Running past the resumed page would stage a later page's rows over the resumed page's
+    // staged rows before it seals.
+    assert_eq!(prefill_seals(100..300, 300), Err(BmsError::StraddlingUnit { start: 100, end: 300 }));
+    assert_eq!(prefill_seals(100..192, 300), Err(BmsError::StraddlingUnit { start: 100, end: 192 }));
     // A non-final unit ends on a page boundary; a unit lies inside its call.
     assert_eq!(prefill_seals(0..100, 300), Err(BmsError::UnalignedUnit { start: 0, end: 100, call_end: 300 }));
     assert!(matches!(prefill_seals(0..400, 300), Err(BmsError::UnitOutsideCall { .. })));
@@ -53,16 +67,21 @@ fn every_prefill_page_seals_exactly_once_and_unit_splits_agree() {
     for end in [1, 63, 64, 65, 127, 128, 129, 1000, 4096, 8192, 8193] {
         for start in [0, 1, 63, 64, 100] {
             if start >= end { continue; }
-            // Units: 64-aligned boundaries at every 512 rows past the start's page.
-            let mut ends: Vec<usize> = ((start / 512 + 1) * 512..end).step_by(512).collect();
-            ends.push(end);
+            // Units of at most 512 rows as a family plans them.
+            let ends = unit_ends(start, end, 512);
             let mut sealed = vec![0usize; end / KV_BMS_SEAL_ROWS + 1];
             for (_, seals) in units(start, &ends) {
                 for page in seals.before.clone().chain(seals.after) { sealed[page] += 1; }
             }
-            let whole = prefill_seals(start..end, end).unwrap();
+            // One unit seals the same pages (a mid-page call: its resumed page, then the rest).
             let mut once = vec![0usize; sealed.len()];
-            for page in whole.before.chain(whole.after) { once[page] += 1; }
+            let whole = if start % KV_BMS_SEAL_ROWS == 0 { vec![start..end] }
+                else { let page_end = ((start / KV_BMS_SEAL_ROWS + 1) * KV_BMS_SEAL_ROWS).min(end);
+                    [start..page_end, page_end..end].into_iter().filter(|unit| !unit.is_empty()).collect() };
+            for unit in whole {
+                let seals = prefill_seals(unit, end).unwrap();
+                for page in seals.before.chain(seals.after) { once[page] += 1; }
+            }
             assert_eq!(sealed, once, "{start}..{end}");
             // Exactly the pages that complete in the call: first page reaching 64 rows on.
             for (page, &count) in sealed.iter().enumerate() {
@@ -250,4 +269,73 @@ fn a_mark_restores_the_open_page_exactly() {
         // The seal reads all 64 rows of every layer: bit-identical.
         assert_eq!(live[slot..slot + slot_bytes], restored[into..into + slot_bytes], "{len}");
     }
+}
+
+#[test]
+fn units_end_on_pages_and_resumed_pages_first() {
+    assert_eq!(unit_ends(0, 8192, 2048), [2048, 4096, 6144, 8192]);
+    assert_eq!(unit_ends(0, 100, 2752), [100]);
+    // A width off the page grid rounds each unit down to a page boundary.
+    assert_eq!(unit_ends(0, 300, 100), [64, 128, 192, 256, 300]);
+    // A mid-page resume finishes its page first, then runs page-aligned units.
+    assert_eq!(unit_ends(100, 300, 2048), [128, 300]);
+    assert_eq!(unit_ends(100, 120, 2048), [120]);
+    assert_eq!(unit_ends(100, 5000, 2048), [128, 2176, 4224, 5000]);
+    assert!(prefill_unit_end(0, 300, 63).is_err(), "a unit holds at least one page");
+    assert!(prefill_unit_end(300, 300, 64).is_err(), "nothing left to prefill");
+    for start in [0, 1, 63, 64, 100, 4095] {
+        for end in [start + 1, start + 63, start + 64, start + 65, start + 4097] {
+            for rows in [64, 100, 512, 2752, 4096] {
+                let mut from = start;
+                for to in unit_ends(start, end, rows) {
+                    assert!(to - from <= rows && prefill_seals(from..to, end).is_ok(), "{from}..{to} of {start}..{end} by {rows}");
+                    from = to;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prefill_stages_exactly_the_pages_sealed_from_staging() {
+    // One unit 0..200: pages 0..2 seal from the launch's rows, page 3 (the last) is staged.
+    let unit = 0..200;
+    assert_eq!((0..200).filter(|&p| prefill_stages(p, &unit, 200)).collect::<Vec<_>>(), (192..200).collect::<Vec<_>>());
+    assert_eq!((0..3).map(|page| prefill_seal_rows(page, &unit, 200)).collect::<Vec<_>>(), [Some(0), Some(64), Some(128)]);
+    // 0..256: page 3 seals after attention, from staging.
+    assert_eq!(prefill_seals(0..256, 256).unwrap().after, Some(3));
+    assert_eq!(prefill_seal_rows(3, &(0..256), 256), None);
+    assert!(prefill_stages(255, &(0..256), 256) && !prefill_stages(191, &(0..256), 256));
+    // A resumed page 1 (unit 100..128) stages its new rows; the next unit starts on page 2.
+    assert!((100..128).all(|p| prefill_stages(p, &(100..128), 300)));
+    assert_eq!(prefill_seal_rows(1, &(100..128), 300), None);
+    assert_eq!(prefill_seal_rows(2, &(128..300), 300), Some(0));
+    assert_eq!(prefill_seal_rows(3, &(128..300), 300), Some(64));
+    // Every unit of every call: a page sealed before attention reads the launch iff not staged,
+    // and the staged rows of one unit all lie in one page (one staging slot, nothing overwritten).
+    for (start, end) in [(0, 8192), (100, 300), (100, 120), (63, 4097), (64, 640)] {
+        let mut from = start;
+        for to in unit_ends(start, end, 512) {
+            let unit = from..to;
+            let seals = prefill_seals(unit.clone(), end).unwrap();
+            let staged: Vec<usize> = unit.clone().filter(|&p| prefill_stages(p, &unit, end)).map(seal_page).collect();
+            assert!(staged.windows(2).all(|pair| pair[0] == pair[1]), "{unit:?} stages one page");
+            for page in seals.before.clone() {
+                let launch = prefill_seal_rows(page, &unit, end);
+                let whole = page * 64 >= unit.start && (page + 1) * 64 <= unit.end;
+                assert_eq!(launch.is_some(), whole && !staged.contains(&page), "{unit:?} page {page}");
+            }
+            if let Some(page) = seals.after { assert_eq!(prefill_seal_rows(page, &unit, end), None); }
+            from = to;
+        }
+    }
+}
+
+#[test]
+fn seal_lists_cover_a_commit_and_a_prefill_launch() {
+    let list = BmsSealList::new(16, 4096).unwrap();
+    assert_eq!(list.entries, 16 + 64);
+    assert_eq!(list.bytes(), Ok(80 * 16));
+    assert_eq!(list.owner(), Ok(ReserveComponent { name: "kv bms seal list".into(), bytes: 1280 }));
+    assert!(BmsSealList::new(usize::MAX, 64).is_err());
 }
