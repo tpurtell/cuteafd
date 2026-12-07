@@ -1,0 +1,247 @@
+{
+ "build": "gate",
+ "profile": "smoke",
+ "defaults": {
+  "timeout_s": 2400,
+  "run_timeout_s": 3600
+ },
+ "entries": [
+  {
+   "name": "ergo-mxfp4-min",
+   "family": "ergo",
+   "config": "examples/configs/ergo-mxfp4-min.config",
+   "gpus": [
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8776",
+    "EXPERT_PORT": "19876",
+    "RTX_GPUS": "1",
+    "COORDINATOR_GPUS": "1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "Amazon-FMR/Ergo",
+    "MODEL_REVISION": "746d7568105afa62f08e88f7632cef007897e1be",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  },
+  {
+   "name": "ergo-mc-k8-compact-min",
+   "family": "ergo",
+   "config": "examples/configs/ergo-exl3-k4-mc-min.config",
+   "gpus": [
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8777",
+    "EXPERT_PORT": "19877",
+    "RTX_GPUS": "1",
+    "COORDINATOR_GPUS": "1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+    "MODEL_REVISION": "2f920e7ecf3759b894cce2a074237237c92552d8",
+    "CORE_VIEW": "k8-compact",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  },
+  {
+   "name": "ergo-mc-k8-compact-max",
+   "family": "ergo",
+   "config": "examples/configs/ergo-exl3-k4-mc-max.config",
+   "gpus": [
+    0,
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8778",
+    "EXPERT_PORT": "19878",
+    "RTX_GPUS": "2",
+    "COORDINATOR_GPUS": "0,1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+    "MODEL_REVISION": "2f920e7ecf3759b894cce2a074237237c92552d8",
+    "CORE_VIEW": "k8-compact",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  },
+  {
+   "name": "ergo-mc-original-max",
+   "family": "ergo",
+   "config": "examples/configs/ergo-exl3-k4-mc-max.config",
+   "gpus": [
+    0,
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8779",
+    "EXPERT_PORT": "19879",
+    "RTX_GPUS": "2",
+    "COORDINATOR_GPUS": "0,1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+    "MODEL_REVISION": "2f920e7ecf3759b894cce2a074237237c92552d8",
+    "CORE_VIEW": "original",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  },
+  {
+   "name": "ergo-mc-k6-compact-max",
+   "family": "ergo",
+   "config": "examples/configs/ergo-exl3-k4-mc-max.config",
+   "gpus": [
+    0,
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8780",
+    "EXPERT_PORT": "19880",
+    "RTX_GPUS": "2",
+    "COORDINATOR_GPUS": "0,1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+    "MODEL_REVISION": "2f920e7ecf3759b894cce2a074237237c92552d8",
+    "CORE_VIEW": "k6-compact",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  },
+  {
+   "name": "ergo-mc-fp8-compact-max",
+   "family": "ergo",
+   "config": "examples/configs/ergo-exl3-k4-mc-max.config",
+   "gpus": [
+    0,
+    1
+   ],
+   "sparks": [
+    "ostrich",
+    "dodo",
+    "emu",
+    "kiwi",
+    "rhea",
+    "moa"
+   ],
+   "set": {
+    "ADDR": "127.0.0.1:8781",
+    "EXPERT_PORT": "19881",
+    "RTX_GPUS": "2",
+    "COORDINATOR_GPUS": "0,1",
+    "SPARK_COUNT": "6",
+    "EXPERT_BACKEND": "spark",
+    "MODEL_ID": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+    "MODEL_REVISION": "2f920e7ecf3759b894cce2a074237237c92552d8",
+    "CORE_VIEW": "fp8-compact",
+    "SPARK_0_HOST": "ostrich",
+    "SPARK_1_HOST": "dodo",
+    "SPARK_2_HOST": "emu",
+    "SPARK_3_HOST": "kiwi",
+    "SPARK_4_HOST": "rhea",
+    "SPARK_5_HOST": "moa",
+    "SPARK_0_LANE_A": "10.55.0.1",
+    "SPARK_1_LANE_A": "10.55.0.2",
+    "SPARK_2_LANE_A": "10.55.0.3",
+    "SPARK_3_LANE_A": "10.55.0.4",
+    "SPARK_4_LANE_A": "10.55.0.5",
+    "SPARK_5_LANE_A": "10.55.0.6"
+   }
+  }
+ ]
+}
