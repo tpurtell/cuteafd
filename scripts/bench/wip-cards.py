@@ -164,6 +164,7 @@ def _compact_attempt(attempt, value_key='aggregate_tok_s'):
         cpu_psi_avg10=health.get('cpu_psi_avg10'),
         effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
         graph_captures_delta=health.get('graph_captures_delta'),
+        decode_captures_delta=health.get('decode_captures_delta'),
         dirty=bool(health.get('dirty')),
         dirty_reasons=list(health.get('dirty_reasons') or []),
         prompt_sha256=attempt.get('prompt_sha256'),
@@ -944,11 +945,12 @@ def entry_passes(entry):
 
 
 def entry_window_scale(entry):
-    """Upper-bound multiplier for sweep_window repeats and dirty-window retries."""
+    """Upper-bound multiplier for sweep_window repeats and dirty-window retries. With
+    retries, each decode window also sends one untimed prime of its own prompts."""
     window = entry.get('sweep_window') or {}
     level_repeats = int(window.get('level_repeats') or 1)
     dirty_retries = int(window.get('dirty_retries') or 0)
-    return level_repeats * (1 + dirty_retries)
+    return level_repeats * (1 + dirty_retries + (1 if dirty_retries else 0))
 
 
 def runs_context_load(profile):
@@ -4524,7 +4526,8 @@ def main():
                         'or "none" to disable); timed windows above this are marked dirty and retried')
     parser.add_argument('--window-captures-max', metavar='N|none',
                         help=f'per-window graph-capture delta threshold (integer >= 0, default {DEFAULT_WINDOW_CAPTURES_MAX}, '
-                        'or "none" to disable); timed windows above this are marked dirty and retried')
+                        'or "none" to disable; decode windows count decode/verify-cycle captures only); '
+                        'timed windows above this are marked dirty and retried')
     parser.add_argument('--dirty-window-retries', type=int, metavar='N',
                         help=f'bounded automatic re-measurements per dirty timed window (0..{MAX_DIRTY_WINDOW_RETRIES}, '
                         f'default {DEFAULT_DIRTY_WINDOW_RETRIES} for --levels/--prefill-lengths; 0 disables retries)')

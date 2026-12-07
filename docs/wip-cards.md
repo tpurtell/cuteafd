@@ -193,7 +193,15 @@ and arms for cleanup. Source worktrees are retained for inspection.
   structured `dirty_reasons` when its CPU PSI exceeds `--window-cpu-psi-max`
   (default `5.0`%, `none`/`off` disables) or its graph-capture delta exceeds
   `--window-captures-max` (default `20`, `0` requires zero captures, `none`/`off`
-  disables). Dirty windows automatically re-measure immediately (never sleeping
+  disables). A decode window counts only captures in decode/verify cycles
+  (`decode_captures_delta`, from each device's per-cycle counters; the whole delta
+  when a server has none): an exact-row arm capturing prefill graphs at each new
+  prompt length does so before the first token, which decode tok/s excludes.
+  Prefill and sustained windows count every capture. With retries enabled, every
+  decode window first sends its own timed prompts once, untimed and cold, so
+  attempt 0 and any retry find the same warm mapped-table (Engram) cache: a
+  retry no longer runs warm against the other arm's cold first attempt (#383).
+  This adds one untimed wave per window. Dirty windows automatically re-measure immediately (never sleeping
   or waiting for quiet host windows) up to `--dirty-window-retries` additional
   times (default `2` for `--levels`/`--prefill-lengths`; `0` disables retries
   and leaves older smoke binaries usable when thresholds and repeats are default),

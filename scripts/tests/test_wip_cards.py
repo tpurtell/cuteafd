@@ -5769,7 +5769,7 @@ def test_job_max_run_and_observer_timeout_scale_with_window_retries_and_repeats(
         if sweep_window is not None:
             e['sweep_window'] = sweep_window
         job = gen(e, tmp_path / f'case-{idx}')
-        scale = repeats * (1 + retries)
+        scale = repeats * (1 + retries + (1 if retries else 0))  # + the retry-symmetry prime
         assert cards.entry_window_scale(job['entry']) == scale
         expected_run = 300 * scale
         assert cards.job_max_run(job) - base_max_run == expected_run - 300
@@ -5789,8 +5789,9 @@ def test_job_max_run_and_observer_timeout_scale_with_window_retries_and_repeats(
                  'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 0, 'level_repeats': 1}}
     both_retry = {**both_base,
                   'sweep_window': {'cpu_psi_max_pct': 5.0, 'captures_max': 20, 'dirty_retries': 2, 'level_repeats': 2}}
-    # delta = 2 * run_delta + purge_delta = 2 * (300*6 - 300) + 2 * 60 = 3000 + 120 = 3120
-    assert cards.job_max_run({'entry': both_retry}) - cards.job_max_run({'entry': both_base}) == 3120
+    # delta = 2 * run_delta + purge_delta = 2 * (300*8 - 300) + 2 * 60 = 4200 + 120 = 4320
+    # (scale 2 * (1 + 2 retries + 1 prime) = 8)
+    assert cards.job_max_run({'entry': both_retry}) - cards.job_max_run({'entry': both_base}) == 4320
 
 
 def test_sweep_window_cli_defaults_overrides_validation_and_opt_out(entry, tmp_path, monkeypatch, capsys):

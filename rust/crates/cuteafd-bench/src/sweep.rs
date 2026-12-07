@@ -131,6 +131,10 @@ pub struct WindowHealth {
     /// Graph capture count delta over the timed window (`None` when unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_captures_delta: Option<u64>,
+    /// Decode window only: the captures judged against `captures_max`, those in
+    /// decode/verify cycles ([`decode_captures_delta`]); prefill captures are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_captures_delta: Option<u64>,
     /// True when any configured contamination threshold was exceeded.
     #[serde(default)]
     pub dirty: bool,
@@ -657,6 +661,33 @@ pub fn graph_captures_delta(graph: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// Captures outside prefill cycles over one timed window: every device's
+/// `by_cycle` captures except `prefill`. A decode window's prefill captures (an
+/// exact-row arm capturing each new prompt length) precede its first token and
+/// do not slow the decode it times. Without per-device cycle counters, the
+/// whole window delta ([`graph_captures_delta`]).
+pub fn decode_captures_delta(graph: Option<&Value>) -> Option<u64> {
+    let graph = graph?;
+    if graph.get("available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let devices = graph.get("devices").and_then(Value::as_array).filter(|devices| !devices.is_empty());
+    devices.and_then(|devices| devices.iter().try_fold(0u64, |sum, device| {
+        device.get("by_cycle")?.as_object()?.iter()
+            .filter(|(cycle, _)| cycle.as_str() != "prefill")
+            .try_fold(sum, |sum, (_, counters)| sum.checked_add(counters.get("captures").and_then(Value::as_u64).unwrap_or(0)))
+    })).or_else(|| graph_captures_delta(Some(graph)))
+}
+
+/// Which graph captures a timed window is judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureScope {
+    /// Every capture in the window (prefill windows, sustained refill).
+    All,
+    /// Decode/verify-cycle captures only ([`decode_captures_delta`]): closed decode waves.
+    Decode,
+}
+
 fn format_psi_threshold(threshold: f64) -> String {
     if (threshold * 10.0).fract().abs() < 1e-9 {
         format!("{threshold:.1}")
@@ -673,6 +704,7 @@ pub fn evaluate_window_health(
     fabric: Option<&Value>,
     graph: Option<&Value>,
     policy: &WindowPolicy,
+    scope: CaptureScope,
 ) -> WindowHealth {
     let (cpu_psi_total_delta_us, window_cpu_psi_pct) =
         compute_window_cpu_psi_pct(psi_before.total_us, psi_after.total_us, wall_s);
@@ -686,13 +718,15 @@ pub fn evaluate_window_health(
     let cpu_psi_avg10 = peak_local_avg10.or(fabric_avg10);
     let effective_cpu_psi_pct = window_cpu_psi_pct.or(fabric_window_pct).or(cpu_psi_avg10);
     let captures = graph_captures_delta(graph);
+    let decode_captures = (scope == CaptureScope::Decode).then(|| decode_captures_delta(graph)).flatten();
+    let judged = if scope == CaptureScope::Decode { decode_captures } else { captures };
     let mut dirty_reasons = Vec::new();
     if let (Some(psi), Some(max_psi)) = (effective_cpu_psi_pct, policy.cpu_psi_max_pct) {
         if psi > max_psi {
             dirty_reasons.push(format!("cpu_psi>{}%", format_psi_threshold(max_psi)));
         }
     }
-    if let (Some(delta), Some(max_captures)) = (captures, policy.captures_max) {
+    if let (Some(delta), Some(max_captures)) = (judged, policy.captures_max) {
         if delta > max_captures {
             dirty_reasons.push(format!("graph_captures>{max_captures}"));
         }
@@ -704,6 +738,7 @@ pub fn evaluate_window_health(
         cpu_psi_avg10,
         effective_cpu_psi_pct,
         graph_captures_delta: captures,
+        decode_captures_delta: decode_captures,
         dirty: !dirty_reasons.is_empty(),
         dirty_reasons,
     }
@@ -727,7 +762,7 @@ pub fn statistical_median(values: &[f64]) -> f64 {
 /// Deterministic contamination rank for selecting the least-contaminated attempt when all attempts are dirty.
 fn dirty_rank(health: &WindowHealth, policy: &WindowPolicy) -> (usize, u64, u64) {
     let reason_count = health.dirty_reasons.len();
-    let capture_excess = match (health.graph_captures_delta, policy.captures_max) {
+    let capture_excess = match (health.decode_captures_delta.or(health.graph_captures_delta), policy.captures_max) {
         (Some(delta), Some(max_c)) => delta.saturating_sub(max_c),
         _ => 0,
     };
@@ -948,7 +983,7 @@ fn sustained_point(client: &Client, c: usize, concurrency: &crate::sustained::Op
     let thermal = client.thermal_since(thermal_mark);
     let fabric = client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p));
     let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
-    let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+    let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::All);
     let contaminated = window_health.dirty;
     Ok(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
         per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
@@ -1012,8 +1047,8 @@ fn measure_with_policy(
             if let Some(hit) = results.iter().flatten().map(|r| r.chat.timing.cached_tokens).find(|&n| n > 0) {
                 if let Some(attempt) = retry_attempt {
                     bail!(
-                        "C{c} {phase}: dirty retry attempt {attempt} reported {hit} cached tokens; \
-                        cold retries require zero prefix-cache reuse (server must honour {} or run with PREFIX_CACHE_ENTRIES=0)",
+                        "C{c} {phase}: timed attempt {attempt} reported {hit} cached tokens; \
+                        with dirty retries, the cold prime and every attempt require zero prefix-cache reuse (server must honour {} or run with PREFIX_CACHE_ENTRIES=0)",
                         crate::client::COLD_HEADER,
                     );
                 }
@@ -1045,6 +1080,16 @@ fn measure_with_policy(
             format!("{phase}/c{c}")
         };
 
+        // With retries, one untimed cold send of the window's own prompts precedes
+        // attempt 0, so every attempt in every arm follows the same history. A retry
+        // re-sends those prompts, and the Engram/mapped-table cache they filled (and
+        // any exact-row graphs) would otherwise make a retried window faster than the
+        // other arm's first attempt at it.
+        if policy.dirty_retries > 0 {
+            uncached(batch(&timed_prompts, true), true, None)?
+                .into_iter().collect::<Result<Vec<_>>>()
+                .with_context(|| format!("C{c} {phase} w{} retry-symmetry prime", repeat_idx + 1))?;
+        }
         let mut attempts = Vec::new();
         for attempt in 0..=policy.dirty_retries {
             let mark = client.thermal_mark();
@@ -1069,7 +1114,10 @@ fn measure_with_policy(
             let wall_s = wall_start.elapsed().as_secs_f64();
             let psi_after = psi_sampler();
             let timed_thermal = client.thermal_since(timed_mark);
-            let results = uncached(timed_results, cold || repeat.is_some() || c1.is_some(), (attempt > 0).then_some(attempt))?;
+            // After the prime, attempt 0 must also find no cached prefix.
+            let primed = policy.dirty_retries > 0;
+            let results = uncached(timed_results, cold || primed || repeat.is_some() || c1.is_some(),
+                primed.then_some(attempt))?;
             let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
             let after = phase_counters(client);
             let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
@@ -1092,15 +1140,15 @@ fn measure_with_policy(
             };
             let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
             let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
-            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::Decode);
             let dirty = window_health.dirty;
             if dirty && attempt < policy.dirty_retries {
                 eprintln!(
-                    "sweep pass {pass} {phase} C{c} w{}/{} attempt {} dirty ({}; psi={:?}, captures={:?}); retrying ({}/{})",
+                    "sweep pass {pass} {phase} C{c} w{}/{} attempt {} dirty ({}; psi={:?}, decode captures={:?}); retrying ({}/{})",
                     repeat_idx + 1, repeat_count, attempt,
                     window_health.dirty_reasons.join(", "),
                     window_health.effective_cpu_psi_pct,
-                    window_health.graph_captures_delta,
+                    window_health.decode_captures_delta,
                     attempt + 1, policy.dirty_retries,
                 );
             }
@@ -1259,7 +1307,7 @@ fn prefill_with_policy(
             let t = chat.timing;
             anyhow::ensure!(t.cached_tokens == 0, "{length}-token cold prefill reused {} cached tokens", t.cached_tokens);
             crate::prefill::validate(timed_text.tokens, t.prompt_tokens)?;
-            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::All);
             let dirty = window_health.dirty;
             if dirty && attempt < policy.dirty_retries {
                 eprintln!(
@@ -2064,7 +2112,7 @@ mod tests {
         let clean_graph = serde_json::json!({"available": true, "captures": 20, "zero_captures": false,
             "devices": [{"device": 0, "totals": {"captures": 20}}]});
         // Exactly 100_000 us / 2.0 s = 5.0% and captures == 20: strict `>` means clean.
-        let boundary = evaluate_window_health(before, after_boundary, 2.0, None, Some(&clean_graph), &policy);
+        let boundary = evaluate_window_health(before, after_boundary, 2.0, None, Some(&clean_graph), &policy, CaptureScope::All);
         assert_eq!(boundary.cpu_psi_total_delta_us, Some(100_000));
         assert!((boundary.window_cpu_psi_pct.unwrap() - 5.0).abs() < 1e-9);
         assert_eq!(boundary.cpu_psi_avg10, Some(2.50));
@@ -2075,7 +2123,7 @@ mod tests {
         let after_dirty = CpuPsiReading { total_us: Some(1_125_000), avg10: Some(3.0) };
         let dirty_graph = serde_json::json!({"available": true, "captures": 10,
             "devices": [{"device": 0, "totals": {"captures": 11}}, {"device": 1, "totals": {"captures": 10}}]});
-        let both = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &policy);
+        let both = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &policy, CaptureScope::All);
         assert!((both.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
         assert_eq!(both.graph_captures_delta, Some(21));
         assert!(both.dirty);
@@ -2083,7 +2131,7 @@ mod tests {
 
         // Disabled thresholds (`None`) never mark dirty, while raw metrics stay recorded.
         let disabled = WindowPolicy { cpu_psi_max_pct: None, captures_max: None, dirty_retries: 0, level_repeats: 1 };
-        let off = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &disabled);
+        let off = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &disabled, CaptureScope::All);
         assert!(!off.dirty && off.dirty_reasons.is_empty());
         assert!((off.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
         assert_eq!(off.graph_captures_delta, Some(21));
@@ -2092,7 +2140,7 @@ mod tests {
         // unavailable graph yields None rather than 0.
         let reset = CpuPsiReading { total_us: Some(500_000), avg10: Some(1.0) };
         let unavail_graph = serde_json::json!({"available": false, "reason": "no start sample"});
-        let unknown = evaluate_window_health(before, reset, 2.0, None, Some(&unavail_graph), &policy);
+        let unknown = evaluate_window_health(before, reset, 2.0, None, Some(&unavail_graph), &policy, CaptureScope::All);
         assert_eq!(unknown.cpu_psi_total_delta_us, None);
         assert_eq!(unknown.window_cpu_psi_pct, None);
         assert_eq!(unknown.effective_cpu_psi_pct, Some(1.25)); // falls back to avg10
@@ -2102,8 +2150,36 @@ mod tests {
         // Zero-tolerance captures threshold (`Some(0)`): 1 capture is dirty, 0 is clean.
         let strict_cap = WindowPolicy { captures_max: Some(0), ..WindowPolicy::default() };
         let one_cap = serde_json::json!({"available": true, "captures": 1, "devices": []});
-        let strict = evaluate_window_health(before, before, 1.0, None, Some(&one_cap), &strict_cap);
+        let strict = evaluate_window_health(before, before, 1.0, None, Some(&one_cap), &strict_cap, CaptureScope::All);
         assert!(strict.dirty && strict.dirty_reasons == vec!["graph_captures>0"]);
+    }
+
+    #[test]
+    fn decode_windows_judge_only_decode_and_verify_captures() {
+        // #383: an exact-row arm captures ~142 prefill graphs at each new prompt length;
+        // they precede the first token, so a decode window stays clean on them.
+        let idle = CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.1) };
+        let policy = WindowPolicy::default();
+        let graph = |prefill: u64, verify: u64| serde_json::json!({"available": true, "captures": prefill + verify,
+            "devices": [{"device": 0, "totals": {"captures": prefill + verify},
+                         "by_cycle": {"prefill": {"captures": prefill}, "verify": {"captures": verify, "hits": 9}}},
+                        {"device": 1, "totals": {"captures": 0}, "by_cycle": {"decode": {"hits": 4}}}]});
+        let prefill_only = graph(142, 0);
+        let decode = evaluate_window_health(idle, idle, 2.0, None, Some(&prefill_only), &policy, CaptureScope::Decode);
+        assert_eq!((decode.graph_captures_delta, decode.decode_captures_delta), (Some(142), Some(0)));
+        assert!(!decode.dirty, "{decode:?}");
+        // Prefill and sustained windows still judge every capture.
+        let all = evaluate_window_health(idle, idle, 2.0, None, Some(&prefill_only), &policy, CaptureScope::All);
+        assert_eq!(all.decode_captures_delta, None);
+        assert_eq!(all.dirty_reasons, vec!["graph_captures>20"]);
+        // Captures in verify cycles still dirty a decode window.
+        let verify = evaluate_window_health(idle, idle, 2.0, None, Some(&graph(142, 21)), &policy, CaptureScope::Decode);
+        assert_eq!(verify.decode_captures_delta, Some(21));
+        assert_eq!(verify.dirty_reasons, vec!["graph_captures>20"]);
+        // Without per-device cycle counters, the whole delta is judged.
+        let flat = serde_json::json!({"available": true, "captures": 30, "devices": [{"device": 0, "totals": {"captures": 30}}]});
+        assert_eq!(decode_captures_delta(Some(&flat)), Some(30));
+        assert_eq!(decode_captures_delta(Some(&serde_json::json!({"available": false}))), None);
     }
 
     #[test]
@@ -2227,10 +2303,10 @@ mod tests {
     #[test]
     fn bounded_retry_stops_on_first_clean_and_preserves_identical_prompt_and_output_hashes() {
         use std::sync::atomic::Ordering;
-        // 1 warm chat + 2 timed chats (attempt 0 dirty by captures=25, attempt 1 clean captures=0).
-        // Retries cap is 3, so attempt 2 must NOT run.
+        // 1 warm chat + 1 untimed prime + 2 timed chats (attempt 0 dirty by captures=25,
+        // attempt 1 clean captures=0). Retries cap is 3, so attempt 2 must NOT run.
         let (addr, done, prompts, server) = spawn_scripted_sweep_server(
-            vec![2, 10, 10],
+            vec![2, 2, 10, 10],
             vec![0, 25, 25, 25], // attempt 0 delta=25 (>20 dirty), attempt 1 delta=0 (clean)
         );
         let client = Client::new(&format!("http://{addr}"), None, Default::default());
@@ -2246,9 +2322,10 @@ mod tests {
         server.join().unwrap();
 
         let sent = prompts.lock().unwrap().clone();
-        assert_eq!(sent.len(), 3, "1 warm + 2 timed attempts (early stop after clean attempt 1)");
+        assert_eq!(sent.len(), 4, "1 warm + 1 prime + 2 timed attempts (early stop after clean attempt 1)");
         assert_ne!(sent[0], sent[1], "warm and timed prompts are distinct");
-        assert_eq!(sent[1], sent[2], "retry attempt 1 re-sent the exact same timed prompt as attempt 0");
+        assert_eq!(sent[1], sent[2], "the prime sends attempt 0's own prompt");
+        assert_eq!(sent[2], sent[3], "retry attempt 1 re-sent the exact same timed prompt as attempt 0");
         assert_eq!(point.attempts.len(), 2);
         assert!(point.attempts[0].window_health.dirty);
         assert_eq!(point.attempts[0].window_health.dirty_reasons, vec!["graph_captures>20"]);
@@ -2270,7 +2347,7 @@ mod tests {
         // attempt 1: 150_000 us delta (lower PSI) + captures=0 (1 reason) -> LEAST contaminated!
         // attempt 2: 400_000 us delta (higher PSI) + captures=0 (1 reason)
         let (addr, done, prompts, server) = spawn_scripted_sweep_server(
-            vec![2, 10, 10, 10],
+            vec![2, 2, 10, 10, 10],
             vec![0, 30, 30, 30, 30, 30],
         );
         let client = Client::new(&format!("http://{addr}"), None, Default::default());
@@ -2291,9 +2368,8 @@ mod tests {
         server.join().unwrap();
 
         let sent = prompts.lock().unwrap().clone();
-        assert_eq!(sent.len(), 4, "1 warm + 3 attempts (1 + 2 retries)");
-        assert_eq!(sent[1], sent[2]);
-        assert_eq!(sent[1], sent[3]);
+        assert_eq!(sent.len(), 5, "1 warm + 1 prime + 3 attempts (1 + 2 retries)");
+        assert!(sent[2..].iter().all(|prompt| prompt == &sent[1]));
         assert_eq!(point.attempts.len(), 3);
         assert!(point.attempts.iter().all(|a| a.window_health.dirty));
         assert!(point.contaminated, "all attempts dirty must flag contaminated=true");
@@ -2409,7 +2485,7 @@ mod tests {
         // Arm A: K=3, repeat 0 clean (delta 0), repeat 1 attempt 0 dirty (delta 25) -> retry clean (delta 0), repeat 2 clean (delta 0).
         // Stats calls: 2 per timed attempt -> 8 stats calls for 4 attempts.
         let (addr_a, done_a, prompts_a, server_a) = spawn_scripted_sweep_server(
-            vec![2, 10, 20, 15, 12], // warm, r0a0, r1a0(dirty), r1a1(clean), r2a0
+            vec![2, 2, 10, 2, 20, 15, 2, 12], // warm, p0, r0a0, p1, r1a0(dirty), r1a1(clean), p2, r2a0
             vec![0, 0, 0, 25, 25, 25, 25, 25],
         );
         let client_a = Client::new(&format!("http://{addr_a}"), None, Default::default());
@@ -2422,7 +2498,7 @@ mod tests {
 
         // Arm B: K=3, all 3 repeats clean on attempt 0 (0 retries).
         let (addr_b, done_b, prompts_b, server_b) = spawn_scripted_sweep_server(
-            vec![2, 12, 10, 15], // warm, r0a0, r1a0, r2a0
+            vec![2, 2, 12, 2, 10, 2, 15], // warm, p0, r0a0, p1, r1a0, p2, r2a0
             vec![0, 0, 0, 0, 0, 0],
         );
         let client_b = Client::new(&format!("http://{addr_b}"), None, Default::default());
@@ -2433,14 +2509,17 @@ mod tests {
 
         let sent_a = prompts_a.lock().unwrap().clone();
         let sent_b = prompts_b.lock().unwrap().clone();
-        assert_eq!(sent_a.len(), 5, "Arm A: 1 warm + r0a0 + r1a0 + r1a1 + r2a0");
-        assert_eq!(sent_b.len(), 4, "Arm B: 1 warm + r0a0 + r1a0 + r2a0");
-        // Arm A's retry on r1 re-sent the exact same prompt as r1a0 and Arm B's r1a0!
+        assert_eq!(sent_a.len(), 8, "Arm A: 1 warm + p0 r0a0 + p1 r1a0 r1a1 + p2 r2a0");
+        assert_eq!(sent_b.len(), 7, "Arm B: 1 warm + p0 r0a0 + p1 r1a0 + p2 r2a0");
+        // #383: every window's attempt 0 follows one send of its own prompt in both arms,
+        // so Arm A's retry and Arm B's clean first attempt see the same cache history.
         assert_eq!(sent_a[0], sent_b[0], "same warm prompt");
-        assert_eq!(sent_a[1], sent_b[1], "same r0 prompt");
-        assert_eq!(sent_a[2], sent_a[3], "Arm A r1 retry reused exact r1 prompt");
-        assert_eq!(sent_a[2], sent_b[2], "Arm A r1 matches Arm B r1");
-        assert_eq!(sent_a[4], sent_b[3], "same r2 prompt");
+        for (a, b) in [(1, 1), (3, 3), (6, 5)] {
+            assert_eq!(sent_a[a], sent_a[a + 1], "Arm A primes window prompt {a}");
+            assert_eq!(sent_b[b], sent_b[b + 1], "Arm B primes window prompt {b}");
+            assert_eq!(sent_a[a], sent_b[b], "both arms prime the same prompt");
+        }
+        assert_eq!(sent_a[4], sent_a[5], "Arm A r1 retry reused exact r1 prompt");
 
         assert_eq!(pt_a.windows.len(), 3);
         assert_eq!(pt_a.windows[1].attempts.len(), 2);
@@ -2798,11 +2877,11 @@ mod tests {
             assert!(!pt.contaminated);
         }
 
-        // 2. Even when dirty_retries=2 is passed to `measure_with_policy`, a clean attempt 0
-        //    of c1_context still omits COLD_HEADER (only retries send it; `run_configured`
-        //    enforces an API key up front whenever dirty_retries > 0).
+        // 2. With dirty_retries=2, a clean attempt 0 of c1_context still omits COLD_HEADER;
+        //    only the untimed retry-symmetry prime before it and retries send it
+        //    (`run_configured` enforces an API key up front whenever dirty_retries > 0).
         {
-            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 5);
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![0, 0], 5);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
             let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
             let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
@@ -2812,8 +2891,10 @@ mod tests {
             server.join().unwrap();
 
             let seen = log.lock().unwrap().clone();
-            assert_eq!(seen.len(), 2);
-            assert!(seen.iter().all(|r| !r.cold_header && r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(seen.len(), 3, "warm + prime + attempt 0");
+            assert!(seen.iter().all(|r| r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(seen.iter().map(|r| r.cold_header).collect::<Vec<_>>(), [false, true, false], "{seen:?}");
+            assert_eq!(seen[1].prompt, seen[2].prompt, "the prime sends attempt 0's prompt");
             assert_eq!(pt.selected_attempt, Some(0));
             assert!(!pt.contaminated);
         }
@@ -2855,11 +2936,12 @@ mod tests {
             server.join().unwrap();
 
             let seen = log.lock().unwrap().clone();
-            assert_eq!(seen.len(), 3, "c1_context: 1 warm + 2 timed attempts");
+            assert_eq!(seen.len(), 4, "c1_context: 1 warm + 1 prime + 2 timed attempts");
             assert!(!seen[0].cold_header && seen[0].cached_tokens == 0, "c1 warm-up omits COLD_HEADER: {seen:?}");
-            assert!(!seen[1].cold_header && seen[1].cached_tokens == 0, "c1 attempt 0 omits COLD_HEADER: {seen:?}");
-            assert!(seen[2].cold_header && seen[2].cached_tokens == 0, "c1 dirty retry sends COLD_HEADER: {seen:?}");
-            assert_eq!(seen[1].prompt, seen[2].prompt);
+            assert!(seen[1].cold_header && seen[1].cached_tokens == 0, "c1 prime sends COLD_HEADER: {seen:?}");
+            assert!(!seen[2].cold_header && seen[2].cached_tokens == 0, "c1 attempt 0 omits COLD_HEADER: {seen:?}");
+            assert!(seen[3].cold_header && seen[3].cached_tokens == 0, "c1 dirty retry sends COLD_HEADER: {seen:?}");
+            assert!(seen[2..].iter().all(|r| r.prompt == seen[1].prompt));
             assert_eq!(pt.selected_attempt, Some(1));
             assert_eq!(pt.cached_tokens, Some(0));
             assert!(!pt.contaminated);
@@ -2877,14 +2959,18 @@ mod tests {
             server.join().unwrap();
 
             let seen = log.lock().unwrap().clone();
-            assert_eq!(seen.len(), 12, "C4: 4 warm + 4 attempt0 + 4 attempt1");
-            assert!(seen[..8].iter().all(|r| !r.cold_header && r.cached_tokens == 0), "warm & attempt0 non-cold");
-            assert!(seen[8..12].iter().all(|r| r.cold_header && r.cached_tokens == 0), "attempt1 retry must be cold");
-            let mut a0_prompts: Vec<_> = seen[4..8].iter().map(|r| r.prompt.clone()).collect();
-            let mut a1_prompts: Vec<_> = seen[8..12].iter().map(|r| r.prompt.clone()).collect();
-            a0_prompts.sort();
-            a1_prompts.sort();
-            assert_eq!(a0_prompts, a1_prompts, "C4 retry must re-send identical prompts");
+            assert_eq!(seen.len(), 16, "C4: 4 warm + 4 prime + 4 attempt0 + 4 attempt1");
+            assert!(seen[..4].iter().all(|r| !r.cold_header && r.cached_tokens == 0), "warm non-cold");
+            assert!(seen[4..8].iter().all(|r| r.cold_header && r.cached_tokens == 0), "prime must be cold");
+            assert!(seen[8..12].iter().all(|r| !r.cold_header && r.cached_tokens == 0), "attempt0 non-cold");
+            assert!(seen[12..16].iter().all(|r| r.cold_header && r.cached_tokens == 0), "attempt1 retry must be cold");
+            let sorted = |range: std::ops::Range<usize>| {
+                let mut prompts: Vec<_> = seen[range].iter().map(|r| r.prompt.clone()).collect();
+                prompts.sort();
+                prompts
+            };
+            assert_eq!(sorted(4..8), sorted(8..12), "C4 prime sends attempt 0's prompts");
+            assert_eq!(sorted(8..12), sorted(12..16), "C4 retry must re-send identical prompts");
             assert_eq!(pt.selected_attempt, Some(1));
             assert!(!pt.contaminated);
             assert_eq!(pt.prompt_sha256, pt.attempts[0].prompt_sha256);
@@ -2906,11 +2992,10 @@ mod tests {
             server.join().unwrap();
 
             let seen = log.lock().unwrap().clone();
-            assert_eq!(seen.len(), 3, "{phase}: 1 warm + 2 timed attempts");
-            assert!(!seen[0].cold_header && seen[0].cached_tokens == 0);
-            assert!(!seen[1].cold_header && seen[1].cached_tokens == 0);
-            assert!(seen[2].cold_header && seen[2].cached_tokens == 0);
-            assert_eq!(seen[1].prompt, seen[2].prompt);
+            assert_eq!(seen.len(), 4, "{phase}: 1 warm + 1 prime + 2 timed attempts");
+            assert_eq!(seen.iter().map(|r| r.cold_header).collect::<Vec<_>>(), [false, true, false, true], "{seen:?}");
+            assert!(seen.iter().all(|r| r.cached_tokens == 0), "{seen:?}");
+            assert!(seen[2..].iter().all(|r| r.prompt == seen[1].prompt));
             assert_eq!(pt.selected_attempt, Some(1));
             assert!(!pt.contaminated);
         }
@@ -2936,7 +3021,8 @@ mod tests {
                 .unwrap_err().to_string();
             done.store(true, Ordering::Relaxed);
             server.join().unwrap();
-            assert!(err.contains("dirty retry attempt 1 reported 72 cached tokens"), "{phase} C{c}: {err}");
+            // The cold prime left the prompt cached, so the timed attempt 0 already fails.
+            assert!(err.contains("timed attempt 0 reported 72 cached tokens"), "{phase} C{c}: {err}");
         }
     }
 
@@ -3141,7 +3227,8 @@ mod tests {
             assert!(seen[5].cold_header && seen[5].auth_header.as_deref() == Some("Bearer test-key"), "{seen:?}");
         }
 
-        // 5. Authorised dirty_retries > 0 on levels and c1_context sends COLD_HEADER + Bearer key on retries.
+        // 5. Authorised dirty_retries > 0 on levels and c1_context sends COLD_HEADER + Bearer key
+        //    on the retry-symmetry prime and on retries.
         {
             let (addr, done, log, server) = spawn_prefix_caching_sweep_server(
                 ColdHeaderMode::RequireAuth("test-key"), vec![0, 25, 25, 25], 2,
@@ -3157,10 +3244,10 @@ mod tests {
             assert_eq!(sweep.points[0].selected_attempt, Some(1));
             assert!(!sweep.points[0].contaminated);
             let seen = log.lock().unwrap();
-            assert_eq!(seen.len(), 6, "C2: 2 warm + 2 attempt0 + 2 cold retry");
-            assert!(seen[..4].iter().all(|r| !r.cold_header), "{seen:?}");
-            assert!(seen[4..6].iter().all(|r| r.cold_header && r.auth_header.as_deref() == Some("Bearer test-key")
-                && r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(seen.len(), 8, "C2: 2 warm + 2 cold prime + 2 attempt0 + 2 cold retry");
+            let cold = |r: &RecordedChat| r.cold_header && r.auth_header.as_deref() == Some("Bearer test-key") && r.cached_tokens == 0;
+            assert!(seen[..2].iter().chain(&seen[4..6]).all(|r| !r.cold_header), "{seen:?}");
+            assert!(seen[2..4].iter().chain(&seen[6..8]).all(cold), "{seen:?}");
         }
         {
             let (addr, done, log, server) = spawn_prefix_caching_sweep_server(
@@ -3177,10 +3264,11 @@ mod tests {
             assert_eq!(sweep.points[0].selected_attempt, Some(1));
             assert!(!sweep.points[0].contaminated);
             let seen = log.lock().unwrap();
-            assert_eq!(seen.len(), 3, "c1_context: 1 warm + 1 attempt0 + 1 cold retry");
-            assert!(!seen[0].cold_header && !seen[1].cold_header, "{seen:?}");
-            assert!(seen[2].cold_header && seen[2].auth_header.as_deref() == Some("Bearer test-key")
-                && seen[2].cached_tokens == 0, "{seen:?}");
+            assert_eq!(seen.len(), 4, "c1_context: 1 warm + 1 cold prime + 1 attempt0 + 1 cold retry");
+            assert!(!seen[0].cold_header && !seen[2].cold_header, "{seen:?}");
+            for r in [&seen[1], &seen[3]] {
+                assert!(r.cold_header && r.auth_header.as_deref() == Some("Bearer test-key") && r.cached_tokens == 0, "{seen:?}");
+            }
         }
     }
 }
