@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 import json
+import re
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -176,6 +177,7 @@ def test_ergo_namespace_is_registered_opt_in_and_hashed_for_placement(ergo):
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/ergo.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2
-    # Opt-in: WIP builds default to glmf only, so default exports are unchanged.
+    # Opt-in: the WIP default families are the qualified ones, without ergo, so default exports are unchanged.
     wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf}' in wip
+    default = re.search(r'CUTEAFD_WIP_LIVE_ROW_FAMILIES-([a-z0-9_,]+)\}', wip)
+    assert default and "ergo" not in default.group(1).split(","), default
