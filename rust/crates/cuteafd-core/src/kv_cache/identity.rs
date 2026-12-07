@@ -128,20 +128,19 @@ impl KvRecords {
         })
     }
 
-    /// Bytes of one page of `rows` tokens: `rows` records, plus the block headers (of the
-    /// build's [`super::KV_BMS_HEADER_CODE`]) of every BMS page; `None` for checkpoint-native
-    /// records and for BMS MLA records of another latent width, which have no BMS layout.
+    /// Bytes of one page of `rows` tokens: `rows` records, plus the block headers of every BMS
+    /// page; `None` for checkpoint-native records and for BMS MLA records of another latent
+    /// width, which have no BMS layout.
     pub const fn page_bytes(self, rows: usize) -> Option<usize> {
-        let code = super::int_format::KV_BMS_HEADER_CODE;
         Some(match self {
             Self::Mla { layout, latent, rope } if layout.is_bms() => {
                 if latent != MLA_LATENT_DIMS { return None; }
-                layout.page_bytes(rope, code, rows)
+                layout.page_bytes(rope, rows)
             }
             Self::GqaBmsRows { layout, kv_heads, head_dim } =>
-                BmsPageLayout::gqa_rows(layout, kv_heads, head_dim, head_dim, code, rows).stride(),
+                BmsPageLayout::gqa_rows(layout, kv_heads, head_dim, head_dim, rows).stride(),
             Self::GqaBmsPlanes { layout, kv_heads, head_dim } => {
-                let [k, v] = BmsPageLayout::gqa_planes(layout, kv_heads, head_dim, code, rows);
+                let [k, v] = BmsPageLayout::gqa_planes(layout, kv_heads, head_dim, rows);
                 k.stride() + v.stride()
             }
             _ => match self.record_bytes() { Some(bytes) => rows * bytes, None => return None },
@@ -470,7 +469,6 @@ mod tests {
 
     #[test]
     fn bms_pages_have_their_own_identity_and_page_bytes() {
-        use super::super::int_format::KV_BMS_HEADER_CODE;
         let rows = KvRecords::gqa_serving_rows(GqaRowServingLayout::I4m, 8, 128);
         assert_eq!(rows, KvRecords::GqaBmsRows { layout: GqaBmsKvLayout::I4m, kv_heads: 8, head_dim: 128 });
         assert_eq!(rows.to_string(), "gqa_rows-i4m-v1[8x128]");
@@ -480,10 +478,10 @@ mod tests {
         assert_eq!(KvRecords::mla(MlaKvLayout::I4m).to_string(), "mla-i4m:bf16-v1[512+64]");
         assert_eq!(KvRecords::mla(MlaKvLayout::I4mRopeI8).to_string(), "mla-i4m:i8-v1[512+64]");
         // Token records are K1's; a page adds its four headers.
-        assert_eq!((rows.record_bytes(), rows.page_bytes(64)), (Some(1_104), Some(75_072)));
-        assert_eq!(KvRecords::mla(MlaKvLayout::I4m).page_bytes(64), Some(27_776));
-        assert_eq!(KvRecords::Mla { layout: MlaKvLayout::I4m, latent: 512, rope: 0 }.page_bytes(64), Some(19_584));
-        assert_eq!(KvRecords::mla(MlaKvLayout::I4mRopeI8).page_bytes(64), Some(23_680));
+        assert_eq!((rows.record_bytes(), rows.page_bytes(64)), (Some(1_104), Some(74_880)));
+        assert_eq!(KvRecords::mla(MlaKvLayout::I4m).page_bytes(64), Some(27_712));
+        assert_eq!(KvRecords::Mla { layout: MlaKvLayout::I4m, latent: 512, rope: 0 }.page_bytes(64), Some(19_520));
+        assert_eq!(KvRecords::mla(MlaKvLayout::I4mRopeI8).page_bytes(64), Some(23_616));
         // A BMS MLA record of another latent width has no BMS page: it fails closed.
         assert_eq!(KvRecords::Mla { layout: MlaKvLayout::I4m, latent: 256, rope: 64 }.page_bytes(64), None);
         // Every GQA record kind resolving to a BMS format carries its headers.
@@ -492,20 +490,20 @@ mod tests {
             let records = KvRecords::gqa_serving_rows(layout, kv_heads, head_dim);
             let token = records.record_bytes().unwrap();
             let page = records.page_bytes(64).unwrap();
-            assert_eq!(page, layout.page_bytes(kv_heads, head_dim, KV_BMS_HEADER_CODE, 64));
+            assert_eq!(page, layout.page_bytes(kv_heads, head_dim, 64));
             assert!(page > 64 * token, "{records}: headers on top of the token records");
         }
         for (layout, kv_heads, head_dim) in [(GqaPlaneServingLayout::I4m, 4, 128), (GqaPlaneServingLayout::I8I4m, 2, 128)] {
             let records = KvRecords::gqa_serving_planes(layout, kv_heads, head_dim);
-            assert_eq!(records.page_bytes(64), Some(layout.plane_page_bytes(kv_heads, head_dim, KV_BMS_HEADER_CODE, 64)
+            assert_eq!(records.page_bytes(64), Some(layout.plane_page_bytes(kv_heads, head_dim, 64)
                 .into_iter().sum()));
             assert!(records.page_bytes(64).unwrap() > 64 * records.record_bytes().unwrap(), "{records}");
         }
         assert_eq!(KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I4m, 8, 128).page_bytes(64),
-            Some(2 * (64 * 560 + 4 * 560)));
+            Some(2 * (64 * 560 + 4 * 528)));
         let planes = KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8I4m, 8, 128);
-        assert_eq!(planes.page_bytes(64), Some(64 * 1_072 + 64 * 560 + 4 * 560));
-        assert_eq!(planes.page_bytes(64), Some(GqaPlaneServingLayout::I8I4m.plane_page_bytes(8, 128, KV_BMS_HEADER_CODE, 64)
+        assert_eq!(planes.page_bytes(64), Some(64 * 1_072 + 64 * 560 + 4 * 528));
+        assert_eq!(planes.page_bytes(64), Some(GqaPlaneServingLayout::I8I4m.plane_page_bytes(8, 128, 64)
             .into_iter().sum()));
         // Every other record's page is rows x record, as before.
         for records in every_records() {

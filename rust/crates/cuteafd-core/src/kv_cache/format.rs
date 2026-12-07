@@ -523,19 +523,19 @@ impl MlaKvLayout {
     /// Whether these are BMS pages (the token records are [`Self::int`]'s K1 `i4` records).
     pub const fn is_bms(self) -> bool { matches!(self, Self::I4m | Self::I4mRopeI8) }
 
-    /// The BMS page of a layer with `rope` RoPE dims (0: NoPE), `rows` per page, headers of
-    /// `code`; `None` for every non-BMS layout.
-    pub const fn bms_page(self, rope: usize, code: KvIntCode, rows: usize) -> Option<BmsPageLayout> {
+    /// The BMS page of a layer with `rope` RoPE dims (0: NoPE), `rows` per page; `None` for
+    /// every non-BMS layout.
+    pub const fn bms_page(self, rope: usize, rows: usize) -> Option<BmsPageLayout> {
         match (self.is_bms(), self.int_for(rope)) {
-            (true, Some(int)) => Some(BmsPageLayout::mla(int.rope, code, rows)),
+            (true, Some(int)) => Some(BmsPageLayout::mla(int.rope, rows)),
             _ => None,
         }
     }
 
     /// Bytes of one page of `rows` 512-latent tokens of a layer with `rope` RoPE dims: `rows`
     /// records, plus the block headers of a BMS page.
-    pub const fn page_bytes(self, rope: usize, code: KvIntCode, rows: usize) -> usize {
-        match self.bms_page(rope, code, rows) {
+    pub const fn page_bytes(self, rope: usize, rows: usize) -> usize {
+        match self.bms_page(rope, rows) {
             Some(page) => page.stride(),
             None => rows * self.record_bytes_for(MLA_LATENT_DIMS, rope),
         }
@@ -980,11 +980,11 @@ impl GqaPlaneServingLayout {
     }
 
     /// K and V plane page bytes of `rows` tokens: `rows` plane records, plus the block headers
-    /// (of `code`) of a BMS plane.
-    pub const fn plane_page_bytes(self, heads: usize, dim: usize, code: KvIntCode, rows: usize) -> [usize; 2] {
+    /// of a BMS plane.
+    pub const fn plane_page_bytes(self, heads: usize, dim: usize, rows: usize) -> [usize; 2] {
         match self.bms_layout() {
             Some(bms) => {
-                let [k, v] = BmsPageLayout::gqa_planes(bms, heads, dim, code, rows);
+                let [k, v] = BmsPageLayout::gqa_planes(bms, heads, dim, rows);
                 [k.stride(), v.stride()]
             }
             None => {
@@ -1218,11 +1218,10 @@ impl GqaRowServingLayout {
         }
     }
 
-    /// Bytes of one page of `rows` tokens: `rows` records, plus the block headers (of `code`)
-    /// of a BMS page.
-    pub const fn page_bytes(self, kv_heads: usize, head_dim: usize, code: KvIntCode, rows: usize) -> usize {
+    /// Bytes of one page of `rows` tokens: `rows` records, plus the block headers of a BMS page.
+    pub const fn page_bytes(self, kv_heads: usize, head_dim: usize, rows: usize) -> usize {
         match self.bms_layout() {
-            Some(bms) => BmsPageLayout::gqa_rows(bms, kv_heads, head_dim, head_dim, code, rows).stride(),
+            Some(bms) => BmsPageLayout::gqa_rows(bms, kv_heads, head_dim, head_dim, rows).stride(),
             None => rows * self.record_bytes(kv_heads, head_dim),
         }
     }
@@ -1537,7 +1536,6 @@ parse_layout!(DsparkRingKvLayout, KvPrecision);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::int_format::KV_BMS_HEADER_CODE;
 
     fn round_trips<L: PhysicalKvLayout + PartialEq + std::fmt::Debug + std::str::FromStr<Err = KvFormatError>>() {
         for &layout in L::ALL { assert!(!layout.bms()); }
@@ -2008,13 +2006,13 @@ mod tests {
         assert_eq!((GqaRowServingLayout::I4m.program_tag(), GqaRowServingLayout::I8I4m.program_tag()), ("i4m", "i8_i4m"));
         // Token records are K1's; pages add the headers.
         assert_eq!((I4m.record_bytes(), I4m.nope_record_bytes(), I4mRopeI8.record_bytes()), (416, 288, 352));
-        assert_eq!((I4m.page_bytes(64, KV_BMS_HEADER_CODE, 64), I4mRopeI8.page_bytes(64, KV_BMS_HEADER_CODE, 64),
-            I4m.page_bytes(0, KV_BMS_HEADER_CODE, 64)), (27_776, 23_680, 19_584));
+        assert_eq!((I4m.page_bytes(64, 64), I4mRopeI8.page_bytes(64, 64),
+            I4m.page_bytes(0, 64)), (27_712, 23_616, 19_520));
         assert_eq!(GqaRowServingLayout::I4m.record_bytes(8, 128), 1_104);
-        assert_eq!(GqaRowServingLayout::I4m.page_bytes(8, 128, KV_BMS_HEADER_CODE, 64), 75_072);
-        assert_eq!(GqaRowServingLayout::I8I4m.page_bytes(8, 128, KV_BMS_HEADER_CODE, 64), 106_688);
-        assert_eq!(GqaPlaneServingLayout::I8I4m.plane_page_bytes(8, 128, KV_BMS_HEADER_CODE, 64),
-            [64 * 1_072, 64 * 560 + 4 * 560]);
+        assert_eq!(GqaRowServingLayout::I4m.page_bytes(8, 128, 64), 74_880);
+        assert_eq!(GqaRowServingLayout::I8I4m.page_bytes(8, 128, 64), 106_560);
+        assert_eq!(GqaPlaneServingLayout::I8I4m.plane_page_bytes(8, 128, 64),
+            [64 * 1_072, 64 * 560 + 4 * 528]);
         for (layout, label) in [(I4m, "i4m"), (I4mRopeI8, "i4m:i8")] {
             assert_eq!(serde_json::to_string(&layout).unwrap(), format!("\"{label}\""));
         }
@@ -2028,21 +2026,21 @@ mod tests {
         // and its resolution, names and version are those it had.
         let rows = 64;
         for &layout in MlaKvLayout::ALL {
-            assert!(!layout.bms() && layout.bms_page(64, KV_BMS_HEADER_CODE, rows).is_none());
+            assert!(!layout.bms() && layout.bms_page(64, rows).is_none());
             for rope in [0, 64] {
-                assert_eq!(layout.page_bytes(rope, KV_BMS_HEADER_CODE, rows), rows * layout.record_bytes_for(512, rope));
+                assert_eq!(layout.page_bytes(rope, rows), rows * layout.record_bytes_for(512, rope));
             }
             assert_eq!(MlaKvLayout::resolve(layout.format()), MlaKvLayout::resolve_with_bms(layout.format()));
         }
         for &layout in GqaRowServingLayout::ALL {
             assert!(!PhysicalKvLayout::bms(layout) && layout.bms_layout().is_none());
-            assert_eq!(layout.page_bytes(8, 128, KV_BMS_HEADER_CODE, rows), rows * layout.record_bytes(8, 128));
+            assert_eq!(layout.page_bytes(8, 128, rows), rows * layout.record_bytes(8, 128));
             assert_eq!(GqaRowServingLayout::resolve(layout.format()), Ok(layout));
         }
         for &layout in GqaPlaneServingLayout::ALL {
             assert!(!PhysicalKvLayout::bms(layout) && layout.bms_layout().is_none());
             let [k, v] = layout.plane_record_bytes(8, 128);
-            assert_eq!(layout.plane_page_bytes(8, 128, KV_BMS_HEADER_CODE, rows), [rows * k, rows * v]);
+            assert_eq!(layout.plane_page_bytes(8, 128, rows), [rows * k, rows * v]);
             assert_eq!(GqaPlaneServingLayout::resolve(layout.format()), Ok(layout));
         }
         // The served sets every program list and planner sweeps are unchanged.

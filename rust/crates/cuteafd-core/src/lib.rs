@@ -127,7 +127,9 @@ pub use kv_cache::{
 };
 pub use kv_cache::{
     bms_write_frontier, committed_seals, max_verify_drafts, prefill_seals, seal_page, BmsError, BmsMarkSegment,
-    BmsPageLayout, BmsStaging, GqaBmsKvLayout, PrefillSeals, KV_BMS_BLOCK_ROWS, KV_BMS_HEADER_CODE, KV_BMS_MLA_CHANNELS,
+    bms_block_mean, BmsHeaderPlane, BmsPageLayout, BmsStaging, GqaBmsHeader, GqaBmsKvLayout, PrefillSeals, SealKvI4,
+    KV_BMS_BLOCK_ROWS,
+    KV_BMS_MLA_CHANNELS,
     KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
 };
 pub use kv_cache::{

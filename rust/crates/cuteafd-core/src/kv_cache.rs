@@ -1,6 +1,7 @@
 mod allocator;
 mod backing_store;
 mod bms;
+mod bms_header;
 mod config;
 mod format;
 mod identity;
@@ -26,8 +27,9 @@ pub use bms::{
     committed_seals, max_verify_drafts, prefill_seals, seal_page, write_frontier as bms_write_frontier, BmsError,
     BmsMarkSegment, BmsStaging, PrefillSeals, KV_BMS_MLA_CHANNELS, KV_BMS_STAGING_OWNER,
 };
+pub use bms_header::{bms_block_mean, BmsHeaderPlane, GqaBmsHeader, SealKvI4};
 pub use int_format::{
-    BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_HEADER_CODE, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
+    BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
     KvByteRange, DraftIntKvLayout, DraftRing, GqaIntPlaneRecord, GqaIntRowRecord, GqaIntSection, GqaPlaneIntKvLayout,
     GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRecord, MlaIntRope, SwaIntKvLayout, KV_INT_GROUP,
     KV_INT_LAYOUT_VERSION, KV_INT_RECORD_ALIGN, KV_INT_ROPE_PAIR_ALIGN,

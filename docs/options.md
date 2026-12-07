@@ -1636,10 +1636,11 @@ tested, not quality scores. GLM 5.3 and ML4 serve `fp8` (default), `bf16`,
 NoPE layer's record is named by its launch's string with RoPE dims 0
 (`mla-i8:bf16-v1[512+0]`), not K1's bare NoPE `i8`.
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
-block-mean (BMS) page formats: K1 `i4` token records plus one K1 `i4` mean header per
-16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for
-`i8:i4m`), so a 64-token page is `64 R + 4 H` bytes: MLA `i4m` 434 B/token
-(`i4m:i8` 370, NoPE 306), GQA 8×128 `i4m` 1173 B/token and `i8:i4m` 1667. They
+block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header
+per 16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for
+`i8:i4m`; symmetric INT4 codes with one FP16 scale per head, +0.25 b/v of codes),
+so a 64-token page is `64 R + 4 H` bytes: MLA `i4m` 433 B/token (`i4m:i8` 369,
+NoPE 305), GQA 8×128 `i4m` 1170 B/token and `i8:i4m` 1665. They
 parse, and no family serves them yet: every family refuses them until its BMS
 rollout, and the defaults are unchanged. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` as an unknown value. A BMS launch verifies at most `63 - p mod 64` drafts at
