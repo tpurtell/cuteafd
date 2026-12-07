@@ -447,6 +447,20 @@ pub(crate) struct NativePrograms<'a> {
     wire_grid: crate::shared::launch_grid::Fp8QuantizeGrid,
 }
 
+pub(crate) const SHARED_K2_LIVE_INELIGIBLE: &str =
+    "Kimi native EXLR8 v4 K2 shared-expert FFN does not yet support zero-waste live-row decode graph buckets";
+
+fn check_shared_k2_live_eligibility(shared_k2: bool, ineligible: &mut Vec<String>) {
+    if shared_k2 {
+        ineligible.push(SHARED_K2_LIVE_INELIGIBLE.to_owned());
+    }
+}
+
+fn ensure_shared_k2_exact_rows(live_rows_ptr: *const u32) -> Result<()> {
+    ensure!(live_rows_ptr.is_null(), "{SHARED_K2_LIVE_INELIGIBLE}");
+    Ok(())
+}
+
 impl NativePrograms<'_> {
     pub(crate) fn graph_core(&self) -> cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat {
         self.graph_core
@@ -486,6 +500,7 @@ impl NativePrograms<'_> {
                 missing.push(sym.to_owned());
             }
         }
+        check_shared_k2_live_eligibility(self.shared_k2.is_some(), &mut ineligible);
         ineligible.sort();
         ineligible.dedup();
         missing.sort();
@@ -2577,6 +2592,7 @@ impl<'a> LocalLane<'a> {
     }
 
     fn ffn_shared_k2(&self, layer: usize, rows: usize) -> Result<()> {
+        ensure_shared_k2_exact_rows(self.live_rows_ptr())?;
         let weights = self.layer(layer)?;
         let shared = weights.shared_k2.as_ref().context("Kimi shared K2 weights absent")?;
         let exec = self.programs.shared_k2.as_ref().context("Kimi shared K2 executor not resolved")?;
@@ -5328,6 +5344,73 @@ mod expert_usage_tests {
 
         // Kimi keeps router, latent_up, taps, lm_head, and drafters outside the bucketed graph.
         BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("kimi_k3 tail", None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_k2_live_buckets_fall_back_on_auto_and_fail_closed_on_on() -> Result<()> {
+        use crate::shared::decode_graph::{
+            DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
+        };
+        let mut none_ineligible = Vec::new();
+        check_shared_k2_live_eligibility(false, &mut none_ineligible);
+        assert!(none_ineligible.is_empty());
+
+        let shared_k2_req = || {
+            let mut ineligible = Vec::new();
+            check_shared_k2_live_eligibility(true, &mut ineligible);
+            LiveDecodeRequirements::checked(ineligible, Vec::new())
+        };
+        let ok_thresholds = |_: &[usize]| Ok(());
+
+        for max_rows in [64usize, 128] {
+            let buckets = effective_zero_waste_row_buckets(max_rows);
+            for qualified in [false, true] {
+                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::Off,
+                    qualified,
+                    true,
+                    &buckets,
+                    shared_k2_req,
+                    ok_thresholds,
+                )?);
+                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::Auto,
+                    qualified,
+                    true,
+                    &buckets,
+                    shared_k2_req,
+                    ok_thresholds,
+                )?);
+                let err = super::super::startup::resolve_decode_graph_buckets_mode(
+                    DecodeGraphBuckets::On,
+                    qualified,
+                    true,
+                    &buckets,
+                    shared_k2_req,
+                    ok_thresholds,
+                )
+                .unwrap_err();
+                assert!(format!("{err:#}").contains(SHARED_K2_LIVE_INELIGIBLE), "{err:#}");
+            }
+        }
+
+        // Defense-in-depth guard inside ffn_shared_k2 refuses non-null live_rows_ptr.
+        ensure_shared_k2_exact_rows(std::ptr::null())?;
+        let sentinel: u32 = 1;
+        let err = ensure_shared_k2_exact_rows(&sentinel as *const u32).unwrap_err();
+        assert!(format!("{err:#}").contains(SHARED_K2_LIVE_INELIGIBLE), "{err:#}");
+
+        // PMUL K2 shared exports never enter Kimi's packed-prefill program inventory.
+        for name in [
+            "kimi_pmul1x_k2_shared_gate_up_tp2_core",
+            "kimi_pmul1x_k2_shared_gate_up_tp2_core_live",
+            "kimi_pmul1x_k2_shared_down_full_egress",
+            "kimi_pmul1x_k2_shared_down_full_egress_live",
+        ] {
+            assert!(!packing_program(name, false), "{name} core=false");
+            assert!(!packing_program(name, true), "{name} core=true");
+        }
         Ok(())
     }
 }
