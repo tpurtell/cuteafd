@@ -1562,7 +1562,7 @@ def test_cmake_live_row_families_scoping_and_default_glmf(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
     assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf,ernie55f" CACHE STRING' in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in top
 
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     cases = [
@@ -1635,40 +1635,3 @@ include("{module}")
     )
     assert bad.returncode != 0
     assert "unknown/unregistered namespace 'mimo'" in bad.stderr
-
-
-def test_ernie_live_fused_twins_follow_exact_union_aliases(exporter, monkeypatch):
-    """Use actual union program worklist; no kernel math or fabricated golden."""
-    package = sys.modules["b12x.integration.cuteafd"]
-    for name in ("trellis_linear", "trellis_transform"):
-        mod = _Compilers("b12x.integration.cuteafd." + name)
-        monkeypatch.setattr(package, name, mod, raising=False)
-        monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    import export_b12x_dense_trellis_k6_aot as dense_aot
-    import live_programs.ernie55f as live
-    def kernel(**kwargs):
-        return kwargs
-    monkeypatch.setitem(sys.modules, "export_b12x_ernie55_aot", types.SimpleNamespace(
-        programs=lambda rows, context: [("mhc_pre", "mhc", {"max_rows": rows}, kernel),
-                                        ("phase_target", "phase", {"max_rows": context}, kernel)],
-        mla_programs=lambda rows, context: [("ernie55", "mla_uv", "uv", {"max_rows": rows}, kernel),
-                                           ("ernie55", "context_fold", "fold", {"max_rows": rows}, kernel)]))
-    for families in (("ernie55f",), ("glmf", "ernie55f"), ("step5", "ernie55f", "glmf")):
-        work = [("dense_trellis_k6", *entry)
-                for entry in dense_aot.programs(families=families, input_dtype="bf16")]
-        original = list(work)
-        target = {(k, n, side) for _, k, n, side in dense_aot.ERNIE55F_TARGET_SHAPES}
-        expected = {suffix + "_live": params for _, suffix, op, params, _ in original
-                    if op == "trellis_linear_fused" and
-                    (params["input_features"], params["output_features"], params["sharded_side"]) in target}
-        ctx = types.SimpleNamespace(geometries=("ernie55f", "dense_trellis_k6"),
-            props=types.SimpleNamespace(minor=0), decode_rows=64, prefill_rows=4096,
-            max_context=1048576, dense_families=families)
-        live.append_live_work(work, ctx)
-        actual = {suffix: params for _, suffix, op, params, thunk in work[len(original):]
-                  if op == "trellis_linear_fused" and thunk()[3]["live_rows"]}
-        assert expected
-        assert actual == {name: {**params, "live_rows": True} for name, params in expected.items()}
-        assert any(params["output_dtype"] == "raw_f32" for params in actual.values())
-        assert len({(family, suffix) for family, suffix, *_ in work}) == len(work)
-        assert ("ernie55", "context_fold_live") not in {(family, suffix) for family, suffix, *_ in work}

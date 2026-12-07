@@ -299,45 +299,29 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         })
     }
 
-    /// Explicit qualification mode only. Auto remains exact until physical
-    /// no-regression/fidelity evidence promotes this family. W0 shared
-    /// requirements reject unsupported topology/ABI instead of fallback on On.
+    /// Explicit qualification mode only: unset, `auto` and `off` keep the
+    /// padded family ladder (`validate_target_buckets`) until physical
+    /// no-regression/fidelity evidence promotes this family. The shared
+    /// resolver fails `on` closed on unsupported topology, ABI or reserve.
     fn configure_decode_buckets(&self, programs: &Programs<'a>,
-        mode: crate::shared::decode_graph::DecodeGraphBuckets, use_graphs: bool,
-        context_split: bool,
+        mode: crate::shared::decode_graph::DecodeGraphBuckets,
+        graphs: crate::shared::decode_graph::DecodeGraphState, context_split: bool,
     ) -> Result<()> {
-        use crate::shared::decode_graph::{DecodeGraphBuckets, LiveDecodeRequirements, resolve_decode_graph_buckets};
         let thresholds = self.forward.weights.decode_route_thresholds(self.head_rows)?;
-        let buckets = super::graphs::validate_live_target_buckets(self.head_rows, &thresholds);
-        let active = resolve_decode_graph_buckets(
-            "ernie55_flash", mode, use_graphs, buckets.as_deref().unwrap_or(&[]),
-            || {
-                if mode == DecodeGraphBuckets::Auto {
-                    return LiveDecodeRequirements::ineligible("ERNIE live buckets await physical qualification");
-                }
-                if context_split {
-                    return LiveDecodeRequirements::ineligible("ERNIE context-split live exchange is unqualified");
-                }
-                if let Ok(buckets) = &buckets {
-                    let mut missing = self.forward.weights.missing_live_projections(buckets);
-                    missing.extend(self.forward.missing_native_live(programs));
-                    let native = self.stream.device.library;
-                    missing.extend(native.missing_live_decode_abi(cuteafd_ffi::LiveDecodeAbiRequirements {
-                        load_narrow_f32_bf16: true, ..Default::default()
-                    }.symbols()).into_iter().map(str::to_owned));
-                    LiveDecodeRequirements::checked(Vec::new(), missing)
-                } else {
-                    LiveDecodeRequirements::checked(Vec::new(), Vec::new())
-                }
-            },
-            |_| buckets.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}")),
-        )?;
-        if active {
+        let live = super::graphs::resolve_live_buckets(mode, graphs, context_split, self.head_rows, &thresholds,
+            |buckets| {
+                let mut missing = self.forward.weights.missing_live_projections(buckets);
+                missing.extend(self.forward.missing_native_live(programs));
+                let native = self.stream.device.library;
+                missing.extend(native.missing_live_decode_abi(cuteafd_ffi::LiveDecodeAbiRequirements {
+                    load_narrow_f32_bf16: true, ..Default::default()
+                }.symbols()).into_iter().map(str::to_owned));
+                missing
+            })?;
+        if let Some(buckets) = live {
             // Selected live twins were included in the preweight inventory.
             self.forward.bind_native_live(programs)?;
-            self.graphs.configure_live_buckets(buckets?)?;
-        } else {
-            self.graphs.configure_exact_rows()?;
+            self.graphs.configure_live_buckets(buckets)?;
         }
         Ok(())
     }

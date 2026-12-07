@@ -194,6 +194,73 @@ fn live_target_buckets_use_shared_ladder_and_reject_straddled_routes() {
     assert!(validate_live_target_buckets(65, &[]).is_err());
 }
 
+/// Whether ERNIE has cleared bitwise spec==decode + ABBA qualification for zero-waste
+/// live buckets. Until then unset/`auto` keep the padded family ladder.
+pub(crate) const LIVE_QUALIFIED: bool = false;
+
+/// The live ladder a rank captures, or `None` for the padded family ladder
+/// ([`validate_target_buckets`]). Shared resolver order: `off` and graphs that will
+/// not capture (`--decode-graphs false`, or a zero reserve on every rank) keep the
+/// padded ladder; unqualified `auto` keeps it without probing; `on` fails closed on a
+/// context-split launch, a straddled route threshold or any `missing` live program.
+pub(crate) fn resolve_live_buckets(
+    mode: decode_graph::DecodeGraphBuckets, graphs: decode_graph::DecodeGraphState,
+    context_split: bool, head_rows: usize, linear_thresholds: &[usize],
+    missing: impl FnOnce(&[usize]) -> Vec<String>,
+) -> Result<Option<Vec<usize>>> {
+    use decode_graph::{DecodeGraphBuckets, LiveDecodeRequirements, resolve_decode_graph_buckets};
+    let buckets = validate_live_target_buckets(head_rows, linear_thresholds);
+    let active = resolve_decode_graph_buckets(
+        "ernie55_flash", mode, graphs, buckets.as_deref().unwrap_or(&[]),
+        || {
+            if mode == DecodeGraphBuckets::Auto && !LIVE_QUALIFIED {
+                return LiveDecodeRequirements::ineligible("ERNIE live buckets await physical qualification");
+            }
+            if context_split {
+                return LiveDecodeRequirements::ineligible("ERNIE context-split live exchange is unqualified");
+            }
+            LiveDecodeRequirements::checked(Vec::new(),
+                buckets.as_deref().map(missing).unwrap_or_default())
+        },
+        |_| buckets.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}")),
+    )?;
+    Ok(if active { Some(buckets?) } else { None })
+}
+
+#[test]
+fn live_buckets_resolve_auto_padded_and_fail_on_closed() {
+    use decode_graph::{DecodeGraphBuckets::{Auto, Off, On}, DecodeGraphState::{Captured, NoReserve, Off as Eager}};
+    let edges = [8, 16, 32, 48];
+    let none = |_: &[usize]| Vec::new();
+    let ladder = vec![1, 4, 8, 16, 32, 48, 64];
+    assert!(!LIVE_QUALIFIED);
+    // Unqualified auto keeps the padded ladder without probing the live ABI.
+    let probe = |_: &[usize]| -> Vec<String> { panic!("auto must not probe before qualification") };
+    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, probe).unwrap(), None);
+    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, |_| vec!["x_live".into()]).unwrap(), None);
+    assert_eq!(resolve_live_buckets(Off, Captured, false, 64, &edges, none).unwrap(), None);
+    assert_eq!(resolve_live_buckets(On, Captured, false, 64, &edges, none).unwrap(), Some(ladder.clone()));
+    // Every bucket is probed for its exact route's live programs.
+    let seen = std::cell::RefCell::new(Vec::new());
+    resolve_live_buckets(On, Captured, false, 64, &edges, |b| { seen.borrow_mut().extend_from_slice(b); Vec::new() }).unwrap();
+    assert_eq!(*seen.borrow(), ladder);
+    // On fails closed: eager decode, an all-zero reserve, context-split, a missing twin,
+    // a straddled route edge, a decode capacity past the HCA decode route.
+    for (graphs, split, rows, edges, missing, needle) in [
+        (Eager, false, 64, &edges[..], None, "--decode-graphs true"),
+        (NoReserve, false, 64, &edges[..], None, "GPU_GRAPH_RESERVE"),
+        (Captured, true, 64, &edges[..], None, "context-split"),
+        (Captured, false, 64, &edges[..], Some("ernie55f_router_live"), "ernie55f_router_live"),
+        (Captured, false, 64, &[8, 24][..], None, "24"),
+        (Captured, false, 96, &edges[..], None, "HCA decode route"),
+    ] {
+        let err = resolve_live_buckets(On, graphs, split, rows, edges,
+            |_| missing.map(|m: &str| vec![m.to_owned()]).unwrap_or_default()).unwrap_err();
+        assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
+        assert_eq!(resolve_live_buckets(Auto, graphs, split, rows, edges, none).unwrap(), None);
+    }
+}
+
 pub(crate) fn bucket_rows(rows: usize, buckets: &[usize]) -> usize {
     buckets.iter().copied().find(|&b| b >= rows).unwrap_or(rows)
 }
@@ -270,7 +337,6 @@ pub(crate) struct TargetGraphs<'a> {
     buckets: Vec<usize>,
     draft_buckets: RefCell<Vec<usize>>,
     live_buckets: RefCell<Option<Vec<usize>>>,
-    exact_rows: Cell<bool>,
 }
 
 impl<'a> TargetGraphs<'a> {
@@ -296,7 +362,6 @@ impl<'a> TargetGraphs<'a> {
             buckets,
             draft_buckets: RefCell::new(DSPARK_BASE_BUCKETS.to_vec()),
             live_buckets: RefCell::new(None),
-            exact_rows: Cell::new(false),
         })
     }
 
@@ -338,14 +403,6 @@ impl<'a> TargetGraphs<'a> {
     pub fn active(&self) -> bool {
         capture_cycle(self.cycle.get()) && self.attached()
     }
-    pub(super) fn configure_exact_rows(&self) -> Result<()> {
-        ensure!(!self.attached() && self.touched.borrow().is_empty(),
-            "ERNIE exact-row configuration after attachment");
-        self.exact_rows.set(true);
-        *self.live_buckets.borrow_mut() = None;
-        Ok(())
-    }
-
     pub(super) fn live_active(&self) -> bool {
         self.live_buckets.borrow().is_some()
     }
@@ -356,13 +413,12 @@ impl<'a> TargetGraphs<'a> {
         ensure!(!self.attached() && self.touched.borrow().is_empty()
             && !buckets.is_empty() && buckets.last() == self.buckets.last(),
             "ERNIE live bucket configuration after attachment or inconsistent capacity");
-        self.exact_rows.set(false);
         *self.live_buckets.borrow_mut() = Some(buckets);
         Ok(())
     }
 
     pub fn bucket_rows(&self, rows: usize) -> usize {
-        if self.attached() && !self.exact_rows.get() {
+        if self.attached() {
             let live = self.live_buckets.borrow();
             bucket_rows(rows, live.as_deref().unwrap_or(&self.buckets))
         } else {
@@ -370,16 +426,13 @@ impl<'a> TargetGraphs<'a> {
         }
     }
     pub fn draft_bucket_rows(&self, members: usize) -> usize {
-        if self.attached() && !self.live_active() && !self.exact_rows.get() {
+        if self.attached() && !self.live_active() {
             bucket_rows(members, &self.draft_buckets.borrow())
         } else {
             members
         }
     }
     pub fn target_buckets(&self) -> Vec<usize> {
-        if self.exact_rows.get() {
-            return (1..=*self.buckets.last().expect("validated bucket capacity")).collect();
-        }
         self.live_buckets.borrow().clone().unwrap_or_else(|| self.buckets.clone())
     }
     pub fn cycle(&self, cycle: Cycle) {
@@ -512,9 +565,10 @@ impl<'a> TargetGraphs<'a> {
         mut work: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         debug_assert!(section.is_draft());
-        // W0 exact-row outside graph lock. Never pad target-live draft/tap
-        // work or record a stale per-step target header in the draft bank.
-        if self.live_active() || self.exact_rows.get() {
+        // Live target buckets run dSpark eagerly at exact members outside
+        // the graphs: never pad draft/tap work or record a stale per-step
+        // target header in the draft bank.
+        if self.live_active() {
             crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
                 .validate("ernie55_flash.dspark", None)?;
             return work();
