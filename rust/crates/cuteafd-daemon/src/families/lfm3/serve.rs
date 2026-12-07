@@ -750,7 +750,10 @@ mod tests {
             planned.push(owner(&format!("lfm3.r{rank}.upload.tokens"), p::Location::PINNED, 4096));
         }
         planned.push(owner("lfm3.r0.f32-logits", gpu(0), 64 * 128_000 * 4));
-        planned.push(owner("lfm3.r0.gathered-logits", gpu(0), 64 * 128_000 * 2));
+        // Two gathered planes: a full TP2 step alternates them with its parity.
+        let gathered = cuteafd_loader::families::lfm3::gathered_logit_bytes(64, 128_000).unwrap() as u64;
+        assert_eq!(gathered, 2 * 64 * 128_000 * 2);
+        planned.push(owner("lfm3.r0.gathered-logits", gpu(0), gathered));
         planned.push(owner("selector.device", gpu(0), 4096));
 
         let physical = [3, 5];
@@ -786,7 +789,7 @@ mod tests {
                 }
             }
             retained.device("lfm3.r0.f32-logits", buffer(3, 64 * 128_000 * 4))?;
-            retained.device("lfm3.r0.gathered-logits", buffer(3, 64 * 128_000 * 2))?;
+            retained.device("lfm3.r0.gathered-logits", buffer(3, gathered))?;
             if let Some(name) = extra {
                 retained.device(name, buffer(5, 4096))?;
             }
