@@ -1603,7 +1603,7 @@ has):
 
 | Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in); `i4m`, `i4m:i8` (BMS, once the kernels are exported) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in); `i4m` (BMS, once the kernels are exported) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | ✗ | ✗ |
+| `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | ✗ | ✗ |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` | ✗ | `fp8` (default), `bf16`, `i8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16` | `i8` (default), `bf16` | `i8` (default), `bf16`, `fp8` (MLA SWA-512 record; RoPE follows `MLA_KV_CACHE`) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` | `fp8` (default), `bf16`, `i8` |
 | `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗ | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | ✗ | ✗ |
@@ -1646,7 +1646,8 @@ the rotated domain): the bytes per token are unchanged, the prefix identity is t
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
 parse, and the defaults are unchanged. Every family refuses them until its BMS rollout, except
 GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`) and GLM Flash (`i4m`; its NoPE records have no
-RoPE key). Those values are available once the BMS kernels are exported: until the image's
+RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
+are exported: until the image's
 `PROGRAMS.json` has the record's `_kvi4m`/`_kvi4m_i8` writers, readers and gathers and, per
 latent page geometry, SparkInfer's open-page writer and seal (`glm_mla_bms_open_write_kvi4m_i8`
 and `glm_mla_bms_seal_kvi4m_i8`; ML4 adds `_nope_kvi4m` ones; GLM Flash
