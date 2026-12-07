@@ -227,7 +227,9 @@ def test_qwen_unit_table_uploads_are_reserved_at_full_extent_before_startup_body
     assert "self.workspace_rows(shape.unit_rows as usize, false," in prepare
     assert "shape.slot_rows() as usize" in prepare
     assert "self.weights.mtp.is_some() && self.mtp_prefill_workspace.borrow().is_none()" in prepare
-    assert "self.workspace(self.mtp_prefill_rows(), false, 1)" in prepare
+    assert "self.workspace_mtp_prefill(self.mtp_prefill_rows())" in prepare
+    mtp_ws = engine.split("fn workspace_mtp_prefill(", 1)[1].split("fn workspace_rows(", 1)[0]
+    assert "self.workspace_rows(t, false, 1, t, 0, 0, true)" in mtp_ws
     assert "RetainedUploads::new(" in engine
     stage = engine[engine.index("    fn stage(&self"):engine.index("    fn stage_table")]
     assert "w.staging.borrow_mut().upload(dst, bytes, self.execution_stream())" in stage
@@ -273,10 +275,14 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
     assert '(Category::Workspace, "prefill MTP step", workspace("prefill MTP step"))' in admission
     # The separate MTP workspace is one single-wave prefill step at the unit rows
-    # (engine `self.workspace(self.mtp_prefill_rows(), false, 1)`), under unit prefill only.
+    # without PLE gather/scratch (engine `self.workspace_mtp_prefill(self.mtp_prefill_rows())`),
+    # under unit prefill only.
     steps = admission.split("pub fn qwen_admission_step_requests(", 1)[1].split("pub fn qwen_admission(", 1)[0]
     unit = steps.split("Some(shape) =>", 1)[1].split("None =>", 1)[0]
-    assert 'if inputs.mtp {\n                steps.push(("prefill MTP step", step(shape.unit_rows, 1, false, 0)));' in unit
+    assert re.search(
+        r'if inputs\.mtp \{\s*(?://[^\n]*\n\s*)*steps\.push\(\("prefill MTP step", step\(shape\.unit_rows, 1, false, 0, None, false\)\)\);',
+        unit,
+    )
 
 
 def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():

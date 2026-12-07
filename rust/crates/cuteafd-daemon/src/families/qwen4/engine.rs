@@ -1811,7 +1811,7 @@ impl<'a> Qwen4Engine<'a> {
                 if slot.borrow().is_none() {
                     *slot.borrow_mut() = Some(self.workspace_rows(shape.unit_rows as usize, false,
                         1, shape.slot_rows() as usize,
-                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize)?);
+                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize, false)?);
                 }
                 Ok(())
             })?;
@@ -2303,33 +2303,23 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn workspace(&self, t: usize, decode: bool, logit_rows: usize) -> Result<Workspace<'a>> {
-        self.workspace_rows(t, decode, logit_rows, t, 0, 0)
+        self.workspace_rows(t, decode, logit_rows, t, 0, 0, false)
     }
 
     /// Standalone prefill workspace for MTP layer 0: omits unused PLE gather storage and scratch.
     fn workspace_mtp_prefill(&self, t: usize) -> Result<Workspace<'a>> {
-        self.allow_workspace_creation()?;
-        WorkspaceFactory {
-            library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
-            pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
-            decode_rows: self.decode_rows, kv_format: self.kv_format,
-            ple: None,
-            mtp_only: true,
-            unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
-            mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
-            bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
-        }.create(t, false, 1, t, 0, 0)
+        self.workspace_rows(t, false, 1, t, 0, 0, true)
     }
 
-    fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize)
+    fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize, mtp_only: bool)
         -> Result<Workspace<'a>> {
         self.allow_workspace_creation()?;
         WorkspaceFactory {
             library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
             pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
             decode_rows: self.decode_rows, kv_format: self.kv_format,
-            ple: self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }),
-            mtp_only: false,
+            ple: if mtp_only { None } else { self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }) },
+            mtp_only,
             unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
             mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
             bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
@@ -2590,7 +2580,7 @@ impl<'a> Qwen4Engine<'a> {
                     self.drain_state()?;
                     *slot.borrow_mut() = Some(self.workspace_rows(shape.unit_rows as usize, false,
                         retained_rows, shape.slot_rows() as usize,
-                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize)?);
+                        if owner == 0 && self.weights.mtp.is_some() { self.prefill_rows } else { 0 }, shape.waves as usize, false)?);
                 }
                 Ok(())
             })?;
