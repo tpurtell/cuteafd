@@ -25,6 +25,7 @@ use cuteafd_engine::{media::{EncodeJob, EmbeddingCache, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, SealSite};
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
 /// Pack image/audio features with row offsets across the same sequence order as tokens.
@@ -116,6 +117,30 @@ pub(crate) struct MuseBackend<'r, 'a> {
     local: RefCell<Vec<super::onboard::OnboardedExperts<'a>>>,
     /// The DFlash2 drafter on the head rank's stream (`--draft`).
     draft: Option<super::draft::MuseDraft<'a>>,
+    /// Every rank's BMS page seal (BMS full pages only): the shared scheduler's commit seals.
+    sealer: Option<RankSealers<'r>>,
+}
+
+/// The BMS page seal over every coordinator rank (RFC #402 C4): each rank's own seal launch on
+/// its engine stream, in rank order (a head-split pair seals each rank's KV heads).
+pub(crate) struct RankSealers<'s> {
+    ranks: Vec<&'s dyn BmsPageSealer>,
+}
+
+impl<'s> RankSealers<'s> {
+    /// `None` when no rank seals (every non-BMS format); every rank seals or none does.
+    pub(crate) fn new(ranks: impl IntoIterator<Item = Option<&'s dyn BmsPageSealer>>) -> Result<Option<Self>> {
+        let ranks = ranks.into_iter().collect::<Vec<_>>();
+        if ranks.iter().all(Option::is_none) { return Ok(None); }
+        let ranks = ranks.into_iter().collect::<Option<Vec<_>>>().context("Muse ranks differ in BMS page seals")?;
+        Ok(Some(Self { ranks }))
+    }
+}
+
+impl BmsPageSealer for RankSealers<'_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        self.ranks.iter().try_for_each(|rank| rank.seal(site, seals))
+    }
 }
 
 impl<'r, 'a> MuseBackend<'r, 'a> {
@@ -125,7 +150,7 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
             ensure!(scoring.is_some() || logit_rows <= 1, "Muse multi-row prefill requires a row consumer");
             ensure!(logit_rows <= tokens.len(), "Muse prefill logit rows exceed tokens");
 
-            let units = crate::shared::prefill_pipeline::prefill_units(tokens.len(), self.unit_rows, self.waves, 64)?
+            let units = super::prefill::call_units(placement.len, tokens.len(), self.unit_rows, self.waves, self.bms())?
                 .into_iter().enumerate().map(|(index, rows)| crate::shared::prefill_pipeline::Unit { index, sequence: 0,
                     segments: Vec::new(), rows, layers: 0..self.cfg.layers, slot: index % self.waves, barrier: false })
                 .collect::<Vec<_>>();
@@ -175,10 +200,21 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
             tracing::info!(reason = %reason, "exact Muse packed prefill disabled; requests run alone");
             (Some(0), reason)
         } else { (None, String::new()) };
+        let sealer = RankSealers::new(ranks.iter().map(|rank|
+            rank.bms_sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer)))?;
+        // A packed member resuming mid-page would run past its page end in one unit (RFC #402
+        // C4): BMS pages prefill every request alone, cut by `prefill::call_units`.
+        let (packed_row_cap, packed_fallback_reason) = match &sealer {
+            Some(_) => (Some(0), "BMS KV pages: a member resuming mid-page must end at that page's end".to_owned()),
+            None => (packed_row_cap, packed_fallback_reason),
+        };
         Ok(Self { cfg, ranks, streams, table, experts: RefCell::new(experts), peer, library: ranks[0].device.library,
             profile: RefCell::new([0.0; 2]), graphs: Vec::new(), graph_cycles: RefCell::new(None), graph_enabled: std::cell::Cell::new(false), graph_warming: std::cell::Cell::new(false), media_binding, unit_rows, packed_row_cap, packed_fallback_reason, waves, slots, decode_rows, context, host_prefix_bytes, pages, ring_rows,
-            local: RefCell::new(local), draft })
+            local: RefCell::new(local), draft, sealer })
     }
+
+    /// Whether the full layers page BMS records (every rank seals).
+    fn bms(&self) -> bool { self.sealer.is_some() }
 
     pub(crate) fn configure_graphs(&mut self, enabled: bool, onboard_layers: usize) -> Result<()> {
         if enabled {
@@ -320,8 +356,9 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
             ensure!((1..=self.decode_rows).contains(&rows), "Muse decode step of {rows} rows (at most {})", self.decode_rows);
             let described = sequences.iter().map(|(placement, tokens)| StepSequence { slot: placement.slot,
                 start: placement.len, rows: tokens.len(), pages: &placement.pages }).collect::<Vec<_>>();
-            let meta = StepMetadata::build(&described, self.ring_rows, self.slots, self.unit_rows, false)?
+            let mut meta = StepMetadata::build(&described, self.ring_rows, self.slots, self.unit_rows, false)?
                 .with_stride(self.ranks[0].step.tables.stride)?;
+            if self.bms() { meta = meta.with_bms_staging(&described, None)?; }
             let wave = WaveStep { segments: sequences.iter().map(|(placement, tokens)| WaveSegment {
                 request: placement.slot as u64 + 1, rows: tokens.len() }).collect(), kind };
             let media = step_media(sequences.iter().map(|(placement, tokens)|
@@ -370,7 +407,8 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Muse restores exact frontiers only");
         let family = MusePrefix::new(self.cfg, self.ranks, &self.streams, self.slots as u64, self.pages,
-            args.mark_rule(lanes).slots(super::prefix::mark_bytes_with_sliding_format(self.cfg, self.ranks.len(), self.ranks[0].kv.sliding_format)?))?;
+            args.mark_rule(lanes).slots(super::prefix::mark_bytes_with_formats(self.cfg, self.ranks.len(),
+                self.ranks[0].kv.full_format, self.ranks[0].kv.sliding_format)?))?;
         let layout = family.layout();
         // The host tier copies the registered record pools and mark arenas.
         let mut admitted = args.clone();
@@ -565,6 +603,10 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
 
     /// The frontier advances by the kept rows; a drafting sequence's kept rows
     /// (tapped by the verify step at its offset) become drafter context.
+    /// The shared scheduler seals the pages a commit completes and clamps verify windows to the
+    /// anchor's page through this (RFC #402 C4, C5); `None` leaves every non-BMS format as is.
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer) }
+
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>], speculative: bool) -> Result<()> {
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
             ensure!(!speculative || self.draft.is_some(), "Muse speculative accept without a drafter");
@@ -635,6 +677,57 @@ mod tests {
     }
 
     use super::*;
+
+    /// The shared scheduler's BMS hooks (commit seals, verify clamp) turn on only when every
+    /// rank seals: no rank (every K1/BF16/FP8 format) is `None`, so those formats keep their
+    /// commits and verify windows; a commit seal reaches every rank in rank order.
+    #[test]
+    fn bms_sealer_is_some_only_for_bms_pages_and_seals_every_rank() -> Result<()> {
+        use crate::shared::bms_seal::{commit_seals, seal_commits, RecordingSealer, FROM_STAGING};
+        use crate::shared::draft::length::DraftLength;
+        assert!(RankSealers::new([None, None])?.is_none());
+        let (rank0, rank1) = (RecordingSealer::default(), RecordingSealer::default());
+        assert!(RankSealers::new([Some(&rank0 as &dyn BmsPageSealer), None]).is_err(), "mixed ranks");
+        let sealers = RankSealers::new([Some(&rank0 as &dyn BmsPageSealer), Some(&rank1 as &dyn BmsPageSealer)])?
+            .context("BMS ranks seal")?;
+        // A commit from 63 to 66 completes page 0 of the request's units; 66 -> 70 completes none.
+        seal_commits(&sealers, &commit_seals(5, &[40, 41], 64, 63, 66)?)?;
+        seal_commits(&sealers, &commit_seals(5, &[40, 41], 64, 66, 70)?)?;
+        let expected = vec![(SealSite::Commit, vec![BmsSeal { slot: 5, unit: 40, row: 0, start: FROM_STAGING }])];
+        assert_eq!(rank0.launches.into_inner(), expected);
+        assert_eq!(rank1.launches.into_inner(), expected);
+        // The verify clamp follows the sealer: only BMS rounds end in the anchor's page.
+        assert_eq!(DraftLength::page_clamp(true, 130), 61);
+        assert_eq!(DraftLength::page_clamp(false, 130), usize::MAX);
+        Ok(())
+    }
+
+    /// Spec == decode on BMS pages: every verify step (1..=64 rows, any anchor position) reads
+    /// the decode attention program, never the prefill one, exactly like a plain decode row.
+    #[test]
+    fn bms_verify_steps_select_the_decode_attention_program() -> Result<()> {
+        use super::super::{device::attention_route, programs::name_for_formats};
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
+        let source = include_str!("backend.rs");
+        let step = source.split_once("    fn step(&self").unwrap().1.split_once("\n    }\n").unwrap().0;
+        // The served verify uploads per-query (decode) tables and runs the layers as a non-prefill step.
+        assert!(step.contains("self.slots, self.unit_rows, false)?") && step.contains("&meta, false, wave"), "{step}");
+        let pages: Vec<u32> = (0..64).collect();
+        for full in [I4m, I8I4m] {
+            for rows in 1..=64usize {
+                for start in [0usize, 1, 63, 64, 1000 - rows] {
+                    let sequence = StepSequence { slot: 2, start, rows, pages: &pages };
+                    let meta = StepMetadata::build(std::slice::from_ref(&sequence), 2112, 4, 64, false)?
+                        .with_bms_staging(std::slice::from_ref(&sequence), None)?;
+                    assert!(meta.table_stride > 0 && meta.staging_slots.as_deref().unwrap().iter().all(|&slot| slot == 2));
+                    let program = name_for_formats("muse2", &format!("attention_full_{}", attention_route(false)), full, I8);
+                    assert_eq!(program, Some(format!("muse2_attention_full_decode{}", full.program_suffix())));
+                }
+            }
+        }
+        assert_eq!(attention_route(true), "prefill");
+        Ok(())
+    }
 
     #[test]
     fn packed_member_callback_failure_does_not_abort_its_partners() -> Result<()> {

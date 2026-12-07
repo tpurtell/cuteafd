@@ -263,7 +263,7 @@ fn snapshot_and_restore(backend: &MuseBackend<'_, '_>, family: &super::prefix::M
     family.drain().map_err(boxed)?;
     let cache = cuteafd_loader::families::muse_spark::cache::MuseCacheLayout::with_formats(backend.cfg, backend.ranks.len(),
         backend.ranks[0].kv.full_format, backend.ranks[0].kv.sliding_format)?;
-    let record = usize::try_from(cache.record_bytes)?;
+    let (record, page_bytes) = (usize::try_from(cache.record_bytes)?, usize::try_from(cache.page_bytes)?);
     let sliding_record = usize::try_from(cache.sliding_record_bytes)?;
     let ring_bytes = usize::try_from(cache.ring.rows)? * sliding_record;
     let before = family.mark_segments(MarkSlot(0));
@@ -286,10 +286,10 @@ fn snapshot_and_restore(backend: &MuseBackend<'_, '_>, family: &super::prefix::M
             }
             for layer in &rank.kv.layers {
                 match *layer {
-                    super::device::LayerKv::Paged { cache } => {
+                    super::device::LayerKv::Paged { cache, .. } => {
                         for (i, &page) in placement.pages.iter().enumerate() {
                             let rows = placement.len.saturating_sub(i * 64).min(64);
-                            if rows > 0 { snapshot.extend(read(backend, stream, view(cache, page as usize * 64 * record, rows * record))?); }
+                            if rows > 0 { snapshot.extend(read(backend, stream, view(cache, page as usize * page_bytes, rows * record))?); }
                         }
                     }
                     super::device::LayerKv::Ring { ring } => {
