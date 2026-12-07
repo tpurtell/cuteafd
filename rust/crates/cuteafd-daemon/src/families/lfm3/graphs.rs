@@ -921,6 +921,11 @@ mod tests {
         for bank in &pairs.banks {
             assert_eq!(bank.borrow().len(), 2, "one pair per bucket, never per live count");
         }
+        // The committed pairs' captures await measurement; a rollback adds no open ticket.
+        let pending = || pairs.banks.each_ref().map(|bank| {
+            bank.borrow().device_snapshot_for_test().expect("attached").pending_capture
+        });
+        let before = pending();
         // A one-rank failure on the 16 rung (live 9..=16), either rank.
         for (fault, slot) in [(Fault::Capture(1), 0), (Fault::Commit(0), 1)] {
             let key = Key::decode_step(16, 64, slot);
@@ -943,10 +948,9 @@ mod tests {
         }
         assert_eq!(pairs.dropped.get(), pairs.made.get() - 4, "only the 4 and 8 pairs survive");
         for bank in &pairs.banks {
-            let bank = bank.borrow();
-            assert_eq!(bank.len(), 2);
-            assert_eq!(bank.device_snapshot_for_test().expect("attached").pending_capture, 0);
+            assert_eq!(bank.borrow().len(), 2);
         }
+        assert_eq!(pending(), before, "a rolled-back pair left a capture ticket open");
         // Unaffected buckets still replay; the scope ends with the step.
         {
             let _live = live_rows::scope(Some(3));
