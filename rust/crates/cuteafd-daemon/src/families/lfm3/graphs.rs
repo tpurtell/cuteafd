@@ -1,17 +1,23 @@
-//! One attached rank-local bank per RTX. Host page uploads and peer exchanges stay outside captures.
+//! One attached bank per RTX. TP1 replays a rank-local whole decode step;
+//! TP2 replays one whole-step executable per rank as a pair whose captured
+//! peer pushes and waits join the two ranks on device. Host page uploads stay
+//! outside every capture.
 use super::rank::Rank;
 use crate::shared::{
     decode_graph::{
         self,
         census::{Launch, LaunchCoverage},
-        device::{self, Basis, Cycle, EventCycles, Preference, Site},
+        device::{self, Basis, BankLaunches, Cycle, EventCycles, Preference, Site},
         sites::{self, Scope},
-        GraphBank, GraphOwner,
+        CaptureTicket, GraphBank, GraphOwner,
     },
     memory::device::Stream,
 };
-use anyhow::{ensure, Result};
-use cuteafd_loader::placement::graph_reserve::{Resolved, GRAPH_CHUNK};
+use anyhow::{bail, ensure, Result};
+use cuteafd_loader::{
+    families::lfm3::REDUCE_SLOTS,
+    placement::graph_reserve::{Resolved, GRAPH_CHUNK},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -21,82 +27,47 @@ use std::{
 const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
-    Scope::Local,
-    "graphs.rs:340 rank-local site; engine.rs:560 TP1 whole decode step, :760 TP2 head and :950/:980 TP2 operator/FFN run rank-local while peer exchanges stay outside",
+    Scope::Declared,
+    "engine.rs:652 TP1 whole decode step is rank-local; engine.rs:663 TP2 run_pair records run_phases(Some(rank)): push/wait per reduction :715 and the DIRECT head gather :729 inside each rank's step",
 )];
 
-fn spans() -> bool {
-    sites::spans(SITES, SITE, false)
+/// TP2 graphs capture peer pushes and waits: the rank count is the dependency.
+fn spans(ranks: usize) -> bool {
+    sites::spans(SITES, SITE, ranks == 2)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    DecodeStep,
-    Operator(usize),
-    Ffn(usize),
-    Head,
-}
-
-/// Rank-local graph key. Full attention binds the table stride scalar;
-/// decode/verify uses fixed `DECODE_SPLITS` and bucketed row counts instead
-/// of per-row split run schedules.
+/// One whole decode step of `rows` padded rows at `table_stride`. TP2 binds
+/// the step's starting reduce slot: its 49 baked reductions alternate from
+/// it and its head publishes into that gathered plane. TP1 has one slot, 0.
+/// Decode/verify uses fixed `DECODE_SPLITS` and bucketed row counts, so the
+/// rows and stride fix every other launch scalar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
-    pub part: Part,
     pub rows: usize,
     pub table_stride: usize,
-    pub prev_ffn: bool,
+    pub start_slot: usize,
 }
 
 impl Key {
-    /// TP1 whole decode step: every layer, the last FFN's finish, the
-    /// vocabulary head and its BF16-to-F32 widen. No head graph shares it.
-    pub(super) fn decode_step(rows: usize, table_stride: usize) -> Self {
-        Self { part: Part::DecodeStep, rows, table_stride, prev_ffn: false }
-    }
-    /// TP2 operator. Only full attention reads the page table, so other
-    /// layers key stride zero and share graphs across strides.
-    pub(super) fn operator(
-        layer: usize,
-        rows: usize,
-        table_stride: usize,
-        full: bool,
-        prev_ffn: bool,
-    ) -> Self {
-        Self {
-            part: Part::Operator(layer),
-            rows,
-            table_stride: if full { table_stride } else { 0 },
-            prev_ffn,
-        }
-    }
-    pub(super) fn ffn(layer: usize, rows: usize) -> Self {
-        Self { part: Part::Ffn(layer), rows, table_stride: 0, prev_ffn: false }
-    }
-    pub(super) fn head(rows: usize, prev_ffn: bool) -> Self {
-        Self { part: Part::Head, rows, table_stride: 0, prev_ffn }
+    pub(super) fn decode_step(rows: usize, table_stride: usize, start_slot: usize) -> Self {
+        Self { rows, table_stride, start_slot }
     }
 }
 
 /// Keys one rank runs for a graphed decode step of `rows` padded rows at
-/// `table_stride` (`Engine::verify_and_head_with`). `full[layer]` marks
-/// full-attention layers; `world` is the rank count.
-pub(super) fn decode_step_keys(full: &[bool], world: usize, rows: usize, table_stride: usize) -> Vec<Key> {
-    if world == 1 {
-        return vec![Key::decode_step(rows, table_stride)];
+/// `table_stride` (`Engine::verify_and_head_with`): one per starting parity.
+pub(super) fn decode_step_keys(world: usize, rows: usize, table_stride: usize) -> Vec<Key> {
+    (0..start_slots(world))
+        .map(|slot| Key::decode_step(rows, table_stride, slot))
+        .collect()
+}
+
+fn start_slots(world: usize) -> usize {
+    if world == 2 {
+        REDUCE_SLOTS
+    } else {
+        1
     }
-    let mut keys: Vec<_> = full
-        .iter()
-        .enumerate()
-        .flat_map(|(layer, &full)| {
-            [
-                Key::operator(layer, rows, table_stride, full, layer > 0),
-                Key::ffn(layer, rows),
-            ]
-        })
-        .collect();
-    keys.push(Key::head(rows, true));
-    keys
 }
 
 /// Startup prewarm issues one cycle per geometry back to back. The shared
@@ -125,32 +96,135 @@ fn drains_at_boundary(first_touch: bool, census: bool, warming: bool) -> bool {
 
 #[derive(Clone, Copy)]
 struct Limits {
-    layers: usize,
+    world: usize,
     capacity: usize,
     head_rows: usize,
 }
 
 impl Limits {
+    /// A whole step also widens its head: it never exceeds the head rows.
     fn validate(self, key: Key) -> Result<()> {
-        ensure!(key.rows > 0, "LFM3 graph rows must be positive");
-        match key.part {
-            Part::DecodeStep => ensure!(
-                key.rows <= self.capacity && key.rows <= self.head_rows && !key.prev_ffn,
-                "LFM3 decode step graph exceeds the target or head capacity"
-            ),
-            Part::Operator(layer) | Part::Ffn(layer) => {
-                ensure!(
-                    layer < self.layers && key.rows <= self.capacity,
-                    "LFM3 layer graph geometry out of range"
-                );
-            }
-            Part::Head => ensure!(
-                key.rows <= self.head_rows && key.table_stride == 0,
-                "LFM3 head graph geometry out of range"
-            ),
-        }
+        ensure!(
+            key.rows > 0
+                && key.rows <= self.capacity
+                && key.rows <= self.head_rows
+                && key.start_slot < start_slots(self.world),
+            "LFM3 decode step graph exceeds the target or head capacity"
+        );
         Ok(())
     }
+}
+
+/// How a TP2 step ran: both ranks replayed (or captured and launched) their
+/// executables, or the caller runs both ranks eagerly together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pair {
+    Launched,
+    Eager,
+}
+
+/// One rank's recorded, instantiated and never launched executable.
+pub(super) struct Captured<E> {
+    pub exec: E,
+    pub nodes: u64,
+    pub width: usize,
+    pub spans: bool,
+}
+
+/// A rank's capture: `Err` is a failed recording body (the step fails);
+/// `Ok(Err)` a capture, instantiation or topology refusal (the pair runs eager).
+pub(super) type Capture<E> = Result<std::result::Result<Captured<E>, anyhow::Error>>;
+
+/// The paired TP2 transaction, generic over the executable so CPU tests can
+/// drive it. A pair replays only when both ranks hold the key. A miss runs
+/// eager unless `capture` (startup prewarm only: spanning executables are
+/// sealed at readiness and never captured, donated or evicted at runtime).
+/// Capture takes both tickets, records and instantiates both ranks without
+/// launching either, then commits both; any one-rank failure destroys the
+/// unlaunched executables, removes a committed peer through
+/// `cache_remove_drained`, refuses the key for the engine's life and runs
+/// eager. Only a complete pair launches, rank 0 then rank 1.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pair_step<E>(
+    banks: [&RefCell<GraphBank<Key, E>>; 2],
+    refused: &RefCell<HashSet<Key>>,
+    key: Key,
+    capture: bool,
+    mut record: impl FnMut(usize, &mut CaptureTicket) -> Capture<E>,
+    mut commit: impl FnMut(usize, &mut GraphBank<Key, E>, Captured<E>, CaptureTicket) -> bool,
+    mut launch: impl FnMut(usize, &E, Option<&BankLaunches>) -> Result<()>,
+) -> Result<Pair> {
+    let resident = banks.map(|bank| bank.borrow().contains(&key));
+    let captured = match resident {
+        [true, true] => false,
+        [false, false] => {
+            if !capture || refused.borrow().contains(&key) {
+                return Ok(Pair::Eager);
+            }
+            if !capture_pair(banks, key, &mut record, &mut commit)? {
+                refused.borrow_mut().insert(key);
+                return Ok(Pair::Eager);
+            }
+            true
+        }
+        _ => bail!("LFM3 TP2 decode graph {key:?} is resident on one rank only"),
+    };
+    for (rank, bank) in banks.iter().enumerate() {
+        let mut bank = bank.borrow_mut();
+        // A replay counts a hit; the first launch of a fresh capture does not.
+        ensure!(
+            captured || bank.cached_launch(&key).is_some(),
+            "LFM3 TP2 decode graph {key:?} left rank {rank}"
+        );
+        let bank = &*bank;
+        let Some(exec) = bank.get(&key) else { bail!("LFM3 TP2 decode graph {key:?} left rank {rank}") };
+        launch(rank, exec, bank.launch_tally())?;
+    }
+    Ok(Pair::Launched)
+}
+
+fn capture_pair<E>(
+    banks: [&RefCell<GraphBank<Key, E>>; 2],
+    key: Key,
+    record: &mut impl FnMut(usize, &mut CaptureTicket) -> Capture<E>,
+    commit: &mut impl FnMut(usize, &mut GraphBank<Key, E>, Captured<E>, CaptureTicket) -> bool,
+) -> Result<bool> {
+    // Dropping an unsettled ticket cancels its reservation.
+    let Some(first) = banks[0].borrow_mut().cache_ticket(&key, false, None) else { return Ok(false) };
+    let Some(second) = banks[1].borrow_mut().cache_ticket(&key, false, None) else { return Ok(false) };
+    let mut tickets = [Some(first), Some(second)];
+    let mut captured = Vec::with_capacity(2);
+    for rank in 0..2 {
+        let mut ticket = tickets[rank].take().expect("pair ticket");
+        match record(rank, &mut ticket) {
+            Ok(Ok(exec)) => captured.push((exec, ticket)),
+            Ok(Err(error)) => {
+                banks[rank].borrow_mut().cache_ticket_failed(ticket, &error);
+                tracing::warn!(rank, ?key, %error, "LFM3 TP2 graph pair capture refused; the shape runs eager");
+                return Ok(false);
+            }
+            Err(error) => {
+                banks[rank].borrow_mut().cache_ticket_failed(ticket, &error);
+                return Err(error);
+            }
+        }
+    }
+    let mut retained = [false; 2];
+    for (rank, (exec, ticket)) in captured.into_iter().enumerate() {
+        retained[rank] = commit(rank, &mut banks[rank].borrow_mut(), exec, ticket);
+        if !retained[rank] {
+            break;
+        }
+    }
+    if retained != [true, true] {
+        // Neither executable has launched: no queued work can reference them.
+        for bank in banks {
+            bank.borrow_mut().cache_remove_drained(|k| *k == key);
+        }
+        tracing::warn!(?key, "LFM3 TP2 graph pair commit failed; the shape runs eager");
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// First-touch eager gate shared across ranks within one `Graphs` bank set.
@@ -176,6 +250,13 @@ fn capture_cycle(cycle: Cycle) -> bool {
     matches!(cycle, Cycle::Decode)
 }
 
+/// Opt-in peer diagnostics bake host issue ordinals and fault hooks fire on
+/// host pushes: both keep TP2 steps eager so neither goes stale in a replay.
+fn peer_host_hooks() -> bool {
+    cuteafd_loader::serving_capacity::peer_wait_diagnostics()
+        || crate::shared::fault::drop_push_wait_timeout().is_some()
+}
+
 pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>> {
     Ok((0..ranks)
         .map(|index| {
@@ -186,6 +267,10 @@ pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>
 
 pub struct Graphs<'a> {
     banks: Vec<RefCell<GraphBank<Key, GraphOwner<'a, ()>>>>,
+    /// TP2: every executable captures peer operations and spans both ranks.
+    spanning: bool,
+    /// TP2 keys whose pair capture failed: they run eager, never recaptured.
+    refused: RefCell<HashSet<Key>>,
     streams: Vec<Rc<Stream<'a>>>,
     touched: Vec<RefCell<HashSet<Key>>>,
     eager: Vec<RefCell<HashSet<Key>>>,
@@ -206,8 +291,9 @@ impl<'a> Graphs<'a> {
             return Ok(None);
         }
         let lib = ranks[0].stream.device.library;
+        let spanning = spans(ranks.len());
         let limits = Limits {
-            layers: ranks[0].weights.blocks.len(),
+            world: ranks.len(),
             capacity: ranks[0].work.capacity,
             head_rows: ranks[0].work.head_rows,
         };
@@ -230,7 +316,7 @@ impl<'a> Graphs<'a> {
                     // The first ticket needs one native heap chunk. Subsequent tickets use observed class growth.
                     bootstrap: GRAPH_CHUNK,
                     basis: Basis::Bytes,
-                    spans_devices: spans(),
+                    spans_devices: spanning,
                 },
             )?;
             device::set_reserve_policy(gpu, *p)?;
@@ -243,6 +329,8 @@ impl<'a> Graphs<'a> {
         }
         Ok(Some(Self {
             banks,
+            spanning,
+            refused: RefCell::new(HashSet::new()),
             streams,
             touched,
             eager,
@@ -252,6 +340,11 @@ impl<'a> Graphs<'a> {
             cycles: RefCell::new(EventCycles::new(lib, &event_streams)?),
             limits,
         }))
+    }
+
+    /// Whether this layout's executables span both ranks (TP2).
+    pub(super) fn spanning(&self) -> bool {
+        self.spanning
     }
 
     /// Run startup prewarm with a drain and poll at every cycle boundary.
@@ -274,7 +367,7 @@ impl<'a> Graphs<'a> {
         unsafe {
             events.begin_persistent(|visit| {
                 for (r, b) in ranks.iter().zip(&self.banks) {
-                    visit(r.stream.device.id, "lfm3.target", spans(), &mut *b.borrow_mut())?;
+                    visit(r.stream.device.id, "lfm3.target", self.spanning, &mut *b.borrow_mut())?;
                 }
                 Ok(())
             })?;
@@ -338,6 +431,7 @@ impl<'a> Graphs<'a> {
         body: impl Fn() -> Result<()>,
     ) -> Result<()> {
         let (cov, mode, segment) = coverage;
+        ensure!(!self.spanning, "LFM3 TP2 steps replay only as a pair");
         if !capture_cycle(self.cycle.get()) {
             cov.record(mode, segment, rank, 0, key.rows, Launch::Eager, "cycle");
             return body();
@@ -476,6 +570,94 @@ impl<'a> Graphs<'a> {
         // SAFETY: the committed executable is retained by the bank and borrows live rank backing.
         unsafe { decode_graph::launch(lib, raw, stream.raw, bank.launch_tally()) }
     }
+
+    /// Replay one TP2 whole step as a pair (`pair_step`). `body(rank)`
+    /// records only that rank's step: no upload, synchronization, allocation
+    /// or host-state change. `Pair::Eager` leaves the step to the caller.
+    pub(super) fn run_pair(
+        &self,
+        ranks: &[Rank<'a>],
+        key: Key,
+        prewarm: bool,
+        coverage: (&LaunchCoverage, &'static str, &'static str),
+        body: impl Fn(usize) -> Result<()>,
+    ) -> Result<Pair> {
+        let (cov, mode, segment) = coverage;
+        ensure!(self.spanning && ranks.len() == 2, "LFM3 graph pairs need both TP2 ranks");
+        let eager = |reason: &'static str| -> Result<Pair> {
+            for rank in 0..2 {
+                cov.record(mode, segment, rank, 0, key.rows, Launch::Eager, reason);
+            }
+            Ok(Pair::Eager)
+        };
+        if !capture_cycle(self.cycle.get()) {
+            return eager("cycle");
+        }
+        if peer_host_hooks() {
+            return eager("peer_host_hooks");
+        }
+        self.limits.validate(key)?;
+        let lib = ranks[0].stream.device.library;
+        let capture = prewarm && self.warming.active();
+        let mut replayed = true;
+        let pair = pair_step(
+            [&self.banks[0], &self.banks[1]],
+            &self.refused,
+            key,
+            capture,
+            |rank, ticket| {
+                replayed = false;
+                let stream = &ranks[rank].stream;
+                let _device = stream.device.enter()?;
+                // SAFETY: the scheduler owns this rank stream; the body records
+                // only launches and peer operations on persistent rank storage.
+                if let Err(error) = unsafe { decode_graph::begin_capture(lib, stream.raw, ticket) } {
+                    return Ok(Err(error));
+                }
+                let recorded = body(rank);
+                // SAFETY: always ends capture on the originating stream.
+                let ended = unsafe { decode_graph::end_capture(lib, stream.raw, ticket) };
+                if let Err(error) = recorded {
+                    if let Ok((raw, ..)) = ended {
+                        // SAFETY: a failed recording never launched this executable.
+                        unsafe { lib.cuda_graph_exec_destroy(raw)? };
+                    }
+                    return Err(error);
+                }
+                let (raw, nodes, width, spans, inspection) = match ended {
+                    Ok(record) => record,
+                    Err(error) => return Ok(Err(error)),
+                };
+                // SAFETY: engine teardown drains both rank streams before retiring the banks or their operands.
+                let exec = unsafe { GraphOwner::new(lib, stream.device.id, raw, ())? };
+                if nodes < 2 || inspection.is_some() {
+                    return Ok(Err(anyhow::anyhow!(
+                        "LFM3 TP2 step on rank {rank} recorded {nodes} nodes ({inspection:?})"
+                    )));
+                }
+                Ok(Ok(Captured { exec, nodes: nodes as u64, width, spans }))
+            },
+            |rank, bank, captured, ticket| {
+                bank.census_capture_device_key(SITE, ranks[rank].stream.device.id, &key, captured.exec.raw);
+                bank.cache_commit(key, captured.exec, ticket, captured.nodes, captured.width, captured.spans)
+            },
+            |rank, exec, tally| {
+                let stream = &ranks[rank].stream;
+                let _device = stream.device.enter()?;
+                // SAFETY: the bank retains this executable; it borrows persistent rank and peer storage.
+                unsafe { decode_graph::launch(lib, exec.raw, stream.raw, tally) }
+            },
+        )?;
+        let (launch, reason) = match (pair, replayed) {
+            (Pair::Launched, true) => (Launch::Replay, "replay"),
+            (Pair::Launched, false) => (Launch::CaptureLaunch, "capture"),
+            (Pair::Eager, _) => (Launch::Eager, if capture { "capture_refused" } else { "sealed_miss" }),
+        };
+        for rank in 0..2 {
+            cov.record(mode, segment, rank, 0, key.rows, launch, reason);
+        }
+        Ok(pair)
+    }
 }
 
 impl Drop for Graphs<'_> {
@@ -496,11 +678,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graph_site_is_rank_local_and_respects_prewarm_off() {
+    fn graph_site_spans_only_tp2_and_respects_prewarm_off() {
         decode_graph::sites::testing::assert_classified("lfm3", SITES);
-        assert!(!decode_graph::sites::testing::assert_off_transitions(
-            SITES, SITE, false
-        ));
+        // TP1: rank-local, lazy under `off`. TP2: spanning pairs always prewarm.
+        assert!(!decode_graph::sites::testing::assert_off_transitions(SITES, SITE, false));
+        assert!(decode_graph::sites::testing::assert_off_transitions(SITES, SITE, true));
+        assert!(!spans(1) && spans(2));
     }
 
     #[test]
@@ -509,66 +692,208 @@ mod tests {
         for cycle in [Cycle::Verify, Cycle::Other, Cycle::Prefill, Cycle::Wave] {
             assert!(!capture_cycle(cycle));
         }
-        let limits = Limits {
-            layers: 24,
-            capacity: 4096,
-            head_rows: 64,
-        };
+        let tp1 = Limits { world: 1, capacity: 4096, head_rows: 64 };
+        let tp2 = Limits { world: 2, ..tp1 };
+        assert_eq!(decode_step_keys(1, 4, 64), [Key::decode_step(4, 64, 0)]);
+        assert_eq!(
+            decode_step_keys(2, 4, 64),
+            [Key::decode_step(4, 64, 0), Key::decode_step(4, 64, 1)]
+        );
         let keys = [
-            Key::decode_step(4, 64),
-            Key::decode_step(4, 128),
-            Key {
-                part: Part::Operator(0),
-                rows: 16,
-                table_stride: 0,
-                prev_ffn: false,
-            },
-            Key {
-                part: Part::Operator(1),
-                rows: 16,
-                table_stride: 0,
-                prev_ffn: true,
-            },
-            Key {
-                part: Part::Ffn(1),
-                rows: 16,
-                table_stride: 0,
-                prev_ffn: false,
-            },
-            Key {
-                part: Part::Head,
-                rows: 16,
-                table_stride: 0,
-                prev_ffn: true,
-            },
+            Key::decode_step(4, 64, 0),
+            Key::decode_step(4, 128, 0),
+            Key::decode_step(4, 64, 1),
+            Key::decode_step(16, 0, 0),
+            Key::decode_step(64, 0, 1),
         ];
         for key in keys {
-            limits.validate(key)?;
+            tp2.validate(key)?;
         }
         assert_eq!(HashSet::<Key>::from_iter(keys).len(), keys.len());
-        assert!(limits
-            .validate(Key {
-                part: Part::Operator(24),
-                rows: 1,
-                table_stride: 0,
-                prev_ffn: true,
+        // TP1 has one starting slot; a whole step also widens its head rows.
+        tp1.validate(Key::decode_step(64, 0, 0))?;
+        assert!(tp1.validate(Key::decode_step(4, 64, 1)).is_err());
+        assert!(tp2.validate(Key::decode_step(4, 64, 2)).is_err());
+        assert!(tp2.validate(Key::decode_step(65, 64, 0)).is_err());
+        assert!(tp2.validate(Key::decode_step(0, 0, 0)).is_err());
+        assert!(Limits { capacity: 8, ..tp2 }.validate(Key::decode_step(16, 0, 0)).is_err());
+        Ok(())
+    }
+
+    /// CPU stand-in for a rank's executable: counts its destruction.
+    struct Exec(Rc<Cell<usize>>);
+
+    impl Drop for Exec {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        None,
+        /// Capture, instantiation or topology refusal on this rank.
+        Capture(usize),
+        /// The device cache does not retain this rank's commit.
+        Commit(usize),
+        /// This rank's recording body fails.
+        Body(usize),
+    }
+
+    struct Pairs {
+        banks: [RefCell<GraphBank<Key, Exec>>; 2],
+        refused: RefCell<HashSet<Key>>,
+        log: RefCell<Vec<String>>,
+        made: Cell<usize>,
+        dropped: Rc<Cell<usize>>,
+    }
+
+    impl Pairs {
+        fn new() -> Result<Self> {
+            static NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-35_800_000);
+            let bank = || -> Result<_> {
+                let device = NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                let mut bank = GraphBank::with_family("lfm3");
+                bank.attach_device_for_test(device, 1 << 20, Site {
+                    name: SITE,
+                    cycle: Cycle::Decode,
+                    preference: Preference::Adaptive,
+                    bootstrap: 10,
+                    basis: Basis::Bytes,
+                    spans_devices: spans(2),
+                })?;
+                Ok(RefCell::new(bank))
+            };
+            Ok(Self {
+                banks: [bank()?, bank()?],
+                refused: RefCell::default(),
+                log: RefCell::default(),
+                made: Cell::new(0),
+                dropped: Rc::default(),
             })
-            .is_err());
-        // A whole decode step also widens its head: it never exceeds the head rows.
-        assert!(limits.validate(Key::decode_step(64, 0)).is_ok());
-        assert!(limits.validate(Key::decode_step(65, 64)).is_err());
-        assert!(limits.validate(Key::decode_step(0, 0)).is_err());
-        assert!(limits
-            .validate(Key { prev_ffn: true, ..Key::decode_step(4, 64) })
-            .is_err());
-        assert!(limits
-            .validate(Key {
-                part: Part::Head,
-                rows: 16,
-                table_stride: 64,
-                prev_ffn: true,
-            })
-            .is_err());
+        }
+
+        fn step(&self, key: Key, capture: bool, fault: Fault) -> Result<Pair> {
+            let log = |entry: String| self.log.borrow_mut().push(entry);
+            pair_step(
+                [&self.banks[0], &self.banks[1]],
+                &self.refused,
+                key,
+                capture,
+                |rank, _| {
+                    log(format!("record{rank}"));
+                    match fault {
+                        Fault::Body(bad) if bad == rank => anyhow::bail!("injected body failure"),
+                        Fault::Capture(bad) if bad == rank => Ok(Err(anyhow::anyhow!("injected capture failure"))),
+                        _ => {
+                            self.made.set(self.made.get() + 1);
+                            let exec = Exec(Rc::clone(&self.dropped));
+                            Ok(Ok(Captured { exec, nodes: 64, width: 1, spans: true }))
+                        }
+                    }
+                },
+                |rank, bank, captured, ticket| {
+                    log(format!("commit{rank}"));
+                    let retained = bank.cache_commit(key, captured.exec, ticket, captured.nodes, captured.width, captured.spans);
+                    retained && fault != Fault::Commit(rank)
+                },
+                |rank, _, _| {
+                    log(format!("launch{rank}"));
+                    Ok(())
+                },
+            )
+        }
+
+        fn resident(&self, key: Key) -> [bool; 2] {
+            [0, 1].map(|rank| self.banks[rank].borrow().contains(&key))
+        }
+
+        fn take_log(&self) -> Vec<String> {
+            std::mem::take(&mut *self.log.borrow_mut())
+        }
+    }
+
+    /// Both ranks capture before either launches; a complete pair replays
+    /// at runtime, and a sealed miss never captures.
+    #[test]
+    fn graph_pair_captures_both_ranks_before_launch_and_replays_together() -> Result<()> {
+        let pairs = Pairs::new()?;
+        let key = Key::decode_step(4, 64, 0);
+        assert_eq!(pairs.step(key, true, Fault::None)?, Pair::Launched);
+        assert_eq!(pairs.take_log(), ["record0", "record1", "commit0", "commit1", "launch0", "launch1"]);
+        assert_eq!(pairs.resident(key), [true, true]);
+        assert_eq!(pairs.step(key, false, Fault::None)?, Pair::Launched);
+        assert_eq!(pairs.take_log(), ["launch0", "launch1"]);
+        // The other starting parity is its own pair; after readiness it runs eager.
+        let other = Key::decode_step(4, 64, 1);
+        assert_eq!(pairs.step(other, false, Fault::None)?, Pair::Eager);
+        assert!(pairs.take_log().is_empty());
+        assert_eq!(pairs.resident(other), [false, false]);
+        assert_eq!(pairs.dropped.get(), 0);
+        Ok(())
+    }
+
+    /// Master binding: a one-rank startup capture or commit failure leaves
+    /// neither rank holding the key (a committed peer is removed through
+    /// `cache_remove_drained`), destroys every unlaunched executable, launches
+    /// neither rank, and the key never recaptures.
+    #[test]
+    fn one_rank_capture_or_commit_failure_rolls_back_the_pair_and_launches_neither() -> Result<()> {
+        for fault in [Fault::Capture(0), Fault::Capture(1), Fault::Commit(0), Fault::Commit(1)] {
+            let pairs = Pairs::new()?;
+            let key = Key::decode_step(16, 128, 1);
+            assert_eq!(pairs.step(key, true, fault)?, Pair::Eager, "{fault:?}");
+            let log = pairs.take_log();
+            assert!(log.iter().all(|entry| !entry.starts_with("launch")), "{fault:?}: {log:?}");
+            let expected: &[&str] = match fault {
+                Fault::Capture(0) => &["record0"],
+                Fault::Capture(_) => &["record0", "record1"],
+                Fault::Commit(0) => &["record0", "record1", "commit0"],
+                _ => &["record0", "record1", "commit0", "commit1"],
+            };
+            assert_eq!(log, expected, "{fault:?}");
+            assert_eq!(pairs.resident(key), [false, false], "{fault:?}");
+            for bank in &pairs.banks {
+                let bank = bank.borrow();
+                assert_eq!(bank.len(), 0, "{fault:?}: an entry outlived the rollback");
+                let snapshot = bank.device_snapshot_for_test().expect("attached");
+                assert_eq!(snapshot.pending_capture, 0, "{fault:?}: a ticket stayed open");
+            }
+            assert_eq!(pairs.dropped.get(), pairs.made.get(), "{fault:?}: an executable survived");
+            // No steady-state recapture: the refused key stays eager, even at startup.
+            for capture in [true, false] {
+                assert_eq!(pairs.step(key, capture, Fault::None)?, Pair::Eager);
+            }
+            assert!(pairs.take_log().is_empty(), "{fault:?}: the refused key recaptured");
+            // An unrelated key still captures as a complete pair.
+            let next = Key::decode_step(16, 128, 0);
+            assert_eq!(pairs.step(next, true, Fault::None)?, Pair::Launched);
+            assert_eq!(pairs.resident(next), [true, true]);
+        }
+        Ok(())
+    }
+
+    /// A failed recording body fails the step (terminal submission) without
+    /// retaining or launching anything; a half-resident key fails closed.
+    #[test]
+    fn graph_pair_body_failure_and_half_residency_fail_closed() -> Result<()> {
+        for bad in 0..2 {
+            let pairs = Pairs::new()?;
+            let key = Key::decode_step(1, 0, 0);
+            let error = pairs.step(key, true, Fault::Body(bad)).unwrap_err();
+            assert!(error.to_string().contains("injected body failure"));
+            assert!(pairs.take_log().iter().all(|entry| !entry.starts_with("launch")));
+            assert_eq!(pairs.resident(key), [false, false]);
+            assert_eq!(pairs.dropped.get(), pairs.made.get());
+        }
+        let pairs = Pairs::new()?;
+        let key = Key::decode_step(4, 64, 0);
+        let ticket = pairs.banks[1].borrow_mut().cache_ticket(&key, false, None).expect("ticket");
+        let exec = Exec(Rc::clone(&pairs.dropped));
+        assert!(pairs.banks[1].borrow_mut().cache_commit(key, exec, ticket, 64, 1, true));
+        let error = pairs.step(key, true, Fault::None).unwrap_err();
+        assert!(error.to_string().contains("resident on one rank only"));
+        assert!(pairs.take_log().is_empty());
         Ok(())
     }
 

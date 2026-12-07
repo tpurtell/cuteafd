@@ -2,7 +2,7 @@
 use super::{
     backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
     batch::{decode_stride_ladder, Tables},
-    graphs::{decode_step_keys, Graphs, Key},
+    graphs::{decode_step_keys, Graphs, Key, Pair},
     prefix::Prefix,
     programs::RankPrograms,
     rank::Rank,
@@ -34,6 +34,7 @@ use cuteafd_loader::{
     placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
     plan::Checkpoint,
 };
+use cuteafd_loader::families::lfm3::REDUCE_SLOTS;
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 pub struct Capacity {
@@ -62,6 +63,53 @@ impl ReduceSlots {
     fn start(&self) -> usize {
         self.0.get()
     }
+    /// Advance past one whole step's `reductions`, once per step on the host.
+    fn advance(&self, reductions: usize) {
+        self.0.set((self.0.get() + reductions) % REDUCE_SLOTS);
+    }
+}
+
+/// One phase of a full TP2 decode step on every rank, or on one rank while
+/// recording that rank's executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Embedding partial into `delta`.
+    Embed,
+    /// Operator partial; `prev_ffn` folds the previous FFN sum into its norm.
+    Operator { layer: usize, prev_ffn: bool },
+    /// FFN partial over the operator sum.
+    Ffn(usize),
+    /// Push `delta` into the peer's `slot`, wait for the peer's, then add
+    /// (into `hidden` for the embedding, else into `norm`).
+    Reduce { slot: usize, embedding: bool },
+    /// The last layer's finish and this rank's vocabulary stripe.
+    Head(usize),
+    /// Both stripes into the lead's gathered `plane`, then the lead's widen.
+    Gather(usize),
+}
+
+/// The whole-step schedule of `layers` layers from reduce slot `start`, in
+/// the shared unit schedule's order (begin, then attention and FFN per
+/// layer) with one reduction after each partial: the embedding plus two per
+/// layer, alternating slots. Its head publishes into plane `start`.
+fn full_step(layers: usize, start: usize) -> Vec<Phase> {
+    let mut slots = (0..).map(|k| (start + k) % REDUCE_SLOTS);
+    let mut reduce = |embedding| Phase::Reduce { slot: slots.next().expect("slots"), embedding };
+    let mut phases = vec![Phase::Embed, reduce(true)];
+    for layer in 0..layers {
+        phases.extend([
+            Phase::Operator { layer, prev_ffn: layer > 0 },
+            reduce(false),
+            Phase::Ffn(layer),
+            reduce(false),
+        ]);
+    }
+    phases.extend([Phase::Head(layers - 1), Phase::Gather(start)]);
+    phases
+}
+
+fn reductions(phases: &[Phase]) -> usize {
+    phases.iter().filter(|p| matches!(p, Phase::Reduce { .. })).count()
 }
 
 /// Byte range of gathered-logit plane `plane` for `rows` head rows inside the
@@ -323,29 +371,35 @@ impl<'a> Engine<'a> {
             return Ok(());
         };
         let slot = self.reduce_slots.next();
-        let elements = rows * 2048;
         // Both SM push/signal and the wide copy-engine path are submitted on
         // the sender's rank stream. Its next delta write follows the copy on
         // that same stream, and receive-slot reuse is ordered by ReduceSlots.
         for rank in &self.ranks {
-            x.push(rank.index, slot, rank.work.delta.ptr, elements * 2)?;
+            self.reduce_push(x, rank, slot, rows)?;
         }
         for rank in &self.ranks {
-            x.wait(rank.index, slot)?;
-            let out = if embedding {
-                rank.work.hidden
-            } else {
-                rank.work.norm
-            };
-            x.add(
-                rank.index,
-                rank.work.delta.ptr,
-                x.recv(rank.index, slot)?,
-                out.ptr,
-                elements,
-            )?;
+            self.reduce_join(x, rank, slot, rows, embedding)?;
         }
         Ok(())
+    }
+
+    /// `rank`'s partial into the peer's receive `slot`.
+    fn reduce_push(&self, x: &PeerExchange<'a>, rank: &Rank<'a>, slot: usize, rows: usize) -> Result<()> {
+        x.push(rank.index, slot, rank.work.delta.ptr, rows * 2048 * 2)
+    }
+
+    /// `rank` waits for the peer's partial in `slot` and adds its own.
+    fn reduce_join(
+        &self,
+        x: &PeerExchange<'a>,
+        rank: &Rank<'a>,
+        slot: usize,
+        rows: usize,
+        embedding: bool,
+    ) -> Result<()> {
+        x.wait(rank.index, slot)?;
+        let out = if embedding { rank.work.hidden } else { rank.work.norm };
+        x.add(rank.index, rank.work.delta.ptr, x.recv(rank.index, slot)?, out.ptr, rows * 2048)
     }
 
     pub fn require_live(&self) -> Result<()> {
@@ -400,7 +454,9 @@ impl<'a> Engine<'a> {
         if decode_rows == 0 {
             return Ok(());
         }
-        let Some(_startup) = decode_graph::sites::startup(false) else {
+        // TP2 pairs span both ranks: they always prewarm and are sealed at
+        // readiness, even under `GRAPH_PREWARM=off`.
+        let Some(_startup) = decode_graph::sites::startup(graphs.spanning()) else {
             return Ok(());
         };
         let lead = &self.ranks[0];
@@ -437,10 +493,9 @@ impl<'a> Engine<'a> {
             lead.cache.layout.pages,
             lead.work.context,
         );
-        let full = self.full_attention_layers();
         let keys = plan
             .iter()
-            .flat_map(|&(rows, stride)| decode_step_keys(&full, self.ranks.len(), rows, stride))
+            .flat_map(|&(rows, stride)| decode_step_keys(self.ranks.len(), rows, stride))
             .collect::<std::collections::HashSet<_>>()
             .len();
         tracing::info!(
@@ -448,36 +503,31 @@ impl<'a> Engine<'a> {
             keys_per_rank = keys,
             "LFM3 decode graph prewarm"
         );
+        // Each TP2 whole step flips the starting parity: consecutive steps of
+        // one geometry capture (or replay) both of its parity keys.
+        let parities = decode_step_keys(self.ranks.len(), 1, 0).len();
         graphs.warm(|| {
             for &(bucket, stride) in &plan {
                 let tables = make_tables(bucket, stride);
                 let zeros = vec![0u32; bucket];
-                let _ = self.verify_and_head_with(
-                    &tables,
-                    &zeros,
-                    &[],
-                    Some(Cycle::Decode),
-                    true,
-                    0..bucket,
-                    bucket,
-                    "decode",
-                    1,
-                    bucket,
-                )?;
+                for _ in 0..parities {
+                    let _ = self.verify_and_head_with(
+                        &tables,
+                        &zeros,
+                        &[],
+                        Some(Cycle::Decode),
+                        true,
+                        0..bucket,
+                        bucket,
+                        "decode",
+                        1,
+                        bucket,
+                    )?;
+                }
             }
             Ok(())
         })?;
         self.drain()
-    }
-
-    /// Full-attention layers, the only ones whose graphs key the page-table stride.
-    fn full_attention_layers(&self) -> Vec<bool> {
-        self.ranks[0]
-            .weights
-            .blocks
-            .iter()
-            .map(|b| is_full_attention(&b.operator))
-            .collect()
     }
 
     pub fn forward_mode(
@@ -487,7 +537,6 @@ impl<'a> Engine<'a> {
         segments: &[UnitSegment],
         cycle: Option<Cycle>,
     ) -> Result<()> {
-        let mode = self.mode_label();
         let phase = match cycle {
             Some(Cycle::Verify) => "verify",
             Some(Cycle::Decode) => "decode",
@@ -496,7 +545,7 @@ impl<'a> Engine<'a> {
         let _step = self
             .graph_coverage
             .step(phase, segments.len().max(1), tokens.len());
-        self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false, false, mode))
+        self.execute(|| self.forward_inner(tables, tokens, segments, cycle, false))
     }
 
     /// A callback may submit copies or token selection on the head stream.
@@ -509,15 +558,14 @@ impl<'a> Engine<'a> {
         live: usize,
         mut consume: impl FnMut(usize, B) -> crate::shared::prefill_packing::MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
-        let mode = self.mode_label();
         let _step = self.graph_coverage.step("prefill", segments.len().max(1), tokens.len());
         self.execute(|| {
-            self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
+            self.forward_inner(tables, tokens, segments, None, false)?;
             crate::shared::prefill_packing::finish_members(
                 segments.len(),
                 |i| {
                     let end = segments[i].rows.end;
-                    self.head_inner(end - 1..end, live, None, None, false, mode, None)
+                    self.head_inner(end - 1..end, live)
                 },
                 &mut consume,
             )
@@ -581,62 +629,114 @@ impl<'a> Engine<'a> {
                 lead.work.capacity,
                 lead.work.head_rows,
             );
-            if let (Some((bank, cycle)), Some(rows), 1) =
-                (self.graphs.as_ref().zip(cycle), full, self.ranks.len())
-            {
-                // Uploads stay outside capture; the body reads the stable device tables.
-                lead.work.upload(&lead.stream, tables, tokens)?;
+            let Some(((bank, cycle), rows)) = self.graphs.as_ref().zip(cycle).zip(full) else {
+                self.forward_inner(tables, tokens, segments, None, false)?;
+                return self.head_inner(head_rows, head_live);
+            };
+            // Uploads stay outside capture; every body reads the stable device tables.
+            for r in &self.ranks {
+                r.work.upload(&r.stream, tables, tokens)?;
+            }
+            let out = view(self.logits.buffer, 0, rows * 128000 * 4)?;
+            let coverage = (&self.graph_coverage, mode, "decode_step");
+            let Some(x) = self.exchange.as_ref() else {
                 let unit = step_unit(segments, rows, layers);
-                let out = view(self.logits.buffer, 0, rows * 128000 * 4)?;
                 // One body for first-touch eager, capture and every fallback: no
                 // upload, nested graph or host-state change; one last finish and widen.
                 let body = || {
-                    self.run_single_unit(tables, tokens, &unit, None, true, false, mode)?;
+                    self.run_single_unit(tables, tokens, &unit, true)?;
                     let logits = lead.finish_block_and_logits(layers - 1, rows, lead.work.delta)?;
                     self.widen(lead, logits, out, rows)
                 };
-                let key = Key::decode_step(rows, tables.table_stride);
-                bank.cycle(&self.ranks, cycle, || {
-                    bank.run(
-                        0,
-                        &lead.stream,
-                        key,
-                        prewarm,
-                        (&self.graph_coverage, mode, "decode_step"),
-                        body,
-                    )
-                })?;
+                let key = Key::decode_step(rows, tables.table_stride, 0);
+                bank.cycle(&self.ranks, cycle, || bank.run(0, &lead.stream, key, prewarm, coverage, body))?;
                 // A replay skips the host body: the retained F32 view is written on
                 // the lead stream either way.
                 return Ok(out);
-            }
-            if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle).filter(|_| self.ranks.len() == 2) {
-                for r in &self.ranks {
-                    r.work.upload(&r.stream, tables, tokens)?;
+            };
+            // The host binds the starting parity once per whole step: both rank
+            // executables bake the same alternating slots and gathered plane.
+            let start = self.reduce_slots.start();
+            let phases = full_step(layers, start);
+            let key = Key::decode_step(rows, tables.table_stride, start);
+            bank.cycle(&self.ranks, cycle, || {
+                let pair = bank.run_pair(&self.ranks, key, prewarm, coverage, |rank| {
+                    self.run_phases(x, &phases, Some(rank), tables, rows, out)
+                })?;
+                if pair == Pair::Eager {
+                    // Never half a pair: both ranks run the same step eagerly together.
+                    self.run_phases(x, &phases, None, tables, rows, out)?;
                 }
-                let unit = step_unit(segments, tokens.len(), layers);
-                // A full step publishes its head into the plane of its starting parity.
-                let plane = full.map(|_| self.reduce_slots.start());
-                bank.cycle(&self.ranks, cycle, || {
-                    self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
-                    self.head_inner(
-                        head_rows,
-                        head_live,
-                        Some(layers - 1),
-                        Some(bank),
-                        prewarm,
-                        mode,
-                        plane,
-                    )
-                })
-            } else {
-                self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
-                self.head_inner(head_rows, head_live, None, None, false, mode, None)
-            }
+                Ok(())
+            })?;
+            self.reduce_slots.advance(reductions(&phases));
+            // The next step's reductions order the reuse of this step's plane.
+            self.head_ack.set(true);
+            Ok(out)
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Queue `phases` on every rank (`only == None`, each reduction pushed by
+    /// both ranks before either waits) or on rank `only` alone, recording its
+    /// executable. Per rank, both issue the identical sequence of launches.
+    fn run_phases(
+        &self,
+        x: &PeerExchange<'a>,
+        phases: &[Phase],
+        only: Option<usize>,
+        tables: &Tables,
+        rows: usize,
+        out: B,
+    ) -> Result<()> {
+        let ranks = match only {
+            Some(rank) => std::slice::from_ref(self.ranks.get(rank).context("LFM3 rank")?),
+            None => &self.ranks[..],
+        };
+        ensure!(tables.positions.len() == rows, "LFM3 whole step rows differ from its tables");
+        for &phase in phases {
+            match phase {
+                Phase::Embed => {
+                    for r in ranks {
+                        r.embed(rows, r.work.delta)?;
+                    }
+                }
+                Phase::Operator { layer, prev_ffn } => {
+                    for r in ranks {
+                        r.operator_partial(layer, tables, prev_ffn.then_some(r.work.norm))?;
+                    }
+                }
+                Phase::Ffn(layer) => {
+                    for r in ranks {
+                        r.ffn_partial(layer, rows, r.work.norm)?;
+                    }
+                }
+                Phase::Reduce { slot, embedding } => {
+                    for r in ranks {
+                        self.reduce_push(x, r, slot, rows)?;
+                    }
+                    for r in ranks {
+                        self.reduce_join(x, r, slot, rows, embedding)?;
+                    }
+                }
+                Phase::Head(last) => {
+                    for r in ranks {
+                        r.finish_block_and_logits(last, rows, r.work.norm)?;
+                    }
+                }
+                Phase::Gather(plane) => {
+                    let plane = self.gather_plane(plane, rows)?;
+                    for r in ranks {
+                        self.gather_send(x, r, rows, plane)?;
+                    }
+                    if ranks.iter().any(|r| r.index == 0) {
+                        self.gather_widen(x, rows, plane, out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn forward_inner(
         &self,
         tables: &Tables,
@@ -644,8 +744,6 @@ impl<'a> Engine<'a> {
         segments: &[UnitSegment],
         cycle: Option<Cycle>,
         defer_last_finish: bool,
-        prewarm: bool,
-        mode: &'static str,
     ) -> Result<()> {
         let layers = self.ranks[0].weights.blocks.len();
         let unit_rows = self.ranks[0].work.capacity;
@@ -666,9 +764,6 @@ impl<'a> Engine<'a> {
                 tokens,
                 upload_each_unit: true,
                 defer_last_finish,
-                prewarm,
-                graphs: None,
-                mode,
             };
             return prefill_pipeline::run_prefill_units(&mut step, &units, 1);
         }
@@ -676,31 +771,17 @@ impl<'a> Engine<'a> {
             r.work.upload(&r.stream, tables, tokens)?;
         }
         let unit = step_unit(segments, tokens.len(), layers);
-        // TP1 graphs only the whole decode step (`verify_and_head_with`).
-        if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle).filter(|_| self.ranks.len() == 2) {
-            bank.cycle(&self.ranks, cycle, || {
-                self.run_single_unit(tables, tokens, &unit, Some(bank), defer_last_finish, prewarm, mode)
-            })
-        } else {
-            self.run_single_unit(tables, tokens, &unit, None, defer_last_finish, false, mode)
-        }
+        // Only `verify_and_head_with` graphs, and only a whole decode step.
+        self.run_single_unit(tables, tokens, &unit, defer_last_finish)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_single_unit(
         &self,
         tables: &Tables,
         tokens: &[u32],
         unit: &Unit,
-        graphs: Option<&Graphs<'a>>,
         defer_last_finish: bool,
-        prewarm: bool,
-        mode: &'static str,
     ) -> Result<()> {
-        ensure!(
-            graphs.is_none() || self.ranks.len() == 2,
-            "LFM3 TP1 graphs only its whole decode step"
-        );
         let mut step = Step {
             engine: self,
             tables,
@@ -708,9 +789,6 @@ impl<'a> Engine<'a> {
             tokens,
             upload_each_unit: false,
             defer_last_finish,
-            prewarm,
-            graphs,
-            mode,
         };
         prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
     }
@@ -772,97 +850,38 @@ impl<'a> Engine<'a> {
     }
 
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
-        self.execute(|| self.head_inner(rows, live, None, None, false, self.mode_label(), None))
+        self.execute(|| self.head_inner(rows, live))
     }
 
-    /// `step_plane` marks the head of a full TP2 decode step: it publishes into
-    /// that gathered plane (the step's starting reduce parity) and leaves the
-    /// reverse acknowledgement to the next step's reductions. Any other head
-    /// is standalone: plane 0, acknowledged before and after its publication.
-    #[allow(clippy::too_many_arguments)]
-    fn head_inner(
-        &self,
-        rows: Range<usize>,
-        live: usize,
-        finish_layer: Option<usize>,
-        graphs: Option<&Graphs<'a>>,
-        prewarm: bool,
-        mode: &'static str,
-        step_plane: Option<usize>,
-    ) -> Result<B> {
+    /// A standalone head (prefill, scoring, packed members): TP2 gathers into
+    /// plane 0, acknowledged before (when a whole step left its plane
+    /// unacknowledged and no reduction follows it) and after its publication.
+    fn head_inner(&self, rows: Range<usize>, live: usize) -> Result<B> {
         let lead = &self.ranks[0];
         let count = rows.len();
-        let can_graph = rows.start == 0 && live == count;
         let out = view(self.logits.buffer, 0, count * 128000 * 4)?;
-        let finish_sum = |rank: &Rank<'a>| {
-            if self.exchange.is_some() {
-                rank.work.norm
-            } else {
-                rank.work.delta
-            }
+        let Some(x) = &self.exchange else {
+            let logits = lead.logits(rows, live)?;
+            self.widen(lead, logits, out, count)?;
+            return Ok(out);
         };
-        let rank_head = |rank: &Rank<'a>, widen_to_f32: Option<B>| -> Result<()> {
-            let logits = match finish_layer {
-                Some(last) if can_graph => {
-                    rank.finish_block_and_logits(last, count, finish_sum(rank))?
-                }
-                Some(last) => {
-                    rank.finish_block(last, live, finish_sum(rank))?;
-                    rank.logits(rows.clone(), live)?
-                }
-                None => rank.logits(rows.clone(), live)?,
-            };
-            if let Some(f32_out) = widen_to_f32 {
-                self.widen(rank, logits, f32_out, count)?;
-            }
-            Ok(())
-        };
-
-        if let Some(x) = &self.exchange {
-            for rank in &self.ranks {
-                let work = || rank_head(rank, None);
-                if let Some(bank) = graphs.filter(|_| can_graph) {
-                    let key = Key::head(count, finish_layer.is_some());
-                    bank.run(
-                        rank.index,
-                        &rank.stream,
-                        key,
-                        prewarm,
-                        (&self.graph_coverage, mode, "head"),
-                        work,
-                    )?;
-                } else {
-                    work()?;
-                }
-            }
-            let step = step_plane.filter(|_| finish_layer.is_some() && can_graph);
-            let plane = self.gather_plane(step.unwrap_or(0), count)?;
-            if step.is_none() && self.head_ack.replace(false) {
-                // The last full step left its plane unacknowledged and no
-                // reduction follows it here: rank 1 waits for that widen.
-                x.signal(0, DIRECT)?;
-                x.wait(1, DIRECT)?;
-            }
-            for rank in &self.ranks {
-                self.gather_send(x, rank, count, plane)?;
-            }
-            self.gather_widen(x, count, plane, out)?;
-            if step.is_some() {
-                // The next step's reductions order rank 1's next write into this
-                // plane after the widen; the step after that reuses it.
-                self.head_ack.set(true);
-            } else {
-                // The next remote head must not replace its stripe before the widening is complete.
-                x.signal(0, DIRECT)?;
-                x.wait(1, DIRECT)?;
-            }
-            Ok(out)
-        } else {
-            // A TP1 head graphs only inside its whole decode step.
-            ensure!(graphs.is_none(), "LFM3 TP1 graphs only its whole decode step");
-            rank_head(lead, Some(out))?;
-            Ok(out)
+        for rank in &self.ranks {
+            rank.logits(rows.clone(), live)?;
         }
+        let plane = self.gather_plane(0, count)?;
+        if self.head_ack.replace(false) {
+            // Rank 1 waits for the last whole step's widen before replacing a plane.
+            x.signal(0, DIRECT)?;
+            x.wait(1, DIRECT)?;
+        }
+        for rank in &self.ranks {
+            self.gather_send(x, rank, count, plane)?;
+        }
+        self.gather_widen(x, count, plane, out)?;
+        // The next remote head must not replace its stripe before the widening is complete.
+        x.signal(0, DIRECT)?;
+        x.wait(1, DIRECT)?;
+        Ok(out)
     }
 
     /// The gathered plane `plane` for `rows` head rows.
@@ -932,10 +951,6 @@ impl Drop for Engine<'_> {
     }
 }
 
-fn is_full_attention(operator: &super::weights::Operator<'_>) -> bool {
-    matches!(operator, super::weights::Operator::Gqa { sliding: false, .. })
-}
-
 /// Every `(padded rows, table stride)` a graphed decode step can run, ascending.
 /// A step of `n` live rows pads to `bucket_rows(n, decode_rows)`. One sequence
 /// (`n <= rows_per_sequence`) keeps a broadcast stride-zero table; two or more
@@ -985,9 +1000,6 @@ struct Step<'e, 'a> {
     tokens: &'e [u32],
     upload_each_unit: bool,
     defer_last_finish: bool,
-    prewarm: bool,
-    graphs: Option<&'e Graphs<'a>>,
-    mode: &'static str,
 }
 
 impl Step<'_, '_> {
@@ -1035,20 +1047,7 @@ impl PrefillHooks for Step<'_, '_> {
             } else {
                 rank.work.delta
             };
-            let work = || rank.operator_partial(layer, tables, prev_ffn.then_some(sum));
-            if let Some(bank) = self.graphs {
-                let full = is_full_attention(&rank.weights.blocks[layer].operator);
-                bank.run(
-                    rank.index,
-                    &rank.stream,
-                    Key::operator(layer, rows, tables.table_stride, full, prev_ffn),
-                    self.prewarm,
-                    (&e.graph_coverage, self.mode, "operator"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
+            rank.operator_partial(layer, tables, prev_ffn.then_some(sum))?;
         }
         e.reduce(rows, false)
     }
@@ -1063,19 +1062,7 @@ impl PrefillHooks for Step<'_, '_> {
             }
         };
         for r in &e.ranks {
-            let work = || r.ffn_partial(layer, rows, sum(r));
-            if let Some(bank) = self.graphs {
-                bank.run(
-                    r.index,
-                    &r.stream,
-                    Key::ffn(layer, rows),
-                    self.prewarm,
-                    (&e.graph_coverage, self.mode, "ffn"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
+            r.ffn_partial(layer, rows, sum(r))?;
         }
         e.reduce(rows, false)
     }
@@ -1111,7 +1098,10 @@ impl PrefillHooks for Step<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lane_bytes, full_step_rows, retire, ReduceSlots, Tables, TerminalOwner, TerminalState};
+    use super::{
+        decode_lane_bytes, full_step_rows, retire, Phase, ReduceSlots, Tables, TerminalOwner,
+        TerminalState,
+    };
     use cuteafd_loader::families::lfm3::{GATHER_PLANES, REDUCE_SLOTS};
     use anyhow::Result;
     use std::cell::{Cell, RefCell};
@@ -1345,11 +1335,6 @@ mod tests {
         use anyhow::Result;
         use std::collections::{BTreeSet, HashSet};
 
-        /// Official LFM3-1.7B schedule: full attention at these 6 of 24 layers.
-        fn full_layers() -> Vec<bool> {
-            (0..24).map(|l| [4, 8, 12, 16, 20, 23].contains(&l)).collect()
-        }
-
         /// Stride of a decode table whose members' widest needs `pages` pages,
         /// built and widened by the serving path (`Tables::new` + `decode_stride`).
         fn serving_stride(members: usize, pages: usize, pool: usize, context: usize) -> Result<usize> {
@@ -1406,10 +1391,9 @@ mod tests {
         }
 
         fn keys(geometries: &BTreeSet<(usize, usize)>, world: usize) -> HashSet<Key> {
-            let full = full_layers();
             geometries
                 .iter()
-                .flat_map(|&(rows, stride)| decode_step_keys(&full, world, rows, stride))
+                .flat_map(|&(rows, stride)| decode_step_keys(world, rows, stride))
                 .collect()
         }
 
@@ -1446,16 +1430,15 @@ mod tests {
             assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
             let strides: BTreeSet<_> = plan.iter().map(|g| g.1).filter(|&s| s > 0).collect();
             assert_eq!(strides, BTreeSet::from([64, 128, 256, 512, 1024, 2048, 4096]));
-            // Native 256K context: TP1 1 + 3 x 7 whole decode steps; TP2 per rank
-            // 49 at one row, then 18 stride-free operators + 6 x 7 full operators
-            // + 24 FFNs + 1 head per padded bucket.
+            // Native 256K context: 1 + 3 x 7 whole decode steps; TP2 per rank
+            // keys each of them at both starting parities.
             let geometries = plan.into_iter().collect();
             assert_eq!(keys(&geometries, 1).len(), 22);
-            assert_eq!(keys(&geometries, 2).len(), 49 + 3 * (18 + 6 * 7 + 24 + 1));
+            assert_eq!(keys(&geometries, 2).len(), 2 * 22);
             let short: BTreeSet<_> =
                 prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768).into_iter().collect();
             assert_eq!(keys(&short, 1).len(), 13);
-            assert_eq!(keys(&short, 2).len(), 49 + 3 * (18 + 6 * 4 + 24 + 1));
+            assert_eq!(keys(&short, 2).len(), 2 * 13);
         }
     }
 
@@ -1594,16 +1577,63 @@ mod tests {
         }
     }
 
-    /// The per-rank stream of one full decode step from `start`: the
-    /// embedding plus two reductions per layer, then the head gathered into
-    /// the plane of the starting parity without a reverse acknowledgement.
-    fn full_step(streams: &mut order::Streams, layers: usize, start: usize) {
+    /// Each rank's peer operations of the production whole step from `start`
+    /// (`full_step`): its reductions, then the head gathered into the plane
+    /// of the starting parity without a reverse acknowledgement.
+    fn whole_step(streams: &mut order::Streams, layers: usize, start: usize) {
         for (rank, stream) in streams.iter_mut().enumerate() {
-            for k in 0..1 + 2 * layers {
-                stream.extend(order::reduce(rank, (start + k) % REDUCE_SLOTS));
+            for phase in super::full_step(layers, start) {
+                match phase {
+                    Phase::Reduce { slot, .. } => stream.extend(order::reduce(rank, slot)),
+                    Phase::Gather(plane) => stream.extend(order::gather(rank, plane)),
+                    _ => {}
+                }
             }
-            stream.extend(order::gather(rank, start));
         }
+    }
+
+    /// The whole step runs the shared unit schedule's order on each rank: the
+    /// embedding, then attention and FFN per layer, each followed by its
+    /// reduction (`Step` hooks), then the last finish and head, then the gather.
+    #[test]
+    fn whole_step_follows_the_shared_unit_schedule_with_alternating_slots() -> Result<()> {
+        use crate::shared::prefill_pipeline::{prefill_schedule, FfnRoute, Step, Unit};
+        const LAYERS: usize = 24;
+        for start in 0..REDUCE_SLOTS {
+            let phases = super::full_step(LAYERS, start);
+            assert_eq!(super::reductions(&phases), 1 + 2 * LAYERS);
+            let mut expected = Vec::new();
+            for step in prefill_schedule(&[FfnRoute::Local; LAYERS], &[Unit::single(0..4, LAYERS)], 1)? {
+                match step {
+                    Step::Begin { .. } => expected.push(Phase::Embed),
+                    Step::Attention { layer, .. } => {
+                        expected.push(Phase::Operator { layer, prev_ffn: layer > 0 })
+                    }
+                    Step::Local { layer, .. } => expected.push(Phase::Ffn(layer)),
+                    Step::End { .. } => expected.push(Phase::Head(LAYERS - 1)),
+                    Step::Commit { .. } => expected.push(Phase::Gather(start)),
+                    other => panic!("LFM3 runs no {other:?}"),
+                }
+            }
+            let computed: Vec<_> =
+                phases.iter().copied().filter(|p| !matches!(p, Phase::Reduce { .. })).collect();
+            assert_eq!(computed, expected);
+            // Every partial (embedding, operator, FFN) is followed by its reduction.
+            let mut k = 0;
+            for pair in phases.windows(2) {
+                if matches!(pair[0], Phase::Embed | Phase::Operator { .. } | Phase::Ffn(_)) {
+                    let embedding = pair[0] == Phase::Embed;
+                    assert_eq!(pair[1], Phase::Reduce { slot: (start + k) % REDUCE_SLOTS, embedding });
+                    k += 1;
+                }
+            }
+            assert_eq!(k, 1 + 2 * LAYERS);
+            // 49 reductions: a whole step ends on its own parity, so the next starts on the other.
+            let slots = ReduceSlots(Cell::new(start));
+            slots.advance(super::reductions(&phases));
+            assert_eq!(slots.start(), 1 - start);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1640,7 +1670,7 @@ mod tests {
             let mut streams = order::Streams::default();
             for _ in 0..4 {
                 let start = slots.start();
-                full_step(&mut streams, layers, start);
+                whole_step(&mut streams, layers, start);
                 for _ in 0..1 + 2 * layers {
                     slots.next();
                 }
@@ -1652,7 +1682,7 @@ mod tests {
         // A replay that ignores the starting parity reuses a plane and a slot unordered.
         let mut fixed = order::Streams::default();
         for _ in 0..4 {
-            full_step(&mut fixed, layers, 0);
+            whole_step(&mut fixed, layers, 0);
         }
         assert!(order::check(&fixed).is_err());
     }
@@ -1672,16 +1702,16 @@ mod tests {
         assert!(order::check(&unfenced).unwrap_err().contains("races"));
         // Whole step (plane 0), standalone heads, whole steps, standalone again.
         let mut barriered = order::Streams::default();
-        full_step(&mut barriered, 24, 0);
+        whole_step(&mut barriered, 24, 0);
         order::standalone(&mut barriered, true);
         order::standalone(&mut barriered, false);
-        full_step(&mut barriered, 24, 1);
-        full_step(&mut barriered, 24, 0);
+        whole_step(&mut barriered, 24, 1);
+        whole_step(&mut barriered, 24, 0);
         order::standalone(&mut barriered, true);
         assert_eq!(order::check(&barriered), Ok(()));
         // Without the leading acknowledgement the standalone head races plane 0.
         let mut missing = order::Streams::default();
-        full_step(&mut missing, 24, 0);
+        whole_step(&mut missing, 24, 0);
         order::standalone(&mut missing, false);
         assert!(order::check(&missing).unwrap_err().contains("races"));
     }
