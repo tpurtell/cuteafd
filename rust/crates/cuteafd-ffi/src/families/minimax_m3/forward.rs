@@ -64,8 +64,8 @@ impl ForwardLayout {
                 && kv_layout.bms_channels(kind.kv_heads().unwrap() as usize)
                     .is_none_or(|channels| g["staging_channels"] == channels),
         };
-        // A BMS writer takes `staging_slot_stride` (`i64`) after `rows`.
-        let scalars: &[u8] = if kind.kv_heads().is_some() && kv_layout.bms().is_some() { b"il" } else { b"i" };
+        // A BMS writer takes `staging_slot_stride` and `launch_rows_stride` (`i64`) after `rows`.
+        let scalars: &[u8] = if kind.kv_heads().is_some() && kv_layout.bms().is_some() { b"ill" } else { b"i" };
         if !geometry || spec.capacity_rows == 0 || spec.capacity_rows > 4096
             || spec.scalar_kinds != scalars || !spec.scratch.is_empty()
             || spec.pointers.iter().map(String::as_str).ne(kind.pointer_names(kv_layout)) {
@@ -181,6 +181,8 @@ pub struct BmsWriterBatch {
     pub rows: Buffer,
     /// BF16 elements between request slots of the staging.
     pub staging_slot_stride: i64,
+    /// BF16 elements between launch rows in prefill; 0 in decode (no launch rows written).
+    pub launch_rows_stride: i64,
 }
 
 pub struct ForwardProducer<'a> { program: Program<'a>, pub layout: ForwardLayout }
@@ -218,7 +220,9 @@ impl<'a> ForwardProducer<'a> {
         let buffers = self.layout.kv(batch)?;
         let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
         let mut scalars = vec![Scalar::I32(batch.rows as i32)];
-        scalars.extend(batch.bms.map(|bms| Scalar::I64(bms.staging_slot_stride)));
+        if let Some(bms) = batch.bms {
+            scalars.extend([Scalar::I64(bms.staging_slot_stride), Scalar::I64(bms.launch_rows_stride)]);
+        }
         // SAFETY: host extents/devices/aliases checked; device indices and lifetimes are caller-owned.
         unsafe { self.program.launch(&pointers, &scalars, stream) }
             .map_err(|e| invalid(e.to_string()))
@@ -313,7 +317,7 @@ mod tests {
                 let mut export = spec(kind);
                 export.name = kind.export_name(layout);
                 export.pointers = kind.pointer_names(layout).iter().map(|&p| p.into()).collect();
-                export.scalar_kinds = b"il".to_vec();
+                export.scalar_kinds = b"ill".to_vec();
                 for (key, value) in [("record_bytes", k.record), ("value_record_bytes", v.record),
                     ("key_header_bytes", k.header), ("value_header_bytes", v.header),
                     ("bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize), ("staging_channels", channels)] {
@@ -338,12 +342,14 @@ mod tests {
                 assert!(ForwardLayout::from_spec(&wrong).is_err());
                 let mut wrong = export.clone(); wrong.pointers.truncate(5);
                 assert!(ForwardLayout::from_spec(&wrong).is_err(), "a BMS writer without staging operands");
-                let mut wrong = export.clone(); wrong.scalar_kinds = b"i".to_vec();
-                assert!(ForwardLayout::from_spec(&wrong).is_err(), "a BMS writer without its staging slot stride");
+                for kinds in [&b"i"[..], b"il"] {
+                    let mut wrong = export.clone(); wrong.scalar_kinds = kinds.to_vec();
+                    assert!(ForwardLayout::from_spec(&wrong).is_err(), "a BMS writer without both strides");
+                }
                 let batch = KvBatch { rows: 7, pool_pages: 11, key: buffer(0), value: buffer(1), slots: buffer(2),
                     key_cache: Buffer { bytes: 11 * k.stride(), ..buffer(3) }, value_cache: Buffer { bytes: 11 * v.stride(), ..buffer(4) },
                     bms: Some(BmsWriterBatch { staging: buffer(5), staging_slots: buffer(6), rows: buffer(7),
-                        staging_slot_stride: 64 * channels as i64 }) };
+                        staging_slot_stride: 64 * channels as i64, launch_rows_stride: channels as i64 }) };
                 assert_eq!(got.kv(batch).unwrap().len(), 8);
                 assert!(got.kv(KvBatch { bms: None, ..batch }).is_err());
                 let short = BmsWriterBatch { rows: Buffer { bytes: 7 * channels * 2 - 1, ..buffer(7) }, ..batch.bms.unwrap() };
