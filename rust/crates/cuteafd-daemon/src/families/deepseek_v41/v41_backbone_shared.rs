@@ -317,11 +317,12 @@ impl<'a> BackboneSharedWave<'_, 'a> {
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.stream().require_complete()?;
-        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
-            |key| self.graphs.get_shape(self.layer, self.weights, key).is_some()) else { return Ok(()) };
-        // SAFETY: capture records stable owned buffers and borrowed weights;
-        // no kernel executes and no output is published during startup.
-        unsafe { self.capture_ready(key) }
+        let capacity = self.capacity;
+        super::graph_policy::startup_capture(self, rows, capacity,
+            |this, key| this.graphs.get_shape(this.layer, this.weights, key).is_some(),
+            // SAFETY: capture records stable owned buffers and borrowed weights;
+            // no kernel executes and no output is published during startup.
+            |this, key| unsafe { this.capture_ready(key) })
     }
     // Warmup has completed. Capture never yields with the stream in capture mode.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
