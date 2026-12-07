@@ -1250,9 +1250,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                             Ok(engine.prefill_device(placement, chunk, rows, cache.pool())?.map(probe::ScoreLogits::Device))
                         }
                     },
+                    // One piece: the scoring plan ends each decode step in its first row's page.
                     |placement, chunk| {
                         offer()?;
-                        // One piece: the scoring plan ends each decode step in its first row's page.
                         score_appended(engine, placement, chunk, cache.pool())?.context("scoring needs every layer")
                     });
                 if let Err(stall) = turn.check() {
