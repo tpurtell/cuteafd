@@ -1,5 +1,8 @@
 """Zero-waste ``*_live`` decode programs for MiMo V2.6 Pro (#312, #300 W1).
 
+Namespace ``mimo`` (``--live-rows mimo``; in the default ``CUTEAFD_LIVE_ROW_FAMILIES``
+since MiMo V2.6 Pro qualified in #312).
+
 The twins of the SM120 coordinator programs a bucketed MiMo Pro decode/verify
 segment launches (``cuteafd-daemon`` ``families/mimo_v2/engine/live.rs``),
 already in the worklist from ``export_b12x_dsv4_aot.mimo_programs`` for the

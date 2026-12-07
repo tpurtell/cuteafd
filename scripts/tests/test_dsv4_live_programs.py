@@ -101,8 +101,8 @@ def test_exports_are_unchanged_without_the_namespace_and_default_on(dsv4):
     assert "dsv4" in live_programs.available_namespaces()
     assert live_programs.parse_live_rows_namespaces("glmf") == ("glmf",)
     cmake = (ROOT / "native" / "CMakeLists.txt").read_text()
-    # DeepSeek V4 (#317), GLM 5.3 / ML4 (#315) and Step-5 (#319) are qualified: release builds export their twins by default.
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5" CACHE STRING' in cmake
+    # DeepSeek V4 (#317), GLM 5.3 / ML4 (#315) Step-5 (#319) and MiMo V2.6 Pro (#312) are qualified: release builds export their twins by default.
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo" CACHE STRING' in cmake
     work = _worklist(exporter)
     before = list(work)
     ctx = types.SimpleNamespace(geometries=("glm",), decode_rows=64)
