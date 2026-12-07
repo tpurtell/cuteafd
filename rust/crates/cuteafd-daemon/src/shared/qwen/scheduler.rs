@@ -1623,6 +1623,27 @@ fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, 
 
 /// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
 /// completed, as the lane commit does for live decode.
+/// A cold replay's decode-shaped chunk: one append per BMS page piece, each sealed before the
+/// next stages its rows (a chunk crossing a page end would overwrite the staged rows the
+/// completed page's seal reads); other caches append the chunk at once. The last piece's
+/// logits end with the chunk's last row, the only one a replay uses.
+fn decode_replay<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
+    pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+    if engine.bms_sealer().is_none() {
+        let start = placement.len();
+        let logits = engine.score_device(&mut [(&mut *placement, chunk)], pool)?;
+        seal_appended(engine, placement, start, pool.page_rows())?;
+        return Ok(logits);
+    }
+    let start = placement.len();
+    let mut logits = None;
+    for piece in cuteafd_core::page_pieces(start, start + chunk.len()) {
+        logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
+        seal_appended(engine, placement, piece.start, pool.page_rows())?;
+    }
+    Ok(logits)
+}
+
 fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
     match engine.bms_sealer() {
         Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
@@ -2567,10 +2588,15 @@ mod probed_decode_tests {
             self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
             self.step(sequences)
         }
+        /// Appends every row, as the families' eager appends do.
         fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool)
             -> Result<Option<DeviceLogits>> {
             self.eager.set(self.eager.get() + 1);
-            self.step(sequences)
+            let sealed = self.sealer.as_ref().map_or(0, |sealer| sealer.launches.borrow().iter().map(|(_, s)| s.len()).sum());
+            self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
+            let logits = self.step(sequences)?;
+            for (placement, rows) in sequences.iter_mut() { placement.len += rows.len(); }
+            Ok(logits)
         }
         fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
         fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
@@ -2801,6 +2827,53 @@ mod probed_decode_tests {
             generated.push(active[0].history.clone());
         }
         assert_eq!(generated[0], generated[1], "the clamp changes rounds, never tokens");
+        Ok(())
+    }
+
+    /// A cold replay's decode chunk over BMS pages runs one append per page piece and seals
+    /// between them: a prefill ending at 63, then a 2-row chunk, appends row 63, seals page 0,
+    /// then appends row 64. Without BMS pages the chunk is one append and seals nothing; the
+    /// replay keeps the chunk's last logit row either way.
+    #[test]
+    fn bms_cold_replay_chunks_seal_at_each_page_end() -> Result<()> {
+        use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 16 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let family = Family::default();
+        let cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        for bms in [false, true] {
+            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default() };
+            for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
+                (10, 4, vec![(10, 4, 0)])] {
+                let mut placement = Placed { len: start, slot: 3, pages: vec![40, 41, 42] };
+                let logits = decode_replay(&engine, &mut placement, &[7; 16][..rows], cache.pool())?.context("logits")?;
+                assert_eq!(placement.len, start + rows);
+                let last = if bms { appends.last().unwrap().1 } else { rows };
+                assert_eq!(logits.rows, last, "the last append holds the chunk's last row");
+                let rounds = engine.rounds.take();
+                let launches = engine.sealer.as_ref().map(|sealer| sealer.launches.take());
+                if bms {
+                    assert_eq!(rounds, appends, "{start}+{rows}");
+                    // The page the chunk completes (its last page end), sealed once before the
+                    // next piece.
+                    let expected = if appends.len() > 1 {
+                        let page = (start + rows) / 64 - 1;
+                        vec![(SealSite::Commit, vec![BmsSeal { slot: 3, unit: 40 + page as u32, row: 0, start: -1 }])]
+                    } else { Vec::new() };
+                    assert_eq!(launches, Some(expected), "{start}+{rows}");
+                } else {
+                    assert_eq!(rounds, [(start, rows, 0)], "one append without BMS pages");
+                }
+            }
+        }
         Ok(())
     }
 

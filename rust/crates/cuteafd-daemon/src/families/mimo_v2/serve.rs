@@ -755,7 +755,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 let mut placement = admitted.placement;
                 let scored = probe::score(engine.library, &job.probe, &tokens, from,
                     engine.prefill_capacity(),
-                    DECODE_ROWS, probe::verify_rows(&job.probe), true, false, &mut placement,
+                    DECODE_ROWS, probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if rows > 1 {
@@ -1678,9 +1678,16 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
             .is_some_and(|step| step.decode);
         let observer = (p.job.probe.is_some() && end == p.tokens.len() && !decode).then(PrefillUnitObserver::begin);
         let logits = if decode {
-            let logits = engine.verify_media_device(&mut [(&mut p.placement, count)], &p.tokens[p.done..end], None, Some(&p.media))?;
-            // A decode-shaped cold replay commits every row: seal the BMS pages it completed.
-            engine.seal_committed(&[(&p.placement, start)])?;
+            // A decode-shaped cold replay commits every row and seals the BMS pages it completed;
+            // over BMS pages one launch per page piece, sealed before the next stages its rows.
+            let pieces = if engine.bms_pages() { cuteafd_core::page_pieces(start, start + count).collect() }
+                else { vec![start..start + count] };
+            let mut logits = None;
+            for piece in pieces {
+                let tokens = &p.tokens[p.done + piece.start - start..p.done + piece.end - start];
+                logits = engine.verify_media_device(&mut [(&mut p.placement, piece.len())], tokens, None, Some(&p.media))?;
+                engine.seal_committed(&[(&p.placement, piece.start)])?;
+            }
             logits
         } else {
             engine.prefill_media_device(&mut p.placement, &p.tokens[p.done..end], false, None, None, Some(&p.media))?
@@ -1763,5 +1770,22 @@ mod bms_clamp_tests {
         let seal = round.find("engine.seal_committed(&commits)?").unwrap();
         let context = round.find("lanes::commit(&mut DraftContext").unwrap();
         assert!(shape < clamp && accept < seal && seal < context);
+    }
+
+    /// Decode-shaped appends never cross a page end over BMS pages: a cold replay runs one
+    /// launch per page piece and seals each before the next (a prefill ending at 63, then a
+    /// 2-row chunk: row 63, seal page 0, row 64), and decode scoring steps end at page ends.
+    #[test]
+    fn bms_cold_replay_and_scoring_seal_at_each_page_end() {
+        assert_eq!(cuteafd_core::page_pieces(63, 65).collect::<Vec<_>>(), [63..64, 64..65]);
+        let source = include_str!("serve.rs");
+        let replay = source.split_once("let logits = if decode {").unwrap().1.split_once("} else {").unwrap().0;
+        let pieces = replay.find("cuteafd_core::page_pieces(start, start + count)").unwrap();
+        let body = replay.split_once("for piece in pieces {").unwrap().1;
+        let launch = body.find("engine.verify_media_device(&mut [(&mut p.placement, piece.len())]").unwrap();
+        let seal = body.find("engine.seal_committed(&[(&p.placement, piece.start)])?").unwrap();
+        assert!(pieces < replay.find("for piece in pieces").unwrap() && launch < seal);
+        let scoring = source.split_once("let scored = probe::score(").unwrap().1.split_once("match scored").unwrap().0;
+        assert!(scoring.contains("true, engine.bms_pages(), &mut placement"), "BMS scoring steps end at page ends");
     }
 }

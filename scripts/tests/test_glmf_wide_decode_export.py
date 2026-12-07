@@ -1239,7 +1239,7 @@ def _rust_methods(source, names):
 
 @pytest.mark.parametrize("family,methods,launches,inventory_names", [
     ("mimo_v2", {"norm_full", "attention_part", "dense_ffn", "moe_front_on", "moe_front_on_accounted"},
-     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_qkv_projection_{cap}", "mimo_{k}_qkv_post{kv}", "mimo_{k}_attention{}_{mode}_{cap}",
+     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_qkv_projection_{cap}", "mimo_{k}_qkv_post{tag}",
       "mimo_o_w8_{cap}", "mimo_o_{cap}", "mimo_ffn_{cap}", "mimo_router_scores", "mimo_expert_input_quant"},
      {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_qkv_projection_m4096", "mimo_{k}_qkv_post{kv}", "mimo_{k}_attention{kv}_prefill_m4096",
       "mimo_o{}_m4096", "mimo_ffn_m4096", "mimo_router_scores", "mimo_expert_input_quant"}),
@@ -1278,6 +1278,9 @@ def test_packed_program_catalogue_and_explicit_inventory_stay_in_sync(family, me
     assert "self.packed_programs.check(" in source
     assert "self.packed_programs.enter(|| self.packed_program_inventory())?" in source
     if family == "mimo_v2":
+        # Attention programs (decode or prefill by the step's tables) are named in one place.
+        assert 'let name = attention_program(k, ' in selected["attention_part"]
+        assert 'format!("mimo_{kind}_attention{tag}_{}_{cap}", if tables.decode { "decode" } else { "prefill" })' in source
         assert "rank != 0" not in inventory
         assert 'self.program_name(&name, split)' in inventory
         assert 'layer.split, PackedRows' in inventory

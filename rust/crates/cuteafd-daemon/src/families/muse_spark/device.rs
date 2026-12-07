@@ -68,8 +68,10 @@ pub(crate) struct BmsLayer {
     pub index: usize,
     /// Its open-page staging from request slot 0 on.
     pub staging: Buffer,
-    /// The launch's BF16 BMS rows, which the prefill seals read a whole page from.
+    /// The launch's packed BF16 BMS rows, which the prefill seals read a whole page from.
     pub rows: Buffer,
+    /// BF16 elements between request slots of the staging (the writer's scalar).
+    pub staging_slot_stride: i64,
 }
 
 /// The attention route a step's rows read through: a prefill unit's `prefill` program, every
@@ -334,8 +336,10 @@ impl RankDevice<'_, '_> {
         if let Some(bms) = bms {
             writer.extend([bms.staging, step.staging_slots.context("Muse BMS step without staging slots")?, bms.rows]);
         }
+        let mut scalars = vec![rows_i32(rows)?];
+        scalars.extend(bms.map(|bms| Scalar::I64(bms.staging_slot_stride)));
         // SAFETY: as `project`; record writes precede the attention on this stream.
-        unsafe { self.programs.launch(qk, &writer, &[rows_i32(rows)?], self.stream)?; }
+        unsafe { self.programs.launch(qk, &writer, &scalars, self.stream)?; }
         let seals = match (bms, &step.seals) {
             (Some(bms), Some(seals)) => Some((seals, self.sealer.context("Muse BMS prefill without its rank's sealer")?,
                 bms.index)),
