@@ -914,7 +914,7 @@ pub(super) fn with_runtime<T>(
         selector_owners,
         is_exl3,
     )?;
-    executor.resolve_live_rows(req.decode_graph_buckets, graphs, is_exl3)?;
+    executor.resolve_live_rows(req.decode_graph_buckets, is_exl3)?;
     executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing)?;

@@ -436,11 +436,18 @@ impl<'a> RankCore<'a> {
     }
 
     /// `*_live` programs and native entry points this rank's bucketed decode
-    /// sections launch and the package or library lacks.
+    /// sections launch and the package or library lacks. Probes the manifest
+    /// only; nothing loads.
     pub(crate) fn missing_live(&self) -> Vec<String> {
         let mut missing = self.math.missing_live();
         missing.extend(self.attention.missing_live());
         missing
+    }
+
+    /// Loads this rank's `_live` twins, on its device, once bucketed decode resolves active.
+    pub(crate) fn bind_live(&mut self) -> Result<()> {
+        self.math.bind_live()?;
+        self.attention.bind_live()
     }
 
     fn bound_stream(&self, stream: *mut c_void) -> Result<()> {

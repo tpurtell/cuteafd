@@ -172,9 +172,33 @@ impl<'a> DraftProjections<'a> {
     }
 
     /// `*_live` program names a bucketed decode graph needs but the package lacks (sorted).
+    /// An exported static twin not yet bound by [`Self::bind_static_live`] is not missing.
     pub fn missing_live(&self) -> Vec<String> {
+        let schedule = self.schedule;
         self.programs.iter().filter(|(shape, _)| !self.live.contains_key(shape))
-            .map(|(_, program)| crate::live_program_name(&program.spec().name)).collect()
+            .map(|(_, program)| (program, crate::live_program_name(&program.spec().name)))
+            .filter(|(program, name)| schedule != ProjectionSchedule::Static
+                || !matches!(program.sibling_spec(name), Ok(Some(_))))
+            .map(|(_, name)| name).collect()
+    }
+
+    /// Loads every admitted shape's static `_live` twin (Ergo's `_static_live`, keeping
+    /// its base's single K16 schedule) from the exact program's table on its device,
+    /// validated as the exact ABI, geometry and route plus the trailing `live_rows_ptr`.
+    /// Static schedules load no twin at startup; their family calls this only once
+    /// bucketed decode resolves active. Fails closed on a twin the package does not export.
+    pub fn bind_static_live(&mut self) -> Result<()> {
+        for (&(k, n), program) in &self.programs {
+            if self.live.contains_key(&(k, n)) { continue; }
+            let shape_error = |e: anyhow::Error| ProjectionError::Shape { k, n, reason: e.to_string() };
+            let name = crate::live_program_name(&program.spec().name);
+            let spec = program.sibling_spec(&name).map_err(shape_error)?.ok_or_else(|| ProjectionError::Shape {
+                k, n, reason: format!("bucketed decode requires {name}") })?;
+            crate::validate_live_twin(program.spec(), spec, &[]).map_err(shape_error)?;
+            let twin = program.load_sibling(&name, &["x", "w", "out", crate::LIVE_ROWS_POINTER]).map_err(shape_error)?;
+            self.live.insert((k, n), twin);
+        }
+        Ok(())
     }
 
     pub fn output(&self) -> ProjectionOutput { self.output }
