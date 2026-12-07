@@ -30,6 +30,20 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> Worki
 /// scale the step estimate by the same measured ratio. Interpolate between
 /// the two measured row bands, extrapolate above 128 (not a measured band).
 /// Single-capture high-water is still 4 MiB on all three devices.
+///
+/// These are exact-row figures and stay the charge for every bucket mode: the
+/// reserve is admitted before buckets resolve, and `off` (or `auto` falling
+/// back to exact rows) still needs them. The Dec 7 Ready census with
+/// zero-waste buckets on (`auto`, startup `backbone.shared` prewarm; kit
+/// `peerswarm.state/work/data/2026/12/07/v41-qualify-398`), in MiB:
+/// - 1x RTX, 1 lane x 128 rows: Ready arena 1096, slack 2856, C1 1142,
+///   C1-C16 high-water 1150 (exact-row `off` arm: 964 / 2988 / 2780 / 3158).
+/// - 2x RTX, 2 lanes x 64 rows, GPU 0 / GPU 1: Ready arena 552 / 556, slack
+///   892 / 896, C1 558 / 568, high-water 562 / 572 (exact-row `off` arm:
+///   high-water 1422 / 1430, slack 254 / 254).
+/// Buckets-on inputs: `total128` 1x 1150; 2x `lane64` (562 - 12) / 2 = 275
+/// and (572 - 14) / 2 = 279; step growth 1 to 2 MiB per lane. Charging these
+/// needs the resolved bucket mode in `v41_current`.
 pub fn v41_working_set(ranks: usize, rank: usize, lanes: u8, decode_rows: u32) -> Option<WorkingSet> {
     const MIB: u64 = 1 << 20;
     let lanes = u64::from(lanes.max(1));
