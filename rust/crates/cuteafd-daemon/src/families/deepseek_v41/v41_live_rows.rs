@@ -376,6 +376,43 @@ mod tests {
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
     }
 
+    /// Admission charges the graph working set of the mode the planner
+    /// resolves (`cuteafd_loader::placement::graph_reserve::v41_buckets`,
+    /// before any library loads); the engine charges the mode this resolver
+    /// returns. They agree for every requested mode, graph switch (graphs
+    /// off is the zero reserve) and admitted row cap, with every V4.1 twin
+    /// present: the `*_live` entry points are native kernels compiled into
+    /// every V4.1 library (`cuteafd_ffi` `live_symbols_match_the_native_header_and_sources`).
+    /// Where `on` refuses to start, the planner charges exact rows.
+    #[test]
+    fn planned_bucket_mode_agrees_with_the_engine_resolver() {
+        use cuteafd_loader::placement::graph_reserve::{v41_buckets, V41_BUCKET_MAX_ROWS};
+        assert!(cuteafd_core::V41_VOCAB_ROWS > V41_BUCKET_MAX_ROWS as usize, "the sweep crosses the bucket cap");
+        let mut outcomes = std::collections::BTreeSet::new();
+        for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
+            for decode_graphs in [false, true] {
+                for rows in 1..=cuteafd_core::V41_VOCAB_ROWS {
+                    let planned = v41_buckets(mode.into(), decode_graphs, rows as u32);
+                    match resolve(mode, QUALIFIED, decode_graphs, rows, ready) {
+                        Ok(active) => assert_eq!(planned, active, "{mode:?} graphs={decode_graphs} rows={rows}"),
+                        Err(error) => {
+                            assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
+                            assert!(!planned, "{mode:?} graphs={decode_graphs} rows={rows}");
+                        }
+                    }
+                    outcomes.insert((format!("{mode:?}"), decode_graphs, planned));
+                }
+            }
+        }
+        // Both answers occur under auto and on with graphs, so the sweep is not vacuous.
+        for mode in ["Auto", "On"] {
+            assert!(outcomes.contains(&(mode.into(), true, true)) && outcomes.contains(&(mode.into(), true, false)));
+        }
+        let cap = V41_BUCKET_MAX_ROWS as usize;
+        assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, cap, ready).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, cap + 1, ready).unwrap());
+    }
+
     #[test]
     fn live_requirements_are_non_vacuous_against_a_library_without_v41_symbols() -> anyhow::Result<()> {
         use cuteafd_ffi::V41_LIVE_DECODE_SYMBOLS;

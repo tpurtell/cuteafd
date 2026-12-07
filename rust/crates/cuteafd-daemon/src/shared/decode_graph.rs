@@ -197,6 +197,16 @@ pub(crate) enum DecodeGraphBuckets {
     On,
 }
 
+impl From<DecodeGraphBuckets> for cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode {
+    fn from(mode: DecodeGraphBuckets) -> Self {
+        match mode {
+            DecodeGraphBuckets::Off => Self::Off,
+            DecodeGraphBuckets::Auto => Self::Auto,
+            DecodeGraphBuckets::On => Self::On,
+        }
+    }
+}
+
 /// Programs explicitly audited to be row-agnostic/zero-work on masked padding rows when no
 /// `{name}_live` variant is exported. Kept empty unless a program is proven zero-work on padded
 /// rows without `*d_live_rows`; every other program launched inside a bucketed capture MUST

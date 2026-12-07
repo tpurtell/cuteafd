@@ -196,6 +196,10 @@ pub struct LayoutOptions {
     /// Coordinator decode/verify CUDA graphs (`--decode-graphs`, `DECODE_GRAPHS`;
     /// engine default on for every family). Off charges no graph reserve.
     pub decode_graphs: bool,
+    /// Requested zero-waste decode-graph bucket mode (`--decode-graph-buckets`,
+    /// `DECODE_GRAPH_BUCKETS`; default `auto`). V4.1 charges the graph working
+    /// set of the mode its engine resolves this to.
+    pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     /// Physical SM count for scratch when simulating a smaller memory budget.
     pub physical_sms: Option<u32>,
     /// MiMo bundled drafter representation; launch cards select single-copy FP8.
@@ -418,6 +422,7 @@ impl Default for LayoutOptions {
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,
+            decode_graph_buckets: Default::default(),
             physical_sms: None,
             mimo_draft_bf16: false,
             mimo_drafter_disabled: false,

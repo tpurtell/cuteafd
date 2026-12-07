@@ -9,10 +9,14 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> Worki
 /// Per-device V4.1 measured C1 working set under shipping settings (rank-local
 /// prewarm intact), scaled by the number of decode lanes sharing the device.
 /// Passed directly to `resolve_working_set` / `current_working_set` with no
-/// family-local margin or hard-extra arithmetic.
+/// family-local margin or hard-extra arithmetic. `buckets` is the decode-graph
+/// bucket mode the engine runs ([`v41_buckets`] when planning, the resolved
+/// mode at engine attach): exact-row graphs and bucketed graphs keep different
+/// inventories, so each charges its own measured figures.
 ///
-/// Measured from `v41-strided-lanes-ab` reconciliation logs + C1 bands and the
-/// five Nov 18 V4.1 graph traces (`v41-width7-layout1`, `v41-width7-layout2`,
+/// Exact rows (`DECODE_GRAPH_BUCKETS=off`, or `auto` falling back), measured
+/// from `v41-strided-lanes-ab` reconciliation logs + C1 bands and the five
+/// Nov 18 V4.1 graph traces (`v41-width7-layout1`, `v41-width7-layout2`,
 /// `v41-history-final`; `largest_bytes = 4 MiB` across all five traces):
 /// - 1x RTX GPU 0: `W1_lane = 984 MiB` (944 MiB prewarm/lane + 38 MiB C1
 ///   `backbone.shared` + 2 MiB 32K index), `shared = 80 MiB` (14 MiB ready
@@ -21,36 +25,44 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> Worki
 ///   `shared = 12 MiB`, `step_growth = 11 MiB/lane`.
 /// - 2x RTX GPU 1: `W1_lane = 594 MiB` (592 MiB prewarm/lane + 2 MiB 32K index),
 ///   `shared = 14 MiB` (incl. 6 MiB spanning `dspark_chain`), `step_growth = 11 MiB/lane`.
-/// An unknown layout returns `None` so it never borrows another layout's inventory.
+///
 /// For 128 verify rows, the Nov 25 no-churn StridedPLE census (#2460,
 /// `v41-r128-nochurn-traces`) measured one-lane charged high-water of
 /// 3286 / 1348 / 1356 MiB (TP1 / TP2 GPU0 / GPU1). Use that retained
 /// working set, not the C1-only boundary, to prevent churn at C8/C16.
+/// The Dec 7 exact-row arms (#383 r3 p2 min, r4 p1 max) stay inside these
+/// charges: min high-water 3158 MiB, max 1422 / 1430 MiB against 1444 / 1452.
+///
+/// Bucketed graphs (`DECODE_GRAPH_BUCKETS=on`, or `auto` resolving on), the
+/// Dec 7 Ready census with startup `backbone.shared` prewarm (#398 job 7145,
+/// kit `peerswarm.state/work/data/2026/12/07/v41-qualify-398`), in MiB:
+/// - 1x one lane at 128 rows: Ready arena 1096, C1 1142, C1-C16 high-water
+///   1150 (`total128`).
+/// - 2x two lanes at 64 rows, GPU 0 / GPU 1: Ready arena 552 / 556, C1
+///   558 / 568, high-water 562 / 572, so `lane64` is `(562 - 12) / 2 = 275`
+///   and `(572 - 14) / 2 = 279`, with the exact-row `shared`.
+/// Unmeasured bucketed points keep the exact-row figure, an upper bound: the
+/// 1x 64-row `lane64` (no 64-row single-RTX card in the census), the 2x
+/// 128-row `total128` and every `step64` (the census grew 1-2 MiB/lane).
+/// Above 128 rows a bucketed launch charges the exact-row figures, since no
+/// bucketed band was measured there.
+///
 /// Remove the existing shared allowance before scaling per-lane storage;
 /// scale the step estimate by the same measured ratio. Interpolate between
 /// the two measured row bands, extrapolate above 128 (not a measured band).
 /// Single-capture high-water is still 4 MiB on all three devices.
-///
-/// These are exact-row figures and stay the charge for every bucket mode: the
-/// reserve is admitted before buckets resolve, and `off` (or `auto` falling
-/// back to exact rows) still needs them. The Dec 7 Ready census with
-/// zero-waste buckets on (`auto`, startup `backbone.shared` prewarm; kit
-/// `peerswarm.state/work/data/2026/12/07/v41-qualify-398`), in MiB:
-/// - 1x RTX, 1 lane x 128 rows: Ready arena 1096, slack 2856, C1 1142,
-///   C1-C16 high-water 1150 (exact-row `off` arm: 964 / 2988 / 2780 / 3158).
-/// - 2x RTX, 2 lanes x 64 rows, GPU 0 / GPU 1: Ready arena 552 / 556, slack
-///   892 / 896, C1 558 / 568, high-water 562 / 572 (exact-row `off` arm:
-///   high-water 1422 / 1430, slack 254 / 254).
-/// Buckets-on inputs: `total128` 1x 1150; 2x `lane64` (562 - 12) / 2 = 275
-/// and (572 - 14) / 2 = 279; step growth 1 to 2 MiB per lane. Charging these
-/// needs the resolved bucket mode in `v41_current`.
-pub fn v41_working_set(ranks: usize, rank: usize, lanes: u8, decode_rows: u32) -> Option<WorkingSet> {
+/// An unknown layout returns `None` so it never borrows another layout's inventory.
+pub fn v41_working_set(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, buckets: bool) -> Option<WorkingSet> {
     const MIB: u64 = 1 << 20;
     let lanes = u64::from(lanes.max(1));
-    let (lane64, shared, step64, total128) = match (ranks, rank) {
-        (1, 0) => (984u64, 80, 27, 3286),
-        (2, 0) => (592, 12, 11, 1348),
-        (2, 1) => (594, 14, 11, 1356),
+    let bucketed = buckets && decode_rows <= 128;
+    let (lane64, shared, step64, total128) = match (ranks, rank, bucketed) {
+        (1, 0, false) => (984u64, 80, 27, 3286),
+        (1, 0, true) => (984, 80, 27, 1150),
+        (2, 0, false) => (592, 12, 11, 1348),
+        (2, 0, true) => (275, 12, 11, 1348),
+        (2, 1, false) => (594, 14, 11, 1356),
+        (2, 1, true) => (279, 14, 11, 1356),
         _ => return None,
     };
     let additional = (total128 - shared - lane64) * u64::from(decode_rows.saturating_sub(64));
@@ -59,12 +71,32 @@ pub fn v41_working_set(ranks: usize, rank: usize, lanes: u8, decode_rows: u32) -
     Some(WorkingSet { w1: lanes * lane + shared * MIB, step_growth: lanes * step, capture_growth: 4 * MIB })
 }
 
+/// Widest V4.1 decode-row cap whose bucket ladder no V4.1 route threshold
+/// straddles: `hc_mixes.small_2d_8` switches at 160 rows, between the 128 rung
+/// and any wider cap. Above it the engine's `auto` keeps exact-row graphs and
+/// `on` refuses to start (`deepseek_v41::v41_live_rows::check_ladder`).
+pub const V41_BUCKET_MAX_ROWS: u32 = 160;
+
+/// Whether a V4.1 launch runs bucketed decode graphs, planned from the
+/// requested mode with the engine's resolver rules (`v41_live_rows::resolve`,
+/// pinned by the daemon's agreement test): `off` keeps exact rows; `auto` and
+/// `on` bucket when decode graphs are on and the row cap's ladder aligns
+/// (V4.1 is qualified and its `*_live` entry points are native, so no twin
+/// is ever missing). `on` with graphs off or a straddled cap never starts.
+pub fn v41_buckets(mode: crate::serving_capacity::decode_graph_buckets::BucketsMode, decode_graphs: bool,
+    decode_rows: u32) -> bool {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    mode != BucketsMode::Off && decode_graphs && decode_rows <= V41_BUCKET_MAX_ROWS
+}
+
 /// Resolve V4.1's reserve through the shared `current_working_set` rule for
 /// measured layouts, or the family × ranks envelope for any other rank count.
-/// `decode_graphs = false` yields `disabled(rank)`.
-pub fn v41_current(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool) -> Result<Resolved, Error> {
+/// `decode_graphs = false` yields `disabled(rank)`; `buckets` picks the
+/// bucketed or exact-row working set ([`v41_working_set`]).
+pub fn v41_current(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool, buckets: bool)
+    -> Result<Resolved, Error> {
     if !decode_graphs { return Ok(disabled(rank)); }
-    match v41_working_set(ranks, rank, lanes, decode_rows) {
+    match v41_working_set(ranks, rank, lanes, decode_rows, buckets) {
         Some(measured) => current_working_set(rank, measured),
         None => current_envelope(GraphFamily::V41, ranks, rank),
     }
@@ -662,28 +694,30 @@ mod tests {
             (2, 1, 1, 608, 730, 738),
             (2, 1, 2, 1_202, 1_444, 1_452),
         ] {
-            let measured = v41_working_set(ranks, rank, lanes, 64).unwrap();
+            let measured = v41_working_set(ranks, rank, lanes, 64, false).unwrap();
             assert_eq!(measured.w1, w1_mib * MIB, "ranks={ranks} rank={rank} lanes={lanes}");
             let policy = resolve_working_set(None, None, None, rank, measured).unwrap();
             assert_eq!(policy.base_bytes, soft_mib * MIB);
             assert_eq!(policy.growth_headroom, Some(8 * MIB));
             assert_eq!(policy.bytes, hard_mib * MIB);
         }
-        assert!(v41_working_set(3, 0, 1, 64).is_none());
+        for buckets in [false, true] {
+            assert!(v41_working_set(3, 0, 1, 64, buckets).is_none());
+        }
     }
     #[test]
     fn v41_wide_rows_cover_no_churn_census_and_scale_only_lane_bytes() {
         const MIB: u64 = 1 << 20;
         for (ranks, rank, shared, w128) in [(1, 0, 80, 3286), (2, 0, 12, 1348), (2, 1, 14, 1356)] {
-            let base = v41_working_set(ranks, rank, 1, 64).unwrap();
-            let wide = v41_working_set(ranks, rank, 1, 128).unwrap();
-            let two = v41_working_set(ranks, rank, 2, 128).unwrap();
+            let base = v41_working_set(ranks, rank, 1, 64, false).unwrap();
+            let wide = v41_working_set(ranks, rank, 1, 128, false).unwrap();
+            let two = v41_working_set(ranks, rank, 2, 128, false).unwrap();
             assert_eq!(wide.w1, w128 * MIB);
             assert_eq!(two.w1, 2 * wide.w1 - shared * MIB);
             assert_eq!(two.step_growth, 2 * wide.step_growth);
             assert!(wide.step_growth > base.step_growth);
             assert_eq!(wide.capture_growth, base.capture_growth);
-            assert!(v41_working_set(ranks, rank, 1, 256).unwrap().w1 > wide.w1);
+            assert!(v41_working_set(ranks, rank, 1, 256, false).unwrap().w1 > wide.w1);
             let resolved = resolve_working_set(None, None, None, rank, wide).unwrap();
             assert!(resolved.base_bytes > wide.w1);
             let override_ = resolve_working_set(Some("6GiB"), None, None, rank, wide).unwrap();
@@ -691,4 +725,69 @@ mod tests {
         }
     }
 
+
+    /// Bucketed launches charge the Dec 7 census (#398 job 7145): the 1x
+    /// one-lane 128-row and 2x two-lane 64-row high-waters are the `W1` the
+    /// shared resolver starts from, and its hard cap covers them.
+    #[test]
+    fn v41_bucketed_working_set_is_the_census_high_water() {
+        const MIB: u64 = 1 << 20;
+        for (ranks, rank, lanes, rows, high_water, soft_mib, hard_mib) in [
+            (1, 0, 1u8, 128u32, 1_150u64, 1_380u64, 1_388u64),
+            (2, 0, 2, 64, 562, 676, 684),
+            (2, 1, 2, 64, 572, 688, 696),
+        ] {
+            let on = v41_working_set(ranks, rank, lanes, rows, true).unwrap();
+            assert_eq!(on.w1, high_water * MIB, "{ranks}x rank {rank}");
+            let policy = resolve_working_set(None, None, None, rank, on).unwrap();
+            assert_eq!((policy.base_bytes, policy.bytes), (soft_mib * MIB, hard_mib * MIB), "{ranks}x rank {rank}");
+            assert!(policy.bytes >= high_water * MIB);
+        }
+    }
+
+    /// Off (and `auto` falling back) keeps the exact-row figures; on never
+    /// charges more than exact rows, and keeps them where no bucketed band
+    /// was measured (the 1x 64-row lane, the 2x 128-row total, above 128 rows).
+    #[test]
+    fn v41_bucketed_charges_stay_within_exact_rows_and_keep_unmeasured_points() {
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            for lanes in [1u8, 2] {
+                for rows in [1u32, 16, 64, 65, 96, 127, 128, 129, 160, 192, 256] {
+                    let on = v41_working_set(ranks, rank, lanes, rows, true).unwrap();
+                    let off = v41_working_set(ranks, rank, lanes, rows, false).unwrap();
+                    let charge = |measured| resolve_working_set(None, None, None, rank, measured).unwrap().bytes;
+                    assert!(on.w1 <= off.w1 && charge(on) <= charge(off), "{ranks}x/{rank} lanes={lanes} rows={rows}");
+                    assert_eq!(on.capture_growth, off.capture_growth);
+                    if rows > 128 { assert_eq!(on, off, "{ranks}x/{rank} rows={rows}"); }
+                }
+            }
+        }
+        assert_eq!(v41_working_set(1, 0, 1, 64, true), v41_working_set(1, 0, 1, 64, false));
+        for rank in 0..2 {
+            assert_eq!(v41_working_set(2, rank, 1, 128, true).unwrap().w1, v41_working_set(2, rank, 1, 128, false).unwrap().w1);
+            assert!(v41_working_set(2, rank, 2, 64, true).unwrap().w1 < v41_working_set(2, rank, 2, 64, false).unwrap().w1);
+        }
+        assert!(v41_working_set(1, 0, 1, 128, true).unwrap().w1 < v41_working_set(1, 0, 1, 128, false).unwrap().w1);
+    }
+
+    #[test]
+    fn v41_current_charges_the_planned_bucket_mode() {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+            for decode_graphs in [false, true] {
+                for rows in [1u32, 64, 128, 160, 161, 256] {
+                    let buckets = v41_buckets(mode, decode_graphs, rows);
+                    assert_eq!(buckets, mode != BucketsMode::Off && decode_graphs && rows <= V41_BUCKET_MAX_ROWS);
+                    for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+                        let policy = v41_current(ranks, rank, 2, rows, decode_graphs, buckets).unwrap();
+                        let expected = if decode_graphs {
+                            resolve_working_set(None, None, None, rank,
+                                v41_working_set(ranks, rank, 2, rows, buckets).unwrap()).unwrap()
+                        } else { disabled(rank) };
+                        assert_eq!(policy, expected, "{mode:?} graphs={decode_graphs} rows={rows} {ranks}x/{rank}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -184,7 +184,8 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis,
                 lifetime: Lifetime::RESIDENT, source: source.into() });
         }
-        reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs)?);
+        reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
+            options.decode_graph_buckets)?);
     }
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
@@ -365,9 +366,14 @@ mod tests {
 
     #[test]
     fn graph_reserve_stays_separate_from_native_code_and_blas() {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
         for lanes in [1u8, 2] {
-            let owner = admission::graph_allowance(1, 0, lanes, 64, true).unwrap();
-            assert_eq!(owner.bytes, crate::placement::graph_reserve::v41_current(1, 0, lanes, 64, true).unwrap().bytes);
+            for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+                let owner = admission::graph_allowance(1, 0, lanes, 128, true, mode).unwrap();
+                assert_eq!(owner.bytes, crate::placement::graph_reserve::v41_current(1, 0, lanes, 128, true,
+                    mode != BucketsMode::Off).unwrap().bytes);
+            }
+            let owner = admission::graph_allowance(1, 0, lanes, 64, true, BucketsMode::Auto).unwrap();
             assert_eq!(owner.lifetime.first, crate::placement::planner::Phase::Ready);
             assert_eq!(owner.source, "graph reserve: v41.graphs.0");
         }
