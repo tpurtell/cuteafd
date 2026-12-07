@@ -326,6 +326,9 @@ pub fn default_onboard() -> Onboard {
 }
 
 #[cfg(test)]
+mod bucket_tests;
+
+#[cfg(test)]
 mod default_tests {
     use super::*;
     use crate::placement::planner::Refusal;
@@ -426,7 +429,7 @@ mod default_tests {
             draft: None, startup: Default::default() }
     }
 
-    fn plan_inputs(cfg: &DeepseekV4Config) -> V4Inputs {
+    pub(super) fn plan_inputs(cfg: &DeepseekV4Config) -> V4Inputs {
         V4Inputs { target_pool: None, decode_graphs: true, decode_graph_buckets: Default::default(), bucket_census_programs: false,
             expert_usage: false, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16,
             serving_context: crate::placement::planner::Context::pinned(262_144), cfg: cfg.clone(),

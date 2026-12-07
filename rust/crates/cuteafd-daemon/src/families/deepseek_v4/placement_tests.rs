@@ -40,6 +40,13 @@ struct Case<'a> {
     attention: Option<cuteafd_loader::placement::AttentionPlacement>,
 }
 
+impl Case<'_> {
+    fn sms(&self, rank: usize) -> u32 {
+        let budget = if rank == 1 { self.peer_budget.unwrap_or(self.budget) } else { self.budget };
+        self.physical_sms.unwrap_or_else(|| cuteafd_loader::placement::ArchContext::for_device("sm_120", budget).sms)
+    }
+}
+
 /// One checkpoint opened and parsed once for every case of a test: the
 /// planner's [`PlanInput`] (its shard headers and routed-expert catalog) and
 /// serve-dsv4's own catalog, which differs only when the launch does not keep
@@ -112,16 +119,20 @@ fn runtime_with_upload_check(shared: &Shared, case: &Case<'_>, layout: &MemoryLa
 
 fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp1_available: bool,
     check_upload: bool, host: bool) -> anyhow::Result<Placement> {
+    let report = shared.input.plan(&plan_options(case, host))?;
+    Ok(runtime_admission(shared, case, layout, tp1_available, check_upload, host, &report, &[])?.placement)
+}
+
+fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp1_available: bool,
+    check_upload: bool, host: bool, report: &cuteafd_loader::plan::PlanReport, launch_args: &[&str])
+    -> anyhow::Result<admission::Admission> {
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(case.manifest)?)?;
-    // case.budget is plan_options' rtx_bytes[0], matching the planner's fallback.
-    cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.physical_sms.unwrap_or_else(||
-        cuteafd_loader::placement::ArchContext::for_device("sm_120", case.budget).sms))?;
+    cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.sms(0))?;
     let catalog = shared.catalog(case.dspark)?;
     let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
     let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
     // Match the launcher's boundary: inventory is an upper bound, while the
     // solved deployment supplies actual peers and exact prefill geometry.
-    let report = shared.input.plan(&plan_options(case, host))?;
     let world = if report.solver_placement.as_ref().is_some_and(|placement|
         placement.layers.iter().all(|layer| layer.experts != cuteafd_loader::placement::ExpertHome::Spark)) {
         0
@@ -137,6 +148,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     if case.tp2_draft { argv.push("--tp2-dspark-experts".into()); }
     argv.extend(["--host-cache-bytes".into(), if host { "auto" } else { "0" }.into()]);
     if let Some(attention) = case.attention { argv.extend(["--attention-placement".into(), attention.to_string()]); }
+    argv.extend(launch_args.iter().map(|arg| arg.to_string()));
     let mut cli = Cli::try_parse_from(argv)?;
     cli.engine.max_context = case.context as usize;
     crate::commands::bench::assert_resolved_family_seam("deepseek_v4", &["attention-plan-rows"], || {
@@ -158,7 +170,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
     let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
-    let inputs = admission::Inputs { sms: vec![case.physical_sms.unwrap_or(188); case.rtx], cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
+    let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: false, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: tp1_available.then_some(expert_workspace),
@@ -166,10 +178,9 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
             &catalog, Some(case.manifest), max_rows).ok().map(|b| [b; 2]) } else { None },
         exchange_f32: case.exchange_f32, physical: Vec::new(), host_memory: cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram };
     let facts = admission::inputs(&cli.engine, &inputs)?;
-    let solved = cuteafd_loader::placement::families::deepseek_v4::prepare(&facts)?
-        .admit(cuteafd_loader::placement::families::deepseek_v4::production_request(&facts))?.solved;
-    assert_eq!(solved.pool_policy, report.phase_ledger.as_ref().unwrap().pool_policy);
-    let placement = admission::admit(&facts)?.placement;
+    let admitted = admission::admit(&facts)?;
+    assert_eq!(admitted.solved.pool_policy, report.phase_ledger.as_ref().unwrap().pool_policy);
+    let placement = &admitted.placement;
     crate::shared::context::pool_context("deepseek_v4", facts.serving_context, usize::try_from(placement.pool_tokens)?)?;
     assert_eq!(placement.residual.last(), Some(&cuteafd_loader::placement::ResidualHome::Owned(0)),
         "V4 final residual must live on the rank0 head, not on both ranks");
@@ -187,7 +198,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
         let rebased = admission::inputs(&cli.engine, &after)?;
         assert_eq!(rebased.gpus, facts.gpus, "loaded weights rebase to the pre-upload sample");
     }
-    Ok(placement)
+    Ok(admitted)
     })
 }
 
@@ -643,29 +654,36 @@ fn planner_equals_runtime_deepseek_v4() {
     eprintln!("live V4 equality: opening Pro checkpoint {} after {:?}", pro.display(), sweep_started.elapsed());
     let pro = Shared::open(&pro).unwrap();
     {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
         let manifest = inputs.join("pro-2-1048576/PROGRAMS.json");
         let case = Case { snapshot: &pro.input.checkpoint().snapshot, manifest: &manifest, rtx: 2, sparks: 6,
             context: 1_048_576, budget, physical_sms: Some(188), onboard: Some(OnboardSetting::Layers(16)),
             dspark: true, tp2_draft: true, exchange_f32: false, peer_budget: None, attention: None };
-        for (mode, expected) in [(BucketsMode::Off, [1_454_204_160; 2]),
-            (BucketsMode::Auto, [788 << 20, 740 << 20]), (BucketsMode::On, [788 << 20, 740 << 20])] {
+        let mut exact = None;
+        for (mode, expected) in [("off", [1_454_204_160; 2]),
+            ("auto", [788 << 20, 740 << 20]), ("on", [788 << 20, 740 << 20])] {
             let mut options = plan_options(&case, true);
             let layout = options.layout.as_mut().unwrap();
             layout.concurrency = 16;
-            layout.decode_graph_buckets = mode;
+            layout.decode_graph_buckets = mode.parse().unwrap();
             let report = pro.input.plan(&options).unwrap();
             let placement = report.solver_placement.as_ref().expect("qualified Pro max card must admit");
             assert_eq!(placement.onboard_layers, 16);
-            let devices = report.memory_layout.as_ref().unwrap().devices.iter()
-                .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx);
-            let devices: Vec<_> = devices.collect();
-            assert_eq!(devices.len(), expected.len());
-            for (device, bytes) in devices.into_iter().zip(expected) {
-                let owners: Vec<_> = device.items.iter().filter(|item| item.group.starts_with("graph reserve")).collect();
-                assert_eq!(owners.len(), 1);
-                assert_eq!(owners[0].bytes, bytes, "{mode:?} {}", device.name());
-            }
+            let layout = report.memory_layout.as_ref().unwrap();
+            let runtime = runtime_admission(&pro, &case, layout, true, false, true, &report,
+                &["--max-sequences", "16", "--decode-graph-buckets", mode]).unwrap();
+            assert_eq!(runtime.placement.pool_tokens, placement.pool_tokens, "{mode}");
+            let planner_reserves: Vec<_> = layout.devices.iter()
+                .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                .map(|device| {
+                    let owners: Vec<_> = device.items.iter().filter(|item| item.group.starts_with("graph reserve")).collect();
+                    assert_eq!(owners.len(), 1, "{mode} {}", device.name());
+                    owners[0].bytes
+                }).collect();
+            assert_eq!(planner_reserves, expected, "{mode}");
+            assert_eq!(runtime.graphs.reserves, planner_reserves, "{mode}");
+            assert_eq!(runtime.graphs.exact_fallback, exact, "{mode}");
+            assert_eq!(runtime.graphs.attach_reserves(false).is_ok(), mode == "off");
+            if mode == "off" { exact = Some(planner_reserves); }
             eprintln!("V4 Pro #317 {mode:?}: reserves {expected:?}, pool {} tokens", placement.pool_tokens);
         }
     }
@@ -968,9 +986,7 @@ fn planner_equals_runtime_deepseek_v4_measured() {
 /// serve-dsv4's admission over a fixture's measured free bytes.
 fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyhow::Result<Placement> {
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(case.manifest)?)?;
-    // case.budget is plan_options' rtx_bytes[0], matching the planner's fallback.
-    cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.physical_sms.unwrap_or_else(||
-        cuteafd_loader::placement::ArchContext::for_device("sm_120", case.budget).sms))?;
+    cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.sms(0))?;
     let catalog = shared.catalog(case.dspark)?;
     let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
     let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
@@ -999,7 +1015,7 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
     let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
-    let inputs = admission::Inputs { sms: vec![case.physical_sms.unwrap_or(188); case.rtx], cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
+    let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: true, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: Some(expert_workspace),

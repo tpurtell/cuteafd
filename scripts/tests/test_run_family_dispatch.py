@@ -9192,11 +9192,13 @@ def test_v4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, gr
         assert not any("serve-dsv4" in line for line in result.stderr.splitlines())
         return
     assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-dsv4" in line)
-    if buckets is None:
-        assert "--decode-graph-buckets" not in serve
-    else:
-        assert f"--decode-graph-buckets {buckets}" in serve
+    for command in (plan, serve):
+        if buckets is None:
+            assert "--decode-graph-buckets" not in command
+        else:
+            assert _kv_flag(command, "--decode-graph-buckets") == buckets
 
 
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
