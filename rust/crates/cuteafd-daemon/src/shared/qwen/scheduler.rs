@@ -227,7 +227,7 @@ use crate::shared::console;
 use crate::shared::loop_abort::{LoopAbort, LoopAbortConfig};
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use crate::shared::kv_reserve::{reserved_drafts, Holding, Reserve, Reserving};
-use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer};
+use crate::shared::bms_seal::{append_pieces, commit_seals, seal_commits, BmsPageSealer};
 use crate::shared::draft::length::DraftLength;
 use cuteafd_engine::reserve::Lease;
 use std::sync::Mutex;
@@ -681,14 +681,16 @@ mod readiness_tests {
     fn only_scoring_and_cold_replay_take_the_eager_path() {
         let source = include_str!("scheduler.rs").split_once("\npub(crate) fn schedule").unwrap().1
             .split_once("\n#[cfg(test)]").unwrap().0;
-        let calls = source.split("engine.score_device(").skip(1)
-            .map(|call| call.split_once("pool").unwrap().0
+        let calls = source.split("score_appended(engine,").skip(1)
+            .map(|call| call.split_once("cache.pool()").unwrap().0
                 .chars().filter(|c| !c.is_whitespace()).collect::<String>())
             .collect::<Vec<_>>();
-        // Teacher-forced rows, then decode-shaped cold prompt replay (whole, or per BMS page piece).
-        assert_eq!(calls, ["&mut[(placement,chunk)],cache.", "&mut[(&mut*placement,chunk)],",
-            "&mut[(&mut*placement,&chunk[piece.start-start..piece.end-start])],"]);
-        assert_eq!(source.matches("decode_replay(engine, &mut p.placement, chunk, cache.pool())").count(), 1);
+        // Teacher-forced rows, then decode-shaped cold prompt replay, both in page pieces.
+        assert_eq!(calls, ["placement,chunk,", "&mutp.placement,chunk,"]);
+        let eager = source.split_once("\nfn score_appended").unwrap().1.split_once("\n}").unwrap().0;
+        assert_eq!(source.matches("engine.score_device(").count(), 1);
+        assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some())"));
+        assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appended(").unwrap());
         let round = source.split_once("\nasync fn decode_round").unwrap().1;
         assert!(!round.contains("score_device("), "live decode never runs eagerly");
         assert_eq!(round.matches("engine.verify_device(").count(), 1);
@@ -1248,18 +1250,10 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                             Ok(engine.prefill_device(placement, chunk, rows, cache.pool())?.map(probe::ScoreLogits::Device))
                         }
                     },
+                    // One piece: the scoring plan ends each decode step in its first row's page.
                     |placement, chunk| {
                         offer()?;
-                        // BMS steps end at page ends (`probe::bms_score_steps`).
-                        let start = placement.len();
-                        anyhow::ensure!(engine.bms_sealer().is_none()
-                            || cuteafd_core::seal_page(start) == cuteafd_core::seal_page(start + chunk.len() - 1),
-                            "BMS scoring step {start}+{} crosses a page end", chunk.len());
-                        let logits = engine.score_device(&mut [(placement, chunk)], cache.pool())?
-                            .context("scoring needs every layer")?;
-                        // The append committed every row of `chunk`.
-                        seal_appended(engine, placement, placement.len() - chunk.len(), cache.pool().page_rows())?;
-                        Ok(logits)
+                        score_appended(engine, placement, chunk, cache.pool())?.context("scoring needs every layer")
                     });
                 if let Err(stall) = turn.check() {
                     let error = anyhow::Error::from(stall);
@@ -1342,9 +1336,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     let decode = p.job.probe.as_ref().and_then(|probe| probe.spec.cold_steps.get(p.chunks))
                         .is_some_and(|step| step.decode);
                     let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
-                    let logits = if decode {
-                        decode_replay(engine, &mut p.placement, chunk, cache.pool())?
-                    } else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
+                    // Cold steps end in a prefill, so a decode-shaped step's logits go unused.
+                    let logits = if decode { score_appended(engine, &mut p.placement, chunk, cache.pool())? }
+                    else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
                         // The first token, while this prompt's logits are the workspace's.
@@ -1613,29 +1607,22 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     }
 }
 
-/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
-/// completed, as the lane commit does for live decode.
-/// A cold replay's decode-shaped chunk: one append per BMS page piece, each sealed before the
-/// next stages its rows (a chunk crossing a page end would overwrite the staged rows the
-/// completed page's seal reads); other caches append the chunk at once. The last piece's
-/// logits end with the chunk's last row, the only one a replay uses.
-fn decode_replay<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
+/// An eager append (teacher-forced decode scoring, a decode-shaped cold replay) in its
+/// [`append_pieces`]: each piece commits every row and seals the page it completed before the
+/// next piece stages into the request's one open page. The logits are the last piece's.
+fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
     pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
-    if engine.bms_sealer().is_none() {
-        let start = placement.len();
-        let logits = engine.score_device(&mut [(&mut *placement, chunk)], pool)?;
-        seal_appended(engine, placement, start, pool.page_rows())?;
-        return Ok(logits);
-    }
     let start = placement.len();
     let mut logits = None;
-    for piece in cuteafd_core::page_pieces(start, start + chunk.len()) {
+    for piece in append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some()) {
         logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
         seal_appended(engine, placement, piece.start, pool.page_rows())?;
     }
     Ok(logits)
 }
 
+/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
+/// completed, as the lane commit does for live decode.
 fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
     match engine.bms_sealer() {
         Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
@@ -2827,7 +2814,7 @@ mod probed_decode_tests {
     /// then appends row 64. Without BMS pages the chunk is one append and seals nothing; the
     /// replay keeps the chunk's last logit row either way.
     #[test]
-    fn bms_cold_replay_chunks_seal_at_each_page_end() -> Result<()> {
+    fn bms_eager_appends_seal_at_each_page_end() -> Result<()> {
         use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -2846,7 +2833,7 @@ mod probed_decode_tests {
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
                 (10, 4, vec![(10, 4, 0)])] {
                 let mut placement = Placed { len: start, slot: 3, pages: vec![40, 41, 42] };
-                let logits = decode_replay(&engine, &mut placement, &[7; 16][..rows], cache.pool())?.context("logits")?;
+                let logits = score_appended(&engine, &mut placement, &[7; 16][..rows], cache.pool())?.context("logits")?;
                 assert_eq!(placement.len, start + rows);
                 let last = if bms { appends.last().unwrap().1 } else { rows };
                 assert_eq!(logits.rows, last, "the last append holds the chunk's last row");
