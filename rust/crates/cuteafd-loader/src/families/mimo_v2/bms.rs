@@ -16,8 +16,6 @@ pub struct MimoBmsRank {
     pub page: BmsPageLayout,
     /// BF16 channels one token stages per BMS layer on this rank.
     pub channels: usize,
-    /// Of those, the keys' (0 for `i8:i4m`, `i8:i4mr`): the launch rows' keys block per row.
-    pub key_channels: usize,
     /// Full-attention (BMS) layers among the selected layers; every rank holds all of them.
     pub layers: usize,
 }
@@ -33,7 +31,6 @@ impl MimoBmsRank {
             layout,
             page: BmsPageLayout::gqa_rows(layout, heads, k_dim, v_dim, KV_BMS_SEAL_ROWS),
             channels: layout.channels(heads, k_dim, v_dim),
-            key_channels: if layout.key_means() { heads * k_dim } else { 0 },
             layers: share.attention.iter().take(layers).filter(|&&a| a == MimoAttention::Full).count(),
         })
     }

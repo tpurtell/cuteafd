@@ -734,13 +734,23 @@ impl MsaBms {
     }
     /// BF16 channels one token of one layer stages on this rank (`C`).
     pub fn channels(self) -> usize { self.layout.channels(self.kv_heads as usize, 128, 128) }
+    /// BF16 channels of one sealed plane (`kv_heads x 128`): MiniMax pages are planar, and each
+    /// plane with means seals as its own one-plane page.
+    pub fn plane_channels(self) -> usize { self.kv_heads as usize * 128 }
+    /// Sealed planes per layer: K and V for `i4m`/`i4mr`, V alone for `i8:i4m`/`i8:i4mr`.
+    pub fn planes(self) -> usize { self.channels() / self.plane_channels() }
+    /// The open-page staging, plane-major: `[slot][layer][plane][64][plane channels]` (one
+    /// staging "layer" per layer and sealed plane), so every plane's staged rows are contiguous
+    /// for its one-plane seal; bytes are those of `[slot][layer][64][C]`.
     pub fn staging(self) -> Result<BmsStaging, Refusal> {
-        BmsStaging::new(self.slots as usize, self.layers as usize, self.channels(), self.decode_rows as usize)
+        let layers = (self.layers as usize).checked_mul(self.planes()).ok_or(Refusal::Overflow("MiniMax BMS planes"))?;
+        BmsStaging::new(self.slots as usize, layers, self.plane_channels(), self.decode_rows as usize)
             .map_err(bms_refusal)
     }
     pub fn seal_list(self) -> Result<BmsSealList, Refusal> {
         BmsSealList::new(self.slots as usize, self.launch_rows as usize).map_err(bms_refusal)
     }
+    /// The launch rows, plane-major like the staging: `[plane][rows][plane channels]`.
     pub fn launch(self) -> BmsLaunchRows { BmsLaunchRows { rows: self.launch_rows as usize, channels: self.channels() } }
     pub fn segment(self) -> Result<BmsMarkSegment, Refusal> { Ok(self.staging()?.mark_segment()) }
     /// `(name, bytes, owner)` of each device owner: `bms.open_pages`, `bms.seal_list`,
@@ -1351,8 +1361,12 @@ mod tests {
                 let bms = MsaBms::new(&cache, layers, 64, 4096, marks).unwrap().unwrap();
                 let channels = if layout.key_means() { 2 } else { 1 } * kv_heads as usize * 128;
                 assert_eq!(bms.channels(), channels);
-                let staging = BmsStaging::new(16, layers as usize, channels, 64).unwrap();
-                let segment = BmsMarkSegment { channels, layers: layers as usize };
+                // Plane-major: one staging layer per layer and sealed plane, the same bytes as
+                // `[layer][64][channels]`.
+                let planes = channels / (kv_heads as usize * 128);
+                let staging = BmsStaging::new(16, layers as usize * planes, kv_heads as usize * 128, 64).unwrap();
+                assert_eq!(staging.bytes().unwrap(), BmsStaging::new(16, layers as usize, channels, 64).unwrap().bytes().unwrap());
+                let segment = BmsMarkSegment { channels: kv_heads as usize * 128, layers: layers as usize * planes };
                 assert_eq!(bms.segment().unwrap(), segment);
                 let mut expected = vec![
                     ("bms.open_pages", staging.owner().unwrap().bytes, cuteafd_core::KV_BMS_STAGING_OWNER),

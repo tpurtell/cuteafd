@@ -115,15 +115,27 @@ pub fn prefill_seal_rows(page: usize, unit: &Range<usize>, end: usize) -> Option
     (!prefill_stages(first, unit, end) && first >= unit.start).then(|| first - unit.start)
 }
 
+/// The page-bounded pieces of rows `start..end` a decode-shaped append (a teacher-forced
+/// scoring step, a cold replay's decode chunk) runs one launch each, sealing after each: a
+/// decode writer stages every row at `position % 64`, so rows past a page end would overwrite
+/// the staged rows that page's seal still reads.
+pub fn page_pieces(start: usize, end: usize) -> impl Iterator<Item = Range<usize>> {
+    let mut first = start;
+    std::iter::from_fn(move || (first < end).then(|| {
+        let last = end.min((seal_page(first) + 1) * KV_BMS_SEAL_ROWS);
+        let piece = first..last;
+        first = last;
+        piece
+    }))
+}
+
 /// The one admission owner of every launch's BF16 BMS rows.
 pub const KV_BMS_LAUNCH_ROWS_OWNER: &str = "kv bms launch rows";
 
 /// One device's launch rows (RFC C4): the BF16 BMS channels of every row of one launch, which
 /// a BMS writer leaves for the prefill seals that read a page from the launch itself
-/// ([`prefill_seal_rows`]; sparkinfer `seal_gqa_bms_pages_from_kv(k, v, ..)`): the keys'
-/// block, contiguous `[rows, kv_heads, k_dim]`, then the values' block at
-/// [`Self::value_offset`] (`i8:i4m`: the values alone). Every BMS layer of a launch reuses it
-/// (a layer's seals run before the next layer writes).
+/// ([`prefill_seal_rows`]; the `seal_from_kv` export), packed `[rows, C]` like a staged row.
+/// Every BMS layer of a launch reuses it (a layer's seals run before the next layer writes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BmsLaunchRows {
     /// The widest launch's rows.
@@ -139,11 +151,6 @@ impl BmsLaunchRows {
             .ok_or(BmsError::Overflow { slots: self.rows, layers: 1, channels: self.channels })
     }
 
-    /// Byte offset of the values' block after a keys' block of `key_channels` per row (0 when
-    /// only the values carry means).
-    pub fn value_offset(self, key_channels: usize) -> Option<usize> {
-        self.rows.checked_mul(key_channels)?.checked_mul(STAGED_BYTES)
-    }
 
     /// The admission owner of these rows.
     pub fn owner(self) -> Result<ReserveComponent, BmsError> {

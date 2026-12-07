@@ -161,6 +161,7 @@ pub(crate) struct BmsRequest {
     pub staging: Buffer,
     pub staging_slots: Buffer,
     pub rows: Buffer,
+    pub staging_slot_stride: i64,
 }
 
 /// One sequence's attention inside an otherwise batched rowwise forward.
@@ -326,7 +327,7 @@ impl Workspace<'_> {
                     key, value: p.value, slots: r.slots,
                     key_cache: r.key_cache, value_cache: r.value_cache,
                     bms: r.bms.map(|bms| forward::BmsWriterBatch { staging: bms.staging,
-                        staging_slots: bms.staging_slots, rows: bms.rows }),
+                        staging_slots: bms.staging_slots, rows: bms.rows, staging_slot_stride: bms.staging_slot_stride }),
                 }, stream.raw)?;
                 kernels.index.index(producers::IndexProducerBatch {
                     rows: r.rows, positions_capacity: r.positions_capacity, pool_pages: r.pool_pages,

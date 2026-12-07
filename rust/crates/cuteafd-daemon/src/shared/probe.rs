@@ -679,17 +679,31 @@ pub(crate) fn score_plan(len: usize, from: usize, prefill_rows: usize, verify_ca
     Ok(steps)
 }
 
+/// `steps` with every decode step cut at BMS page ends ([`cuteafd_core::page_pieces`]): its
+/// rows stage the open page, so the family seals between the pieces. Scoring is cold, so a
+/// token's index is its KV position.
+pub(crate) fn bms_score_steps(steps: Vec<ScoreStep>) -> Vec<ScoreStep> {
+    steps.into_iter().flat_map(|step| match step.path {
+        ScorePath::Decode => cuteafd_core::page_pieces(step.tokens.start, step.tokens.end)
+            .map(|tokens| ScoreStep { path: ScorePath::Decode, logit_rows: tokens.len(), position: tokens.start + 1, tokens })
+            .collect(),
+        ScorePath::Prefill => vec![step],
+    }).collect()
+}
+
 /// Teacher-forced scoring; `prefill` requests 0, 1, or every chunk row's
 /// logits. Its cache commit is identical to ordinary prefill. Decode remains
 /// the default, with no drafts, retained prefix, or diagnostic workspace growth.
+/// Over BMS KV pages (`bms`) no decode step crosses a page end ([`bms_score_steps`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score<S>(library: &NativeLibrary, probe: &ProbeRef, tokens: &[u32], from: usize, prefill_rows: usize,
-    verify_capacity: usize, requested_verify_rows: Option<usize>, prefill_scoring: bool, state: &mut S,
+    verify_capacity: usize, requested_verify_rows: Option<usize>, prefill_scoring: bool, bms: bool, state: &mut S,
     mut prefill: impl FnMut(&mut S, &[u32], usize, usize) -> Result<Option<ScoreLogits>>,
     mut verify: impl FnMut(&mut S, &[u32]) -> Result<DeviceLogits>) -> Result<usize> {
     let path = ScorePath::parse(probe.as_ref().and_then(|p| p.spec.score_path.as_deref()), ScorePath::Decode)?;
     let steps = score_plan(tokens.len(), from, prefill_rows, verify_capacity, requested_verify_rows, path,
         prefill_scoring)?;
+    let steps = if bms { bms_score_steps(steps) } else { steps };
     if let Some(probe) = probe { probe.selected_score_path(path.name()); }
     let mut scored = 0;
     for step in steps {
@@ -734,6 +748,29 @@ mod tests {
         let absent: ProbeRef = None;
         assert!(!absent.wants(1));
         absent.row(1, &values)?;
+        Ok(())
+    }
+
+    /// BMS decode scoring never crosses a page end: a prefill ending at 63 then a 2-row step
+    /// runs as rows 63 and 64, with every logit row kept at its position; prefill steps and
+    /// non-BMS plans are untouched.
+    #[test]
+    fn bms_decode_scoring_steps_end_at_page_ends() -> Result<()> {
+        let plan = score_plan(200, 63, 4096, 2, None, ScorePath::Decode, false)?;
+        let paged = bms_score_steps(plan);
+        assert_eq!(paged[0], ScoreStep { tokens: 0..63, path: ScorePath::Prefill, logit_rows: 1, position: 63 });
+        assert_eq!(paged[1], ScoreStep { tokens: 63..64, path: ScorePath::Decode, logit_rows: 1, position: 64 });
+        assert_eq!(paged[2], ScoreStep { tokens: 64..65, path: ScorePath::Decode, logit_rows: 1, position: 65 });
+        assert_eq!(paged[3], ScoreStep { tokens: 65..67, path: ScorePath::Decode, logit_rows: 2, position: 66 });
+        for step in &paged[1..] {
+            assert_eq!(step.tokens.start / 64, (step.tokens.end - 1) / 64, "{step:?}");
+            assert_eq!((step.logit_rows, step.position), (step.tokens.len(), step.tokens.start + 1));
+        }
+        assert_eq!(paged.iter().filter(|s| s.path == ScorePath::Decode).map(|s| s.logit_rows).sum::<usize>(), 199 - 63);
+        let wide = bms_score_steps(score_plan(300, 10, 4096, 64, None, ScorePath::Decode, false)?);
+        assert!(wide.iter().skip(1).all(|s| s.tokens.start / 64 == (s.tokens.end - 1) / 64));
+        let prefill = score_plan(9000, 1, 8256, 64, None, ScorePath::Prefill, true)?;
+        assert_eq!(bms_score_steps(score_plan(9000, 1, 8256, 64, None, ScorePath::Prefill, true)?), prefill);
         Ok(())
     }
 

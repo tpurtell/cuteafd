@@ -223,8 +223,6 @@ pub struct MuseBmsPlan {
     pub page: BmsPageLayout,
     /// BF16 channels one token stages per full layer on this rank (`C`).
     pub channels: usize,
-    /// Of those, the keys' (0 for `i8:i4m`): the launch rows' keys block per row.
-    pub key_channels: usize,
     pub staging: BmsStaging,
     pub seal_list: BmsSealList,
     pub launch_rows: BmsLaunchRows,
@@ -240,8 +238,7 @@ impl MuseBmsPlan {
         let channels = layout.channels(heads, cfg.head_dim, cfg.head_dim);
         let launch = unit_rows.max(decode_rows);
         Ok(Some(Self { layout, page: BmsPageLayout::gqa_rows(layout, heads, cfg.head_dim, cfg.head_dim, PAGE_ROWS as usize),
-            channels, key_channels: if layout.key_means() { heads * cfg.head_dim } else { 0 },
-            staging: BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)?,
+            channels, staging: BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)?,
             seal_list: BmsSealList::new(slots, launch)?, launch_rows: BmsLaunchRows { rows: launch, channels } }))
     }
 
