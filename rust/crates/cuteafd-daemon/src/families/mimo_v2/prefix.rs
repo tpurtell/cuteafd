@@ -41,7 +41,7 @@ use super::engine::{MimoEngine, MimoPlacement, DECODE_ROWS, PAGE_ROWS, RING_ROWS
 use super::mtp::HIDDEN_ROWS;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
@@ -76,8 +76,11 @@ impl RingState {
 
 pub(crate) struct MimoPrefix<'e, 'a> {
     engine: &'e MimoEngine<'a>,
-    /// Full-attention record pools: (rank, buffer, record bytes).
-    full: Vec<(usize, CuteafdDeviceBuffer, usize)>,
+    /// Full-attention record pools: (rank, buffer, record bytes, page bytes). A BMS page's
+    /// block headers follow its 64 records inside the page.
+    full: Vec<(usize, CuteafdDeviceBuffer, usize, usize)>,
+    /// BMS pages: per rank, the offset of the open-page segment inside its share of a mark.
+    bms_marks: Vec<usize>,
     states: Vec<RingState>,
     /// Bytes of one mark on each rank's GPU, and their sum.
     rank_mark_bytes: Vec<usize>,
@@ -133,7 +136,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             for layer in 0..engine.weights.layers.len() {
                 let (attention, buffer, record) = engine.kv_layer_on(rank, layer);
                 match attention {
-                    MimoAttention::Full => full.push((rank, buffer, record)),
+                    MimoAttention::Full => full.push((rank, buffer, record, engine.kv_page_bytes_on(rank, layer))),
                     MimoAttention::Sliding => {
                         states.push(RingState { rank, buffer, row: record, ring_rows: RING_ROWS, rows: window,
                             offset: offsets[rank], draft: false });
@@ -149,6 +152,16 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             states.push(RingState { rank: 0, buffer: mtp.hidden.buffer, row, ring_rows: HIDDEN_ROWS, rows,
                 offset: offsets[0], draft: false });
             offsets[0] += rows * row;
+        }
+        // BMS pages: every rank's open-page segment follows its ring rows (RFC #402 C6), at the
+        // offsets `mimo_cache_geometry` charges, before any drafter state.
+        let mut bms_marks = Vec::new();
+        if let Some(bms) = &engine.bms {
+            for offset in &mut offsets {
+                let (segment, end) = bms.staging.mark_segment().extend(*offset).context("MiMo BMS mark size")?;
+                bms_marks.push(segment);
+                *offset = end;
+            }
         }
         let draft_offset = offsets[0];
         let draft_metadata = if let Some(drafter) = engine.drafter.as_ref().filter(|_| warm_draft) {
@@ -178,7 +191,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             Vec::new()
         };
         ensure!(!partial || window % PAGE_ROWS == 0, "partial reuse replays a whole number of pages");
-        Ok(Self { engine, full, states, rank_mark_bytes: offsets, mark_bytes, arenas, slots, partial,
+        Ok(Self { engine, full, bms_marks, states, rank_mark_bytes: offsets, mark_bytes, arenas, slots, partial,
             lineage: RefCell::new(vec![None; engine.rings]),
             draft_slots: RefCell::new(if draft_metadata.is_some() { vec![None; engine.rings] } else { Vec::new() }),
             draft_floors: RefCell::new(if draft_metadata.is_some() { vec![0; engine.rings] } else { Vec::new() }),
@@ -207,7 +220,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
     }
 
     pub fn page_bytes(&self) -> usize {
-        self.full.iter().map(|(_, _, record)| PAGE_ROWS * record).sum()
+        self.full.iter().map(|&(_, _, _, page)| page).sum()
     }
 
     pub fn slots(&self) -> usize {
@@ -229,7 +242,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             let device = Device { library: engine.library, id: engine.library.cuda_get_device()? };
             Allocation::new(device, 4096, crate::shared::memory::TEST).map(Rc::new)
         })).collect::<Result<Vec<_>>>()?;
-        Ok(Self { engine, full: Vec::new(), states: Vec::new(),
+        Ok(Self { engine, full: Vec::new(), bms_marks: Vec::new(), states: Vec::new(),
             rank_mark_bytes: vec![4096; engine.ranks()], mark_bytes: 4096 * engine.ranks(),
             arenas, slots: 1, partial: false, lineage: RefCell::new(vec![None; engine.rings]),
             draft_slots: RefCell::new(vec![None; engine.rings]),
@@ -286,7 +299,24 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
                 copies.push(if capture { (state.rank, mark_view, ring_view) } else { (state.rank, ring_view, mark_view) });
             }
         }
-        self.submit(&copies)
+        self.submit(&copies)?;
+        self.move_open_page(slot, ring, len, capture)
+    }
+
+    /// BMS pages: copy the request slot's open-page staging rows between its staging and the
+    /// mark's segment on every rank (a capture zero-fills the rows past `len % 64`).
+    fn move_open_page(&self, slot: MarkSlot, ring: usize, len: usize, capture: bool) -> Result<()> {
+        let Some(bms) = &self.engine.bms else { return Ok(()) };
+        let segment = bms.staging.mark_segment();
+        for (rank, &offset) in self.bms_marks.iter().enumerate() {
+            let base = slot.0 as usize * self.rank_mark_bytes[rank];
+            let mark = view(self.arenas[rank].buffer, base + offset, segment.bytes())?;
+            // SAFETY: both views lie in live allocations of `rank` (the staging and this rank's
+            // mark arena) and stay until the cache drains this copy stream.
+            unsafe { crate::shared::bms_kernels::copy_open_page(&self.copies, self.engine.library, rank, segment,
+                bms.staging_slot(rank, ring)?, mark, len, capture)? };
+        }
+        Ok(())
     }
 }
 
@@ -427,12 +457,23 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let mut copies = Copies::new();
-        for &(rank, buffer, record) in &self.full {
-            let page = PAGE_ROWS * record;
+        for &(rank, buffer, record, page) in &self.full {
             copies.push((rank, view(buffer, copy.to as usize * page, copy.rows * record)?,
                 view(buffer, copy.from as usize * page, copy.rows * record)?));
+            // A BMS page's header region travels with its rows (RFC #402 C4).
+            let headers = page - PAGE_ROWS * record;
+            if headers > 0 {
+                let at = PAGE_ROWS * record;
+                copies.push((rank, view(buffer, copy.to as usize * page + at, headers)?,
+                    view(buffer, copy.from as usize * page + at, headers)?));
+            }
         }
         Ok(self.submit(&copies)?)
+    }
+
+    /// Over BMS pages the open page is rewritten when it seals: capture and fork copy it.
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.engine.bms.is_some() { cuteafd_core::bms_write_frontier(len) } else { len }
     }
 
     fn drain(&self) -> Result<(), BoxError> {
@@ -440,8 +481,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
     }
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
-        self.full.iter().map(|&(_, buffer, record)| {
-            let bytes = PAGE_ROWS * record;
+        self.full.iter().map(|&(_, buffer, _, bytes)| {
             DeviceRange { addr: buffer.ptr as u64 + (page as usize * bytes) as u64, bytes }
         }).collect()
     }

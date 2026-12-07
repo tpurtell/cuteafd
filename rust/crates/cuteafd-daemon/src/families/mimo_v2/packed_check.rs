@@ -36,15 +36,17 @@ fn clear(engine: &MimoEngine<'_>, placement: &MimoPlacement) -> Result<()> {
             unsafe { engine.library.cuda_stream_synchronize(engine.stream_of(rank))?; }
             for layer in 0..engine.weights.layers.len() {
                 let (attention, buffer, record) = engine.kv_layer_on(rank, layer);
+                // Whole pages (a BMS page's headers included) or the whole ring, in bytes.
+                let page = engine.kv_page_bytes_on(rank, layer);
                 let ranges = match attention {
                     cuteafd_loader::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
-                        .map(|&page| (page as usize * super::engine::PAGE_ROWS, super::engine::PAGE_ROWS)).collect::<Vec<_>>(),
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding =>
-                        vec![(placement.ring as usize * super::engine::RING_ROWS, super::engine::RING_ROWS)],
+                        .map(|&index| (index as usize * page, page)).collect::<Vec<_>>(),
+                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => {
+                        let ring = super::engine::RING_ROWS * record;
+                        vec![(placement.ring as usize * ring, ring)]
+                    }
                 };
-                for (row, rows) in ranges {
-                    let bytes = rows * record;
-                    let offset = row * record;
+                for (offset, bytes) in ranges {
                     ensure!(offset + bytes <= buffer.bytes, "packed check clear exceeds KV storage");
                     let view = cuteafd_ffi::CuteafdDeviceBuffer {
                         ptr: buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes, ..buffer };
@@ -68,15 +70,17 @@ fn observe(engine: &MimoEngine<'_>, placement: &MimoPlacement, logits: Vec<f32>)
             unsafe { engine.library.cuda_stream_synchronize(engine.stream_of(rank))?; }
             for layer in 0..engine.weights.layers.len() {
                 let (attention, buffer, record) = engine.kv_layer_on(rank, layer);
+                // Whole pages (a BMS page's headers included) or the whole ring, in bytes.
+                let page = engine.kv_page_bytes_on(rank, layer);
                 let ranges = match attention {
                     cuteafd_loader::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
-                        .map(|&page| (page as usize * super::engine::PAGE_ROWS, super::engine::PAGE_ROWS)).collect::<Vec<_>>(),
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding =>
-                        vec![(placement.ring as usize * super::engine::RING_ROWS, super::engine::RING_ROWS)],
+                        .map(|&index| (index as usize * page, page)).collect::<Vec<_>>(),
+                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => {
+                        let ring = super::engine::RING_ROWS * record;
+                        vec![(placement.ring as usize * ring, ring)]
+                    }
                 };
-                for (row, rows) in ranges {
-                    let bytes = rows * record;
-                    let offset = row * record;
+                for (offset, bytes) in ranges {
                     ensure!(offset + bytes <= buffer.bytes, "packed check read exceeds KV storage");
                     let first = kv.len();
                     kv.resize(first + bytes, 0);

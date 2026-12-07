@@ -229,6 +229,7 @@ impl<'a> MimoEngine<'a> {
             "MiMo startup router qualification checked no prefill routes");
         tp2.checking.set(true);
         self.verify_device(&mut [(&mut placement, 1)], &[1], None)?;
+        self.seal_committed(&[(&placement, placement.len - 1)])?;
         allocator.release(placement);
         let identity = tp2.identity.borrow().clone();
         ensure!(identity.layers_checked > prefill.layers_checked && identity.rows_checked > prefill.rows_checked,
