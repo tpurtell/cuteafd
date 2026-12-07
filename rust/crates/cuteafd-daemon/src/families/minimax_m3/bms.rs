@@ -156,8 +156,14 @@ impl<'a> Sealers<'a> {
                         rows: bms.launch_rows().ptr.wrapping_byte_add(plane * plane_rows) })
                 }).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
-            ranks.push(ProgramSealer::new(vec![RankSealer::new(bank.stream.device, bank.stream.raw, vec![program],
-                bms.seal_list(), crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)?]));
+            // SAFETY: the bank's stream, seal list, staging, launch rows and K/V planes are its
+            // admitted owners on its device (`PageBank` checked each against admission), held by
+            // the storage whose `bms` sealers drop before its banks; each plane spans every slot's
+            // staging plane, the widest launch's plane rows and its whole pool; the programs were
+            // bound on that device after their geometry check.
+            let rank = unsafe { RankSealer::new(bank.stream.device, bank.stream.raw, vec![program], bms.seal_list(),
+                crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)? };
+            ranks.push(ProgramSealer::new(vec![rank]));
         }
         Ok(Self { ranks })
     }

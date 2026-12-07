@@ -841,6 +841,9 @@ pub(crate) struct MimoEngine<'a> {
     /// Program family of one GPU's share under a head split (`mimop2`): the
     /// layers' producer, attention, o_proj and dense MLP programs.
     split_family: Option<&'static str>,
+    /// BMS full-attention pages: staging, launch rows and seals of every rank. Declared before
+    /// the pools it seals so its sealers drop first (`RankSealer::new`'s contract).
+    pub(super) bms: Option<super::bms::MimoBms<'a>>,
     /// The head split's second GPU and both ends of its exchange (rank 0's, the peer's).
     peer: Option<Peer<'a>>,
     exchange: Option<Rc<PeerExchange<'a>>>,
@@ -876,8 +879,6 @@ pub(crate) struct MimoEngine<'a> {
     pub output_fp8_decode: bool,
     /// KV record format of every layer (and the MTP rings).
     kv_cache: MimoKvFormats,
-    /// BMS full-attention pages: staging, launch rows and seals of every rank.
-    pub(super) bms: Option<super::bms::MimoBms<'a>>,
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
