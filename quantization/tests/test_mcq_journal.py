@@ -1,0 +1,188 @@
+"""Journal: sealed-layer commit, truncate-and-replay recovery, the rolling edge, identity and the watchdog."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcq import journal as j
+
+IDENTITY = dict(recipe="r1", contract=dict(covariance="k128"))
+FILES = ["experts/layer-0.bin", "k8/core.bin"]
+
+
+def rows(seed, shape=(5, 8)):
+    return torch.randn(*shape, generator=torch.Generator().manual_seed(seed))
+
+
+def open_journal(tmp_path, identity=IDENTITY, files=FILES):
+    return j.Journal(tmp_path / "journal", tmp_path / "output", identity, files)
+
+
+def seal_layer(journal, unit, payloads, edge_seed):
+    for name, data in payloads.items():
+        journal.file(name).append(data)
+    journal.packed(unit + ".module", dict(w=rows(edge_seed)))
+    edge = journal.next_edge(unit)
+    edge.append(dict(hidden=rows(edge_seed), ids=torch.arange(3)))
+    journal.seal(unit, dict(note=unit))
+
+
+def test_seal_commits_lengths_and_frontier_is_written_last(tmp_path):
+    journal = open_journal(tmp_path)
+    assert not journal.resumed and journal.sealed == []
+    seal_layer(journal, "a", {"k8/core.bin": b"x" * 100}, 1)
+    seal_layer(journal, "b", {"k8/core.bin": b"y" * 50, "experts/layer-0.bin": b"z" * 10}, 2)
+    frontier = json.loads((tmp_path / "journal/frontier.json").read_text())
+    assert frontier["units"] == ["a", "b"] and frontier["files"] == {"experts/layer-0.bin": 10, "k8/core.bin": 150}
+    layer = json.loads((tmp_path / "journal/layers/00001.json").read_text())
+    assert layer["files"]["k8/core.bin"]["start"] == 100 and layer["files"]["k8/core.bin"]["committed"] == 150
+    assert layer["chain"] == frontier["chain"] and journal.evidence("b") == dict(note="b")
+    assert "sha256" not in (tmp_path / "journal/layers/00001.json").read_text()
+    assert not (tmp_path / "output/SHA256SUMS").exists()
+
+
+def test_recovery_truncates_the_open_layer_and_keeps_committed_bytes(tmp_path):
+    journal = open_journal(tmp_path)
+    seal_layer(journal, "a", {"k8/core.bin": b"x" * 100}, 1)
+    chain = journal.chain
+    journal.file("k8/core.bin").append(b"open layer")
+    journal.file("experts/layer-0.bin").append(b"open experts")
+    journal.packed("lost", dict(w=rows(3)))
+    journal.next_edge("b").append(dict(hidden=rows(4)))
+    journal.scratch("b", "mid").append(dict(hidden=rows(5)))
+    (tmp_path / "output/unplanned.txt").write_text("not ours")
+    journal.close()
+
+    resumed = open_journal(tmp_path)
+    assert resumed.resumed and resumed.sealed == ["a"] and resumed.chain == chain
+    assert (tmp_path / "output/k8/core.bin").read_bytes() == b"x" * 100
+    assert (tmp_path / "output/experts/layer-0.bin").read_bytes() == b""
+    assert (tmp_path / "output/unplanned.txt").read_text() == "not ours"
+    assert len(list((tmp_path / "journal/edge").iterdir())) == 1 and not (tmp_path / "journal/scratch").exists()
+    assert resumed.file("k8/core.bin").append(b"again") == 100
+    _, record = next(resumed.edge().records())
+    assert torch.equal(record["hidden"], rows(1)) and torch.equal(record["ids"], torch.arange(3))
+
+
+def test_a_layer_manifest_without_its_frontier_is_not_committed(tmp_path):
+    journal = open_journal(tmp_path)
+    seal_layer(journal, "a", {"k8/core.bin": b"x" * 100}, 1)
+    frontier = (tmp_path / "journal/frontier.json").read_text()
+    seal_layer(journal, "b", {"k8/core.bin": b"y" * 50}, 2)
+    journal.close()
+    (tmp_path / "journal/frontier.json").write_text(frontier)      # the crash came before the frontier advanced
+    resumed = open_journal(tmp_path)
+    assert resumed.sealed == ["a"] and (tmp_path / "output/k8/core.bin").stat().st_size == 100
+    assert [p.name for p in (tmp_path / "journal/layers").iterdir()] == ["00000.json"]
+
+
+def test_recovery_refuses_missing_short_or_changed_committed_bytes(tmp_path):
+    for damage in ("short", "missing", "flipped"):
+        root = tmp_path / damage
+        journal = open_journal(root)
+        seal_layer(journal, "a", {"k8/core.bin": b"x" * 100}, 1)
+        journal.close()
+        path = root / "output/k8/core.bin"
+        if damage == "short":
+            path.write_bytes(b"x" * 99)
+        elif damage == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(b"x" * 99 + b"y" + b"tail")
+        with pytest.raises(j.JournalCorrupt):
+            open_journal(root)
+
+
+def test_resume_needs_the_same_identity_and_file_plan(tmp_path):
+    journal = open_journal(tmp_path)
+    seal_layer(journal, "a", {"k8/core.bin": b"x"}, 1)
+    journal.close()
+    with pytest.raises(j.IdentityMismatch):
+        open_journal(tmp_path, identity=dict(IDENTITY, recipe="r2"))
+    with pytest.raises(j.IdentityMismatch):
+        open_journal(tmp_path, files=[*FILES, "k6/core.bin"])
+    with pytest.raises(KeyError):
+        open_journal(tmp_path).file("k6/core.bin")
+    with pytest.raises(ValueError):
+        open_journal(tmp_path / "bad", files=["../escape.bin"])
+
+
+def test_numeric_identity_has_no_orchestration_fields(tmp_path):
+    numeric = tmp_path / "calibrate.py"
+    numeric.write_text("a = 1\n")
+    arguments = dict(source=dict(repo="r"), corpus="c", recipe=dict(codebook="mul1"), fork_pin=dict(revision="f"),
+                     contract=dict(covariance="k128"))
+    first = j.numeric_identity(numeric_files=[numeric], **arguments)
+    assert set(first) == {"schema", "source", "corpus", "recipe", "fork", "numeric_files", "contract"}
+    numeric.write_text("a = 2\n")
+    assert j.digest(j.numeric_identity(numeric_files=[numeric], **arguments)) != j.digest(first)
+
+
+def test_the_edge_rolls_and_only_two_boundaries_ever_exist(tmp_path):
+    journal = open_journal(tmp_path)
+    edges = tmp_path / "journal/edge"
+    seal_layer(journal, "a", {}, 1)
+    assert len(list(edges.iterdir())) == 1
+    writer = journal.next_edge("b")
+    writer.append(dict(hidden=rows(2)))
+    assert len(list(edges.iterdir())) == 2          # the input boundary and the one being written
+    journal.seal("b")
+    assert len(list(edges.iterdir())) == 1          # the older one went as soon as the layer committed
+    assert torch.equal(next(journal.edge().records("hidden"))[1]["hidden"], rows(2))
+    journal.seal("head")                            # a unit that writes no edge keeps the current one
+    assert torch.equal(next(journal.edge().records("hidden"))[1]["hidden"], rows(2))
+
+
+def test_a_damaged_edge_is_detected_when_read_after_a_restart(tmp_path):
+    journal = open_journal(tmp_path)
+    seal_layer(journal, "a", {}, 1)
+    journal.close()
+    segment = next((tmp_path / "journal/edge").glob("*/segment-00000.bin"))
+    data = bytearray(segment.read_bytes())
+    data[7] ^= 1
+    segment.write_bytes(data)
+    with pytest.raises(j.JournalCorrupt):
+        list(open_journal(tmp_path).edge().records())
+
+
+def test_record_store_keeps_order_dtypes_and_segments(tmp_path):
+    store = j.RecordStore(tmp_path / "s", durable=False, segment_bytes=300)
+    records = [dict(hidden=rows(i, (4, 8)).to(torch.bfloat16), position=torch.arange(i + 1)) for i in range(6)]
+    for record in records:
+        store.append(record)
+    with pytest.raises(ValueError):
+        next(store.records())
+    store.complete()
+    assert len(list((tmp_path / "s").glob("segment-*.bin"))) > 1 and not (tmp_path / "s/index.json").exists()
+    loaded = list(store.records(start=2))
+    assert [ordinal for ordinal, _ in loaded] == [2, 3, 4, 5]
+    for ordinal, values in loaded:
+        assert values["hidden"].dtype == torch.bfloat16 and torch.equal(values["hidden"], records[ordinal]["hidden"])
+        assert torch.equal(values["position"], records[ordinal]["position"])
+    assert list(next(store.records("position"))[1]) == ["position"]
+    with pytest.raises(KeyError):
+        next(store.records("absent"))
+
+
+def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
+    journal = open_journal(tmp_path)
+    journal.progress(phase="experts", unit="a")
+    beat = journal._beat
+    assert journal.stall(beat + 599) is None and journal.stall(beat + 600) == "alert"
+    assert journal.stall(beat + 1800) == "stop"
+    journal.progress(phase="core")
+    assert journal.stall(journal._beat + 700) is None and journal.stall(journal._beat + 1200) == "alert"
+    assert json.loads((tmp_path / "journal/progress.json").read_text())["phase"] == "core"
+    journal.event("group", seconds=1.5)
+    assert json.loads((tmp_path / "journal/events.jsonl").read_text().splitlines()[-1])["seconds"] == 1.5
+
+    calls = []
+    states = iter(["alert", "alert", "stop"])
+    journal.stall = lambda now=None: next(states)
+    watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01)
+    watchdog._thread.join(5)
+    watchdog.close()
+    assert calls == ["alert", "stop"]

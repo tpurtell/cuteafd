@@ -1,0 +1,238 @@
+"""A small synthetic family for the MCQ CPU suite: adapter, codec, sink and a runnable driver.
+
+Three routed layers behind an embedding. The codec is a deterministic stand-in
+whose packed bytes depend on the weight and on the raw Hessian, so a change in
+calibration rows, their order or their count changes the output.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcq import calibrate, journal as journaling, profiles, source as sourcing
+
+HIDDEN, INNER, EXPERTS, TOP_K, GROUP, LAYERS, VOCAB = 32, 16, 24, 4, 4, 3, 50
+PROMPTS = [37, 41, 29, 44, 33, 40]
+FILES = ["original/core.bin", "k8/core.bin", "k6/core.bin", *[f"experts/layer-{i}.bin" for i in range(LAYERS)]]
+
+
+def write_snapshot(root, seed=5):
+    root.mkdir(parents=True)
+    g = torch.Generator().manual_seed(seed)
+    tensors = {"embed.weight": torch.randn(VOCAB, HIDDEN, generator=g)}
+    for i in range(LAYERS):
+        tensors[f"layers.{i}.proj.weight"] = (torch.randn(HIDDEN, HIDDEN, generator=g) / 6).to(torch.bfloat16)
+        tensors[f"layers.{i}.gate.weight"] = torch.randn(EXPERTS, HIDDEN, generator=g) / 4
+        tensors[f"layers.{i}.experts.up"] = (torch.randn(EXPERTS, INNER, HIDDEN, generator=g) / 5).to(torch.bfloat16)
+        tensors[f"layers.{i}.experts.down"] = (torch.randn(EXPERTS, HIDDEN, INNER, generator=g) / 5).to(torch.bfloat16)
+    header, payload = {}, b""
+    for name, tensor in tensors.items():
+        raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        code = {torch.bfloat16: "BF16", torch.float32: "F32"}[tensor.dtype]
+        header[name] = dict(dtype=code, shape=list(tensor.shape), data_offsets=[len(payload), len(payload) + len(raw)])
+        payload += raw
+    text = json.dumps(header, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    (root / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + payload)
+    return root
+
+
+def tokens():
+    g = torch.Generator().manual_seed(9)
+    return [torch.randint(0, VOCAB, (count,), generator=g) for count in PROMPTS]
+
+
+class Codec:
+    """Per-row uniform quantizer with a Hessian-dependent rounding offset."""
+    name = "synthetic"
+
+    def supports(self, bits):
+        return bits in (4, 6, 8)
+
+    def encode(self, weight, raw, bits, device):
+        w = weight.float()
+        scale = w.abs().amax(dim=1).clamp_min(1e-8) / (2 ** (bits + 3) - 1)
+        diagonal = raw["H"].diagonal()
+        offset = 0.25 * torch.tanh(diagonal / diagonal.mean())
+        q = torch.round(w / scale[:, None] + offset).to(torch.int16)
+        delta = w - q.float() * scale[:, None]
+        error = float(((delta @ raw["H"]) * delta).sum() / ((w @ raw["H"]) * w).sum())
+        return dict(q=q.cpu(), scale=scale.cpu()), dict(hessian_weighted_relative_error=error, count=raw["count"])
+
+    def reconstruct(self, packed, shape, device):
+        return (packed["q"].float() * packed["scale"][:, None]).to(device=device, dtype=torch.bfloat16)
+
+
+class Math:
+    def __init__(self, layer):
+        self.layer = layer
+
+    def workspace(self, device):
+        return None
+
+    def name(self, expert, part):
+        return f"layers.{self.layer}.experts.{expert}.{part}"
+
+    def weights(self, tensors, expert):
+        return {part: tensors[self.name(expert, part)][0] for part in ("up", "down")}
+
+    def capture(self, stage, chunk, restored, gamma, workspace):
+        if stage == 0:
+            return chunk
+        return torch.relu(chunk.to(torch.bfloat16) @ restored["up"].T).float() * gamma[:, None]
+
+    def forward(self, chunk, restored, workspace):
+        return torch.relu(chunk.to(torch.bfloat16) @ restored["up"].T) @ restored["down"].T
+
+
+class Adapter:
+    name = "synthetic"
+
+    def __init__(self, source):
+        self.inventory = source.inventory()
+        self.prompts = tokens()
+
+    def units(self):
+        return ["embed", *[f"layer-{i}" for i in range(LAYERS)]]
+
+    def tokens(self, unit):
+        return sum(PROMPTS)
+
+    def read_plan(self, unit):
+        if unit == "embed":
+            return [sourcing.ReadUnit("embed/core", (self.inventory["embed.weight"],), unit)]
+        i = int(unit.split("-")[1])
+        prefix = f"layers.{i}."
+        plan = [sourcing.ReadUnit(f"{unit}/core", (self.inventory[prefix + "proj.weight"],
+                                                    self.inventory[prefix + "gate.weight"]), unit)]
+        for start in range(0, EXPERTS, GROUP):
+            extents = []
+            for expert in range(start, start + GROUP):
+                for part in ("up", "down"):
+                    extents.append(self.inventory[f"{prefix}experts.{part}"].rows(
+                        expert, expert + 1, f"{prefix}experts.{expert}.{part}"))
+            plan.append(sourcing.ReadUnit(f"{unit}/experts-{start:03d}", tuple(extents), unit))
+        return plan
+
+    def build(self, unit, tensors, context):
+        return {name.split(".")[-2]: value.clone().to(context.device) for name, value in tensors.items()}
+
+    def stages(self, module, context):
+        if context.unit == "embed":
+            return
+        i = int(context.unit.split("-")[1])
+        name = f"layers.{i}.proj"
+        yield calibrate.Capture(
+            modules={name: module["proj"]},
+            rows=lambda: (record["hidden"] for _, record in context.edge("hidden")),
+            install=lambda _, restored: module["proj"].copy_(restored))
+        middle = context.scratch("middle")
+        for _, record in context.edge("hidden"):
+            x = record["hidden"]
+            middle.append(dict(hidden=x + torch.tanh(x.to(torch.bfloat16) @ module["proj"].T).float()))
+        middle.complete()
+        context.state["middle"] = middle
+
+    def expert_groups(self, unit):
+        if unit == "embed":
+            return None
+        return calibrate.ExpertSpec(count=EXPERTS, top_k=TOP_K, width=HIDDEN, group_size=GROUP,
+                                    stages=(("up",), ("down",)), chunk_rows=48)
+
+    def routes(self, module, context):
+        for _, record in context.state["middle"].records("hidden", device=context.device):
+            hidden = record["hidden"]
+            scores = torch.sigmoid(hidden @ module["gate"].T)
+            ids = scores.topk(TOP_K, dim=1, sorted=False).indices
+            picked = scores.gather(1, ids)
+            gamma = picked / picked.sum(dim=1, keepdim=True)
+            near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=True, scale=1.0)
+            yield hidden, ids, gamma, near, near_gamma
+
+    def expert_math(self, module, context):
+        return Math(int(context.unit.split("-")[1]))
+
+    def finish(self, module, context, combined, bank):
+        if context.unit == "embed":
+            for ids in self.prompts:
+                yield dict(hidden=module["embed"][ids.to(context.device)])
+            return
+        offset = 0
+        for _, record in context.state["middle"].records("hidden", device=context.device):
+            hidden = record["hidden"]
+            yield dict(hidden=hidden + combined[offset:offset + len(hidden)])
+            offset += len(hidden)
+
+
+class Sink:
+    """Appends bytes in call order to the planned files: what the W4 writer does with real headers."""
+
+    def __init__(self, journal):
+        self.journal = journal
+
+    def original(self, unit, lease):
+        for extent in lease.unit.extents:
+            self.journal.file("original/core.bin").append(lease.raw(extent.name))
+
+    def core(self, unit, name, packed, metrics):
+        for bits, tensors in packed.items():
+            for key in sorted(tensors):
+                self.journal.file(f"k{bits}/core.bin").append(journaling.tensor_bytes(tensors[key]))
+
+    def experts(self, unit, group, packed, metrics):
+        file = self.journal.file(f"experts/{unit}.bin")
+        for name in packed:
+            for key in sorted(packed[name]):
+                file.append(journaling.tensor_bytes(packed[name][key]))
+
+
+def identity(source, contract):
+    return journaling.numeric_identity(
+        source=source.identity(), corpus="synthetic-tokens-v1", recipe=dict(adapter="synthetic", codebook="synthetic"),
+        fork_pin=dict(revision="test"), numeric_files=[calibrate.__file__, calibrate.encoding.__file__, __file__],
+        contract=contract.identity())
+
+
+def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None):
+    """Run or resume the synthetic quant under ``root``. ``kill=(unit, groups)`` dies mid-layer."""
+    root = Path(root)
+    source = sourcing.SnapshotSource(snapshot)
+    adapter = Adapter(source)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    journal = journaling.Journal(root / "journal", root / "output", identity(source, contract), FILES)
+    plan = [unit for name in adapter.units() if name not in journal.sealed for unit in adapter.read_plan(name)]
+    hooks = dict(hooks or {})
+    if kill is not None:
+        def die(unit, done):
+            if (unit, done) == tuple(kill):
+                os._exit(137)      # like SIGKILL: no flush, no cleanup, no handlers
+        hooks["group"] = die
+    with source.open(plan, root / "prefetch", ram_bytes=ram_bytes) as prefetcher:
+        calibrate.CausalPass(
+            adapter, prefetcher, journal, Sink(journal), codec=Codec(), contract=contract,
+            profile=profiles.profile("gb10"), device="cpu", workers=workers, witness=True, hooks=hooks,
+            cache=calibrate.CoreHessianCache(root / "hessians") if cache else None).run()
+        stats = prefetcher.stats()
+    journal.close()
+    return journal, stats
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--snapshot", required=True)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--kill-unit")
+    parser.add_argument("--kill-groups", type=int)
+    args = parser.parse_args()
+    run(args.root, args.snapshot, workers=args.workers,
+        kill=(args.kill_unit, args.kill_groups) if args.kill_unit else None)
+
+
+if __name__ == "__main__":
+    main()

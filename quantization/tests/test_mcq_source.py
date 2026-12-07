@@ -1,0 +1,366 @@
+"""Streaming source: manifest and extent checks, disk prefetch order, leases, caps and injected faults."""
+import errno
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import threading
+import time
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcq import source as src
+
+
+def write_shard(path, tensors):
+    header, payload = {}, b""
+    for name, tensor in tensors.items():
+        raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        code = {torch.bfloat16: "BF16", torch.float32: "F32", torch.int32: "I32"}[tensor.dtype]
+        header[name] = dict(dtype=code, shape=list(tensor.shape), data_offsets=[len(payload), len(payload) + len(raw)])
+        payload += raw
+    text = json.dumps(header, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    path.write_bytes(struct.pack("<Q", len(text)) + text + payload)
+
+
+def tensors(seed, layers=4, experts=6):
+    generator = torch.Generator().manual_seed(seed)
+    values = {}
+    for layer in range(layers):
+        values[f"layers.{layer}.core.weight"] = torch.randn(48, 32, generator=generator).to(torch.bfloat16)
+        values[f"layers.{layer}.norm.weight"] = torch.randn(32, generator=generator)
+        values[f"layers.{layer}.experts.up"] = torch.randn(experts, 16, 32, generator=generator).to(torch.bfloat16)
+    return values
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    values = tensors(11)
+    names = list(values)
+    write_shard(root / "model-00001.safetensors", {name: values[name] for name in names[:7]})
+    write_shard(root / "model-00002.safetensors", {name: values[name] for name in names[7:]})
+    return root, values
+
+
+def plan_for(source, layers=4, experts=6, group=2):
+    inventory, plan = source.inventory(), []
+    for layer in range(layers):
+        prefix = f"layers.{layer}."
+        plan.append(src.ReadUnit(f"L{layer}/core", (inventory[prefix + "core.weight"], inventory[prefix + "norm.weight"]),
+                                 f"L{layer}"))
+        stack = inventory[prefix + "experts.up"]
+        for start in range(0, experts, group):
+            plan.append(src.ReadUnit(f"L{layer}/experts-{start}", tuple(
+                stack.rows(e, e + 1, f"{prefix}experts.{e}.up") for e in range(start, start + group)), f"L{layer}"))
+    return plan
+
+
+class Event:
+    """Stands in for torch.cuda.Event: an H2D copy that completes when the test says so."""
+    def __init__(self):
+        self.done = False
+
+    def query(self):
+        return self.done
+
+
+def test_streams_exact_bytes_in_adapter_order_and_deletes_scratch(snapshot, tmp_path):
+    root, values = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)
+    scratch = tmp_path / "scratch"
+    with source.open(plan, scratch) as prefetcher:
+        for unit in plan:
+            with prefetcher.take(unit.id) as lease:
+                for extent in unit.extents:
+                    tensor = lease.tensors[extent.name]
+                    if ".experts." in extent.name:
+                        layer, expert = extent.name.split(".")[1], int(extent.name.split(".")[3])
+                        expected = values[f"layers.{layer}.experts.up"][expert:expert + 1]
+                    else:
+                        expected = values[extent.name]
+                    assert tensor.dtype == expected.dtype and torch.equal(tensor, expected)
+                    assert bytes(lease.raw(extent.name)) == expected.contiguous().view(torch.uint8).numpy().tobytes()
+        stats = prefetcher.stats()
+    assert stats["bytes_copied"] == stats["bytes_loaded"] == sum(unit.nbytes for unit in plan)
+    assert stats["peak_disk_bytes"] <= prefetcher.disk_bytes and stats["peak_ram_bytes"] <= prefetcher.ram_bytes
+    assert list(scratch.iterdir()) == []
+
+
+def test_identity_is_host_independent_and_manifest_records_stat(snapshot):
+    root, _ = snapshot
+    source = src.SnapshotSource(root, repo="org/model", revision="abc")
+    identity, manifest = source.identity(), source.manifest()
+    assert identity["repo"] == "org/model" and identity["revision"] == "abc"
+    for name, row in manifest.items():
+        stat = (root / name).stat()
+        assert (row["size"], row["mtime_ns"], row["inode"], row["device"]) == (
+            stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_dev)
+        assert set(identity["files"][name]) == {"size", "lfs_oid", "header_xxh3_128"}
+    assert "sha256" not in json.dumps(manifest)
+
+
+def test_hub_cache_layout_gives_repo_revision_and_blob_oid(tmp_path):
+    oid = "ab" * 32
+    blobs = tmp_path / "models--org--name" / "blobs"
+    snap = tmp_path / "models--org--name" / "snapshots" / "rev1"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    write_shard(blobs / oid, {"w": torch.randn(4, 4, generator=torch.Generator().manual_seed(1))})
+    (snap / "model.safetensors").symlink_to(blobs / oid)
+    source = src.SnapshotSource(snap)
+    assert (source.repo, source.revision) == ("org/name", "rev1")
+    assert source.identity()["files"]["model.safetensors"]["lfs_oid"] == oid
+
+
+@pytest.mark.parametrize("damage", ["hole", "geometry", "short"])
+def test_audit_refuses_headers_that_disagree_with_the_file(tmp_path, damage):
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    path = root / "model.safetensors"
+    write_shard(path, {"a": torch.randn(4, 4, generator=torch.Generator().manual_seed(1)),
+                       "b": torch.randn(2, 4, generator=torch.Generator().manual_seed(2))})
+    raw = path.read_bytes()
+    size, = struct.unpack("<Q", raw[:8])
+    header = json.loads(raw[8:8 + size])
+    if damage == "hole":
+        header["b"]["data_offsets"] = [72, 104]
+    elif damage == "geometry":
+        header["a"]["shape"] = [4, 5]
+    text = json.dumps(header, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    body = raw[8 + size:-4] if damage == "short" else raw[8 + size:]
+    path.write_bytes(struct.pack("<Q", len(text)) + text + body)
+    with pytest.raises(ValueError):
+        src.SnapshotSource(root)
+
+
+def test_extents_outside_the_header_are_refused(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    extent = source.inventory()["layers.0.core.weight"]
+    for bad in (src.Extent("x", extent.file, extent.offset + 2, extent.nbytes, "BF16", extent.shape),
+                src.Extent("x", extent.file, extent.offset + 1, 2, "BF16", (1,)),
+                src.Extent("x", extent.file, extent.offset, 4, "F32", (1,)),
+                src.Extent("x", "other.safetensors", extent.offset, extent.nbytes, "BF16", extent.shape)):
+        with pytest.raises(ValueError):
+            source.open([src.ReadUnit("u", (bad,))], tmp_path / "scratch")
+
+
+def test_oversized_units_are_refused_or_split(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)
+    largest = max(unit.buffer_bytes for unit in plan)
+    with pytest.raises(src.OversizedUnit, match="RAM window"):
+        source.open(plan, tmp_path / "scratch", ram_bytes=largest - 1)
+    with pytest.raises(src.OversizedUnit, match="disk window"):
+        source.open(plan, tmp_path / "scratch", disk_bytes=largest - 1)
+    group = plan[1]
+    parts = src.split_unit(group, group.buffer_bytes // 2)
+    assert [part.id for part in parts] == [f"{group.id}/0", f"{group.id}/1"]
+    assert [e for part in parts for e in part.extents] == list(group.extents)
+    assert all(part.layer == group.layer for part in parts)
+    assert src.split_unit(group, group.buffer_bytes) == [group]
+    with pytest.raises(src.OversizedUnit, match=str(group.extents[0].nbytes)):
+        src.split_unit(group, group.extents[0].nbytes - 1)
+
+
+def test_default_windows_are_one_layer_on_disk_and_two_units_in_ram(snapshot):
+    root, _ = snapshot
+    plan = plan_for(src.SnapshotSource(root))
+    sizes = [unit.buffer_bytes for unit in plan]
+    assert src.default_disk_window(plan) == sum(sizes[:4])
+    assert src.default_ram_window(plan) == max(a + b for a, b in zip(sizes, sizes[1:]))
+
+
+def test_disk_window_bounds_the_look_ahead(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)
+    scratch = tmp_path / "scratch"
+    with source.open(plan, scratch) as prefetcher:
+        deadline = time.monotonic() + 10
+        while prefetcher.stats()["units"] < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        # One layer staged, nothing taken: the copier waits and no RAM is held.
+        assert prefetcher.stats()["units"] == 4 and len(list(scratch.iterdir())) == 4
+        assert prefetcher.stats()["peak_ram_bytes"] == 0
+        assert sum(path.stat().st_size for path in scratch.iterdir()) <= prefetcher.disk_bytes
+        prefetcher.take(plan[0].id).release()
+        deadline = time.monotonic() + 10
+        while prefetcher.stats()["units"] < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert prefetcher.stats()["units"] == 5
+        assert prefetcher.stats()["peak_disk_bytes"] <= prefetcher.disk_bytes
+
+
+def test_ram_window_counts_active_leases_and_waits_for_the_h2d_event(snapshot, tmp_path):
+    root, values = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)[1:4]   # three equal expert groups
+    size = plan[0].buffer_bytes
+    with source.open(plan, tmp_path / "scratch", ram_bytes=2 * size) as prefetcher:
+        first, second = prefetcher.take(plan[0].id), prefetcher.take(plan[1].id)
+        kept = first.tensors[plan[0].extents[0].name]
+        expected = kept.clone()
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(lease=prefetcher.take(plan[2].id)))
+        thread.start()
+        time.sleep(0.15)
+        assert thread.is_alive()                # both buffers leased: the cap includes active leases
+        event = Event()
+        first.release(after=event)
+        time.sleep(0.15)
+        assert thread.is_alive()                # released, but its H2D copy is still in flight
+        assert torch.equal(kept, expected)      # so the buffer was not refilled
+        event.done = True
+        thread.join(10)
+        assert not thread.is_alive()
+        assert not torch.equal(kept, expected)  # reused only after the event completed
+        assert prefetcher.stats()["peak_ram_bytes"] == 2 * size
+        assert prefetcher.stats()["ram_blocked_seconds"] > 0.25
+        second.release()
+        result["lease"].release()
+
+
+def test_double_release_and_use_after_release_raise(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)[:2]
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        lease = prefetcher.take(plan[0].id)
+        lease.release()
+        with pytest.raises(src.LeaseError, match="twice"):
+            lease.release()
+        with pytest.raises(src.LeaseError, match="after release"):
+            lease.tensors
+        with pytest.raises(src.LeaseError):
+            lease.raw(plan[0].extents[0].name)
+        with pytest.raises(KeyError):
+            prefetcher.take(plan[0].id)
+        with pytest.raises(KeyError):
+            prefetcher.take("missing")
+
+
+class FaultIO(src.PosixIO):
+    def __init__(self, fail_after=None, failures=0, error=errno.EIO, short=False, truncate_at=None):
+        self.calls, self.fail_after, self.failures = 0, fail_after, failures
+        self.error, self.short, self.truncate_at = error, short, truncate_at
+        self.armed = False
+
+    def preadv(self, fd, buffers, offset):
+        if self.armed:
+            self.calls += 1
+            if self.fail_after is not None and self.calls > self.fail_after and self.failures:
+                self.failures -= 1
+                raise OSError(self.error, "injected")
+            if self.truncate_at is not None and offset >= self.truncate_at:
+                return 0
+            if self.short:
+                buffers = [buffers[0][:max(1, len(buffers[0]) // 3)]]
+        return os.preadv(fd, buffers, offset)
+
+
+def drain(source, plan, scratch, **options):
+    with source.open(plan, scratch, **options) as prefetcher:
+        loaded = {}
+        for unit in plan:
+            with prefetcher.take(unit.id) as lease:
+                loaded.update({name: tensor.clone() for name, tensor in lease.tensors.items()})
+        return loaded, prefetcher.stats()
+
+
+def test_transient_eio_is_retried_and_short_reads_are_completed(snapshot, tmp_path):
+    root, _ = snapshot
+    clean, _ = drain(src.SnapshotSource(root), plan_for(src.SnapshotSource(root)), tmp_path / "a")
+    io = FaultIO(fail_after=3, failures=4, short=True)
+    source = src.SnapshotSource(root, io=io)
+    io.armed = True
+    loaded, stats = drain(source, plan_for(source), tmp_path / "b")
+    assert stats["retries"] == 4
+    assert loaded.keys() == clean.keys() and all(torch.equal(loaded[k], clean[k]) for k in clean)
+
+
+def test_persistent_eio_surfaces_from_take_after_the_bounded_retry(snapshot, tmp_path):
+    root, _ = snapshot
+    io = FaultIO(fail_after=2, failures=10**6)
+    source = src.SnapshotSource(root, io=io)
+    plan = plan_for(source)
+    io.armed = True
+    with source.open(plan, tmp_path / "scratch", retry_seconds=0.2, stripes=1) as prefetcher:
+        with pytest.raises(OSError, match="failed for 0.2 s") as caught:
+            for unit in plan:
+                prefetcher.take(unit.id).release()
+        assert caught.value.errno == errno.EIO
+
+
+def test_truncated_source_stops_the_run(snapshot, tmp_path):
+    root, _ = snapshot
+    io = FaultIO()
+    source = src.SnapshotSource(root, io=io)
+    plan = plan_for(source)
+    io.truncate_at = plan[2].extents[0].offset
+    io.armed = True
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        with pytest.raises(src.SourceChanged, match="shorter"):
+            for unit in plan:
+                prefetcher.take(unit.id).release()
+
+
+def test_file_replaced_after_audit_is_refused(snapshot, tmp_path):
+    root, values = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)
+    path = root / "model-00002.safetensors"
+    replacement = path.read_bytes()
+    path.unlink()
+    path.write_bytes(replacement)          # same bytes, new inode and mtime
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        with pytest.raises(src.SourceChanged, match="changed after audit"):
+            for unit in plan:
+                prefetcher.take(unit.id).release()
+
+
+def test_file_modified_between_units_is_refused(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    plan = plan_for(source)[:8]            # all in the first shard, two layers
+    with source.open(plan, tmp_path / "scratch") as prefetcher:
+        for unit in plan[:4]:
+            prefetcher.take(unit.id).release()
+        os.utime(root / "model-00001.safetensors", ns=(1, 1))
+        with pytest.raises(src.SourceChanged):
+            for unit in plan[4:]:
+                prefetcher.take(unit.id).release()
+
+
+def test_stale_scratch_from_a_killed_run_is_cleared_and_other_files_kept(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "unit-000003.mcq").write_bytes(b"stale")
+    (scratch / "notes.txt").write_text("keep")
+    plan = plan_for(source)
+    drain(source, plan, scratch)
+    assert [path.name for path in scratch.iterdir()] == ["notes.txt"]
+
+
+def test_close_with_units_still_staged_leaves_no_scratch(snapshot, tmp_path):
+    root, _ = snapshot
+    source = src.SnapshotSource(root)
+    scratch = tmp_path / "scratch"
+    prefetcher = source.open(plan_for(source), scratch)
+    prefetcher.take("L0/core").release()
+    prefetcher.close()
+    assert list(scratch.iterdir()) == []
+    with pytest.raises(RuntimeError, match="closed"):
+        prefetcher.take("L3/core")

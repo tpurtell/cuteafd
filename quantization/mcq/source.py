@@ -1,0 +1,671 @@
+"""Streaming tensor source: byte extents read once from an immutable POSIX snapshot.
+
+A snapshot is a directory of safetensors shards: the SparkNest mount or a full
+local download (a Hugging Face cache or a plain directory). Headers are read
+once. Weights are read only as byte extents with striped ``pread``, in the
+order the family adapter gives. No source file is mapped and no shard is
+opened whole.
+
+The look-ahead is on local disk, not in RAM. A background copier stages the
+next units as scratch files, up to ``disk_bytes`` (one layer by default), while
+the current layer quantizes. ``take`` loads one staged unit into a leased host
+buffer and deletes its scratch file. ``ram_bytes`` is the single cap on every
+host buffer this module owns: being loaded, leased to the encoder, and
+released but not yet reusable. Both caps block rather than overrun.
+
+No extent or file digests are computed here. The header XXH3 in the identity
+is the only hash, so that a resume can tell it is reading the same source.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import collections
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import math
+import mmap
+import os
+from pathlib import Path
+import re
+import struct
+import threading
+import time
+
+import xxhash
+
+STRIPE_BYTES = 64 << 20
+COPY_CHUNK_BYTES = 8 << 20
+RAM_CAP_BYTES = 16 << 30
+ALIGNMENT = 64
+HEADER_LIMIT = 64 << 20
+ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
+              "I16": 2, "U16": 2, "BF16": 2, "F16": 2, "I32": 4, "U32": 4, "F32": 4,
+              "I64": 8, "U64": 8, "F64": 8}
+_TORCH_DTYPES = {"BOOL": "bool", "U8": "uint8", "I8": "int8", "I16": "int16", "BF16": "bfloat16",
+                 "F16": "float16", "I32": "int32", "F32": "float32", "I64": "int64", "F64": "float64"}
+
+
+class SourceChanged(RuntimeError):
+    """The source no longer matches its audited manifest."""
+
+
+class OversizedUnit(ValueError):
+    """A read unit, or one tensor, does not fit the disk or RAM window."""
+
+
+class LeaseError(RuntimeError):
+    """A lease was released twice or used after its release."""
+
+
+def _padded(nbytes):
+    return -(-nbytes // ALIGNMENT) * ALIGNMENT
+
+
+@dataclass(frozen=True)
+class Extent:
+    """One tensor, or whole leading rows of one, as an absolute byte range of a shard."""
+    name: str
+    file: str
+    offset: int
+    nbytes: int
+    dtype: str
+    shape: tuple[int, ...]
+
+    def rows(self, start, stop, name=None):
+        """Rows ``start:stop`` of the leading dimension (one expert of a stacked tensor)."""
+        if not self.shape or not 0 <= start < stop <= self.shape[0]:
+            raise ValueError(f"invalid row range {start}:{stop} of {self.name} {self.shape}")
+        row = self.nbytes // self.shape[0]
+        return Extent(name or f"{self.name}[{start}:{stop}]", self.file, self.offset + start * row,
+                      (stop - start) * row, self.dtype, (stop - start, *self.shape[1:]))
+
+
+@dataclass(frozen=True)
+class ReadUnit:
+    """What one ``take`` loads into RAM: one layer's core, or one small group of experts."""
+    id: str
+    extents: tuple[Extent, ...]
+    layer: str = ""
+
+    @property
+    def nbytes(self):
+        return sum(extent.nbytes for extent in self.extents)
+
+    @property
+    def buffer_bytes(self):
+        """Bytes this unit holds on disk or in RAM (each tensor starts on a 64-byte boundary)."""
+        return sum(_padded(extent.nbytes) for extent in self.extents)
+
+
+def split_unit(unit, max_bytes):
+    """Split a unit that exceeds the RAM window into consecutive whole-tensor units.
+
+    Adapters call this for expert groups. One tensor larger than ``max_bytes``
+    is refused with its size: only a larger recipe window admits it.
+    """
+    parts, current, used = [], [], 0
+    for extent in unit.extents:
+        size = _padded(extent.nbytes)
+        if size > max_bytes:
+            raise OversizedUnit(f"{extent.name} is {extent.nbytes} bytes, larger than the "
+                                f"{max_bytes}-byte window")
+        if current and used + size > max_bytes:
+            parts.append(current)
+            current, used = [], 0
+        current.append(extent)
+        used += size
+    parts.append(current)
+    if len(parts) == 1:
+        return [unit]
+    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer) for index, part in enumerate(parts)]
+
+
+def default_ram_window(plan):
+    """min(the two largest consecutive units, 16 GiB): the unit in work plus the one loading."""
+    sizes = [unit.buffer_bytes for unit in plan]
+    pair = max((a + b for a, b in zip(sizes, sizes[1:])), default=max(sizes, default=0))
+    return min(max(pair, max(sizes, default=0)), RAM_CAP_BYTES)
+
+
+def default_disk_window(plan):
+    """The largest layer: one layer of look-ahead on local disk."""
+    largest = run = 0
+    previous = object()
+    for unit in plan:
+        run = run + unit.buffer_bytes if unit.layer == previous else unit.buffer_bytes
+        previous = unit.layer
+        largest = max(largest, run)
+    return largest
+
+
+class PosixIO:
+    """The system calls the reader makes. Fault-injection tests replace this."""
+    open = staticmethod(lambda path: os.open(path, os.O_RDONLY))
+    close = staticmethod(os.close)
+    fstat = staticmethod(os.fstat)
+    preadv = staticmethod(os.preadv)
+
+    @staticmethod
+    def drop_cache(fd, offset, length):
+        # Advisory only. The memory account never relies on it.
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except (AttributeError, OSError):
+            pass
+
+
+def _file_stat(stat):
+    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, inode=stat.st_ino, device=stat.st_dev)
+
+
+class SnapshotSource:
+    """Audited, immutable POSIX snapshot of safetensors shards."""
+
+    def __init__(self, snapshot, *, repo=None, revision=None, io=None):
+        self.io = io or PosixIO()
+        self.snapshot = Path(snapshot)
+        if not self.snapshot.is_dir():
+            raise ValueError(f"source snapshot is not a directory: {snapshot}")
+        cache = re.fullmatch(r"models--(.+?)--(.+)", self.snapshot.parent.parent.name)
+        if cache and self.snapshot.parent.name == "snapshots":
+            repo = repo or "/".join(cache.groups())
+            revision = revision or self.snapshot.name
+        self.repo, self.revision = repo, revision
+        self._files, self._tensors, self._ranges = {}, {}, {}
+        shards = sorted(path.name for path in self.snapshot.iterdir() if path.name.endswith(".safetensors"))
+        if not shards:
+            raise ValueError(f"source snapshot has no safetensors shards: {snapshot}")
+        for shard in shards:
+            self._audit(shard)
+
+    def _audit(self, shard):
+        resolved = Path(os.path.realpath(self.snapshot / shard))
+        fd = self.io.open(resolved)
+        try:
+            stat = self.io.fstat(fd)
+            prefix = self._exact(fd, 8, 0, shard)
+            length, = struct.unpack("<Q", prefix)
+            if not 2 <= length <= min(HEADER_LIMIT, stat.st_size - 8):
+                raise ValueError(f"invalid safetensors header size in {shard}")
+            raw = self._exact(fd, length, 8, shard)
+        finally:
+            self.io.close(fd)
+        header = json.loads(raw)
+        header.pop("__metadata__", None)
+        base, payload = 8 + length, stat.st_size - 8 - length
+        ranges, cursor = [], 0
+        for name, spec in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
+            start, end = spec["data_offsets"]
+            shape = tuple(spec["shape"])
+            if any(type(dim) is not int or dim < 0 for dim in shape) or spec["dtype"] not in ITEM_BYTES:
+                raise ValueError(f"invalid tensor geometry or dtype: {shard}:{name}")
+            if start != cursor or end - start != math.prod(shape) * ITEM_BYTES[spec["dtype"]]:
+                raise ValueError(f"tensor extent differs from its header geometry: {shard}:{name}")
+            if name in self._tensors:
+                raise ValueError(f"tensor appears in two shards: {name}")
+            cursor = end
+            extent = Extent(name, shard, base + start, end - start, spec["dtype"], shape)
+            self._tensors[name] = extent
+            ranges.append((extent.offset, extent.offset + extent.nbytes, spec["dtype"]))
+        if cursor != payload:
+            raise ValueError(f"safetensors payload length differs from its header: {shard}")
+        self._ranges[shard] = ranges
+        oid = resolved.name if re.fullmatch(r"[0-9a-f]{64}", resolved.name) else None
+        self._files[shard] = dict(path=str(resolved), **_file_stat(stat), lfs_oid=oid,
+                                  header_xxh3_128=xxhash.xxh3_128_hexdigest(prefix + raw))
+
+    def _exact(self, fd, count, offset, shard):
+        data = bytearray(count)
+        view, done = memoryview(data), 0
+        while done < count:
+            got = self.io.preadv(fd, [view[done:]], offset + done)
+            if got <= 0:
+                raise ValueError(f"truncated safetensors header in {shard}")
+            done += got
+        return bytes(data)
+
+    def inventory(self):
+        """Tensor name -> extent, from headers only."""
+        return dict(self._tensors)
+
+    def manifest(self):
+        """Per file: resolved path, size, mtime, inode, device, blob name oid and header XXH3."""
+        return {name: dict(row) for name, row in self._files.items()}
+
+    def identity(self):
+        """What a resumed or repeated run must match, on any host: no paths, times or inodes."""
+        return dict(repo=self.repo, revision=self.revision, files={
+            name: dict(size=row["size"], lfs_oid=row["lfs_oid"], header_xxh3_128=row["header_xxh3_128"])
+            for name, row in self._files.items()})
+
+    def open_file(self, shard):
+        """Open one shard and re-check its stat against the audited manifest."""
+        row = self._files[shard]
+        fd = self.io.open(row["path"])
+        try:
+            self.check_file(shard, fd)
+        except BaseException:
+            self.io.close(fd)
+            raise
+        return fd
+
+    def check_file(self, shard, fd):
+        row = self._files[shard]
+        actual = _file_stat(self.io.fstat(fd))
+        expected = {key: row[key] for key in actual}
+        if actual != expected:
+            raise SourceChanged(f"source file changed after audit: {shard}: {actual} != {expected}")
+
+    def check_extent(self, extent):
+        """An extent must be a whole tensor, or whole elements inside one tensor, of the header."""
+        ranges = self._ranges.get(extent.file)
+        if ranges is None:
+            raise ValueError(f"extent names a shard outside the snapshot: {extent.file}")
+        index = bisect.bisect_right(ranges, (extent.offset, math.inf, "")) - 1
+        start, end, dtype = ranges[index] if index >= 0 else (0, 0, "")
+        item = ITEM_BYTES.get(extent.dtype, 0)
+        if (extent.nbytes < 0 or extent.offset < start or extent.offset + extent.nbytes > end
+                or dtype != extent.dtype or (extent.offset - start) % item
+                or extent.nbytes != math.prod(extent.shape) * item):
+            raise ValueError(f"extent is outside its tensor in the audited header: {extent.name}")
+
+    def open(self, plan, scratch, *, disk_bytes=None, ram_bytes=None, pin=False, stripes=8,
+             retry_seconds=60.0):
+        """Start staging ``plan`` in order under ``scratch``, a local directory this run owns."""
+        return Prefetcher(self, plan, scratch, disk_bytes=disk_bytes, ram_bytes=ram_bytes, pin=pin,
+                          stripes=stripes, retry_seconds=retry_seconds)
+
+
+class _Buffer:
+    __slots__ = ("capacity", "view", "owner")
+
+    def __init__(self, capacity, pin):
+        self.capacity = capacity
+        if pin:
+            import torch
+            self.owner = torch.empty(max(capacity, 1), dtype=torch.uint8, pin_memory=True)
+            self.view = memoryview(self.owner.numpy()).cast("B")
+        else:
+            self.owner = mmap.mmap(-1, max(capacity, 1))
+            self.view = memoryview(self.owner)
+
+
+class Lease:
+    """One unit's tensors in a host buffer borrowed from the RAM window until ``release``."""
+
+    def __init__(self, prefetcher, unit, buffer, layout, wait_seconds):
+        self._prefetcher, self._buffer, self._layout = prefetcher, buffer, layout
+        self.unit, self.wait_seconds = unit, wait_seconds
+        self._tensors = None
+        self._released = False
+
+    @property
+    def nbytes(self):
+        return self.unit.nbytes
+
+    @property
+    def tensors(self):
+        if self._released:
+            raise LeaseError(f"lease {self.unit.id} used after release")
+        if self._tensors is None:
+            import torch
+            values = {}
+            for extent, start in self._layout:
+                dtype = getattr(torch, _TORCH_DTYPES[extent.dtype])
+                if not extent.nbytes:
+                    values[extent.name] = torch.empty(extent.shape, dtype=dtype)
+                    continue
+                if isinstance(self._buffer.owner, torch.Tensor):
+                    flat = self._buffer.owner[start:start + extent.nbytes].view(dtype)
+                else:
+                    flat = torch.frombuffer(self._buffer.view, dtype=dtype, offset=start,
+                                            count=extent.nbytes // ITEM_BYTES[extent.dtype])
+                values[extent.name] = flat.reshape(extent.shape)
+            self._tensors = values
+        return self._tensors
+
+    def raw(self, name):
+        """The exact source bytes of one tensor, for the byte-for-byte original view."""
+        if self._released:
+            raise LeaseError(f"lease {self.unit.id} used after release")
+        for extent, start in self._layout:
+            if extent.name == name:
+                return self._buffer.view[start:start + extent.nbytes]
+        raise KeyError(name)
+
+    def release(self, after=None):
+        """Return the buffer. With ``after`` (a CUDA event of an H2D copy still in flight)
+        the buffer is refilled only once that event has completed."""
+        if self._released:
+            raise LeaseError(f"lease {self.unit.id} released twice")
+        self._released = True
+        self._tensors = None
+        self._prefetcher._release(self._buffer, after)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if not self._released:
+            self.release()
+
+
+class Prefetcher:
+    """Stage a plan on local disk ahead of the encoder; load one unit at a time into leased RAM."""
+
+    def __init__(self, source, plan, scratch, *, disk_bytes=None, ram_bytes=None, pin=False,
+                 stripes=8, retry_seconds=60.0):
+        self.source, self.plan = source, list(plan)
+        ids = [unit.id for unit in self.plan]
+        if len(set(ids)) != len(ids):
+            raise ValueError("read plan repeats a unit id")
+        for unit in self.plan:
+            for extent in unit.extents:
+                source.check_extent(extent)
+        self.ram_bytes = default_ram_window(self.plan) if ram_bytes is None else int(ram_bytes)
+        self.disk_bytes = default_disk_window(self.plan) if disk_bytes is None else int(disk_bytes)
+        for unit in self.plan:
+            for label, cap in (("RAM", self.ram_bytes), ("disk", self.disk_bytes)):
+                if unit.buffer_bytes > cap:
+                    raise OversizedUnit(f"unit {unit.id} needs {unit.buffer_bytes} bytes, larger than the "
+                                        f"{cap}-byte {label} window: split it or raise the window")
+        self.scratch = Path(scratch)
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        for stale in self.scratch.glob("unit-*.mcq"):
+            stale.unlink()  # a killed run's look-ahead; the source is read again
+        usage = os.statvfs(self.scratch)
+        if usage.f_bavail * usage.f_frsize < self.disk_bytes:
+            raise OSError(f"{self.scratch} has {usage.f_bavail * usage.f_frsize} free bytes, "
+                          f"less than the {self.disk_bytes}-byte prefetch window")
+        self._pin, self._retry_seconds = pin, retry_seconds
+        self._cv = threading.Condition()
+        self._free, self._pending, self._staged = [], collections.deque(), {}
+        self._ram = self._ram_peak = self._disk = self._disk_peak = 0
+        self._taken, self._error, self._stop = set(), None, False
+        self._fds = {}
+        self._copy_pool = ThreadPoolExecutor(max(1, stripes), thread_name_prefix="mcq-copy")
+        self._load_pool = ThreadPoolExecutor(max(1, stripes), thread_name_prefix="mcq-load")
+        self._local = threading.local()
+        self._stats = dict(bytes_copied=0, copy_seconds=0.0, copier_blocked_seconds=0.0, retries=0,
+                           bytes_loaded=0, load_seconds=0.0, ram_blocked_seconds=0.0,
+                           wait_seconds=0.0, worst_wait_seconds=0.0, units=0)
+        self._stripe_seconds = []
+        self._thread = threading.Thread(target=self._run, name="mcq-prefetch", daemon=True)
+        self._thread.start()
+
+    def _path(self, index):
+        return self.scratch / f"unit-{index:06d}.mcq"
+
+    # Copier: source -> local scratch, in plan order, at most disk_bytes staged.
+    def _run(self):
+        try:
+            for index, unit in enumerate(self.plan):
+                blocked = None
+                with self._cv:
+                    while not self._stop and self._disk + unit.buffer_bytes > self.disk_bytes:
+                        blocked = blocked or time.monotonic()
+                        self._cv.wait()
+                    if self._stop:
+                        return
+                    if blocked:
+                        self._stats["copier_blocked_seconds"] += time.monotonic() - blocked
+                    self._disk += unit.buffer_bytes
+                    self._disk_peak = max(self._disk_peak, self._disk)
+                started = time.monotonic()
+                self._copy(unit, self._path(index))
+                with self._cv:
+                    self._stats["copy_seconds"] += time.monotonic() - started
+                    self._stats["bytes_copied"] += unit.nbytes
+                    self._stats["units"] += 1
+                    self._staged[unit.id] = index
+                    self._cv.notify_all()
+        except BaseException as error:
+            with self._cv:
+                self._error = error
+                self._cv.notify_all()
+
+    def _fd(self, shard):
+        if shard not in self._fds:
+            self._fds[shard] = self.source.open_file(shard)
+        else:
+            self.source.check_file(shard, self._fds[shard])
+        return self._fds[shard]
+
+    def _layout(self, unit):
+        layout, cursor = [], 0
+        for extent in unit.extents:
+            layout.append((extent, cursor))
+            cursor += _padded(extent.nbytes)
+        return layout
+
+    def _copy(self, unit, path):
+        out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.truncate(out, unit.buffer_bytes)
+            stripes = []
+            for extent, start in self._layout(unit):
+                fd = self._fd(extent.file)
+                for done in range(0, extent.nbytes, STRIPE_BYTES):
+                    size = min(STRIPE_BYTES, extent.nbytes - done)
+                    stripes.append((fd, extent.offset + done, out, start + done, size, extent.name))
+            for future in [self._copy_pool.submit(self._stripe, *stripe) for stripe in stripes]:
+                future.result()
+            # Clean pages can be dropped: the look-ahead must not occupy RAM.
+            os.fdatasync(out)
+            PosixIO.drop_cache(out, 0, unit.buffer_bytes)
+        finally:
+            os.close(out)
+
+    def _stripe(self, fd, offset, out, out_offset, size, name):
+        """Copy one stripe exactly once; retry source I/O errors for a bounded time."""
+        if not hasattr(self._local, "chunk"):
+            self._local.chunk = memoryview(bytearray(COPY_CHUNK_BYTES))
+        started = time.monotonic()
+        done, delay, failing = 0, 0.05, None
+        while done < size:
+            if self._stop:
+                raise RuntimeError("prefetch stopped")
+            view = self._local.chunk[:min(COPY_CHUNK_BYTES, size - done)]
+            try:
+                got = self.source.io.preadv(fd, [view], offset + done)
+            except OSError as error:
+                failing = failing or time.monotonic()
+                if time.monotonic() - failing + delay > self._retry_seconds:
+                    raise OSError(error.errno, f"reading {name} at {offset + done} failed for "
+                                  f"{self._retry_seconds:g} s: {error}") from error
+                with self._cv:
+                    self._stats["retries"] += 1
+                time.sleep(delay)
+                delay = min(delay * 2, 5.0)
+                continue
+            if got <= 0:
+                raise SourceChanged(f"source file is shorter than its header: {name} at {offset + done}")
+            failing, delay, written = None, 0.05, 0
+            while written < got:
+                written += os.pwrite(out, view[written:got], out_offset + done + written)
+            done += got
+        self.source.io.drop_cache(fd, offset, size)
+        with self._cv:
+            self._stripe_seconds.append(time.monotonic() - started)
+
+    # Consumer: local scratch -> one leased host buffer.
+    def take(self, unit_id):
+        """Block until the unit is staged, load it into RAM and delete its scratch file.
+
+        Raises the copier's error if the unit cannot arrive."""
+        started = time.monotonic()
+        with self._cv:
+            if unit_id in self._taken or all(unit.id != unit_id for unit in self.plan):
+                raise KeyError(f"unit {unit_id} is not in the read plan or was already taken")
+            while unit_id not in self._staged:
+                if self._error is not None:
+                    raise self._error
+                if self._stop:
+                    raise RuntimeError("prefetcher is closed")
+                self._cv.wait()
+            index = self._staged.pop(unit_id)
+            self._taken.add(unit_id)
+            waited = time.monotonic() - started
+            self._stats["wait_seconds"] += waited
+            self._stats["worst_wait_seconds"] = max(self._stats["worst_wait_seconds"], waited)
+        unit, path = self.plan[index], self._path(index)
+        buffer = self._acquire(unit.buffer_bytes)
+        loading = time.monotonic()
+        try:
+            layout = self._layout(unit)
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                ranges = [(fd, start + done, buffer.view[start + done:start + min(extent.nbytes, done + STRIPE_BYTES)])
+                          for extent, start in layout for done in range(0, extent.nbytes, STRIPE_BYTES)]
+                for future in [self._load_pool.submit(self._load, *item) for item in ranges]:
+                    future.result()
+                PosixIO.drop_cache(fd, 0, unit.buffer_bytes)
+            finally:
+                os.close(fd)
+            path.unlink()
+        except BaseException:
+            self._release(buffer, None)
+            raise
+        with self._cv:
+            self._disk -= unit.buffer_bytes
+            self._stats["bytes_loaded"] += unit.nbytes
+            self._stats["load_seconds"] += time.monotonic() - loading
+            self._cv.notify_all()
+        return Lease(self, unit, buffer, layout, waited)
+
+    @staticmethod
+    def _load(fd, offset, view):
+        done = 0
+        while done < len(view):
+            got = os.preadv(fd, [view[done:]], offset + done)
+            if got <= 0:
+                raise OSError("truncated prefetch scratch file")
+            done += got
+
+    def _acquire(self, need):
+        blocked = None
+        with self._cv:
+            while True:
+                if self._stop:
+                    raise RuntimeError("prefetcher is closed")
+                while self._pending and self._pending[0][1].query():
+                    self._free.append(self._pending.popleft()[0])
+                fits = [buffer for buffer in self._free if buffer.capacity >= need]
+                if fits:
+                    buffer = min(fits, key=lambda item: item.capacity)
+                    self._free.remove(buffer)
+                    break
+                if self._ram + need <= self.ram_bytes:
+                    self._ram += need
+                    self._ram_peak = max(self._ram_peak, self._ram)
+                    buffer = None
+                    break
+                if self._free:
+                    # Idle buffers are too small: give their bytes back to the window.
+                    self._ram -= self._free.pop().capacity
+                    continue
+                blocked = blocked or time.monotonic()
+                # A pending release carries an event without a callback: poll it.
+                self._cv.wait(0.002 if self._pending else None)
+            if blocked:
+                self._stats["ram_blocked_seconds"] += time.monotonic() - blocked
+        return buffer or _Buffer(need, self._pin)
+
+    def _release(self, buffer, after):
+        with self._cv:
+            if after is None:
+                self._free.append(buffer)
+            else:
+                self._pending.append((buffer, after))
+            self._cv.notify_all()
+
+    def stats(self):
+        """Bytes copied and loaded, encoder wait (total and worst single wait), stripe latency tail."""
+        with self._cv:
+            result = dict(self._stats, ram_bytes=self.ram_bytes, peak_ram_bytes=self._ram_peak,
+                          disk_bytes=self.disk_bytes, peak_disk_bytes=self._disk_peak)
+            seconds = sorted(self._stripe_seconds)
+        if seconds:
+            result.update(stripes=len(seconds), stripe_p50_seconds=seconds[len(seconds) // 2],
+                          stripe_p99_seconds=seconds[min(len(seconds) - 1, len(seconds) * 99 // 100)],
+                          stripe_worst_seconds=seconds[-1])
+        return result
+
+    def close(self):
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        self._thread.join()
+        self._copy_pool.shutdown(wait=True)
+        self._load_pool.shutdown(wait=True)
+        for fd in self._fds.values():
+            self.source.io.close(fd)
+        self._fds.clear()
+        with self._cv:
+            self._free.clear()
+            leftovers = list(self._staged.values())
+            self._staged.clear()
+        for index in leftovers:
+            self._path(index).unlink(missing_ok=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def _bench(args):
+    """Stream tensors in file order as fixed-size units through the disk prefetch, releasing each at once."""
+    source = SnapshotSource(args.snapshot)
+    extents = sorted(source.inventory().values(), key=lambda extent: (extent.file, extent.offset))
+    unit_bytes, skip, limit = int(args.unit_gib * 2**30), int(args.skip_gib * 2**30), int(args.limit_gib * 2**30)
+    plan, current, used, total = [], [], 0, 0
+    for extent in extents:
+        if skip >= extent.nbytes:
+            skip -= extent.nbytes
+            continue
+        skip = 0
+        if _padded(extent.nbytes) > unit_bytes:
+            continue
+        if current and used + _padded(extent.nbytes) > unit_bytes:
+            plan.append(ReadUnit(f"unit-{len(plan)}", tuple(current)))
+            current, used = [], 0
+        current.append(extent)
+        used += _padded(extent.nbytes)
+        total += extent.nbytes
+        if total >= limit:
+            break
+    if current:
+        plan.append(ReadUnit(f"unit-{len(plan)}", tuple(current)))
+    started = time.monotonic()
+    with source.open(plan, args.scratch, disk_bytes=int(args.disk_gib * 2**30),
+                     ram_bytes=int(args.ram_gib * 2**30), stripes=args.stripes) as prefetcher:
+        for unit in plan:
+            prefetcher.take(unit.id).release()
+        stats = prefetcher.stats()
+    elapsed = time.monotonic() - started
+    stats.update(snapshot=str(args.snapshot), units=len(plan), elapsed_seconds=elapsed,
+                 mb_per_second=stats["bytes_copied"] / elapsed / 1e6,
+                 copy_mb_per_second=stats["bytes_copied"] / max(stats["copy_seconds"], 1e-9) / 1e6,
+                 stripe_bytes=STRIPE_BYTES, stripe_threads=args.stripes)
+    print(json.dumps(stats, sort_keys=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="CPU read benchmark of the streaming source")
+    parser.add_argument("--snapshot", required=True, type=Path)
+    parser.add_argument("--unit-gib", type=float, default=1.0)
+    parser.add_argument("--scratch", required=True, type=Path)
+    parser.add_argument("--disk-gib", type=float, default=8.0)
+    parser.add_argument("--ram-gib", type=float, default=2.0)
+    parser.add_argument("--limit-gib", type=float, default=16.0)
+    parser.add_argument("--skip-gib", type=float, default=0.0)
+    parser.add_argument("--stripes", type=int, default=8)
+    _bench(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

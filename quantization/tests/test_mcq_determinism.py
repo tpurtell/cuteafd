@@ -1,0 +1,131 @@
+"""The determinism matrix and the kill-mid-layer restart on the synthetic adapter (CPU).
+
+Worker count 1 against W, a fit against its repeat, and an uninterrupted run
+against a run killed in the expert phase and resumed must give identical raw
+Hessian bytes and row counts, route selections and recovery rows, the
+next-layer activation edge, and packed output bytes.
+"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcq_synthetic as synthetic
+
+
+def outputs(root):
+    return {name: (root / "output" / name).read_bytes() for name in synthetic.FILES}
+
+
+def evidence(root):
+    rows = []
+    for path in sorted((root / "journal" / "layers").iterdir()):
+        layer = json.loads(path.read_text())
+        layer["evidence"].pop("prefetch")
+        rows.append(layer)
+    return rows
+
+
+@pytest.fixture(scope="module")
+def snapshot(tmp_path_factory):
+    return synthetic.write_snapshot(tmp_path_factory.mktemp("source") / "snapshot")
+
+
+@pytest.fixture(scope="module")
+def reference(snapshot, tmp_path_factory):
+    root = tmp_path_factory.mktemp("reference")
+    journal, stats = synthetic.run(root, snapshot, workers=1)
+    assert journal.sealed == ["embed", "layer-0", "layer-1", "layer-2"]
+    return root
+
+
+def test_reference_run_exercises_recovery_identity_rows_and_every_file(reference):
+    layers = evidence(reference)
+    rows = [row for layer in layers[1:] for row in layer["evidence"]["route_rows"]]
+    assert any(augmented for _, augmented, _ in rows) and any(identity for _, _, identity in rows)
+    assert all(natural + augmented + identity >= 64 for natural, augmented, identity in rows)
+    assert all(len(data) for data in outputs(reference).values())
+    for layer in layers[1:]:
+        found = layer["evidence"]
+        assert len(found["hessians"]) == 1 + 2 * synthetic.EXPERTS      # core, then up and down per expert
+        assert len(found["modules"]) == 1 + 2 * synthetic.EXPERTS and found["frontier"] and found["routes"]
+
+
+def test_original_view_is_the_source_bytes(reference, snapshot):
+    import mcq.source as sourcing
+    inventory = sourcing.SnapshotSource(snapshot).inventory()
+    raw = (snapshot / "model.safetensors").read_bytes()
+    expected = b""
+    for name in ["embed.weight", *[f"layers.{i}.{leaf}.weight" for i in range(synthetic.LAYERS) for leaf in ("proj", "gate")]]:
+        extent = inventory[name]
+        expected += raw[extent.offset:extent.offset + extent.nbytes]
+    assert outputs(reference)["original/core.bin"] == expected
+
+
+@pytest.mark.parametrize("workers", [2, 3, 6])
+def test_worker_count_does_not_change_any_byte(reference, snapshot, tmp_path, workers):
+    synthetic.run(tmp_path, snapshot, workers=workers)
+    assert outputs(tmp_path) == outputs(reference)
+    assert evidence(tmp_path) == evidence(reference)
+
+
+def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(reference, snapshot, tmp_path):
+    import mcq.source as sourcing
+    adapter = synthetic.Adapter(sourcing.SnapshotSource(snapshot))
+    largest = max(unit.buffer_bytes for name in adapter.units() for unit in adapter.read_plan(name))
+    _, stats = synthetic.run(tmp_path, snapshot, workers=1, cache=False, ram_bytes=largest)
+    assert stats["peak_ram_bytes"] <= largest
+    assert outputs(tmp_path) == outputs(reference)
+    assert evidence(tmp_path) == evidence(reference)
+
+
+@pytest.mark.parametrize("unit,groups,workers", [("layer-1", 3, 1), ("layer-0", 1, 3), ("layer-2", 5, 2)])
+def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups, workers):
+    command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),
+               "--workers", str(workers)]
+    killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True)
+    assert killed.returncode == 137, killed.stderr.decode()
+    frontier = json.loads((tmp_path / "journal" / "frontier.json").read_text())
+    sealed = synthetic.Adapter.units(None)[:synthetic.Adapter.units(None).index(unit)]
+    assert frontier["units"] == sealed
+    # The kill left the open layer's bytes past the committed lengths, and its scratch behind.
+    partial = tmp_path / "output" / f"experts/{unit}.bin"
+    assert partial.stat().st_size > frontier["files"][f"experts/{unit}.bin"] == 0
+    assert (tmp_path / "output/k8/core.bin").stat().st_size > frontier["files"]["k8/core.bin"]
+    assert (tmp_path / "journal" / "scratch").exists()
+    resumed = subprocess.run(command, capture_output=True)
+    assert resumed.returncode == 0, resumed.stderr.decode()
+    assert outputs(tmp_path) == outputs(reference)
+    assert evidence(tmp_path) == evidence(reference)
+    assert json.loads((tmp_path / "journal" / "frontier.json").read_text())["files"] == \
+        json.loads((reference / "journal" / "frontier.json").read_text())["files"]
+    # Bounded rolling edge: one committed boundary, no scratch, no prefetch leftovers.
+    assert len(list((tmp_path / "journal" / "edge").iterdir())) == 1
+    assert not (tmp_path / "journal" / "scratch").exists() and list((tmp_path / "prefetch").iterdir()) == []
+
+
+def test_kill_at_the_seal_before_the_frontier_replays_that_layer(reference, snapshot, tmp_path):
+    class Stop(Exception):
+        pass
+
+    def at_seal(unit):
+        if unit == "layer-1":
+            raise Stop
+
+    with pytest.raises(Stop):
+        synthetic.run(tmp_path, snapshot, workers=2, hooks=dict(seal=at_seal))
+    journal, _ = synthetic.run(tmp_path, snapshot, workers=2)
+    assert journal.sealed == ["embed", "layer-0", "layer-1", "layer-2"]
+    assert outputs(tmp_path) == outputs(reference) and evidence(tmp_path) == evidence(reference)
+
+
+def test_a_different_numeric_identity_refuses_the_resume(reference, snapshot, tmp_path, monkeypatch):
+    import mcq.journal as journaling
+    synthetic.run(tmp_path, snapshot)
+    original = synthetic.identity
+    monkeypatch.setattr(synthetic, "identity", lambda source, contract: dict(original(source, contract), corpus="other"))
+    with pytest.raises(journaling.IdentityMismatch):
+        synthetic.run(tmp_path, snapshot)
