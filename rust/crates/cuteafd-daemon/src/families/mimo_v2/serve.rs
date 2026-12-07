@@ -25,6 +25,7 @@ use crate::shared::prefix::CudaCopyEngine;
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaReady, MediaWaiter, RequestMedia, MediaKeys};
 use cuteafd_engine::prefix::{After, MarkArena, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
+use crate::shared::draft::length::DraftLength;
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
 use crate::shared::prefill_pipeline::PrefillUnitObserver;
@@ -767,8 +768,12 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     },
                     |placement, chunk| {
                         offer()?;
-                        engine.verify_media_device(&mut [(placement, chunk.len())], chunk, None, Some(&request_media))?
-                            .context("scoring needs every layer")
+                        let before = placement.len;
+                        let logits = engine.verify_media_device(&mut [(&mut *placement, chunk.len())], chunk, None,
+                            Some(&request_media))?.context("scoring needs every layer")?;
+                        // Teacher-forced rows are committed: seal the BMS pages they completed.
+                        engine.seal_committed(&[(&*placement, before)])?;
+                        Ok(logits)
                     });
                 turn.check()?;
                 match scored {
@@ -827,8 +832,12 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             let limits = engine.packed_limits();
             let finished = prefills.round_packed_excluding(limits.rows, DECODE_ROWS, turn.prefill_excluded(),
                 |p| packed_chunk(p).map(|(_, rows)| rows),
-                |group, next| crate::shared::prefill_packing::plan(&group.iter().chain([next])
-                    .filter_map(packed_chunk).collect::<Vec<_>>(), &limits).is_ok(),
+                |group, next| {
+                    let chunks = group.iter().chain([next]).filter_map(packed_chunk).collect::<Vec<_>>();
+                    // Over BMS pages each member must also be one legal launch unit.
+                    crate::shared::prefill_packing::plan(&chunks, &limits).is_ok()
+                        && (!engine.bms_pages() || super::bms::packable(&chunks))
+                },
                 |group| {
                     if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
                         if let Err(error) = offer() {
@@ -1103,7 +1112,8 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
     // Rows each sequence may add after its next token.
     let room = DECODE_ROWS.saturating_sub(active.len());
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else { room.min(a.job.max_tokens - a.generated - 1)
-        .min(a.capacity - a.placement.len - 1).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS)) }).collect();
+        .min(a.capacity - a.placement.len - 1).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
+        .min(DraftLength::page_clamp(engine.bms_pages(), a.placement.len)) }).collect();
     let ready: Vec<_> = active.iter().map(|a| match drafter {
         Some(_) => a.slot.is_some(),
         None => engine.mtp.as_ref().is_some_and(|mtp| {
@@ -1205,6 +1215,10 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
         }
         None => vec![0; active.len()],
     };
+    // The BMS page clamp, after the policy cut: drafted and copied tokens alike end in the
+    // anchor's page (RFC #402 C5), as the shared scheduler clamps.
+    let mut neural_lengths = neural_lengths;
+    clamp_to_page(engine.bms_pages(), active.iter().map(|a| a.placement.len), &mut proposals, &mut neural_lengths);
     let sequences: Vec<Vec<u32>> = active.iter().zip(&proposals).map(|(a, proposal)| {
         let mut rows: Vec<u32> = std::iter::once(a.next).chain(proposal.iter().copied()).collect();
         if let Some(state) = a.constraint.as_ref() { state.truncate_proposal(&mut rows)?; }
@@ -1253,6 +1267,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
     let mut context = Vec::new();
     let before: Vec<usize> = active.iter().map(|a| a.history.len()).collect();
     let mut verified = vec![(0usize, 1usize, true); active.len()];
+    let unsealed: Vec<bool> = poisoned.iter().map(Option::is_some).collect();
     let finished: Vec<bool> = active.iter_mut().zip(&sequences).zip(&starts).enumerate()
         .map(|(i, ((request, rows), &start))| {
         if let Some(error) = poisoned[i].take() {
@@ -1308,6 +1323,11 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
         request.counts[2] += accepted;
         finished
     }).collect();
+    // Seal every BMS page the accepted rows completed, in one launch, before the drafter
+    // context, any prefix capture and the next step (RFC #402 C4); poisoned rows keep nothing.
+    let commits: Vec<_> = active.iter().zip(&starts).zip(&unsealed).filter(|(_, &poisoned)| !poisoned)
+        .map(|((a, &start), _)| (&a.placement, start)).collect();
+    engine.seal_committed(&commits)?;
     for (request, &done) in active.iter().zip(&finished) {
         if done { failures.finished(&request.job.events); }
     }
@@ -1543,6 +1563,16 @@ fn split_timed_chunk(plan: &mut cuteafd_engine::prefix::PointPlan, chunk: usize,
 }
 
 
+/// Cut each proposal (and its neural prefix) so the verify window of a request at `positions`
+/// ends in its anchor's page over BMS pages; nothing changes otherwise.
+fn clamp_to_page(bms: bool, positions: impl Iterator<Item = usize>, proposals: &mut [Vec<u32>], neural: &mut [usize]) {
+    for ((position, tokens), neural) in positions.zip(proposals.iter_mut()).zip(neural.iter_mut()) {
+        let cap = DraftLength::page_clamp(bms, position);
+        tokens.truncate(cap);
+        *neural = (*neural).min(cap);
+    }
+}
+
 fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     if p.job.events.is_closed() || p.done == p.tokens.len() || p.logits.is_some()
         || !p.media.spans().is_empty() || p.job.probe.as_ref().is_some_and(|probe|
@@ -1648,7 +1678,10 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
             .is_some_and(|step| step.decode);
         let observer = (p.job.probe.is_some() && end == p.tokens.len() && !decode).then(PrefillUnitObserver::begin);
         let logits = if decode {
-            engine.verify_media_device(&mut [(&mut p.placement, count)], &p.tokens[p.done..end], None, Some(&p.media))?
+            let logits = engine.verify_media_device(&mut [(&mut p.placement, count)], &p.tokens[p.done..end], None, Some(&p.media))?;
+            // A decode-shaped cold replay commits every row: seal the BMS pages it completed.
+            engine.seal_committed(&[(&p.placement, start)])?;
+            logits
         } else {
             engine.prefill_media_device(&mut p.placement, &p.tokens[p.done..end], false, None, None, Some(&p.media))?
         };
@@ -1702,4 +1735,33 @@ fn consume_prefill_chunk(engine: &MimoEngine<'_>, selector: &mut TokenSelector<'
         drafter.update(&rows)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod bms_clamp_tests {
+    use super::clamp_to_page;
+
+    #[test]
+    fn bms_clamp_cuts_drafted_and_copied_tokens_after_the_policy_shape() {
+        // Anchors at 62, 0 and 127: windows end in their pages (1, 63 and 0 drafts).
+        let mut proposals = vec![vec![7; 5], vec![8; 70], vec![9; 3]];
+        let mut neural = vec![4, 70, 2];
+        clamp_to_page(true, [62, 0, 127].into_iter(), &mut proposals, &mut neural);
+        assert_eq!(proposals.iter().map(Vec::len).collect::<Vec<_>>(), [1, 63, 0]);
+        assert_eq!(neural, [1, 63, 0]);
+        // Other records keep every shaped token.
+        let mut proposals = vec![vec![7; 5]];
+        let mut neural = vec![4];
+        clamp_to_page(false, [62].into_iter(), &mut proposals, &mut neural);
+        assert_eq!((proposals[0].len(), neural[0]), (5, 4));
+        // The decode round applies it after the shape and seals after the accept loop.
+        let source = include_str!("serve.rs");
+        let round = source.split_once("\nasync fn decode_round").unwrap().1.split_once("\n}\n").unwrap().0;
+        let shape = round.find("policy.shape(&mut shaped, DECODE_ROWS)").unwrap();
+        let clamp = round.find("clamp_to_page(engine.bms_pages()").unwrap();
+        let accept = round.find("request.placement.len = start + j + 1;").unwrap();
+        let seal = round.find("engine.seal_committed(&commits)?").unwrap();
+        let context = round.find("lanes::commit(&mut DraftContext").unwrap();
+        assert!(shape < clamp && accept < seal && seal < context);
+    }
 }

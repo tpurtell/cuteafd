@@ -49,6 +49,7 @@ use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WO
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config, MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
+use crate::shared::bms_seal::PrefillSealer;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -173,6 +174,10 @@ struct StepTables {
     /// Prefill: the sequence's pages; decode: one padded row per step row.
     page_table: Vec<i32>,
     table_stride: usize,
+    /// BMS pages: each row's open-page staging slot (-1: not staged); empty otherwise.
+    bms_slots: Vec<i32>,
+    /// BMS pages: the prefill launch's page seals around each full layer's attention.
+    seals: PrefillSealer,
 }
 
 /// The previous layer's FFN output a decode segment starts from.
@@ -233,7 +238,7 @@ fn graph_capture_growth(before: GraphMemorySample, after: GraphMemorySample) -> 
 fn graph_prewarm_tables(rows: usize, table_stride: usize) -> StepTables {
     StepTables { decode: true, positions: vec![0; rows], slots: vec![-1; rows],
         ring_slots: vec![-1; rows], seq_first: (0..rows as i32).collect(),
-        page_table: vec![0; rows * table_stride], table_stride }
+        page_table: vec![0; rows * table_stride], table_stride, bms_slots: vec![-1; rows], seals: PrefillSealer::default() }
 }
 
 /// A sequence's full-attention pages (from the refcounted pool: full pages may be
@@ -270,6 +275,8 @@ impl MimoPlacement {
             seq_first: vec![0; rows],
             page_table: pages.iter().map(|&page| page as i32).collect(),
             table_stride: 0,
+            bms_slots: Vec::new(),
+            seals: PrefillSealer::default(),
         })
     }
 }
@@ -354,6 +361,8 @@ struct Workspace<'a> {
     ring_slots: Dev<'a>,
     seq_first: Dev<'a>,
     page_table: Dev<'a>,
+    /// BMS pages: each row's open-page staging slot (`i32`); absent for other records.
+    bms_slots: Option<Dev<'a>>,
     scratch: Dev<'a>,
     logits: Dev<'a>,
     router_logits: Dev<'a>,
@@ -466,9 +475,10 @@ fn ordered_table_upload(library: &NativeLibrary, destination: cuteafd_ffi::Cutea
 }
 
 impl Workspace<'_> {
-    fn ordered_tables(&self) -> [cuteafd_ffi::CuteafdDeviceBuffer; 6] {
+    fn ordered_tables(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         [self.step_inputs.buffer, self.slots.buffer, self.ring_slots.buffer,
-            self.seq_first.buffer, self.page_table.buffer, self.ids.buffer]
+            self.seq_first.buffer, self.page_table.buffer, self.ids.buffer].into_iter()
+            .chain(self.bms_slots.as_ref().map(|plane| plane.buffer)).collect()
     }
 
     fn attention_bindings(&self, dim: usize, attention: MimoAttention) -> StepInputBindings {
@@ -497,6 +507,9 @@ impl<'a> Workspace<'a> {
             (&mut view.route_ids, topk * 4), (&mut view.route_weights, topk * 4)] {
             let slice = crate::shared::memory::row_window::RowPlane::new(plane.buffer, stride)?.window(&window)?;
             plane.buffer = slice;
+        }
+        if let Some(plane) = view.bms_slots.as_mut() {
+            plane.buffer = crate::shared::memory::row_window::RowPlane::new(plane.buffer, 4)?.window(&window)?;
         }
         if view.wire.buffer.bytes > 256 {
             view.wire.buffer = crate::shared::memory::row_window::RowPlane::new(
@@ -686,7 +699,7 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_> {
                 e.put_step_inputs(rank, w, &tables.positions)?;
                 for (plane, bytes) in [(&w.slots, bytes_of(&tables.slots)),
                     (&w.ring_slots, bytes_of(&tables.ring_slots)), (&w.seq_first, bytes_of(&tables.seq_first)),
-                    (&w.page_table, bytes_of(&tables.page_table))] {
+                    (&w.page_table, bytes_of(&tables.page_table))].into_iter().chain(bms_slots(w, tables)) {
                     ensure!(bytes.len() <= plane.buffer.bytes, "MiMo unit table exceeds storage");
                     // SAFETY: slot-owned tables are rewritten in their consumer stream's order.
                     ordered_table_upload(e.library, plane.buffer, bytes, e.stream_of(rank))?;
@@ -863,6 +876,8 @@ pub(crate) struct MimoEngine<'a> {
     pub output_fp8_decode: bool,
     /// KV record format of every layer (and the MTP rings).
     kv_cache: MimoKvFormats,
+    /// BMS full-attention pages: staging, launch rows and seals of every rank.
+    pub(super) bms: Option<super::bms::MimoBms<'a>>,
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
@@ -877,6 +892,52 @@ pub(crate) struct MimoEngine<'a> {
     /// Serving graph-cycle completion proofs: one event per rank stream per
     /// cycle. Created after the startup prewarm's drained boundaries.
     graph_cycles: RefCell<Option<crate::shared::decode_graph::device::EventCycles<'a>>>,
+}
+
+/// The tables of one decode-shaped step appending `count` rows to each placement: a decode
+/// or verify of any width runs the decode route (`tables.decode`: the `_decode_m64` attention
+/// programs, never the prefill/extend ones), and over BMS pages stages every row in its
+/// request's slot and seals nothing inside the step (seals follow the host commit).
+fn verify_tables(sequences: &[(&MimoPlacement, usize)], stride: usize, max_context: usize, bms: bool) -> Result<StepTables> {
+    let mut tables = StepTables { decode: true, positions: Vec::new(), slots: Vec::new(), ring_slots: Vec::new(),
+        seq_first: Vec::new(), page_table: Vec::new(), table_stride: stride, bms_slots: Vec::new(),
+        seals: PrefillSealer::default() };
+    for &(placement, count) in sequences {
+        let first = tables.positions.len() as i32;
+        for position in placement.len..placement.len + count {
+            ensure!(position < max_context, "decode at {position} past the context");
+            tables.positions.push(position as i64);
+            tables.slots.push(placement.slot(position)?);
+            tables.ring_slots.push(placement.ring_slot(position));
+            tables.seq_first.push(first);
+            if bms { tables.bms_slots.push(placement.ring); }
+            let mut pages: Vec<i32> = placement.pages.iter().map(|&page| page as i32).collect();
+            pages.resize(stride, 0);
+            tables.page_table.extend(pages);
+        }
+    }
+    Ok(tables)
+}
+
+/// The attention program of a `kind` layer over records tagged `tag` for a step of `tables`'
+/// route at row capacity `cap` (before the program family prefix).
+fn attention_program(kind: &str, tag: &str, tables: &StepTables, cap: &str) -> String {
+    format!("mimo_{kind}_attention{tag}_{}_{cap}", if tables.decode { "decode" } else { "prefill" })
+}
+
+/// One 64-row page of a full-attention pool over `geometry`'s KV heads.
+fn page_bytes(geometry: &MimoV2Config, kv: MimoKvFormats) -> usize {
+    kv.full.page_bytes(geometry.full_kv_heads, geometry.head_dim, geometry.v_head_dim, PAGE_ROWS)
+}
+
+/// The page pools of `layers`' full-attention layers, in order (the BMS layers).
+fn full_pools(layers: &[MimoLayer<'_>], kv: &[Rc<Allocation<'_>>]) -> Vec<*mut c_void> {
+    layers.iter().zip(kv).filter(|(layer, _)| layer.attention == MimoAttention::Full).map(|(_, pool)| pool.buffer.ptr).collect()
+}
+
+/// The staging-slot plane and its rows when a step has BMS tables (other records upload none).
+fn bms_slots<'w, 'b>(w: &'w Workspace<'b>, tables: &'w StepTables) -> Option<(&'w Dev<'b>, &'w [u8])> {
+    w.bms_slots.as_ref().filter(|_| !tables.bms_slots.is_empty()).map(|plane| (plane, bytes_of(&tables.bms_slots)))
 }
 
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
@@ -948,12 +1009,20 @@ impl<'a> MimoEngine<'a> {
             Ok(allocation)
         };
         let kv = weights.layers.iter().map(|layer| {
-            let record = if layer.split { &share } else { &cfg }.record_bytes(layer.attention, kv_cache);
+            let geometry = if layer.split { &share } else { &cfg };
             zeroed(match layer.attention {
-                MimoAttention::Full => pages * PAGE_ROWS * record,
-                MimoAttention::Sliding => rings * RING_ROWS * record,
+                MimoAttention::Full => pages * page_bytes(geometry, kv_cache),
+                MimoAttention::Sliding => rings * RING_ROWS * geometry.record_bytes(layer.attention, kv_cache),
             })
         }).collect::<Result<Vec<_>>>()?;
+        // BMS pages: this rank's staging, launch rows and seal list, beside its pools.
+        let bms = cuteafd_loader::families::mimo_v2::bms::MimoBmsRank::new(&share, kv_cache, weights.layers.len())
+            .map(|rank| -> Result<_> {
+                let attention: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
+                let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, DECODE_ROWS)?;
+                bms.allocate(Device { library, id: device }, full_pools(&weights.layers, &kv))?;
+                Ok(bms)
+            }).transpose()?;
         let rope = RopeWindow::new(cfg.rope_dim, cfg.full_rope_theta, cfg.swa_rope_theta);
         Ok(Self { max_pool_tokens_no_onboard: None, terminal: Cell::new(crate::shared::peer_split::TerminalState::Active),
             submission_failed: Cell::new(false), quantize_grid, library, programs, cfg, weights, stream, stream_owner,
@@ -964,7 +1033,7 @@ impl<'a> MimoEngine<'a> {
             profile: RefCell::new([0.0; 2]),
             drafter: None, mtp: None, l2: None, embedding,
             mtp_staging: RefCell::new((HostAllocation::new(library, 1 << 20, Tag::staging("mimo/mtp-staging"))?, 0)), prefill_w8a8: true,
-            output_fp8_decode: true, kv_cache,
+            output_fp8_decode: true, kv_cache, bms,
             decode_graphs: false, graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_layout: None, graphs_warming: Cell::new(false), graphs_warmed: Cell::new(false),
             graphs_first_touch: Cell::new(false), graph_cycles: RefCell::new(None) })
@@ -1011,6 +1080,52 @@ impl<'a> MimoEngine<'a> {
     fn record_bytes(&self, layer: &MimoLayer<'_>) -> usize {
         let heads = self.cfg.kv_heads(layer.attention) / if layer.split { 2 } else { 1 };
         self.kv_cache.record_layout(layer.attention).record_bytes(heads, self.cfg.head_dim, self.cfg.v_head_dim)
+    }
+
+    /// Bytes of one 64-row page of `layer`'s full-attention pool: its records, plus the block
+    /// headers of a BMS page.
+    fn page_bytes(&self, layer: &MimoLayer<'_>) -> usize {
+        let heads = self.cfg.full_kv_heads / if layer.split { 2 } else { 1 };
+        self.kv_cache.full.page_bytes(heads, self.cfg.head_dim, self.cfg.v_head_dim, PAGE_ROWS)
+    }
+
+    /// [`Self::page_bytes`] of rank `rank`'s share of `layer`.
+    pub(crate) fn kv_page_bytes_on(&self, rank: usize, layer: usize) -> usize {
+        let layers = match (rank, &self.peer) { (1, Some(peer)) => &peer.layers, _ => &self.weights.layers };
+        self.page_bytes(&layers[layer])
+    }
+
+    /// Whether the full-attention records are BMS pages (the verify clamp applies).
+    pub(crate) fn bms_pages(&self) -> bool { self.bms.is_some() }
+
+    /// Bind every rank's BMS seal program once all ranks are attached (startup, before
+    /// readiness). Nothing to bind for other records.
+    pub(crate) fn bind_bms(&mut self) -> Result<()> {
+        let streams: Vec<_> = (0..self.ranks()).map(|rank| self.stream_of(rank)).collect();
+        let family = self.split_family.unwrap_or(self.family);
+        let programs = self.programs;
+        let Some(bms) = self.bms.as_mut() else { return Ok(()) };
+        ensure!(bms.ranks() == streams.len(), "MiMo BMS storage on {} of {} ranks", bms.ranks(), streams.len());
+        bms.bind(programs, &vec![family; streams.len()], &streams)
+    }
+
+    /// Seal, on every rank, each BMS page the host commits `(placement, length before)`
+    /// completed (RFC #402 C4): after accept or rewind, before the next step, any prefix
+    /// capture or fork and host offload. One launch; none when no page completed.
+    pub(crate) fn seal_committed(&self, commits: &[(&MimoPlacement, usize)]) -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let seals = super::bms::commit_list(commits.iter().copied())?;
+        self.submit(|| bms.seal_commits(&seals))
+    }
+
+    /// BMS pages: fill a prefill launch's staging slots and seals of `unit` (positions) of
+    /// `placement`'s call ending at `end`; nothing for other records.
+    fn bms_prefill_tables(&self, tables: &mut StepTables, placement: &MimoPlacement, unit: std::ops::Range<usize>,
+        end: usize) -> Result<()> {
+        if self.bms.is_none() { return Ok(()); }
+        tables.bms_slots = super::bms::prefill_staging_slots(placement.ring, &unit, end);
+        tables.seals = super::bms::launch_seals(placement, unit, end)?;
+        Ok(())
     }
 
     /// GPUs this engine runs on: 2 under a head split.
@@ -1060,10 +1175,9 @@ impl<'a> MimoEngine<'a> {
             self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.program_enabled(name))?;
             let _kv_scope = cuteafd_ffi::memory_ledger::scope("kv/peer");
             let kv = layers.iter().map(|layer| {
-                let record = self.record_bytes(layer);
                 zeroed(match layer.attention {
-                    MimoAttention::Full => self.pages * PAGE_ROWS * record,
-                    MimoAttention::Sliding => self.rings * RING_ROWS * record,
+                    MimoAttention::Full => self.pages * self.page_bytes(layer),
+                    MimoAttention::Sliding => self.rings * RING_ROWS * self.record_bytes(layer),
                 })
             }).collect::<Result<Vec<_>>>()?;
             Ok(Peer { device, stream, stream_owner, kv, layers, workspace: RefCell::new(None),
@@ -1072,6 +1186,10 @@ impl<'a> MimoEngine<'a> {
                 decode_workspace: RefCell::new(None),
                 graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()) })
         })?;
+        if let Some(bms) = self.bms.as_mut() {
+            let _kv_scope = cuteafd_ffi::memory_ledger::scope("kv/peer");
+            bms.allocate(Device { library, id: device }, full_pools(&peer.layers, &peer.kv))?;
+        }
         self.peer = Some(peer);
         self.exchange = Some(Rc::new(exchange));
         Ok(())
@@ -1376,6 +1494,7 @@ impl<'a> MimoEngine<'a> {
             ring_slots: alloc("ring_slots", layout.ring_slots)?,
             seq_first: alloc("seq_first", layout.seq_first)?,
             page_table: alloc("page_table", layout.page_table)?,
+            bms_slots: (layout.bms_slots > 0).then(|| alloc("bms_slots", layout.bms_slots)).transpose()?,
             scratch: alloc("scratch", layout.scratch)?,
             logits: alloc("logits", layout.logits)?,
             router_logits: alloc("router_logits", layout.router_logits)?,
@@ -1429,7 +1548,7 @@ impl<'a> MimoEngine<'a> {
             ordered_table_upload(self.library, w.step_inputs.buffer, rope, self.stream_of(rank))?;
             for (plane, bytes) in [(&w.slots, bytes_of(&tables.slots)),
                 (&w.ring_slots, bytes_of(&tables.ring_slots)), (&w.seq_first, bytes_of(&tables.seq_first)),
-                (&w.page_table, bytes_of(&tables.page_table))] {
+                (&w.page_table, bytes_of(&tables.page_table))].into_iter().chain(bms_slots(w, tables)) {
                 ensure!(bytes.len() <= plane.buffer.bytes, "MiMo member metadata exceeds storage");
                 ordered_table_upload(self.library, plane.buffer, bytes, self.stream_of(rank))?;
             }
@@ -1509,7 +1628,8 @@ impl<'a> MimoEngine<'a> {
             "prefill of {t} rows at {start}");
         let logits = if on_layer.is_some() || forced.is_some() {
             ensure!(t <= self.prefill_rows, "teacher-forced prefill is one unit");
-            let tables = placement.prefill_tables(t, self.max_context)?;
+            let mut tables = placement.prefill_tables(t, self.max_context)?;
+            self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
             self.step(&tables, tokens, if all_logits { t } else { 1 }, on_layer, forced, media)?
         } else {
             self.submit(|| self.step_units(placement, tokens, all_logits, media))?
@@ -1547,7 +1667,8 @@ impl<'a> MimoEngine<'a> {
         let (t, start) = (tokens.len(), placement.len);
         ensure!(t > 0 && t <= self.prefill_rows && start + t <= self.max_context,
             "teacher-forced prefill is one unit");
-        let tables = placement.prefill_tables(t, self.max_context)?;
+        let mut tables = placement.prefill_tables(t, self.max_context)?;
+        self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
         self.submit(|| {
             let output = self.step(&tables, tokens, 1, on_layer, forced, None)?;
             if output.is_some() {
@@ -1589,7 +1710,11 @@ impl<'a> MimoEngine<'a> {
         self.graph_cycle_prefill();
         self.prepare_scoring_prefill()?;
         let waves = self.prefill_waves();
-        let units = sequence_units(tokens.len(), self.prefill_rows, waves, self.weights.layers.len())?;
+        // BMS pages: units end on page boundaries and a mid-page resume first finishes its page.
+        let units = match &self.bms {
+            Some(_) => super::bms::call_units(placement.len, tokens.len(), self.prefill_rows, waves, self.weights.layers.len())?,
+            None => sequence_units(tokens.len(), self.prefill_rows, waves, self.weights.layers.len())?,
+        };
         self.prepare_tp2_route_step(&units.iter().map(|u| u.rows.len()).collect::<Vec<_>>())?;
         let owned = self.workspace.borrow();
         let base = owned.as_ref().context("prefill workspace")?;
@@ -1598,7 +1723,9 @@ impl<'a> MimoEngine<'a> {
         let tables = units.iter().map(|unit| {
             let mut at = placement.clone();
             at.len += unit.rows.start;
-            at.prefill_tables(unit.rows.len(), self.max_context)
+            let mut tables = at.prefill_tables(unit.rows.len(), self.max_context)?;
+            self.bms_prefill_tables(&mut tables, placement, at.len..at.len + unit.rows.len(), placement.len + tokens.len())?;
+            Ok(tables)
         }).collect::<Result<Vec<_>>>()?;
         let work = units.iter().map(|unit| base.unit_view(unit.slot, self.prefill_rows, self.cfg.hidden,
             self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()?;
@@ -1713,7 +1840,9 @@ impl<'a> MimoEngine<'a> {
             let peer_work = peer_owned.as_ref().and_then(|p| p.as_ref()).map(|base|
                 base.unit_view(0, self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk).map(|w| [w])).transpose()?;
             let members = sequences.iter().zip(&segments).map(|((p, tokens), &segment)| {
-                let tables = p.prefill_tables(tokens.len(), self.max_context)?;
+                // Each member is its own prefill call, launched on its own: one BMS unit.
+                let mut tables = p.prefill_tables(tokens.len(), self.max_context)?;
+                self.bms_prefill_tables(&mut tables, p, p.len..p.len + tokens.len(), p.len + tokens.len())?;
                 let mut rope = vec![0; self.prefill_rows * (8 + 2 * self.cfg.rope_dim * 4)];
                 self.rope.fill(&tables.positions, self.prefill_rows, self.max_context, &mut rope)?;
                 let views = std::iter::once(&work[0]).chain(peer_work.as_ref().map(|w| &w[0]))
@@ -1772,21 +1901,8 @@ impl<'a> MimoEngine<'a> {
         // With graphs one stride for every step (they bake it in): the pages of a full context.
         let floor = if self.decode_graphs { self.decode_stride() } else { 1 };
         let stride = sequences.iter().map(|(p, _)| p.pages.len()).max().unwrap_or(1).max(floor);
-        let mut tables = StepTables { decode: true, positions: Vec::new(), slots: Vec::new(), ring_slots: Vec::new(),
-            seq_first: Vec::new(), page_table: Vec::new(), table_stride: stride };
-        for (placement, count) in sequences.iter() {
-            let first = tables.positions.len() as i32;
-            for position in placement.len..placement.len + count {
-                ensure!(position < self.max_context, "decode at {position} past the context");
-                tables.positions.push(position as i64);
-                tables.slots.push(placement.slot(position)?);
-                tables.ring_slots.push(placement.ring_slot(position));
-                tables.seq_first.push(first);
-                let mut pages: Vec<i32> = placement.pages.iter().map(|&page| page as i32).collect();
-                pages.resize(stride, 0);
-                tables.page_table.extend(pages);
-            }
-        }
+        let members: Vec<_> = sequences.iter().map(|(placement, count)| (&**placement, *count)).collect();
+        let tables = verify_tables(&members, stride, self.max_context, self.bms.is_some())?;
         let logits = self.step(&tables, tokens, rows, on_layer, None, media)?;
         for (placement, count) in sequences.iter_mut() {
             placement.len += *count;
@@ -1848,6 +1964,7 @@ impl<'a> MimoEngine<'a> {
                 self.put(&w.slots, &tables.slots)?;
                 self.put(&w.ring_slots, &tables.ring_slots)?;
                 self.put(&w.seq_first, &tables.seq_first)?;
+                if let Some((plane, _)) = bms_slots(w, tables) { self.put(plane, &tables.bms_slots)?; }
                 self.put(&w.page_table, &tables.page_table)
             })?;
         }
@@ -2910,7 +3027,8 @@ impl<'a> MimoEngine<'a> {
         let stage = &mtp.stages[k];
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
         let mut tables = StepTables { decode: true, positions: Vec::new(), slots: Vec::new(), ring_slots: Vec::new(),
-            seq_first: Vec::new(), page_table: vec![0], table_stride: 1 };
+            seq_first: Vec::new(), page_table: vec![0], table_stride: 1, bms_slots: Vec::new(),
+            seals: PrefillSealer::default() };
         let (mut known, mut index) = (Vec::new(), Vec::new());
         for (ring, first, tokens) in groups {
             ensure!(*ring < self.rings, "MTP ring {ring} of {}", self.rings);
@@ -3031,10 +3149,27 @@ impl<'a> MimoEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn attention_on(&self, rank: usize, w: &Workspace<'_>, kv: *mut c_void, layer: &MimoLayer<'_>, rows: Scalar,
         cap: &str, tables: &StepTables) -> Result<()> {
+        // BMS pages: a prefill launch seals around this rank's attention of each BMS layer, on
+        // its stream, after its writer staged the launch's rows (RFC #402 C4).
+        let sealed = match (&self.bms, tables.seals.is_empty()) {
+            (Some(bms), false) => self.bms_layer(rank, kv, layer)?.map(|index| Ok::<_, anyhow::Error>((bms.sealer(rank)?, index)))
+                .transpose()?,
+            _ => None,
+        };
         for part in 0..ATTENTION_PARTS {
+            if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.before_attention(sealer, index)?; }
             self.attention_part(rank, part, w, kv, layer, rows, cap, tables)?;
+            if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.after_attention(sealer, index)?; }
         }
         Ok(())
+    }
+
+    /// The BMS layer whose pool on rank `rank` is `kv` (`None`: a sliding layer, or no BMS pages).
+    fn bms_layer(&self, rank: usize, kv: *mut c_void, layer: &MimoLayer<'_>) -> Result<Option<usize>> {
+        let Some(bms) = self.bms.as_ref().filter(|_| layer.attention == MimoAttention::Full) else { return Ok(None) };
+        let pools = match (rank, &self.peer) { (1, Some(peer)) => &peer.kv, _ => &self.kv };
+        let index = pools.iter().position(|pool| pool.buffer.ptr == kv).context("MiMo full attention outside its pools")?;
+        Ok(bms.layer(index))
     }
 
     /// Part `part` of [`Self::attention_on`]: 0 the qkv producer, 1 attention,
@@ -3043,7 +3178,6 @@ impl<'a> MimoEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn attention_part(&self, rank: usize, part: usize, w: &Workspace<'_>, kv: *mut c_void, layer: &MimoLayer<'_>,
         rows: Scalar, cap: &str, tables: &StepTables) -> Result<()> {
-        let mode = if tables.decode { "decode" } else { "prefill" };
         let k = kind(layer.attention);
         let bindings = w.attention_bindings(self.cfg.rope_dim, layer.attention);
         let split = layer.split;
@@ -3056,14 +3190,22 @@ impl<'a> MimoEngine<'a> {
             let pointers = [("x", w.x.buffer.ptr), ("w_qkv_fp8", layer.ptr("w_qkv_fp8")?),
                 scale("w_qkv", decode, layer)?, ("scratch", w.scratch.buffer.ptr)];
             self.run_on(rank, split, &format!("mimo_{k}_qkv_projection_{cap}"), &pointers, &self.w8_scalars(rows, decode))?;
-            let kv = self.kv_cache.record_layout(layer.attention).program_tag();
+            let tag = self.kv_cache.record_layout(layer.attention).program_tag();
             // The projected BF16 rows remain at the scratch base on this rank's stream.
-            let pointers = [("qkv", w.scratch.buffer.ptr), ("positions", bindings.producer_positions),
+            let mut pointers = vec![("qkv", w.scratch.buffer.ptr), ("positions", bindings.producer_positions),
                 ("cos_sin", bindings.cos_sin), ("kv_slots", bindings.kv_slots),
                 ("query", w.query.buffer.ptr), ("kv_cache", records)];
-            return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{kv}"), &pointers, &[rows]);
+            // A BMS writer also stages the open page's rows and leaves the launch's rows for
+            // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]).
+            if let (Some(bms), Some(index)) = (&self.bms, self.bms_layer(rank, kv, layer)?) {
+                let slots = w.bms_slots.as_ref().context("MiMo BMS workspace without staging slots")?.buffer.ptr;
+                let names = crate::shared::bms_kernels::writer_pointers(&pointers.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+                let operands = pointers.iter().map(|(_, pointer)| *pointer).chain(bms.writer_operands(rank, index, slots)?);
+                pointers = names.into_iter().zip(operands).collect();
+            }
+            return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{tag}"), &pointers, &[rows]);
         }
-        let name = format!("mimo_{k}_attention{}_{mode}_{cap}", self.kv_cache.record_layout(layer.attention).program_tag());
+        let name = attention_program(k, self.kv_cache.record_layout(layer.attention).program_tag(), tables, cap);
         match layer.attention {
             _ if part != 1 => {}
             MimoAttention::Full => {
@@ -3825,7 +3967,7 @@ mod tests {
             ids: alloc(slots * rows * 4)?, route_ids: alloc(slots * rows * topk * 4)?,
             route_weights: alloc(slots * rows * topk * 4)?,
             wire: alloc(slots * rows * (hidden + hidden / 32))?,
-            page_table: alloc(slots * 256)?, query: alloc(256)?, attn: alloc(256)?,
+            page_table: alloc(slots * 256)?, bms_slots: None, query: alloc(256)?, attn: alloc(256)?,
             kv_step: alloc(256)?, kv_wide: Rc::new(alloc(256)?), scratch: alloc(256)?,
             logits: alloc(slots * 256)?, router_logits: alloc(256)?, zero_plane: alloc(256)?,
             select: alloc(256)?, _head_workspace: head_workspace,
@@ -4182,4 +4324,31 @@ mod decode_extent_tests {
 
 fn decode_peer_bytes(hidden: usize) -> Result<usize> {
     Ok(cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(1, 1, hidden)?[0])
+}
+
+#[cfg(test)]
+mod bms_route_tests {
+    use super::{attention_program, verify_tables, MimoPlacement, PAGE_ROWS};
+    use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
+    use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+
+    #[test]
+    fn bms_verify_of_every_width_runs_the_decode_route_and_stages_every_row() {
+        let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m), sliding: MimoKvLayout::I8.into() };
+        let tag = kv.record_layout(MimoAttention::Full).program_tag();
+        for width in 1..=64 {
+            // A verify anchored at 64 with `width - 1` drafts (the clamp allows up to 63).
+            let placement = MimoPlacement { pages: vec![5, 9], ring: 2, len: 64 };
+            let tables = verify_tables(&[(&placement, width)], 2, 1 << 20, true).unwrap();
+            assert!(tables.decode && tables.seals.is_empty(), "verify seals after the host commit, never inside");
+            assert_eq!(attention_program("full", tag, &tables, "m64"), "mimo_full_attention_kv_i4m_decode_m64");
+            assert_eq!(tables.bms_slots, vec![2; width]);
+            assert_eq!(tables.slots, (0..width as i64).map(|row| 9 * PAGE_ROWS as i64 + row).collect::<Vec<_>>());
+        }
+        // Other records stage nothing, on the same route.
+        let placement = MimoPlacement { pages: vec![5], ring: 2, len: 3 };
+        let tables = verify_tables(&[(&placement, 4)], 1, 1 << 20, false).unwrap();
+        assert!(tables.bms_slots.is_empty());
+        assert_eq!(attention_program("full", "_kvint8", &tables, "m64"), "mimo_full_attention_kvint8_decode_m64");
+    }
 }
