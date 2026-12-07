@@ -2,29 +2,31 @@
 //! the writers' staging-slot tables and the seal launches over every rank's planes.
 //!
 //! Every MiniMax layer is a BMS layer of the rank storing it. The writer (`minimax_kv_pack`,
-//! `minimax_kv_pack_h2`) stages a request's open page; the seal program
-//! (`minimax[_h2]_bms_seal{suffix}`) writes a completed page's records and headers. Prefill
+//! `minimax_kv_pack_h2`) stages a request's open page; the seal programs
+//! (`minimax[_h2]_bms_seal{suffix}` from staging, `minimax[_h2]_bms_seal_rows{suffix}` from a
+//! launch's rows) write a completed page's records and headers. Prefill
 //! seals around each layer's attention per segment ([`LayerSeal`]); decode and verify seal
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
 use super::cache::{PageBank, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seal, require_exported, seal_name, BmsKernelsNotExported, ProgramSealer,
-    RankSealer, SealGeometry, SealPlane};
+use crate::shared::bms_kernels::{bind_seals, require_exported, BmsKernelsNotExported, ProgramSealer, RankSealer,
+    SealGeometry, SealPlane};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, prefill_unit_end, BmsPageLayout, GqaBmsKvLayout};
-use cuteafd_ffi::{minimax_m3::{bms_seal_prefix, forward::Kind, KvLayout, Mode, KV_HEAD_DIM}, programs::Programs};
+use cuteafd_ffi::{minimax_m3::{bms_seal_exports, bms_seal_prefix, forward::Kind, KvLayout, Mode, KV_HEAD_DIM},
+    programs::Programs};
 use std::ops::Range;
 
 /// The family named in BMS refusals.
 const FAMILY: &str = "minimax_m3";
 
 /// Every program a BMS launch binds: its record writer, its decode (at `decode_rows`) and
-/// extend readers, and the seal of its rank geometry (`heads`: TP2 ranks of two KV heads).
+/// extend readers, and both seals of its rank geometry (`heads`: TP2 ranks of two KV heads).
 pub(crate) fn program_names(layout: GqaBmsKvLayout, heads: bool, decode_rows: u32) -> Vec<String> {
     let kv = KvLayout::Bms(layout);
     let writer = if heads { Kind::KvPackHeads } else { Kind::KvPack };
-    vec![writer.export_name(kv), Mode::AttentionDecode.export_name(heads, decode_rows, kv),
-        Mode::AttentionExtend.export_name(heads, decode_rows, kv), seal_name(bms_seal_prefix(heads), layout.program_suffix())]
+    [writer.export_name(kv), Mode::AttentionDecode.export_name(heads, decode_rows, kv),
+        Mode::AttentionExtend.export_name(heads, decode_rows, kv)].into_iter().chain(bms_seal_exports(heads, layout)).collect()
 }
 
 /// Fail closed, before any allocation, unless the manifest exports every program a BMS
@@ -139,19 +141,22 @@ impl<'a> Sealers<'a> {
             let [key, value] = BmsPageLayout::gqa_planes(plan.layout, plan.kv_heads as usize, KV_HEAD_DIM, PAGE_ROWS);
             ensure!(!plan.layout.key_means() || key == value, "MiniMax BMS K and V pages need one seal geometry");
             let staging = plan.staging()?;
-            let geometry = SealGeometry { kv_cache: plan.layout.label(), page: value,
-                row_bytes: plan.channels() * 2, slot_bytes: staging.slot_bytes()? };
-            let name = seal_name(bms_seal_prefix(heads), plan.layout.program_suffix());
-            let program = bind_seal(programs, &name, geometry)?;
+            let geometry = SealGeometry { kv_cache: plan.layout.label(), page: value, row_bytes: plan.channels() * 2 };
+            let program = bind_seals(programs, bms_seal_prefix(heads), plan.layout.program_suffix(), geometry)?;
+            let slot_stride = i64::try_from(staging.slot_bytes()? / 2)?;
+            let launch = plan.launch();
             let layers = bank.layers.clone().enumerate().map(|(local, layer)| {
                 let offset = staging.offset(0, local).context("MiniMax BMS staging layer outside its owner")?;
-                sealed_planes(plan.layout, plan.kv_heads as usize).into_iter().map(|(channel, pool)| Ok(SealPlane {
-                    program: 0, rows: bms.launch_rows().ptr.wrapping_byte_add(channel * 2),
-                    staging: bms.staging().ptr.wrapping_byte_add(offset + channel * 2),
-                    pool: bank.plane(&format!("layer.{layer}.{pool}"))?.ptr })).collect::<Result<Vec<_>>>()
+                // Each plane is its own one-plane page: its launch-row block is both operands.
+                sealed_planes(plan.layout, plan.kv_heads as usize).into_iter().map(|(channel, pool)| {
+                    let rows = bms.launch_rows().ptr.wrapping_byte_add(launch.value_offset(channel)
+                        .context("MiniMax BMS launch rows")?);
+                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(offset + channel * 2),
+                        cache: bank.plane(&format!("layer.{layer}.{pool}"))?.ptr, k: rows, v: rows })
+                }).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
             ranks.push(ProgramSealer::new(vec![RankSealer::new(bank.stream.device, bank.stream.raw, vec![program],
-                bms.seal_list(), layers)?]));
+                bms.seal_list(), slot_stride, layers)?]));
         }
         Ok(Self { ranks })
     }
@@ -195,12 +200,14 @@ mod tests {
             }
         }
         assert_eq!(program_names(I4m, false, 64), ["minimax_kv_pack_kv_i4m", "minimax_attention_decode_kv_i4m",
-            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m"]);
+            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_rows_kv_i4m"]);
         assert_eq!(program_names(I8I4mr, true, 64), ["minimax_kv_pack_h2_kv_i8_i4mr",
             "minimax_attention_decode_h32_kv_i8_i4mr", "minimax_attention_extend_h32_kv_i8_i4mr",
-            "minimax_h2_bms_seal_kv_i8_i4mr"]);
+            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_rows_kv_i8_i4mr"]);
         for heads in [false, true] {
-            assert_eq!(program_names(I4m, heads, 64)[3], cuteafd_ffi::minimax_m3::bms_seal_export(heads, I4m));
+            assert_eq!(program_names(I4m, heads, 64)[3..], bms_seal_exports(heads, I4m));
+            let [staging, rows] = crate::shared::bms_kernels::seal_names(bms_seal_prefix(heads), I4m.program_suffix());
+            assert_eq!(bms_seal_exports(heads, I4m), [staging, rows]);
         }
         // The checked-in MiniMax manifest (today's builds) exports no BMS program: every value
         // parses, then fails closed with every missing name.
@@ -221,9 +228,10 @@ mod tests {
 
     #[test]
     fn family_operand_lists_match_the_shared_bms_kernel_contract() {
-        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, WRITER_POINTERS};
+        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_ROWS_POINTERS, WRITER_POINTERS};
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_WRITER_POINTERS, WRITER_POINTERS);
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_POINTERS, SEAL_POINTERS);
+        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_ROWS_POINTERS, SEAL_ROWS_POINTERS);
         for kind in [Kind::KvPack, Kind::KvPackHeads] {
             let base = kind.pointer_names(KvLayout::Fp8);
             assert_eq!(base, ["k", "v", "slots", "key_cache", "value_cache"], "K1 writers keep their operands");
