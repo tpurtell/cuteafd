@@ -3,9 +3,50 @@
 //! window plus one step (exact restores: a mark retains each ring's visible
 //! window). Head-split TP2 halves both per GPU. Storage only: workspaces,
 //! graphs and weights are separate reservations.
+//!
+//! The opt-in Design B BMS values (`GQA_KV_CACHE=i4m`, `i8:i4m`; RFC #402) page the full layers
+//! only: their pages carry four block-mean headers after the 64 K1 records
+//! ([`cuteafd_core::BmsPageLayout::gqa_rows`]), each rank stages its open pages
+//! ([`MuseBmsPlan`]) and a mark carries the open-page segment of its slot. The sliding rings
+//! never take a BMS record (`SWA_KV_CACHE` has no `i4` value). The RHT-128 values (`i4mr`,
+//! `i8:i4mr`) rotate whole 128-dim blocks, which Muse's 64-dim heads do not have: they refuse
+//! ([`Rht128Heads`]).
 use super::{MuseAttention, MuseSparkConfig};
 use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
-use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
+use cuteafd_core::{BmsError, BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+    GqaRowKvLayout, GqaRowServingLayout};
+
+/// Every Muse Spark head's width (`MuseSparkConfig::release_geometry`; the programs bind 64).
+pub const HEAD_DIM: usize = 64;
+
+/// Dims the RHT-128 BMS values (`i4mr`, `i8:i4mr`) rotate as one block.
+pub const RHT_BLOCK: usize = 128;
+
+/// An RHT-128 BMS value over heads that are not whole 128-dim blocks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Muse Spark GQA_KV_CACHE={choice} rotates every BMS head by the 128-point RHT, which needs head_dim % {RHT_BLOCK} == 0; \
+    Muse heads are {head_dim}-dim: use i4m or i8:i4m")]
+pub struct Rht128Heads {
+    pub choice: &'static str,
+    pub head_dim: usize,
+}
+
+/// Refuse a rotated BMS layout whose heads are not whole RHT-128 blocks.
+pub fn check_rht128(layout: GqaBmsKvLayout, head_dim: usize) -> Result<(), Rht128Heads> {
+    if layout.rotated() && (head_dim == 0 || head_dim % RHT_BLOCK != 0) {
+        return Err(Rht128Heads { choice: layout.label(), head_dim });
+    }
+    Ok(())
+}
+
+/// A Muse KV choice no layout serves.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MuseKvError {
+    #[error(transparent)]
+    Format(#[from] cuteafd_core::KvFormatError),
+    #[error(transparent)]
+    Rht128(#[from] Rht128Heads),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuseKvFormats {
@@ -20,15 +61,19 @@ impl From<GqaRowKvLayout> for MuseKvFormats {
 impl MuseKvFormats {
     pub const DEFAULT: Self = Self { full: DEFAULT_KV, sliding: DEFAULT_KV };
 
+    /// The full layers take every GQA value, BMS pages included (`i4m`, `i8:i4m`); the sliding
+    /// rings keep their own value (`defaults.sliding` unless `SWA_KV_CACHE` names one), never `i4`
+    /// and never BMS.
     pub fn resolve(defaults: Self, full: Option<cuteafd_core::GqaKvFormat>,
-        sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, cuteafd_core::KvFormatError> {
+        sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, MuseKvError> {
         use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
-        let full = full.map(GqaRowServingLayout::resolve).transpose()?.unwrap_or(defaults.full);
+        let full = full.map(GqaRowServingLayout::resolve_with_bms).transpose()?.unwrap_or(defaults.full);
+        if let Some(bms) = full.bms_layout() { check_rht128(bms, HEAD_DIM)?; }
         let sliding = sliding.map(|p| GqaRowServingLayout::resolve(GqaKvFormat::uniform(p)))
             .transpose()?.unwrap_or(defaults.sliding);
-        if matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+        if matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) || sliding.bms_layout().is_some() {
             return Err(cuteafd_core::KvFormatError::Unsupported { cache: "Muse SWA (windowed)",
-                choice: sliding.label().into(), supported: "bf16, fp8, i8" });
+                choice: sliding.label().into(), supported: "bf16, fp8, i8" }.into());
         }
         Ok(Self { full, sliding })
     }
@@ -72,6 +117,11 @@ pub struct MuseCacheLayout {
     pub sliding_format: GqaRowServingLayout,
     /// Complete K|V record of one full-attention token on one rank.
     pub record_bytes: u64,
+    /// One full layer's 64-row page on one rank: 64 records, plus the four block-mean
+    /// headers of a BMS page (its stride).
+    pub page_bytes: u64,
+    /// The open-page segment a mark of a BMS full format carries on each rank (RFC #402 C6).
+    pub open_page: Option<BmsMarkSegment>,
     /// Complete K|V record of one sliding-window token on one rank.
     pub sliding_record_bytes: u64,
     /// Ring rows per sliding layer per sequence.
@@ -95,6 +145,12 @@ impl MuseCacheLayout {
         if matches!(sliding_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
             return Err(invalid("sliding-window records may not contain i4"));
         }
+        if sliding_format.bms_layout().is_some() {
+            return Err(invalid("sliding-window rings never take a BMS record"));
+        }
+        if full_format.bms_layout().is_some_and(|bms| check_rht128(bms, cfg.head_dim).is_err()) {
+            return Err(invalid("RHT-128 BMS records need head_dim % 128 == 0"));
+        }
         if ![1, 2].contains(&ranks) || cfg.kv_heads % ranks != 0 {
             return Err(invalid("one GPU or a head-split pair over whole KV heads"));
         }
@@ -110,13 +166,19 @@ impl MuseCacheLayout {
         let full = cfg.attention.iter().filter(|kind| **kind == MuseAttention::Full).count() as u64;
         let sliding = cfg.layers as u64 - full;
         let overflow = || CacheGeometryError::Overflow("Muse Spark cache storage");
-        let unit = full.checked_mul(record_bytes).and_then(|b| b.checked_mul(PAGE_ROWS)).ok_or_else(overflow)?;
+        let heads = cfg.kv_heads / ranks;
+        let page_bytes = full_format.page_bytes(heads, cfg.head_dim, PAGE_ROWS as usize) as u64;
+        let unit = full.checked_mul(page_bytes).ok_or_else(overflow)?;
         let rings = sliding.checked_mul(ring.rows).and_then(|b| b.checked_mul(sliding_record_bytes)).ok_or_else(overflow)?;
-        // A mark keeps each sliding layer's visible window (full layers mark through pool pages).
-        let marks = sliding.checked_mul(cfg.window as u64).and_then(|b| b.checked_mul(sliding_record_bytes)).ok_or_else(overflow)?;
+        // A mark keeps each sliding layer's visible window (full layers mark through pool pages),
+        // then, for BMS pages, its slot's open-page staging rows.
+        let open_page = open_page_segment(cfg, ranks, full_format);
+        let windows = sliding.checked_mul(cfg.window as u64).and_then(|b| b.checked_mul(sliding_record_bytes)).ok_or_else(overflow)?;
+        let marks = mark_with_open_page(windows, open_page).ok_or_else(overflow)?;
         let rank = RankCacheGeometry { persistent_unit_bytes: unit, active_state_per_sequence_bytes: rings + 16,
             retained_mark_bytes: marks + 16, ..Default::default() };
-        Ok(Self { ranks, full_format, sliding_format, record_bytes, sliding_record_bytes, ring, geometry: FamilyCacheGeometry {
+        Ok(Self { ranks, full_format, sliding_format, record_bytes, page_bytes, open_page, sliding_record_bytes, ring,
+            geometry: FamilyCacheGeometry {
             logical_unit_rows: PAGE_ROWS,
             placement: if ranks == 1 { KvPlacement::SingleDevice } else { KvPlacement::PartitionedHeads },
             ranks: vec![rank; ranks],
@@ -134,6 +196,58 @@ impl MuseCacheLayout {
     }
 }
 
+/// The open-page segment one rank's mark carries when the full layers page BMS records
+/// `full` (RFC #402 C6): every full layer's 64 staged rows of this rank's channels.
+pub fn open_page_segment(cfg: &MuseSparkConfig, ranks: usize, full: GqaRowServingLayout) -> Option<BmsMarkSegment> {
+    full.bms_layout().map(|bms| BmsMarkSegment { layers: cfg.full_layers(),
+        channels: bms.channels(cfg.kv_heads / ranks, cfg.head_dim, cfg.head_dim) })
+}
+
+/// Bytes of a mark of `windows` sliding-window bytes, with the BMS open-page segment after
+/// them (16 B aligned) when the full layers page BMS records.
+pub(crate) fn mark_with_open_page(windows: u64, open_page: Option<BmsMarkSegment>) -> Option<u64> {
+    match open_page {
+        None => Some(windows),
+        Some(segment) => u64::try_from(segment.extend(usize::try_from(windows).ok()?)?.1).ok(),
+    }
+}
+
+/// One coordinator rank's BMS open-page owners (RFC #402 C4, C8), stated once for the
+/// planner, admission and the runtime allocation (plan == runtime): the open-page staging
+/// of every request slot and full layer, the seal list a seal launch reads, and the launch
+/// rows a writer leaves for the prefill seals. `None` for every non-BMS full format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseBmsPlan {
+    pub layout: GqaBmsKvLayout,
+    /// One full layer's page on this rank: 64 K1 records, then four block-mean headers.
+    pub page: BmsPageLayout,
+    /// BF16 channels one token stages per full layer on this rank (`C`).
+    pub channels: usize,
+    pub staging: BmsStaging,
+    pub seal_list: BmsSealList,
+    pub launch_rows: BmsLaunchRows,
+}
+
+impl MuseBmsPlan {
+    /// `slots` request slots verifying at most `decode_rows` rows a step (at most 64: the
+    /// verify clamp), and prefill launches of at most `unit_rows` rows.
+    pub fn new(cfg: &MuseSparkConfig, cache: &MuseCacheLayout, slots: usize, decode_rows: usize, unit_rows: usize)
+        -> Result<Option<Self>, BmsError> {
+        let Some(layout) = cache.full_format.bms_layout() else { return Ok(None) };
+        let heads = cfg.kv_heads / cache.ranks;
+        let channels = layout.channels(heads, cfg.head_dim, cfg.head_dim);
+        let launch = unit_rows.max(decode_rows);
+        Ok(Some(Self { layout, page: BmsPageLayout::gqa_rows(layout, heads, cfg.head_dim, cfg.head_dim, PAGE_ROWS as usize),
+            channels, staging: BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)?,
+            seal_list: BmsSealList::new(slots, launch)?, launch_rows: BmsLaunchRows { rows: launch, channels } }))
+    }
+
+    /// The three named owners one rank charges: open pages, seal list, launch rows.
+    pub fn owners(&self) -> Result<[cuteafd_core::memory_policy::ReserveComponent; 3], BmsError> {
+        Ok([self.staging.owner()?, self.seal_list.owner()?, self.launch_rows.owner()?])
+    }
+}
+
 /// One rank's active sliding state and its mark arena, as byte offsets: the
 /// device engine allocates one plane of `active_bytes` per sequence-slot set
 /// and one of `mark_bytes` per mark slot, and every copy the prefix cache
@@ -146,6 +260,8 @@ pub struct MuseStateLayout {
     /// Sliding layers in model order (their index among all layers).
     pub sliding: Vec<usize>,
     pub sequences: u64,
+    /// A BMS full format's open-page segment, after the windows of every mark.
+    pub open_page: Option<BmsMarkSegment>,
 }
 
 /// One device copy: `bytes` from `source` to `destination`, offsets into the
@@ -161,7 +277,7 @@ impl MuseStateLayout {
         if sequences == 0 { return Err(invalid("no sequence slots")); }
         let sliding = cfg.attention.iter().enumerate()
             .filter_map(|(layer, kind)| (*kind == MuseAttention::Sliding).then_some(layer)).collect();
-        Ok(Self { ring: cache.ring, row_bytes: cache.sliding_record_bytes, sliding, sequences })
+        Ok(Self { ring: cache.ring, row_bytes: cache.sliding_record_bytes, sliding, sequences, open_page: cache.open_page })
     }
 
     fn ring_bytes(&self) -> u64 { self.ring.rows * self.row_bytes }
@@ -169,8 +285,19 @@ impl MuseStateLayout {
     /// Bytes of every sequence's rings on this rank: `[sliding layer][sequence][ring row]`.
     pub fn active_bytes(&self) -> u64 { self.sliding.len() as u64 * self.sequences * self.ring_bytes() }
 
-    /// Bytes of one mark: each sliding layer's visible window, in position order.
-    pub fn mark_bytes(&self) -> u64 { self.sliding.len() as u64 * self.ring.window * self.row_bytes }
+    /// Bytes of one mark's sliding windows: each sliding layer's visible window, in position order.
+    pub fn window_bytes(&self) -> u64 { self.sliding.len() as u64 * self.ring.window * self.row_bytes }
+
+    /// Bytes of one mark: the sliding windows, then a BMS full format's open-page segment.
+    pub fn mark_bytes(&self) -> u64 {
+        mark_with_open_page(self.window_bytes(), self.open_page).expect("open-page segment checked by the cache layout")
+    }
+
+    /// Offset of the open-page segment in mark `slot` (`None` without BMS pages).
+    pub fn open_page_offset(&self, slot: u64) -> Option<u64> {
+        let (offset, _) = self.open_page?.extend(usize::try_from(self.window_bytes()).ok()?)?;
+        slot.checked_mul(self.mark_bytes())?.checked_add(u64::try_from(offset).ok()?)
+    }
 
     /// Offset of `(sliding index, sequence)`'s ring in the active plane.
     pub fn ring_offset(&self, sliding: usize, sequence: u64) -> u64 {
@@ -252,6 +379,83 @@ mod tests {
                 assert!(MuseCacheLayout::with_formats(&cfg, ranks, GqaRowServingLayout::I8, blocked).is_err());
             }
         }
+    }
+
+    /// `GQA_KV_CACHE=i4m` / `i8:i4m` page the full layers only; the sliding rings keep their own
+    /// value; the RHT-128 values refuse with a typed error (Muse heads are 64-dim).
+    #[test]
+    fn bms_values_take_the_full_layers_and_rotated_values_refuse() {
+        use cuteafd_core::{GqaKvFormat, KvPrecision};
+        let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
+        for (value, full) in [("i4m", GqaRowServingLayout::I4m), ("i8:i4m", GqaRowServingLayout::I8I4m)] {
+            let format = value.parse::<GqaKvFormat>().unwrap();
+            let resolved = MuseKvFormats::resolve(MuseKvFormats::DEFAULT, Some(format), None).unwrap();
+            assert_eq!(resolved, MuseKvFormats { full, sliding: DEFAULT_KV });
+            let fp8 = MuseKvFormats::resolve(MuseKvFormats::DEFAULT, Some(format), Some(KvPrecision::Fp8)).unwrap();
+            assert_eq!(fp8, MuseKvFormats { full, sliding: GqaRowServingLayout::Fp8 });
+            for ranks in [1, 2] { assert!(MuseCacheLayout::with_formats(&cfg, ranks, full, DEFAULT_KV).is_ok()); }
+            // A BMS value never reaches the rings.
+            assert!(MuseCacheLayout::with_formats(&cfg, 1, DEFAULT_KV, full).is_err());
+        }
+        for sliding in [KvPrecision::I4m, KvPrecision::I4mr] {
+            assert!(MuseKvFormats::resolve(MuseKvFormats::DEFAULT, None, Some(sliding)).is_err(), "{sliding:?}");
+        }
+        for (value, full) in [("i4mr", GqaRowServingLayout::I4mr), ("i8:i4mr", GqaRowServingLayout::I8I4mr)] {
+            let format = value.parse::<GqaKvFormat>().unwrap();
+            let error = MuseKvFormats::resolve(MuseKvFormats::DEFAULT, Some(format), None).unwrap_err();
+            assert_eq!(error, MuseKvError::Rht128(Rht128Heads { choice: full.label(), head_dim: 64 }));
+            assert!(error.to_string().contains("head_dim % 128 == 0"), "{error}");
+            assert!(MuseCacheLayout::with_formats(&cfg, 1, full, DEFAULT_KV).is_err());
+        }
+        assert_eq!(check_rht128(GqaBmsKvLayout::I4mr, 128), Ok(()));
+        assert_eq!(check_rht128(GqaBmsKvLayout::I4m, 64), Ok(()));
+    }
+
+    /// A BMS full layer's page is its stride (64 K1 records, four block-mean headers), each mark
+    /// grows by exactly its slot's open-page segment after the windows, and the owners are exact;
+    /// the K1 formats keep their bytes and carry no segment.
+    #[test]
+    fn bms_pages_size_the_pool_marks_and_open_page_owners() {
+        let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
+        for ranks in [1usize, 2] {
+            let heads = cfg.kv_heads / ranks;
+            let k1 = MuseCacheLayout::with_formats(&cfg, ranks, GqaRowServingLayout::I4, DEFAULT_KV).unwrap();
+            assert_eq!((k1.page_bytes, k1.open_page), (PAGE_ROWS * k1.record_bytes, None));
+            assert_eq!(MuseBmsPlan::new(&cfg, &k1, 4, 64, 2048).unwrap(), None);
+            let k1_state = MuseStateLayout::new(&cfg, &k1, 4).unwrap();
+            assert_eq!((k1_state.mark_bytes(), k1_state.open_page_offset(0)), (k1_state.window_bytes(), None));
+            for (full, bms) in [(GqaRowServingLayout::I4m, GqaBmsKvLayout::I4m), (GqaRowServingLayout::I8I4m, GqaBmsKvLayout::I8I4m)] {
+                let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, DEFAULT_KV).unwrap();
+                let page = BmsPageLayout::gqa_rows(bms, heads, 64, 64, 64);
+                assert_eq!(cache.record_bytes, page.record as u64);
+                assert_eq!(cache.page_bytes, page.stride() as u64);
+                assert_eq!(cache.geometry.ranks[0].persistent_unit_bytes, 16 * page.stride() as u64);
+                let channels = bms.channels(heads, 64, 64);
+                assert_eq!(channels, if bms.key_means() { heads * 128 } else { heads * 64 });
+                assert_eq!(cache.open_page, Some(BmsMarkSegment { layers: 16, channels }));
+                let state = MuseStateLayout::new(&cfg, &cache, 4).unwrap();
+                let segment = (64 * channels * 2 * 16) as u64;
+                assert_eq!(state.window_bytes(), k1_state.window_bytes());
+                assert_eq!(state.mark_bytes(), state.window_bytes() + segment);
+                assert_eq!(cache.geometry.ranks[0].retained_mark_bytes, state.mark_bytes() + 16);
+                assert_eq!(state.open_page_offset(3), Some(3 * state.mark_bytes() + state.window_bytes()));
+                // Ring copies stay inside each mark's windows; the segment follows them.
+                for copy in state.capture(1, 5000, 2).unwrap() {
+                    let StateAt::Mark(at) = copy.destination else { panic!("capture lands in the mark") };
+                    assert!(at >= 2 * state.mark_bytes() && at + copy.bytes <= state.open_page_offset(2).unwrap());
+                }
+                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048).unwrap().unwrap();
+                assert_eq!((plan.layout, plan.page, plan.channels), (bms, page, channels));
+                assert_eq!(plan.owners().unwrap().map(|owner| owner.bytes),
+                    [(4 * 16 * 64 * channels * 2) as u64, ((4 + 2048 / 64) * 16) as u64, (2048 * channels * 2) as u64]);
+                assert_eq!(plan.staging.mark_segment(), cache.open_page.unwrap());
+                // The verify clamp bounds BMS decode rows to one page.
+                assert!(MuseBmsPlan::new(&cfg, &cache, 4, 128, 2048).is_err());
+            }
+        }
+        // Concrete: one RTX, 16 KV heads x 64: i4m pages 64 x 1,120 + 4 x (2 x 544) = 76,032 B.
+        let whole = MuseCacheLayout::with_formats(&cfg, 1, GqaRowServingLayout::I4m, DEFAULT_KV).unwrap();
+        assert_eq!((whole.record_bytes, whole.page_bytes), (1120, 76_032));
     }
 
     #[test]
