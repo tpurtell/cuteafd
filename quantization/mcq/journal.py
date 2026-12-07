@@ -223,9 +223,12 @@ class RecordStore:
                     segment = entry["segment"]
                     fd = os.open(self.directory / f"segment-{segment:05d}.bin", os.O_RDONLY)
                 values, state = {}, xxhash.xxh3_128()
-                checked = self._verify and not keys
+                # The record's XXH3 covers every tensor, so a checked read of selected
+                # keys still reads and hashes the others; it only does not return them.
+                checked = self._verify
                 for key, (offset, size, dtype, shape) in entry["tensors"].items():
-                    if keys and key not in keys:
+                    wanted = not keys or key in keys
+                    if not wanted and not checked:
                         continue
                     raw = bytearray(size)
                     view, done = memoryview(raw), 0
@@ -236,6 +239,8 @@ class RecordStore:
                         done += got
                     if checked:
                         state.update(view)
+                    if not wanted:
+                        continue
                     tensor = (torch.frombuffer(raw, dtype=getattr(torch, dtype)) if size
                               else torch.empty(0, dtype=getattr(torch, dtype))).reshape(shape)
                     values[key] = tensor.to(device)
