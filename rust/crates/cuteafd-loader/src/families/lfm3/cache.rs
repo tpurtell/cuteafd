@@ -70,6 +70,12 @@ impl Config {
                 what: "requires one or two RTX ranks with balanced heads and channels",
             });
         }
+        if formats.full.bms_layout().is_some() {
+            return Err(CacheGeometryError::Unsupported {
+                family: "lfm3",
+                what: "BMS pages require a page-strided writer, sealer and prefix staging (#413)",
+            });
+        }
         let overflow = || CacheGeometryError::Overflow("LFM3 cache bytes");
         let count = |kind| {
             self.layer_types

@@ -159,6 +159,10 @@ impl<K> RankPrograms<K> {
             matches!(world, 1 | 2) && capacity > 0 && capacity <= i32::MAX as usize,
             "invalid LFM3 RTX rank or row capacity"
         );
+        ensure!(
+            formats.full.bms_layout().is_none(),
+            "LFM3 BMS requires new writer, reader and sealer contracts (#413)"
+        );
         let heads = 16 / world;
         let kv_heads = 4 / world;
         let channels = 2048 / world;
@@ -886,6 +890,20 @@ pub(crate) mod tests {
         assert!(inventory(&bad_attn, 1, KvFormats::default()).is_err());
 
         Ok(())
+    }
+
+    #[test]
+    fn bms_pages_never_bind_the_headerless_writer_contract() {
+        use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+        for &full in GqaRowServingLayout::BMS {
+            let mut formats = KvFormats::default();
+            formats.full = full;
+            for ranks in [1, 2] {
+                assert!(RankPrograms::<()>::resolve(ranks, formats, 64, |_| {
+                    panic!("attempted to bind a pre-BMS program")
+                }).is_err());
+            }
+        }
     }
 
     #[test]

@@ -20,6 +20,26 @@ fn physical_records_preserve_independent_full_and_sliding_choices() -> Result<()
     Ok(())
 }
 
+#[test]
+fn bms_full_pages_remain_fail_closed_before_family_rollout() -> Result<()> {
+    let cfg = Config::parse(&synthetic_checkpoint())?;
+    assert_eq!(cache::KvFormats::default().full, GqaRowServingLayout::Fp8);
+    for &layout in GqaRowServingLayout::BMS {
+        assert!(matches!(
+            cache::KvFormats::resolve(Some(layout.format()), None),
+            Err(cuteafd_core::KvFormatError::NeedsBmsRollout { .. })
+        ));
+        // The public field also permits direct construction. Never let callers
+        // size BMS storage as a headerless K1 row pool.
+        let mut formats = cache::KvFormats::default();
+        formats.full = layout;
+        for ranks in [1, 2] {
+            assert!(cfg.cache_geometry(formats, ranks, 64).is_err());
+        }
+    }
+    Ok(())
+}
+
 fn synthetic_checkpoint() -> Checkpoint {
     use crate::catalog::SafetensorsTensorMetadata;
     use crate::plan::checkpoint::CheckpointTensor;
