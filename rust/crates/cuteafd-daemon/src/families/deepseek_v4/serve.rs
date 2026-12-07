@@ -819,7 +819,7 @@ fn schedule(
             if let Some(from) = probe::scoring(&job.probe) {
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let mut placement = admitted.placement;
-                let scored = probe::score(&loaded.library, &job.probe, &tokens, from, chunk_limit, engine.decode_rows, probe::verify_rows(&job.probe), true,
+                let scored = probe::score(&loaded.library, &job.probe, &tokens, from, chunk_limit, engine.decode_rows, probe::verify_rows(&job.probe), true, false,
                     &mut (&mut placement, &mut *transports),
                     |(placement, transports), chunk, rows, position| {
                         if prefix_score_path(placement.len, chunk.len()) == probe::ScorePath::Decode {

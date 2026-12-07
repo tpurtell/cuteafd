@@ -754,7 +754,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 let mut placement = admitted.placement;
                 let scored = probe::score(engine.library, &job.probe, &tokens, from,
                     engine.prefill_capacity(),
-                    DECODE_ROWS, probe::verify_rows(&job.probe), true, &mut placement,
+                    DECODE_ROWS, probe::verify_rows(&job.probe), true, false, &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if rows > 1 {
