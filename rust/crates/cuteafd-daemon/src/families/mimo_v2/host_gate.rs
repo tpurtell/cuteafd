@@ -47,6 +47,7 @@ fn decode(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoPlacement
         tokens.push(token);
         logits = engine.verify_device(&mut [(&mut *placement, 1)], &[token], None)?
             .context("full model decode produced no logits")?.row_host(engine.library, 0)?;
+        engine.seal_committed(&[(&*placement, placement.len - 1)])?;
     }
     bits.extend(logits.iter().map(|value| value.to_bits()));
     Ok((tokens, bits))
