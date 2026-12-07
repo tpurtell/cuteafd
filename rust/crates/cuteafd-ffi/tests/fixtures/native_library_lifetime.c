@@ -766,6 +766,10 @@ static int hc_is_recording(void *stream) {
 }
 static int capture_status;
 void fixture_configure_capture(int status) { capture_status = status; }
+/* Node count a successful topology capture reports (owners that keep only
+ * graphs of two or more nodes need 2 to replay). */
+static size_t capture_nodes = 1;
+void fixture_configure_capture_nodes(size_t nodes) { capture_nodes = nodes; }
 struct graph_exec { int device; size_t bytes; int invalid; int uploaded; void *uploaded_stream; };
 int cuteafd_cuda_graph_end_capture(void *stream, void **out) {
     if (hc_is_recording(stream)) hc_recording = 0;
@@ -793,7 +797,8 @@ int cuteafd_cuda_graph_end_capture_topology(void *stream, void **out,
     if (capture_status == 10) { *nodes = 2; return capture_status; }
     int status = cuteafd_cuda_graph_end_capture(stream, out);
     if (status) return status;
-    *nodes = *width = 1;
+    *nodes = capture_nodes;
+    *width = 1;
     return 0;
 }
 struct fixture_graph_source { int device; };
@@ -808,7 +813,7 @@ int cuteafd_cuda_graph_capture_source(void *stream, void **out, size_t *nodes,
     source->device = current_device;
     static const uint64_t shape[] = {3, 0, 1, 0, 1, 0, 1, 0};
     *signature = shape; *words = sizeof(shape) / sizeof(shape[0]);
-    *nodes = 1; *width = capture_status == 11 ? 0 : 1; *out = source;
+    *nodes = capture_nodes; *width = capture_status == 11 ? 0 : 1; *out = source;
     return 0;
 }
 int cuteafd_cuda_graph_source_instantiate(void *source, void *stream, void **exec) {
