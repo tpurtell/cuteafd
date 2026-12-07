@@ -508,6 +508,10 @@ impl<'a> Programs<'a> {
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
+                // An Ergo `*_live` twin (#320) validates as its exact form; its binding
+                // re-checks it against the exact program (`validate_live_twin`).
+                let exact = live_twin_exact_form(spec, entry)?;
+                let (spec, entry) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
                 crate::ergo::validate_entry(spec, entry)?;
             }
         }
