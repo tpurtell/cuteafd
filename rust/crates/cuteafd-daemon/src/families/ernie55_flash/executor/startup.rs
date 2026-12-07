@@ -143,6 +143,14 @@ fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &
     cuteafd_ffi::memory_ledger::fault::set_inputs(inputs);
 }
 
+/// Graph capture state the ERNIE graph banks attach with: decode graphs are on
+/// exactly when the fit admitted a per-rank reserve, and an all-zero reserve
+/// runs decode eagerly, so `--decode-graph-buckets on` fails closed on it.
+fn decode_graph_state(request: &fit::FitRequest) -> crate::shared::decode_graph::DecodeGraphState {
+    crate::shared::decode_graph::DecodeGraphState::effective(
+        !request.graph_reserve.is_empty(), request.graph_reserve.iter().copied())
+}
+
 /// # Safety
 /// The native library, program manifest and linked packages are trusted
 /// artifacts. The session must finish its borrowed GPU consumers before it
@@ -243,7 +251,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
             RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &diagnostics))?,
     ];
     for (i, rank) in ranks.iter().enumerate() {
-        rank.configure_decode_buckets(&programs[i], bucket_mode, !request.graph_reserve.is_empty(),
+        rank.configure_decode_buckets(&programs[i], bucket_mode, decode_graph_state(&request),
             request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
     }
     if request.drafter {
@@ -625,7 +633,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
             target.context, target.static_weights, request.attention))?;
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
-    rank.configure_decode_buckets(&programs, bucket_mode, !request.graph_reserve.is_empty(),
+    rank.configure_decode_buckets(&programs, bucket_mode, decode_graph_state(&request),
         request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };

@@ -907,13 +907,16 @@ def config_scopes(values):
 
 
 def ernie55_target_manifest_ok(manifest):
-    """Seal only the qualified E2 coordinator inventory, including shared aliases.
+    """Seal only the qualified E2 coordinator inventory, including shared aliases, plus
+    either no ERNIE `*_live` twins or exactly the twins the ernie55f live-rows namespace exports.
 
     The expected keys are the isolated target receipt's contract, independent
     of the combined exporter (which can select an earlier family's name for a
     shared dense geometry). Do not import CUDA or candidate fork code here.
     """
-    target = [p for p in manifest.get('programs', []) if p.get('family') == 'ernie55f']
+    programs = manifest.get('programs', [])
+    live = lambda p: bool((p.get('params') or {}).get('live_rows'))
+    target = [p for p in programs if p.get('family') == 'ernie55f' and not live(p)]
     expected = {'mhc_pre', 'mhc_post', 'mhc_post_pre', 'mhc_head', 'swa', 'pool', 'commit', 'phase_target', 'router', 'multimax'}
     expected.update(f'hca{heads}' for heads in (64, 32))
     expected.update(f'vha_{op}_{heads}_{dim}' for op in ('partial', 'apply')
@@ -931,8 +934,17 @@ def ernie55_target_manifest_ok(manifest):
                for p in dense.get('row_policies', []) if p.get('codebook') == 'mul1'
                and all(f'dense_trellis_k6_{p.get(member)}' in dense_programs
                        for member in ('native_program', 'native_input', 'output_program'))}
+    # A CUTEAFD_LIVE_ROW_FAMILIES=...,ernie55f build (#314) adds exactly one `*_live` twin
+    # (params.live_rows) of every ernie55f and ernie55 (MLA/DSA, HCA query) program except
+    # the phase tables and the context-split programs; any other build adds none.
+    mla = [p for p in programs if p.get('family') == 'ernie55' and not live(p)]
+    twins = ({f'ernie55f_{name}_live' for name in expected - {'phase_target'}}
+             | {f"{p.get('name')}_live" for p in mla if p.get('name') != 'ernie55_mla_phase'
+                and not str(p.get('name')).startswith('ernie55_context_')})
+    live_names = [p.get('name') for p in programs if p.get('family') in ('ernie55f', 'ernie55') and live(p)]
     return (len(target) == len(expected) == 23
             and {p.get('name') for p in target} == {f'ernie55f_{name}' for name in expected}
+            and len(live_names) == len(set(live_names)) and set(live_names) in (set(), twins)
             and families.get('ernie55f', {}).get('target_only') is True
             and 'ernie55f' in dense.get('architectures', [])
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
