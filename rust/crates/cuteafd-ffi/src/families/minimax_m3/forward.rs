@@ -1,5 +1,5 @@
 //! Checked launch contracts for the native MiniMax residual/router/KV producers.
-use super::{bytes, invalid, validate_buffers, KvLayout, Result};
+use super::{bytes, invalid, validate_buffers, KvLayout, Result, BMS_WRITER_POINTERS};
 #[cfg(test)]
 use super::kv_plane_record_bytes;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
@@ -39,6 +39,12 @@ impl Kind {
             Self::KvPack | Self::KvPackHeads => &["k", "v", "slots", "key_cache", "value_cache"],
         }
     }
+    /// Every operand of this kind's export over `layout`: a BMS writer appends
+    /// [`BMS_WRITER_POINTERS`] to its K1 writer's.
+    pub fn pointer_names(self, layout: KvLayout) -> Vec<&'static str> {
+        let bms = self.kv_heads().is_some() && layout.bms().is_some();
+        self.names().iter().copied().chain(BMS_WRITER_POINTERS.into_iter().filter(|_| bms)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +60,13 @@ impl ForwardLayout {
                 && g["subtract_mean"] == false && g["bias"] == false && g["rotary"] == 0,
             Kind::RouterScores => g["hidden"] == 6144 && g["experts"] == 128,
             Kind::KvPack | Kind::KvPackHeads => g["heads"] == kind.kv_heads().unwrap() && g["head_dim"] == 128 && g["page_rows"] == 64
-                && kv_layout.matches_geometry(g, kind.kv_heads().unwrap() as usize),
+                && kv_layout.matches_geometry(g, kind.kv_heads().unwrap() as usize)
+                && kv_layout.bms_channels(kind.kv_heads().unwrap() as usize)
+                    .is_none_or(|channels| g["staging_row_bytes"] == channels * 2),
         };
         if !geometry || spec.capacity_rows == 0 || spec.capacity_rows > 4096
             || spec.scalar_kinds != b"i" || !spec.scratch.is_empty()
-            || spec.pointers.iter().map(String::as_str).ne(kind.names().iter().copied()) {
+            || spec.pointers.iter().map(String::as_str).ne(kind.pointer_names(kv_layout)) {
             return Err(invalid("forward producer geometry, capacity or ABI"));
         }
         Ok(Self { kind, rows: spec.capacity_rows, kv_layout })
@@ -82,16 +90,25 @@ impl ForwardLayout {
         self.validate(b.rows, [(b.input, bytes(b.rows, 6144 * 2)?), (b.weight, 128 * 6144 * 4),
             (b.output, bytes(b.rows, 128 * 4)?)], [16; 3], &[2])
     }
-    fn kv(self, b: KvBatch) -> Result<[Buffer; 5]> {
+    fn kv(self, b: KvBatch) -> Result<Vec<Buffer>> {
         let h = self.kind.kv_heads().ok_or_else(|| invalid("not a KV producer"))? as usize;
-        if b.pool_pages == 0 {
-            return Err(invalid("KV producer geometry"));
+        if b.pool_pages == 0 || b.bms.is_some() != self.kv_layout.bms().is_some() {
+            return Err(invalid("KV producer geometry or BMS staging operands"));
         }
-        let [k, v] = self.kv_layout.plane_bytes(h);
-        self.validate(b.rows, [(b.key, bytes(b.rows, h * 256)?), (b.value, bytes(b.rows, h * 256)?),
+        let [k, v] = self.kv_layout.page_bytes(h);
+        let base = [(b.key, bytes(b.rows, h * 256)?), (b.value, bytes(b.rows, h * 256)?),
             (b.slots, bytes(b.rows, 8)?),
-            (b.key_cache, bytes(b.pool_pages, 64 * k)?),
-            (b.value_cache, bytes(b.pool_pages, 64 * v)?)], [16; 5], &[3, 4])
+            (b.key_cache, bytes(b.pool_pages, k)?),
+            (b.value_cache, bytes(b.pool_pages, v)?)];
+        let (Some(bms), Some(channels)) = (b.bms, self.kv_layout.bms_channels(h)) else {
+            return Ok(self.validate(b.rows, base, [16; 5], &[3, 4])?.to_vec());
+        };
+        let [key, value, slots, key_cache, value_cache] = base;
+        // The staging view is this layer's open pages from the first request slot: at
+        // least one slot's 64 rows; its slot stride is the export's geometry.
+        Ok(self.validate(b.rows, [key, value, slots, key_cache, value_cache,
+            (bms.staging, bytes(64, channels * 2)?), (bms.staging_slots, bytes(b.rows, 4)?),
+            (bms.rows, bytes(b.rows, channels * 2)?)], [16, 16, 16, 16, 16, 16, 4, 16], &[3, 4, 5, 7])?.to_vec())
     }
 }
 
@@ -100,11 +117,16 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<F
     let h = layout.kind.kv_heads().unwrap_or(0);
     let [k, v] = if h != 0 { layout.kv_layout.plane_shapes("pages", h as usize) }
         else { [String::new(), String::new()] };
-    let kv = [("bfloat16", format!("[rows,{h},128]"), "in"),
+    let mut kv = vec![("bfloat16", format!("[rows,{h},128]"), "in"),
         ("bfloat16", format!("[rows,{h},128]"), "in"),
         ("int64", "[rows] (physical slots; negative skips writes)".into(), "in"),
         (layout.kv_layout.cache_dtype(), k, "out"),
         (layout.kv_layout.cache_dtype(), v, "out")];
+    if let Some(channels) = layout.kv_layout.bms_channels(h as usize) {
+        kv.extend([("bfloat16", format!("[slots,64,{channels}] (layer open pages)"), "out"),
+            ("int32", "[rows] (staging slot; -1 skips staging)".into(), "in"),
+            ("bfloat16", format!("[rows,{channels}]"), "out")]);
+    }
     let kv_refs = kv.iter().map(|(d, s, r)| (*d, s.as_str(), *r)).collect::<Vec<_>>();
     let operands: &[(&str, &str, &str)] = match layout.kind {
         Kind::ResidualNorm => &[("float32", "[rows,1,6144]", "in"), ("bfloat16", "[6144]", "in"),
@@ -118,7 +140,7 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<F
     };
     let pointers = entry["pointers"].as_array().ok_or_else(|| invalid("forward pointer metadata"))?;
     if entry["op"] != layout.kind.op() || pointers.len() != operands.len()
-        || pointers.iter().zip(layout.kind.names().iter().zip(operands))
+        || pointers.iter().zip(layout.kind.pointer_names(layout.kv_layout).iter().zip(operands))
             .any(|(p, (name, (dtype, shape, role)))| p["name"] != *name || p["dtype"] != *dtype
                 || p["shape"] != *shape || p["role"] != *role)
         || entry["scalars"] != serde_json::json!([{"name":"rows","type":"int32"}]) {
@@ -140,6 +162,19 @@ pub struct KvBatch {
     pub slots: Buffer,
     pub key_cache: Buffer,
     pub value_cache: Buffer,
+    /// A BMS writer's staging operands (absent for every K1 record).
+    pub bms: Option<BmsWriterBatch>,
+}
+
+/// A BMS record writer's operands after its K1 writer's ([`BMS_WRITER_POINTERS`]).
+#[derive(Clone, Copy)]
+pub struct BmsWriterBatch {
+    /// This layer's open-page staging from request slot 0 (`[slot][64][channels]` per layer).
+    pub staging: Buffer,
+    /// Each row's staging slot, `i32`; `-1` writes the row without staging it.
+    pub staging_slots: Buffer,
+    /// The launch's BF16 BMS rows, `[rows][channels]`, read by prefill seals.
+    pub rows: Buffer,
 }
 
 pub struct ForwardProducer<'a> { program: Program<'a>, pub layout: ForwardLayout }
@@ -151,7 +186,7 @@ impl<'a> ForwardProducer<'a> {
         let name = kind.export_name(kv_layout);
         let spec = programs.spec(&name).map_err(|e| invalid(e.to_string()))?;
         let layout = ForwardLayout::from_spec(spec)?;
-        let program = programs.program(&name, kind.names()).map_err(|e| invalid(e.to_string()))?;
+        let program = programs.program(&name, &kind.pointer_names(kv_layout)).map_err(|e| invalid(e.to_string()))?;
         Ok(Self { program, layout })
     }
     /// # Safety
@@ -175,8 +210,9 @@ impl<'a> ForwardProducer<'a> {
     /// and stream through queued work and graph use. Negative slots skip writes.
     pub unsafe fn kv(&self, batch: KvBatch, stream: *mut c_void) -> Result<()> {
         let buffers = self.layout.kv(batch)?;
+        let pointers = buffers.iter().map(|b| b.ptr).collect::<Vec<_>>();
         // SAFETY: host extents/devices/aliases checked; device indices and lifetimes are caller-owned.
-        unsafe { self.program.launch(&buffers.map(|b| b.ptr), &[Scalar::I32(batch.rows as i32)], stream) }
+        unsafe { self.program.launch(&pointers, &[Scalar::I32(batch.rows as i32)], stream) }
             .map_err(|e| invalid(e.to_string()))
     }
 }
@@ -253,6 +289,58 @@ mod tests {
                 wrong = export.clone();
                 wrong.name.push_str("_extra");
                 assert!(ForwardLayout::from_spec(&wrong).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bms_writers_append_staging_operands_and_check_header_pages() {
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout::*};
+        for kind in [Kind::KvPack, Kind::KvPackHeads] {
+            let heads = kind.kv_heads().unwrap() as usize;
+            for record in [I4m, I8I4m, I4mr, I8I4mr] {
+                let layout = KvLayout::Bms(record);
+                let [k, v] = BmsPageLayout::gqa_planes(record, heads, 128, 64);
+                let channels = record.channels(heads, 128, 128);
+                let mut export = spec(kind);
+                export.name = kind.export_name(layout);
+                export.pointers = kind.pointer_names(layout).iter().map(|&p| p.into()).collect();
+                for (key, value) in [("record_bytes", k.record), ("value_record_bytes", v.record),
+                    ("key_header_bytes", k.header), ("value_header_bytes", v.header),
+                    ("kv_bms_page_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize), ("staging_row_bytes", channels * 2)] {
+                    export.geometry[key] = value.into();
+                }
+                export.geometry["kv_format"] = record.label().into();
+                for field in ["scale_offset", "scale_stride"] { export.geometry.as_object_mut().unwrap().remove(field); }
+                assert_eq!(kind.pointer_names(layout)[5..], super::super::BMS_WRITER_POINTERS);
+                let shapes = [format!("[rows,{heads},128]"), format!("[rows,{heads},128]"),
+                    "[rows] (physical slots; negative skips writes)".into(),
+                    format!("[pages,{}] BMS pages", k.stride()), format!("[pages,{}] BMS pages", v.stride()),
+                    format!("[slots,64,{channels}] (layer open pages)"), "[rows] (staging slot; -1 skips staging)".into(),
+                    format!("[rows,{channels}]")];
+                let dtypes = ["bfloat16", "bfloat16", "int64", "uint8", "uint8", "bfloat16", "int32", "bfloat16"];
+                let roles = ["in", "in", "in", "out", "out", "out", "in", "out"];
+                let entry = serde_json::json!({"op": kind.op(), "scalars": [{"name":"rows","type":"int32"}],
+                    "pointers": (0..8).map(|i| serde_json::json!({"name": kind.pointer_names(layout)[i],
+                        "dtype": dtypes[i], "shape": shapes[i], "role": roles[i]})).collect::<Vec<_>>()});
+                let got = validate_entry(&export, &entry).unwrap();
+                assert_eq!(got.kv_layout, layout);
+                let mut wrong = export.clone(); wrong.geometry["staging_row_bytes"] = (channels * 4).into();
+                assert!(ForwardLayout::from_spec(&wrong).is_err());
+                let mut wrong = export.clone(); wrong.pointers.truncate(5);
+                assert!(ForwardLayout::from_spec(&wrong).is_err(), "a BMS writer without staging operands");
+                let batch = KvBatch { rows: 7, pool_pages: 11, key: buffer(0), value: buffer(1), slots: buffer(2),
+                    key_cache: Buffer { bytes: 11 * k.stride(), ..buffer(3) }, value_cache: Buffer { bytes: 11 * v.stride(), ..buffer(4) },
+                    bms: Some(BmsWriterBatch { staging: buffer(5), staging_slots: buffer(6), rows: buffer(7) }) };
+                assert_eq!(got.kv(batch).unwrap().len(), 8);
+                assert!(got.kv(KvBatch { bms: None, ..batch }).is_err());
+                let short = BmsWriterBatch { rows: Buffer { bytes: 7 * channels * 2 - 1, ..buffer(7) }, ..batch.bms.unwrap() };
+                assert!(got.kv(KvBatch { bms: Some(short), ..batch }).is_err());
+                let pages = KvBatch { key_cache: Buffer { bytes: 11 * 64 * k.record, ..buffer(3) }, ..batch };
+                assert_eq!(got.kv(pages).is_ok(), k.header == 0, "BMS pools carry each page's headers");
+                // A K1 writer never takes staging operands.
+                let k1 = ForwardLayout::from_spec(&spec(kind)).unwrap();
+                assert!(k1.kv(KvBatch { key_cache: buffer(3), value_cache: buffer(4), ..batch }).is_err());
             }
         }
     }
@@ -341,7 +429,7 @@ mod tests {
                 key: Buffer { bytes: rows * 512, ..buffer(0) }, value: Buffer { bytes: rows * 512, ..buffer(1) },
                 slots: Buffer { bytes: rows * 8, ..buffer(2) },
                 key_cache: Buffer { bytes: 11 * 17408, ..buffer(6) },
-                value_cache: Buffer { bytes: 11 * 17408, ..buffer(7) } };
+                value_cache: Buffer { bytes: 11 * 17408, ..buffer(7) }, bms: None };
             assert!(layout.kv(b).is_ok());
             assert!(ForwardLayout::from_spec(&spec_for_whole_kv()).unwrap().kv(b).is_err());
             for i in 0..5 {
@@ -369,7 +457,7 @@ mod tests {
         let kv = ForwardLayout::from_spec(&spec(Kind::KvPack)).unwrap();
         let mut k = KvBatch { rows: 7, pool_pages: 11, key: buffer(0), value: buffer(1),
             slots: buffer(2),
-            key_cache: buffer(6), value_cache: buffer(7) };
+            key_cache: buffer(6), value_cache: buffer(7), bms: None };
         assert!(kv.kv(k).is_ok());
         k.slots.device_id = 1; assert!(kv.kv(k).is_err());
         k.slots.device_id = 0; k.value_cache = k.key_cache; assert!(kv.kv(k).is_err());
