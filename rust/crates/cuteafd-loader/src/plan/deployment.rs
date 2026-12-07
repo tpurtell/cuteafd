@@ -200,9 +200,9 @@ impl<'a> DeploymentSpec<'a> {
         let draft_experts = report.solver_placement.as_ref().and_then(|placement| placement.draft_experts.as_ref());
         if let Some(placement) = report.solver_placement.as_ref() {
             if let Some(draft) = draft_experts {
-                if let Some(exec) = crate::placement::families::executor(family) {
-                    exec.check_draft_experts(placement)?;
-                }
+                let exec = crate::placement::families::executor(family)
+                    .with_context(|| format!("{family}: draft experts placed but no executor modes are registered"))?;
+                exec.check_draft_experts(placement)?;
                 if matches!(draft.experts, crate::placement::ExpertHome::RtxWhole { .. } | crate::placement::ExpertHome::RtxTp2) {
                     ensure!(
                         spark_roles.iter().all(|role| role.drafter.is_none()),

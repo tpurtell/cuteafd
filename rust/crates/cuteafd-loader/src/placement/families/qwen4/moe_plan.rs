@@ -160,7 +160,6 @@ impl Shape {
     }
 }
 
-/// The solved layer owners and onboarded prefix one admitted plan executes.
 /// One admitted coordinator routed-expert set (target prefix or Whole rank-0 MTP)
 /// extracted directly from the solved `ResolvedPlan` owner ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +186,7 @@ pub struct AdmittedMoeExperts {
     pub mtp: Option<AdmittedExpertSet>,
 }
 
+/// The solved layer owners and onboarded prefix one admitted plan executes.
 struct MoeLoadGeometry {
     placement: Placement,
     owners: Vec<usize>,

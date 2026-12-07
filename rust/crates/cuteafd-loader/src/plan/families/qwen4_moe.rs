@@ -295,10 +295,10 @@ fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
                 "attn_hyper_connection.input_mix_weight_up"
                 | "mlp_hyper_connection.input_mix_weight_up" => vec![hc, cfg.hc_lowrank],
                 "self_attn.q_norm" | "self_attn.k_norm" => vec![cfg.head_dim],
-                "self_attn.indexer.q_layernorm" | "self_attn.indexer.k_layernorm" => vec![128],
+                "self_attn.indexer.q_layernorm" | "self_attn.indexer.k_layernorm" => vec![cfg.index_head_dim],
                 "self_attn.q_proj" => vec![cfg.heads * cfg.head_dim * 2, cfg.hidden],
                 "self_attn.k_proj" | "self_attn.v_proj" => vec![cfg.kv_heads * cfg.head_dim, cfg.hidden],
-                "self_attn.indexer.index_qk_proj" => vec![(cfg.index_heads + 1) * 128, cfg.hidden],
+                "self_attn.indexer.index_qk_proj" => vec![(cfg.index_heads + 1) * cfg.index_head_dim, cfg.hidden],
                 "self_attn.o_proj" => vec![cfg.hidden, cfg.heads * cfg.head_dim],
                 "mlp.gate" => vec![cfg.experts, cfg.hidden],
                 "mlp.shared_expert.gate_proj" | "mlp.shared_expert.up_proj" => {
