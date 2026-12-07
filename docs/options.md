@@ -1640,10 +1640,13 @@ block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean h
 per 16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for
 `i8:i4m`; symmetric INT4 codes with one FP16 scale per head, +0.25 b/v of codes),
 so a 64-token page is `64 R + 4 H` bytes: MLA `i4m` 433 B/token (`i4m:i8` 369,
-NoPE 305), GQA 8×128 `i4m` 1170 B/token and `i8:i4m` 1665. They
+NoPE 305), GQA 8×128 `i4m` 1170 B/token and `i8:i4m` 1665. `GQA_KV_CACHE=i4mr`/`i8:i4mr`
+are the same pages for keys and values rotated by the 128-point RHT first (means taken in
+the rotated domain): the bytes per token are unchanged, the prefix identity is their own
+(`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
 parse, and no family serves them yet: every family refuses them until its BMS
 rollout, and the defaults are unchanged. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
-`i4m` as an unknown value. A BMS launch verifies at most `63 - p mod 64` drafts at
+`i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity
 is its own (`i4m:bf16`, `gqa_rows-i4m-v1`), so BMS and K1 snapshots never cross-restore.

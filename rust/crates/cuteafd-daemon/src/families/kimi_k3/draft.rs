@@ -27,7 +27,7 @@ fn mla_record(precision: KvPrecision) -> Result<MlaKvLayout> {
         KvPrecision::Bf16 => MlaKvLayout::Bf16,
         KvPrecision::Fp8 => MlaKvLayout::Fp8,
         KvPrecision::I8 => MlaKvLayout::I8,
-        KvPrecision::I4 | KvPrecision::I4m =>
+        KvPrecision::I4 | KvPrecision::I4m | KvPrecision::I4mr =>
             bail!("Kimi MLA drafter rings are windowed (bf16, fp8, i8): DRAFT_KV_CACHE={precision} has no record"),
     })
 }
@@ -62,7 +62,7 @@ impl Options {
         match self.draft_kv_cache {
             KvPrecision::Bf16 => Ok(GqaPlaneKvLayout::Bf16),
             KvPrecision::Fp8 => Ok(GqaPlaneKvLayout::Fp8),
-            KvPrecision::I8 | KvPrecision::I4 | KvPrecision::I4m => unreachable!("integer draft rejected by resolve_active_mla_draft_kv"),
+            KvPrecision::I8 | KvPrecision::I4 | KvPrecision::I4m | KvPrecision::I4mr => unreachable!("integer draft rejected by resolve_active_mla_draft_kv"),
         }
     }
 

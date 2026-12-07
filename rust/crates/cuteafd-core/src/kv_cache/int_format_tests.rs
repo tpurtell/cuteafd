@@ -654,10 +654,20 @@ fn bms_pages_are_whole_seal_blocks() { let _ = BmsPageLayout::new(48, 1_104, 1_1
 
 #[test]
 fn bms_gqa_names_and_channels() {
-    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::label), ["i8:i4m", "i4m"]);
-    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_tag), ["i8_i4m", "i4m"]);
-    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_suffix), ["_kv_i8_i4m", "_kv_i4m"]);
-    assert_eq!(GqaBmsKvLayout::ALL.map(|l| l.channels(8, 128, 128)), [1_024, 2_048]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::label), ["i8:i4m", "i4m", "i8:i4mr", "i4mr"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_tag), ["i8_i4m", "i4m", "i8_i4mr", "i4mr"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_suffix), ["_kv_i8_i4m", "_kv_i4m", "_kv_i8_i4mr", "_kv_i4mr"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(|l| l.channels(8, 128, 128)), [1_024, 2_048, 1_024, 2_048]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::rotated), [false, false, true, true]);
+    // The rotation changes no byte: the `r` variants have their plain twin's records, headers and pages.
+    for (plain, rotated) in [(GqaBmsKvLayout::I4m, GqaBmsKvLayout::I4mr), (GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr)] {
+        assert_eq!((plain.token_rows(), plain.token_planes(), plain.header(8, 128, 128)),
+            (rotated.token_rows(), rotated.token_planes(), rotated.header(8, 128, 128)));
+        for (heads, dim) in [(1, 64), (8, 128), (4, 256)] {
+            assert_eq!(BmsPageLayout::gqa_rows(plain, heads, dim, dim, 64), BmsPageLayout::gqa_rows(rotated, heads, dim, dim, 64));
+            assert_eq!(BmsPageLayout::gqa_planes(plain, heads, dim, 64), BmsPageLayout::gqa_planes(rotated, heads, dim, 64));
+        }
+    }
     // MiMo-shaped K 192 / V 128.
     assert_eq!(GqaBmsKvLayout::I4m.channels(4, 192, 128), 1_280);
     assert_eq!(GqaBmsKvLayout::I4m.token_rows(), GqaRowIntKvLayout::I4);

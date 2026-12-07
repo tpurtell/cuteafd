@@ -153,8 +153,8 @@ impl BmsHeaderPlane {
     }
 }
 
-/// A GQA row page's header record: `i4m` stores the K plane then the V plane, `i8:i4m` the V
-/// plane alone.
+/// A GQA row page's header record: `i4m` (`i4mr`) stores the K plane then the V plane,
+/// `i8:i4m` (`i8:i4mr`) the V plane alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GqaBmsHeader {
     pub k: Option<BmsHeaderPlane>,
@@ -164,12 +164,11 @@ pub struct GqaBmsHeader {
 
 impl GqaBmsHeader {
     pub const fn new(layout: GqaBmsKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize) -> Self {
-        let (k, v_offset) = match layout {
-            GqaBmsKvLayout::I4m => {
-                let k = BmsHeaderPlane::at(0, kv_heads, k_dim);
-                (Some(k), k.span.end())
-            }
-            GqaBmsKvLayout::I8I4m => (None, 0),
+        let (k, v_offset) = if layout.key_means() {
+            let k = BmsHeaderPlane::at(0, kv_heads, k_dim);
+            (Some(k), k.span.end())
+        } else {
+            (None, 0)
         };
         let v = BmsHeaderPlane::at(v_offset, kv_heads, v_dim);
         Self { k, v, record_bytes: v.span.end() }

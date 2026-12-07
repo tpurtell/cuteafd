@@ -475,6 +475,14 @@ mod tests {
         assert_eq!(KvRecords::gqa_serving_rows(GqaRowServingLayout::I4, 8, 128).to_string(), "gqa_rows-i4-v1[8x128]");
         assert_eq!(KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8I4m, 2, 128).to_string(),
             "gqa_planes-i8:i4m-v1[2x128]");
+        // RHT-128 rotated pages: the same bytes under their own identity, so they never cross-restore.
+        let rotated = KvRecords::gqa_serving_rows(GqaRowServingLayout::I4mr, 8, 128);
+        assert_eq!(rotated.to_string(), "gqa_rows-i4mr-v1[8x128]");
+        assert_eq!((rotated.record_bytes(), rotated.page_bytes(64)), (rows.record_bytes(), rows.page_bytes(64)));
+        assert_ne!(rotated, rows);
+        let rotated_planes = KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8I4mr, 2, 128);
+        assert_eq!(rotated_planes.to_string(), "gqa_planes-i8:i4mr-v1[2x128]");
+        assert_eq!(rotated_planes.page_bytes(64), KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8I4m, 2, 128).page_bytes(64));
         assert_eq!(KvRecords::mla(MlaKvLayout::I4m).to_string(), "mla-i4m:bf16-v1[512+64]");
         assert_eq!(KvRecords::mla(MlaKvLayout::I4mRopeI8).to_string(), "mla-i4m:i8-v1[512+64]");
         // Token records are K1's; a page adds its four headers.

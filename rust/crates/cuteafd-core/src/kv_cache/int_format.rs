@@ -504,7 +504,7 @@ impl BmsPageLayout {
     pub const fn gqa_planes(layout: GqaBmsKvLayout, kv_heads: usize, head_dim: usize, rows: usize) -> [Self; 2] {
         let token = layout.token_planes();
         let header = BmsHeaderPlane::at(0, kv_heads, head_dim).span.bytes;
-        let k_header = match layout { GqaBmsKvLayout::I4m => header, GqaBmsKvLayout::I8I4m => 0 };
+        let k_header = if layout.key_means() { header } else { 0 };
         [Self::new(rows, token.k_plane(kv_heads, head_dim).record_bytes, k_header),
             Self::new(rows, token.v_plane(kv_heads, head_dim).record_bytes, header)]
     }
@@ -556,48 +556,61 @@ impl BmsPageLayout {
 
 /// The GQA BMS choices (RFC C2/C7): means on every `i4` component. `i4m` keeps K and V as K1
 /// `i4` token records with means on both; `i8:i4m` keeps K1 `i8` keys and `i4` values with
-/// means on the values only. Token records are the unchanged K1 records.
+/// means on the values only. Token records are the unchanged K1 records. The `r` variants
+/// (`i4mr`, `i8:i4mr`, TJ ask #151) store the same bytes in the same pages for components
+/// rotated by the 128-point RHT first (means taken in the rotated domain, RFC Q2): only their
+/// names, prefix identities and programs differ, so rotated and plain pages never mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GqaBmsKvLayout {
     I8I4m,
     I4m,
+    I8I4mr,
+    I4mr,
 }
 
 impl GqaBmsKvLayout {
-    pub const ALL: [Self; 2] = [Self::I8I4m, Self::I4m];
+    pub const ALL: [Self; 4] = [Self::I8I4m, Self::I4m, Self::I8I4mr, Self::I4mr];
+
+    /// Whether the BMS components are RHT-128 rotated (`i4mr`, `i8:i4mr`).
+    pub const fn rotated(self) -> bool { matches!(self, Self::I8I4mr | Self::I4mr) }
+
+    /// Whether the keys carry means too (`i4m`, `i4mr`); the values always do.
+    pub const fn key_means(self) -> bool { matches!(self, Self::I4m | Self::I4mr) }
 
     /// The K1 row records the tokens are stored as.
     pub const fn token_rows(self) -> GqaRowIntKvLayout {
-        match self { Self::I8I4m => GqaRowIntKvLayout::I8I4, Self::I4m => GqaRowIntKvLayout::I4 }
+        if self.key_means() { GqaRowIntKvLayout::I4 } else { GqaRowIntKvLayout::I8I4 }
     }
 
     /// The K1 plane records the tokens are stored as.
     pub const fn token_planes(self) -> GqaPlaneIntKvLayout {
-        match self { Self::I8I4m => GqaPlaneIntKvLayout::I8I4, Self::I4m => GqaPlaneIntKvLayout::I4 }
+        if self.key_means() { GqaPlaneIntKvLayout::I4 } else { GqaPlaneIntKvLayout::I8I4 }
     }
 
-    /// One row page's header record: K then V planes for `i4m`, the V plane for `i8:i4m`.
+    /// One row page's header record: K then V planes for `i4m`/`i4mr`, the V plane for `i8:i4m`/`i8:i4mr`.
     pub const fn header(self, kv_heads: usize, k_dim: usize, v_dim: usize) -> GqaBmsHeader {
         GqaBmsHeader::new(self, kv_heads, k_dim, v_dim)
     }
 
     /// BF16 channels one token of one layer stages while its page is open (`C`).
     pub const fn channels(self, kv_heads: usize, k_dim: usize, v_dim: usize) -> usize {
-        match self { Self::I4m => kv_heads * (k_dim + v_dim), Self::I8I4m => kv_heads * v_dim }
+        if self.key_means() { kv_heads * (k_dim + v_dim) } else { kv_heads * v_dim }
     }
 
     pub const fn label(self) -> &'static str {
-        match self { Self::I8I4m => "i8:i4m", Self::I4m => "i4m" }
+        match self { Self::I8I4m => "i8:i4m", Self::I4m => "i4m", Self::I8I4mr => "i8:i4mr", Self::I4mr => "i4mr" }
     }
 
     /// Symbol-safe tag (the K2 rule: `:` becomes `_`).
     pub const fn program_tag(self) -> &'static str {
-        match self { Self::I8I4m => "i8_i4m", Self::I4m => "i4m" }
+        match self { Self::I8I4m => "i8_i4m", Self::I4m => "i4m", Self::I8I4mr => "i8_i4mr", Self::I4mr => "i4mr" }
     }
 
-    /// Program-name suffix in the GQA integer convention (`_kv_i4m`, `_kv_i8_i4m`).
+    /// Program-name suffix in the GQA integer convention (`_kv_i4m`, `_kv_i8_i4m`, `_kv_i4mr`, `_kv_i8_i4mr`).
     pub const fn program_suffix(self) -> &'static str {
-        match self { Self::I8I4m => "_kv_i8_i4m", Self::I4m => "_kv_i4m" }
+        match self {
+            Self::I8I4m => "_kv_i8_i4m", Self::I4m => "_kv_i4m", Self::I8I4mr => "_kv_i8_i4mr", Self::I4mr => "_kv_i4mr",
+        }
     }
 }
 
