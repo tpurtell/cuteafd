@@ -908,8 +908,13 @@ mod tests {
                     for gpu in 0..2 {
                         let bytes = |p: &cuteafd_loader::placement::Placement| p.items[gpu].iter()
                             .find(|item| item.group == group).unwrap().bytes;
-                        assert_eq!(bytes(&mapped) - bytes(&direct),
-                            rows * cfg.ple_rows() as u64 * (8 + resident.ple_row_bytes));
+                        let expected = if gpu == 0 {
+                            rows * cfg.ple_rows() as u64 * (8 + resident.ple_row_bytes)
+                        } else {
+                            0
+                        };
+                        assert_eq!(bytes(&mapped) - bytes(&direct), expected,
+                            "gpu {gpu} {group} PLE workspace delta");
                     }
                 }
                 assert_eq!(mapped.pool_tokens, 2 << 20);

@@ -1169,11 +1169,12 @@ impl Recipe for QwenDual<'_> {
                 PlanLifetime::RESIDENT, self.maximum_pages));
             components.push(owner(format!("qwen.owner{gpu}.hops"), location, self.hop_bytes[gpu],
                 Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
+            let rank_ple = cfg.ple_layers.iter().any(|&layer| layer < a.layers && self.owners[layer] == gpu);
             let owner_admission = QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,
                 layers: a.layers, mtp: gpu == 0 && a.mtp, kv_format: a.kv_format,
                 manifest: inputs.owner_manifests[gpu].or(a.manifest), prefill_rows: a.prefill_rows,
                 slots: a.slots, mark_bytes: a.mark_bytes,
-                ple: a.ple, future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows };
+                ple: rank_ple.then_some(a.ple).flatten(), future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows };
             let admitted = qwen_admission(&owner_admission)
                 .map_err(|error| Refusal::InvalidFact(format!("Qwen owner admission: {error}")))?;
             let steps = qwen_admission_step_requests(&owner_admission);
@@ -2434,5 +2435,64 @@ mod tests {
         }
         let ids = tails.iter().map(String::as_str).collect::<Vec<_>>();
         assert!(crate::placement::planner::assert_tails_bind(&solved, &ids, location) >= 1_572_864);
+    }
+
+    #[test]
+    fn dual_rank_ple_workspace_gates_scratch_and_staging_on_ple_owner() {
+        let mut config = crate::plan::testing::qwen4_config(4);
+        config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
+        config["text_config"]["ple_embed_dim"] = serde_json::json!(2560);
+        config["text_config"]["ngram_size"] = serde_json::json!(3);
+        config["text_config"]["heads_per_ngram"] = serde_json::json!(8);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        assert_eq!(cfg.ple_layers, vec![1]);
+        assert_eq!(dual_owners(4), vec![0, 0, 1, 1]);
+        let (_dir, arenas) = dual_fixture(&config, false);
+        let extra = vec![Vec::new(); 4];
+        let experts = vec![None; 4];
+        let gib = 1u64 << 30;
+        let ple_scratch = 293_601_280u64;
+        let hc_scratch = 173_047_808u64;
+        let manifest = serde_json::json!({
+            "programs": [
+                {"name": "qwen4_hc_pre", "scratch_bytes_at_capacity": {"scratch": hc_scratch}},
+                {"name": "qwen4_ple_fp8", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
+                {"name": "qwen4_ple_bf16", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
+            ]
+        });
+        let build = |ple: Option<(u64, bool)>| {
+            let inputs = QwenDualInputs {
+                decode_graphs: true, target_pool: None, experts: None,
+                blas_head: crate::placement::planner::serving::BlasHead::Native,
+                resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
+                admission: QwenAdmissionInputs {
+                    prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
+                    kv_format: GqaRowServingLayout::Fp8, manifest: Some(&manifest),
+                    prefill_rows: 4096, slots: 16, mark_bytes: 0, ple,
+                    future_expert_bytes: 0, headroom: 0, decode_rows: 64,
+                },
+                owner_manifests: [Some(&manifest), Some(&manifest)],
+                gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                    baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+                arenas: &arenas, layer_experts: &experts, layer_extra: &extra,
+                fixed: Vec::new(), tp2_workspace: [0; 2], pending_code_bytes: [0; 2],
+                mark_slots: 18, max_context: 131_072, requested_pool: Some(131_072),
+                spark_ranks: 0, onboard: Onboard::Auto,
+                host: QwenHost::ample(&cfg, 2, 4096).unwrap(), encoders: Default::default(),
+            };
+            dual_placement(&inputs).unwrap()
+        };
+        let with_ple = build(Some((160, true)));
+        let without_ple = build(None);
+        for (group, rows) in [("decode step", 64u64), ("prefill step", 4096u64)] {
+            let item = |p: &Placement, gpu: usize| {
+                p.items[gpu].iter().find(|item| item.group == group).unwrap().bytes
+            };
+            // Rank 0 owns layer 1 (PLE): charges PLE scratch delta + ple_rows + local IDs.
+            let expected_r0 = (ple_scratch - hc_scratch) + rows * cfg.ple_rows() as u64 * (8 + 160);
+            assert_eq!(item(&with_ple, 0) - item(&without_ple, 0), expected_r0, "rank 0 {group}");
+            // Rank 1 owns layers 2..4 (no PLE): zero PLE scratch and zero PLE staging.
+            assert_eq!(item(&with_ple, 1), item(&without_ple, 1), "rank 1 {group}");
+        }
     }
 }

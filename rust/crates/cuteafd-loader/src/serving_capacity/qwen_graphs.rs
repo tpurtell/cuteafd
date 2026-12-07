@@ -924,15 +924,23 @@ pub fn qwen_step_scratch(manifest: &serde_json::Value, decode: bool, ple_fp8: bo
 
 pub fn qwen_step_scratch_rows(manifest: &serde_json::Value, decode: bool, decode_rows: usize, ple_fp8: bool,
     kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
+    qwen_step_scratch_for_ple(manifest, decode, decode_rows, Some(ple_fp8), kv_format)
+}
+
+fn qwen_step_scratch_for_ple(manifest: &serde_json::Value, decode: bool, decode_rows: usize, ple_fp8: Option<bool>,
+    kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
     let cap = if !decode { "m4096" } else if decode_rows <= QWEN_DECODE_ROWS { "m64" } else { "m128" };
     let suffix = kv_format.program_suffix();
     let scratch = |name: &str| manifest["programs"].as_array().into_iter().flatten()
         .find(|p| p["name"] == name).and_then(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64()).unwrap_or(0);
-    let names = ["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(), "qwen4_shared".into(),
-        if ple_fp8 { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" }.into(), "qwen4_mtp_feedback".into(),
+    let mut names = vec!["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(), "qwen4_shared".into(),
+        "qwen4_mtp_feedback".into(),
         format!("qwen4_gdn_{cap}"), format!("qwen4_attn_projection_{cap}"), format!("qwen4_gdn_w8_{cap}"),
         format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"), format!("qwen4_sparse_gqa{suffix}_{cap}"),
         format!("qwen4_attn_o_{cap}")];
+    if let Some(fp8) = ple_fp8 {
+        names.push(if fp8 { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" }.into());
+    }
     (names.iter().map(|n| scratch(n)).max().unwrap_or(0), scratch(&format!("qwen4_index_topk_{cap}")))
 }
 
@@ -985,10 +993,10 @@ pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'
     let decode_rows = inputs.decode_capacity();
     let mapped = inputs.ple.map(|p| p.0);
     let ple_fp8 = inputs.ple.is_some_and(|p| p.1);
-    let scratch = |decode: bool, ple_fp8: bool| inputs.manifest
-        .map_or((0, 0), |m| qwen_step_scratch_rows(m, decode, decode_rows, ple_fp8, inputs.kv_format));
+    let scratch = |decode: bool, ple: Option<bool>| inputs.manifest
+        .map_or((0, 0), |m| qwen_step_scratch_for_ple(m, decode, decode_rows, ple, inputs.kv_format));
     let step = |rows: u64, waves: u64, decode: bool, terminal: u64, mapped: Option<u64>, ple_fp8: bool| {
-        let (scratch, topk) = scratch(decode, ple_fp8);
+        let (scratch, topk) = scratch(decode, mapped.map(|_| ple_fp8));
         qwen_step_workspace_requests(inputs.cfg, rows, waves, decode, terminal, mapped, scratch, topk)
     };
     // Page tables follow the pool (`per_token`), so every map here is its 256 B minimum.
@@ -1186,5 +1194,34 @@ mod tests {
                     (scratch * factor, 200 * factor));
             }
         }
+    }
+
+    #[test]
+    fn admission_step_requests_omit_ple_scratch_when_ple_is_absent_or_mtp_only() {
+        use super::{qwen_admission_step_requests, QwenAdmissionInputs};
+        use crate::serving_capacity::PrefillShape;
+        let cfg = crate::families::qwen4::Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48)).unwrap();
+        let manifest = serde_json::json!({
+            "programs": [
+                {"name": "qwen4_hc_pre", "scratch_bytes_at_capacity": {"scratch": 1000}},
+                {"name": "qwen4_ple_fp8", "scratch_bytes_at_capacity": {"scratch": 5000}},
+                {"name": "qwen4_ple_bf16", "scratch_bytes_at_capacity": {"scratch": 4000}},
+            ]
+        });
+        let scratch_of = |ple: Option<(u64, bool)>, group: &str| {
+            qwen_admission_step_requests(&QwenAdmissionInputs {
+                cfg: &cfg, layers: 48, mtp: true, kv_format: GqaRowServingLayout::Fp8,
+                manifest: Some(&manifest), prefill_rows: 4096,
+                prefill_shape: Some(PrefillShape { unit_rows: 2048, waves: 2 }),
+                slots: 8, mark_bytes: 0, ple, future_expert_bytes: 0, headroom: 0, decode_rows: 64,
+            }).into_iter().find(|(name, _)| *name == group).unwrap().1.program_scratch
+        };
+        assert_eq!(scratch_of(Some((160, true)), "decode step"), 5000);
+        assert_eq!(scratch_of(Some((320, false)), "decode step"), 4000);
+        assert_eq!(scratch_of(None, "decode step"), 1000);
+        assert_eq!(scratch_of(None, "prefill step"), 1000);
+        // Standalone MTP prefill step omits PLE scratch even when target rank owns PLE.
+        assert_eq!(scratch_of(Some((160, true)), "prefill MTP step"), 1000);
+        assert_eq!(scratch_of(Some((320, false)), "prefill MTP step"), 1000);
     }
 }

@@ -878,8 +878,78 @@ struct Workspace<'a> {
 /// Facts needed to construct exactly one serving step workspace. There are no
 /// model weights or state banks in this factory; the owner derives these facts
 /// before making the same allocation calls used by the retained serving slots.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkspacePle { fp8: bool, row_bytes: usize }
+
+/// Matches `moe_plan.rs` (`cfg.ple_layers.iter().any(|&layer| owners[layer] == rank)`)
+/// over the engine's loaded layer ownership map.
+fn owner_has_ple(ple_layers: &[usize], state_map: &LayerStateMap, owner: usize) -> bool {
+    ple_layers.iter().any(|&layer| state_map.layers.get(layer).is_some_and(|home| home.owner == owner))
+}
+
+fn workspace_ple_for_owner(
+    ple_layers: &[usize],
+    state_map: &LayerStateMap,
+    owner: usize,
+    engine_ple: Option<WorkspacePle>,
+    mtp_only: bool,
+) -> Option<WorkspacePle> {
+    if mtp_only || !owner_has_ple(ple_layers, state_map, owner) {
+        None
+    } else {
+        engine_ple
+    }
+}
+
+fn validate_rank_ple_access(
+    ple_layers: &[usize],
+    state_map: &LayerStateMap,
+    owner: usize,
+    has_ple_rows: bool,
+    op: &str,
+) -> Result<()> {
+    ensure!(
+        owner_has_ple(ple_layers, state_map, owner),
+        "{op} invoked on rank {owner} which owns no PLE layer"
+    );
+    ensure!(
+        has_ple_rows,
+        "{op} invoked on rank {owner} without PLE gathered-row workspace"
+    );
+    Ok(())
+}
+
+fn workspace_scratch_programs(
+    arch: Qwen4Architecture,
+    decode: bool,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    ple: Option<WorkspacePle>,
+    mtp_only: bool,
+) -> Result<Vec<String>> {
+    let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
+    let namespace = prefix(arch);
+    let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
+        FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+    if mtp_only {
+        ensure!(ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
+    } else if let Some(ple) = ple {
+        if ple.fp8 {
+            names.push(FixedProgram::PleFp8.name(arch).to_owned());
+        } else {
+            ensure!(arch == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
+            names.push("qwen4_ple_bf16".to_owned());
+        }
+    }
+    for stem in ["gdn", "attn_projection", "attn_o"] {
+        names.push(format!("{namespace}{stem}_{cap}"));
+        if arch == Qwen4Architecture::FlashNext {
+            names.push(format!("{namespace}{stem}_w8_{cap}"));
+        }
+    }
+    names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
+    Ok(names)
+}
 
 struct WorkspaceFactory<'a, 'b> {
     library: &'a NativeLibrary,
@@ -891,6 +961,8 @@ struct WorkspaceFactory<'a, 'b> {
     decode_rows: usize,
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
+    /// Stage raw `ple_ids` only when the engine has no mapped PLE table.
+    stage_ple_ids: bool,
     mtp_only: bool,
     unit_prefill: bool,
     has_sparks: bool,
@@ -920,24 +992,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
-        let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
-            FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-        if self.mtp_only {
-            ensure!(self.ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
-        } else if self.ple.is_some_and(|ple| ple.fp8) {
-            names.push(FixedProgram::PleFp8.name(arch).to_owned());
-        } else if arch == Qwen4Architecture::FlashNext {
-            names.push("qwen4_ple_bf16".to_owned());
-        } else {
-            ensure!(self.ple.is_none(), "Qwen4 MoE requires the checkpoint FP8 PLE table");
-        }
-        for stem in ["gdn", "attn_projection", "attn_o"] {
-            names.push(format!("{namespace}{stem}_{cap}"));
-            if arch == Qwen4Architecture::FlashNext {
-                names.push(format!("{namespace}{stem}_w8_{cap}"));
-            }
-        }
-        names.push(format!("{namespace}sparse_gqa{}_{cap}", self.kv_format.program_suffix()));
+        let names = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
         let mut scratch = 0;
         for name in names {
             // Flash Next also probes optional FP8 exports across its supported weight modes.
@@ -957,7 +1012,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         } else {
             super::admission::HostWorkspaceBytes::new(&self.cfg, t, decode, self.pages, self.pool_pages,
                 units, self.has_sparks, self.mtp,
-                self.ple.is_none(), logit_rows, self.single_owner)?
+                self.stage_ple_ids, logit_rows, self.single_owner)?
         };
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
@@ -1410,9 +1465,11 @@ impl<'a> Qwen4Engine<'a> {
             ensure!(mtp.layer.device()? == home.id, "Qwen MTP must stay on owner zero");
         }
         let ple_owner = cfg.ple_layers.first().filter(|&&index| index < owners.len()).map(|&index| owners[index]);
-        if let (Some(table), Some(owner)) = (&ple, ple_owner) {
-            ensure!(table.device == ranks[owner].0.id,
-                "Qwen PLE table must load on its attention owner");
+        if let Some(table) = &ple {
+            for &index in cfg.ple_layers.iter().filter(|&&index| index < owners.len()) {
+                ensure!(table.device == ranks[owners[index]].0.id,
+                    "Qwen PLE table must load on its attention owner");
+            }
         }
         let (ple_state, ple_replay) = if weights.layers.len() > cfg.ple_layers.first().copied().unwrap_or(usize::MAX) {
             let _ple_scope = ranks[ple_owner.context("Qwen PLE state owner")?].0.enter()?;
@@ -2311,18 +2368,25 @@ impl<'a> Qwen4Engine<'a> {
         self.workspace_rows(t, false, 1, t, 0, 0, true)
     }
 
+    fn rank_owns_ple(&self, owner: usize) -> bool {
+        owner_has_ple(&self.cfg.ple_layers, &self.state_map, owner)
+    }
+
     fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize, mtp_only: bool)
         -> Result<Workspace<'a>> {
         self.allow_workspace_creation()?;
+        let owner = self.active_owner.get();
+        let engine_ple = self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes });
         WorkspaceFactory {
             library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
             pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
             decode_rows: self.decode_rows, kv_format: self.kv_format,
-            ple: if mtp_only { None } else { self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }) },
+            ple: workspace_ple_for_owner(&self.cfg.ple_layers, &self.state_map, owner, engine_ple, mtp_only),
+            stage_ple_ids: self.ple.is_none(),
             mtp_only,
             unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
             mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
-            bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
+            bf16_lead_head: owner == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
         }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
 
@@ -3781,6 +3845,11 @@ impl<'a> Qwen4Engine<'a> {
     fn ple_consumed(&self, key: &GraphKey) -> Result<()> {
         if self.cfg.ple_layers.contains(&key.segment) {
             if let Some(ple) = &self.ple {
+                ensure!(
+                    self.rank_owns_ple(self.active_owner.get()),
+                    "ple_consumed invoked on rank {} which owns no PLE layer",
+                    self.active_owner.get()
+                );
                 // SAFETY: this segment is the last work queued on the stream.
                 unsafe { ple.mapped().consumed(self.execution_stream())?; }
             }
@@ -3848,9 +3917,12 @@ impl<'a> Qwen4Engine<'a> {
     /// Late landing, outside graph capture: preceding-layer work is already
     /// queued before waiting for this consumer's rows.
     fn finish_ple(&self, w: &Workspace<'_>) -> Result<()> {
-        let (Some(table), Some((rows, _))) = (self.ple.as_ref(), &w.ple_rows) else {
+        let Some(table) = self.ple.as_ref() else {
             return Ok(());
         };
+        validate_rank_ple_access(&self.cfg.ple_layers, &self.state_map, self.active_owner.get(),
+            w.ple_rows.is_some(), "finish_ple")?;
+        let (rows, _) = w.ple_rows.as_ref().context("PLE layer without gathered-row workspace")?;
         let pending = self.ple_pending.borrow_mut().take().context("the step's PLE rows were not gathered")?;
         let dst = w.ple_slot_buffer(rows, self.cfg.ple_rows(), table.row_bytes);
         // SAFETY: the engine owns this stream; each wave slot's PLE slice outlives the step.
@@ -3860,6 +3932,8 @@ impl<'a> Qwen4Engine<'a> {
 
     fn ple(&self, w: &Workspace<'_>, streams: &Dev<'_>, layer: &Qwen4Layer<'_>, rows: Scalar, spec: bool)
         -> Result<()> {
+        validate_rank_ple_access(&self.cfg.ple_layers, &self.state_map, self.active_owner.get(),
+            w.ple_rows.is_some(), "ple")?;
         let table = self.ple.as_ref().context("PLE layer without the n-gram table")?;
         let state = self.ple_state.as_ref().context("PLE conv state")?;
         let replay = self.ple_replay.as_ref().context("PLE replay record")?;
@@ -5015,6 +5089,149 @@ mod prefill_unit_tests {
                 assert!(covered.windows(2).all(|pair| pair[0].end == pair[1].start));
             }
         }
+    }
+
+    #[test]
+    fn tp2_rank_ple_workspace_gates_on_rank_ple_ownership_and_fails_closed() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_loader::serving_capacity::qwen_graphs::qwen_step_workspace_requests;
+        use std::collections::BTreeMap;
+
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        assert_eq!(cfg.layers, 40);
+        // Checkpoint `ple_layer_ids: [2]` maps to 0-based decoder layer 1.
+        assert_eq!(cfg.ple_layers, vec![1]);
+
+        let manifest_rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let scratch_by_name: BTreeMap<String, usize> = manifest_rows.iter().map(|entry| {
+            let name = entry["name"].as_str().unwrap().to_owned();
+            let bytes = entry["scratch"].get("scratch").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            (name, bytes)
+        }).collect();
+        let max_scratch = |names: &[String]| -> usize {
+            names.iter().map(|name| *scratch_by_name.get(name).unwrap_or_else(|| panic!("missing {name}"))).max().unwrap_or(0)
+        };
+
+        // 2x RTX TP2 layout matching Gate B1: layers 0..16 on rank 0, 16..40 on rank 1.
+        let owners_r0_ple: Vec<usize> = (0..cfg.layers).map(|layer| usize::from(layer >= 16)).collect();
+        let state_map = hybrid_state_map(&cfg, &cfg.attention, Some(Qwen4Attention::Full), &owners_r0_ple, 2)?;
+        let row_bytes = cfg.ple_dim / cfg.ple_rows();
+        assert_eq!((cfg.ple_rows(), row_bytes), (16, 128));
+        let engine_ple = Some(WorkspacePle { fp8: true, row_bytes });
+
+        // Exact predicate parity with `moe_plan.rs:2121-2122`:
+        // `let ple = cfg.ple_layers.iter().any(|&layer| owners[layer] == rank);`
+        for rank in 0..2 {
+            let planner_ple = cfg.ple_layers.iter().any(|&layer| owners_r0_ple[layer] == rank);
+            assert_eq!(owner_has_ple(&cfg.ple_layers, &state_map, rank), planner_ple);
+            assert_eq!(
+                workspace_ple_for_owner(&cfg.ple_layers, &state_map, rank, engine_ple, false),
+                if planner_ple { engine_ple } else { None },
+            );
+            // Standalone MTP prefill workspace never attaches PLE on any rank.
+            assert_eq!(
+                workspace_ple_for_owner(&cfg.ple_layers, &state_map, rank, engine_ple, true),
+                None,
+            );
+        }
+
+        let r0_ple = workspace_ple_for_owner(&cfg.ple_layers, &state_map, 0, engine_ple, false);
+        let r1_ple = workspace_ple_for_owner(&cfg.ple_layers, &state_map, 1, engine_ple, false);
+        assert_eq!(r0_ple, engine_ple);
+        assert_eq!(r1_ple, None);
+
+        // Decode workspace: rank 0 includes `qwen4moe_ple_fp8` (234,881,024 B);
+        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
+        for decode_rows in [64usize, 128] {
+            let r0_names = workspace_scratch_programs(
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
+            )?;
+            let r1_names = workspace_scratch_programs(
+                Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false,
+            )?;
+            assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+            assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+            assert_eq!(max_scratch(&r0_names), 234_881_024);
+            assert_eq!(max_scratch(&r1_names), 138_444_800);
+            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 96_436_224);
+
+            // Rank 1 decode workspace omits both `ple_rows` and `local` PLE IDs.
+            let r0_req = qwen_step_workspace_requests(
+                &cfg, decode_rows as u64, 1, true, 0,
+                r0_ple.map(|p| p.row_bytes as u64), max_scratch(&r0_names) as u64, 0,
+            );
+            let r1_req = qwen_step_workspace_requests(
+                &cfg, decode_rows as u64, 1, true, 0,
+                r1_ple.map(|p| p.row_bytes as u64), max_scratch(&r1_names) as u64, 0,
+            );
+            let ple_staging = decode_rows as u64 * cfg.ple_rows() as u64 * (8 + row_bytes as u64);
+            assert_eq!(r0_req.activation.len() - r1_req.activation.len(), 2);
+            assert_eq!(r0_req.bytes() - r1_req.bytes(), 96_436_224 + ple_staging);
+        }
+
+        // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
+        // MTP-only prefill also omits PLE and fails closed if handed `ple: Some(...)`.
+        let prefill_r1_names = workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false,
+        )?;
+        assert!(!prefill_r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+        let mtp_names = workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true,
+        )?;
+        assert!(!mtp_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
+        assert!(workspace_scratch_programs(
+            Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, engine_ple, true,
+        ).is_err());
+
+        let prefill_r0_req = qwen_step_workspace_requests(
+            &cfg, 4096, 1, false, 0, r0_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+        );
+        let prefill_r1_req = qwen_step_workspace_requests(
+            &cfg, 4096, 1, false, 0, r1_ple.map(|p| p.row_bytes as u64), 235_405_312, 0,
+        );
+        assert_eq!(prefill_r0_req.activation.len() - prefill_r1_req.activation.len(), 2);
+        assert_eq!(
+            prefill_r0_req.bytes() - prefill_r1_req.bytes(),
+            4096 * cfg.ple_rows() as u64 * (8 + row_bytes as u64),
+        );
+
+        // Also cover explicit `ple_layers = [2]` (0-based) and inverted ownership where rank 1 owns PLE.
+        assert!(owner_has_ple(&[2], &state_map, 0));
+        assert!(!owner_has_ple(&[2], &state_map, 1));
+        let owners_r1_ple: Vec<usize> = (0..cfg.layers).map(|layer| usize::from(layer >= 1)).collect();
+        let state_map_r1 = hybrid_state_map(&cfg, &cfg.attention, Some(Qwen4Attention::Full), &owners_r1_ple, 2)?;
+        assert_eq!(workspace_ple_for_owner(&cfg.ple_layers, &state_map_r1, 0, engine_ple, false), None);
+        assert_eq!(workspace_ple_for_owner(&cfg.ple_layers, &state_map_r1, 1, engine_ple, false), engine_ple);
+
+        // FlashNext non-PLE rank omits both `qwen4_ple_fp8` and `qwen4_ple_bf16` scratch.
+        let flash_r0_fp8 = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
+            Some(WorkspacePle { fp8: true, row_bytes: 160 }), false,
+        )?;
+        let flash_r0_bf16 = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
+            Some(WorkspacePle { fp8: false, row_bytes: 320 }), false,
+        )?;
+        let flash_r1_none = workspace_scratch_programs(
+            Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false,
+        )?;
+        assert!(flash_r0_fp8.iter().any(|n| n == "qwen4_ple_fp8") && !flash_r0_fp8.iter().any(|n| n == "qwen4_ple_bf16"));
+        assert!(flash_r0_bf16.iter().any(|n| n == "qwen4_ple_bf16") && !flash_r0_bf16.iter().any(|n| n == "qwen4_ple_fp8"));
+        assert!(!flash_r1_none.iter().any(|n| n == "qwen4_ple_fp8" || n == "qwen4_ple_bf16"));
+
+        // Fail-closed runtime PLE guard: non-PLE ranks and workspaces without `ple_rows` are rejected.
+        validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, true, "finish_ple")?;
+        validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, true, "ple")?;
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, false, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, false, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, true, "finish_ple").is_err());
+        assert!(validate_rank_ple_access(&cfg.ple_layers, &state_map, 1, false, "ple").is_err());
+        Ok(())
     }
 
     const LIVE: [&str; 6] = ["streams0", "streams1", "inject", "x", "delta", "shared"];
