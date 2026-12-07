@@ -388,10 +388,11 @@ static void mock_launch(void** args, int) {{
     layout_env = {"Fp8MoeGeometry": SimpleNamespace,
                   "_resolve": lambda route, *args, geometry=None, input_kind=None: route,
                   "_mxfp4_down_a8": lambda *args: False}
+    # The stream helpers come first: fp8_moe.py's defaults read STREAM_TILE_M.
     helper_sources = {
-        "fp8_moe.py": {"_ALIGN", "TILE_M", "_align", "_grouped_rows", "_regions",
-                       "fp8_moe_reply_layout", "nvfp4_a4_fused", "_input_kind"},
         "_fp8_moe_stream.py": {"STREAM_TILE_M", "stream_max_tiles"},
+        "fp8_moe.py": {"_ALIGN", "TILE_M", "A4_LIVE_TILE_ROWS", "_align", "_grouped_rows", "_a4_tile_rows",
+                       "_regions", "fp8_moe_reply_layout", "nvfp4_a4_fused", "_input_kind"},
         "_fp8_moe_kernels.py": {"META_HEAD", "meta_words"},
         "_mxfp4_down_a8_plan.py": {"mxfp8_down_row_bytes"},
     }

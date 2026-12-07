@@ -120,10 +120,12 @@ def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/lfm3.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2
-    # Opt-in: CMake and WIP builds default to glmf only, so default exports are unchanged.
+    # Opt-in: CMake and WIP builds default to the qualified families only, without lfm3, so
+    # default exports are unchanged.
     wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf}' in wip
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4}' in wip
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4" CACHE STRING' in (
+        ROOT / "native/CMakeLists.txt").read_text()
     # The generic CMake branch activates the namespace on the `lfm3` program geometry.
     cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
     assert 'string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")' in cmake
