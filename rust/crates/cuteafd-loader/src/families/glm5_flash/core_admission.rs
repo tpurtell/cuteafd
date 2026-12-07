@@ -124,7 +124,7 @@ impl CoreCharges {
         }
         let mut fused_keys = BTreeSet::new();
         for weight in bodies.iter().flatten().chain(head.iter()) {
-            let book = weight.codebook.marker();
+            let book = weight.codebook.native_name(weight.bits);
             let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
             let is_head = weight.stem == "lm_head";
             let resolved = cuteafd_ffi::dense_trellis::validate_package_geometry_bits(manifest,
@@ -165,7 +165,7 @@ impl CoreCharges {
         for name in native_names.iter().flatten().flatten() { lookup(name)?; programs.insert(name.clone()); }
         let has_fused = |w: &CoreWeightLayout| fused_keys.contains(&(
             w.shape[1], w.shape[0], if w.side == TrellisSide::Input { 2 } else { 1 },
-            w.bits, w.codebook.marker(), w.stem == "lm_head",
+            w.bits, w.codebook.native_name(w.bits), w.stem == "lm_head",
         ));
         let projection = |body: &[CoreWeightLayout], rows| -> Result<Option<ProjectionScratchLayout>> {
             let mut result: Option<ProjectionScratchLayout> = None;

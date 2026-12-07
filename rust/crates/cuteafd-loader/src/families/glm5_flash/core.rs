@@ -1004,31 +1004,92 @@ mod tests {
         assert!(CoreInventory::from_checkpoint(&cfg, &changed).is_err());
     }
 
+    /// The fixture's dense core at `bits`, restamped with `marker` (a FITQ
+    /// core also gains each projection's `fitq_srow`, shaped like `svh`).
+    fn codebook_checkpoint(bits: usize, marker: &str) -> (GlmNextConfig, Checkpoint) {
+        let (cfg, mut checkpoint) = fixture();
+        let mut row_scales = Vec::new();
+        for tensor in &mut checkpoint.tensors {
+            if tensor.meta.name.ends_with(".trellis") {
+                tensor.meta.shape[2] = 16 * bits;
+                tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
+            } else if tensor.meta.name.ends_with(".mcg") && marker != "mcg" {
+                tensor.meta.name = tensor.meta.name.replacen(".mcg", &format!(".{marker}"), 1);
+            } else if marker == "fitq" && tensor.meta.name.ends_with(".svh") {
+                let mut scale = tensor.clone();
+                scale.meta.name = scale.meta.name.replacen(".svh", ".fitq_srow", 1);
+                row_scales.push(scale);
+            }
+        }
+        checkpoint.tensors.extend(row_scales);
+        checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        checkpoint.weight_map = checkpoint.tensors.iter()
+            .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
+        (cfg, checkpoint)
+    }
+
+    /// A package manifest whose dense-trellis policies and programs exist once
+    /// per codebook in `books`, optionally keeping the policies of one.
+    fn codebook_manifest(cfg: &GlmNextConfig, core: &CoreInventory, bits: usize, books: &[&str],
+        keep_book: Option<&str>) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let base = executable_package(cfg, core)?;
+        let mut policies = Vec::new();
+        let mut programs: BTreeMap<String, serde_json::Value> = base["programs"].as_array().unwrap().iter()
+            .filter(|p| !p["name"].as_str().unwrap().starts_with("dense_trellis_k6_"))
+            .map(|p| (p["name"].as_str().unwrap().to_owned(), p.clone())).collect();
+        for policy in base["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap() {
+            let k = policy["input_features"].as_u64().unwrap() as usize;
+            let n = policy["output_features"].as_u64().unwrap() as usize;
+            let side = policy["sharded_side"].as_u64().unwrap() as usize;
+            let is_head = n == cfg.vocab_size;
+            for book in books {
+                let shape = format!("k{k}_n{n}_s{side}_k{bits}_{book}");
+                let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
+                if keep_book.is_none_or(|keep| keep == *book) {
+                    policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
+                        "sharded_side": side, "bits": bits, "codebook": book,
+                        "native_input": routes[0], "native_program": routes[1], "output_program": routes[2]}));
+                }
+                let geometries = [
+                    json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
+                    json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
+                        "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
+                        "split_k_blocks": 8, "splits": k.div_ceil(1024), "ctas_per_sm": 4}),
+                    json!({"features": n, "output_dtype": if is_head { "f32" } else { "bf16" }, "max_rows": 4096}),
+                ];
+                let pointers = [
+                    vec!["input", "suh", "rotated", "input_block_scales"],
+                    vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
+                    vec!["input", "svh", "output"],
+                ];
+                for i in 0..3 {
+                    let name = format!("dense_trellis_k6_{}", routes[i]);
+                    programs.insert(name.clone(), json!({"name": name, "capacity_rows": 4096,
+                        "geometry": geometries[i],
+                        "pointers": pointers[i].iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                        "scalars": vec![json!({"type": "int32"}); if i == 1 { 3 } else { 2 }],
+                        "scratch_bytes_at_capacity": if i == 1 { json!({"partial": 4096 * k.div_ceil(1024) * n * 4}) } else { json!({}) }}));
+                }
+            }
+        }
+        Ok(json!({"capacities": {"max_context": 1_048_576, "decode_rows": 64, "prefill_rows": 4096},
+            "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
+            "programs": programs.values().cloned().collect::<Vec<_>>()}))
+    }
+
+    fn trellis_programs(charges: &super::super::core_admission::CoreCharges) -> Vec<&String> {
+        charges.programs.iter().filter(|n| n.starts_with("dense_trellis_k6_")).collect()
+    }
+
     #[test]
     fn dense_core_codebook_resolves_mul1_and_mcg_to_distinct_programs() -> Result<()> {
         use super::super::core_admission::CoreCharges;
         use crate::formats::exl3_storage::Exl3Codebook;
-        use serde_json::json;
 
         for bits in [6usize, 8] {
-            let make_checkpoint = |marker: &str| {
-                let (cfg, mut checkpoint) = fixture();
-                for tensor in &mut checkpoint.tensors {
-                    if tensor.meta.name.ends_with(".trellis") {
-                        tensor.meta.shape[2] = 16 * bits;
-                        tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
-                    } else if tensor.meta.name.ends_with(".mcg") && marker != "mcg" {
-                        tensor.meta.name = tensor.meta.name.replacen(".mcg", &format!(".{marker}"), 1);
-                    }
-                }
-                checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-                checkpoint.weight_map = checkpoint.tensors.iter()
-                    .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
-                (cfg, checkpoint)
-            };
-
-            let (cfg, mcg_ckpt) = make_checkpoint("mcg");
-            let (_, mul1_ckpt) = make_checkpoint("mul1");
+            let (cfg, mcg_ckpt) = codebook_checkpoint(bits, "mcg");
+            let (_, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let mcg_core = CoreInventory::from_checkpoint(&cfg, &mcg_ckpt)?;
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
 
@@ -1036,57 +1097,10 @@ mod tests {
             assert!(mcg_core.projections.values().all(|p| p.codebook == Exl3Codebook::Mcg && p.bits == bits));
             assert!(mul1_core.projections.values().all(|p| p.codebook == Exl3Codebook::Mul1 && p.bits == bits));
 
-            // Build a dual-codebook manifest containing both MCG and MUL1 dense-trellis policies/programs.
-            let base = executable_package(&cfg, &mcg_core)?;
-            let mut dual_policies = Vec::new();
-            let mut dual_programs: BTreeMap<String, serde_json::Value> = base["programs"].as_array().unwrap().iter()
-                .filter(|p| !p["name"].as_str().unwrap().starts_with("dense_trellis_k6_"))
-                .map(|p| (p["name"].as_str().unwrap().to_owned(), p.clone())).collect();
-            for policy in base["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap() {
-                let k = policy["input_features"].as_u64().unwrap() as usize;
-                let n = policy["output_features"].as_u64().unwrap() as usize;
-                let side = policy["sharded_side"].as_u64().unwrap() as usize;
-                let is_head = n == cfg.vocab_size;
-                for book in ["mcg", "mul1"] {
-                    let shape = format!("k{k}_n{n}_s{side}_k{bits}_{book}");
-                    let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
-                    dual_policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
-                        "sharded_side": side, "bits": bits, "codebook": book,
-                        "native_input": routes[0], "native_program": routes[1], "output_program": routes[2]}));
-                    let geometries = [
-                        json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
-                        json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
-                            "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
-                            "split_k_blocks": 8, "splits": k.div_ceil(1024), "ctas_per_sm": 4}),
-                        json!({"features": n, "output_dtype": if is_head { "f32" } else { "bf16" }, "max_rows": 4096}),
-                    ];
-                    let pointers = [
-                        vec!["input", "suh", "rotated", "input_block_scales"],
-                        vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
-                        vec!["input", "svh", "output"],
-                    ];
-                    for i in 0..3 {
-                        let name = format!("dense_trellis_k6_{}", routes[i]);
-                        dual_programs.insert(name.clone(), json!({"name": name, "capacity_rows": 4096,
-                            "geometry": geometries[i],
-                            "pointers": pointers[i].iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
-                            "scalars": vec![json!({"type": "int32"}); if i == 1 { 3 } else { 2 }],
-                            "scratch_bytes_at_capacity": if i == 1 { json!({"partial": 4096 * k.div_ceil(1024) * n * 4}) } else { json!({}) }}));
-                    }
-                }
-            }
-            let manifest_with = |keep_book: Option<&str>| {
-                let policies: Vec<_> = dual_policies.iter()
-                    .filter(|p| keep_book.is_none_or(|b| p["codebook"].as_str() == Some(b)))
-                    .cloned().collect();
-                json!({"capacities": {"max_context": 1_048_576, "decode_rows": 64, "prefill_rows": 4096},
-                    "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
-                    "programs": dual_programs.values().cloned().collect::<Vec<_>>()})
-            };
-
-            let dual_manifest = manifest_with(None);
-            let mcg_only = manifest_with(Some("mcg"));
-            let mul1_only = manifest_with(Some("mul1"));
+            let books = ["mcg", "mul1"];
+            let dual_manifest = codebook_manifest(&cfg, &mcg_core, bits, &books, None)?;
+            let mcg_only = codebook_manifest(&cfg, &mcg_core, bits, &books, Some("mcg"))?;
+            let mul1_only = codebook_manifest(&cfg, &mcg_core, bits, &books, Some("mul1"))?;
 
             for ranks in [1usize, 2] {
                 let mcg_charges = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, ranks, None,
@@ -1094,10 +1108,8 @@ mod tests {
                 let mul1_charges = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
                     4096, 1, 64, None, false, &dual_manifest)?;
 
-                let mcg_trellis: Vec<_> = mcg_charges.programs.iter()
-                    .filter(|n| n.starts_with("dense_trellis_k6_")).collect();
-                let mul1_trellis: Vec<_> = mul1_charges.programs.iter()
-                    .filter(|n| n.starts_with("dense_trellis_k6_")).collect();
+                let mcg_trellis = trellis_programs(&mcg_charges);
+                let mul1_trellis = trellis_programs(&mul1_charges);
 
                 assert!(!mcg_trellis.is_empty() && !mul1_trellis.is_empty());
                 assert!(mcg_trellis.iter().all(|n| n.ends_with(&format!("_k{bits}_mcg"))),
@@ -1114,6 +1126,75 @@ mod tests {
                     "MCG dense core must refuse a MUL1-only manifest");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_core_fitq_resolves_fitq_programs_and_leaves_mul1_admission_unchanged() -> Result<()> {
+        use super::super::core_admission::CoreCharges;
+        use crate::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook, trellis_core::CoreWeightLayout};
+
+        for (bits, code) in [(6usize, "fitq_t6"), (8, "fitq_plain8")] {
+            let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
+            let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
+            let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
+            let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
+            assert_eq!(fitq_core.projections.len(), mul1_core.projections.len());
+            assert!(fitq_core.projections.values().all(|p| p.codebook == Exl3Codebook::Fitq && p.bits == bits
+                && p.codebook.native_name(p.bits) == code));
+
+            // Each FITQ shard owns its tiles plus the F16 row scales of its outputs; MUL1 bytes do not move.
+            for (stem, fitq) in &fitq_core.projections {
+                let mul1 = &mul1_core.projections[stem];
+                for ranks in [1usize, 2] {
+                    let extra = fitq.resident_bytes(ranks)? - mul1.resident_bytes(ranks)?;
+                    let n = fitq.stored_outputs as u64;
+                    assert_eq!(extra, match fitq.split { CoreSplit::Output => 2 * n / ranks as u64, _ => 2 * n }, "{stem}");
+                }
+                assert_eq!(fitq.residency().0 + fitq.residency().1,
+                    mul1.residency().0 + mul1.residency().1 + 2 * fitq.stored_outputs as u64);
+                let layout = CoreWeightLayout::new(fitq, TrellisSide::Output, 0, 1)?;
+                let tiles = layout.shape[0] * layout.shape[1] * bits / 8;
+                assert_eq!(layout.payload_bytes()?, tiles + 2 * layout.shape[0]);
+                assert_eq!(layout.arena_tensors(stem)?[0], (format!("{stem}.trellis"), tiles + 2 * layout.shape[0]));
+                assert_eq!(CoreWeightLayout::new(mul1, TrellisSide::Output, 0, 1)?.payload_bytes()?, tiles);
+            }
+
+            let books = ["mul1", code];
+            let dual_manifest = codebook_manifest(&cfg, &mul1_core, bits, &books, None)?;
+            let mul1_only = codebook_manifest(&cfg, &mul1_core, bits, &books, Some("mul1"))?;
+            for ranks in [1usize, 2] {
+                let fitq_charges = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
+                    4096, 1, 64, None, false, &dual_manifest)?;
+                let fitq_trellis = trellis_programs(&fitq_charges);
+                assert!(!fitq_trellis.is_empty()
+                    && fitq_trellis.iter().all(|n| n.ends_with(&format!("_k{bits}_{code}"))),
+                    "FITQ dense core must resolve only to {code} programs: {fitq_trellis:?}");
+                // The MUL1 core selects the same programs whether or not FITQ programs are installed.
+                let with_fitq = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
+                    4096, 1, 64, None, false, &dual_manifest)?;
+                let without = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
+                    4096, 1, 64, None, false, &mul1_only)?;
+                assert_eq!(with_fitq.programs, without.programs);
+                assert!(trellis_programs(&with_fitq).iter().all(|n| n.ends_with(&format!("_k{bits}_mul1"))));
+                // No FITQ programs: fail closed, never decode FITQ tiles with a MUL1 program.
+                assert!(CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
+                    4096, 1, 64, None, false, &mul1_only).is_err(),
+                    "FITQ dense core must refuse a MUL1-only manifest");
+            }
+        }
+        // A FITQ marker without its row scale, and a second marker, both fail closed.
+        let (cfg, mut missing) = codebook_checkpoint(6, "fitq");
+        missing.tensors.retain(|t| !t.meta.name.ends_with(".fitq_srow"));
+        missing.weight_map.retain(|name, _| !name.ends_with(".fitq_srow"));
+        assert!(format!("{:#}", CoreInventory::from_checkpoint(&cfg, &missing).unwrap_err()).contains("fitq_srow"));
+        let (cfg, mut both) = codebook_checkpoint(6, "fitq");
+        let mut markers = both.tensors.iter().filter(|t| t.meta.name.ends_with(".fitq")).cloned().collect::<Vec<_>>();
+        for marker in &mut markers { marker.meta.name = marker.meta.name.replacen(".fitq", ".mul1", 1); }
+        both.tensors.extend(markers);
+        both.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        both.weight_map = both.tensors.iter().map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
+        assert!(format!("{:#}", CoreInventory::from_checkpoint(&cfg, &both).unwrap_err()).contains("multiple EXL3 codebook markers"));
         Ok(())
     }
 }

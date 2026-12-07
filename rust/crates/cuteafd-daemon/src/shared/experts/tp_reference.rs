@@ -294,6 +294,7 @@ fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader::Exl3Codeboo
                 let h = f16((0x6400u32 + byte_sum) as u16);
                 round_f16(h.mul_add(f16(0x1eee), f16(0xc931)))
             }
+            cuteafd_loader::Exl3Codebook::Fitq => anyhow::bail!("the EXL3 routed-expert oracle has no FITQ decode"),
         };
     }
     Ok(decoded)

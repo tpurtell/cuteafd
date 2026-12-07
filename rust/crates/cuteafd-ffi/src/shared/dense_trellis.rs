@@ -608,9 +608,15 @@ fn thresholds_from_specs(
     Ok(edges)
 }
 
+/// FITQ codes are width-bound: t4 at K4, t6 at K6, plain8 at K8. Their
+/// payload operand is the native tiles followed by the F16 row scales.
+fn fitq_codebook(codebook: &str, bits: usize) -> bool {
+    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6", 6) | ("fitq_plain8", 8))
+}
+
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
     w: DenseTrellisWorkspace) -> Result<()> {
-    if !matches!(codebook, "mcg" | "mul1" | "e4m3" | "f16") {
+    if !(matches!(codebook, "mcg" | "mul1" | "e4m3" | "f16") || fitq_codebook(codebook, g.bits)) {
         return Err(DenseTrellisError::Invalid("codebook"));
     }
     let compiled_rows = specs[1].capacity_rows as usize;
@@ -1343,7 +1349,9 @@ impl DenseTrellisPolicy {
     fn validate(&self) -> Result<()> {
         if self.input==0 || self.input%128!=0 || self.output==0 || self.output%128!=0 || !matches!(self.side,1|2)
             || !matches!(self.bits,4 | 6 | 8)
-            || !matches!(self.codebook.as_str(),"mcg"|"mul1")
+            || !(matches!(self.codebook.as_str(),"mcg"|"mul1") || fitq_codebook(&self.codebook,self.bits))
+            // No fused K8 program decodes FITQ.
+            || (self.codebook.starts_with("fitq") && (self.fused_program.is_some() || self.fused_f32_program.is_some()))
             || [&self.shape,&self.native,&self.native_input,&self.output_program].iter().any(|name|name.is_empty())
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
             || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1) {

@@ -1180,8 +1180,5 @@ mod tests {
 }
 
 pub(crate) fn book(weights: &CoreWeights<'_>) -> &'static str {
-    match weights.codebook {
-        cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-        cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-    }
+    weights.codebook.marker()
 }

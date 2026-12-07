@@ -98,6 +98,8 @@ impl DenseTrellisCheckpoint<'_> {
 
 /// Owned native bytes, read through the checkpoint's ordinary tensor reader.
 /// Codebook markers are validated on the host and never uploaded to the GPU.
+/// A FITQ shard's payload is its tiles followed by the shard's F16 row scales
+/// in output order (the FITQ native trellis programs read them from there).
 #[derive(Debug)]
 pub struct LoadedDenseTrellis {
     pub codebook: super::exl3_storage::Exl3Codebook,
@@ -119,15 +121,33 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
         Ok(tensor.bytes)
     };
     let marker = load(module.codebook.marker())?;
-    ensure!(marker.as_slice() == module.codebook.multiplier().to_le_bytes(),
+    ensure!(marker.as_slice() == module.codebook.marker_value(module.bits).to_le_bytes(),
         "{stem}: unsupported {} marker payload", module.codebook.marker());
     let payload = load("trellis")?;
     let suh = load("suh")?;
     let svh = load("svh")?;
     let checkpoint = DenseTrellisCheckpoint { shape: [module.output_features,module.input_features],
         bits: module.bits, payload: &payload, suh: &suh, svh: &svh };
-    let shard = checkpoint.native_shard(side,rank,ranks)?;
+    let mut shard = checkpoint.native_shard(side,rank,ranks)?;
+    if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
+        let row_scale = load("fitq_srow")?;
+        validate_fitq_row_scale(stem, &row_scale)?;
+        let local_n = shard.shape[0];
+        let n0 = match side { TrellisSide::Output => rank * local_n, TrellisSide::Input => 0 };
+        shard.payload.extend_from_slice(&row_scale[2 * n0..2 * (n0 + local_n)]);
+    }
     Ok(LoadedDenseTrellis { codebook: module.codebook, shard })
+}
+
+/// FITQ row scales are F16, finite and positive (MC-FITQ layout, section 2).
+pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(bytes.len() % 2 == 0, "{stem}.fitq_srow: odd F16 byte extent");
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let half = u16::from_le_bytes([pair[0], pair[1]]);
+        anyhow::ensure!(half & 0x8000 == 0 && half & 0x7c00 != 0x7c00 && half != 0,
+            "{stem}.fitq_srow[{index}]: FITQ row scale {half:#06x} is not finite and positive");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -206,6 +226,72 @@ mod tests {
             assert_eq!(loaded.shard.shape,[128,128]);
             let error=load_native_shard("fixture",&module,TrellisSide::Output,0,1,|n|read(n,true)).unwrap_err();
             assert!(error.to_string().contains("marker payload"));
+        }
+    }
+
+    #[test]
+    fn fitq_shards_append_their_row_scales_and_check_marker_and_scale_payloads() {
+        use super::super::exl3_storage::{Exl3Codebook, Exl3StoredTensor, Exl3Module};
+        use cuteafd_core::{DType, TensorInfo, TensorRole};
+        use std::collections::BTreeMap;
+        let (n, k) = (256usize, 256usize);
+        for bits in [4usize, 6, 8] {
+            let module = Exl3Module { codebook: Exl3Codebook::Fitq, bits, input_features: k, output_features: n,
+                tensors: BTreeMap::from([
+                    ("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, n / 16, 16 * bits] }),
+                    ("suh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![k] }),
+                    ("svh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
+                    ("fitq_srow".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
+                    ("fitq".into(), Exl3StoredTensor { dtype: DType::I32, shape: vec![] })]) };
+            // Distinct finite positive F16 scales (0x3c00 = 1.0 upward), and distinct tile bytes.
+            let scales = (0..n as u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect::<Vec<_>>();
+            let tiles = (0..n * k * bits / 8).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
+            let read = |name: &str, marker: u32, scale: Option<(usize, u16)>| -> anyhow::Result<crate::LoadedTensor> {
+                let suffix = name.strip_prefix("fixture.").unwrap();
+                let meta = &module.tensors[suffix];
+                let bytes = match suffix {
+                    "fitq" => marker.to_le_bytes().to_vec(),
+                    "trellis" => tiles.clone(),
+                    "fitq_srow" => {
+                        let mut bytes = scales.clone();
+                        if let Some((at, value)) = scale { bytes[2 * at..2 * at + 2].copy_from_slice(&value.to_le_bytes()); }
+                        bytes
+                    }
+                    _ => (0..meta.shape[0] as u16).flat_map(u16::to_le_bytes).collect(),
+                };
+                Ok(crate::LoadedTensor { info: TensorInfo { name: name.into(), file: "fixture".into(),
+                    dtype: meta.dtype.clone(), shape: meta.shape.clone(), byte_offset: 0, byte_length: bytes.len() as u64,
+                    role: TensorRole::Other, layer_id: None, expert_id: None, is_quantization_metadata: false },
+                    source_path: Default::default(), bytes, elapsed_micros: 0, sha256: String::new() })
+            };
+            let plain = DenseTrellisCheckpoint { shape: [n, k], bits, payload: &tiles,
+                suh: &vec![0; 2 * k], svh: &vec![0; 2 * n] };
+            for side in [TrellisSide::Output, TrellisSide::Input] {
+                for ranks in [1usize, 2] {
+                    for rank in 0..ranks {
+                        let loaded = load_native_shard("fixture", &module, side, rank, ranks,
+                            |name| read(name, bits as u32, None)).unwrap();
+                        let [local_n, local_k] = loaded.shard.shape;
+                        let tile_bytes = local_n * local_k * bits / 8;
+                        // The tiles are exactly the MCG/MUL1 shard order; the tail is this shard's outputs.
+                        assert_eq!(loaded.shard.payload[..tile_bytes], plain.native_shard(side, rank, ranks).unwrap().payload);
+                        let n0 = if side == TrellisSide::Output { rank * local_n } else { 0 };
+                        assert_eq!(loaded.shard.payload[tile_bytes..], scales[2 * n0..2 * (n0 + local_n)]);
+                        assert_eq!(loaded.codebook, Exl3Codebook::Fitq);
+                    }
+                }
+            }
+            // The marker must hold this module's width; a scale must be finite and positive.
+            for marker in [5, bits as u32 ^ 2, 0x83dc_d12d] {
+                let error = load_native_shard("fixture", &module, TrellisSide::Output, 0, 1,
+                    |name| read(name, marker, None)).unwrap_err();
+                assert!(error.to_string().contains("marker payload"), "{error}");
+            }
+            for bad in [0x0000u16, 0x8000, 0xbc00, 0x7c00, 0x7e00, 0xfc00] {
+                let error = load_native_shard("fixture", &module, TrellisSide::Input, 1, 2,
+                    |name| read(name, bits as u32, Some((n - 1, bad)))).unwrap_err();
+                assert!(error.to_string().contains("fixture.fitq_srow[255]"), "{error}");
+            }
         }
     }
 

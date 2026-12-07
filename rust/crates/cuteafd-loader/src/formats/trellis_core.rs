@@ -26,15 +26,18 @@ impl CoreProjection {
         let [_, k] = self.shape;
         let n = self.stored_outputs;
         let payload = k as u64 * n as u64 * self.bits as u64 / 8;
+        // A FITQ row scale follows each shard's tiles: sliced with the outputs,
+        // repeated on every input shard.
+        let row_scale = |outputs: usize| self.codebook.row_scale_bytes(outputs) as u64;
         Ok(match self.split {
-            CoreSplit::Whole => payload + 2 * (k + n) as u64,
+            CoreSplit::Whole => payload + 2 * (k + n) as u64 + row_scale(n),
             CoreSplit::Output => {
                 ensure!(n % ranks == 0, "{} output cannot split TP{ranks}", self.stem);
-                payload / ranks as u64 + 2 * (k + n / ranks) as u64
+                payload / ranks as u64 + 2 * (k + n / ranks) as u64 + row_scale(n / ranks)
             }
             CoreSplit::Input => {
                 ensure!(k % ranks == 0, "{} input cannot split TP{ranks}", self.stem);
-                payload / ranks as u64 + 2 * (k / ranks + n) as u64
+                payload / ranks as u64 + 2 * (k / ranks + n) as u64 + row_scale(n)
             }
         })
     }
@@ -45,10 +48,11 @@ impl CoreProjection {
         let [_, k] = self.shape;
         let n = self.stored_outputs;
         let payload = k as u64 * n as u64 * self.bits as u64 / 8;
+        let row_scale = self.codebook.row_scale_bytes(n) as u64;
         match self.split {
-            CoreSplit::Output => (payload + 2 * n as u64, 2 * k as u64),
-            CoreSplit::Input => (payload + 2 * k as u64, 2 * n as u64),
-            CoreSplit::Whole => (0, payload + 2 * (k + n) as u64),
+            CoreSplit::Output => (payload + 2 * n as u64 + row_scale, 2 * k as u64),
+            CoreSplit::Input => (payload + 2 * k as u64, 2 * n as u64 + row_scale),
+            CoreSplit::Whole => (0, payload + 2 * (k + n) as u64 + row_scale),
         }
     }
 }
@@ -61,6 +65,15 @@ pub struct CoreWeightLayout {
     pub codebook: crate::formats::exl3_storage::Exl3Codebook,
 }
 impl CoreWeightLayout {
+    /// Bytes of the `trellis` owner: the native tiles, then a FITQ shard's
+    /// F16 row scales for its outputs.
+    pub fn payload_bytes(&self) -> Result<usize> {
+        let [n, k] = self.shape;
+        n.checked_mul(k).and_then(|v| v.checked_mul(self.bits)).map(|v| v / 8)
+            .and_then(|tiles| tiles.checked_add(self.codebook.row_scale_bytes(n)))
+            .context("dense trellis payload extent overflow")
+    }
+
     /// Separate cudaMalloc owners used by the shared recorded loader.
     pub fn allocation_extents(&self) -> [u64; 3] {
         let [n, k] = self.shape;
@@ -69,8 +82,7 @@ impl CoreWeightLayout {
 
     pub fn arena_tensors(&self, prefix: &str) -> Result<Vec<(String, usize)>> {
         let [n, k] = self.shape;
-        let payload = n.checked_mul(k).and_then(|v| v.checked_mul(self.bits))
-            .context("dense trellis arena payload overflow")? / 8;
+        let payload = self.payload_bytes()?;
         let tensors = vec![(format!("{prefix}.trellis"), payload),
             (format!("{prefix}.suh"), k.checked_mul(2).context("trellis suh overflow")?),
             (format!("{prefix}.svh"), n.checked_mul(2).context("trellis svh overflow")?)];
@@ -106,8 +118,9 @@ impl CoreWeightLayout {
         };
         ensure!(matches!(projection.bits,4 | 6 | 8) && n>0 && k>0 && n%128==0 && k%128==0,
             "dense trellis K4/K6/K8 local H128 geometry");
-        let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.bits))
-            .context("dense trellis payload extent overflow")?/8;
+        let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.bits)).map(|v|v/8)
+            .and_then(|tiles|tiles.checked_add(projection.codebook.row_scale_bytes(n)))
+            .context("dense trellis payload extent overflow")?;
         let vectors=n.checked_add(k).and_then(|v|v.checked_mul(2))
             .context("dense trellis vector extent overflow")?;
         let bytes=payload.checked_add(vectors).context("dense trellis resident extent overflow")?;

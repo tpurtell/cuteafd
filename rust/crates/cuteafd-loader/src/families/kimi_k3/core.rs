@@ -476,10 +476,7 @@ pub fn projection_scratch_for_ranks_rows(cfg: &KimiK3Config, core: &CoreInventor
             let (mut n, mut k) = (projection.stored_outputs, projection.shape[1]);
             let side = if world == 1 || projection.split != CoreSplit::Input {1} else {2};
             if world == 2 { if side == 1 { n /= 2; } else { k /= 2; } }
-            let book = match projection.codebook {
-                crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-                crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-            };
+            let book = projection.codebook.marker();
             let matching = policies.iter().filter(|p| p["input_features"] == k && p["output_features"] == n
                 && p["sharded_side"] == side && p["codebook"] == book
                 && p.get("bits").and_then(serde_json::Value::as_u64).unwrap_or(6) == projection.bits as u64).collect::<Vec<_>>();
@@ -528,10 +525,7 @@ pub fn draft_head_scratch(core: &CoreInventory, rows: usize, metadata: &serde_js
     ensure!((1..=64).contains(&rows), "Kimi K6 draft head rows outside 1..=64");
     ensure!(metadata["abi_version"] == 1, "Kimi K6 row-policy ABI");
     let (n, k) = (head.stored_outputs, head.shape[1]);
-    let book = match head.codebook {
-        crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-        crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-    };
+    let book = head.codebook.marker();
     let policies = metadata["row_policies"].as_array().context("Kimi K6 row-policy list")?;
     let matching = policies.iter().filter(|p| p["input_features"] == k && p["output_features"] == n
         && p["sharded_side"] == 1 && p["codebook"] == book
@@ -944,8 +938,7 @@ mod draft_head_tests {
         assert!(pair[0].operands.contains_key("embedding") && pair[0].core_head.is_none());
         let resident = pair[1].core_head.as_ref().context("rank 1 K6 head")?;
         assert_eq!((resident.rank, resident.ranks, resident.side), (0, 1, TrellisSide::Output));
-        let book = match head.codebook { crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-            crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1" };
+        let book = head.codebook.marker();
         // C8 x block 8: the drafter's head rows.
         let demand = draft_head_demand(&core, 64, &head_policy(book))?.context("K6 draft head demand")?;
         let expected = ProjectionScratchLayout::new(7168, 163840, 64)?.bytes()?;

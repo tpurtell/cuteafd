@@ -282,20 +282,18 @@ impl QuantOperand {
     /// Dense native loaders that support multiple codebooks read headers directly.
     pub fn exl3_bits(&self) -> Option<usize> {
         match self.encoding {
-            Encoding::Exl3 { bits } if !self.companions.iter().any(|s|s=="mul1") => Some(bits),
+            Encoding::Exl3 { bits } if !self.companions.iter().any(|s|s=="mul1"||s=="fitq") => Some(bits),
             _ => None,
         }
     }
 
-    /// EXL3 trellis bits and codebook (`mcg` or `mul1`) for routed-expert contracts.
+    /// EXL3 trellis bits and codebook (`mcg`, `mul1` or `fitq`) for routed-expert contracts.
     pub fn exl3_routed(&self) -> Option<(usize, crate::formats::exl3_storage::Exl3Codebook)> {
+        use crate::formats::exl3_storage::Exl3Codebook;
         match self.encoding {
             Encoding::Exl3 { bits } => {
-                let codebook = if self.companions.iter().any(|s| s == "mul1") {
-                    crate::formats::exl3_storage::Exl3Codebook::Mul1
-                } else {
-                    crate::formats::exl3_storage::Exl3Codebook::Mcg
-                };
+                let codebook = self.companions.iter().find_map(|s| Exl3Codebook::from_marker(s))
+                    .unwrap_or(Exl3Codebook::Mcg);
                 Some((bits, codebook))
             }
             _ => None,
@@ -358,6 +356,8 @@ const SUFFIXES: &[&str] = &[
     "svh",
     "mcg",
     "mul1",
+    "fitq_srow",
+    "fitq",
     "su",
     "sv",
 ];
@@ -664,7 +664,8 @@ fn fp4(members: &BTreeMap<String, &CheckpointTensor>, weight: &crate::Safetensor
 }
 
 /// An EXL3 projection: `trellis` I16 `[K/16, N/16, 16 * bits]`, `suh` F16
-/// `[K]`, `svh` F16 `[N]` and one `mcg`/`mul1` I32 `[]` or `[1]` marker.
+/// `[K]`, `svh` F16 `[N]` and one `mcg`/`mul1`/`fitq` I32 `[]` or `[1]` marker
+/// (a `fitq` module also stores `fitq_srow` F16 `[N]`).
 /// The marker remains in companions so routed contracts can require MCG.
 /// 3INST and packed `su`/`sv` stay unsupported, named by tensor.
 fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOperand, Malformed> {
@@ -690,7 +691,9 @@ fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOpe
         scale: None,
         global_scale: None,
         input_scale: None,
-        companions: vec![module.codebook.marker().into(), "suh".into(), "svh".into()],
+        companions: [module.codebook.marker(), "suh", "svh"].into_iter()
+            .chain((module.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq).then_some("fitq_srow"))
+            .map(Into::into).collect(),
         expert_scale: None,
     })
 }

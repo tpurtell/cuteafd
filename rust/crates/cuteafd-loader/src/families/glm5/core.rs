@@ -682,8 +682,7 @@ impl CoreCharges {
 fn policy_programs(weight: &crate::formats::trellis_core::CoreWeightLayout,
     manifest: &serde_json::Value) -> Result<Vec<String>> {
     use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
-    let book = match weight.codebook { crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-        crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1" };
+    let book = weight.codebook.marker();
     let side = if weight.side == crate::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 };
     validate_package_geometry_bits(manifest, weight.shape[1], weight.shape[0], side, weight.bits, book, 4096,
         // The vocabulary head (GLM `lm_head`, Mistral `output`) produces F32 logits.
