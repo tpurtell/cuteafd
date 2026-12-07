@@ -50,7 +50,11 @@ def test_native_manifest_decode_contract_matches_shared_planner_recipe():
                  "capacities": capacities, "family": family, "role": role},
             )
             assert actual == list(decode)
-            assert decode[-1] == (64 if family == "v41" and role not in ("coordinator", "dspark_tp2") else 80)
+            expected = (80 if family != "v41" or role in ("coordinator", "dspark_tp2")
+                        else 128 if role == "spark_tp6" else 64)
+            assert decode[-1] == expected
+    # V4.1 hidden 5120 inherits m80's tile/split recipe at m64 (not measured/tuned).
+    # Follow-up: screen E384/top6 on kakapo/maxq.
     for row in recipe.layouts()["native_slices"]:
         if row["hidden"] == 5120 and 80 in row["capacities"]:
             assert recipe.native_slice_width(5120, row["width"], row["sm"], 64, 192) == recipe.native_slice_width(5120, row["width"], row["sm"], 80, 192)
@@ -75,3 +79,16 @@ def test_nvfp4_wave_capacity_metadata_is_format_specific():
     assert "if nvfp4 { Self::capacities(capacity)? }" not in local
     assert "if nvfp4 { library.nvfp4_expert_exports(3)? }" in rank
     assert "if nvfp4 { device.library.nvfp4_expert_exports(3)? }" in rank
+
+
+def test_decode_recipe_bound_is_the_spark_tp6_decode_cover():
+    """mxfp4_layouts' decode-recipe bound is the Rust V41_SPARK_TP6_DECODE_ROWS literal."""
+    source = (ROOT / "rust/crates/cuteafd-core/src/dspark_verify.rs").read_text()
+    rows = int(re.search(r"pub const V41_SPARK_TP6_DECODE_ROWS: usize = (\d+);", source)[1])
+    spec = importlib.util.spec_from_file_location("decode_recipe_bound", ROOT / "python/tools/lib/mxfp4_layouts.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.DECODE_RECIPE_ROWS == rows == 128
+    assert module.native_export_capacities("v41", "spark_tp6")[1] == (1, 16, 64, rows)
+    assert module.native_slice_width(5120, 384, 121, rows, 192) == module.native_slice_width(5120, 384, 121, 1, 192) == 128
+    assert module.native_fc1_k_splits(5120, 384, 121, rows) == module.native_fc1_k_splits(5120, 384, 121, 1) == 2

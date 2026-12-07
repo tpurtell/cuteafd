@@ -39,6 +39,15 @@ set(CUTEAFD_V41_SPARK_TP_EXPERT_TARGETS)
 set(CUTEAFD_V41_SPARK_TP_EXPERT_INCLUDE_DIRS)
 set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS ${CUTEAFD_V41_TARGET_ROWS})
 set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "${CUTEAFD_V41_TARGET_ROWS_ARG}")
+# TP6 also exports its decode cover V41_SPARK_TP6_DECODE_ROWS (m128) on the decode
+# slice recipe, so every served decode width runs one FP32 reduction order.
+if(NOT CUTEAFD_V41_SPARK_TP6_DECODE_ROWS MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "Spark TP6 experts need CUTEAFD_V41_SPARK_TP6_DECODE_ROWS from the Rust capacity contract")
+endif()
+set(CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS ${CUTEAFD_V41_TARGET_ROWS} ${CUTEAFD_V41_SPARK_TP6_DECODE_ROWS})
+list(SORT CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS COMPARE NATURAL)
+list(REMOVE_DUPLICATES CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS)
+list(JOIN CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS "," CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS_ARG)
 # Derive defaults on every configure; cached maps can retain retired capacities.
 # Explicit CUTEAFD_V41_SPARK_TP{2,3,6,8}_SLICE_WIDTH_OVERRIDE values select a
 # scalar 64/128/192 or full capacity:width map. The exporter validates coverage
@@ -48,15 +57,26 @@ foreach(rows IN LISTS CUTEAFD_V41_TARGET_ROWS)
   list(APPEND default_width_map "${rows}:192")
 endforeach()
 list(JOIN default_width_map "," default_width_map)
+set(default_tp6_width_map)
+foreach(rows IN LISTS CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS)
+  list(APPEND default_tp6_width_map "${rows}:192")
+endforeach()
+list(JOIN default_tp6_width_map "," default_tp6_width_map)
 foreach(world 2 3 6 8)
   set(width_var "CUTEAFD_V41_SPARK_TP${world}_SLICE_WIDTH")
-  set(${width_var} "${default_width_map}")
+  if(world EQUAL 6)
+    set(${width_var} "${default_tp6_width_map}")
+  else()
+    set(${width_var} "${default_width_map}")
+  endif()
   if(DEFINED ${width_var}_OVERRIDE)
     set(${width_var} "${${width_var}_OVERRIDE}")
   endif()
 endforeach()
 
 foreach(tp IN LISTS CUTEAFD_V41_SPARK_TP_SELECTED)
+  set(role_rows ${CUTEAFD_V41_SPARK_TP_EXPERT_ROWS})
+  set(role_rows_arg "${CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG}")
   if(tp STREQUAL "tp2")
     set(role spark_tp2)
     set(width_map "${CUTEAFD_V41_SPARK_TP2_SLICE_WIDTH}")
@@ -74,6 +94,8 @@ foreach(tp IN LISTS CUTEAFD_V41_SPARK_TP_SELECTED)
     set(variant_header v41_spark_tp8_expert_variants.h)
   else()
     set(role spark_tp6)
+    set(role_rows ${CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS})
+    set(role_rows_arg "${CUTEAFD_V41_SPARK_TP6_EXPERT_ROWS_ARG}")
     set(width_map "${CUTEAFD_V41_SPARK_TP6_SLICE_WIDTH}")
     set(wrapper_src families/deepseek_v41/src/v41_spark_tp6_experts.cc)
     set(variant_header v41_spark_tp6_expert_variants.h)
@@ -92,7 +114,7 @@ foreach(tp IN LISTS CUTEAFD_V41_SPARK_TP_SELECTED)
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/v41_${role}_experts")
   set(objects)
   set(headers)
-  foreach(rows IN LISTS CUTEAFD_V41_SPARK_TP_EXPERT_ROWS)
+  foreach(rows IN LISTS role_rows)
     set(stem "${dir}/v41_${role}_m${rows}")
     list(APPEND objects "${stem}.o")
     list(APPEND headers "${stem}.h")
@@ -105,7 +127,7 @@ foreach(tp IN LISTS CUTEAFD_V41_SPARK_TP_SELECTED)
       ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_slices_aot.py"
       --output-dir "${dir}" --role "${role}"
-      --rows "${CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG}"
+      --rows "${role_rows_arg}"
       --width "${width_map}"
       --standard-names
     DEPENDS "${CUTEAFD_V41_CAPACITY_SOURCE}"

@@ -472,6 +472,39 @@ mod reduction_tests {
         assert!(!stage.contains("native_expert_reduction"));
     }
 
+    /// Under `--decode-rows 128` every live Spark TP6 decode width 1..=128 must run one
+    /// slice/FC1-split recipe, or the FP32 reduction order (and so near-tie greedy tokens)
+    /// depends on how many rows share the step. Drives the real worker
+    /// selection: the coordinator's compiled cover, the package's grouped decode, the owned states
+    /// [main, m1, grouped] (`native_reduction_plan`) and `ExpertReductionPlan::execution_index`,
+    /// with each state's recipe from the exporter's shared `mxfp4-layouts.json` table
+    /// (`native_slice_width` over the CMake default width 192, `native_fc1_k_splits`).
+    #[test]
+    fn v41_spark_tp6_decode_rows_to_128_share_one_expert_recipe() {
+        use cuteafd_core::mxfp4_layouts::{native_export_capacities, native_fc1_k_splits, native_slice_width};
+        // Served `--decode-rows 128`; TP6 rank width 2304 / 6.
+        let (decode_rows, hidden, width, sm) = (128u32, 5120usize, 384usize, 121u32);
+        let exports = native_export_capacities("v41", "spark_tp6");
+        let compiled = cuteafd_core::covering_export(
+            &cuteafd_loader::plan::spark_executions::SparkBackend::V41.exports(), decode_rows).unwrap();
+        let grouped = exports.grouped_decode(compiled).unwrap();
+        let mut states = vec![compiled];
+        if compiled > 1 { states.push(1); }
+        if compiled > grouped { states.push(grouped); }
+        let recipe = |capacity| (native_slice_width(hidden, width, sm, capacity, 192),
+            native_fc1_k_splits(hidden, width, sm, capacity));
+        let variants: Vec<_> = states.iter().map(|&capacity| (capacity as usize, recipe(capacity))).collect();
+        let plan = ExpertReductionPlan::new(&variants, *exports.decode.last().unwrap() as usize).unwrap();
+        let canonical = recipe(1);
+        let crossed: Vec<_> = (1..=decode_rows as usize).filter_map(|rows| {
+            let index = plan.execution_index(rows, rows, states.iter().map(|&c| c as usize)).unwrap();
+            (variants[index].1 != canonical).then_some((rows, states[index], variants[index].1))
+        }).collect();
+        assert!(crossed.is_empty(), "states {states:?} (compiled m{compiled}, grouped m{grouped}): canonical \
+            (slice, fc1_k_splits) {canonical:?}; first rows on another recipe {:?}; {} of {decode_rows} widths differ",
+            crossed.first(), crossed.len());
+    }
+
     #[test]
     fn native_owned_state_order_freezes_serial_and_grouped_decode() {
         // Execution owns main, m1, then m80 (not ascending capacities).

@@ -679,8 +679,12 @@ mod tests {
                     assert_eq!(total.scratch, singles.iter().map(|owner| owner.scratch).sum::<u64>());
                     assert_eq!(total.io, singles[0].io);
                     assert_eq!(total.pinned_staging, singles[0].pinned_staging);
-                    let capacities = [Some(compiled), (compiled > 1).then_some(1), (compiled > decode).then_some(decode)];
-                    let expected = artifacts.iter().map(|a| capacities.into_iter().flatten().map(|rows|
+                    // Each artifact owns its package's grouped decode (spark_tp6 covers m128).
+                    let expected = artifacts.iter().map(|a| {
+                        let grouped = cuteafd_core::mxfp4_layouts::native_export_capacities(
+                            geometry.family().unwrap(), &a.name).grouped_decode(compiled).unwrap();
+                        (a, [Some(compiled), (compiled > 1).then_some(1), (compiled > grouped).then_some(grouped)])
+                    }).map(|(a, capacities)| capacities.into_iter().flatten().map(|rows|
                         cuteafd_core::mxfp4_layouts::native_scratch_bytes(geometry.hidden as usize,
                             geometry.experts as usize, geometry.topk as usize, a.logical, a.role, rows, coded).unwrap())
                         .sum::<u64>()).sum::<u64>();

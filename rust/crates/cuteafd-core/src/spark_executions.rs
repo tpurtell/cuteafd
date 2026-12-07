@@ -608,7 +608,12 @@ mod expert_capacity_tests {
                 let value = serde_json::json!({"decode_capacities":recipe.decode,
                     "variants":recipe.capacities.iter().map(|n| serde_json::json!({"capacity_rows":n})).collect::<Vec<_>>()});
                 assert_eq!(ExpertExportCapacities::from_manifest(&value).unwrap(), recipe);
-                let expected = if family == "v41" && !matches!(role, "coordinator" | "dspark_tp2") { crate::V41_VERIFY_ROWS as u32 } else { 80 };
+                let expected = match (family, role) {
+                    ("v41", "spark_tp6") => crate::V41_SPARK_TP6_DECODE_ROWS as u32,
+                    ("v41", "coordinator" | "dspark_tp2") => 80,
+                    ("v41", _) => crate::V41_VERIFY_ROWS as u32,
+                    _ => 80,
+                };
                 assert_eq!(recipe.grouped_decode(4096).unwrap(), expected);
             }
         }

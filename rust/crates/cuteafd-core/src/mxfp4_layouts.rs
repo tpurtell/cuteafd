@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 struct StorageHold { hidden: usize, width: usize, stored: usize }
 #[derive(Deserialize)]
 struct SliceRecipe { hidden: usize, width: usize, sm: u32, capacities: Vec<u32>, slices: Vec<usize>,
-    #[serde(default)] prefill: Vec<u32> }
+    #[serde(default)] fc1_k_splits: Vec<u32>, #[serde(default)] prefill: Vec<u32> }
 #[derive(Deserialize)]
 struct Ownership { intermediate: usize, world: usize, unit: usize }
 #[derive(Deserialize)]
@@ -16,6 +16,10 @@ struct AtomicSlices { hidden: usize, min_capacity: u32 }
 #[derive(Deserialize)]
 struct Layouts { schema: u32, decode_capacities: Vec<u32>, prefill_capacities: Vec<u32>, stream_prefill: Vec<StreamPrefill>, atomic_slices: Vec<AtomicSlices>, storage_holds: Vec<StorageHold>, native_slices: Vec<SliceRecipe>,
     ownership: Vec<Ownership>, generic_storage_holds: Vec<StorageHold> }
+
+/// Largest capacity that must share the decode slice recipe: every installed decode cover,
+/// up to the Spark TP6 cover (`V41_SPARK_TP6_DECODE_ROWS`).
+const DECODE_RECIPE_ROWS: u32 = crate::V41_SPARK_TP6_DECODE_ROWS as u32;
 
 fn validate(data: &Layouts) -> Result<(), &'static str> {
     if data.schema != 1 { return Err("unsupported MXFP4 layout schema"); }
@@ -51,7 +55,7 @@ fn validate(data: &Layouts) -> Result<(), &'static str> {
             return Err("native MXFP4 capacities must pair uniquely with slices");
         }
         let decode: Vec<_> = row.capacities.iter().zip(&row.slices)
-            .filter_map(|(&capacity, &slice)| (capacity <= 80).then_some(slice)).collect();
+            .filter_map(|(&capacity, &slice)| (capacity <= DECODE_RECIPE_ROWS).then_some(slice)).collect();
         if (!row.capacities.is_empty() && decode.is_empty()) || !decode.windows(2).all(|pair| pair[0] == pair[1]) {
             return Err("native MXFP4 decode capacities must share one slice recipe");
         }
@@ -88,6 +92,9 @@ pub fn native_export_capacities(family: &str, role: &str) -> crate::spark_execut
         decode.push(40);
         decode.sort_unstable();
     }
+    if family == "v41" && role == "spark_tp6" {
+        decode.push(crate::V41_SPARK_TP6_DECODE_ROWS as u32);
+    }
     let mut capacities = decode.clone();
     capacities.extend(&layouts().prefill_capacities);
     capacities.sort_unstable();
@@ -113,6 +120,15 @@ pub fn native_slice_width(hidden: usize, width: usize, sm: u32, capacity: u32,
     layouts().native_slices.iter().find(|row| row.hidden == hidden && row.width == width && row.sm == sm)
         .and_then(|row| row.capacities.iter().position(|&rows| rows == capacity).map(|index| row.slices[index]))
         .unwrap_or(matching)
+}
+
+/// The FC1 K-split the native exporter selects (`mxfp4_layouts.py::native_fc1_k_splits`):
+/// listed capacities carry their measured split, every other capacity runs unsplit.
+pub fn native_fc1_k_splits(hidden: usize, width: usize, sm: u32, capacity: u32) -> u32 {
+    layouts().native_slices.iter().find(|row| row.hidden == hidden && row.width == width && row.sm == sm)
+        .and_then(|row| row.capacities.iter().position(|&rows| rows == capacity)
+            .map(|index| row.fc1_k_splits.get(index).copied().unwrap_or(1)))
+        .unwrap_or(1)
 }
 
 /// Measured work per checkpoint expert, with a separate explicit hardware hold.
@@ -184,7 +200,7 @@ pub fn native_scratch_bytes(hidden: usize, experts: usize, topk: usize,
 pub fn native_scratch_bytes_for_sm(hidden: usize, experts: usize, topk: usize,
     width: usize, role: u32, capacity: u32, coded: bool, sm: u32) -> Option<u64> {
     stored_width(hidden, width)?;
-    if experts == 0 || topk == 0 || ![1, 16, crate::V41_VERIFY_ROWS as u32, 80, 256, 1024, 4096].contains(&capacity) { return None; }
+    if experts == 0 || topk == 0 || ![1, 16, crate::V41_VERIFY_ROWS as u32, 80, crate::V41_SPARK_TP6_DECODE_ROWS as u32, 256, 1024, 4096].contains(&capacity) { return None; }
     if native_prefill(hidden, width, sm, capacity, experts, topk) {
         return native_prefill_scratch_bytes(hidden, width, experts, topk, capacity);
     }
@@ -351,6 +367,19 @@ mod tests {
         }
         assert!(!native_prefill(7168, 768, 121, 256, 384, 6));
         assert!(!native_prefill(5120, 288, 120, 256, 384, 6));
+    }
+
+    #[test]
+    fn v41_spark_tp6_decode_ladder_covers_128_rows_on_one_recipe() {
+        // Served `--decode-rows 128` must never leave the decode ladder for a wider-slice,
+        // unsplit export (m256: slice 192, fc1_k_splits 1).
+        let exports = native_export_capacities("v41", "spark_tp6");
+        assert!(exports.decode.last().is_some_and(|&rows| rows >= 128), "decode ladder {:?}", exports.decode);
+        let recipe = |capacity| (native_slice_width(5120, 384, 121, capacity, 192), native_fc1_k_splits(5120, 384, 121, capacity));
+        for &capacity in &exports.decode {
+            assert_eq!(recipe(capacity), recipe(1), "spark_tp6 m{capacity}");
+        }
+        assert_eq!(recipe(1), (128, 2));
     }
 
     #[test]
