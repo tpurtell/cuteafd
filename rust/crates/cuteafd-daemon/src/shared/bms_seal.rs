@@ -47,7 +47,8 @@ pub(crate) trait BmsPageSealer {
 /// The seal of the 64-token page `page` of a request in `slot` placed on `units` of
 /// `page_rows` rows.
 fn locate(slot: i32, units: &[u32], page_rows: usize, page: usize) -> Result<BmsSeal> {
-    anyhow::ensure!(page_rows % KV_BMS_SEAL_ROWS == 0, "BMS pages need whole 64-row seal blocks, not {page_rows}-row pages");
+    anyhow::ensure!(page_rows > 0 && page_rows % KV_BMS_SEAL_ROWS == 0,
+        "BMS pages need whole 64-row seal blocks, not {page_rows}-row pages");
     let position = page * KV_BMS_SEAL_ROWS;
     let unit = *units.get(position / page_rows)
         .with_context(|| format!("BMS seal of page {page} past the request's {} pool pages", units.len()))?;
@@ -170,6 +171,8 @@ mod tests {
             (SealSite::PrefillBefore { layer: 0 }, vec![BmsSeal { slot: 0, unit: 7, row: 0 }, BmsSeal { slot: 0, unit: 7, row: 64 }]),
             (SealSite::PrefillAfter { layer: 0 }, vec![BmsSeal { slot: 0, unit: 9, row: 0 }, BmsSeal { slot: 5, unit: 4, row: 0 }])]);
         assert!(PrefillSealer::default().member(0, &[1], 48, 0..64, 64).is_err());
+        assert!(PrefillSealer::default().member(0, &[1], 0, 0..64, 64).is_err(), "zero-row pages");
+        assert!(commit_seals(0, &[1], 0, 63, 64).is_err(), "zero-row pages");
         assert!(PrefillSealer::default().member(0, &[1], 64, 0..128, 128).is_err(), "page past the request's units");
         assert!(PrefillSealer::default().member(0, &[1, 2], 64, 0..100, 128).is_err(), "unaligned unit");
     }

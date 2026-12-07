@@ -197,6 +197,9 @@ fn marks_grow_by_the_fixed_open_page_segment() {
     assert_eq!(segment.extend(140), Some((144, 144 + (16 << 20))));
     assert_eq!(segment.extend(0), Some((0, 16 << 20)));
     assert_eq!(segment.extend(usize::MAX), None);
+    assert_eq!(segment.checked_bytes(), Some(16 << 20));
+    let huge = BmsMarkSegment { layers: usize::MAX, channels: 2048 };
+    assert_eq!((huge.checked_bytes(), huge.extend(0)), (None, None));
     let host = HostCacheGeometry { unit_rows: 64, page_bytes: 75_072, mark_bytes: 140, draft_bytes: 0, draft_page_bytes: 0 };
     let bms = host.with_bms_marks(segment).unwrap();
     assert_eq!(bms, HostCacheGeometry { mark_bytes: 144 + (16 << 20), ..host });

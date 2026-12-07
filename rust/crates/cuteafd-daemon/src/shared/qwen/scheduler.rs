@@ -1584,14 +1584,18 @@ struct Accept<'e, 'v, 'a, B: Backend<'a>> {
 
 impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     /// Accept, then seal in one launch every BMS page the host commit completed, before the
-    /// next step, any prefix capture or fork and host offload (RFC #402 C4).
+    /// next step, any prefix capture or fork and host offload (RFC #402 C4). Only kept rows
+    /// count: a member with nothing kept (poisoned, cancelled, finished without a turn) seals
+    /// nothing, and rejected verify rows never complete a page.
     fn begin(&mut self) -> Result<()> {
         self.engine.accept(&mut self.verified, self.spec)?;
         let Some(sealer) = self.engine.bms_sealer() else { return Ok(()) };
         let mut seals = Vec::new();
         for verified in &self.verified {
+            let Some((kept, _)) = verified.kept else { continue };
             let placement = &*verified.placement;
-            seals.extend(commit_seals(placement.slot(), placement.units(), self.page_rows, verified.start, placement.len())?);
+            seals.extend(commit_seals(placement.slot(), placement.units(), self.page_rows, verified.start,
+                verified.start + kept)?);
         }
         seal_commits(sealer, &seals)
     }
@@ -2783,6 +2787,30 @@ mod probed_decode_tests {
             generated.push(active[0].history.clone());
         }
         assert_eq!(generated[0], generated[1], "the clamp changes rounds, never tokens");
+        Ok(())
+    }
+
+    /// The lane commit seals on the kept length only: verify rows written past a page end and
+    /// then rejected seal nothing, and a member with nothing kept seals nothing.
+    #[test]
+    fn bms_commit_seals_only_kept_rows() -> Result<()> {
+        use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: Some(RecordingSealer::default()), rounds: RefCell::default() };
+        let rows = [1u32; 8];
+        // (start, length the placement was left at, kept): a verify of 60..68 rejected after
+        // three rows; a poisoned member at 62..70; a member at 63 whose one kept row fills page 0.
+        let mut members = [(60, 68, Some((3, 1))), (62, 70, None), (63, 64, Some((1, 1)))]
+            .map(|(start, len, kept)| (Placed { len, slot: start as i32, pages: vec![20 + start as u32, 90] }, Draft, start, kept));
+        let verified = members.iter_mut().map(|(placement, seq, start, kept)| Verified { placement, seq, start: *start,
+            history: (), rows: &rows, first_row: 0, kept: *kept, finished: kept.is_none(), neural: true }).collect();
+        let mut accept = Accept { engine: &engine, verified, spec: true, page_rows: 64 };
+        accept.begin()?;
+        assert_eq!(engine.sealer.as_ref().unwrap().launches.take(),
+            [(SealSite::Commit, vec![BmsSeal { slot: 63, unit: 83, row: 0 }])]);
         Ok(())
     }
 }

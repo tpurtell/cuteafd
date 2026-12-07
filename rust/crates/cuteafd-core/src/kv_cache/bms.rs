@@ -159,11 +159,16 @@ impl BmsMarkSegment {
     /// `64 x channels x 2 x layers` B.
     pub const fn bytes(self) -> usize { KV_BMS_SEAL_ROWS * self.row_bytes() * self.layers }
 
+    /// [`Self::bytes`], `None` on overflow (a segment built without [`BmsStaging::new`]).
+    pub fn checked_bytes(self) -> Option<usize> {
+        KV_BMS_SEAL_ROWS.checked_mul(self.channels)?.checked_mul(STAGED_BYTES)?.checked_mul(self.layers)
+    }
+
     /// A mark of `base` family bytes with this segment after it (16 B aligned): the segment's
     /// offset and the mark's bytes.
     pub fn extend(self, base: usize) -> Option<(usize, usize)> {
         let offset = base.div_ceil(KV_INT_RECORD_ALIGN).checked_mul(KV_INT_RECORD_ALIGN)?;
-        Some((offset, offset.checked_add(self.bytes())?))
+        Some((offset, offset.checked_add(self.checked_bytes()?)?))
     }
 
     /// Byte ranges of the segment a mark at `len` zero-fills: rows past the open page's
