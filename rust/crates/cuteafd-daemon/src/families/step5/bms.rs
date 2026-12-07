@@ -15,11 +15,11 @@
 //!   shared scheduler seals after the host commit through [`crate::shared::bms_seal`];
 //! - prefix: the write frontier is the last sealed page boundary, and a mark carries the
 //!   open-page segment ([`cuteafd_core::BmsMarkSegment`]).
-use crate::shared::bms_kernels::{bind_seal, require_exported, seal_name, BmsKernelsNotExported, ProgramSealer,
-    RankSealer, SealGeometry, SealPlane};
+use crate::shared::bms_kernels::{bind_seal, require_exported, seal_name, ProgramSealer, RankSealer, SealGeometry,
+    SealPlane};
 use crate::shared::bms_seal::PrefillSealer;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_stages, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{prefill_stages, BmsKernelsNotExported, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_loader::serving_capacity::step5::{Step5BmsRank, Step5CacheLayout, Step5KvFormats, HEAD_DIM};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::ops::Range;
