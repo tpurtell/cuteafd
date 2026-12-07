@@ -13,7 +13,7 @@
 //! captured, so decode graphs and their census are unchanged, and only on steps that complete a
 //! page. A family without BMS pages has no sealer and nothing here runs.
 use anyhow::{Context, Result};
-use cuteafd_core::{committed_seals, prefill_seal_rows, prefill_seals, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, KV_BMS_SEAL_ROWS};
 use std::ops::Range;
 
 /// One 64-token page of one request to seal: the pool page holding it, its first row in that
@@ -72,6 +72,20 @@ pub(crate) fn commit_seals(slot: i32, units: &[u32], page_rows: usize, before: u
 pub(crate) fn seal_commits(sealer: &dyn BmsPageSealer, seals: &[BmsSeal]) -> Result<()> {
     if seals.is_empty() { return Ok(()); }
     sealer.seal(SealSite::Commit, seals)
+}
+
+/// The pieces an eager append over the rows `rows` runs as (teacher-forced decode scoring, a
+/// decode-shaped cold replay). A request stages one open page, so with BMS pages each piece
+/// ends in the page its first row opens, as the verify clamp ends a verify window, and commits
+/// and seals before the next piece stages; without them the append is one piece.
+pub(crate) fn append_pieces(rows: Range<usize>, bms: bool) -> impl Iterator<Item = Range<usize>> {
+    let mut at = rows.start;
+    std::iter::from_fn(move || (at < rows.end).then(|| {
+        let end = if bms { rows.end.min(at + max_verify_drafts(at) + 1) } else { rows.end };
+        let piece = at..end;
+        at = end;
+        piece
+    }))
 }
 
 /// One prefill launch's seals: each member's unit of its call, merged for one launch per
@@ -207,6 +221,50 @@ mod tests {
         assert!(PrefillSealer::default().member(0, &[1, 2], 64, 0..100, 128, 0).is_err(), "unaligned unit");
         assert!(PrefillSealer::default().member(0, &[1, 2, 3, 4, 5], 64, 100..300, 300, 0).is_err(), "straddling unit");
         assert!(PrefillSealer::default().is_empty());
+    }
+
+    /// Stage each piece into the one open-page slot, then commit and seal it: a row may only
+    /// land in a slot row whose page is sealed or still its own.
+    fn eager_append(prefill: usize, rows: usize, pieces: &[Range<usize>]) -> Result<Vec<usize>> {
+        let sealer = RecordingSealer::default();
+        let units = [10, 11, 12];
+        let mut staging = [None::<usize>; KV_BMS_SEAL_ROWS];
+        let mut sealed = Vec::new();
+        // The prefill ends inside page 0: its rows are staged there and nothing is sealed.
+        assert!(prefill < KV_BMS_SEAL_ROWS);
+        for row in &mut staging[..prefill] { *row = Some(0); }
+        assert_eq!(pieces.iter().flat_map(Clone::clone).collect::<Vec<_>>(), (prefill..prefill + rows).collect::<Vec<_>>());
+        for piece in pieces {
+            for position in piece.clone() {
+                let page = position / KV_BMS_SEAL_ROWS;
+                if let Some(held) = staging[position % KV_BMS_SEAL_ROWS].filter(|&held| held != page && !sealed.contains(&held)) {
+                    anyhow::bail!("position {position} overwrites unsealed page {held}");
+                }
+                staging[position % KV_BMS_SEAL_ROWS] = Some(page);
+            }
+            seal_commits(&sealer, &commit_seals(0, &units, 64, piece.start, piece.end)?)?;
+            sealed.extend(sealer.launches.borrow_mut().drain(..).flat_map(|(_, seals)| seals)
+                .map(|seal| units.iter().position(|&unit| unit == seal.unit).unwrap()));
+        }
+        Ok(sealed)
+    }
+
+    #[test]
+    fn eager_appends_seal_each_page_before_the_next_one_stages() {
+        for (prefill, rows, split) in [(63, 2, vec![63..64, 64..65]), (62, 3, vec![62..64, 64..65])] {
+            let pieces = append_pieces(prefill..prefill + rows, true).collect::<Vec<_>>();
+            assert_eq!(pieces, split);
+            assert_eq!(eager_append(prefill, rows, &pieces).unwrap(), [0], "page 0 sealed before row 64 stages");
+            let whole = [prefill..prefill + rows];
+            assert_eq!(append_pieces(whole[0].clone(), false).collect::<Vec<_>>(), whole);
+            assert_eq!(eager_append(prefill, rows, &whole).unwrap_err().to_string(),
+                "position 64 overwrites unsealed page 0");
+        }
+        let pieces = append_pieces(0..200, true).collect::<Vec<_>>();
+        assert_eq!(pieces, [0..64, 64..128, 128..192, 192..200]);
+        assert_eq!(eager_append(0, 200, &pieces).unwrap(), [0, 1, 2]);
+        assert!(pieces.iter().all(|piece| piece.len() <= max_verify_drafts(piece.start) + 1));
+        assert_eq!(append_pieces(5..5, true).count(), 0);
     }
 
     #[test]

@@ -1064,7 +1064,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let mut placement = admitted.placement;
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, engine.prefill_capacity(),
-                    verify_rows, probe::verify_rows(&job.probe), true, &mut placement,
+                    verify_rows, probe::verify_rows(&job.probe), true, false, &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if rows > 1 {

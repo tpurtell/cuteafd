@@ -10,7 +10,7 @@
 //! - writes: the compact K1 producer writes open-page records exactly as for `i4` / `i8:i4`;
 //!   the stage also zeroes a page's headers when it writes the page's row 0
 //!   ([`header_pages`]), copies the BF16 rows the page seal reads into the request's
-//!   open-page staging ([`staged_runs`]) and, in a prefill call, into the launch rows;
+//!   open-page staging ([`staged_run`]) and, in a prefill call, into the launch rows;
 //! - seals: a prefill call seals around each CSA layer's attention ([`unit_seals`]), and the
 //!   shared scheduler seals after the host commit through [`crate::shared::bms_seal`];
 //! - prefix: the write frontier is the last sealed page boundary, and a mark carries the
@@ -78,19 +78,18 @@ pub(super) fn call_units(start: usize, rows: usize, unit_rows: usize, waves: usi
 
 /// Where a launch's writer stages one sequence's rows: `prefill` names the unit's absolute
 /// positions and the end of its call; `None` (decode, verify, teacher-forced appends) stages
-/// every row. Each run: the first row relative to `base`, its in-page row, and the rows.
-pub(super) fn staged_runs(base: usize, rows: usize, prefill: Option<(&Range<usize>, usize)>)
-    -> Vec<(usize, usize, usize)> {
-    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    for position in base..base + rows {
-        if prefill.is_some_and(|(unit, end)| !prefill_stages(position, unit, end)) { continue; }
-        let in_page = position % KV_BMS_SEAL_ROWS;
-        match runs.last_mut() {
-            Some((first, at, count)) if base + *first + *count == position && *at + *count == in_page => *count += 1,
-            _ => runs.push((position - base, in_page, 1)),
-        }
-    }
-    runs
+/// every row. The run: its first row relative to `base`, its in-page row, and its rows. A
+/// request stages one open page, so the run never leaves it: a prefill unit stages its call's
+/// last page or a resumed page, and an append ends in its first row's page (the verify clamp
+/// and the shared scheduler's page pieces); an append crossing a page is refused.
+pub(super) fn staged_run(base: usize, rows: usize, prefill: Option<(&Range<usize>, usize)>)
+    -> Result<Option<(usize, usize, usize)>> {
+    let mut staged = (base..base + rows).filter(|&position| prefill.is_none_or(|(unit, end)| prefill_stages(position, unit, end)));
+    let Some(first) = staged.next() else { return Ok(None) };
+    let last = staged.last().unwrap_or(first);
+    ensure!(first / KV_BMS_SEAL_ROWS == last / KV_BMS_SEAL_ROWS,
+        "Step-5 BMS write of rows {first}..{} crosses its open page", last + 1);
+    Ok(Some((first - base, first % KV_BMS_SEAL_ROWS, last + 1 - first)))
 }
 
 /// Logical pages whose row 0 a write of `rows` rows from `base` holds: their headers are zeroed
@@ -150,7 +149,7 @@ pub(super) fn stage_writes(stream: &crate::shared::memory::device::Stream<'_>, s
             }
             let staging = storage.staging_layer(usize::try_from(write.sequence)?, write.at)?;
             let prefill = write.prefill.as_ref().map(|(unit, end)| (unit, *end));
-            for (first, in_page, count) in staged_runs(write.base, write.rows, prefill) {
+            if let Some((first, in_page, count)) = staged_run(write.base, write.rows, prefill)? {
                 for (key, channel) in plane_channels(bms, groups) {
                     pitched(staging, in_page * row + channel * 2, projected[usize::from(!key)],
                         (write.start + first) * plane_row, count)?;
@@ -283,19 +282,27 @@ mod tests {
     }
 
     #[test]
-    fn prefill_stages_only_the_last_and_resumed_pages_and_decode_stages_every_row() {
+    fn prefill_stages_only_the_last_and_resumed_pages_and_appends_stay_in_their_page() {
         // prompt 130 in one unit: rows of page 2 (the call's last) only.
-        assert_eq!(staged_runs(0, 130, Some((&(0..130), 130))), [(128, 0, 2)]);
+        let run = |base, rows, prefill| staged_run(base, rows, prefill).unwrap();
+        assert_eq!(run(0, 130, Some((&(0..130), 130))), Some((128, 0, 2)));
         // prompt 128: page 1 is the last page and seals after attention from staging.
-        assert_eq!(staged_runs(0, 128, Some((&(0..128), 128))), [(64, 0, 64)]);
+        assert_eq!(run(0, 128, Some((&(0..128), 128))), Some((64, 0, 64)));
         // prompt 64 and 65.
-        assert_eq!(staged_runs(0, 64, Some((&(0..64), 64))), [(0, 0, 64)]);
-        assert_eq!(staged_runs(0, 65, Some((&(0..65), 65))), [(64, 0, 1)]);
+        assert_eq!(run(0, 64, Some((&(0..64), 64))), Some((0, 0, 64)));
+        assert_eq!(run(0, 65, Some((&(0..65), 65))), Some((64, 0, 1)));
         // A call resumed at 100: its first unit stages the resumed page's rows.
-        assert_eq!(staged_runs(100, 28, Some((&(100..128), 300))), [(0, 36, 28)]);
-        // Decode and verify stage every row, split at page ends.
-        assert_eq!(staged_runs(62, 4, None), [(0, 62, 2), (2, 0, 2)]);
-        assert_eq!(staged_runs(5, 1, None), [(0, 5, 1)]);
+        assert_eq!(run(100, 28, Some((&(100..128), 300))), Some((0, 36, 28)));
+        // A middle unit of a longer call stages nothing.
+        assert_eq!(run(128, 64, Some((&(128..192), 300))), None);
+        // Decode, verify and eager appends stage every row, within their first row's page.
+        assert_eq!(run(62, 2, None), Some((0, 62, 2)));
+        assert_eq!(run(5, 1, None), Some((0, 5, 1)));
+        // An append crossing its open page would overwrite row 0 before that page seals.
+        for (base, rows) in [(63, 2), (62, 3), (62, 4)] {
+            assert_eq!(staged_run(base, rows, None).unwrap_err().to_string(),
+                format!("Step-5 BMS write of rows {base}..{} crosses its open page", base + rows));
+        }
     }
 
     /// One Step-5 prefill call from `start` of `rows` rows, cut as the backend cuts it, over two
@@ -312,7 +319,7 @@ mod tests {
         let mut sealed = 0;
         for unit in call_units(start, rows, unit_rows, waves).unwrap() {
             let unit = start + unit.start..start + unit.end;
-            for (first, _, count) in staged_runs(unit.start, unit.len(), Some((&unit, end))) {
+            if let Some((first, _, count)) = staged_run(unit.start, unit.len(), Some((&unit, end))).unwrap() {
                 staged.extend(unit.start + first..unit.start + first + count);
             }
             let seals = unit_seals(&[Member { slot: 7, pages: &pages, unit: unit.clone(), end, first_row: 0 }]).unwrap();
