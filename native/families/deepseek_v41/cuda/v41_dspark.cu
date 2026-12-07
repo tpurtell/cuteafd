@@ -85,6 +85,7 @@ extern "C" int32_t cuteafd_v41_dspark_confidence(const uint16_t* hidden,
 }
 
 #include "blas_owner.h"
+#include "vocabulary_head_policy.h"
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <new>
@@ -106,6 +107,7 @@ struct TensorHeadPlan {
 struct MarkovHandle {
   std::shared_ptr<cuteafd::BlasOwner> owner;
   cublasHandle_t blas; int mode; int device; void* workspace; int width; int max_rows; int vocab_rows;
+  cuteafd::VocabularyHeadRole role;
   TensorHeadPlan tensor;
 };
 constexpr uint64_t kMarkovWorkspace = 4 * 1024 * 1024;
@@ -181,18 +183,21 @@ static cublasStatus_t create_tensor_plan(MarkovHandle* handle) {
 }
 
 }
-static int32_t create_head(void* workspace, uint64_t bytes, void** output, int width, int max_rows, int mode, int vocab_rows = 129280) {
-  if (!output || (mode != 0 && mode != 1)) return cudaErrorInvalidValue;
+static int32_t create_head(void* workspace, uint64_t bytes, void** output, int width,
+    int max_rows, int mode, cuteafd::VocabularyHeadRole role, int vocab_rows = 129280) {
+  if (!output) return cudaErrorInvalidValue;
   *output = nullptr;
-  if (vocab_rows < 1 || vocab_rows > 262144) return cudaErrorInvalidValue;
+  if (!cuteafd::vocabulary_head_create_valid(role, width, max_rows, vocab_rows, mode))
+    return cudaErrorInvalidValue;
   if (bytes < kMarkovWorkspace || !span(workspace, kMarkovWorkspace, 256)) return cudaErrorInvalidValue;
   auto* handle = new (std::nothrow) MarkovHandle{};
   if (!handle) return cudaErrorMemoryAllocation;
   auto status = cudaGetDevice(&handle->device);
   if (status != cudaSuccess) { delete handle; return status; }
   handle->mode = mode;
+  handle->role = role;
   if (mode == 0) {
-    const auto created = cuteafd::borrow_blas(false, handle->owner, width == 256 ? "v41/blas/markov" : "shared/blas/vocabulary");
+    const auto created = cuteafd::borrow_blas(false, handle->owner, cuteafd::vocabulary_head_blas_owner(role));
     if (created != CUBLAS_STATUS_SUCCESS) { delete handle; return blas_status(created); }
     handle->blas = handle->owner->gemm;
   }
@@ -210,14 +215,17 @@ static int32_t create_head(void* workspace, uint64_t bytes, void** output, int w
   return 0;
 }
 extern "C" int32_t cuteafd_v41_markov_create(void* workspace, uint64_t bytes, void** output) {
-  return create_head(workspace, bytes, output, 256, CUTEAFD_V41_MAX_DRAFT_MEMBERS, 0);
+  return create_head(workspace, bytes, output, 256, CUTEAFD_V41_MAX_DRAFT_MEMBERS, 0,
+                     cuteafd::VocabularyHeadRole::MarkovDrafter);
 }
 extern "C" int32_t cuteafd_v41_vocabulary_head_create(void* workspace, uint64_t bytes, int32_t mode, void** output) {
-  return create_head(workspace, bytes, output, 5120, CUTEAFD_V41_VOCAB_ROWS, mode);
+  return create_head(workspace, bytes, output, 5120, CUTEAFD_V41_VOCAB_ROWS, mode,
+                     cuteafd::VocabularyHeadRole::Vocabulary);
 }
 extern "C" int32_t cuteafd_v41_vocabulary_shard_create(void* workspace, uint64_t bytes,
     int32_t vocab_rows, int32_t mode, void** output) {
-  return create_head(workspace, bytes, output, 5120, CUTEAFD_V41_VOCAB_ROWS, mode, vocab_rows);
+  return create_head(workspace, bytes, output, 5120, CUTEAFD_V41_VOCAB_ROWS, mode,
+                     cuteafd::VocabularyHeadRole::Vocabulary, vocab_rows);
 }
 extern "C" int32_t cuteafd_v41_markov_destroy(void* opaque) {
   if (!opaque) return cudaErrorInvalidValue;
@@ -226,10 +234,15 @@ extern "C" int32_t cuteafd_v41_markov_destroy(void* opaque) {
   return 0;
 }
 static int32_t launch_head(void* opaque, const uint16_t* embedding,
-    const uint16_t* weight, float* logits, int32_t rows, void* stream, int width, int tensor_op = 0) {
-  if (!opaque || rows < 1) return cudaErrorInvalidValue;
+    const uint16_t* weight, float* logits, int32_t rows, void* stream,
+    cuteafd::VocabularyHeadRole expected_role, int width,
+    cuteafd::VocabularyHeadLaunch launch) {
+  if (!opaque) return cudaErrorInvalidValue;
   auto* handle = static_cast<MarkovHandle*>(opaque);
-  if (handle->width != width || rows > handle->max_rows || (tensor_op == 2 ? handle->mode != 1 : handle->mode != 0)) return cudaErrorInvalidValue;
+  if (!cuteafd::vocabulary_head_launch_valid(handle->role, handle->mode, handle->width,
+                                             handle->max_rows, expected_role, width,
+                                             rows, launch))
+    return cudaErrorInvalidValue;
   int device;
   auto status = cudaGetDevice(&device);
   if (status != cudaSuccess) return status;
@@ -244,14 +257,14 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
       !disjoint(handle->workspace, kMarkovWorkspace, weight, w) ||
       !disjoint(handle->workspace, kMarkovWorkspace, logits, o)) return cudaErrorInvalidValue;
 #if defined(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT)
-  if (width == 5120 && rows == 1) {
+  if (handle->role == cuteafd::VocabularyHeadRole::Vocabulary && width == 5120 && rows == 1) {
     vocabulary_row<<<handle->vocab_rows, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const __nv_bfloat16*>(embedding),
         reinterpret_cast<const __nv_bfloat16*>(weight), logits);
     return cudaGetLastError();
   }
 #endif
-  if (tensor_op == 2) {
+  if (launch == cuteafd::VocabularyHeadLaunch::InvariantTensorLt) {
     auto& plan = handle->tensor;
     if (plan.status != CUBLAS_STATUS_SUCCESS) return blas_status(plan.status);
     const uint64_t columns = rows;
@@ -271,9 +284,13 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
       handle->workspace, kMarkovWorkspace);
   if (result != CUBLAS_STATUS_SUCCESS) return blas_status(result);
   const float alpha = 1, beta = 0;
-  // Diagnostic exact mode uses FP32 CUDA-core math at model widths. Drafters
-  // retain the heuristic tensor GEMM; target tensors took the fixed Lt path above.
-  const bool pedantic = width >= 4096 && !tensor_op;
+  // Explicit role/route dispatch (never infer pedantic vs drafter from width):
+  // exact vocabulary heads use FP32 CUDA-core math at every admitted model width
+  // (including 2048 for LFM3/Qwen4), while Markov and drafter tensor-op routes
+  // retain heuristic BF16 tensor GEMM and target tensor heads took the fixed Lt path above.
+  const bool pedantic =
+      cuteafd::vocabulary_head_gemm_math(handle->role, launch) ==
+      cuteafd::VocabularyHeadGemmMath::PedanticFp32;
   const auto compute = pedantic ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
   const auto algorithm = pedantic ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   return blas_status(cublasGemmEx(handle->blas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -284,27 +301,29 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
 
 extern "C" int32_t cuteafd_v41_markov_launch(void* handle, const uint16_t* input,
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
-  return launch_head(handle, input, weight, output, rows, stream, 256);
+  return launch_head(handle, input, weight, output, rows, stream,
+                     cuteafd::VocabularyHeadRole::MarkovDrafter, 256,
+                     cuteafd::VocabularyHeadLaunch::HeuristicTensor);
 }
-// Model-width vocabulary head (DeepSeek V4: 4096, V4 Pro: 7168).
+// Model-width vocabulary head (e.g. LFM3/Qwen4: 2048, DeepSeek V4: 4096, V4 Pro: 7168).
 extern "C" int32_t cuteafd_vocabulary_head_create(void* workspace, uint64_t bytes,
     int32_t width, int32_t max_rows, int32_t mode, void** output) {
-  if (width < 1024 || width > 16384 || width % 64 || max_rows < 1 || max_rows > 65536)
-    return cudaErrorInvalidValue;
-  return create_head(workspace, bytes, output, width, max_rows, mode);
+  return create_head(workspace, bytes, output, width, max_rows, mode,
+                     cuteafd::VocabularyHeadRole::Vocabulary);
 }
-// Same, for a vocabulary other than DeepSeek's 129280 rows (GLM: 154880).
+// Same, for a vocabulary other than DeepSeek's 129280 rows (GLM: 154880, LFM3: 128000).
 extern "C" int32_t cuteafd_vocabulary_head_create_vocab(void* workspace, uint64_t bytes,
     int32_t width, int32_t max_rows, int32_t vocab_rows, int32_t mode, void** output) {
-  if (width < 1024 || width > 16384 || width % 64 || max_rows < 1 || max_rows > 65536)
-    return cudaErrorInvalidValue;
-  return create_head(workspace, bytes, output, width, max_rows, mode, vocab_rows);
+  return create_head(workspace, bytes, output, width, max_rows, mode,
+                     cuteafd::VocabularyHeadRole::Vocabulary, vocab_rows);
 }
 extern "C" int32_t cuteafd_vocabulary_head_launch_width(void* handle, const uint16_t* input,
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
   if (!handle) return cudaErrorInvalidValue;
   return launch_head(handle, input, weight, output, rows, stream,
-                     static_cast<MarkovHandle*>(handle)->width);
+                     cuteafd::VocabularyHeadRole::Vocabulary,
+                     static_cast<MarkovHandle*>(handle)->width,
+                     cuteafd::VocabularyHeadLaunch::ExactPedantic);
 }
 // cuteafd_vocabulary_head_launch_width's GEMM on tensor cores: BF16 products,
 // FP32 accumulation and FP32 logits, one read of the head for every row count
@@ -316,18 +335,24 @@ extern "C" int32_t cuteafd_vocabulary_head_launch_tensor_op(void* handle, const 
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
   if (!handle) return cudaErrorInvalidValue;
   return launch_head(handle, input, weight, output, rows, stream,
-                     static_cast<MarkovHandle*>(handle)->width, true);
+                     cuteafd::VocabularyHeadRole::Vocabulary,
+                     static_cast<MarkovHandle*>(handle)->width,
+                     cuteafd::VocabularyHeadLaunch::HeuristicTensor);
 }
 // The target-only route: drafters retain their original heuristic GEMM.
 extern "C" int32_t cuteafd_vocabulary_head_launch_tensor_invariant(void* handle, const uint16_t* input,
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
   if (!handle) return cudaErrorInvalidValue;
   return launch_head(handle, input, weight, output, rows, stream,
-                     static_cast<MarkovHandle*>(handle)->width, 2);
+                     cuteafd::VocabularyHeadRole::Vocabulary,
+                     static_cast<MarkovHandle*>(handle)->width,
+                     cuteafd::VocabularyHeadLaunch::InvariantTensorLt);
 }
 extern "C" int32_t cuteafd_v41_vocabulary_head_launch(void* handle, const uint16_t* input,
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
-  return launch_head(handle, input, weight, output, rows, stream, 5120);
+  return launch_head(handle, input, weight, output, rows, stream,
+                     cuteafd::VocabularyHeadRole::Vocabulary, 5120,
+                     cuteafd::VocabularyHeadLaunch::ExactPedantic);
 }
 
 namespace {

@@ -20,6 +20,70 @@ use std::{ops::Range, rc::Rc};
 /// expand combinatorially over per-row context split counts (program max = 32).
 pub(crate) const DECODE_SPLITS: i32 = 16;
 
+/// Verify that the validated manifest `split_row_capacity` fits within the
+/// rank's allocated `scratch_bytes` for its head count, without letting a
+/// larger unrelated FFN scratch allocation inflate the compiled split-row bound.
+pub(crate) fn validate_full_attention_split_capacity(
+    split_row_capacity: usize,
+    heads: usize,
+    scratch_bytes: usize,
+) -> Result<usize> {
+    ensure!(
+        matches!(heads, 8 | 16) && split_row_capacity >= cuteafd_ffi::lfm3::MAX_SPLITS,
+        "inconsistent LFM3 full-attention geometry (heads={heads}, split_row_capacity={split_row_capacity})"
+    );
+    let required = cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(split_row_capacity, heads)?;
+    ensure!(
+        scratch_bytes >= required,
+        "LFM3 full-attention scratch ({scratch_bytes} B) is smaller than required aligned UV/LSE extent ({required} B) for split_row_capacity={split_row_capacity}, heads={heads}"
+    );
+    Ok(split_row_capacity)
+}
+
+/// Partition full-attention rows into bounded launches using the validated
+/// manifest `split_row_capacity` (never `unit_capacity` and never inferred back
+/// from unrelated FFN scratch). Decode chunks by `floor(split_cap / S)` while
+/// preserving each row's exact fixed scalar `S`; prefill delegates to
+/// `attention_runs` under the same `split_cap`.
+pub(crate) fn full_attention_runs(
+    decode: bool,
+    positions: &[i64],
+    unit_capacity: usize,
+    split_row_capacity: usize,
+    heads: usize,
+    scratch_bytes: usize,
+    decode_splits: i32,
+) -> Result<Vec<(Range<usize>, i32)>> {
+    let rows = positions.len();
+    ensure!(
+        rows > 0 && rows <= unit_capacity,
+        "LFM3 full-attention rows ({rows}) exceed unit capacity ({unit_capacity})"
+    );
+    let split_cap =
+        validate_full_attention_split_capacity(split_row_capacity, heads, scratch_bytes)?;
+    if decode {
+        ensure!(
+            positions.iter().all(|&p| p >= -1),
+            "invalid LFM3 query position"
+        );
+        let splits = usize::try_from(decode_splits)
+            .ok()
+            .filter(|&s| (1..=cuteafd_ffi::lfm3::MAX_SPLITS).contains(&s))
+            .with_context(|| format!("invalid LFM3 decode splits {decode_splits}"))?;
+        ensure!(
+            splits <= split_cap,
+            "LFM3 decode splits ({splits}) exceed split_row_capacity ({split_cap})"
+        );
+        let max_chunk = split_cap / splits;
+        Ok((0..rows)
+            .step_by(max_chunk)
+            .map(|start| (start..(start + max_chunk).min(rows), decode_splits))
+            .collect())
+    } else {
+        attention_runs(positions, split_cap)
+    }
+}
+
 pub struct Rank<'a> {
     pub stream: Rc<Stream<'a>>,
     pub cache: Rc<Cache<'a>>,
@@ -88,6 +152,15 @@ impl Rank<'_> {
             &[w.hidden, branch, post_weight, pre_weight, w.hidden, w.norm],
             &[self.rows(rows)?],
         )
+    }
+
+    pub fn validate_full_attention_scratch(&self) -> Result<()> {
+        validate_full_attention_split_capacity(
+            self.programs.full_split_row_capacity,
+            self.work.heads,
+            self.work.scratch.bytes,
+        )?;
+        Ok(())
     }
 
     pub fn initialize_rope(&self, cfg: &Config) -> Result<()> {
@@ -254,23 +327,15 @@ impl Rank<'_> {
                     let stride = tables.table_stride;
                     let width = w.heads * 128 * 2;
                     let gate_width = w.heads * 2;
-                    let split_cap = w.capacity.max(32);
-                    let runs = if tables.decode {
-                        let max_chunk = (split_cap / DECODE_SPLITS as usize).max(1);
-                        (0..rows)
-                            .step_by(max_chunk)
-                            .map(|start| {
-                                let end = (start + max_chunk).min(rows);
-                                (
-                                    start..end,
-                                    DECODE_SPLITS
-                                        .min(i32::try_from(split_cap / (end - start)).unwrap_or(1)),
-                                )
-                            })
-                            .collect()
-                    } else {
-                        attention_runs(&tables.positions, split_cap)?
-                    };
+                    let runs = full_attention_runs(
+                        tables.decode,
+                        &tables.positions,
+                        w.capacity,
+                        self.programs.full_split_row_capacity,
+                        w.heads,
+                        w.scratch.bytes,
+                        DECODE_SPLITS,
+                    )?;
                     for (group, splits) in runs {
                         let slice = |buffer, element| {
                             view(buffer, group.start * element, group.len() * element)
@@ -391,5 +456,282 @@ impl Rank<'_> {
             rows,
         )?;
         view(w.logits, 0, rows * (128000 * w.kv_heads / 4) * 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_ffi::lfm3::{checked_full_attention_scratch_bytes, full_attention_scratch_bytes};
+
+    const TP1_FFN_SCRATCH: usize = 39_924_736;
+    const TP2_FFN_SCRATCH: usize = 30_800_896;
+    const TP1_FULL_SCRATCH_4096: usize = 33_816_576;
+    const TP2_FULL_SCRATCH_4096: usize = 16_908_288;
+
+    #[test]
+    fn manifest_split_row_capacity_prevents_fragmentation_across_unit_capacities() -> Result<()> {
+        assert_eq!(full_attention_scratch_bytes(4096, 16), TP1_FULL_SCRATCH_4096);
+        assert_eq!(full_attention_scratch_bytes(4096, 8), TP2_FULL_SCRATCH_4096);
+
+        for (heads, scratch) in [(16usize, TP1_FFN_SCRATCH), (8, TP2_FFN_SCRATCH)] {
+            for unit_capacity in [64usize, 512, 4096] {
+                // Regression: previously w.capacity.max(32) fragmented 64-row decode into
+                // 16/32 launches at --prefill-rows 64 and 2/4 launches at --prefill-rows 512.
+                let decode_positions = vec![8192i64; 64];
+                for splits in [8i32, 16, 32] {
+                    let runs = full_attention_runs(
+                        true,
+                        &decode_positions,
+                        unit_capacity,
+                        4096,
+                        heads,
+                        scratch,
+                        splits,
+                    )?;
+                    assert_eq!(
+                        runs,
+                        vec![(0..64, splits)],
+                        "heads={heads} unit={unit_capacity} splits={splits}"
+                    );
+                }
+
+                // Prefill long-context rows also bound by manifest split_row_capacity=4096
+                // (<= 128 rows/chunk at S=32), never fragmented by small unit_capacity=64/512.
+                let long_prefill: Vec<i64> = (8192..8192 + unit_capacity as i64).collect();
+                let prefill_runs = full_attention_runs(
+                    false,
+                    &long_prefill,
+                    unit_capacity,
+                    4096,
+                    heads,
+                    scratch,
+                    DECODE_SPLITS,
+                )?;
+                let expected_chunks = unit_capacity.div_ceil(128);
+                assert_eq!(
+                    prefill_runs.len(),
+                    expected_chunks,
+                    "heads={heads} unit={unit_capacity}"
+                );
+                for (range, splits) in &prefill_runs {
+                    assert_eq!(*splits, 32);
+                    assert!(range.len() <= 128 && range.len() * 32 <= 4096);
+                }
+            }
+
+            // Boundary around floor(4096 / 32) = 128 rows/chunk at S=32.
+            let pos_128 = vec![16384i64; 128];
+            assert_eq!(
+                full_attention_runs(true, &pos_128, 512, 4096, heads, scratch, 32)?,
+                vec![(0..128, 32)]
+            );
+            let pos_129 = vec![16384i64; 129];
+            assert_eq!(
+                full_attention_runs(true, &pos_129, 512, 4096, heads, scratch, 32)?,
+                vec![(0..128, 32), (128..129, 32)]
+            );
+            let pos_512 = vec![16384i64; 512];
+            assert_eq!(
+                full_attention_runs(true, &pos_512, 512, 4096, heads, scratch, 32)?,
+                vec![(0..128, 32), (128..256, 32), (256..384, 32), (384..512, 32)]
+            );
+            let pos_4096 = vec![16384i64; 4096];
+            let runs_4096 = full_attention_runs(true, &pos_4096, 4096, 4096, heads, scratch, 32)?;
+            assert_eq!(runs_4096.len(), 32);
+            assert!(runs_4096.iter().all(|(r, s)| r.len() == 128 && *s == 32));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn larger_ffn_scratch_does_not_inflate_compiled_split_row_capacity() -> Result<()> {
+        let huge_scratch = 256usize << 20;
+        // Compiled split_row_capacity=4096 must keep S=32 capped at 128 rows/chunk.
+        let runs = full_attention_runs(true, &vec![4096; 256], 256, 4096, 16, huge_scratch, 32)?;
+        assert_eq!(runs, vec![(0..128, 32), (128..256, 32)]);
+
+        // A smaller compiled split_row_capacity=64 keeps S=32 capped at 2 rows/chunk even with
+        // TP1 FFN scratch (39.9 MiB).
+        let small = full_attention_runs(true, &vec![4096; 64], 64, 64, 16, TP1_FFN_SCRATCH, 32)?;
+        assert_eq!(small.len(), 32);
+        assert!(small.iter().all(|(r, s)| r.len() == 2 && *s == 32));
+        Ok(())
+    }
+
+    #[test]
+    fn insufficient_scratch_and_inconsistent_geometry_fail_closed() -> Result<()> {
+        // Exact aligned UV/LSE boundary succeeds; 1 byte short fails closed for TP1 and TP2.
+        for (heads, exact) in [
+            (16usize, TP1_FULL_SCRATCH_4096),
+            (8usize, TP2_FULL_SCRATCH_4096),
+        ] {
+            assert_eq!(validate_full_attention_split_capacity(4096, heads, exact)?, 4096);
+            assert!(validate_full_attention_split_capacity(4096, heads, exact - 1).is_err());
+            assert!(full_attention_runs(true, &[0; 4], 64, 4096, heads, exact - 1, 16).is_err());
+            assert!(full_attention_runs(false, &[0; 4], 64, 4096, heads, exact - 1, 16).is_err());
+        }
+
+        // Inconsistent geometry, invalid split_row_capacity, invalid decode_splits, bad rows,
+        // bad positions, and overflow all fail closed (never silently lowering S).
+        assert!(validate_full_attention_split_capacity(31, 16, TP1_FFN_SCRATCH).is_err());
+        assert!(validate_full_attention_split_capacity(0, 16, TP1_FFN_SCRATCH).is_err());
+        assert!(validate_full_attention_split_capacity(4096, 4, TP1_FFN_SCRATCH).is_err());
+        assert!(validate_full_attention_split_capacity(4096, 32, TP1_FFN_SCRATCH).is_err());
+        assert!(validate_full_attention_split_capacity(usize::MAX, 16, usize::MAX).is_err());
+
+        assert!(full_attention_runs(true, &[], 64, 4096, 16, TP1_FFN_SCRATCH, 16).is_err());
+        assert!(full_attention_runs(false, &[], 64, 4096, 16, TP1_FFN_SCRATCH, 16).is_err());
+        assert!(full_attention_runs(true, &[0; 65], 64, 4096, 16, TP1_FFN_SCRATCH, 16).is_err());
+        assert!(full_attention_runs(true, &[0; 4], 64, 4096, 16, TP1_FFN_SCRATCH, 0).is_err());
+        assert!(full_attention_runs(true, &[0; 4], 64, 4096, 16, TP1_FFN_SCRATCH, -1).is_err());
+        assert!(full_attention_runs(true, &[0; 4], 64, 4096, 16, TP1_FFN_SCRATCH, 33).is_err());
+        assert!(full_attention_runs(true, &[-2], 64, 4096, 16, TP1_FFN_SCRATCH, 16).is_err());
+        assert!(full_attention_runs(false, &[-2], 64, 4096, 16, TP1_FFN_SCRATCH, 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_vs_decode_split_parity_and_scalar_invariance() -> Result<()> {
+        // Mixed positions across split boundaries: padded (-1), 1-split (0, 255),
+        // 2-split (256), 16-split (3840, 4095), and 32-split (8192, 262143).
+        let positions = [-1i64, 0, 255, 256, 3840, 4095, 8192, 262_143];
+        let decode = full_attention_runs(
+            true,
+            &positions,
+            64,
+            4096,
+            16,
+            TP1_FFN_SCRATCH,
+            DECODE_SPLITS,
+        )?;
+        assert_eq!(decode, vec![(0..positions.len(), DECODE_SPLITS)]);
+
+        let prefill = full_attention_runs(
+            false,
+            &positions,
+            64,
+            4096,
+            16,
+            TP1_FFN_SCRATCH,
+            DECODE_SPLITS,
+        )?;
+        assert_eq!(
+            prefill,
+            vec![(0..3, 1), (3..4, 2), (4..6, 16), (6..8, 32)]
+        );
+        // Every prefill row matches its singleton split count regardless of batch context.
+        for (range, splits) in &prefill {
+            for &pos in &positions[range.clone()] {
+                let single = full_attention_runs(
+                    false,
+                    &[pos],
+                    64,
+                    4096,
+                    16,
+                    TP1_FFN_SCRATCH,
+                    DECODE_SPLITS,
+                )?;
+                assert_eq!(single, vec![(0..1, *splits)]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_chunking_stress_sweep_preserves_scalar_and_bounds() -> Result<()> {
+        for heads in [8usize, 16] {
+            for split_cap in [32usize, 64, 512, 4096] {
+                let scratch = checked_full_attention_scratch_bytes(split_cap, heads)?;
+                for unit_cap in [64usize, 512, 4096] {
+                    for &rows in &[1usize, 2, 3, 4, 16, 17, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 4096] {
+                        if rows > unit_cap {
+                            continue;
+                        }
+                        let positions: Vec<i64> = (0..rows as i64).map(|i| i * 37).collect();
+                        for splits in [1i32, 8, 16, 32] {
+                            let runs = full_attention_runs(
+                                true,
+                                &positions,
+                                unit_cap,
+                                split_cap,
+                                heads,
+                                scratch,
+                                splits,
+                            )?;
+                            let mut cursor = 0usize;
+                            for (range, s) in runs {
+                                assert_eq!(range.start, cursor);
+                                assert!(!range.is_empty());
+                                assert_eq!(s, splits, "decode scalar S must never change with row count");
+                                assert!(range.len() * (s as usize) <= split_cap);
+                                cursor = range.end;
+                            }
+                            assert_eq!(cursor, rows);
+                        }
+                        let prefill = full_attention_runs(
+                            false,
+                            &positions,
+                            unit_cap,
+                            split_cap,
+                            heads,
+                            scratch,
+                            DECODE_SPLITS,
+                        )?;
+                        let mut cursor = 0usize;
+                        for (range, s) in prefill {
+                            assert_eq!(range.start, cursor);
+                            assert!(!range.is_empty());
+                            assert!((1..=32).contains(&s));
+                            assert!(range.len() * (s as usize) <= split_cap);
+                            cursor = range.end;
+                        }
+                        assert_eq!(cursor, rows);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rank_programs_load_carries_manifest_split_cap_for_small_unit_rows() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader::families::lfm3::{
+            cache::KvFormats,
+            programs::{synthetic_fused_manifest, RankPrograms},
+        };
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let manifest = synthetic_fused_manifest(64, 4096);
+        let entries = manifest["programs"].as_array().context("missing programs")?;
+        fixture.register_programs(&library, entries)?;
+        let manifest_path = fixture.directory().join("PROGRAMS.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        for (world, heads, expected_scratch) in [
+            (1usize, 16usize, TP1_FFN_SCRATCH),
+            (2usize, 8usize, TP2_FFN_SCRATCH),
+        ] {
+            for unit_rows in [64usize, 512, 4096] {
+                let (bound, scratch) =
+                    RankPrograms::load(&programs, world, KvFormats::default(), unit_rows, 262_144)?;
+                assert_eq!(bound.full_split_row_capacity, 4096);
+                assert_eq!(scratch, expected_scratch);
+                let runs = full_attention_runs(
+                    true,
+                    &vec![32768i64; 64],
+                    unit_rows,
+                    bound.full_split_row_capacity,
+                    heads,
+                    scratch,
+                    32,
+                )?;
+                assert_eq!(runs, vec![(0..64, 32)]);
+            }
+        }
+        Ok(())
     }
 }

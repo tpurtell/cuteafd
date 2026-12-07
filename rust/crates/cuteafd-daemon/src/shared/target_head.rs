@@ -244,6 +244,47 @@ mod tests {
         }
         assert!(TargetHead::Tensor.tensor_cores());
         assert!(!TargetHead::Exact.tensor_cores());
+        assert_eq!(TargetHead::Tensor.native_mode(), cuteafd_ffi::programs::HeadMode::TensorLt);
+        assert_eq!(TargetHead::Exact.native_mode(), cuteafd_ffi::programs::HeadMode::Gemm);
+        use cuteafd_loader::placement::planner::serving::BlasHead;
+        assert_eq!(TargetHead::Tensor.blas_head(true), BlasHead::TensorLt);
+        assert_eq!(TargetHead::Exact.blas_head(true), BlasHead::Gemm);
+        assert_eq!(TargetHead::Tensor.blas_head(false), BlasHead::Native);
+        assert_eq!(TargetHead::Exact.blas_head(false), BlasHead::Native);
+    }
+
+    #[test]
+    fn exact_target_head_binds_width_2048_vocabularies_for_lfm3_and_qwen4() -> Result<()> {
+        use crate::shared::memory::{DeviceAllocation, TEST};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let workspace = DeviceAllocation::new(&library, cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE, TEST)?;
+        for (width, vocab, rows) in [(2048u32, 128_000u32, 64u32), (2048, 64_000, 64), (2048, 248_320, 64)] {
+            let input = DeviceAllocation::new(&library, (rows * width * 2) as usize, TEST)?;
+            let logits = DeviceAllocation::new(&library, (rows * vocab * 4) as usize, TEST)?;
+            // SAFETY: fixture allocations are host-addressable and outlive the head handle.
+            unsafe {
+                *input.buffer.ptr.cast::<u16>() = 42;
+                let head = library.vocabulary_head_rows(
+                    workspace.buffer.ptr,
+                    width,
+                    rows,
+                    vocab,
+                    TargetHead::Exact.native_mode(),
+                )?;
+                launch(
+                    TargetHead::Exact,
+                    &head,
+                    input.buffer.ptr.cast_const(),
+                    std::ptr::null(),
+                    logits.buffer.ptr.cast(),
+                    rows as usize,
+                    std::ptr::null_mut(),
+                )?;
+                assert_eq!(*logits.buffer.ptr.cast::<f32>(), 42.0);
+            }
+        }
+        Ok(())
     }
 
 }

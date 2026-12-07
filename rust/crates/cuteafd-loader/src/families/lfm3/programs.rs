@@ -44,6 +44,7 @@ pub struct Contract {
     pointers: &'static [&'static str],
     scalars: &'static [u8],
     geometry: Value,
+    exact_scratch: Option<usize>,
 }
 
 impl Contract {
@@ -58,7 +59,13 @@ impl Contract {
             pointers,
             scalars,
             geometry,
+            exact_scratch: None,
         }
+    }
+
+    fn with_exact_scratch(mut self, bytes: usize) -> Self {
+        self.exact_scratch = Some(bytes);
+        self
     }
 
     fn scratch(&self, spec: &ProgramSpec) -> Result<usize> {
@@ -68,10 +75,20 @@ impl Contract {
                 "{}: invalid native scratch",
                 self.name
             );
-            return Ok(usize::try_from(bytes)?);
+            let bytes = usize::try_from(bytes)?;
+            if let Some(expected) = self.exact_scratch {
+                ensure!(
+                    bytes == expected,
+                    "{}: expected native scratch {expected} B, found {bytes} B",
+                    self.name
+                );
+            }
+            return Ok(bytes);
         }
         ensure!(
-            spec.scratch.is_empty() && !self.pointers.contains(&"scratch"),
+            spec.scratch.is_empty()
+                && !self.pointers.contains(&"scratch")
+                && self.exact_scratch.is_none(),
             "{}: missing native scratch",
             self.name
         );
@@ -122,6 +139,8 @@ pub struct RankPrograms<K> {
     pub sliding: Attention<K>,
     pub ffn: K,
     pub head: K,
+    /// Validated manifest `split_row_capacity` compiled into `global.attend`.
+    pub full_split_row_capacity: usize,
 }
 
 pub struct Attention<K> {
@@ -145,6 +164,9 @@ impl<K> RankPrograms<K> {
         let channels = 2048 / world;
         let vocab = 128000 / world;
         let qkvg_width = cuteafd_ffi::lfm3::qkvg_width(world);
+        let full_split_row_capacity = capacity.max(cuteafd_ffi::lfm3::MAX_SPLITS);
+        let full_attention_scratch =
+            cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(full_split_row_capacity, heads)?;
         let rank = |suffix: &str| format!("tp{world}_{suffix}");
         let norm_geometry = || {
             json!({
@@ -232,14 +254,15 @@ impl<K> RankPrograms<K> {
                     geometry,
                 )
             } else {
-                geometry["max_splits"] = json!(32);
-                geometry["split_row_capacity"] = json!(capacity.max(32));
+                geometry["max_splits"] = json!(cuteafd_ffi::lfm3::MAX_SPLITS);
+                geometry["split_row_capacity"] = json!(full_split_row_capacity);
                 Contract::new(
                     rank(&format!("full_gated_{}", fmt.program_tag())),
                     &["q", "cache", "positions", "pages", "gate", "out", "scratch"],
                     b"iii",
                     geometry,
                 )
+                .with_exact_scratch(full_attention_scratch)
             };
             Ok(Attention {
                 qkvg_post,
@@ -308,6 +331,7 @@ impl<K> RankPrograms<K> {
                     "arithmetic_routes":[{"end_rows":capacity,"route_id":0}]}),
             ))?,
             head: bind(linear(2048, vocab))?,
+            full_split_row_capacity,
         })
     }
 }
@@ -335,6 +359,15 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
             scratch_bytes = scratch_bytes.max(contract.scratch(spec)?);
             programs.bound(&contract.name, contract.pointers)
         })?;
+        let required_full_scratch = cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(
+            rank.full_split_row_capacity,
+            16 / world,
+        )?;
+        ensure!(
+            scratch_bytes >= required_full_scratch,
+            "LFM3 native scratch ({scratch_bytes} B) is smaller than full-attention extent ({required_full_scratch} B) for split_row_capacity={}",
+            rank.full_split_row_capacity
+        );
         Ok((rank, scratch_bytes))
     }
 }
@@ -417,24 +450,16 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
     })
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
-    use std::collections::HashSet;
-
-    fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
+/// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+    let ptr = |name: &str, dtype: &str, shape: &str, role: &str| -> Value {
         json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
-    }
-
-    fn scalar(name: &str, ty: &str) -> Value {
-        json!({"name": name, "type": ty})
-    }
-
-    /// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
-    pub(crate) fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
-        let cap = decode_rows.max(prefill_rows);
-        let mut programs = vec![
+    };
+    let scalar = |name: &str, ty: &str| -> Value { json!({"name": name, "type": ty}) };
+    let cap = decode_rows.max(prefill_rows);
+    let mut programs = vec![
             json!({
                 "name": "lfm3_rope_tables",
                 "capacity_rows": cap,
@@ -698,6 +723,97 @@ pub(crate) mod tests {
             "families": {"lfm3": {"decode_rows": decode_rows, "prefill_rows": prefill_rows}},
             "programs": programs,
         })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub(crate) use super::synthetic_fused_manifest;
+    use cuteafd_core::{GqaKvFormat, KvPrecision};
+    use std::collections::HashSet;
+
+    #[test]
+    fn full_split_row_capacity_and_scratch_contract_bind_and_fail_closed() -> Result<()> {
+        for (decode_rows, prefill_rows, expected_split_cap) in [
+            (16usize, 16usize, 32usize),
+            (64, 512, 512),
+            (64, 4096, 4096),
+        ] {
+            let manifest = synthetic_fused_manifest(decode_rows, prefill_rows);
+            for world in [1usize, 2] {
+                let heads = 16 / world;
+                let expected_full_scratch =
+                    cuteafd_ffi::lfm3::checked_full_attention_scratch_bytes(
+                        expected_split_cap,
+                        heads,
+                    )?;
+                let mut entries = std::collections::BTreeMap::new();
+                for e in manifest["programs"].as_array().unwrap() {
+                    let name = e["name"].as_str().unwrap();
+                    if name.starts_with("lfm3_") {
+                        entries.insert(
+                            name,
+                            crate::placement::inventory::ProgramEntry::from_manifest(e)?,
+                        );
+                    }
+                }
+                let resolved = RankPrograms::resolve(
+                    world,
+                    KvFormats::default(),
+                    prefill_rows.max(decode_rows),
+                    |contract| {
+                        let entry = entries.get(contract.name.as_str()).unwrap();
+                        contract.validate(&entry.spec, decode_rows)?;
+                        let scratch = contract.scratch(&entry.spec)?;
+                        if contract.name.contains("full_gated") {
+                            assert_eq!(scratch, expected_full_scratch);
+                        }
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(resolved.full_split_row_capacity, expected_split_cap);
+
+                // Even when FFN scratch is larger than full-attention scratch, an undersized or
+                // mismatched full-attention scratch entry must fail closed in Contract::scratch.
+                let full_name = format!(
+                    "lfm3_tp{world}_full_gated_{}",
+                    KvFormats::default().full.program_tag()
+                );
+                for bad_scratch in [expected_full_scratch - 1, expected_full_scratch + 1024] {
+                    let mut bad_manifest = manifest.clone();
+                    bad_manifest["programs"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|e| e["name"] == full_name)
+                        .unwrap()["scratch_bytes_at_capacity"]["scratch"] = json!(bad_scratch);
+                    assert!(
+                        inventory(&bad_manifest, world, KvFormats::default()).is_err(),
+                        "world={world} cap={expected_split_cap} bad_scratch={bad_scratch}"
+                    );
+                }
+
+                // Mismatched split_row_capacity or max_splits fails closed.
+                let mut bad_split_cap = manifest.clone();
+                bad_split_cap["programs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|e| e["name"] == full_name)
+                    .unwrap()["geometry"]["split_row_capacity"] = json!(expected_split_cap / 2);
+                assert!(inventory(&bad_split_cap, world, KvFormats::default()).is_err());
+
+                let mut bad_max_splits = manifest.clone();
+                bad_max_splits["programs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|e| e["name"] == full_name)
+                    .unwrap()["geometry"]["max_splits"] = json!(16);
+                assert!(inventory(&bad_max_splits, world, KvFormats::default()).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

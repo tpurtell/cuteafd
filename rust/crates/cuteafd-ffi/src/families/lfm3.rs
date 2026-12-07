@@ -30,6 +30,33 @@ pub const fn full_attention_scratch_bytes(split_row_capacity: usize, heads: usiz
     align1024(records * HEAD_DIM * 4) + align1024(records * 4)
 }
 
+/// Overflow-checked aligned UV + LSE scratch extent for `lfm3_tp{1,2}_full_gated_*`.
+pub fn checked_full_attention_scratch_bytes(
+    split_row_capacity: usize,
+    heads: usize,
+) -> Result<usize> {
+    let align1024 = |n: usize| -> Result<usize> {
+        n.checked_add(1023)
+            .map(|v| (v / 1024) * 1024)
+            .context("LFM3 full-attention scratch alignment overflow")
+    };
+    let records = split_row_capacity
+        .checked_mul(heads)
+        .context("LFM3 full-attention split-row record overflow")?;
+    let uv = align1024(
+        records
+            .checked_mul(HEAD_DIM * 4)
+            .context("LFM3 full-attention UV scratch overflow")?,
+    )?;
+    let lse = align1024(
+        records
+            .checked_mul(4)
+            .context("LFM3 full-attention LSE scratch overflow")?,
+    )?;
+    uv.checked_add(lse)
+        .context("LFM3 full-attention scratch total overflow")
+}
+
 fn validate_abi(
     name: &str,
     entry: &Value,
@@ -212,7 +239,7 @@ fn validate_full_gated(
         let map = scratch
             .as_object()
             .with_context(|| format!("{name}: invalid scratch_bytes_at_capacity"))?;
-        let expected = full_attention_scratch_bytes(split_row_capacity, heads) as u64;
+        let expected = checked_full_attention_scratch_bytes(split_row_capacity, heads)? as u64;
         ensure!(
             map.len() == 1 && map.get("scratch").and_then(Value::as_u64) == Some(expected),
             "{name}: expected scratch={expected}, found {scratch}"
@@ -785,6 +812,17 @@ mod tests {
         assert_eq!(qkvg_width(2), 1544);
         assert_eq!(full_attention_scratch_bytes(4096, 16), 33_816_576);
         assert_eq!(full_attention_scratch_bytes(4096, 8), 16_908_288);
+        for heads in [8usize, 16] {
+            for cap in [32usize, 64, 512, 4096] {
+                assert_eq!(
+                    checked_full_attention_scratch_bytes(cap, heads)?,
+                    full_attention_scratch_bytes(cap, heads),
+                    "cap={cap} heads={heads}"
+                );
+            }
+        }
+        assert!(checked_full_attention_scratch_bytes(usize::MAX, 16).is_err());
+        assert!(checked_full_attention_scratch_bytes(usize::MAX / 16, 16).is_err());
 
         // Verify exact record_bytes parity against sparkinfer @ 94d7f416 receipts.
         for (layout, tp1, tp2) in [

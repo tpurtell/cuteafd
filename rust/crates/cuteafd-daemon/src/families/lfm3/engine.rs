@@ -172,6 +172,7 @@ impl<'a> Engine<'a> {
                 programs: kernels,
                 index,
             };
+            rank.validate_full_attention_scratch()?;
             rank.initialize_rope(&cfg)?;
             ranks.push(rank);
         }

@@ -2,6 +2,7 @@
 #include "../shared/src/rdma_endpoint_destroy.h"
 #include "../shared/src/rdma_landing_slots.h"
 #include "../shared/src/rdma_pci_topology.h"
+#include "../shared/src/vocabulary_head_policy.h"
 
 #include <cassert>
 #include <cstring>
@@ -354,6 +355,100 @@ void test_rdma_abi() {
   assert(protocol_loopback.response_bytes == response_frame.size());
 }
 
+void test_vocabulary_head_policy() {
+  using cuteafd::VocabularyHeadGemmMath;
+  using cuteafd::VocabularyHeadLaunch;
+  using cuteafd::VocabularyHeadRole;
+
+  assert(std::strcmp(cuteafd::vocabulary_head_blas_owner(VocabularyHeadRole::MarkovDrafter),
+                     "v41/blas/markov") == 0);
+  assert(std::strcmp(cuteafd::vocabulary_head_blas_owner(VocabularyHeadRole::Vocabulary),
+                     "shared/blas/vocabulary") == 0);
+
+  // Every admitted vocabulary width (including LFM3/Qwen4 2048 and Qwen3.5 3072)
+  // is valid in both mode 0 (Gemm) and mode 1 (TensorLt) and receives pedantic
+  // FP32 math on ExactPedantic.
+  for (int32_t width : {1024, 2048, 2560, 3072, 4096, 5120, 6144, 7168, 16384}) {
+    for (int32_t vocab : {64000, 128000, 129280, 154880, 248320}) {
+      assert(cuteafd::vocabulary_head_create_valid(
+          VocabularyHeadRole::Vocabulary, width, 64, vocab, 0));
+      assert(cuteafd::vocabulary_head_create_valid(
+          VocabularyHeadRole::Vocabulary, width, 64, vocab, 1));
+    }
+    assert(!cuteafd::vocabulary_head_create_valid(
+        VocabularyHeadRole::Vocabulary, width, 64, 128000, 2));
+    assert(cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 0, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::ExactPedantic));
+    assert(cuteafd::vocabulary_head_gemm_math(
+               VocabularyHeadRole::Vocabulary, VocabularyHeadLaunch::ExactPedantic) ==
+           VocabularyHeadGemmMath::PedanticFp32);
+    assert(cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 0, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::HeuristicTensor));
+    assert(cuteafd::vocabulary_head_gemm_math(
+               VocabularyHeadRole::Vocabulary, VocabularyHeadLaunch::HeuristicTensor) ==
+           VocabularyHeadGemmMath::HeuristicTensor);
+    assert(cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 1, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::InvariantTensorLt));
+    // Mode mismatches fail closed.
+    assert(!cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 1, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::ExactPedantic));
+    assert(!cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 1, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::HeuristicTensor));
+    assert(!cuteafd::vocabulary_head_launch_valid(
+        VocabularyHeadRole::Vocabulary, 0, width, 64,
+        VocabularyHeadRole::Vocabulary, width, 16, VocabularyHeadLaunch::InvariantTensorLt));
+  }
+
+  // Invalid widths, row bounds, and vocab bounds fail closed.
+  for (int32_t bad_width : {0, 256, 960, 2049, 16448}) {
+    assert(!cuteafd::vocabulary_head_create_valid(
+        VocabularyHeadRole::Vocabulary, bad_width, 64, 128000, 0));
+  }
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::Vocabulary, 2048, 0, 128000, 0));
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::Vocabulary, 2048, 65537, 128000, 0));
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::Vocabulary, 2048, 64, 0, 0));
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::Vocabulary, 2048, 64, 262145, 0));
+
+  // Markov drafter keeps width=256, mode=0, heuristic tensor GEMM, and refuses
+  // cross-role or pedantic/Lt routes.
+  assert(cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::MarkovDrafter, 256, 32, 129280, 0));
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::MarkovDrafter, 256, 32, 129280, 1));
+  assert(!cuteafd::vocabulary_head_create_valid(
+      VocabularyHeadRole::MarkovDrafter, 2048, 32, 129280, 0));
+  assert(cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::MarkovDrafter, 0, 256, 32,
+      VocabularyHeadRole::MarkovDrafter, 256, 8, VocabularyHeadLaunch::HeuristicTensor));
+  assert(cuteafd::vocabulary_head_gemm_math(
+             VocabularyHeadRole::MarkovDrafter, VocabularyHeadLaunch::HeuristicTensor) ==
+         VocabularyHeadGemmMath::HeuristicTensor);
+  assert(!cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::MarkovDrafter, 0, 256, 32,
+      VocabularyHeadRole::MarkovDrafter, 256, 8, VocabularyHeadLaunch::ExactPedantic));
+  assert(!cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::MarkovDrafter, 0, 256, 32,
+      VocabularyHeadRole::Vocabulary, 256, 8, VocabularyHeadLaunch::ExactPedantic));
+  assert(!cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::Vocabulary, 0, 2048, 64,
+      VocabularyHeadRole::MarkovDrafter, 256, 8, VocabularyHeadLaunch::HeuristicTensor));
+  assert(!cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::Vocabulary, 0, 2048, 64,
+      VocabularyHeadRole::Vocabulary, 2048, 0, VocabularyHeadLaunch::ExactPedantic));
+  assert(!cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::Vocabulary, 0, 2048, 64,
+      VocabularyHeadRole::Vocabulary, 2048, 65, VocabularyHeadLaunch::ExactPedantic));
+}
+
 }  // namespace
 
 int main() {
@@ -369,6 +464,7 @@ int main() {
   test_rdma_landing_slots_rotate_independently_of_header_ring();
   test_rdma_pci_topology();
   test_rdma_abi();
+  test_vocabulary_head_policy();
   std::cout << "cuteafd_native_selftest passed\n";
   return 0;
 }

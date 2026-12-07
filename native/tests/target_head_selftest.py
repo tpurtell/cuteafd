@@ -9,7 +9,7 @@ rows (unit-RMS Gaussian rows times the norm weight, BF16) and compares three rou
 product of the same BF16 operands:
 
 - pedantic: `cuteafd_vocabulary_head_launch_width`, cuBLAS with CUBLAS_COMPUTE_32F_PEDANTIC (FP32
-  products and sums on CUDA cores) when the width is 4096 or more;
+  products and sums on CUDA cores) at every admitted vocabulary width;
 - few: `cuteafd_vocab_head_rows`, FP32 products and sums, one read of the head per 8 rows (up to
   24 rows, widths it admits);
 - tensor: `cuteafd_vocabulary_head_launch_tensor_op`, BF16 tensor cores with FP32 accumulation.
