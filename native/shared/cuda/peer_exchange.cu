@@ -127,6 +127,47 @@ __global__ void push_planes(Planes planes, uint32_t* flag, uint32_t* state,
   }
 }
 
+template<bool Diagnostic = false>
+__global__ void push_planes_live(Planes planes, uint32_t* flag, uint32_t* state,
+    const uint32_t* live_rows_ptr, cuteafd_peer_diagnostic_t diagnostic = {}) {
+  if constexpr (Diagnostic) diagnostic_push_enter(diagnostic);
+  const uint64_t live = uint64_t(*live_rows_ptr);
+  uint64_t first[CUTEAFD_PEER_MAX_PLANES + 1];
+  first[0] = 0;
+  for (uint32_t p = 0; p < CUTEAFD_PEER_MAX_PLANES; ++p) {
+    uint64_t add = 0;
+    if (p < planes.count) {
+      const uint64_t r = planes.plane[p].rows < live ? planes.plane[p].rows : live;
+      add = r * (planes.plane[p].row_bytes / 16);
+    }
+    first[p + 1] = first[p] + add;
+  }
+  const uint64_t units = first[planes.count];
+  const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < units; i += stride) {
+    uint32_t p = 0;
+    while (i >= first[p + 1]) ++p;
+    const cuteafd_peer_plane_t& plane = planes.plane[p];
+    const uint64_t per_row = plane.row_bytes / 16, unit = i - first[p];
+    const uint64_t row = unit / per_row, column = unit % per_row;
+    reinterpret_cast<uint4*>(static_cast<uint8_t*>(plane.destination) + row * plane.destination_pitch)[column] =
+        reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(plane.source) + row * plane.source_pitch)[column];
+  }
+  if (!flag) return;
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (atomicAdd(&state[1], 1u) == gridDim.x - 1) {
+      __threadfence_system();
+      state[1] = 0;
+      const uint32_t sequence = state[0] + 1;
+      state[0] = sequence;
+      store_release_sys(flag, sequence);
+      if constexpr (Diagnostic) diagnostic_published(diagnostic, sequence);
+    }
+  }
+}
+
 __device__ __forceinline__ uint64_t global_ns() {
   uint64_t ns;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
@@ -451,7 +492,7 @@ extern "C" int32_t cuteafd_peer_exchange_initialize() {
   // first launch may wait for the device to idle, which a spinning wait never does.
   cudaFuncAttributes attributes{};
   for (const void* kernel : {reinterpret_cast<const void*>(push_signal<false>), reinterpret_cast<const void*>(push_planes<false>),
-       reinterpret_cast<const void*>(wait_flag),
+       reinterpret_cast<const void*>(push_planes_live<false>), reinterpret_cast<const void*>(wait_flag),
        reinterpret_cast<const void*>(add_bf16), reinterpret_cast<const void*>(add_bf16_live),
        reinterpret_cast<const void*>(host_signal),
        reinterpret_cast<const void*>(copy_regions), reinterpret_cast<const void*>(pull_frames)}) {
@@ -538,6 +579,48 @@ static int32_t launch_push_planes(const cuteafd_peer_plane_t* planes, uint32_t c
 extern "C" int32_t cuteafd_peer_push_planes(const cuteafd_peer_plane_t* planes, uint32_t count, uint32_t* flag,
     uint32_t* send_state, uint32_t blocks, void* stream) {
   return launch_push_planes(planes, count, flag, send_state, blocks, stream, nullptr);
+}
+
+extern "C" int32_t cuteafd_peer_push_planes_live(const cuteafd_peer_plane_t* planes, uint32_t count,
+    uint32_t* flag, uint32_t* send_state, uint32_t blocks,
+    const uint32_t* live_rows_ptr, void* stream) {
+  if (!live_rows_ptr) {
+    return launch_push_planes(planes, count, flag, send_state, blocks, stream, nullptr);
+  }
+  const auto live_addr = reinterpret_cast<uintptr_t>(live_rows_ptr);
+  if ((live_addr & 3) || live_addr > UINTPTR_MAX - sizeof(uint32_t) ||
+      !planes || !count || count > CUTEAFD_PEER_MAX_PLANES || !stream || (flag && !send_state) ||
+      (!flag && send_state))
+    return cudaErrorInvalidValue;
+  Planes packed{};
+  packed.count = count;
+  for (uint32_t p = 0; p < count; ++p) {
+    const cuteafd_peer_plane_t& plane = planes[p];
+    const auto dst = reinterpret_cast<uintptr_t>(plane.destination);
+    const auto src = reinterpret_cast<uintptr_t>(plane.source);
+    const auto misaligned = (dst | src | plane.row_bytes | plane.destination_pitch | plane.source_pitch) & 15;
+    if (misaligned || (plane.rows && (!plane.destination || !plane.source || !plane.row_bytes ||
+        plane.row_bytes > plane.destination_pitch || plane.row_bytes > plane.source_pitch)) ||
+        plane.rows > (1ull << 32) || plane.row_bytes > (1ull << 32))
+      return cudaErrorInvalidValue;
+    if (plane.rows) {
+      if ((plane.rows > 1 && plane.destination_pitch > (UINTPTR_MAX - plane.row_bytes) / (plane.rows - 1)) ||
+          (plane.rows > 1 && plane.source_pitch > (UINTPTR_MAX - plane.row_bytes) / (plane.rows - 1)))
+        return cudaErrorInvalidValue;
+      const uint64_t dst_bytes = (plane.rows - 1) * plane.destination_pitch + plane.row_bytes;
+      const uint64_t src_bytes = (plane.rows - 1) * plane.source_pitch + plane.row_bytes;
+      if (dst > UINTPTR_MAX - dst_bytes || src > UINTPTR_MAX - src_bytes ||
+          !(dst + dst_bytes <= live_addr || live_addr + sizeof(uint32_t) <= dst))
+        return cudaErrorInvalidValue;
+    }
+    packed.plane[p] = plane;
+    packed.first_unit[p + 1] = packed.first_unit[p] + (plane.rows ? plane.rows * (plane.row_bytes / 16) : 0);
+  }
+  const uint64_t units = packed.first_unit[count];
+  for (uint32_t p = count; p < CUTEAFD_PEER_MAX_PLANES; ++p) packed.first_unit[p + 1] = units;
+  push_planes_live<false><<<default_blocks(units, blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      packed, flag, send_state, live_rows_ptr);
+  return cudaGetLastError();
 }
 
 static bool valid_diagnostic(const cuteafd_peer_diagnostic_t* d) {

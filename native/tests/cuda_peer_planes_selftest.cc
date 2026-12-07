@@ -152,6 +152,65 @@ int main() {
     check(cuteafd_peer_push_planes(&bad, 0, nullptr, nullptr, 0, A.stream) == cudaErrorInvalidValue);
     check(cuteafd_peer_push_planes(&bad, 1, A.control, nullptr, 0, A.stream) == cudaErrorInvalidValue);
   }
+
+  // 4. Fused `*live_rows_ptr` multi-plane push across CUDA graph replay: copies only
+  //    rows `0..min(plane.rows, *live_rows_ptr)`, leaves inactive/guard rows untouched,
+  //    publishes the next sequence even when `*live_rows_ptr == 0`, and rejects bad pointers.
+  {
+    Side& A = side[0];
+    Side& B = side[1];
+    check(cudaSetDevice(A.device) == cudaSuccess);
+    uint32_t* live_rows = nullptr;
+    check(cudaMalloc(&live_rows, sizeof(uint32_t)) == cudaSuccess);
+    const cuteafd_peer_plane_t planes[4] = {
+        {A.local, A.buffer, 7, 1024, 2048, 1152},
+        {B.recv, A.buffer + 16384, 7, 1024, 2048, 1152},
+        {B.recv + 100000, A.buffer, 0, 0, 0, 0},
+        {B.recv + 1024 + 32768, A.buffer + 65536, 5, 512, 2048, 512},
+    };
+    check(cuteafd_peer_push_planes_live(planes, 4, B.control, A.control + 1, 0,
+        reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(live_rows) + 1), A.stream) == cudaErrorInvalidValue);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    check(cudaStreamBeginCapture(A.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+    check(cuteafd_peer_push_planes_live(planes, 4, B.control, A.control + 1, 0, live_rows, A.stream) == cudaSuccess);
+    check(cudaStreamEndCapture(A.stream, &graph) == cudaSuccess);
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+    for (uint32_t live : {0u, 1u, 5u, 7u, 9u}) {
+      check(cudaSetDevice(A.device) == cudaSuccess);
+      check(cudaMemset(A.local, 0xEE, kBytes) == cudaSuccess);
+      check(cudaMemcpy(live_rows, &live, sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+      check(cudaDeviceSynchronize() == cudaSuccess);
+      check(cudaSetDevice(B.device) == cudaSuccess);
+      check(cudaMemset(B.recv, 0xEE, kBytes) == cudaSuccess);
+      check(cudaDeviceSynchronize() == cudaSuccess);
+      check(cudaSetDevice(A.device) == cudaSuccess);
+      check(cudaGraphLaunch(exec, A.stream) == cudaSuccess);
+      check(cudaSetDevice(B.device) == cudaSuccess);
+      check(cuteafd_peer_wait(B.control, B.control + 3, B.stream) == cudaSuccess);
+      check(cudaStreamSynchronize(B.stream) == cudaSuccess);
+      check(cudaSetDevice(A.device) == cudaSuccess);
+      check(cudaStreamSynchronize(A.stream) == cudaSuccess);
+      const auto local = read(A.device, A.local, kBytes);
+      const auto recv = read(B.device, B.recv, kBytes);
+      const size_t r7 = live < 7 ? live : 7;
+      const size_t r5 = live < 5 ? live : 5;
+      for (size_t i = 0; i < 8 * 2048; ++i) {
+        const size_t row = i / 2048, col = i % 2048;
+        check(local[i] == (row < r7 && col < 1024 ? src[0][row * 1152 + col] : 0xEE));
+        check(recv[i] == (row < r7 && col < 1024 ? src[0][16384 + row * 1152 + col] : 0xEE));
+      }
+      for (size_t i = 0; i < 6 * 2048; ++i) {
+        const size_t row = i / 2048, col = i % 2048, at = 1024 + 32768 + i;
+        check(recv[at] == (row < r5 && col < 512 ? src[0][65536 + row * 512 + col] : 0xEE));
+      }
+      check(recv[100000] == 0xEE);
+    }
+    check(cudaSetDevice(A.device) == cudaSuccess);
+    check(cudaGraphExecDestroy(exec) == cudaSuccess);
+    check(cudaGraphDestroy(graph) == cudaSuccess);
+    check(cudaFree(live_rows) == cudaSuccess);
+  }
   for (auto& s : side) {
     check(cudaSetDevice(s.device) == cudaSuccess);
     check(cudaStreamSynchronize(s.stream) == cudaSuccess);

@@ -146,6 +146,30 @@ int main() {
       }
     }
     Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
+    // Single-launch fused fence-free `cuteafd_interleave_bf16_live_async`:
+    // verify uint4/uint32/uint16 widths across graph replay with guard row.
+    if(cuteafd_interleave_bf16_live_async(dst,gate,up,width,bucket,
+           reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(live_rows)+1),stream)!=cudaErrorInvalidValue ||
+       cuteafd_interleave_bf16_live_async(dst,gate,up,width+1,bucket,live_rows,stream)!=cudaErrorInvalidValue ||
+       cuteafd_interleave_bf16_live_async(dst,dst,up,width,bucket,live_rows,stream)!=cudaErrorInvalidValue)
+      throw std::runtime_error("invalid fused live interleave accepted");
+    Check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+    Check(static_cast<cudaError_t>(cuteafd_interleave_bf16_live_async(dst,gate,up,width,bucket,live_rows,stream)));
+    Check(cudaStreamEndCapture(stream,&graph));Check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
+    for(uint32_t live: {0u,1u,5u,8u,9u}) {
+      FillSync(dst,0xa5,guard_rows*2*width);
+      UploadSync(live_rows,&live,sizeof(uint32_t));
+      Check(cudaGraphLaunch(executable,stream));Check(cudaStreamSynchronize(stream));
+      Check(cudaMemcpy(h_dst.data(),dst,h_dst.size(),cudaMemcpyDeviceToHost));
+      const size_t copied=size_t(live)<bucket?size_t(live):bucket;
+      for(size_t row=0;row<guard_rows;++row)for(size_t col=0;col<width;++col) {
+        const uint8_t want_gate=row<copied?h_gate[row*width+col]:uint8_t(0xa5);
+        const uint8_t want_up=row<copied?h_up[row*width+col]:uint8_t(0xa5);
+        if(h_dst[row*2*width+col]!=want_gate || h_dst[row*2*width+width+col]!=want_up)
+          throw std::runtime_error("fused live interleave payload or inactive/guard-row mismatch");
+      }
+    }
+    Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
     Check(cudaStreamDestroy(stream));Check(cudaFree(live_rows));
     Check(cudaFree(dst));Check(cudaFree(up));Check(cudaFree(gate));
     ++checks;

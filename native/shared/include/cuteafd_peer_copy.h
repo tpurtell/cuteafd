@@ -25,6 +25,15 @@ int32_t cuteafd_peer_copy_rows_async(void* destination,const void* source,
 int32_t cuteafd_peer_copy_rows_live_async(void* destination,const void* source,
     uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,
     const uint32_t* live_rows_ptr,void* stream);
+// Intra-GPU fused BF16 gate/up row interleave without system-scope fences:
+// for each row `r < min(rows, *live_rows_ptr)` (or `rows` when `live_rows_ptr`
+// is null), copies `gate[r]` to `destination[2*r]` and `up[r]` to
+// `destination[2*r + 1]` (each `row_bytes` bytes; positive and 2-byte aligned,
+// `rows` 1..4096). All buffers must be local, disjoint, 2-byte aligned, and
+// live through async completion and every CUDA graph replay.
+int32_t cuteafd_interleave_bf16_live_async(void* destination,const void* gate,
+    const void* up,uint64_t row_bytes,uint64_t rows,
+    const uint32_t* live_rows_ptr,void* stream);
 #ifdef __cplusplus
 }
 #endif

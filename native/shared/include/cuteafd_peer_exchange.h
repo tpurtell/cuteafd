@@ -50,6 +50,15 @@ typedef struct cuteafd_peer_plane {
 // both null: copy only. Graph-capturable (the planes are kernel arguments).
 int32_t cuteafd_peer_push_planes(const cuteafd_peer_plane_t* planes, uint32_t count, uint32_t* flag,
     uint32_t* send_state, uint32_t blocks, void* stream);
+// Zero-waste `*live_rows_ptr` variant of `cuteafd_peer_push_planes`: when
+// `live_rows_ptr` is non-null (4-byte aligned readable device u32 on the
+// sender's device, disjoint from destinations), clamps each plane's copied row
+// count to `min(plane.rows, *live_rows_ptr)` inside the single fused launch,
+// then publishes the next sequence to `flag` via the same arrival counter and
+// `send_state`. Null delegates to `cuteafd_peer_push_planes`.
+int32_t cuteafd_peer_push_planes_live(const cuteafd_peer_plane_t* planes, uint32_t count,
+    uint32_t* flag, uint32_t* send_state, uint32_t blocks,
+    const uint32_t* live_rows_ptr, void* stream);
 // On B's stream: one warp spins until `flag` reaches the next expected
 // sequence (acquire), so later work on the stream sees the pushed bytes. After
 // 60 s without it (the peer's stream failed or was never fed) the kernel traps:

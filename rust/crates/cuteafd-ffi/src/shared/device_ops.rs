@@ -296,7 +296,14 @@ type PeerCopyFn = unsafe extern "C" fn(*mut c_void,*const c_void,u64,*mut c_void
 /// coupling across lane-local event waits and keeping captured CUDA graphs kernel-only.
 type PeerRowsFn = unsafe extern "C" fn(*mut c_void,*const c_void,u64,u64,u64,u64,*mut c_void)->i32;
 type PeerRowsLiveFn = unsafe extern "C" fn(*mut c_void,*const c_void,u64,u64,u64,u64,*const u32,*mut c_void)->i32;
-pub struct DeviceRowCopy<'a> { _library: &'a NativeLibrary, launch: PeerCopyFn, rows: PeerRowsFn, rows_live: Option<PeerRowsLiveFn> }
+type InterleaveBf16LiveFn = unsafe extern "C" fn(*mut c_void,*const c_void,*const c_void,u64,u64,*const u32,*mut c_void)->i32;
+pub struct DeviceRowCopy<'a> {
+    _library: &'a NativeLibrary,
+    launch: PeerCopyFn,
+    rows: PeerRowsFn,
+    rows_live: Option<PeerRowsLiveFn>,
+    interleave_bf16_live: Option<InterleaveBf16LiveFn>,
+}
 /// Compatibility alias for V4.1 and existing callers; physically identical to [`DeviceRowCopy`].
 pub type V41PeerCopy<'a> = DeviceRowCopy<'a>;
 impl NativeLibrary {
@@ -305,7 +312,8 @@ impl NativeLibrary {
         ensure!(unsafe { initialize() }==0,"peer copy initialization failed");
         Ok(DeviceRowCopy { _library:self,launch:unsafe { *self.lib.get(b"cuteafd_peer_copy_async")? },
             rows:unsafe { *self.lib.get(b"cuteafd_peer_copy_rows_async")? },
-            rows_live:unsafe { self.lib.get::<PeerRowsLiveFn>(b"cuteafd_peer_copy_rows_live_async").ok().map(|s| *s) } })
+            rows_live:unsafe { self.lib.get::<PeerRowsLiveFn>(b"cuteafd_peer_copy_rows_live_async").ok().map(|s| *s) },
+            interleave_bf16_live:unsafe { self.lib.get::<InterleaveBf16LiveFn>(b"cuteafd_interleave_bf16_live_async").ok().map(|s| *s) } })
     }
 
     pub fn v41_peer_copy(&self) -> Result<V41PeerCopy<'_>> {
@@ -377,6 +385,15 @@ impl DeviceRowCopy<'_> {
             Self::validate_interleave_bf16(destination, gate, up, rows, width)?;
         ensure!(dst_end <= live_addr || live_addr + 4 <= dst_start,
             "gate/up live interleave live_rows_ptr overlaps destination");
+        if let Some(fused) = self.interleave_bf16_live {
+            // SAFETY: validated local disjoint buffers, alignment, bounds, and caller-guaranteed
+            // live device `u32` storage for `live_rows_ptr` through async completion / replay.
+            let status = unsafe {
+                fused(destination.ptr, gate.ptr, up.ptr, row_bytes as u64, rows as u64, live_rows_ptr, stream)
+            };
+            self._library.status_to_result("SM fused live interleave", status)?;
+            return Ok(());
+        }
         let second = CuteafdDeviceBuffer { ptr: destination.ptr.wrapping_byte_add(row_bytes),
             bytes: destination.bytes - row_bytes, ..destination };
         // SAFETY: validated disjoint buffers, pitches, alignment, and caller-guaranteed
@@ -471,7 +488,7 @@ mod draft_failure_tests {
         unsafe extern "C" fn launch(_: *mut c_void, _: *const c_void, _: u64, _: *mut c_void) -> i32 { 98 }
         unsafe extern "C" fn rows(_: *mut c_void, _: *const c_void, _: u64, _: u64, _: u64, _: u64, _: *mut c_void) -> i32 { 98 }
         unsafe extern "C" fn rows_live(_: *mut c_void, _: *const c_void, _: u64, _: u64, _: u64, _: u64, _: *const u32, _: *mut c_void) -> i32 { 98 }
-        let copy = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live) };
+        let copy = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: None };
         let b = CuteafdDeviceBuffer { ptr: 0x1000usize as *mut c_void, bytes: 16, device_id: 0, flags: 0 };
         let live = 0x2000usize as *const u32;
         // SAFETY: the injected entry points do not dereference synthetic buffers.
@@ -493,8 +510,8 @@ mod draft_failure_tests {
         let gate = CuteafdDeviceBuffer { ptr: 0x20000usize as *mut c_void, bytes: 32, device_id: 0, flags: 0 };
         let up = CuteafdDeviceBuffer { ptr: 0x30000usize as *mut c_void, bytes: 32, device_id: 0, flags: 0 };
         let live = 0x40000usize as *const u32;
-        let copy = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live) };
-        let missing = DeviceRowCopy { _library: &library, launch, rows, rows_live: None };
+        let copy = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: None };
+        let missing = DeviceRowCopy { _library: &library, launch, rows, rows_live: None, interleave_bf16_live: None };
         // SAFETY: synthetic entry points do not dereference buffers.
         unsafe {
             assert!(copy.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut()).is_ok());
@@ -563,6 +580,42 @@ mod draft_failure_tests {
         assert!(unsafe {
             narrow.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 0, &live_word, std::ptr::null_mut())
         }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_interleave_prefers_fused_symbol_when_present() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FUSED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let library = crate::tests::draft_failure_library()?;
+        unsafe extern "C" fn launch(_: *mut c_void, _: *const c_void, _: u64, _: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn rows(_: *mut c_void, _: *const c_void, _: u64, _: u64, _: u64, _: u64, _: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn rows_live(_: *mut c_void, _: *const c_void, _: u64, _: u64, _: u64, _: u64, _: *const u32, _: *mut c_void) -> i32 {
+            FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn fused_ok(_: *mut c_void, _: *const c_void, _: *const c_void, row_bytes: u64, r: u64, _: *const u32, _: *mut c_void) -> i32 {
+            assert_eq!((row_bytes, r), (8, 4));
+            FUSED_CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn fused_err(_: *mut c_void, _: *const c_void, _: *const c_void, _: u64, _: u64, _: *const u32, _: *mut c_void) -> i32 { 98 }
+        let dst = CuteafdDeviceBuffer { ptr: 0x10000usize as *mut c_void, bytes: 64, device_id: 0, flags: 0 };
+        let gate = CuteafdDeviceBuffer { ptr: 0x20000usize as *mut c_void, bytes: 32, device_id: 0, flags: 0 };
+        let up = CuteafdDeviceBuffer { ptr: 0x30000usize as *mut c_void, bytes: 32, device_id: 0, flags: 0 };
+        let live = 0x40000usize as *const u32;
+        FUSED_CALLS.store(0, Ordering::Relaxed);
+        FALLBACK_CALLS.store(0, Ordering::Relaxed);
+        let ok = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: Some(fused_ok) };
+        let fail = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: Some(fused_err) };
+        // SAFETY: synthetic entry points do not dereference buffers.
+        unsafe {
+            ok.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut())?;
+            assert_eq!(FUSED_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(FALLBACK_CALLS.load(Ordering::Relaxed), 0);
+            crate::tests::assert_draft_native_failure(fail.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut()));
+        }
         Ok(())
     }
 }

@@ -660,6 +660,41 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// True when the loaded native library exports the single-launch fused
+    /// `cuteafd_peer_push_planes_live` kernel.
+    pub fn has_peer_push_planes_live(&self) -> bool {
+        type F = unsafe extern "C" fn(*const PeerPlane, u32, *mut u32, *mut u32, u32, *const u32, *mut c_void) -> i32;
+        // SAFETY: symbol lookup only; no native code is executed.
+        unsafe { self.lib.get::<F>(b"cuteafd_peer_push_planes_live").is_ok() }
+    }
+
+    /// Zero-waste `*live_rows_ptr` single-launch variant of [`Self::peer_push_planes`]:
+    /// clamps each plane's copied row count to `min(plane.rows, *live_rows_ptr)` inside
+    /// one fused kernel launch, then publishes the sequence to `flag` via the same
+    /// block-arrival counter and `send_state`.
+    ///
+    /// # Safety
+    /// As [`Self::peer_push_planes`], plus when `live_rows_ptr` is non-null it points to
+    /// an initialized 4-byte aligned device `u32` on the current (source) device, disjoint
+    /// from every plane destination, live through completion and every CUDA graph replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn peer_push_planes_live(
+        &self,
+        planes: &[PeerPlane],
+        link: Option<(*mut u32, *mut u32)>,
+        blocks: u32,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        type F = unsafe extern "C" fn(*const PeerPlane, u32, *mut u32, *mut u32, u32, *const u32, *mut c_void) -> i32;
+        ensure!((1..=PEER_MAX_PLANES).contains(&planes.len()), "{} planes in one live push", planes.len());
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_peer_push_planes_live") }?;
+        let (flag, send_state) = link.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
+        let status = unsafe { f(planes.as_ptr(), planes.len() as u32, flag, send_state, blocks, live_rows_ptr, stream) };
+        ensure!(status == 0, "live peer push of {} planes failed with CUDA error {status}", planes.len());
+        Ok(())
+    }
+
     /// Publishes a host mailbox on `stream`: writes `words` to `descriptor`,
     /// then the next sequence to `flag` (see `cuteafd_host_signal`).
     ///

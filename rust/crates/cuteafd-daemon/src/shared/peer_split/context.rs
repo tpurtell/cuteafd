@@ -281,10 +281,13 @@ impl<'a> ContextExchange<'a> {
         Ok(Self { library, ranks, layout, storage: [storage0, storage1], row_copy: [copy0, copy1], abort })
     }
 
-    /// Verify that both ranks initialized SM row-copy handles with live-row support.
-    /// Must be checked before admitting zero-waste `*live_rows_ptr` Context graphs so
-    /// an init failure on either rank surfaces its original diagnostic before any push.
+    /// Verify that both ranks can issue zero-waste `*live_rows_ptr` Context pushes
+    /// (preferring fused `cuteafd_peer_push_planes_live`, preloaded by `peer_exchange_initialize`
+    /// in [`Self::new`], and falling back to per-rank SM `row_copy` handles otherwise).
     pub fn check_live_ready(&self) -> Result<()> {
+        if self.library.has_peer_push_planes_live() {
+            return Ok(());
+        }
         check_live_row_copy_handles(&self.row_copy, cuteafd_ffi::DeviceRowCopy::has_live)
     }
 
@@ -367,8 +370,10 @@ impl<'a> ContextExchange<'a> {
     }
 
     /// Zero-waste `*live_rows_ptr` variant of [`Self::push`]: copies only rows
-    /// `0..min(rows, *live_rows_ptr)` for each plane via `cuteafd_peer_copy_rows_live_async`,
-    /// then publishes the exact same (`slot`, `exchange`) sequence flag via a 0-row signal push.
+    /// `0..min(rows, *live_rows_ptr)` for each plane and publishes the exact same
+    /// (`slot`, `exchange`) sequence flag. Uses the single-launch fused
+    /// `cuteafd_peer_push_planes_live` kernel when available, falling back to
+    /// `cuteafd_peer_copy_rows_live_async` + a 0-row signal push on older libraries.
     ///
     /// # Safety
     /// `live_rows_ptr` must be a non-null, 4-byte aligned, initialized device `u32` on
@@ -386,6 +391,41 @@ impl<'a> ContextExchange<'a> {
         let live_addr = live_rows_ptr as usize;
         ensure!(live_addr.is_multiple_of(4) && live_addr.checked_add(4).is_some(),
             "context live-row push live_rows_ptr alignment/overflow");
+        let to = 1 - from;
+        let link = (self.control(to, slot, exchange), self.control(from, slot, exchange).wrapping_add(1));
+        if self.library.has_peer_push_planes_live() && (1..=cuteafd_ffi::peer_exchange::PEER_MAX_PLANES).contains(&planes.len()) {
+            let mut raw_planes = Vec::with_capacity(planes.len());
+            for &(dst_rank, plane) in planes {
+                let rows = usize::try_from(plane.rows)?;
+                let width = usize::try_from(plane.row_bytes)?;
+                let dst_pitch = usize::try_from(plane.destination_pitch)?;
+                let src_pitch = usize::try_from(plane.source_pitch)?;
+                ensure!(rows > 0 && width > 0 && dst_pitch >= width && src_pitch >= width,
+                    "context live-row push invalid plane geometry");
+                let dst_bytes = (rows - 1).checked_mul(dst_pitch).and_then(|n| n.checked_add(width))
+                    .context("context live-row destination extent overflow")?;
+                let _src_bytes = (rows - 1).checked_mul(src_pitch).and_then(|n| n.checked_add(width))
+                    .context("context live-row source extent overflow")?;
+                let storage = self.storage[dst_rank].buffer;
+                let storage_start = storage.ptr as usize;
+                let storage_end = storage_start.checked_add(storage.bytes)
+                    .context("context exchange storage end overflow")?;
+                let dst_start = plane.destination as usize;
+                let dst_end = dst_start.checked_add(dst_bytes)
+                    .context("context live-row destination end overflow")?;
+                ensure!(dst_start >= storage_start && dst_end <= storage_end,
+                    "context live-row destination outside exchange storage");
+                ensure!(dst_end <= live_addr || live_addr + 4 <= dst_start,
+                    "context live-row push live_rows_ptr overlaps destination");
+                raw_planes.push(plane);
+            }
+            // SAFETY: peer access is enabled both ways (`new`); every plane destination lies
+            // inside this exchange's persistent storage and is disjoint from `live_rows_ptr`;
+            // sources and `live_rows_ptr` are stream-ordered and live through replay.
+            return on_device(self.library, self.ranks[from].device, || unsafe {
+                self.library.peer_push_planes_live(&raw_planes, Some(link), 0, live_rows_ptr, self.ranks[from].stream)
+            });
+        }
         let copy = match &self.row_copy[from] {
             Ok(copy) => copy,
             Err(error) => anyhow::bail!(
@@ -393,8 +433,6 @@ impl<'a> ContextExchange<'a> {
             ),
         };
         ensure!(copy.has_live(), "native library lacks cuteafd_peer_copy_rows_live_async");
-        let to = 1 - from;
-        let link = (self.control(to, slot, exchange), self.control(from, slot, exchange).wrapping_add(1));
         const SIGNAL_ONLY: [PeerPlane; 1] = [PeerPlane {
             destination: std::ptr::null_mut(),
             source: std::ptr::null(),

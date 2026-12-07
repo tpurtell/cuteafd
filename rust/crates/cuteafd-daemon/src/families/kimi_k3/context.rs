@@ -480,6 +480,18 @@ impl DecodeRows {
         Ok(())
     }
 
+    /// Zero-waste `*live_rows_ptr` bucket padding: masks inactive tail scalars
+    /// (`slots = -1`, `lengths = 0`, monotonic singleton `offsets = 0..=bucket`)
+    /// while leaving `tables` at `live * width * 4` bytes because tail rows have
+    /// `lengths = 0` and `*live_rows_ptr = live` exits before indexing `tables`.
+    pub(crate) fn pad_live(&mut self, bucket: usize) -> Result<()> {
+        ensure!((self.lengths.len() / 4..=self.decode_limit).contains(&bucket), "Kimi context decode padding extent");
+        self.slots.resize(bucket * 8, 0xff);
+        self.lengths.resize(bucket * 4, 0);
+        self.offsets = (0..=bucket as i32).flat_map(i32::to_le_bytes).collect();
+        Ok(())
+    }
+
     pub(crate) fn uploads(&self) -> [(&'static str, &[u8]); 4] {
         [("context slots", &self.slots), ("compact page tables", &self.tables), ("shard lengths", &self.lengths),
             ("context offsets", &self.offsets)]
@@ -711,6 +723,34 @@ mod tests {
         }}
         assert!(decode.bucket(0).is_err());
         assert!(decode.bucket(65).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pad_live_masks_tail_scalars_without_padding_compact_page_tables() -> Result<()> {
+        use super::super::device::SequenceRows;
+        let mut pool = cuteafd_engine::prefix::RefPagePool::parity(4, 64, 0);
+        pool.alloc_for(0..4)?;
+        for rank in 0..2 {
+            let mut metadata = DecodeRows::new(rank,
+                &[SequenceRows { slot: 0, start: 0, rows: 5, pages: &[0] }], 256, 1, &pool)?;
+            let orig_slots = metadata.slots.clone();
+            let orig_tables = metadata.tables.clone();
+            let orig_lengths = metadata.lengths.clone();
+            metadata.pad_live(16)?;
+            assert_eq!(metadata.rows, 5);
+            assert_eq!(&metadata.slots[..orig_slots.len()], &orig_slots[..]);
+            assert_eq!(&metadata.lengths[..orig_lengths.len()], &orig_lengths[..]);
+            assert!(metadata.slots[5 * 8..].iter().all(|&byte| byte == 0xff));
+            assert_eq!(metadata.slots.len(), 16 * 8);
+            assert!(metadata.lengths[5 * 4..].iter().all(|&byte| byte == 0));
+            assert_eq!(metadata.lengths.len(), 16 * 4);
+            assert_eq!(metadata.tables, orig_tables, "live compact page tables must not zero-pad dead tail rows");
+            assert_eq!(metadata.offsets.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>(), (0..=16i32).collect::<Vec<_>>());
+            assert!(metadata.pad_live(4).is_err());
+            assert!(metadata.pad_live(65).is_err());
+        }
         Ok(())
     }
 

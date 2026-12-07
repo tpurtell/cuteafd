@@ -1177,7 +1177,7 @@ impl<'a> LocalLane<'a> {
                 let mut decode = decode[self.rank].clone();
                 if metadata.gathered.is_none() {
                     if let Some(bucket) = self.decode_bucket_for(decode.rows)? {
-                        decode.pad(bucket)?;
+                        decode.pad_live(bucket)?;
                     } else if self.programs.dsa.is_none() {
                         decode.pad(owner.decode().bucket(decode.rows)?)?;
                     }
@@ -2972,11 +2972,12 @@ impl DsaRows {
             ("DSA selected lengths", &self.selected_lengths)]
     }
 
-    /// Pads inactive tail rows `live..bucket` with safe sentinels (`slots = -1`,
-    /// `lengths = 0`, `selected_lengths = 0`, zeroed page table rows, monotonic
-    /// singleton `cu_seqlens_q` `0..=bucket`) so bucketed DSA decode/verify graphs
-    /// never read out-of-bounds or mutate live index state.
-    fn pad_to_bucket(&mut self, live: usize, bucket: usize, width: usize) -> Result<()> {
+    /// Pads inactive tail rows `live..bucket` with safe scalar sentinels (`slots = -1`,
+    /// `lengths = 0`, `selected_lengths = 0`, monotonic singleton `cu_seqlens_q` `0..=bucket`)
+    /// so bucketed DSA decode/verify graphs never read out-of-bounds or mutate live index state.
+    /// `table` remains at `live * width * 4` bytes because tail rows have `lengths = 0` and
+    /// `*live_rows_ptr = live` exits before indexing `table`, avoiding `64 KiB/row` dead H2D.
+    fn pad_to_bucket(&mut self, live: usize, bucket: usize) -> Result<()> {
         ensure!(bucket >= live && self.lengths.len() == live * 4, "Kimi DSA bucket padding geometry");
         if bucket == live {
             return Ok(());
@@ -2992,7 +2993,6 @@ impl DsaRows {
             self.lengths.extend_from_slice(&0i32.to_le_bytes());
             self.selected_lengths.extend_from_slice(&0i32.to_le_bytes());
         }
-        self.table.resize(bucket * width * 4, 0);
         self.offsets = (0..=bucket as i32).flat_map(i32::to_le_bytes).collect();
         Ok(())
     }
@@ -3203,7 +3203,9 @@ impl AttentionRows {
     /// preserving `self.rows == live` while masking inactive tail rows `live..bucket`:
     /// - KDA: `slots = -1` pad sentinel (skips all state & replay writes) and `seq_first = row`
     ///   (keeps live rows contiguous with unchanged `seq_first`).
-    /// - MLA: `slots = -1`, `lengths = 0`, zeroed page table rows, monotonic singleton `cu_seqlens_q = 0..=bucket`.
+    /// - MLA: `slots = -1`, `lengths = 0`, monotonic singleton `cu_seqlens_q = 0..=bucket`
+    ///   (`page_table` stays at `live * width * 4` bytes because tail rows have `lengths = 0`
+    ///   and `*live_rows_ptr = live` exits early, avoiding `64 KiB/row` dead H2D).
     /// - DSA (when present): delegates to [`DsaRows::pad_to_bucket`].
     pub(super) fn pad_to_bucket(&mut self, bucket: usize, decode_limit: usize) -> Result<()> {
         let live = self.rows;
@@ -3226,10 +3228,9 @@ impl AttentionRows {
             self.mla_slots.extend_from_slice(&masked.kv_slot.to_le_bytes());
             self.lengths.extend_from_slice(&masked.cache_length.to_le_bytes());
         }
-        self.page_table.resize(bucket * self.width * 4, 0);
         self.offsets = (0..=bucket as i32).flat_map(i32::to_le_bytes).collect();
         if let Some(dsa) = self.dsa.as_mut() {
-            dsa.pad_to_bucket(live, bucket, self.width)?;
+            dsa.pad_to_bucket(live, bucket)?;
         }
         Ok(())
     }
@@ -5247,13 +5248,15 @@ mod expert_usage_tests {
         // KDA tail sentinels: slots = -1 (skips state/replay writes), seq_first = row (live seq_first stays contiguous).
         assert_eq!(i32s(&metadata.kda_slots), [2, 2, 2, 5, 5, -1, -1, -1]);
         assert_eq!(i32s(&metadata.kda_first), [0, 0, 0, 3, 3, 5, 6, 7]);
-        // MLA tail sentinels: slots = -1, lengths = 0, zeroed page_table, monotonic singleton cu_seqlens_q.
+        // MLA tail sentinels: slots = -1, lengths = 0, monotonic singleton cu_seqlens_q;
+        // page_table stays at live row extent (no dead 64 KiB/row H2D padding).
         assert_eq!(&i64s(&metadata.mla_slots)[5..], &[-1, -1, -1]);
         assert_eq!(&i32s(&metadata.lengths)[5..], &[0, 0, 0]);
-        assert!(metadata.page_table[5 * metadata.width * 4..].iter().all(|&b| b == 0));
+        assert_eq!(metadata.page_table.len(), orig_page_table.len());
         assert_eq!(i32s(&metadata.offsets), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
 
-        // DSA tail sentinels: slots = -1, positions = 0, lengths = 0, selected_lengths = 0, monotonic singleton offsets.
+        // DSA tail sentinels: slots = -1, positions = 0, lengths = 0, selected_lengths = 0, monotonic singleton offsets;
+        // dsa.table stays at live row extent (no dead 64 KiB/row H2D padding).
         let dsa = metadata.dsa.as_ref().unwrap();
         assert_eq!(&dsa.positions[..orig_dsa_pos.len()], &orig_dsa_pos[..]);
         assert_eq!(&dsa.slots[..orig_dsa_slots.len()], &orig_dsa_slots[..]);
@@ -5264,7 +5267,7 @@ mod expert_usage_tests {
         assert_eq!(&i64s(&dsa.slots)[5..], &[-1, -1, -1]);
         assert_eq!(&i32s(&dsa.lengths)[5..], &[0, 0, 0]);
         assert_eq!(&i32s(&dsa.selected_lengths)[5..], &[0, 0, 0]);
-        assert!(dsa.table[5 * metadata.width * 4..].iter().all(|&b| b == 0));
+        assert_eq!(dsa.table.len(), orig_dsa_table.len());
         assert_eq!(i32s(&dsa.offsets), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
 
         // Refuses invalid bucket bounds and wide non-per-query prefill metadata.
