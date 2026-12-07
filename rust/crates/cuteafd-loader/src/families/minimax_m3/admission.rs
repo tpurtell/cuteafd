@@ -23,6 +23,16 @@ pub struct Refused {
 
 fn refused(what: impl Into<String>, how: impl Into<String>) -> Refused { Refused { what: what.into(), how: how.into() } }
 
+/// Each coordinator rank's BMS open-page mark segment (RFC #402 C6): its BMS layers (every
+/// layer it stores) by its KV heads' staged channels; none for K1 records.
+pub fn bms_mark_segments(cfg: &MiniMaxM3Config, kv_layout: cuteafd_ffi::minimax_m3::KvLayout, heads: bool,
+    gpus: usize) -> Vec<cuteafd_core::BmsMarkSegment> {
+    let Some(channels) = kv_layout.bms_channels(cfg.kv_heads / if heads { 2 } else { 1 }) else { return Vec::new() };
+    let owners = shared::layer_owners(cfg.layers, gpus);
+    (0..gpus).map(|gpu| cuteafd_core::BmsMarkSegment { channels, layers: if heads { cfg.layers }
+        else { owners.iter().filter(|&&owner| usize::from(owner) == gpu).count() } }).collect()
+}
+
 /// The coordinator edge: planned cards or measured samples.
 #[derive(Debug, Clone)]
 pub enum Coordinator {
@@ -441,16 +451,24 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
     // Each rank's aligned K and V planes can have different native record
     // extents. The index plane is independent of target KV selection.
     let rank_heads = cfg.kv_heads / if heads { 2 } else { 1 };
-    let [key, value] = request.kv_layout.plane_bytes(rank_heads).map(|bytes| bytes as u64);
-    let page = shared::PAGE_ROWS * (key + value + cfg.msa.index_dim as u64 + 4);
+    // A page's K and V planes (with a BMS page's block headers) and its index plane.
+    let [key, value] = request.kv_layout.page_bytes(rank_heads).map(|bytes| bytes as u64);
+    let page = key + value + shared::PAGE_ROWS * (cfg.msa.index_dim as u64 + 4);
     // A host prefix snapshot holds every layer's page once, each rank's KV heads (and its
     // replicated index plane) under heads: the daemon's `MiniMaxPrefix` page extent.
     let page_bytes = page * cfg.layers as u64 * if heads { 2 } else { 1 };
     let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
     } else {
-        let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: shared::PAGE_ROWS,
+        let mut geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: shared::PAGE_ROWS,
             page_bytes, mark_bytes: request.drafter.as_ref().map_or(0,|draft| draft.mark_bytes as u64), draft_bytes: 0, draft_page_bytes: 0 };
+        // Exact (drafter) marks carry each rank's BMS open-page segment, in rank order.
+        if request.drafter.is_some() {
+            for segment in bms_mark_segments(cfg, request.kv_layout, heads, gpus) {
+                geometry = geometry.with_bms_marks(segment).ok_or_else(|| refused("MiniMax BMS mark segment overflows",
+                    "Use another GQA_KV_CACHE value."))?;
+            }
+        }
         let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
             geometry.chunk_bytes()).unwrap_or(0);
         serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) }

@@ -40,6 +40,8 @@ pub(crate) fn reconcile_sync_h2d(library: &cuteafd_ffi::NativeLibrary, facts: &F
 pub(crate) fn contract(checkpoint: &Checkpoint, cfg: &MiniMaxM3Config, weights: &CoordinatorWeights,
     manifest: &serde_json::Value, rows: u32, tokens: u32, waves: usize,
     link: &PreparedSparkLink, arch: &str, kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<Contract> {
+    super::bms::require_manifest(kv_layout, false, 1, manifest)?;
+    ensure!(kv_layout.bms().is_none(), "MiniMax cold one-shape contracts carry no BMS staging owners");
     let pages = u64::from(tokens.div_ceil(64));
     let empty = Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT, resident_weights: vec![],
         allocations: vec![], deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],

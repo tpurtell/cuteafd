@@ -47,6 +47,8 @@ pub(crate) struct Storage<'a> {
     pub draft_prefix: Option<Rc<super::prefix::DraftPrefix<'a>>>,
     pub verify_logits: Option<crate::shared::memory::device::Allocation<'a>>,
     pub verify_taps: Option<crate::shared::memory::device::Allocation<'a>>,
+    /// Every rank's BMS seal launches (BMS layouts only).
+    pub bms: Option<super::bms::Sealers<'a>>,
     devices: Vec<i32>,
 }
 impl Drop for Storage<'_> {
@@ -209,7 +211,11 @@ impl<'a> Owners<'a> {
             streams.push(rank.streams);
             ranks.push(Rank { weights: rank.weights, layout, kernels, decode, prefill });
         }
-        let requests = RequestState::new(&inputs.cfg, capacity, admitted, streams)?;
+        // Exact (drafter) marks hold every rank's BMS open-page segments.
+        let marks = inputs.drafter.as_ref().map_or(0, |draft| draft.native.marks);
+        let requests = RequestState::with_marks(&inputs.cfg, capacity, admitted, streams, u32::try_from(marks)?)?;
+        let bms = admitted.kv_layout.bms().map(|_| super::bms::Sealers::bind(programs, &requests.banks(), inputs.heads()))
+            .transpose()?;
         let head_rank=inputs.gpus - 1;
         let head_stream = Rc::clone(&ranks[head_rank].decode.borrow().stream);
         let (draft_prefix,verify_logits,verify_taps) = if let Some(draft) = &inputs.drafter {
@@ -265,7 +271,7 @@ impl<'a> Owners<'a> {
         let heads = if inputs.heads() { Some(super::heads::Heads::new(&ranks, capacity.decode.rows, capacity.prefill.rows)?) }
             else { None };
         let storage = Rc::new(Storage { probe_media: RefCell::new(BTreeMap::new()), ranks, requests: RefCell::new(requests), prefix, head,
-            embedding, usage, split, heads, draft_prefix, verify_logits, verify_taps, devices });
+            embedding, usage, split, heads, draft_prefix, verify_logits, verify_taps, bms, devices });
         let census = storage.inventory()?;
         reconcile(&census, &admitted.solved.facts, &contract.components, pages, retained_owner)?;
         let mut graphs = Vec::with_capacity(inputs.gpus);
@@ -948,6 +954,8 @@ pub(super) mod tests {
                 let owners = constructed?;
                 assert_eq!(owners.graphs.borrow().len(), ids.len());
                 assert_eq!(owners.storage.usage.is_some(), expert_usage);
+                assert!(owners.storage.bms.is_none() && owners.storage.requests.borrow().banks().iter().all(|bank| bank.bms.is_none()),
+                    "K1 records bind no BMS sealer or owner");
                 let census = owners.storage.inventory()?;
                 if inputs.split() {
                     assert!(!census.receipts.iter().any(|r| r.allocation.id.starts_with("expert-usage.gpu1")));
