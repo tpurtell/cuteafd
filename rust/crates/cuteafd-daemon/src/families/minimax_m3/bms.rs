@@ -34,7 +34,7 @@ pub(crate) fn program_names(layout: GqaBmsKvLayout, heads: bool, decode_rows: u3
 pub(crate) fn require_kernels(kv: KvLayout, heads: bool, decode_rows: u32, exported: impl Fn(&str) -> bool)
     -> Result<(), BmsKernelsNotExported> {
     let Some(layout) = kv.bms() else { return Ok(()) };
-    require_exported(FAMILY, layout.label(), &program_names(layout, heads, decode_rows), exported)
+    require_exported(FAMILY, "GQA_KV_CACHE", layout.label(), &program_names(layout, heads, decode_rows), exported)
 }
 
 /// [`require_kernels`] against a parsed PROGRAMS.json.
