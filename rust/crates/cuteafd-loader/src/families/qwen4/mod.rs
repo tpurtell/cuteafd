@@ -28,6 +28,16 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
     })
 }
 
+/// FlashNext target decode and verify use a row-count-invariant PLE projection.
+pub fn flash_ple_program(fp8: bool, decode: bool) -> &'static str {
+    match (fp8, decode) {
+        (true, true) => "qwen4_ple_fp8_decode",
+        (false, true) => "qwen4_ple_bf16_decode",
+        (true, false) => "qwen4_ple_fp8",
+        (false, false) => "qwen4_ple_bf16",
+    }
+}
+
 /// Only the selected record ABI is loaded; all non-record Qwen names retain
 /// their existing startup/validation policy (including fail-closed new names).
 pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {

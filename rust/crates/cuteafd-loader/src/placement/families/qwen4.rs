@@ -1734,7 +1734,8 @@ mod tests {
         let cases = [(Bf16, ""), (Fp8, "_kv_fp8"), (I8, "_kv_i8"),
             (I8I4, "_kv_i8_i4"), (I4, "_kv_i4")];
         let mut entries = vec![serde_json::json!({"name":"qwen4_shared"}),
-            serde_json::json!({"name":"inkling_global_attn_post_kv_i8"})];
+            serde_json::json!({"name":"inkling_global_attn_post_kv_i8"}),
+            serde_json::json!({"name":"qwen4_ple_bf16_decode"}), serde_json::json!({"name":"qwen4_ple_fp8_decode"})];
         for (index, (layout, suffix)) in cases.iter().enumerate() {
             let writer = format!("qwen4_attn_post{suffix}");
             assert_eq!(kv_record_program(&writer), Some(*layout));
@@ -1755,6 +1756,7 @@ mod tests {
         let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
         for (index, (layout, suffix)) in cases.into_iter().enumerate() {
             let expected_names = ["qwen4_shared".into(), "inkling_global_attn_post_kv_i8".into(),
+                "qwen4_ple_bf16_decode".into(), "qwen4_ple_fp8_decode".into(),
                 format!("qwen4_attn_post{suffix}"),format!("qwen4_sparse_gqa{suffix}_m64"),
                 format!("qwen4_sparse_gqa{suffix}_m128"),format!("qwen4_sparse_gqa{suffix}_m4096")];
             let mut single = full.clone();
@@ -2456,6 +2458,8 @@ mod tests {
         let manifest = serde_json::json!({
             "programs": [
                 {"name": "qwen4_hc_pre", "scratch_bytes_at_capacity": {"scratch": hc_scratch}},
+                {"name": "qwen4_ple_fp8_decode", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
+                {"name": "qwen4_ple_bf16_decode", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
                 {"name": "qwen4_ple_fp8", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
                 {"name": "qwen4_ple_bf16", "scratch_bytes_at_capacity": {"scratch": ple_scratch}},
             ]

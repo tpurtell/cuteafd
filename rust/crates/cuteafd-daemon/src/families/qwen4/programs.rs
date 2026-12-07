@@ -72,7 +72,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
         let role = match op {
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add" | "ple_fp8" => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
-            "head_fp8" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
+            "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
             "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
             _ if kv_record_operation(op).is_some() => SequenceLocal,
@@ -105,6 +105,8 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     let (stem, weights) = if let Some(stem) = stem.strip_suffix("_w8") { (stem, json!("only")) }
         else if let Some(stem) = stem.strip_suffix("_fp8").filter(|_| rows.is_some()) { (stem, json!(true)) }
         else { (stem, json!(false)) };
+    let decode_ple = cfg.architecture == Qwen4Architecture::FlashNext && matches!(stem, "ple_fp8_decode" | "ple_bf16_decode");
+    let stem = if decode_ple { stem.strip_suffix("_decode").expect("decode PLE") } else { stem };
     let commit_rows = match stem {
         "ple_commit" | "gdn_commit" => {
             let r = rows.unwrap_or(64);
@@ -187,6 +189,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             _ => {}
         }
     }
+    if decode_ple { geometry["decode_projection"] = json!("singleton_simt"); }
     Ok(geometry)
 }
 
@@ -223,10 +226,10 @@ mod tests {
     fn packed_inventory_uses_startup_names_and_fails_closed_on_new_programs() -> Result<()> {
         use crate::shared::prefill_packing::ProgramRows::*;
         let names = ["qwen4_shared", "qwen4_ple_fp8", "qwen4_gdn_w8_m64", "qwen4_mtp_feedback",
-            "qwen4_gdn_commit", "qwen4_ple_commit"];
+            "qwen4_gdn_commit", "qwen4_ple_commit", "qwen4_ple_fp8_decode", "qwen4_ple_bf16_decode"];
         let roles = packed_inventory(Qwen4Architecture::FlashNext, names)?;
         assert_eq!(roles.iter().map(|(_, role)| *role).collect::<Vec<_>>(),
-            [PackedRows, PackedRows, SequenceLocal, SequenceLocal, SequenceLocal, SequenceLocal]);
+            [PackedRows, PackedRows, SequenceLocal, SequenceLocal, SequenceLocal, SequenceLocal, SequenceLocal, SequenceLocal]);
         assert!(packed_inventory(Qwen4Architecture::FlashNext, names.into_iter().chain(["qwen4_new_projection"])).is_err());
         assert!(packed_inventory(Qwen4Architecture::FlashNext, ["qwen4_shared", "qwen4_shared"]).is_err());
         assert_eq!(ple_packed_cap(64, true), 24);
@@ -318,7 +321,7 @@ mod tests {
     fn qwen_geometry_rejects_stale_fields_and_missing_context() -> Result<()> {
         let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
         for op in ["hc_pre", "hc_post_pre", "hc_post", "head", "head_fp8", "mtp_feedback", "router_scores",
-            "shared", "add", "expert_input_quant", "ple_bf16", "ple_fp8", "ple_commit", "gdn_commit",
+            "shared", "add", "expert_input_quant", "ple_bf16", "ple_fp8", "ple_bf16_decode", "ple_fp8_decode", "ple_commit", "gdn_commit",
             "index_expand", "gdn_m64", "gdn_m4096", "gdn_w8_m64", "gdn_w8_m4096", "gdn_fp8_m64",
             "attn_projection_m64", "attn_projection_w8_m64", "attn_post", "attn_post_kv_fp8",
             "attn_o_fp8_m64", "attn_o_w8_m4096", "index_topk_m64", "index_topk_m4096",

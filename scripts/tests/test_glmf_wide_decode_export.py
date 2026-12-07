@@ -316,6 +316,9 @@ def test_qwen_fp8_kv_exports_preserve_bf16_and_weight_variants(exporter):
     programs = exporter.qwen4_programs(GEOMETRY, 64, 4096, 262144)
     calls = {stem: thunk()[3] for stem, _, _, thunk in programs}
     assert len(calls) == len(programs)
+    for table, fp8 in (("bf16", False), ("fp8", True)):
+        assert calls[f"ple_{table}"] == {"fp8": fp8}
+        assert calls[f"ple_{table}_decode"] == {"fp8": fp8, "fixed_decode": True}
     for cap in (64, 128, 4096):
         mode = "prefill" if cap == 4096 else "decode"
         assert calls[f"attn_projection_m{cap}"] == {"max_rows": cap}

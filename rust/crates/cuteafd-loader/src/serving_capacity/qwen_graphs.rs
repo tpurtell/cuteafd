@@ -939,7 +939,7 @@ fn qwen_step_scratch_for_ple(manifest: &serde_json::Value, decode: bool, decode_
         format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"), format!("qwen4_sparse_gqa{suffix}_{cap}"),
         format!("qwen4_attn_o_{cap}")];
     if let Some(fp8) = ple_fp8 {
-        names.push(if fp8 { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" }.into());
+        names.push(crate::families::qwen4::flash_ple_program(fp8, decode).into());
     }
     (names.iter().map(|n| scratch(n)).max().unwrap_or(0), scratch(&format!("qwen4_index_topk_{cap}")))
 }
@@ -1204,6 +1204,8 @@ mod tests {
         let manifest = serde_json::json!({
             "programs": [
                 {"name": "qwen4_hc_pre", "scratch_bytes_at_capacity": {"scratch": 1000}},
+                {"name": "qwen4_ple_fp8_decode", "scratch_bytes_at_capacity": {"scratch": 6000}},
+                {"name": "qwen4_ple_bf16_decode", "scratch_bytes_at_capacity": {"scratch": 4500}},
                 {"name": "qwen4_ple_fp8", "scratch_bytes_at_capacity": {"scratch": 5000}},
                 {"name": "qwen4_ple_bf16", "scratch_bytes_at_capacity": {"scratch": 4000}},
             ]
@@ -1216,8 +1218,10 @@ mod tests {
                 slots: 8, mark_bytes: 0, ple, future_expert_bytes: 0, headroom: 0, decode_rows: 64,
             }).into_iter().find(|(name, _)| *name == group).unwrap().1.program_scratch
         };
-        assert_eq!(scratch_of(Some((160, true)), "decode step"), 5000);
-        assert_eq!(scratch_of(Some((320, false)), "decode step"), 4000);
+        assert_eq!(scratch_of(Some((160, true)), "decode step"), 6000);
+        assert_eq!(scratch_of(Some((320, false)), "decode step"), 4500);
+        assert_eq!(scratch_of(Some((160, true)), "prefill step"), 5000);
+        assert_eq!(scratch_of(Some((320, false)), "prefill step"), 4000);
         assert_eq!(scratch_of(None, "decode step"), 1000);
         assert_eq!(scratch_of(None, "prefill step"), 1000);
         // Standalone MTP prefill step omits PLE scratch even when target rank owns PLE.

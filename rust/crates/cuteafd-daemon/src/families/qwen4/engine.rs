@@ -812,6 +812,7 @@ impl Allocator {
 }
 
 struct Workspace<'a> {
+    ple_program: Option<&'static str>,
     rows: usize,
     slot_rows: usize,
     row_offset: Cell<usize>,
@@ -926,21 +927,21 @@ fn workspace_scratch_programs(
     kv_format: cuteafd_core::GqaRowServingLayout,
     ple: Option<WorkspacePle>,
     mtp_only: bool,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<&'static str>)> {
     let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
     let namespace = prefix(arch);
     let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
         FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-    if mtp_only {
-        ensure!(ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
-    } else if let Some(ple) = ple {
-        if ple.fp8 {
-            names.push(FixedProgram::PleFp8.name(arch).to_owned());
-        } else {
-            ensure!(arch == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
-            names.push("qwen4_ple_bf16".to_owned());
+    ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
+    let ple_program = match (arch, ple) {
+        (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
+        (Qwen4Architecture::Moe, Some(ple)) => {
+            ensure!(ple.fp8, "Qwen4 MoE requires the checkpoint FP8 PLE table");
+            Some(FixedProgram::PleFp8.name(arch))
         }
-    }
+        (_, None) => None,
+    };
+    if let Some(name) = ple_program { names.push(name.to_owned()); }
     for stem in ["gdn", "attn_projection", "attn_o"] {
         names.push(format!("{namespace}{stem}_{cap}"));
         if arch == Qwen4Architecture::FlashNext {
@@ -948,7 +949,7 @@ fn workspace_scratch_programs(
         }
     }
     names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
-    Ok(names)
+    Ok((names, ple_program))
 }
 
 struct WorkspaceFactory<'a, 'b> {
@@ -992,12 +993,12 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
         let namespace = prefix(arch);
-        let names = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
+        let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only)?;
         let mut scratch = 0;
         for name in names {
             // Flash Next also probes optional FP8 exports across its supported weight modes.
             let bytes = self.scratch(&name);
-            scratch = scratch.max(if arch == Qwen4Architecture::Moe {
+            scratch = scratch.max(if arch == Qwen4Architecture::Moe || ple_program == Some(name.as_str()) {
                 bytes?
             } else { bytes.unwrap_or(0) });
         }
@@ -1017,7 +1018,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
         Ok(Workspace {
-            rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
+            ple_program, rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
             streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
             inject: self.alloc(span * HC * 2)?,
             x: self.alloc(span * h * 2)?,
@@ -3937,10 +3938,7 @@ impl<'a> Qwen4Engine<'a> {
         let table = self.ple.as_ref().context("PLE layer without the n-gram table")?;
         let state = self.ple_state.as_ref().context("PLE conv state")?;
         let replay = self.ple_replay.as_ref().context("PLE replay record")?;
-        let name = if table.fp8 { FixedProgram::PleFp8.name(self.cfg.architecture) } else {
-            ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
-            "qwen4_ple_bf16"
-        };
+        let name = w.ple_program.context("PLE layer without a selected workspace program")?;
         // Mapped: the step's rows were gathered in id order into this wave slot's slice,
         // so identity ids read them relative to the slot base pointer.
         let (gathered, local) = w.ple_rows.as_ref().context("PLE layer without gathered-row workspace")?;
@@ -4699,10 +4697,8 @@ pub(super) fn layer_program_name(arch: Qwen4Architecture, w8: bool, stem: &str, 
 ///   `TmaBf16Projection(..., tiles_by_rows=())`, direct-reduction `qwen4moe_sparse_gqa`,
 ///   static-capacity `qwen4moe_w8a8`, and split-K-disabled `VocabularyHead::launch_tensor_invariant`)
 ///   uses one row-count-invariant accumulation order across all `1..=DECODE_ROWS`.
-/// - `Qwen4Architecture::FlashNext`: without PLE, all decode operators are row-count invariant
-///   through `DECODE_ROWS`; with PLE loaded, `qwen4_ple_{fp8,bf16}` uses `RoutedBf16Projection(12800, 2560)`
-///   which switches from SIMT (`SkinnyBf16Gemv`) to MMA (`TmaBf16Projection`) above 24 rows
-///   (`ple_packed_cap`).
+/// - FlashNext retains its qualified 24-row PLE verify ceiling. Its dedicated decode/verify
+///   PLE export uses singleton SIMT at every row count; packed prefill keeps its routed projection.
 pub(super) fn exact_verify_rows(arch: Qwen4Architecture, has_ple: bool) -> usize {
     match arch {
         Qwen4Architecture::Moe => DECODE_ROWS,
@@ -5148,10 +5144,10 @@ mod prefill_unit_tests {
         // Decode workspace: rank 0 includes `qwen4moe_ple_fp8` (234,881,024 B);
         // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
         for decode_rows in [64usize, 128] {
-            let r0_names = workspace_scratch_programs(
+            let (r0_names, _) = workspace_scratch_programs(
                 Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
             )?;
-            let r1_names = workspace_scratch_programs(
+            let (r1_names, _) = workspace_scratch_programs(
                 Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r1_ple, false,
             )?;
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
@@ -5176,11 +5172,11 @@ mod prefill_unit_tests {
 
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
         // MTP-only prefill also omits PLE and fails closed if handed `ple: Some(...)`.
-        let prefill_r1_names = workspace_scratch_programs(
+        let (prefill_r1_names, _) = workspace_scratch_programs(
             Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, r1_ple, false,
         )?;
         assert!(!prefill_r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
-        let mtp_names = workspace_scratch_programs(
+        let (mtp_names, _) = workspace_scratch_programs(
             Qwen4Architecture::Moe, false, 64, GqaRowServingLayout::Fp8, None, true,
         )?;
         assert!(!mtp_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
@@ -5209,20 +5205,21 @@ mod prefill_unit_tests {
         assert_eq!(workspace_ple_for_owner(&cfg.ple_layers, &state_map_r1, 1, engine_ple, false), engine_ple);
 
         // FlashNext non-PLE rank omits both `qwen4_ple_fp8` and `qwen4_ple_bf16` scratch.
-        let flash_r0_fp8 = workspace_scratch_programs(
+        let (flash_r0_fp8, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
             Some(WorkspacePle { fp8: true, row_bytes: 160 }), false,
         )?;
-        let flash_r0_bf16 = workspace_scratch_programs(
+        let (flash_r0_bf16, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8,
             Some(WorkspacePle { fp8: false, row_bytes: 320 }), false,
         )?;
-        let flash_r1_none = workspace_scratch_programs(
+        let (flash_r1_none, _) = workspace_scratch_programs(
             Qwen4Architecture::FlashNext, true, 64, GqaRowServingLayout::Fp8, None, false,
         )?;
-        assert!(flash_r0_fp8.iter().any(|n| n == "qwen4_ple_fp8") && !flash_r0_fp8.iter().any(|n| n == "qwen4_ple_bf16"));
-        assert!(flash_r0_bf16.iter().any(|n| n == "qwen4_ple_bf16") && !flash_r0_bf16.iter().any(|n| n == "qwen4_ple_fp8"));
-        assert!(!flash_r1_none.iter().any(|n| n == "qwen4_ple_fp8" || n == "qwen4_ple_bf16"));
+        let ple_names = |names: Vec<String>| names.into_iter().filter(|n| n.starts_with("qwen4_ple_")).collect::<Vec<_>>();
+        assert_eq!(ple_names(flash_r0_fp8), ["qwen4_ple_fp8_decode"]);
+        assert_eq!(ple_names(flash_r0_bf16), ["qwen4_ple_bf16_decode"]);
+        assert!(ple_names(flash_r1_none).is_empty());
 
         // Fail-closed runtime PLE guard: non-PLE ranks and workspaces without `ple_rows` are rejected.
         validate_rank_ple_access(&cfg.ple_layers, &state_map, 0, true, "finish_ple")?;

@@ -2340,6 +2340,10 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
         ("expert_input_quant", "expert_input_quant", {}, lambda: qwen4.compile_qwen4_expert_input_quant_aot(g)),
         ("ple_bf16", "ple", {"fp8": False}, lambda: qwen4.compile_qwen4_ple_aot(g, fp8=False)),
         ("ple_fp8", "ple", {"fp8": True}, lambda: qwen4.compile_qwen4_ple_aot(g, fp8=True)),
+        ("ple_bf16_decode", "ple", {"fp8": False, "fixed_decode": True},
+         lambda: qwen4.compile_qwen4_ple_aot(g, fp8=False, fixed_decode=True)),
+        ("ple_fp8_decode", "ple", {"fp8": True, "fixed_decode": True},
+         lambda: qwen4.compile_qwen4_ple_aot(g, fp8=True, fixed_decode=True)),
         # Speculation: MTP input feedback and the verify-by-replay commits.
         ("mtp_feedback", "mtp_feedback", {}, lambda: qwen4.compile_qwen4_mtp_feedback_aot(g)),
         ("head_fp8", "head_fp8", {}, lambda: qwen4.compile_qwen4_head_fp8_aot(g)),
