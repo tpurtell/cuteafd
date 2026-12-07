@@ -1644,12 +1644,25 @@ NoPE 305), GQA 8×128 `i4m` 1170 B/token and `i8:i4m` 1665. `GQA_KV_CACHE=i4mr`/
 are the same pages for keys and values rotated by the 128-point RHT first (means taken in
 the rotated domain): the bytes per token are unchanged, the prefix identity is their own
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
-parse, and no family serves them yet: every family refuses them until its BMS
-rollout, and the defaults are unchanged. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
+parse, and the defaults are unchanged. Families without a BMS rollout refuse them; MiMo, Muse
+and MiniMax size, admit and seal them (table below) and serve them once their build exports
+the BMS kernels: until then a launch naming one fails closed before any allocation, naming
+the programs `PROGRAMS.json` lacks. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity
 is its own (`i4m:bf16`, `gqa_rows-i4m-v1`), so BMS and K1 snapshots never cross-restore.
+
+`GQA_KV_CACHE` BMS values by family, served once the family's BMS kernels are exported
+(RHT-128 needs every rotated dim to be a multiple of 128):
+
+| Value | MiMo | Muse | MiniMax |
+| --- | --- | --- | --- |
+| `i4m` | ✓ | ✓ | ✓ |
+| `i8:i4m` | ✓ | ✓ | ✓ |
+| `i4mr` | ✗ (K dim 192) | ✗ (head dim 64) | ✓ |
+| `i8:i4mr` | ✓ (V dim 128) | ✗ (head dim 64) | ✓ |
+
 P3-C integer and split full/SWA formats are unlocked for MiMo, Step-5 and Muse (defaults: MiMo legacy signed per-32 `i8` full/SWA and `i8` draft; Step-5 `fp8`/`fp8`; Muse `i8`/`i8` and `fp8` draft). The asymmetric K1/K3 per-64 integer layouts remain distinct from MiMo's shipping signed per-32 `i8` target record. Step-5 and Muse select full-attention GQA (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`) and sliding SWA (`bf16`, `fp8`, `i8`) independently; MiMo DFlash2 defaults to `DRAFT_KV_CACHE=i8` (`fp8` and `bf16` remain selectable) and Muse DFlash2 accepts opt-in `DRAFT_KV_CACHE=i8`. Windowed sliding-window rings (`SWA_KV_CACHE=i4`) and MiMo/Muse windowed drafter rings (`DRAFT_KV_CACHE=i4`) remain strictly refused. Step-5 native MTP still follows its existing cache rather than an independent drafter key. Selecting a K3 integer format requires its exported `--p3c-k3-kv` programs and fails closed if absent without affecting other formats.
 
 Qwen4 sparse GQA (`fp8` default), dense Qwen full GQA (`i8` default), Inkling Small and Mini global GQA (`i8` default), and MiniMax page-plane attention (`fp8` default) support `GQA_KV_CACHE=bf16|fp8|i8|i8:i4|i4`. Inkling's sliding-window banks independently support `SWA_KV_CACHE=i8|bf16` (`i8` default for both Small and Mini). Programs for these layouts are included when building each family. The selected native reader and writer must match the cache's physical record and route. Qwen4's native MTP follows its target. Dense Qwen external dSpark defaults to `DRAFT_KV_CACHE=i8` (`bf16` and `fp8` remain selectable), and Inkling Small and Mini accept opt-in `DRAFT_KV_CACHE=i8`. Each K or V plane stores unsigned 8-bit codes followed by one FP16 scale and one unsigned zero point per 64 elements per head. Each token’s plane is padded to 16 bytes. For eight 128-dimensional KV heads this uses 1,072 bytes per plane and 2,144 bytes per token per layer. Dense Qwen MTP defaults to `bf16` (accepting `bf16` or `fp8`, refusing `i8`) and MiniMax dSpark uses BF16 (default) or FP8 draft KV. Explicit non-default choices use the settings-only preflight before restart.
