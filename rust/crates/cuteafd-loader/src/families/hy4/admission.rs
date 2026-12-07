@@ -58,6 +58,14 @@ pub fn validate_kv_launch(
     if kv_format.int().is_none() {
         return Ok(());
     }
+    // BMS pages (#421) run on one GPU: ContextSplit's gathered prefill writes and attends a
+    // contiguous staging copy of the pages, which its seals do not cover yet.
+    if kv_format.is_bms() && gpus == 2 {
+        return Err(refused(
+            format!("Hy4 2-GPU MLA_KV_CACHE={kv_format} (BMS pages) needs ContextSplit gathered-prefill seals"),
+            "Use one GPU with BMS pages, or MLA_KV_CACHE=i4 or i4:i8 on two GPUs.",
+        ));
+    }
     if gpus == 2 {
         match attention {
             AttentionPlacement::Heads => {
@@ -143,6 +151,10 @@ pub struct FactsRequest<'a> {
     pub host: (u64, u64),
     pub host_cache_bytes: Option<u64>,
     pub prefix_entries: u64,
+    /// `--prefix-cache-mark-mib` in bytes and an explicit mark slot count: only a BMS launch has
+    /// positional marks (its open-page staging, RFC #402 C6).
+    pub prefix_mark_budget: u64,
+    pub prefix_slots: Option<u64>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub decode_graphs: bool,
     pub expert_usage: bool,
@@ -425,7 +437,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     } else {
         PAGE_ROWS as u64
     };
-    let kv_page_bytes = PAGE_ROWS as u64 * request.kv_format.record_bytes() as u64;
+    let kv_page_bytes = request.kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS) as u64;
     let idx_page_bytes = INDEX_PAGE_BYTES as u64;
     let bytes_per_page_on = |gpu: usize| -> u64 {
         let mut owned_kv = 0u64;
@@ -491,25 +503,36 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     })?;
 
     let (host_total, host_available) = request.host;
-    let host_chunk_bytes = {
-        let geom = cuteafd_core::prefix::HostCacheGeometry {
+    // Pages are the whole state, except a BMS launch's open page: its positional marks keep the
+    // staged rows of every DSA layer (RFC #402 C6). Both ranks of a page-parity pair stage every
+    // row, so a mark is one rank's segment.
+    let bms_marks = request.kv_format.is_bms()
+        .then_some(cuteafd_core::BmsMarkSegment { layers: cfg.layers, channels: cuteafd_core::KV_BMS_MLA_CHANNELS });
+    let host_geometry = {
+        let pages = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: page_rows,
             page_bytes: bytes_per_page_total,
             mark_bytes: 0,
             draft_bytes: 0, draft_page_bytes: 0,
         };
-        geom.chunk_bytes()
+        match bms_marks {
+            Some(segment) => pages.with_bms_marks(segment)
+                .ok_or_else(|| refused("Hy4 BMS prefix mark overflow", "Use a supported KV record."))?,
+            None => pages,
+        }
     };
+    let prefix_mark_slots = match bms_marks {
+        Some(_) if request.prefix_entries > 0 => request.prefix_slots.unwrap_or_else(|| {
+            cuteafd_core::prefix::mark_slots_with_host(request.sequences, request.prefix_entries,
+                host_geometry.mark_bytes, request.prefix_mark_budget, request.host_cache_bytes != Some(0))
+        }),
+        _ => 0,
+    } as usize;
+    let host_chunk_bytes = host_geometry.chunk_bytes();
     let host_quota = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         0u64
     } else {
-        let geom = cuteafd_core::prefix::HostCacheGeometry {
-            unit_rows: page_rows,
-            page_bytes: bytes_per_page_total,
-            mark_bytes: 0,
-            draft_bytes: 0, draft_page_bytes: 0,
-        };
-        geom.resolve(
+        host_geometry.resolve(
             request.host_cache_bytes,
             context.maximum,
             request.sequences,
@@ -703,6 +726,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         prefill: shape,
         decode_rows: request.decode_rows,
         sequences: request.sequences,
+        prefix_mark_slots,
         targets,
         target_mount_load,
         draft,

@@ -25,7 +25,7 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// `MLA_KV_CACHE`: KV cache storage format (matches serving default `i8`).
-    #[arg(long = "mla-kv-cache", default_value = "i8")]
+    #[arg(long = "mla-kv-cache", default_value = "i8", value_parser = cuteafd_core::MlaKvLayout::parse_hy4_flash)]
     pub(crate) kv_cache: MlaKvLayout,
     /// `SWA_KV_CACHE`: the SWA-512 rings' latent, as serve takes it; absent, the MLA record.
     #[arg(long = "swa-kv-cache")]

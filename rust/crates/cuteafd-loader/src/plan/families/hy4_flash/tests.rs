@@ -1505,3 +1505,63 @@ fn hy4_flash_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_pla
     }
     Ok(())
 }
+
+/// BMS pages (#421): a 1- or 2-GPU plan stores i4m DSA pages only with their exported programs,
+/// and charges each GPU the open-page staging as one named owner beside its writer and seal
+/// operands; the i4 plan of the same launch charges none of them.
+#[test]
+fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
+    use crate::families::hy4_flash::records::{record_programs, KvFormats};
+    use crate::families::hy4_records::{exported_manifest, RecordScope};
+    use cuteafd_core::MlaKvLayout::*;
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let input = PlanInput::open_view(&selected).unwrap();
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected).unwrap();
+    let dsa = Model::open(&checkpoint).unwrap().cfg.sparse_layers().len();
+    for gpus in [1, 2] {
+        let scope = RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) };
+        let plan = |formats: KvFormats, programs: &serde_json::Value| {
+            std::fs::write(&manifest, programs.to_string()).unwrap();
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = gpus;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.hy4_flash_kv = formats;
+            input.plan(&PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
+                vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() }).unwrap()
+        };
+        for (plain, bms, ring) in [(I4, I4m, I8), (I4RopeI8, I4mRopeI8, I8RopeI8)] {
+            let formats = KvFormats { dsa: bms, swa: ring };
+            let programs = record_programs(formats, scope);
+            if gpus == 2 {
+                // Two GPUs wait for ContextSplit gathered-prefill seals, kernels or not.
+                let refused = plan(formats, &exported_manifest(&programs));
+                let hints = format!("{:?}", refused.hints);
+                assert!(!refused.placement_supported && hints.contains("gathered-prefill seals"), "{bms:?}: {hints}");
+                continue;
+            }
+            // Today's builds export the i4 programs only: the BMS launch is refused.
+            let today = exported_manifest(&record_programs(KvFormats { dsa: plain, swa: ring }, scope));
+            let refused = plan(formats, &today);
+            let hints = format!("{:?}", refused.hints);
+            assert!(!refused.placement_supported && hints.contains("BMS kernels"), "{gpus} GPUs {bms:?}: {hints}");
+            let report = plan(formats, &exported_manifest(&programs));
+            assert!(report.placement_supported && report.fits, "{gpus} GPUs {bms:?}: {:?}", report.hints);
+            let base = plan(KvFormats { dsa: plain, swa: ring }, &exported_manifest(&record_programs(
+                KvFormats { dsa: plain, swa: ring }, scope)));
+            for (device, plain_device) in report.memory_layout.as_ref().unwrap().devices.iter()
+                .zip(&base.memory_layout.as_ref().unwrap().devices)
+                .filter(|(device, _)| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx) {
+                let staged = device.items.iter().filter(|item| item.group == cuteafd_core::KV_BMS_STAGING_OWNER)
+                    .map(|item| item.bytes).collect::<Vec<_>>();
+                // Every request slot stages a 64-row page of every DSA layer.
+                assert_eq!(staged.len(), 1, "{gpus} GPUs {bms:?}: {:?}", device.items);
+                assert!(staged[0] > 0 && staged[0] % (64 * 512 * 2 * dsa as u64) == 0, "{gpus} GPUs {bms:?}");
+                assert!(device.items.iter().any(|item| item.group == "BMS writer latent, RoPE and staging slots"));
+                assert!(plain_device.items.iter().all(|item| item.group != cuteafd_core::KV_BMS_STAGING_OWNER
+                    && item.group != "BMS writer latent, RoPE and staging slots"));
+            }
+        }
+    }
+}

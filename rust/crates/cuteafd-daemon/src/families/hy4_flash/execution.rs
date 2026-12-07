@@ -7,6 +7,8 @@ use super::graphs::{Hy4Graphs, Key as GraphKey, Section as GraphSection};
 use super::native::Hy4NativeScratch;
 use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::{Hy4EngramHost, Hy4EngramWave, Hy4RankWeights};
+use crate::families::hy4_common::bms::{call_ends, prefill_sealer, BmsRank, SealMember};
+use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::distributed_head::Handoff;
 use crate::shared::experts::rtx::exl3::Exl3Tp2;
@@ -816,6 +818,22 @@ struct RankRuntime<'a> {
     bf16_f32_add: Bf16F32Add<'a>,
     quantize_grid: Fp8QuantizeGrid,
     onboarded_experts: RefCell<Option<Exl3Tp2<'a>>>,
+    /// A BMS launch's writer operands (RFC #402 C4); `None` for every other record.
+    bms: Option<RankBms<'a>>,
+}
+
+/// One rank's view of a BMS launch: its writer and seal and each DSA layer's BMS ordinal (the
+/// SWA layers store no BMS pages).
+struct RankBms<'a> {
+    rank: Rc<BmsRank<'a>>,
+    dsa_index_of: BTreeMap<usize, usize>,
+}
+
+impl RankBms<'_> {
+    /// DSA layer `layer`'s BMS layer.
+    fn layer(&self, layer: usize) -> Result<usize> {
+        self.dsa_index_of.get(&layer).copied().with_context(|| format!("Hy4-flash layer {layer} is not a DSA layer"))
+    }
 }
 
 impl<'a> RankRuntime<'a> {
@@ -937,20 +955,24 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.kv_a.buffer,
             )?;
-            pack.launch(
-                &[
-                    self.shared.q_a.buffer.ptr,
-                    self.shared.kv_a.buffer.ptr,
-                    self.weights.buf(&format!("{p}.self_attn.q_a_layernorm.weight"))?.ptr,
-                    self.weights.buf(&format!("{p}.self_attn.kv_a_layernorm.weight"))?.ptr,
-                    kv_slots_ptr,
-                    w.positions_i64.buffer.ptr,
-                    inv_freq,
-                    self.shared.q_resid.buffer.ptr,
-                    kv_cache_buf.ptr,
-                ],
-                &s_rows, self.stream.raw,
-            )?;
+            let q_a = self.shared.q_a.buffer.ptr;
+            let kv_a = self.shared.kv_a.buffer.ptr;
+            let q_norm = self.weights.buf(&format!("{p}.self_attn.q_a_layernorm.weight"))?.ptr;
+            let kv_norm = self.weights.buf(&format!("{p}.self_attn.kv_a_layernorm.weight"))?.ptr;
+            let positions = w.positions_i64.buffer.ptr;
+            let q_resid = self.shared.q_resid.buffer.ptr;
+            match self.bms.as_ref().filter(|_| is_sparse) {
+                // A BMS DSA layer (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and
+                // the open-page writer stores the records and stages every row.
+                Some(bms) => {
+                    let [latent, rope] = bms.rank.latent_rope()?;
+                    pack.launch(&[q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope], &s_rows,
+                        self.stream.raw)?;
+                    bms.rank.open_write(bms.layer(layer)?, wave_slot, kv_slots_ptr, rows)?;
+                }
+                None => pack.launch(&[q_a, kv_a, q_norm, kv_norm, kv_slots_ptr, positions, inv_freq, q_resid, kv_cache_buf.ptr],
+                    &s_rows, self.stream.raw)?,
+            }
             launch_proj_out(
                 self,
                 &format!("{p}.self_attn.q_b_proj"),
@@ -1890,6 +1912,8 @@ struct ActiveBatch {
     use_a: bool,
     members: Vec<ActiveMember>,
     engram_wave: Hy4EngramWave,
+    /// A BMS prefill unit's page seals around each DSA layer's attention (RFC #402 C4).
+    seals: PrefillSealer,
 }
 
 /// Coordinator Hy4-flash execution engine (1x RTX TP1 or 2x RTX TP2, 0-Spark or Spark-backed).
@@ -1932,6 +1956,8 @@ pub(crate) struct Hy4Engine<'a> {
     verify_keys: Option<Vec<Allocation<'a>>>,
     verifying: bool,
     draft: Option<super::draft::Drafter<'a>>,
+    /// The seal launch of a BMS launch (`MLA_KV_CACHE=i4m`, `i4m:i8`); `None` otherwise.
+    bms: Option<Rc<BmsRank<'a>>>,
 }
 
 impl<'a> Hy4Engine<'a> {
@@ -2095,6 +2121,7 @@ impl<'a> Hy4Engine<'a> {
                 max_sequences,
                 max_rows,
                 mark_slots,
+                decode_rows,
             )?);
             let native_layout = weights.native.scratch_layout(max_rows)?;
             let native_head_layout = weights.native.head_scratch_layout(head_rows)?;
@@ -2153,8 +2180,11 @@ impl<'a> Hy4Engine<'a> {
                 bf16_f32_add,
                 quantize_grid,
                 onboarded_experts: RefCell::new(onboarded_experts[rank].take()),
+                bms: None,
             });
         }
+        let bms = Self::bind_bms_ranks(&mut ranks, programs, &cfg, formats, context_split, max_sequences, decode_rows,
+            max_rows, prefill_waves)?;
 
         let peer_rows = max_rows.max(draft_peer_rows);
         let ffn_routed_recv_offset = hy4_peer_ffn_routed_offset(&cfg, peer_rows);
@@ -2262,6 +2292,7 @@ impl<'a> Hy4Engine<'a> {
             verify_keys: None,
             verifying: false,
             draft: None,
+            bms,
         };
         engine.assert_disjoint_wave_engram_buffers()?;
         Ok(engine)
@@ -2563,6 +2594,53 @@ impl<'a> Hy4Engine<'a> {
             .collect()
     }
 
+    /// Bind a BMS launch's writer and seal on its one rank; `None` for every other record. The
+    /// BMS programs were required at admission (`hy4_records::require_installed`), so a build
+    /// without them never gets here.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_bms_ranks(ranks: &mut [RankRuntime<'a>], programs: &'a Programs<'a>, cfg: &Hy4FlashConfig, formats: KvFormats,
+        context_split: bool, sequences: usize, decode_rows: usize, rows: usize, waves: usize)
+        -> Result<Option<Rc<BmsRank<'a>>>> {
+        use cuteafd_loader::families::hy4_bms::BmsOwners;
+        if !formats.dsa.is_bms() { return Ok(None); }
+        // The gathered ContextSplit prefill attends rank-local staging and commits records after
+        // attention, so its seals need a staging-side seal first.
+        ensure!(!context_split && ranks.len() == 1, "Hy4-flash MLA_KV_CACHE={} runs on one GPU: 2-GPU ContextSplit \
+            needs the gathered-prefill BMS seal, which this build does not wire yet", formats.dsa);
+        let layers = cfg.sparse_layers().len();
+        let owners = BmsOwners::new("hy4_flash", 0, layers, sequences, decode_rows, rows, waves)?;
+        let r = &mut ranks[0];
+        let rank = Rc::new(r.device.run(|| BmsRank::new("hy4_flash", "hy4f", 0, r.stream.clone(), r.cache.clone(), layers,
+            programs, formats.dsa, owners))?);
+        let dsa_index_of: BTreeMap<usize, usize> = cfg.sparse_layers().into_iter().enumerate().map(|(i, layer)| (layer, i)).collect();
+        r.bms = Some(RankBms { rank: rank.clone(), dsa_index_of });
+        Ok(Some(rank))
+    }
+
+    /// The seal launch of a BMS launch, for the scheduler's commit seals.
+    pub(crate) fn bms_sealer(&self) -> Option<Rc<BmsRank<'a>>> { self.bms.clone() }
+
+    /// BMS: upload the unit's per-row staging slots before its writers run and, in prefill,
+    /// build its page seals (RFC #402 C4). Every written row is staged: decode and verify rows
+    /// and the prefill rows `prefill_stages` keeps in the request slot, the pages a prefill unit
+    /// seals from its own rows in scratch slots.
+    fn bind_unit_bms(&self, batch: &mut ActiveBatch, placements: &[Hy4Placement], call_ends: &[usize],
+        priority: ReadPriority) -> Result<()> {
+        let Some(rank) = &self.bms else { return Ok(()) };
+        let prefill = priority != ReadPriority::Decode;
+        let slots = rank.staging_slots(batch.members.iter().map(|m| (m.slot, m.pos_start..m.pos_start + m.row_len,
+            prefill.then(|| (call_ends[m.sequence], m.row_start)))))?;
+        rank.upload_slots(batch.wave_slot, &slots)?;
+        if prefill {
+            batch.seals = prefill_sealer(batch.members.iter().map(|m| SealMember { slot: m.slot as i32,
+                units: &placements[m.sequence].units, tokens: m.pos_start..m.pos_start + m.row_len, end: call_ends[m.sequence],
+                launch_row: m.row_start }), PAGE_ROWS)?;
+            // Seals are direct launches: a unit that seals never runs a captured graph.
+            ensure!(!batch.graphed || batch.seals.is_empty(), "Hy4-flash graphed unit would seal BMS pages");
+        }
+        Ok(())
+    }
+
     pub(crate) fn without_graphs<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let prev = self.graphs_enabled.replace(false);
         let result = work(self);
@@ -2713,6 +2791,9 @@ impl<'a> Hy4Engine<'a> {
             for (rank, buf) in exchange.allocation_buffers().into_iter().enumerate() {
                 retained_inv.device(&format!("hy4_flash.context_exchange.{rank}"), buf)?;
             }
+        }
+        if let Some(bms) = &self.bms {
+            bms.inventory(retained_inv)?;
         }
         for (rank, r) in self.ranks.iter().enumerate() {
             r.weights.inventory(weights_inv, retained_inv)?;
@@ -3412,6 +3493,7 @@ impl<'a> Hy4Engine<'a> {
             use_a: true,
             members,
             engram_wave,
+            seals: PrefillSealer::default(),
         })
     }
 
@@ -5013,7 +5095,11 @@ impl<'a> Hy4Engine<'a> {
                     let dsa_idx = self.dsa_index_of[&layer];
                     r.device.run(|| r.dsa_index_wk(&p, wave_slot, rows))?;
                     run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                    // BMS (one GPU: the sealer's only rank is `r`): pages complete before the
+                    // call's last seal after this layer's writer; the call's final page after attention.
+                    if let Some(sealer) = &self.bms { batch.seals.before_attention(&**sealer, dsa_idx)?; }
                     r.device.run(|| r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention))?;
+                    if let Some(sealer) = &self.bms { batch.seals.after_attention(&**sealer, dsa_idx)?; }
                 } else {
                     r.device.run(|| r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention))?;
                 }
@@ -5653,6 +5739,7 @@ impl<'a> Hy4Engine<'a> {
             self.set_graph_cycle(priority);
         }
         let initial_starts: Vec<usize> = placements.iter().map(|p| p.len).collect();
+        let call_ends = call_ends(units, &initial_starts);
         let staged_frontiers = initial_starts.clone();
         let staged_engram_tails: Vec<[u32; 2]> = placements.iter().map(|p| p.engram_tail).collect();
         let run_waves = self.prefill_waves;
@@ -5669,6 +5756,7 @@ impl<'a> Hy4Engine<'a> {
                 waves: Option<&'w mut Waves<'a>>,
                 placements: &'p mut [Hy4Placement],
                 initial_starts: &'p [usize],
+                call_ends: &'p [usize],
                 staged_frontiers: Vec<usize>,
                 staged_engram_tails: Vec<[u32; 2]>,
                 sources: &'p [&'p [u32]],
@@ -5703,7 +5791,7 @@ impl<'a> Hy4Engine<'a> {
                     } else {
                         HeadMode::None
                     };
-                    let batch = self.engine.begin_batch(
+                    let mut batch = self.engine.begin_batch(
                         self.placements,
                         self.initial_starts,
                         &mut self.staged_frontiers,
@@ -5714,6 +5802,7 @@ impl<'a> Hy4Engine<'a> {
                         mode,
                         self.single_wave,
                     )?;
+                    self.engine.bind_unit_bms(&mut batch, self.placements, self.call_ends, self.priority)?;
                     self.active[slot] = Some(batch);
                     Ok(())
                 }
@@ -5883,6 +5972,7 @@ impl<'a> Hy4Engine<'a> {
                 waves,
                 placements,
                 initial_starts: &initial_starts,
+                call_ends: &call_ends,
                 staged_frontiers,
                 staged_engram_tails,
                 sources,

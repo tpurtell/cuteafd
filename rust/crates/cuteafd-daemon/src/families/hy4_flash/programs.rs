@@ -211,7 +211,13 @@ impl<'a> Hy4Programs<'a> {
                     "masked",
                 ],
             )?,
-            mla_rank_norm_pack_dsa: load_kv(&format!("mla_rank_norm_pack_{kv}"), pack_ptrs)?,
+            // A BMS DSA writer also stages its rows and hands prefill seals its BF16 latents.
+            // A BMS DSA record: the pre-pass leaving BF16 latent and RoPE rows for the open-page writer.
+            mla_rank_norm_pack_dsa: if formats.dsa.is_bms() {
+                load(cuteafd_loader::families::hy4_bms::LATENT_STEM, cuteafd_loader::families::hy4_bms::LATENT_POINTERS)?
+            } else {
+                load_kv(&format!("mla_rank_norm_pack_{kv}"), pack_ptrs)?
+            },
             mla_rank_norm_pack_swa: load_kv(&format!("mla_rank_norm_pack_{ring}"), pack_ptrs)?,
             mla_q_absorb_dsa: load("mla_q_absorb_dsa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
             mla_q_absorb_swa: load("mla_q_absorb_swa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,

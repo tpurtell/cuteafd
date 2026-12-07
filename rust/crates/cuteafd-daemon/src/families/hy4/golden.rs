@@ -431,6 +431,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             2,
             local_pages * if context_split { 128 } else { 64 },
             local_pages * if context_split { 128 } else { 64 },
+            0,
             args.skip_routed_experts,
             onboarded,
             draft_peer_rows,

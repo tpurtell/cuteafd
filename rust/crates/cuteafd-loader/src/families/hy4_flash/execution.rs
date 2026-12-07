@@ -101,9 +101,7 @@ impl ContextStagingLayout {
         max_seq_pages: usize,
     ) -> Result<Self> {
         let pages = max_seq_pages.max(16);
-        let kv_page_bytes = PAGE_ROWS
-            .checked_mul(kv_format.record_bytes())
-            .context("Hy4-flash ContextStaging KV page overflow")?;
+        let kv_page_bytes = kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS);
         let index_page_bytes = (PAGE_ROWS / cfg.indexer_compress_ratio)
             .checked_mul(INDEX_GROUP_RECORD_BYTES)
             .context("Hy4-flash ContextStaging index page overflow")?;
@@ -163,8 +161,11 @@ pub struct CacheLayout {
     /// tokens × `128` F32) across admitted sequences and owned DSA layers.
     pub active_indexer_pending_bytes: usize,
     /// Exact per-snapshot prefix-mark bytes (30 SWA-512 windows + 12 DSA pending
-    /// indexer tokens).
+    /// indexer tokens, then a BMS launch's open-page segment).
     pub mark_bytes_per_slot: usize,
+    /// A BMS launch's open-page mark segment of the owned DSA layers and its offset in a mark
+    /// (RFC #402 C6); `None` for every other record.
+    pub bms_marks: Option<(cuteafd_core::BmsMarkSegment, usize)>,
     /// Per-page bytes of one DSA layer's KV records (`64 * record_bytes`).
     pub dsa_kv_page_bytes: usize,
     /// Per-page bytes of one DSA layer's compressed-indexer group keys
@@ -199,9 +200,9 @@ impl CacheLayout {
         ensure!(sequences > 0, "Hy4-flash requires at least one admitted sequence");
         ensure!(swa_format.format().rope == kv_format.format().rope,
             "Hy4-flash SWA records keep the MLA layers' RoPE key ({swa_format} vs {kv_format})");
-        let rec = kv_format.record_bytes();
         let swa_rec = swa_format.record_bytes();
-        let dsa_kv_page_bytes = PAGE_ROWS.checked_mul(rec).context("DSA KV page overflow")?;
+        // BMS pages carry their block headers after the 64 records (RFC #402 C3).
+        let dsa_kv_page_bytes = kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS);
         let groups_per_page = PAGE_ROWS / cfg.indexer_compress_ratio;
         let dsa_index_page_bytes = groups_per_page
             .checked_mul(INDEX_GROUP_RECORD_BYTES)
@@ -236,6 +237,13 @@ impl CacheLayout {
         let mark_bytes_per_slot = swa_mark_per_seq
             .checked_add(pending_per_seq)
             .context("mark bytes overflow")?;
+        // BMS pages: a mark also keeps the open page's staged rows of every owned DSA layer.
+        let bms_marks = kv_format.is_bms().then(|| {
+            let segment = cuteafd_core::BmsMarkSegment { layers: owned_dsa_layers, channels: cuteafd_core::KV_BMS_MLA_CHANNELS };
+            segment.extend(mark_bytes_per_slot).map(|(offset, bytes)| (segment, offset, bytes)).context("BMS mark overflow")
+        }).transpose()?;
+        let mark_bytes_per_slot = bms_marks.map_or(mark_bytes_per_slot, |(.., bytes)| bytes);
+        let bms_marks = bms_marks.map(|(segment, offset, _)| (segment, offset));
 
         Ok(Self {
             swa_ring_pages,
@@ -243,6 +251,7 @@ impl CacheLayout {
             active_swa_ring_bytes,
             active_indexer_pending_bytes,
             mark_bytes_per_slot,
+            bms_marks,
             dsa_kv_page_bytes,
             dsa_index_page_bytes,
         })
@@ -763,6 +772,38 @@ mod tests {
         let staging = ContextStagingLayout::new(&cfg, MlaKvLayout::Fp8, 0, 4096)?;
         assert_eq!(staging.arena.view("kv").unwrap().bytes(), 4096 * 64 * 656);
         assert_eq!(staging.arena.view("index").unwrap().bytes(), 4096 * 16 * 132);
+        Ok(())
+    }
+
+    /// BMS pages (#421) grow only the DSA pages (by their headers) and the marks (by the open-page
+    /// segment); every other record and the SWA rings keep their bytes.
+    #[test]
+    fn bms_grows_dsa_pages_and_marks_only() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        let cfg = test_cfg();
+        let (dsa, swa) = (cfg.sparse_layers().len(), cfg.swa_layers().len());
+        for &layout in MlaKvLayout::ALL {
+            let swa_format = if layout.int().is_some() { MlaKvLayout::resolve(cuteafd_core::MlaKvFormat {
+                content: cuteafd_core::KvPrecision::I8, rope: layout.format().rope }).unwrap() } else { layout };
+            let cache = CacheLayout::for_unit(&cfg, layout, swa_format, 8, dsa, swa, 2752)?;
+            assert_eq!(cache.dsa_kv_page_bytes, PAGE_ROWS * layout.record_bytes(), "{layout:?}");
+            assert_eq!(cache.bms_marks, None, "{layout:?}");
+            assert_eq!(ContextStagingLayout::new(&cfg, layout, 0, 64)?.kv_page_bytes, PAGE_ROWS * layout.record_bytes());
+        }
+        for (plain, bms, ring) in [(MlaKvLayout::I4, MlaKvLayout::I4m, MlaKvLayout::I8),
+            (MlaKvLayout::I4RopeI8, MlaKvLayout::I4mRopeI8, MlaKvLayout::I8RopeI8)] {
+            let base = CacheLayout::for_unit(&cfg, plain, ring, 8, dsa, swa, 2752)?;
+            let cache = CacheLayout::for_unit(&cfg, bms, ring, 8, dsa, swa, 2752)?;
+            assert_eq!(cache.dsa_kv_page_bytes, bms.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS));
+            assert_eq!(cache.dsa_kv_page_bytes, base.dsa_kv_page_bytes + 4 * 272);
+            assert_eq!((cache.active_swa_ring_bytes, cache.swa_ring_rows, cache.active_indexer_pending_bytes),
+                (base.active_swa_ring_bytes, base.swa_ring_rows, base.active_indexer_pending_bytes));
+            let (segment, offset) = cache.bms_marks.unwrap();
+            assert_eq!((segment.layers, segment.channels), (dsa, 512));
+            assert_eq!(offset, base.mark_bytes_per_slot.div_ceil(16) * 16);
+            assert_eq!(cache.mark_bytes_per_slot, offset + 64 * 512 * 2 * dsa);
+        }
+        assert_eq!(CacheLayout::for_unit(&cfg, MlaKvLayout::I4m, MlaKvLayout::I8, 8, dsa, swa, 2752)?.dsa_kv_page_bytes, 27_712);
         Ok(())
     }
 }

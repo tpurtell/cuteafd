@@ -50,7 +50,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `MLA_KV_CACHE`: the DSA layers' MLA records (`content[:rope]`, default `i8`).
-    #[arg(long = "mla-kv-cache", default_value = "i8")]
+    #[arg(long = "mla-kv-cache", default_value = "i8", value_parser = cuteafd_core::MlaKvLayout::parse_hy4_flash)]
     pub kv_format: MlaKvLayout,
     /// `SWA_KV_CACHE`: the SWA-512 rings' latent (`bf16`, `i8`, or `fp8` with FP8 MLA records), with
     /// the MLA records' RoPE key. Absent, the rings store the MLA record.

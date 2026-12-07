@@ -4,6 +4,7 @@ use super::execution::{HeadMode, Hy4Engine};
 use crate::shared::{
     prefix::{CudaCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome},
+    bms_seal::call_units,
     prefill_pipeline::{sequence_units, Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
@@ -138,6 +139,8 @@ pub(crate) struct Hy4Backend<'a> {
     /// Bundled 40-layer ViT contract when vision is enabled (None: VISION=off).
     vision: Option<cuteafd_loader::families::hy4_flash::vision::VisionContract>,
     config: serde_json::Value,
+    /// A BMS launch's seal launch, shared with the engine's prefill (RFC #402).
+    bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRank<'a>>>,
 }
 
 impl<'a> Hy4Backend<'a> {
@@ -159,6 +162,7 @@ impl<'a> Hy4Backend<'a> {
         let decode_rows = engine.decode_rows;
         let prefill_waves = engine.prefill_waves();
         let vocab = engine.cfg.vocab_size;
+        let bms = engine.bms_sealer();
         let layout = family.layout();
         ensure!(
             context > 0 && context <= engine.cfg.max_position && context <= layout.pages * PAGE_ROWS,
@@ -182,6 +186,7 @@ impl<'a> Hy4Backend<'a> {
             host,
             profile: RefCell::new([0.0; 2]),
             pending: RefCell::new(None),
+            bms,
             vision,
             config,
         })
@@ -336,7 +341,8 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             layout,
             PrefixConfig {
                 entries: args.prefix_cache_entries,
-                mark_slots: 0,
+                // A BMS launch's open-page marks; the engine allocated them as admitted.
+                mark_slots: self.engine.borrow().mark_slots(),
                 keep_logits: true,
                 min_tokens: args.prefix_cache_min_tokens,
             },
@@ -451,7 +457,8 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         self.check(placement, tokens, pool)?;
         let start = placement.len;
         let layers = self.engine.borrow().cfg.layers;
-        let mut units = sequence_units(tokens.len(), self.unit_rows, self.prefill_waves, layers)?;
+        // A BMS call resuming mid-page first finishes that page (RFC #402 C4).
+        let mut units = call_units(self.bms.is_some(), start, tokens.len(), self.unit_rows, self.prefill_waves, layers)?;
         let last_idx = units.len() - 1;
         for (i, unit) in units.iter_mut().enumerate() {
             let u_start = start + unit.rows.start;
@@ -507,7 +514,8 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         let start = placement.len;
         let first = start + tokens.len() - rows + 1;
         let layers = self.engine.borrow().cfg.layers;
-        let mut units = sequence_units(tokens.len(), self.unit_rows, self.prefill_waves, layers)?;
+        // A BMS call resuming mid-page first finishes that page (RFC #402 C4).
+        let mut units = call_units(self.bms.is_some(), start, tokens.len(), self.unit_rows, self.prefill_waves, layers)?;
         let last_idx = units.len() - 1;
         for (i, unit) in units.iter_mut().enumerate() {
             let u_start = start + unit.rows.start;
@@ -549,8 +557,9 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         Ok((rows > 0).then_some(probe::ScoreLogits::Recorded))
     }
 
+    /// BMS pages never pack: a packed member resuming mid-page would straddle its page.
     fn packed_limits(&self) -> Option<Limits> {
-        Some(Limits {
+        self.bms.is_none().then_some(Limits {
             rows: self.unit_rows,
             chunk_rows: self.unit_rows,
             max_context: self.context,
@@ -778,6 +787,10 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         let engine = self.engine.borrow();
         engine.invalidate_draft(placement.slot);
         engine.drain()
+    }
+
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms.as_deref().map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer)
     }
 }
 

@@ -220,9 +220,8 @@ impl CacheLayout {
         owned_kv_layers: usize,
         owned_full_index_layers: usize,
     ) -> Result<Self> {
-        let kv_page_bytes = PAGE_ROWS
-            .checked_mul(kv_format.record_bytes())
-            .context("Hy4 KV page overflow")?;
+        // BMS pages carry their block headers after the 64 records (RFC #402 C3).
+        let kv_page_bytes = kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS);
         Ok(Self {
             kv_page_bytes,
             index_page_bytes: INDEX_PAGE_BYTES,
@@ -270,9 +269,7 @@ impl ContextStagingLayout {
         max_seq_pages: usize,
     ) -> Result<Self> {
         let pages = max_seq_pages.max(16);
-        let kv_page_bytes = PAGE_ROWS
-            .checked_mul(kv_format.record_bytes())
-            .context("Hy4 ContextStaging KV page overflow")?;
+        let kv_page_bytes = kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS);
         let index_page_bytes = INDEX_PAGE_BYTES;
         let kv_bytes = pages
             .checked_mul(kv_page_bytes)
