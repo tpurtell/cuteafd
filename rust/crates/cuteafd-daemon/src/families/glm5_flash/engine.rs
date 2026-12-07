@@ -2018,14 +2018,17 @@ impl<'a> GlmfEngine<'a> {
 
     /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
     /// extended with `[96, 128]` for wide decode) after peer, core, native, and attention placement
-    /// are attached. Returns whether bucketed decode graphs are active.
-    pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
+    /// are attached. `reserve` is the admitted per-rank graph reserve [`Self::configure_graph_cache`]
+    /// attaches with; a zero reserve on every rank runs decode eagerly, so `on` fails closed.
+    /// Returns whether bucketed decode graphs are active.
+    pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets,
+        reserve: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<bool> {
         self.decode_graph_buckets = mode;
         let buckets = zero_waste_row_buckets(self.decode_rows);
         let active = resolve_decode_graph_buckets(
             "glm5_flash",
             mode,
-            self.use_graphs,
+            crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied()),
             buckets,
             || self.live_decode_requirements(),
             |buckets| {
