@@ -139,7 +139,8 @@ pub fn generic_stored_width(hidden: usize, width: usize) -> usize {
 }
 
 /// The same SM121 recipe the native exporter selects. Unmeasured capacities
-/// retain their matching tile; measured decode recipes are fixed through C80.
+/// retain their matching tile; measured decode recipes are fixed through C128
+/// for adjacent widths and through C256 for native V4.1 Spark TP4/TP6/TP8.
 pub fn native_slice_width(hidden: usize, width: usize, sm: u32, capacity: u32,
     matching: usize) -> usize {
     layouts().native_slices.iter().find(|row| row.hidden == hidden && row.width == width && row.sm == sm)
@@ -283,6 +284,7 @@ mod tests {
         };
         for (hidden, experts, topk, width, role, coded, tiles) in [
             (5120, 384, 6, 576, 1, true, [128, 128, 128, 128, 192, 192]),
+            (5120, 384, 6, 384, 7, true, [128, 128, 128, 128, 192, 192]),
             (4096, 256, 6, 352, 65888, false, [32, 32, 32, 128, 128, 128]),
             (5120, 384, 6, 288, 8, true, [128, 128, 128, 128, 192, 192]),
             (5120, 384, 6, 512, 66048, true, [128; 6]),
@@ -292,11 +294,13 @@ mod tests {
             (4096, 256, 6, 704, 66240, false, [128; 6]),
             (7168, 384, 6, 608, 66144, false, [128; 6]),
         ] {
-            for (capacity, tile) in [1, 16, 64, 80, 256, 1024, 4096].into_iter()
-                .zip([tiles[0], tiles[1], tiles[2], tiles[2], tiles[3], tiles[4], tiles[5]]) {
+            for (capacity, tile) in [1, 16, 64, 80, 128, 256, 1024, 4096].into_iter()
+                .zip([tiles[0], tiles[1], tiles[2], tiles[2], 128, tiles[3], tiles[4], tiles[5]]) {
                 // Only V4.1 hidden 5120 inherits m80's recipe at m64; not a tuned m64 result.
                 // Follow-up: screen E384/top6 on kakapo/maxq.
                 if capacity == 64 && hidden != 5120 { continue; }
+                // m128 is an explicit export only for native V4.1 wide Spark roles.
+                if capacity == 128 && !(hidden == 5120 && matches!(width, 576 | 384 | 288)) { continue; }
                 let atomic = hidden == 7168 && role < 65536 && capacity >= 256;
                 let expected = if native_prefill(hidden as usize, width as usize, 121, capacity as u32, experts as usize, topk as usize) {
                     native_prefill_scratch_bytes(hidden as usize, width as usize, experts as usize,

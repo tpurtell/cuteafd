@@ -41,13 +41,8 @@ set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS ${CUTEAFD_V41_TARGET_ROWS})
 set(CUTEAFD_V41_SPARK_TP_EXPERT_ROWS_ARG "${CUTEAFD_V41_TARGET_ROWS_ARG}")
 # TP6 and TP8 also export their decode cover V41_SPARK_DECODE_ROWS (m128) on the decode
 # slice recipe, so every served decode width runs one FP32 reduction order.
-if(NOT CUTEAFD_V41_SPARK_DECODE_ROWS MATCHES "^[0-9]+$")
-  message(FATAL_ERROR "Wide Spark experts need CUTEAFD_V41_SPARK_DECODE_ROWS from the Rust capacity contract")
-endif()
-set(CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS ${CUTEAFD_V41_TARGET_ROWS} ${CUTEAFD_V41_SPARK_DECODE_ROWS})
-list(SORT CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS COMPARE NATURAL)
-list(REMOVE_DUPLICATES CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS)
-list(JOIN CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS "," CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS_ARG)
+set(CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS ${CUTEAFD_V41_SPARK_WIDE_ROWS})
+set(CUTEAFD_V41_SPARK_WIDE_EXPERT_ROWS_ARG "${CUTEAFD_V41_SPARK_WIDE_ROWS_ARG}")
 # Derive defaults on every configure; cached maps can retain retired capacities.
 # Explicit CUTEAFD_V41_SPARK_TP{2,3,6,8}_SLICE_WIDTH_OVERRIDE values select a
 # scalar 64/128/192 or full capacity:width map. The exporter validates coverage

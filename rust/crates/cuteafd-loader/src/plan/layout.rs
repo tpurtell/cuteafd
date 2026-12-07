@@ -574,6 +574,8 @@ pub(crate) fn spark_executions(input: &super::PlanInput, family: &str, options: 
 /// the same inputs; parity tests compare the two per family.
 pub fn planned_spark_executions(family: &str, backend: super::spark_executions::SparkBackend,
     decode_rows: Option<u32>, options: &LayoutOptions) -> anyhow::Result<cuteafd_core::SparkExecutions> {
+    anyhow::ensure!(backend != super::spark_executions::SparkBackend::V41,
+        "V4.1 Spark execution requires explicit world and NVFP4 format via planned_spark_executions_for_world");
     planned_spark_executions_for_world(family, backend, decode_rows, options, 4, false)
 }
 
@@ -603,6 +605,20 @@ mod selected_spark_io_tests {
     use super::*;
     use cuteafd_core::ExpertGeometry;
     use crate::placement::SparkWorkingSet;
+
+    #[test]
+    fn v41_planned_spark_executions_refuses_implicit_world() {
+        let options = LayoutOptions::default();
+        let backend = crate::plan::spark_executions::SparkBackend::V41;
+        let err = planned_spark_executions("deepseek_v41", backend, Some(128), &options).unwrap_err();
+        assert!(err.to_string().contains("explicit world and NVFP4 format"));
+        let wide = planned_spark_executions_for_world("deepseek_v41", backend, Some(128), &options, 6, false).unwrap();
+        assert_eq!(wide.decode[0].compiled_capacity, 128);
+        for (world, nvfp4) in [(2, false), (6, true)] {
+            let legacy = planned_spark_executions_for_world("deepseek_v41", backend, Some(128), &options, world, nvfp4).unwrap();
+            assert_eq!(legacy.decode[0].compiled_capacity, 256);
+        }
+    }
 
     #[test]
     fn selected_rank_rings_fix_legacy_undercharges_for_every_wire_format() {

@@ -98,18 +98,19 @@ impl SparkBackend {
             anyhow::ensure!(decode_rows <= cuteafd_core::V41_SPARK_MAX_DECODE_ROWS as u32,
                 "V4.1 native MXFP4 Spark TP{world} DECODE_ROWS={decode_rows} exceeds the invariant decode recipe ({})",
                 cuteafd_core::V41_SPARK_MAX_DECODE_ROWS);
-            return Ok(self.exports());
+            return Ok(cuteafd_core::mxfp4_layouts::native_export_capacities("v41", "spark").capacities);
         }
-        Ok(cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec())
+        Ok(self.exports())
     }
 
-    /// Compiled exports this backend can load for live capacities up to 4096.
+    /// World- and format-independent compiled exports. V4.1 callers with a known
+    /// topology and format must use `exports_for_world` for the exact ladder.
     pub fn exports(self) -> Vec<u32> {
         match self {
             Self::Exl3(policy) => policy.capacities(4096).expect("4096 is a valid EXL3 extent"),
             Self::Fp8 => FP8_EXPORTS.to_vec(),
             Self::Native => NATIVE_EXPORTS.to_vec(),
-            Self::V41 => cuteafd_core::mxfp4_layouts::native_export_capacities("v41", "spark").capacities,
+            Self::V41 => cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec(),
             Self::Exlr8 | Self::Pmul1xF16K1p5 => vec![cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32, 4096],
         }
     }
@@ -165,6 +166,24 @@ mod tests {
         for backend in [SparkBackend::Fp8, SparkBackend::Exlr8,
             SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)] {
             assert!(!backend.is_native_census());
+        }
+    }
+
+    #[test]
+    fn v41_wide_exports_require_native_mxfp4_and_explicit_world() {
+        let backend = SparkBackend::V41;
+        let legacy = cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec();
+        assert_eq!(backend.exports(), legacy);
+        for world in 2..=8 {
+            for nvfp4 in [false, true] {
+                let exports = backend.exports_for_world(world, nvfp4, 256).unwrap();
+                if !nvfp4 && matches!(world, 4 | 6 | 8) {
+                    assert_eq!(exports, [1, 16, 64, 128, 256, 1024, 4096]);
+                    assert!(backend.exports_for_world(world, nvfp4, 257).is_err());
+                } else {
+                    assert_eq!(exports, legacy);
+                }
+            }
         }
     }
 
