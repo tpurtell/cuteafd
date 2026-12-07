@@ -458,21 +458,26 @@ impl<'a> UnitOwner<'a> {
         admitted: &CoordinatorWeights, layer: usize, request: attention::Request) -> Result<()> {
         // SAFETY: the single segment forwards the caller's request contract.
         unsafe { self.attention_segments(kernels, weights, admitted, layer,
-            &[attention::Segment { first_row: 0, request }]) }
+            &[attention::Segment { first_row: 0, request }], None) }
     }
     /// # Safety
     /// Segments partition the live rows, and each request's local metadata and
     /// cache satisfy Workspace::enqueue. All owners survive stream drainage.
+    /// A BMS launch passes each segment's page seals (`seals`, in segment order).
     pub unsafe fn attention_segments(&mut self, kernels: &Kernels<'a>, weights: &TargetWeights<'_>,
-        admitted: &CoordinatorWeights, layer: usize, segments: &[attention::Segment]) -> Result<()> {
+        admitted: &CoordinatorWeights, layer: usize, segments: &[attention::Segment],
+        seals: Option<super::bms::LayerSeals<'_>>) -> Result<()> {
         let rows = segment_rows(segments, self.rows as usize)?;
+        ensure!(seals.is_none_or(|seals| seals.segments.len() == segments.len()),
+            "MiniMax BMS seals differ from the launch's segments");
         self.project_attention(kernels, weights, admitted, layer, rows)?;
-        for segment in segments {
+        for (index, segment) in segments.iter().enumerate() {
             let p = self.projections(weights, layer, segment.first_row, segment.request.rows)?;
+            let seal = seals.map(|seals| seals.segment(index)).transpose()?;
             // SAFETY: each segment owns its metadata/cache, and the stream orders
             // scratch reuse after copying the preceding output into its row span.
             let output = unsafe { self.attention.as_mut().context("MiniMax rank has no attention role")?.enqueue(
-                kernels.attention.as_ref().context("MiniMax missing attention kernels")?, p, segment.request, &self.stream)? };
+                kernels.attention.as_ref().context("MiniMax missing attention kernels")?, p, segment.request, seal, &self.stream)? };
             self.copy_attention(output, segment.first_row, segment.request.rows)?;
         }
         self.finish_attention(kernels, weights, admitted, layer, rows)
@@ -1296,7 +1301,7 @@ mod tests {
         }
         device.run(|| library.copy_h2d(packed.plane("residual")?, &inputs))?;
         // SAFETY: the three disjoint cold-cache requests partition packed residual rows; no host packer is used.
-        unsafe { packed.attention_segments(&kernels, &target, &weights, 0, &segments)?; }
+        unsafe { packed.attention_segments(&kernels, &target, &weights, 0, &segments, None)?; }
         packed.ffn(&kernels, &target, &weights, 0, 17, false)?;
         let actual = read_residual(&packed, 17)?;
         let mut first = 0;

@@ -156,7 +156,8 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
                 && state.ranks[gpu].bank.readers().iter().all(|reader| reader.raw == stream),
                 super::engine::ServingError::DifferentStreams);
         }
-        let schedule = Requests::new(state.capacity, served_context, cfg.layers, rank.prefill.len())?;
+        let schedule = Requests::new(state.capacity, served_context, cfg.layers, rank.prefill.len())?
+            .with_bms(storage.bms.is_some());
         drop(state);
         let streams = storage.ranks.iter().map(|rank| { let decode = rank.decode.borrow(); (decode.stream.device.id, decode.stream.raw) }).collect::<Vec<_>>();
         let graph_cycles = crate::shared::decode_graph::device::EventCycles::new(rank.decode.borrow().stream.device.library, &streams)?;
@@ -342,6 +343,10 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
     type Meta = ();
     type Prefix = MiniMaxPrefix<'a>;
 
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.owners.storage.bms.as_ref().map(|sealers| sealers as &dyn crate::shared::bms_seal::BmsPageSealer)
+    }
+
     fn geometry(&self) -> scheduler::Geometry {
         let state = self.owners.storage.requests.borrow();
         scheduler::Geometry { family: "minimax_m3", vocab_size: self.cfg.vocab_size, max_context: self.context,
@@ -509,6 +514,12 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         ensure!(sequences.len() == 1 && total <= self.geometry().decode_rows,
             "MiniMax diagnostic scoring requires one bounded sequence");
         let start = sequences[0].0.len;
+        if self.owners.storage.bms.is_some() {
+            // The scheduler seals a BMS window's pages after this commit: its rows are native
+            // decode queries (the decode reader, every row staged), never a prefill unit.
+            ensure!(self.owners.storage.draft_prefix.is_none(), "MiniMax BMS diagnostic scoring runs without a drafter");
+            return self.decode(sequences, pool, false, false);
+        }
         if let Some(retained)=&self.owners.storage.verify_logits {
             let mut stream=None;
             self.prefill(sequences,&[start..start + total],pool,|_,span,logits| {
