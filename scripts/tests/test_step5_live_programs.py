@@ -162,7 +162,7 @@ def test_fused_k8_live_twins_match_the_target_fused_row_policies(step5, monkeypa
     assert {("dense_trellis_k6", stem) for stem in expected} <= set(names)
 
 
-def test_step5_is_an_opt_in_namespace_and_default_exports_are_unchanged(step5):
+def test_step5_namespace_appends_nothing_without_its_geometry(step5):
     import json
     import live_programs
     assert "step5" in live_programs.available_namespaces()
