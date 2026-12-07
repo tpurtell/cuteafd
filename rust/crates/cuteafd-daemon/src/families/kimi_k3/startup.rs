@@ -980,6 +980,21 @@ mod tests {
             }
         }
 
+        // Verify `kimi_record_manifests` strips integer `*_live` twins from `baseline`
+        // and preserves them in `full` (even when `published` synthesizes base integer records).
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&with_live);
+        let has_name = |m: &serde_json::Value, name: &str| {
+            m["programs"].as_array().unwrap().iter().any(|p| p["name"] == name)
+        };
+        for int_live in [
+            "mla_rank_norm_kv576_i8_m4096_live",
+            "kimik3_dense_mla_decode_i8_m64_live",
+            "kimik31_sparse_mla_i4_m64_live",
+        ] {
+            assert!(!has_name(&baseline, int_live), "baseline leaked integer live twin {int_live}");
+            assert!(has_name(&full, int_live), "full dropped integer live twin {int_live}");
+        }
+
         // Full 32-case (16 scopes x BF16/FP8) invariant must pass cleanly with all live twins exported.
         assert_installed_launch_charge_invariants(&with_live, true)?;
 

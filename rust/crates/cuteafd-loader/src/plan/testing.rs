@@ -60,7 +60,20 @@ pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
             programs.push(entry);
         }
     }
-    assert_eq!(full["programs"].as_array().unwrap().len(), baseline["programs"].as_array().unwrap().len() + integer.len());
+    let live_integer: Vec<Value> = entries.iter()
+        .filter(|entry| {
+            entry["name"].as_str()
+                .and_then(|name| name.strip_suffix("_live"))
+                .is_some_and(|base| integer.contains(base))
+        })
+        .cloned()
+        .collect();
+    let live_integer_count = live_integer.len();
+    programs.extend(live_integer);
+    assert_eq!(
+        full["programs"].as_array().unwrap().len(),
+        baseline["programs"].as_array().unwrap().len() + integer.len() + live_integer_count,
+    );
     (baseline, full)
 }
 

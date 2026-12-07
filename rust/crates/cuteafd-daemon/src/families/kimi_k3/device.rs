@@ -1061,12 +1061,6 @@ impl<'a> LocalLane<'a> {
             unsafe { self.stream().device.library.copy_h2d_ordered(destination, header.as_bytes(), self.stream().raw) }
         })
     }
-    pub(crate) fn stage_decode_step_header(&self, live_rows: usize, speculative: bool) -> Result<()> {
-        if let Some(bucket) = self.decode_bucket_for(live_rows)? {
-            self.upload_step_header(live_rows, bucket, speculative)?;
-        }
-        Ok(())
-    }
     pub(super) fn windowed(&self) -> bool { self.lane.window.is_some() }
     pub(super) fn lane_index(&self) -> usize { self.lane_index }
     pub(super) fn config(&self) -> &KimiK3Config { &self.cfg }
@@ -1987,12 +1981,12 @@ impl<'a> LocalLane<'a> {
         ensure!(self.graphs.is_some(), "Kimi context decode requires the graph cache");
         if let Some(bucket) = self.decode_bucket_for(rows)? {
             if self.programs.dsa.is_none() {
-                let context = self.context.as_ref().context("Kimi context not bound")?.0.clone();
+                let (context, programs) = self.context.as_ref().context("Kimi context not bound")?;
+                let (context, sms) = (context.clone(), programs.sms);
                 let stream = self.stream().clone();
                 // Strict spec == decode bitwise invariance: active_splits depends only on
                 // per-rank context owned_pages and static device SM count, never on M or bucket.
-                let splits = super::context::split_bucket_invariant(self.context_pages[0],
-                    self.context.as_ref().unwrap().1.sms)? as i32;
+                let splits = super::context::split_bucket_invariant(self.context_pages[0], sms)? as i32;
                 context.ranks[self.rank].upload("active splits", 0, &splits.to_le_bytes(), &stream)?;
             }
             let live_ptr = self.step_header_ptr()?;
