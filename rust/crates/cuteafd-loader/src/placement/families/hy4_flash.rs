@@ -638,6 +638,25 @@ impl Hy4Inputs {
             ));
         }
 
+        // BMS pages on the DSA layers (RFC #402 C4, C8): the open-page staging, the seal list and
+        // the writer operands. The SWA-512 rings never store BMS pages.
+        if self.kv_format.is_bms() && owned_dsa > 0 {
+            use crate::families::hy4_bms::BmsOwners;
+            let waves = usize::try_from(self.prefill.waves).map_err(|_| Refusal::Overflow("Hy4 waves"))?;
+            let bms = BmsOwners::new("hy4_flash", gpu, owned_dsa, self.sequences as usize, self.decode_rows as usize,
+                capacity_rows, waves).map_err(refusal)?;
+            out.extend(buffer(BmsOwners::staging_id("hy4_flash", gpu), location, bms.staging_bytes().map_err(refusal)?,
+                Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER, maximum));
+            out.extend(buffer(BmsOwners::seal_list_id("hy4_flash", gpu), location, bms.seal_bytes().map_err(refusal)?,
+                Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_SEAL_LIST_OWNER, maximum));
+            out.extend(buffer(BmsOwners::seal_upload_id("hy4_flash", gpu), Location::PINNED, bms.seal_bytes().map_err(refusal)?,
+                Lifetime::TARGET, Category::Staging, "BMS seal list upload", maximum));
+            out.extend(buffer(bms.operands.id(), location, bms.operands.bytes() as u64, Lifetime::TARGET,
+                Category::Workspace, "BMS writer latent, RoPE and staging slots", maximum));
+            out.extend(buffer(bms.uploads.id(), Location::PINNED, bms.uploads.bytes() as u64, Lifetime::TARGET,
+                Category::Staging, "BMS staging-slot uploads", maximum));
+        }
+
         // Fixed per-sequence SWA-512 rings + pending indexer tokens + exact retained prefix marks.
         out.extend(buffer(
             format!("hy4_flash.cache.{gpu}.swa_rings"),

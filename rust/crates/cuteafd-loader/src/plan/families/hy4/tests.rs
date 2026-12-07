@@ -770,7 +770,7 @@ fn hy4_refuses_tp2_dflash_before_its_missing_programs() -> anyhow::Result<()> {
         attention: AttentionPlacement::Heads, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
         prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0,
         pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None,
-        prefix_entries: 64, replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+        prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
         expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
         media_cache_bytes: None,
     }).err().map(|refused| refused.what);
@@ -932,7 +932,7 @@ fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result
             spark_ranks: 4, spark_bytes: vec![],
             prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
             context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
-            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
             replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None,
@@ -949,7 +949,7 @@ fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result
             spark_ranks: 4, spark_bytes: vec![],
             prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
             context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
-            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
             replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None,
@@ -984,7 +984,7 @@ fn hy4_target_and_dfly2_draft_resolve_matching_integer_kv_format() -> anyhow::Re
                 attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
                 prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
                 context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
-                host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+                host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None,
                 replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
                 expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
                 vision_replicas: 1, media_cache_bytes: None,
@@ -1082,7 +1082,7 @@ fn hy4_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_plan() ->
             coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
             attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
             decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
-            sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, replies,
+            sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies,
             decode_graphs: true, expert_usage: false, resident_weight_limit: None,
             vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
         })?;
@@ -1097,5 +1097,91 @@ fn hy4_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_plan() ->
         assert_eq!(measured.onboard, forecast.onboard);
         crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
     }
+    Ok(())
+}
+
+/// BMS pages (#421): refused until the BMS programs ship, then charged once per GPU: the
+/// open-page staging (`kv bms open pages`), the writer and seal operands with their pinned
+/// uploads, and the open-page marks. Every other record admits exactly as before.
+#[test]
+fn hy4_bms_pages_need_their_programs_and_charge_staging_operands_and_marks() -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, Coordinator, FactsRequest};
+    use crate::families::hy4::records::record_programs;
+    use crate::families::hy4_records::{exported_manifest, RecordScope};
+    use crate::placement::families::hy4 as hy4_place;
+    use crate::placement::planner::{Operation, PrefillShape};
+    use cuteafd_core::{PhysicalKvLayout, KV_BMS_STAGING_OWNER, KV_BMS_MLA_CHANNELS};
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let gather = |kv_format, gpus: usize, host_cache_bytes| admission::gather(&FactsRequest {
+        checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+        kv_format, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
+        coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+        attention: if gpus == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Context },
+        spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
+        decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
+        sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes, prefix_entries: 64,
+        prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, expert_usage: false,
+        resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+    });
+    let scope = RecordScope { gpus: 1, context_split: false, draft_tp: None };
+    for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+        let tag = layout.program_tag();
+        // Today's builds export no BMS kernels: refused, naming the missing seal.
+        std::fs::write(&manifest, exported_manifest(&record_programs(MlaKvLayout::I4, scope)).to_string())?;
+        let refused = gather(layout, 1, None).unwrap_err().what;
+        assert!(refused.contains("needs BMS kernels") && refused.contains(&format!("hy4_mla_bms_seal_{tag}")), "{refused}");
+        // Two GPUs wait for ContextSplit gathered-prefill seals.
+        assert!(gather(layout, 2, None).unwrap_err().what.contains("gathered-prefill seals"));
+
+        std::fs::write(&manifest, exported_manifest(&record_programs(layout, scope)).to_string())?;
+        for host_cache_bytes in [None, Some(0)] {
+            let inputs = gather(layout, 1, host_cache_bytes)?;
+            // A positional mark is the open page of 78 layers; host retention stages a fixed few.
+            let mark = 78 * 64 * KV_BMS_MLA_CHANNELS * 2;
+            let slots = cuteafd_core::prefix::mark_slots_with_host(16, 64, mark as u64, 2 << 30, host_cache_bytes != Some(0)) as usize;
+            assert!(slots > 0);
+            assert_eq!(inputs.prefix_mark_slots, slots);
+            let request = hy4_place::request(inputs.context, None, crate::placement::Onboard::Auto, prefill,
+                Operation::Serving, inputs.resident_weight_limit, replies);
+            let admitted = inputs.admit(request)?;
+            let items = admitted.placement.items.iter().flatten().collect::<Vec<_>>();
+            let charged = |group: &str| items.iter().filter(|item| item.group == group).map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(charged(KV_BMS_STAGING_OWNER), [(16 + 32) * mark as u64]);
+            let owners = crate::families::hy4_bms::BmsOwners::new("hy4", 0, 78, 16, 64, 2048, 3)?;
+            assert_eq!(charged("BMS writer latent, RoPE and staging slots"), [owners.operands.bytes() as u64]);
+            // 16 request slots and 2048 / 64 scratch slots stage; the seal list covers both.
+            assert_eq!(owners.staging.slots, 16 + 32);
+            assert_eq!(charged(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), [(16 + 32) * 8]);
+            // Pinned host memory: the host ledger's.
+            let pinned = admitted.solved.items(crate::placement::planner::Location::PINNED)?;
+            assert_eq!(pinned.iter().filter(|item| item.group == "BMS seal list upload")
+                .map(|item| item.bytes).collect::<Vec<_>>(), [(16 + 32) * 8]);
+            assert_eq!(pinned.iter().filter(|item| item.group == "BMS staging-slot uploads")
+                .map(|item| item.bytes).collect::<Vec<_>>(), [owners.uploads.bytes() as u64]);
+            assert_eq!(charged("exact retained BMS open-page prefix marks"), [(slots * mark) as u64]);
+        }
+    }
+    // Inert: the K1 records charge none of it, and their pages keep 64 records.
+    std::fs::write(&manifest, exported_manifest(&record_programs(MlaKvLayout::I4, scope)).to_string())?;
+    let inputs = gather(MlaKvLayout::I4, 1, None)?;
+    assert_eq!(inputs.prefix_mark_slots, 0);
+    let request = hy4_place::request(inputs.context, None, crate::placement::Onboard::Auto, prefill,
+        Operation::Serving, inputs.resident_weight_limit, replies);
+    let admitted = inputs.admit(request)?;
+    assert!(admitted.placement.items.iter().flatten().all(|item| !item.group.contains("BMS") && item.group != KV_BMS_STAGING_OWNER));
+    for &layout in MlaKvLayout::ALL {
+        let cache = crate::families::hy4::execution::CacheLayout::new(layout, 78, 21)?;
+        assert_eq!(cache.kv_page_bytes, 64 * layout.record_bytes(), "{layout:?}");
+    }
+    // BMS pages add four 272 B block headers per 64 records.
+    assert_eq!(crate::families::hy4::execution::CacheLayout::new(MlaKvLayout::I4m, 78, 21)?.kv_page_bytes, 64 * 416 + 4 * 272);
+    assert_eq!(crate::families::hy4::execution::CacheLayout::new(MlaKvLayout::I4mRopeI8, 78, 21)?.kv_page_bytes, 64 * 352 + 4 * 272);
     Ok(())
 }

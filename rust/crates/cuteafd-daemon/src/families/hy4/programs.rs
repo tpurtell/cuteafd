@@ -191,10 +191,16 @@ impl<'a> Hy4Programs<'a> {
                 ],
             )?,
             hc_head: load("hc_head", &["residual", "fn", "scale", "base", "norm", "collapsed", "out"])?,
-            mla_rank_norm_pack: load_kv(
-                &format!("mla_rank_norm_pack_{kv}"),
-                &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"],
-            )?,
+            // A BMS record: the pre-pass leaving BF16 latent and RoPE rows for the open-page
+            // writer ([`crate::families::hy4_common::bms`]; RFC #402 C4).
+            mla_rank_norm_pack: if kv_format.is_bms() {
+                load(cuteafd_loader::families::hy4_bms::LATENT_STEM, cuteafd_loader::families::hy4_bms::LATENT_POINTERS)?
+            } else {
+                load_kv(
+                    &format!("mla_rank_norm_pack_{kv}"),
+                    &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"],
+                )?
+            },
             mla_q_absorb_dsa: load("mla_q_absorb_dsa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
             mla_sink_gate_uv_dsa: load(
                 "mla_sink_gate_uv_dsa",

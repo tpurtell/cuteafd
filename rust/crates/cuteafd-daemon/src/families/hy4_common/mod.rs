@@ -9,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, ProgramSpec, Programs};
 use cuteafd_loader::families::hy4_records::RecordPrograms;
 
+pub(crate) mod bms;
 pub(crate) mod golden;
 pub(crate) mod native;
 pub(crate) mod weights;
