@@ -8,8 +8,8 @@ use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
 
 /// MiMo V2.6 Pro bucketed decode graphs have cleared the #300 qualification
 /// (bitwise `on == off` 10/10 with drafts on and off, lossless C1/C5, and the
-/// paired-median ABBA card bar), so `auto` binds the twins when the build
-/// exports them on a graphed launch ([`live_requested`]).
+/// paired-median ABBA card bar), so `auto` resolves like `on` when everything
+/// it needs is present and like `off` otherwise ([`decide`]).
 pub(crate) const QUALIFIED: bool = true;
 
 /// The mode MiMo resolves: `auto` on an unqualified build stays exact-row and
@@ -21,32 +21,91 @@ pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBucket
     }
 }
 
-/// Whether this launch preloads and binds the MiMo `*_live` twins, decided
-/// before any module loads because the preload, the admission charge and the
-/// graph sites all follow it: an effective `on`, or a qualified `auto` on an
-/// `eligible` launch (the build exports this geometry's twins and decode graphs
-/// replay every layer, [`super::super::EngineArgs::binds_live_twins`]). A bound
-/// launch resolves bucketed graphs or fails startup closed
-/// ([`MimoEngine::resolve_buckets`]); `off` and an unbound `auto` never load a
-/// twin module and keep dev's exact-row module set and launches.
-pub(crate) fn live_requested(requested: DecodeGraphBuckets, eligible: bool) -> bool {
-    match effective_mode(requested) {
-        DecodeGraphBuckets::On => true,
-        DecodeGraphBuckets::Auto => eligible,
-        DecodeGraphBuckets::Off => false,
+/// One decode layer as the bucket requirements see it. Startup, before the
+/// weights load, does not know the o_proj format or whether the layer's routed
+/// experts take quantized input: `None` then requires both twins.
+pub(crate) struct LiveLayer {
+    pub attention: MimoAttention,
+    pub dense: bool,
+    pub split: bool,
+    pub o_fp8: Option<bool>,
+    pub expert_quant: Option<bool>,
+}
+
+/// Everything the MiMo bucket decision reads: whether graphs capture, why the
+/// launch cannot bucket, the `*_live` programs and the native live ABI it needs.
+/// Startup gathers them before any module loads ([`super::super::EngineArgs::binds_live_twins`])
+/// and the placed engine gathers them again ([`MimoEngine::resolve_buckets`]). The
+/// startup facts are never weaker: the same graph layout and reserve, every
+/// layer's twins for both o_proj formats and quantized expert input, the
+/// embedding gather symbol, and the debug shapes (expert window, skipped
+/// experts, layer cap) ineligible. So a startup `auto` that binds resolves `on`.
+pub(crate) struct LiveFacts {
+    pub graphs: DecodeGraphState,
+    pub ineligible: Vec<String>,
+    pub required: std::collections::BTreeSet<String>,
+    pub abi: LiveDecodeAbiRequirements,
+}
+
+/// The `*_live` program names `layers` launch inside bucketed segments:
+/// `family` for whole-rank programs, `split_family` for head-split layers, and
+/// the head-split norm when `head_split`.
+pub(crate) fn required_programs(family: &str, split_family: Option<&str>, kv: MimoKvFormats,
+    layers: &[LiveLayer], head_split: bool) -> std::collections::BTreeSet<String> {
+    let name = |stem: &str, split: bool| format!("{}_{stem}_live", if split { split_family.unwrap_or(family) } else { family });
+    let mut required = std::collections::BTreeSet::new();
+    for l in layers {
+        let k = kind(l.attention);
+        let tag = kv.record_layout(l.attention).program_tag();
+        for stem in [format!("{k}_qkv_projection_m64"), format!("{k}_qkv_post{tag}"),
+            format!("{k}_attention{tag}_decode_m64")] {
+            required.insert(name(&stem, l.split));
+        }
+        if l.o_fp8 != Some(false) { required.insert(name("o_w8_m64", l.split)); }
+        if l.o_fp8 != Some(true) { required.insert(name("o_m64", l.split)); }
+        if l.dense {
+            required.insert(name("ffn_m64", l.split));
+        } else {
+            required.insert(name("router_scores", false));
+            if l.expert_quant != Some(false) { required.insert(name("expert_input_quant", false)); }
+        }
     }
+    required.insert(name("norm", false));
+    if head_split { required.insert(name("norm_head_split", false)); }
+    required
 }
 
-/// Whether the program set exports the `*_live` twins of `family` (the V2.6 Pro
-/// geometry only): the `mimo` live-rows namespace exports all of them or none.
-pub(crate) fn twins_exported<'a>(family: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
-    family == "mimop" && names.any(|name| name == "mimop_norm_live")
+/// What `facts` needs that the loaded build lacks: native live ABI symbols, and
+/// required programs that are missing or lack the trailing `live_rows_ptr` ABI.
+pub(crate) fn missing_live(facts: &LiveFacts, programs: &Programs<'_>, library: &NativeLibrary) -> Vec<String> {
+    let mut missing = library.missing_live_decode_abi(facts.abi).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    for name in &facts.required {
+        match programs.spec_optional(name) {
+            Ok(Some(spec)) if spec.pointers.last().map(String::as_str) == Some("live_rows_ptr")
+                && spec.geometry["live_rows"].as_bool() == Some(true) => (),
+            Ok(Some(_)) => missing.push(format!("{name} has an incompatible live-row ABI")),
+            Ok(None) => missing.push(name.clone()),
+            Err(err) => missing.push(format!("{name}: {err:#}")),
+        }
+    }
+    missing
 }
 
-/// The pure bucket decision: unqualified `auto` and `off` stay exact-row without
-/// probing; `on` fails closed unless graphs capture (`--decode-graphs true` and a
-/// non-zero reserve on some rank), `requirements` holds and the route thresholds
-/// sit on the ladder.
+/// The one MiMo bucket decision, as the landed families resolve theirs: `off`
+/// stays exact-row without probing; `on` fails closed unless graphs capture
+/// (`--decode-graphs true` and a non-zero reserve on some rank), the launch is
+/// eligible, nothing is `missing` and the route thresholds sit on the ladder;
+/// a qualified `auto` checks the same and falls back to exact-row instead of failing.
+pub(crate) fn decide(requested: DecodeGraphBuckets, facts: &LiveFacts,
+    missing: impl FnOnce(&LiveFacts) -> Vec<String>) -> Result<bool> {
+    resolve(requested, facts.graphs, || if facts.ineligible.is_empty() {
+        LiveDecodeRequirements::checked(Vec::new(), missing(facts))
+    } else {
+        LiveDecodeRequirements::checked(facts.ineligible.clone(), Vec::new())
+    })
+}
+
+/// The shared resolver over MiMo's ladder and route thresholds.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGraphState>,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     resolve_decode_graph_buckets("mimo_v2", effective_mode(requested), graphs,
@@ -98,80 +157,62 @@ impl MimoEngine<'_> {
     /// Records the requested bucket mode before the head split attaches and the
     /// graph cache registers its sites: the peer's twin preload and the
     /// rank-local (non-spanning) bucketed site follow it. Exact-row unless
-    /// startup bound the twins (`bind`, [`live_requested`]).
+    /// startup bound the twins (`bind`, [`super::super::EngineArgs::binds_live_twins`]).
     pub(crate) fn request_buckets(&mut self, mode: DecodeGraphBuckets, bind: bool) {
         self.bucket_mode = effective_mode(mode);
         self.bucketed = bind;
     }
 
-    /// Resolves the requested mode through the shared resolver once experts,
-    /// TP2 and the head split are placed. `on` fails closed on eager decode, a
-    /// zero graph reserve on every rank (`policies`, as the cache attached), a
-    /// non-Pro geometry, a non-resident layer, a missing `*_live` program or
-    /// ABI symbol, or a route threshold off the ladder.
+    /// Resolves the bucket mode through [`decide`] once experts, TP2 and the head
+    /// split are placed, on this engine's own [`LiveFacts`]. A bound launch (`on`,
+    /// or an `auto` startup found complete) resolves as `on`: its preload and graph
+    /// sites are bucketed, so `on` fails closed here on eager decode, a zero graph
+    /// reserve on every rank (`policies`, as the cache attached), a non-Pro
+    /// geometry, a non-resident layer, a missing `*_live` program or ABI symbol,
+    /// or a route threshold off the ladder. An unbound launch resolves as `off`.
     pub(crate) fn resolve_buckets(&mut self,
         policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<()> {
         if self.bucket_mode != DecodeGraphBuckets::Off {
-            tracing::info!(family = self.family, mode = ?self.bucket_mode, "MiMo decode graph buckets requested");
+            tracing::info!(family = self.family, mode = ?self.bucket_mode, bound = self.bucketed,
+                "MiMo decode graph buckets requested");
         }
-        let graphs = DecodeGraphState::effective(self.decode_graphs, policies.iter().copied());
-        // A bound launch resolves as `on`: its preload and graph sites are bucketed,
-        // so it cannot fall back to exact-row graphs and fails closed instead. An
-        // unbound launch resolves as `off` and keeps dev's exact-row graphs.
+        let facts = self.live_facts(policies);
         let mode = if self.bucketed { DecodeGraphBuckets::On } else { DecodeGraphBuckets::Off };
         let auto = self.bucket_mode == DecodeGraphBuckets::Auto;
-        let active = resolve(mode, graphs, || self.bucket_requirements()).map_err(|error| if auto {
-            error.context("DECODE_GRAPH_BUCKETS=auto bound the MiMo *_live twins this build exports; \
-                set DECODE_GRAPH_BUCKETS=off to run exact-row graphs")
-        } else { error })?;
+        let active = decide(mode, &facts, |facts| missing_live(facts, self.programs, self.library))
+            .map_err(|error| if auto {
+                error.context("MiMo startup found everything DECODE_GRAPH_BUCKETS=auto needs, but the placed \
+                    engine does not: the startup facts must never be weaker than the engine's")
+            } else { error })?;
         ensure!(active == self.bucketed,
             "MiMo decode graph buckets resolved {active} after startup bound {}", self.bucketed);
         Ok(())
     }
 
-    fn bucket_requirements(&self) -> LiveDecodeRequirements {
+    /// This placed engine's [`LiveFacts`]: the reserve the graph cache attached
+    /// with, and exactly the twins and live ABI its layers launch.
+    fn live_facts(&self, policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> LiveFacts {
+        let mut ineligible = Vec::new();
         if self.family != "mimop" {
-            return LiveDecodeRequirements::ineligible("only the MiMo V2.6 Pro geometry exports live programs");
+            ineligible.push("only the MiMo V2.6 Pro geometry exports live programs".to_string());
         }
         if !self.graphable() {
-            return LiveDecodeRequirements::ineligible("decode graph needs resident layers and routed experts");
+            ineligible.push("decode graph needs resident layers and routed experts".to_string());
         }
-        let mut required = std::collections::BTreeSet::new();
-        for (index, l) in self.weights.layers.iter().enumerate() {
-            let k = kind(l.attention);
-            let tag = self.kv_cache.record_layout(l.attention).program_tag();
-            for stem in [format!("{k}_qkv_projection_m64"), format!("{k}_qkv_post{tag}"),
-                format!("{k}_attention{tag}_decode_m64"),
-                if l.has("w_o_fp8") { "o_w8_m64".into() } else { "o_m64".into() }] {
-                required.insert(self.program_name(&format!("mimo_{stem}_live"), l.split));
-            }
-            if l.dense {
-                required.insert(self.program_name("mimo_ffn_m64_live", l.split));
-            } else {
-                required.insert(self.program_name("mimo_router_scores_live", false));
-                if !self.tp2_layer(index) && !self.rtx_local_layer(index) && !self.expert_bf16_input(true) {
-                    required.insert(self.program_name("mimo_expert_input_quant_live", false));
-                }
-            }
+        let layers = self.weights.layers.iter().enumerate().map(|(index, l)| LiveLayer {
+            attention: l.attention, dense: l.dense, split: l.split, o_fp8: Some(l.has("w_o_fp8")),
+            expert_quant: Some(!self.tp2_layer(index) && !self.rtx_local_layer(index) && !self.expert_bf16_input(true)),
+        }).collect::<Vec<_>>();
+        LiveFacts {
+            graphs: DecodeGraphState::effective(self.decode_graphs, policies.iter().copied()),
+            ineligible,
+            required: required_programs(self.family, self.split_family, self.kv_cache, &layers, self.peer.is_some()),
+            abi: LiveDecodeAbiRequirements {
+                router_select: self.weights.layers.iter().any(|l| !l.dense),
+                embed_gather_bf16: self.embedding.device_gather() && self.embedding.supports_live_gather(),
+                ..Default::default()
+            },
         }
-        required.insert(self.program_name("mimo_norm_live", false));
-        if self.peer.is_some() { required.insert(self.program_name("mimo_norm_head_split_live", false)); }
-        let abi = LiveDecodeAbiRequirements {
-            router_select: self.weights.layers.iter().any(|l| !l.dense),
-            embed_gather_bf16: self.embedding.device_gather() && self.embedding.supports_live_gather(),
-            ..Default::default()
-        };
-        let mut missing = self.library.missing_live_decode_abi(abi).into_iter().map(str::to_owned).collect::<Vec<_>>();
-        for name in required {
-            match self.programs.spec_optional(&name) {
-                Ok(Some(spec)) if spec.pointers.last().map(String::as_str) == Some("live_rows_ptr")
-                    && spec.geometry["live_rows"].as_bool() == Some(true) => (),
-                Ok(Some(_)) => missing.push(format!("{name} has an incompatible live-row ABI")),
-                Ok(None) => missing.push(name),
-                Err(err) => missing.push(format!("{name}: {err:#}")),
-            }
-        }
-        LiveDecodeRequirements::checked(Vec::new(), missing)
     }
 
     pub(super) fn graph_rows(&self, live: usize) -> usize {
@@ -349,41 +390,76 @@ impl MimoEngine<'_> {
 mod tests {
     use super::*;
 
+    fn facts(graphs: DecodeGraphState) -> LiveFacts {
+        let layers = [MimoAttention::Full, MimoAttention::Sliding].map(|attention| LiveLayer {
+            attention, dense: attention == MimoAttention::Full, split: false, o_fp8: None, expert_quant: None });
+        LiveFacts { graphs, ineligible: Vec::new(),
+            required: required_programs("mimop", None, MimoKvFormats::default(), &layers, false),
+            abi: LiveDecodeAbiRequirements { router_select: true, embed_gather_bf16: true, ..Default::default() } }
+    }
+
+    /// Startup binding and engine resolution share [`decide`]: qualified `auto` resolves
+    /// `on` only when everything is present and otherwise starts exactly like `off`;
+    /// only an explicit `on` fails closed.
     #[test]
-    fn auto_binds_eligible_launches_off_stays_exact_and_on_fails_closed() -> Result<()> {
+    fn auto_resolves_on_only_when_complete_and_never_fails_where_off_starts() -> Result<()> {
         use cuteafd_loader::placement::graph_reserve::disabled;
         assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Off), DecodeGraphBuckets::Off);
-        // `on` always binds the twins, qualified `auto` only on an eligible launch, `off` never.
-        for eligible in [false, true] {
-            assert!(live_requested(DecodeGraphBuckets::On, eligible));
-            assert_eq!(live_requested(DecodeGraphBuckets::Auto, eligible), eligible);
-            assert!(!live_requested(DecodeGraphBuckets::Off, eligible));
-        }
-        // Only the V2.6 Pro geometry exports twins; a build without the namespace has none.
-        assert!(twins_exported("mimop", ["mimop_norm", "mimop_norm_live"].into_iter()));
-        assert!(!twins_exported("mimop", ["mimop_norm", "mimop2_norm"].into_iter()));
-        assert!(!twins_exported("mimof", ["mimof_norm", "mimop_norm_live"].into_iter()));
-        // Unbound launches resolve as `off`: exact-row, nothing probed.
-        let unprobed = || -> LiveDecodeRequirements { panic!("exact-row modes never probe live programs") };
-        for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
-            assert!(!resolve(DecodeGraphBuckets::Off, graphs, unprobed)?);
-        }
-        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
-        assert!(resolve(DecodeGraphBuckets::On, true, ready)?);
-        let error = resolve(DecodeGraphBuckets::On, false, ready).unwrap_err().to_string();
-        assert!(error.contains("--decode-graphs true"), "{error}");
-        // A zero reserve on every rank runs decode eagerly: `on` must not report active.
+        let nothing_missing = |_: &LiveFacts| Vec::new();
+        let twin_missing = |_: &LiveFacts| vec!["mimop_norm_live".to_string()];
+        let unprobed = |_: &LiveFacts| -> Vec<String> { panic!("this decision must not probe live programs") };
         let zero = DecodeGraphState::effective(true, [disabled(0), disabled(1)]);
-        let error = resolve(DecodeGraphBuckets::On, zero, ready).unwrap_err().to_string();
+        assert_eq!(zero, DecodeGraphState::NoReserve);
+
+        // Auto with everything present (twins, ABI, graphs capturing on a non-zero reserve) resolves on.
+        assert!(decide(DecodeGraphBuckets::Auto, &facts(DecodeGraphState::Captured), nothing_missing)?);
+        // Auto with GPU_GRAPH_RESERVE=0 and the twins present starts as off (binds nothing).
+        assert!(!decide(DecodeGraphBuckets::Auto, &facts(zero), unprobed)?);
+        // Auto with graphs off, a missing twin or symbol, or an ineligible launch also starts as off.
+        assert!(!decide(DecodeGraphBuckets::Auto, &facts(DecodeGraphState::Off), unprobed)?);
+        assert!(!decide(DecodeGraphBuckets::Auto, &facts(DecodeGraphState::Captured), twin_missing)?);
+        let mut flash = facts(DecodeGraphState::Captured);
+        flash.ineligible.push("only the MiMo V2.6 Pro geometry exports live programs".into());
+        assert!(!decide(DecodeGraphBuckets::Auto, &flash, unprobed)?);
+        // Off never probes and never binds.
+        for graphs in [DecodeGraphState::Captured, zero, DecodeGraphState::Off] {
+            assert!(!decide(DecodeGraphBuckets::Off, &facts(graphs), unprobed)?);
+        }
+
+        // Explicit on with a zero reserve fails closed, as do eager decode, a missing twin
+        // and an ineligible geometry; with everything present it resolves on.
+        let error = decide(DecodeGraphBuckets::On, &facts(zero), nothing_missing).unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
-        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["mimop_norm_live".into()]);
-        let error = resolve(DecodeGraphBuckets::On, true, missing).unwrap_err().to_string();
+        let error = decide(DecodeGraphBuckets::On, &facts(DecodeGraphState::Off), nothing_missing).unwrap_err().to_string();
+        assert!(error.contains("--decode-graphs true"), "{error}");
+        let error = decide(DecodeGraphBuckets::On, &facts(DecodeGraphState::Captured), twin_missing).unwrap_err().to_string();
         assert!(error.contains("mimop_norm_live"), "{error}");
-        let flash = || LiveDecodeRequirements::ineligible("only the MiMo V2.6 Pro geometry exports live programs");
-        assert!(resolve(DecodeGraphBuckets::On, true, flash).is_err());
+        assert!(decide(DecodeGraphBuckets::On, &flash, nothing_missing).is_err());
+        assert!(decide(DecodeGraphBuckets::On, &facts(DecodeGraphState::Captured), nothing_missing)?);
         Ok(())
+    }
+
+    /// Startup facts are never weaker than a placed engine's: with the o_proj format and
+    /// expert input unknown, startup requires every twin any placement launches.
+    #[test]
+    fn startup_requires_every_twin_any_placement_needs() {
+        let layer = |attention, dense, o_fp8, expert_quant| LiveLayer { attention, dense, split: true, o_fp8, expert_quant };
+        let kv = MimoKvFormats::default();
+        let startup = required_programs("mimop", Some("mimop2"), kv,
+            &[layer(MimoAttention::Full, true, None, None), layer(MimoAttention::Sliding, false, None, None)], true);
+        for o_fp8 in [false, true] {
+            for expert_quant in [false, true] {
+                let placed = required_programs("mimop", Some("mimop2"), kv, &[
+                    layer(MimoAttention::Full, true, Some(o_fp8), Some(expert_quant)),
+                    layer(MimoAttention::Sliding, false, Some(o_fp8), Some(expert_quant))], true);
+                assert!(placed.is_subset(&startup), "{placed:?} not within {startup:?}");
+            }
+        }
+        for name in ["mimop2_o_w8_m64_live", "mimop2_o_m64_live", "mimop_expert_input_quant_live",
+            "mimop_router_scores_live", "mimop2_ffn_m64_live", "mimop_norm_live", "mimop_norm_head_split_live"] {
+            assert!(startup.contains(name), "{name}");
+        }
     }
 
     /// The exact-row (`off` / unqualified `auto`) launch path is dev's: every bucketed
