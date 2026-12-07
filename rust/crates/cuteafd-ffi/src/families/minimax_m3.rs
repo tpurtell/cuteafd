@@ -34,23 +34,25 @@ fn bms_seal_layout(name: &str) -> Option<(GqaBmsKvLayout, bool)> {
     let (base, layout) = KvLayout::split_export_name(name);
     let rows = match base {
         "minimax_bms_seal" | "minimax_h2_bms_seal" => false,
-        "minimax_bms_seal_rows" | "minimax_h2_bms_seal_rows" => true,
+        "minimax_bms_seal_from_kv" | "minimax_h2_bms_seal_from_kv" => true,
         _ => return None,
     };
     layout.bms().map(|layout| (layout, rows))
 }
 
 /// A seal export's ABI: from staging, [`BMS_SEAL_POINTERS`] with an `int64` staging slot
-/// stride and an `int32` count; from launch rows, [`BMS_SEAL_ROWS_POINTERS`] with an `int32`
+/// stride and an `int32` count; from launch rows, [`BMS_SEAL_FROM_KV_POINTERS`] with an `int32`
 /// count. Its page and staging geometry is checked against the family's storage when bound.
 fn validate_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
     let (layout, rows) = bms_seal_layout(&spec.name).ok_or_else(|| invalid("unknown BMS seal program"))?;
     let (pointers, kinds, types): (&[&str], &[u8], &[&str]) = if rows {
-        (&BMS_SEAL_ROWS_POINTERS, b"i", &["int32"])
+        (&BMS_SEAL_FROM_KV_POINTERS, b"i", &["int32"])
     } else { (&BMS_SEAL_POINTERS, b"li", &["int64", "int32"]) };
     let scalars_match = entry["scalars"].as_array().is_some_and(|scalars| scalars.len() == types.len()
         && scalars.iter().zip(types).all(|(scalar, kind)| scalar["type"] == *kind));
-    if spec.geometry["kv_cache"] != layout.label() || spec.scalar_kinds != kinds || !spec.scratch.is_empty()
+    // Each sealed plane is a one-plane page of its own format (`v_dim` 0).
+    let plane = if layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
+    if spec.geometry["kv_format"] != plane.label() || spec.scalar_kinds != kinds || !spec.scratch.is_empty()
         || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied()) || !scalars_match {
         return Err(invalid("BMS seal geometry, pointer or scalar contract"));
     }
@@ -93,19 +95,19 @@ pub const RHT_BLOCK: usize = 128;
 pub const BMS_WRITER_POINTERS: [&str; 3] = ["staging", "staging_slots", "bms_rows"];
 
 /// Operands of the seal from open-page staging (the daemon's `bms_kernels::SEAL_POINTERS`).
-pub const BMS_SEAL_POINTERS: [&str; 4] = ["staging", "cache", "source_slots", "page_ids"];
+pub const BMS_SEAL_POINTERS: [&str; 4] = ["staging", "kv_cache", "source_slots", "page_ids"];
 
-/// Operands of the seal from a launch's rows (the daemon's `bms_kernels::SEAL_ROWS_POINTERS`).
-pub const BMS_SEAL_ROWS_POINTERS: [&str; 5] = ["k", "v", "cache", "token_starts", "page_ids"];
+/// Operands of the seal from a launch's rows (the daemon's `bms_kernels::SEAL_FROM_KV_POINTERS`).
+pub const BMS_SEAL_FROM_KV_POINTERS: [&str; 4] = ["bms_rows", "kv_cache", "token_starts", "page_ids"];
 
 /// The seal program's family prefix: whole layers (4 KV heads) or a TP2 heads rank (2).
 pub const fn bms_seal_prefix(heads: bool) -> &'static str { if heads { "minimax_h2" } else { "minimax" } }
 
 /// The two seal exports of one rank geometry, from staging and from launch rows
-/// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_rows{suffix}`: the daemon's `seal_names`).
+/// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_from_kv{suffix}`: the daemon's `seal_names`).
 pub fn bms_seal_exports(heads: bool, layout: GqaBmsKvLayout) -> [String; 2] {
     let (prefix, suffix) = (bms_seal_prefix(heads), layout.program_suffix());
-    [format!("{prefix}_bms_seal{suffix}"), format!("{prefix}_bms_seal_rows{suffix}")]
+    [format!("{prefix}_bms_seal{suffix}"), format!("{prefix}_bms_seal_from_kv{suffix}")]
 }
 
 impl KvLayout {
@@ -275,7 +277,7 @@ impl KvLayout {
             Self::Bms(layout) => {
                 let [key, value] = BmsPageLayout::gqa_planes(layout, heads, KV_HEAD_DIM, KV_PAGE_ROWS);
                 g["kv_format"] == layout.label() && g["value_record_bytes"] == v
-                    && g["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
+                    && g["bms_version"] == KV_BMS_PAGE_VERSION
                     && g["key_header_bytes"] == key.header && g["value_header_bytes"] == value.header
                     && g["scale_offset"].is_null() && g["scale_stride"].is_null()
             }
@@ -1192,8 +1194,8 @@ mod tests {
             assert_eq!(parsed.page_bytes(4), plain.page_bytes(4));
             assert_eq!(parsed.records(4) == plain.records(4), parsed == plain);
         }
-        assert_eq!(bms_seal_exports(false, I4m), ["minimax_bms_seal_kv_i4m", "minimax_bms_seal_rows_kv_i4m"]);
-        assert_eq!(bms_seal_exports(true, I8I4mr), ["minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_rows_kv_i8_i4mr"]);
+        assert_eq!(bms_seal_exports(false, I4m), ["minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_kv_i4m"]);
+        assert_eq!(bms_seal_exports(true, I8I4mr), ["minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_kv_i8_i4mr"]);
         // RHT-128 needs whole 128-point blocks; plain means take any dims.
         for layout in [I4mr, I8I4mr] {
             assert!(matches!(KvLayout::bms_for_dims(layout, 64),
@@ -1217,7 +1219,7 @@ mod tests {
         }
         assert_eq!(entry_validator("minimax_bms_seal"), None);
         assert_eq!(entry_validator("minimax_bms_seal_kv_i4"), None);
-        assert_eq!(entry_validator("minimax_bms_seal_rows_kv_i4"), None);
+        assert_eq!(entry_validator("minimax_bms_seal_from_kv_kv_i4"), None);
     }
 
     #[test]
@@ -1237,7 +1239,7 @@ mod tests {
                         ("query_heads", heads as usize * 16), ("kv_heads", heads as usize),
                         ("record_bytes", kp.record), ("value_record_bytes", vp.record),
                         ("key_header_bytes", kp.header), ("value_header_bytes", vp.header),
-                        ("kv_bms_page_version", KV_BMS_PAGE_VERSION as usize)] {
+                        ("bms_version", KV_BMS_PAGE_VERSION as usize)] {
                         spec.geometry[key] = value.into();
                     }
                     spec.geometry["kv_format"] = record.label().into();
@@ -1247,7 +1249,7 @@ mod tests {
                     let operands = layout.operands();
                     assert_eq!(operands[1].shape, format!("[pool_pages,{}] BMS pages", kp.stride()));
                     assert_eq!(operands[2].shape, format!("[pool_pages,{}] BMS pages", vp.stride()));
-                    for key in ["key_header_bytes", "kv_bms_page_version"] {
+                    for key in ["key_header_bytes", "bms_version"] {
                         let mut wrong = spec.clone();
                         wrong.geometry[key] = 2.into();
                         assert!(Layout::from_spec(&wrong).is_err(), "{key}");
@@ -1255,18 +1257,19 @@ mod tests {
                 }
             }
         }
-        let [staging, rows] = bms_seal_exports(true, I4m);
+        // An i8:i4m geometry seals its V plane as a one-plane i4m page.
+        let [staging, rows] = bms_seal_exports(true, I8I4m);
         let staging_entry = json!({"scalars": [{"name": "staging_slot_stride", "type": "int64"},
             {"name": "count", "type": "int32"}]});
         let rows_entry = json!({"scalars": [{"name": "count", "type": "int32"}]});
         for (name, pointers, kinds, entry, other) in [
             (staging, &BMS_SEAL_POINTERS[..], &b"li"[..], &staging_entry, &rows_entry),
-            (rows, &BMS_SEAL_ROWS_POINTERS[..], &b"i"[..], &rows_entry, &staging_entry)] {
+            (rows, &BMS_SEAL_FROM_KV_POINTERS[..], &b"i"[..], &rows_entry, &staging_entry)] {
             let spec = ProgramSpec { name: name.clone(), pointers: pointers.iter().map(|&p| p.into()).collect(),
                 scalar_kinds: kinds.to_vec(), scratch: Default::default(), capacity_rows: 4096,
-                geometry: json!({"kv_cache": "i4m"}) };
+                geometry: json!({"kv_format": "i4m", "v_dim": 0}) };
             assert!(EntryValidator::Seal.validate(&spec, entry).is_ok(), "{name}");
-            let mut wrong = spec.clone(); wrong.geometry["kv_cache"] = "i8:i4m".into();
+            let mut wrong = spec.clone(); wrong.geometry["kv_format"] = "i8:i4m".into();
             assert!(EntryValidator::Seal.validate(&wrong, entry).is_err());
             let mut wrong = spec.clone(); wrong.pointers.swap(0, 1);
             assert!(EntryValidator::Seal.validate(&wrong, entry).is_err());

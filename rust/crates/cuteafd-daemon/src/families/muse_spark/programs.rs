@@ -240,7 +240,7 @@ pub(crate) fn kv_geometry_matches(g: &serde_json::Value, format: GqaRowServingLa
         None => records && g["kv_cache"] == layout.label(),
         Some(bms) => {
             let page = cuteafd_core::BmsPageLayout::gqa_rows(bms, kv_heads, 64, 64, PAGE_ROWS);
-            records && g["kv_cache"] == bms.label() && g["kv_bms_page_version"] == cuteafd_core::KV_BMS_PAGE_VERSION
+            records && g["kv_cache"] == bms.label() && g["bms_version"] == cuteafd_core::KV_BMS_PAGE_VERSION
                 && g["page_rows"] == page.rows && g["header_bytes"] == page.header && g["page_stride_bytes"] == page.stride()
         }
     }
@@ -287,9 +287,9 @@ mod tests {
             for (bms, k1, suffix) in [(I4m, I4, "_kv_i4m"), (I8I4m, I8I4, "_kv_i8_i4m")] {
                 assert_eq!(bms_programs(ranks, bms).unwrap(), [format!("{head}_qk_norm_nope_full{suffix}"),
                     format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
-                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_rows{suffix}")]);
+                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from_kv{suffix}")]);
                 assert_eq!(bms_seal_names(ranks, bms).unwrap(),
-                    Some([format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_rows{suffix}")]));
+                    Some([format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from_kv{suffix}")]));
                 let (bms_set, k1_set) = (required_with_formats(ranks, bms, I8).unwrap(), required_with_formats(ranks, k1, I8).unwrap());
                 assert_eq!(bms_set.len(), k1_set.len());
                 for ((name, pointers), (k1_name, k1_pointers)) in bms_set.iter().zip(&k1_set) {
@@ -341,7 +341,7 @@ mod tests {
         assert!(!kv_geometry_matches(&k1, I4m, 64, 8));
         let page = cuteafd_core::BmsPageLayout::gqa_rows(cuteafd_core::GqaBmsKvLayout::I4m, 8, 64, 64, 64);
         let mut bms = k1.clone();
-        for (key, value) in [("kv_cache", serde_json::json!("i4m")), ("kv_bms_page_version", serde_json::json!(cuteafd_core::KV_BMS_PAGE_VERSION)),
+        for (key, value) in [("kv_cache", serde_json::json!("i4m")), ("bms_version", serde_json::json!(cuteafd_core::KV_BMS_PAGE_VERSION)),
             ("page_rows", serde_json::json!(64)), ("header_bytes", serde_json::json!(page.header)),
             ("page_stride_bytes", serde_json::json!(page.stride()))] { bms[key] = value; }
         assert!(kv_geometry_matches(&bms, I4m, 64, 8));
