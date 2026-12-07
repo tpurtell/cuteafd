@@ -597,7 +597,7 @@ mod tests {
         let cold = scheduler.split("let decode = p.job.probe.as_ref()").nth(1).unwrap()
             .split_once("p.commit_chunk(end, outcome)?;").unwrap().0;
         assert!(cold.contains("step.decode"));
-        assert!(cold.contains("engine.score_device("));
+        assert!(cold.contains("score_appended(engine, &mut p.placement, chunk"));
         assert!(cold.contains("engine.prefill_draft(&p.placement, start, chunk"));
         assert!(!cold.contains("engine.accept("), "cold replay must not accept twice");
         assert!(!cold.contains("lanes::commit("));
