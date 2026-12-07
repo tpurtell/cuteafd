@@ -27,6 +27,7 @@
 //! ([`MimoEngine::decode_layers`]), with exact-row or live-masked bucket keys.
 mod tp2;
 mod live;
+pub(crate) use live::live_requested;
 use super::weights::{MimoLayer, MimoWeights};
 use super::head::BorrowedHead;
 use cuteafd_loader::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;
@@ -655,7 +656,7 @@ impl UnitHooks<'_, '_> {
         if let Some(peer) = self.peer_work {
             e.peer_unit_post(layer, unit.slot, &peer[unit.index], rows)?;
         }
-        if e.tp2_layer(layer) { e.tp2_post(0, layer, unit.slot, w, unit.rows.len(), false)?; }
+        if e.tp2_layer(layer) { e.tp2_post(0, layer, unit.slot, w, unit.rows.len())?; }
         let dense_split = self.peer_work.is_some() && e.weights.layers[layer].dense;
         let ffn = unit_slot(layer, true, unit.slot);
         if dense_split { e.wait(0, ffn)?; }
@@ -887,7 +888,12 @@ pub(crate) struct MimoEngine<'a> {
     /// Decode and verify steps replay one captured graph per layer segment
     /// between the Spark exchanges ([`Self::decode_layers`]); false: eager launches.
     pub decode_graphs: bool,
+    /// Effective `--decode-graph-buckets` ([`Self::request_buckets`]).
+    bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    /// Bucketed `*d_live_rows` decode graphs (`engine/live.rs`); false keeps dev's exact-row path.
     bucketed: bool,
+    /// The step header while a bucketed segment records; null outside, so every
+    /// exact-row launch binds its exact program and operands.
     live_ptr: Cell<*const u32>,
     /// Provisional per-layout prewarm rows, pins, reserve and bootstrap.
     pub(super) graph_layout: Option<cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout>,
@@ -1045,7 +1051,7 @@ impl<'a> MimoEngine<'a> {
             drafter: None, mtp: None, l2: None, embedding,
             mtp_staging: RefCell::new((HostAllocation::new(library, 1 << 20, Tag::staging("mimo/mtp-staging"))?, 0)), prefill_w8a8: true,
             output_fp8_decode: true, kv_cache, bms,
-            decode_graphs: false, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
+            decode_graphs: false, bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_layout: None, graphs_warming: Cell::new(false), graphs_warmed: Cell::new(false),
             graphs_first_touch: Cell::new(false), graph_cycles: RefCell::new(None) })
     }
@@ -1183,7 +1189,7 @@ impl<'a> MimoEngine<'a> {
             let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
                 family: self.family, split_family: self.split_family,
             };
-            self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.program_enabled(name))?;
+            self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.preloads(name, self.bucketed))?;
             let _kv_scope = cuteafd_ffi::memory_ledger::scope("kv/peer");
             let kv = layers.iter().map(|layer| {
                 zeroed(match layer.attention {
@@ -1411,20 +1417,12 @@ impl<'a> MimoEngine<'a> {
         ensure!(selected.contains(name), "MiMo program {name} is outside its preloaded family set");
         ensure!(self.kv_cache.program_enabled(name),
             "MiMo program {name} is dormant for the configured KV records {:?}", self.kv_cache);
-        let mut names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
-        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
-        let live_ptr = self.live_ptr.get();
-        let live_name;
-        let name = if live_ptr.is_null() { name.as_str() } else {
-            let (resolved, uses_header) = crate::shared::decode_graph::resolve_live_program(self.programs, name, live_ptr)?;
-            if uses_header {
-                names.push("live_rows_ptr");
-                raw.push(live_ptr.cast_mut().cast());
-            }
-            live_name = resolved;
-            &live_name
-        };
+        let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        if !self.live_ptr.get().is_null() {
+            return self.run_live_on(rank, name, names, pointers, scalars);
+        }
         let program = self.programs.program(name, &names)?;
+        let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
         // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for
         // the rows in `scalars`; that rank's stream orders all its launches.
         self.on(rank, || unsafe { program.launch(&raw, scalars, self.stream_of(rank)) })
@@ -1921,9 +1919,10 @@ impl<'a> MimoEngine<'a> {
     pub fn verify_media_device(&self, sequences: &mut [(&mut MimoPlacement, usize)], tokens: &[u32],
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         media: Option<&cuteafd_engine::media::RequestMedia>) -> Result<Option<DeviceLogits>> {
-        // Probe scoring passes a media descriptor even for a text-only prompt.
-        // Use the same graph path as serving when there are no injected features.
-        let media = media.filter(|request| !request.spans().is_empty());
+        // Bucketed text scoring passes a media descriptor even for a text-only
+        // prompt: score through the bucketed graphs, as serving does. Exact-row
+        // keeps dev's path.
+        let media = media.filter(|request| !self.bucketed || !request.spans().is_empty());
         ensure!(media.is_none() || sequences.len() == 1, "media verification requires one sequence");
         let rows: usize = sequences.iter().map(|(_, n)| n).sum();
         ensure!(rows > 0 && rows <= DECODE_ROWS && tokens.len() == rows, "decode step of {rows} rows");
@@ -2073,7 +2072,7 @@ impl<'a> MimoEngine<'a> {
                 // The routed experts' sum also goes to the second GPU (not after the last layer).
                 let forward = (split.is_some() && !last).then_some(ffn);
                 self.moe(w, index, layer, t, tables.decode, forward)?;
-                if self.tp2_layer(index) { self.tp2_post(0, index, 0, w, t, false)?; }
+                if self.tp2_layer(index) { self.tp2_post(0, index, 0, w, t)?; }
             }
             // h += ffn; x = next input_layernorm(h) (or the final norm).
             let weight = match layers.get(index + 1) {
@@ -2280,7 +2279,7 @@ impl<'a> MimoEngine<'a> {
                 self.tp2_experts(0, index, 0, w, t)?;
                 let peer = w1.context("MiMo TP2 decode workspace")?;
                 self.tp2_experts(1, index, 0, peer, t)?;
-                if index + 1 == layers.len() { self.tp2_post(1, index, 0, peer, t, self.bucketed)?; }
+                if index + 1 == layers.len() { self.tp2_post(1, index, 0, peer, t)?; }
                 continue;
             }
             if self.rtx_local_layer(index) {
@@ -2344,7 +2343,7 @@ impl<'a> MimoEngine<'a> {
                 self.norm_on(0, w, weight, 2, rows, self.recv(0, ffn))?;
             }
             (Previous::Tp2, Some(before), true) => {
-                self.tp2_post(0, before, 0, w, t, false)?;
+                self.tp2_post(0, before, 0, w, t)?;
                 self.norm(w, weight, 1, rows)?;
             }
             (Previous::Planes(_) | Previous::Delta, Some(before), true) => {
@@ -2415,7 +2414,7 @@ impl<'a> MimoEngine<'a> {
                 }
                 Some(before) => {
                     let ffn = slot(before, true, tables.decode);
-                    if previous == Previous::Tp2 { self.tp2_post(1, before, 0, w1, t, false)?; }
+                    if previous == Previous::Tp2 { self.tp2_post(1, before, 0, w1, t)?; }
                     else { self.wait(1, ffn)?; }
                     let (deltas, first) = if previous == Previous::Dense { (2, w1.delta.buffer.ptr) }
                         else if previous == Previous::Tp2 { (1, w1.delta.buffer.ptr) }
@@ -2831,7 +2830,7 @@ impl<'a> MimoEngine<'a> {
         } else if self.tp2_layer(index) {
             self.moe_front_on(1, index, w1, share, tables.positions.len(), tables.decode, true)?;
             self.tp2_experts(1, index, 0, w1, tables.positions.len())?;
-            self.tp2_post(1, index, 0, w1, tables.positions.len(), false)?;
+            self.tp2_post(1, index, 0, w1, tables.positions.len())?;
         } else if next.is_some() {
             self.wait(1, ffn)?;
         }
@@ -2877,7 +2876,7 @@ impl<'a> MimoEngine<'a> {
         let tp2 = self.tp2_layer(index);
         if tp2 {
             let Scalar::I32(t) = rows else { anyhow::bail!("MiMo row scalar must be i32") };
-            self.tp2_post(1, index, lane, w, t as usize, false)?;
+            self.tp2_post(1, index, lane, w, t as usize)?;
         } else if dense || next.is_some() {
             self.wait(1, ffn)?;
         }

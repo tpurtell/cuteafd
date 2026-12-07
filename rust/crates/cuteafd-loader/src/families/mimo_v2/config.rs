@@ -42,6 +42,7 @@ impl MimoKvFormats {
     /// Legacy startup continues loading its established inventory. A native
     /// export, when selected, must match the exact record and attention role
     /// rather than loading every P3-C variant.
+    /// A `*_live` twin follows its exact program's record and role.
     pub fn program_enabled(self, name: &str) -> bool {
         let name = name.strip_suffix("_live").unwrap_or(name);
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
@@ -51,6 +52,14 @@ impl MimoKvFormats {
             Some(("swa", tag)) => self.sliding.program_tag() == tag,
             _ => false,
         }
+    }
+
+    /// Whether startup preloads `name`: an enabled exact program, or an enabled
+    /// `*_live` twin when the launch binds the twins (`live`: bucketed decode
+    /// graphs requested `on`). Exact-row launches keep dev's module set even
+    /// when the build exports twins.
+    pub fn preloads(self, name: &str, live: bool) -> bool {
+        (live || !name.ends_with("_live")) && self.program_enabled(name)
     }
 
     /// Required P3-C KV program names for the selected formats and families.
@@ -88,13 +97,13 @@ impl MimoKvFormats {
     }
 
     /// Programs used to estimate the code still pending after the device's preload sample.
-    pub fn pending_programs<'a>(self, family: &str, split: bool, names: impl IntoIterator<Item = &'a str>)
+    pub fn pending_programs<'a>(self, family: &str, split: bool, live: bool, names: impl IntoIterator<Item = &'a str>)
         -> crate::placement::ProgramSet {
         // Match preload and offline planning: whole programs on TP1; both
         // whole and head-split namespaces on TP2, regardless of KV format.
         let families = crate::plan::layout::program_families(family, split);
         let namespaces = families.iter().map(String::as_str).collect::<Vec<_>>();
-        crate::placement::ProgramSet::from_names(&namespaces, names.into_iter().filter(|name| self.program_enabled(name)))
+        crate::placement::ProgramSet::from_names(&namespaces, names.into_iter().filter(|name| self.preloads(name, live)))
     }
 
     /// Prefix-cache identity of a snapshot: the full and sliding records head-split across
@@ -444,6 +453,28 @@ mod tests {
             assert_ne!(old, new);
             assert_eq!(new.record_bytes(), Some(mixed_row));
             assert_eq!(mixed.sliding.record_bytes(heads, 192, 128), legacy.sliding.record_bytes(heads, 192, 128));
+        }
+    }
+
+    /// Exact-row launches never preload a `*_live` twin, even from a twin build; a
+    /// bucketed launch preloads exactly the twins of its enabled exact programs.
+    #[test]
+    fn live_twins_preload_only_for_requested_buckets_and_follow_their_record() {
+        use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        let legacy = MimoKvFormats::default();
+        let mixed = MimoKvFormats { full: Integer(GqaRowIntKvLayout::I8I4), sliding: MimoKvLayout::I8.into() };
+        for family in ["mimop", "mimop2"] {
+            let exact = [format!("{family}_norm"), format!("{family}_o_w8_m64"),
+                format!("{family}_swa_attention_kvint8_decode_m64"), format!("{family}_full_qkv_post_kvint8")];
+            for name in &exact {
+                let twin = format!("{name}_live");
+                assert!(legacy.preloads(name, false) && legacy.preloads(name, true), "{name}");
+                assert!(!legacy.preloads(&twin, false), "{twin} must not preload on exact-row launches");
+                assert!(legacy.preloads(&twin, true), "{twin}");
+            }
+            let staged = format!("{family}_full_attention_kv_i8_i4_decode_m64_live");
+            assert!(mixed.preloads(&staged, true) && !mixed.preloads(&staged, false));
+            assert!(!legacy.preloads(&staged, true), "a twin of a dormant KV record stays dormant");
         }
     }
 

@@ -2,9 +2,40 @@
 use super::*;
 use crate::shared::decode_graph::{
     check_bucket_thresholds, padded_to, resolve_decode_graph_buckets, zero_waste_row_bucket,
-    zero_waste_row_buckets, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold,
+    zero_waste_row_buckets, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
+
+/// MiMo V2.6 Pro has not cleared the #300 bucket qualification (bitwise
+/// `on == off`, lossless C1/C5, ABBA): unset and `auto` keep exact-row graphs.
+pub(crate) const QUALIFIED: bool = false;
+
+/// The mode MiMo resolves: `auto` on an unqualified family stays exact-row and
+/// probes nothing.
+pub(crate) fn effective_mode(requested: DecodeGraphBuckets) -> DecodeGraphBuckets {
+    match requested {
+        DecodeGraphBuckets::Auto if !QUALIFIED => DecodeGraphBuckets::Off,
+        mode => mode,
+    }
+}
+
+/// Whether this launch preloads and binds the MiMo `*_live` twins. Only an
+/// effective `on`: it either resolves bucketed graphs or fails startup closed
+/// ([`MimoEngine::resolve_buckets`]), so `off` and unqualified `auto` never load
+/// a twin module and keep dev's exact-row module set.
+pub(crate) fn live_requested(requested: DecodeGraphBuckets) -> bool {
+    effective_mode(requested) == DecodeGraphBuckets::On
+}
+
+/// The pure bucket decision: unqualified `auto` and `off` stay exact-row without
+/// probing; `on` fails closed unless graphs capture (`--decode-graphs true` and a
+/// non-zero reserve on some rank), `requirements` holds and the route thresholds
+/// sit on the ladder.
+pub(crate) fn resolve(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGraphState>,
+    requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
+    resolve_decode_graph_buckets("mimo_v2", effective_mode(requested), graphs,
+        zero_waste_row_buckets(DECODE_ROWS), requirements, check_thresholds)
+}
 
 fn check_thresholds(buckets: &[usize]) -> Result<()> {
     check_bucket_thresholds(buckets, &[
@@ -48,13 +79,29 @@ impl Workspace<'_> {
 }
 
 impl MimoEngine<'_> {
-    pub(crate) fn configure_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<()> {
-        self.bucketed = resolve_decode_graph_buckets(self.family, mode, self.decode_graphs,
-            zero_waste_row_buckets(DECODE_ROWS), || {
-                if mode == DecodeGraphBuckets::Auto {
-                    LiveDecodeRequirements::ineligible("MiMo Pro live buckets await end-to-end qualification")
-                } else { self.bucket_requirements() }
-            }, check_thresholds)?;
+    /// Records the requested bucket mode before the head split attaches and the
+    /// graph cache registers its sites: the peer's twin preload and the
+    /// rank-local (non-spanning) bucketed site follow it. Exact-row unless
+    /// [`live_requested`].
+    pub(crate) fn request_buckets(&mut self, mode: DecodeGraphBuckets) {
+        self.bucket_mode = effective_mode(mode);
+        self.bucketed = live_requested(mode);
+    }
+
+    /// Resolves the requested mode through the shared resolver once experts,
+    /// TP2 and the head split are placed. `on` fails closed on eager decode, a
+    /// zero graph reserve on every rank (`policies`, as the cache attached), a
+    /// non-Pro geometry, a non-resident layer, a missing `*_live` program or
+    /// ABI symbol, or a route threshold off the ladder.
+    pub(crate) fn resolve_buckets(&mut self,
+        policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<()> {
+        if self.bucket_mode != DecodeGraphBuckets::Off {
+            tracing::info!(family = self.family, mode = ?self.bucket_mode, "MiMo decode graph buckets requested");
+        }
+        let graphs = DecodeGraphState::effective(self.decode_graphs, policies.iter().copied());
+        let active = resolve(self.bucket_mode, graphs, || self.bucket_requirements())?;
+        ensure!(active == self.bucketed,
+            "MiMo decode graph buckets resolved {active} after startup bound {}", self.bucketed);
         Ok(())
     }
 
@@ -88,7 +135,6 @@ impl MimoEngine<'_> {
         let abi = LiveDecodeAbiRequirements {
             router_select: self.weights.layers.iter().any(|l| !l.dense),
             embed_gather_bf16: self.embedding.device_gather() && self.embedding.supports_live_gather(),
-            rtx_tp2_sum: self.tp2.is_some(),
             ..Default::default()
         };
         let mut missing = self.library.missing_live_decode_abi(abi).into_iter().map(str::to_owned).collect::<Vec<_>>();
@@ -117,6 +163,23 @@ impl MimoEngine<'_> {
         payload[..tokens.len() * 4].copy_from_slice(bytes_of(tokens));
         payload[offset..].copy_from_slice(tables.step_header(bucket)?.as_bytes());
         self.put(&w.ids, &payload)
+    }
+
+    /// [`MimoEngine::run_on`] inside a bucketed segment: the `{name}_live` twin with
+    /// the step header as its trailing `live_rows_ptr` (never a silent exact fallback).
+    pub(super) fn run_live_on(&self, rank: usize, name: &str, mut names: Vec<&str>,
+        pointers: &[(&str, *mut c_void)], scalars: &[Scalar]) -> Result<()> {
+        let live_ptr = self.live_ptr.get();
+        let (name, uses_header) = crate::shared::decode_graph::resolve_live_program(self.programs, name, live_ptr)?;
+        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        if uses_header {
+            names.push("live_rows_ptr");
+            raw.push(live_ptr.cast_mut().cast());
+        }
+        let program = self.programs.program(&name, &names)?;
+        // SAFETY: as in `run_on`; the header is this rank's persistent decode workspace word.
+        self.on(rank, || unsafe { program.launch(&raw, scalars, self.stream_of(rank)) })
+            .with_context(|| format!("{name} with {scalars:?}"))
     }
 
     /// Bind the device address only while recording or eagerly issuing this local segment.
@@ -174,8 +237,8 @@ impl MimoEngine<'_> {
                     if !last { self.wait(1, ffn)?; }
                 }
                 Previous::Tp2 => {
-                    self.tp2_post(0, before, 0, w, live, true)?;
-                    if let Some(peer) = w1.filter(|_| !last) { self.tp2_post(1, before, 0, peer, live, true)?; }
+                    self.tp2_post(0, before, 0, w, live)?;
+                    if let Some(peer) = w1.filter(|_| !last) { self.tp2_post(1, before, 0, peer, live)?; }
                 }
                 Previous::Planes(_) | Previous::Delta if !last => {
                     self.push(0, ffn, w.delta.buffer.ptr, bytes)?;
@@ -261,6 +324,154 @@ impl MimoEngine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_and_off_stay_exact_without_probing_and_on_fails_closed() -> Result<()> {
+        use cuteafd_loader::placement::graph_reserve::disabled;
+        assert!(!QUALIFIED);
+        let unprobed = || -> LiveDecodeRequirements { panic!("exact-row modes never probe live programs") };
+        for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
+            assert_eq!(effective_mode(mode), DecodeGraphBuckets::Off);
+            assert!(!live_requested(mode));
+            for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
+                assert!(!resolve(mode, graphs, unprobed)?);
+            }
+        }
+        assert!(live_requested(DecodeGraphBuckets::On));
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        assert!(resolve(DecodeGraphBuckets::On, true, ready)?);
+        let error = resolve(DecodeGraphBuckets::On, false, ready).unwrap_err().to_string();
+        assert!(error.contains("--decode-graphs true"), "{error}");
+        // A zero reserve on every rank runs decode eagerly: `on` must not report active.
+        let zero = DecodeGraphState::effective(true, [disabled(0), disabled(1)]);
+        let error = resolve(DecodeGraphBuckets::On, zero, ready).unwrap_err().to_string();
+        assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
+        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["mimop_norm_live".into()]);
+        let error = resolve(DecodeGraphBuckets::On, true, missing).unwrap_err().to_string();
+        assert!(error.contains("mimop_norm_live"), "{error}");
+        let flash = || LiveDecodeRequirements::ineligible("only the MiMo V2.6 Pro geometry exports live programs");
+        assert!(resolve(DecodeGraphBuckets::On, true, flash).is_err());
+        Ok(())
+    }
+
+    /// The exact-row (`off` / unqualified `auto`) launch path is dev's: every bucketed
+    /// deviation in `engine.rs` sits behind one of these guards, and the exact segment,
+    /// peer, attention, FFN, norm and TP2 bodies never name the live path.
+    #[test]
+    fn exact_row_path_is_unchanged_behind_explicit_bucket_guards() {
+        let engine = include_str!("../engine.rs");
+        let source = engine.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let guards = source.lines().filter(|line| line.contains("self.bucketed") || line.contains("live_ptr")
+            || line.contains("live_layer(") || line.contains("put_step_ids(") || line.contains("pad_to("))
+            .map(str::trim).filter(|line| !line.starts_with("//")).collect::<Vec<_>>();
+        assert_eq!(guards, [
+            "live_ptr: Cell<*const u32>,",
+            "bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),",
+            "if !self.live_ptr.get().is_null() {",
+            "self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.preloads(name, self.bucketed))?;",
+            "let media = media.filter(|request| !self.bucketed || !request.spans().is_empty());",
+            "let padded = (graphed && self.bucketed && t != self.graph_rows(t))",
+            ".then(|| tables.pad_to(self.graph_rows(t))).transpose()?;",
+            "if graphed && self.bucketed { self.put_step_ids(w, tokens, tables)?; }",
+            "if !self.bucketed { self.put(&w.ids, tokens)?; }",
+            "if self.bucketed {",
+            "self.live_layer(index, previous, w, w1, tables, t, gather, head, reduction.as_ref(), bf16_input)?;",
+            "if !self.bucketed && index < layers.len() { self.peer_segment(index, w1, tables, t)?; }",
+            "spans_devices: super::graph_sites::spans(\"mimo_v2.segment\", self.ranks() > 1 && !self.bucketed),",
+            "!self.bucketed && self.graph_layout.as_ref().is_some_and(|layout| layout.pinned.contains(&rows))",
+            "super::graph_sites::spans(\"mimo_v2.segment\", self.ranks() > 1 && !self.bucketed)) else {",
+            "if self.bucketed {",
+            "if self.bucketed { self.put_step_ids(workspace, &vec![0; t], &tables) }",
+            "if !self.bucketed && actual != layout.executables_per_rank[rank] {",
+            "if self.live_ptr.get().is_null() {",
+            "self.cfg.routed_scale as f32, true, self.live_ptr.get(), self.stream_of(rank))",
+        ], "a new bucketed deviation must be guarded and listed here");
+        let body = |start: &str, end: &str| source.split_once(start).unwrap().1.split_once(end).unwrap().0;
+        for (start, end) in [("fn decode_segment(", "/// Rank 1's decode segment"),
+            ("fn peer_segment(", "/// Classifies this step's graph hits"),
+            ("fn attention_part(", "/// The dense SwiGLU MLP"), ("fn dense_ffn(", "/// `[rows, fp8_rows]`"),
+            ("fn norm_full(", "/// Copies this step's last-layer rows")] {
+            let text = body(start, end);
+            for live in ["bucketed", "live", "graph_rows", "header"] {
+                assert!(!text.contains(live), "{start} names {live}");
+            }
+        }
+        let tp2 = include_str!("tp2.rs");
+        assert!(!tp2.contains("live") && !tp2.contains("bucketed"), "TP2 sums stay exact and eager");
+        // The exact-row graph key keeps dev's identity: one stage for every exact segment.
+        assert!(source.contains("Self { stage: GraphStage::Exact, layer, rows,"));
+    }
+
+    /// Fake native library: with no header bound, `run_on` launches the exact program with
+    /// exactly its operands; inside a bucketed segment it launches the `_live` twin with the
+    /// header appended, and never silently falls back to the exact program.
+    #[test]
+    fn run_on_binds_the_exact_program_unless_a_bucketed_segment_records() -> Result<()> {
+        use crate::shared::memory::device::Stream;
+        use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
+        use serde_json::json;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 5, 1 << 30)?;
+        library.cuda_set_device(5)?;
+        fixture.immediate_copies(&library)?;
+        let exact = ["residual", "delta0", "delta1", "weight", "out"];
+        let entry = |name: &str, pointers: &[&str]| json!({"name": name, "capacity_rows": 64,
+            "geometry": {"hidden": 4096},
+            "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [{"name": "rows", "type": "int32"}, {"name": "deltas", "type": "int32"}],
+            "scratch_bytes_at_capacity": {}});
+        let live = [&exact[..], &["live_rows_ptr"]].concat();
+        let entries = vec![entry("mimof_norm", &exact), entry("mimof_norm_live", &live),
+            entry("mimof_norm_head_split", &exact)];
+        fixture.register_programs(&library, &entries)?;
+        fixture.register_reply(&library, 0, 0x6e6f726d, b'n')?;
+        fixture.register_reply(&library, 1, 0x6e6f726d, b'N')?;
+        fixture.register_reply(&library, 2, 0x6e6f726d, b'h')?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"programs": entries}))?)?;
+        let programs = library.programs()?.with_manifest(&path)?;
+        let stream = Stream::new(Device { library: &library, id: 5 })?;
+        let mut cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config())?;
+        cfg.layers = 0;
+        cfg.attention.clear();
+        cfg.dense.clear();
+        cfg.vocab_size = 1;
+        let embedding_path = dir.path().join("embedding.bin");
+        std::fs::write(&embedding_path, vec![0u8; cfg.hidden * 2])?;
+        let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource {
+            path: embedding_path, offset: 0, vocab: 1, hidden: cfg.hidden, snapshot: None,
+            tensor_name: "test.live-dispatch.embedding".into(),
+        }, EmbedPlacement::Host, || Ok(()))?;
+        let weights = MimoWeights { layers: vec![],
+            norm: DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+            head: crate::families::mimo_v2::head::MimoHead::Bf16(DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?),
+            output_fp8: false };
+        let engine = MimoEngine::new(&library, &programs, cfg, weights, Rc::new(stream),
+            64, 64, 16384, 1, 1, embedding, MimoKvFormats::default(), MimoPrefillOutput::AllRows)?;
+        // Plain device storage on the engine's GPU; the stub reads the ready word from operand 0.
+        fixture.configure_device_flags(&library, 0)?;
+        let operand = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
+        let header = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
+        // SAFETY: the stub's device storage is host memory of at least 256 bytes.
+        unsafe { operand.buffer.ptr.cast::<u32>().write(0x6e6f726d) };
+        let pointers = exact.map(|name| (name, operand.buffer.ptr));
+        let scalars = [Scalar::I32(16), Scalar::I32(0)];
+        let before = fixture.events()?.len();
+        engine.run_on(0, false, "mimo_norm", &pointers, &scalars)?;
+        engine.live_ptr.set(header.buffer.ptr.cast_const().cast());
+        engine.run_on(0, false, "mimo_norm", &pointers, &scalars)?;
+        let error = engine.run_on(0, false, "mimo_norm_head_split", &pointers, &scalars).unwrap_err();
+        assert!(format!("{error:#}").contains("mimof_norm_head_split_live"), "{error:#}");
+        engine.live_ptr.set(std::ptr::null());
+        engine.run_on(0, false, "mimo_norm", &pointers, &scalars)?;
+        engine.run_on(0, false, "mimo_norm_head_split", &pointers, &scalars)?;
+        let events = fixture.events()?;
+        let launched = events[before..].chars().filter(|c| "nNh".contains(*c)).collect::<String>();
+        assert_eq!(launched, "nNnh", "exact, twin, exact, exact: {events}");
+        Ok(())
+    }
 
     #[test]
     fn every_bucket_preserves_routes_slots_and_verify_members() -> Result<()> {

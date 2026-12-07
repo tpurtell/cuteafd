@@ -402,7 +402,8 @@ fn preflight_shape(
     let mut post_kv_loading_additional = Vec::with_capacity(ranks);
     let mut draft_packing = vec![vec![]; ranks];
     let family = cfg.program_family()?;
-    let pending_programs = args.kv_formats().pending_programs(family, ranks == 2, programs.names());
+    let pending_programs = args.kv_formats().pending_programs(family, ranks == 2,
+        super::engine::live_requested(args.decode_graph_buckets), programs.names());
     for (rank, &device) in devices.iter().enumerate() {
         let device_id = u32::try_from(device).context("negative CUDA device id")?;
         let (free, total) =
