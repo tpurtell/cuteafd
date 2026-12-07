@@ -3205,7 +3205,7 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing.unwrap_or_default())?;
         probe("packing")?;
-        engine.set_decode_graph_buckets(args.decode_graph_buckets)?;
+        engine.set_decode_graph_buckets(args.decode_graph_buckets, &admitted_graphs.policies)?;
         if let Some(dump) = crate::shared::selection_dump::shared("glm5_flash")? {
             engine.attach_selection_dump(dump)?;
         }
