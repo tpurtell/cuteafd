@@ -1623,23 +1623,6 @@ fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, 
 
 /// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
 /// completed, as the lane commit does for live decode.
-/// A cold replay's decode-shaped chunk: one append per BMS page piece, each sealed before the
-/// next stages its rows (a chunk crossing a page end would overwrite the staged rows the
-/// completed page's seal reads); other caches append the chunk at once. The last piece's
-/// logits end with the chunk's last row, the only one a replay uses.
-fn decode_replay<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
-    pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
-    let start = placement.len();
-    let mut logits = None;
-    for piece in append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some()) {
-        logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
-        seal_appended(engine, placement, piece.start, pool.page_rows())?;
-    }
-    Ok(logits)
-}
-
-/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
-/// completed, as the lane commit does for live decode.
 fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
     match engine.bms_sealer() {
         Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
