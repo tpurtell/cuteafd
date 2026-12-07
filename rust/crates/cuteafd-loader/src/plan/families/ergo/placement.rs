@@ -595,33 +595,21 @@ pub(super) fn layout(
         && !has_missing_required
     {
         report.sizing_admitted = true;
-        let serving_recipe_ready = if active_sparks == 0 {
-            true
+        if active_sparks > 0 {
+            // serve-ergo's coordinator and `expertd-native` Spark workers run
+            // this layout: the native world and header recipe were admitted
+            // above (`NativeSparkFormat`, `checkpoint_ergo_native_recipe`), the
+            // same checks both roles repeat at startup. WIP launch only: the
+            // family stays Planned, so release readiness remains refused.
+            report.native_serving_admitted = true;
         } else {
-            let package = if is_exl3 {
-                super::PACKAGE_EXL3
-            } else {
-                super::PACKAGE_MXFP4
-            };
-            crate::plan::experts::spark_serving_recipe(
-                package,
-                cfg.moe_intermediate,
-                active_sparks,
-            )
-            .is_ok()
-        };
-        let blocker = if active_sparks > 0 && !is_exl3 {
-            "sizing-only layout: Ergo MXFP4 Spark partial-reply execution and exported Spark packages are not yet enabled (not launchable in this build)"
-        } else if !serving_recipe_ready {
-            "sizing-only layout: Ergo EXL3 Spark packages are not yet exported in the build registry and runtime serving is not yet enabled (not launchable in this build)"
-        } else {
-            "sizing-only layout: Ergo serving runtime is not yet enabled (not launchable in this build)"
-        };
-        memory.notes.push(blocker.into());
-        report.hints.push(crate::plan::Hint {
-            what: blocker.into(),
-            how: "Memory-fit placement and KV pool sizing are valid; launching stays disabled until exported packages and serving execution are enabled.".into(),
-        });
+            let blocker = "sizing-only layout: Ergo serving without Spark expert ranks has no qualified launch path (not launchable in this build)";
+            memory.notes.push(blocker.into());
+            report.hints.push(crate::plan::Hint {
+                what: blocker.into(),
+                how: "Memory-fit placement and KV pool sizing are valid; launch Ergo with native Spark expert ranks (MXFP4 TP4/TP6, EXL3 TP1/2/4/6/7/8).".into(),
+            });
+        }
     }
     memory
 }

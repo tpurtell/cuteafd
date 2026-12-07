@@ -140,7 +140,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     assert!(
         report_4.fits
             && report_4.placement_supported
-            && !report_4.wip_launchable()
+            && report_4.wip_launchable()
             && !report_4.executable(),
         "2x+4x MXFP4 failed: {:?}",
         report_4.hints
@@ -225,7 +225,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     assert!(
         report_6.fits
             && report_6.placement_supported
-            && !report_6.wip_launchable()
+            && report_6.wip_launchable()
             && !report_6.executable(),
         "2x+6x MXFP4 failed: {:?}",
         report_6.hints
@@ -244,7 +244,10 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     opts_1x6.layout.as_mut().unwrap().context_tokens = 262_144;
     let report_1x6 = input.plan(&opts_1x6).unwrap();
     assert!(
-        report_1x6.fits && report_1x6.placement_supported,
+        report_1x6.fits
+            && report_1x6.placement_supported
+            && report_1x6.wip_launchable()
+            && !report_1x6.executable(),
         "1x+6x MXFP4 failed: {:?}",
         report_1x6.hints
     );
@@ -281,7 +284,7 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
         assert!(
             report.fits
                 && report.placement_supported
-                && !report.wip_launchable()
+                && report.wip_launchable()
                 && !report.executable(),
             "view {view:?} 2x+4x failed: {:?}",
             report.hints
@@ -355,7 +358,7 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
         assert!(
             tp6_report.fits
                 && tp6_report.placement_supported
-                && !tp6_report.wip_launchable()
+                && tp6_report.wip_launchable()
                 && !tp6_report.executable(),
             "k8-compact {rtx}x RTX + {sparks}x Spark failed: {:?}",
             tp6_report.hints
@@ -462,7 +465,7 @@ fn amazon_fmr_ergo_snapshot_headers_match_loader_and_solve() {
     assert!(report.missing_shards.is_empty(), "{:?}", report.missing_shards);
     assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
     assert!(
-        report.fits && report.placement_supported && !report.wip_launchable() && !report.executable(),
+        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
         "real Ergo snapshot 2x+4x failed: {:?}",
         report.hints
     );
@@ -615,7 +618,7 @@ fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
         report.hints
     );
     assert!(
-        report.fits && report.placement_supported && !report.wip_launchable() && !report.executable(),
+        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
         "E4M3 head 2x+4x plan failed: {:?}",
         report.hints
     );
@@ -994,47 +997,82 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
 }
 
 #[test]
-fn ergo_sizing_plans_do_not_advertise_wip_launchable_via_deployment_or_spark_count() {
+fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_but_never_release_ready() {
+    use crate::families::ergo::NativeSparkFormat;
     use crate::plan::checkpoint::{CheckpointView, CoreView};
     use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
 
-    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
-    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
-    let mut opts = with_cluster(2, 4, &mxfp4_manifest);
-    opts.layout.as_mut().unwrap().context_tokens = 262_144;
-    let report = mxfp4_input.plan(&opts).unwrap();
-    assert!(report.fits && report.placement_supported && !report.wip_launchable() && !report.executable());
-    let dep_opts = DeploymentOptions {
-        rtx_gpus: 2,
-        peers: (0..4).map(|r| format!("worker-{r}:9200")).collect(),
+    let deployment = |rtx_gpus: usize, ranks: usize| DeploymentOptions {
+        rtx_gpus,
+        peers: (0..ranks).map(|r| format!("worker-{r}:9200")).collect(),
         ..Default::default()
     };
-    let spec = DeploymentSpec::from_report(&report, &dep_opts).unwrap();
-    assert!(!spec.wip_launchable && !spec.executable);
+    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
+    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
     let raw_input = PlanInput::open(mxfp4_dir.path()).unwrap();
-    let spark_counted = plan::plan_spark_count_with(&raw_input, &opts, 4, None, |o| mxfp4_input.plan(o)).unwrap();
-    assert!(!spark_counted.wip_launchable());
-    assert!(spark_counted.hints.iter().any(|h| h.what.contains("counts that work: []")));
+    // The witnessed TP2 + 4 Sparks layout and the cards' 1 or 2 RTX + 6 Sparks.
+    for (rtx, ranks) in [(2, 4), (1, 6), (2, 6)] {
+        let mut opts = with_cluster(rtx, ranks, &mxfp4_manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = mxfp4_input.plan(&opts).unwrap();
+        assert!(
+            report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+            "MXFP4 {rtx}x+{ranks}x: {:?}",
+            report.hints
+        );
+        assert!(!report.hints.iter().any(|h| h.what.contains("sizing-only")), "{:?}", report.hints);
+        let options = deployment(rtx, ranks);
+        let spec = DeploymentSpec::from_report(&report, &options).unwrap();
+        assert!(spec.wip_launchable && !spec.executable);
+        let counted =
+            plan::plan_spark_count_with(&raw_input, &opts, ranks, None, |o| mxfp4_input.plan(o)).unwrap();
+        assert!(counted.wip_launchable() && counted.spark_ranks == ranks, "{:?}", counted.hints);
+    }
+    // TP5 has no native MXFP4 recipe: an explicit count is refused naming the
+    // counts that launch; all five available Sparks fall back to TP4.
+    let mut five = with_cluster(2, 5, &mxfp4_manifest);
+    five.layout.as_mut().unwrap().context_tokens = 262_144;
+    let explicit = plan::plan_spark_count_with(&raw_input, &five, 5, Some(5), |o| mxfp4_input.plan(o)).unwrap();
+    assert!(!explicit.wip_launchable());
+    assert!(
+        explicit.hints.iter().any(|h| h.what.contains("Spark count 5 refused") && h.what.contains("counts that work: [4]")),
+        "{:?}",
+        explicit.hints
+    );
+    let fallback = plan::plan_spark_count_with(&raw_input, &five, 5, None, |o| mxfp4_input.plan(o)).unwrap();
+    assert!(fallback.wip_launchable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
 
     let (mc_dir, mc_manifest) = mc_snapshot();
-    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
-    let k8_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
-    let mut k8_opts = with_cluster(2, 4, &mc_manifest);
-    k8_opts.layout.as_mut().unwrap().context_tokens = 262_144;
-    let k8_report = k8_input.plan(&k8_opts).unwrap();
-    assert!(k8_report.fits && !k8_report.wip_launchable() && !k8_report.executable());
-    let k8_spec = DeploymentSpec::from_report(&k8_report, &dep_opts).unwrap();
-    assert!(!k8_spec.wip_launchable && !k8_spec.executable);
+    for view in [CoreView::K8Compact, CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
+        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
+        let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+        let mut opts = with_cluster(2, 6, &mc_manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+            "EXL3 {view:?} 2x+6x: {:?}",
+            report.hints
+        );
+        let options = deployment(2, 6);
+        let spec = DeploymentSpec::from_report(&report, &options).unwrap();
+        assert!(spec.wip_launchable && !spec.executable);
+    }
 
+    // Spark ranges: only native worlds launch, and each column has a launchable minimum.
+    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
     let k8_raw = PlanInput::open_view(&k8).unwrap();
-    let mut range_opts = opts.clone();
-    range_opts.layout.as_mut().unwrap().workspace_manifest = Some(mc_manifest);
+    let mut range_opts = with_cluster(2, 4, &mc_manifest);
+    range_opts.layout.as_mut().unwrap().context_tokens = 262_144;
     let columns = k8_raw.spark_ranges(&range_opts).unwrap();
     assert_eq!(columns.len(), 2);
     for col in &columns {
         assert!(col.range.is_some(), "sizing range must still resolve: {col:?}");
-        assert_eq!(col.executable_minimum, None);
-        assert!(col.counts.iter().all(|c| !c.currently_launchable));
+        assert!(col.executable_minimum.is_some(), "{col:?}");
+        assert!(col.counts.iter().any(|c| c.currently_launchable), "{col:?}");
+        for count in col.counts.iter().filter(|c| c.currently_launchable) {
+            assert!(NativeSparkFormat::Exl3.supports(count.sparks), "{count:?}");
+        }
     }
 }
 
