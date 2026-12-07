@@ -74,7 +74,7 @@ fn flash_and_pro_code_totals_match_their_rank_and_record_inventory() {
                         assert_eq!(offline.names, selected, "{base} TP{ranks} {formats:?} offline");
 
                         // TP1 must exclude head-split names even when present in a global table.
-                        let startup = formats.pending_programs(base, ranks == 2, available.iter().map(String::as_str));
+                        let startup = formats.pending_programs(base, ranks == 2, false, available.iter().map(String::as_str));
                         assert_eq!(startup.names, selected, "{base} TP{ranks} {formats:?} startup");
                         let code_bytes = expected_bytes(selected.len());
                         assert_eq!(offline.module_bytes(), code_bytes);
@@ -195,8 +195,8 @@ fn p3c_128_programs_leave_default_names_and_code_charges_unchanged() {
             assert_eq!(after.names, before.names, "MiMo {base} TP{ranks} default program names drifted");
             assert_eq!(after.scratch, before.scratch, "MiMo {base} TP{ranks} default scratch drifted");
             assert_eq!(after.module_bytes(), before.module_bytes());
-            let pending_before = mimo_default.pending_programs(base, ranks == 2, legacy_only.iter().copied());
-            let pending_after = mimo_default.pending_programs(base, ranks == 2, all_with_p3c.iter().copied());
+            let pending_before = mimo_default.pending_programs(base, ranks == 2, false, legacy_only.iter().copied());
+            let pending_after = mimo_default.pending_programs(base, ranks == 2, false, all_with_p3c.iter().copied());
             assert_eq!(pending_after.names, pending_before.names);
             for rank in 0..ranks {
                 let charge_before = runtime_charge(Some(&legacy_manifest), base, ranks, rank, capacity, mimo_default);

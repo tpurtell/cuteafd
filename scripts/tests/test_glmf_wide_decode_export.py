@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import importlib.util
 import json
 import re
@@ -1642,8 +1643,9 @@ include("{module}")
 
 
 @pytest.mark.parametrize("k3", [False, True])
-def test_mimo_live_export_mirrors_only_pro_decode_work(exporter, monkeypatch, k3):
-    from live_programs.mimo import append_live_work
+def test_mimo_live_export_mirrors_only_pro_decode_work(exporter, k3):
+    """MiMo Pro twins are the exact decode entries' own partials plus live_rows (no SparkInfer import)."""
+    from live_programs import mimo as live
 
     @dataclasses.dataclass
     class Geometry:
@@ -1654,24 +1656,99 @@ def test_mimo_live_export_mirrors_only_pro_decode_work(exporter, monkeypatch, k3
         dense_inter: int
 
     g = Geometry("mimo_v2_pro", 128, 8, 8, 16384)
-    package = sys.modules["b12x.integration.cuteafd"]
-    monkeypatch.setattr(package, "MIMO_V26_PRO", g, raising=False)
     split = dataclasses.replace(g, heads=64, full_kv_heads=4, swa_kv_heads=4, dense_inter=8192)
     work = [(family, *item) for family, geometry, build in [("mimop", g, exporter.mimo_programs),
-            ("mimop2", split, exporter.mimo_head_split_programs), ("mimo", g, exporter.mimo_programs)]
+            ("mimop2", split, exporter.mimo_head_split_programs), ("mimo", g, exporter.mimo_programs),
+            ("mimof", g, exporter.mimo_programs)]
             for item in build(geometry, 64, 4096, 131072, p3c_k3_kv=k3)]
+    assert all(isinstance(entry[4], functools.partial) for entry in work)
     exact = list(work)
-    append_live_work(work, types.SimpleNamespace(geometries=("mimop", "mimop2", "mimo"), decode_rows=64))
-    live = work[len(exact):]
+    live.append_live_work(work, types.SimpleNamespace(geometries=("mimop", "mimop2", "mimo"), decode_rows=64))
+    twins = work[len(exact):]
     expected = {(family, stem + "_live") for family, stem, _, _, _ in exact
-                if family != "mimo" and "m4096" not in stem and stem != "head_fp8"}
-    assert expected == {(family, stem) for family, stem, *_ in live}
-    assert len(live) == len(expected)
-    for family, stem, op, params, build in live:
-        _, _, (geometry,), kwargs = build()
-        assert kwargs["live_rows"] and params["live_rows"]
-        assert geometry.heads == (128 if family == "mimop" else 64)
+                if family in ("mimop", "mimop2") and "m4096" not in stem and stem != "head_fp8"}
+    assert expected == {(family, stem) for family, stem, *_ in twins}
+    assert len(twins) == len(expected)
+    by_name = {(family, stem): (params, build) for family, stem, _, params, build in exact}
+    for family, stem, op, params, build in twins:
+        exact_params, exact_build = by_name[(family, stem[:-len("_live")])]
+        params, exact_params = dict(params), dict(exact_params)
+        module, function, args, kwargs = build()
+        _, exact_function, exact_args, exact_kwargs = exact_build()
+        assert (function, args) == (exact_function, exact_args)
+        assert args[0] is (g if family == "mimop" else split)
+        assert kwargs.pop("live_rows") is True and params.pop("live_rows") is True
         if op == "qkv_post":
-            assert kwargs["max_rows"] == 64
-        if op == "ffn":
-            assert kwargs["inter"] == geometry.dense_inter
+            assert kwargs.pop("max_rows") == params.pop("max_rows") == 64
+            assert exact_kwargs.pop("max_rows") == exact_params["max_rows"] == 4096
+            del exact_params["max_rows"]
+        assert kwargs == exact_kwargs and params == exact_params
+    # Twice is idempotent; a Flash-only export twins nothing.
+    again = list(work)
+    live.append_live_work(work, types.SimpleNamespace(geometries=("mimop",), decode_rows=64))
+    assert work == again
+    flash = [entry for entry in exact if entry[0] == "mimof"]
+    live.append_live_work(flash, types.SimpleNamespace(geometries=("mimof",), decode_rows=64))
+    assert len(flash) == len([entry for entry in exact if entry[0] == "mimof"])
+
+
+def test_mimo_live_namespace_imports_no_sparkinfer():
+    tree = ast.parse((ROOT / "python/tools/aot/live_programs/mimo.py").read_text())
+    imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imported |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert imported == {"__future__", "functools", "live_programs"}, imported
+
+
+def test_mimo_live_twins_are_opt_in_and_sealed_exactly(exporter):
+    """CMake, WIP and placement builds export no MiMo twins unless asked; the WIP seal accepts
+    either none or exactly the twins the mimo namespace appends, with their exact params."""
+    from live_programs import mimo as live
+    import live_programs
+    assert "mimo" in live_programs.available_namespaces()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
+    assert "--live-rows" not in (ROOT / "scripts/build/placement-jobs.json").read_text()
+    text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
+    assert text.count("python/tools/aot/live_programs/mimo.py") == text.count(
+        "python/tools/aot/live_programs/glmf.py") >= 2
+
+    sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+    try:
+        import wip_aot_scopes
+    finally:
+        sys.path.remove(str(ROOT / "scripts" / "lib"))
+    g = types.SimpleNamespace(name="pro", heads=128, full_kv_heads=8, swa_kv_heads=8, dense_inter=16384)
+    work = [(family, *item) for family, build in [("mimop", exporter.mimo_programs),
+            ("mimop2", exporter.mimo_head_split_programs), ("mimof", exporter.mimo_programs)]
+            for item in build(g, 64, 4096, 131072, p3c_k3_kv=True)]
+    entry = lambda f, s, op, params: {"family": f, "name": f"{f}_{s}", "op": op, "params": params}
+    exact = [entry(f, s, op, params) for f, s, op, params, _ in work]
+    live.append_live_work(work, types.SimpleNamespace(geometries=("mimop", "mimop2", "mimof"), decode_rows=64))
+    twins = [entry(f, s, op, params) for f, s, op, params, _ in work[len(exact):]]
+    names = {t["name"] for t in twins}
+    # Everything engine/live.rs requires for a Pro decode step (both K3 and legacy records).
+    for family in ("mimop", "mimop2"):
+        for kind in ("full", "swa"):
+            assert f"{family}_{kind}_qkv_projection_m64_live" in names
+            assert f"{family}_{kind}_qkv_post_kvint8_live" in names
+            assert f"{family}_{kind}_attention_kv_i8_decode_m64_live" in names
+        assert {f"{family}_o_w8_m64_live", f"{family}_o_m64_live", f"{family}_ffn_m64_live"} <= names
+    assert {"mimop_norm_live", "mimop_norm_head_split_live", "mimop_router_scores_live",
+            "mimop_expert_input_quant_live"} <= names
+    assert not any(n.startswith("mimof") or "m4096" in n or "prefill" in n or "head_fp8" in n for n in names)
+
+    seal = wip_aot_scopes.mimo_live_manifest_ok
+    manifest = lambda programs: {"programs": programs}
+    assert seal(manifest(exact))
+    assert seal(manifest(exact + twins))
+    for i in range(len(twins)):
+        assert not seal(manifest(exact + twins[:i] + twins[i + 1:])), twins[i]["name"]
+    assert not seal(manifest(exact + twins + [twins[0]])), "a duplicate twin"
+    for name, family, op in (("mimof_norm_live", "mimof", "norm"), ("mimop_head_fp8_live", "mimop", "head_fp8"),
+                             ("mimop_ffn_m4096_live", "mimop", "ffn")):
+        extra = {"family": family, "name": name, "op": op, "params": {"live_rows": True}}
+        assert not seal(manifest(exact + twins + [extra])), name
+    post = next(i for i, t in enumerate(twins) if t["op"] == "qkv_post")
+    wrong = dict(twins[post], params={**twins[post]["params"], "max_rows": 4096})
+    assert not seal(manifest(exact + twins[:post] + [wrong] + twins[post + 1:])), "qkv_post twin at prefill capacity"
+    assert not seal(manifest([p for p in exact if p["name"] != "mimop_norm"] + twins)), "orphan twin"

@@ -538,7 +538,14 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
     assert run_bash("family_wires_decode_graph_buckets muse_spark").returncode != 0
-    for family in ("mimo_v2", "kimi_k3", "qwen4"):
+    # MiMo is wired but not yet qualified: `on` passes the launcher, auto stays exact-row in serve.
+    assert run_bash("family_supports_decode_graph_buckets mimo_v2").returncode != 0
+    assert run_bash("family_wires_decode_graph_buckets mimo_v2").returncode == 0
+    for value in ("", "auto", "off", "on"):
+        wired = run_bash(f'release_check_decode_graph_buckets mimo_v2 on "{value}"')
+        assert wired.returncode == 0, (value, wired.stderr)
+    assert run_bash("release_check_decode_graph_buckets mimo_v2 off on").returncode == 2
+    for family in ("kimi_k3", "qwen4"):
         unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
         assert unqualified.returncode != 0, family
         assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode != 0, family

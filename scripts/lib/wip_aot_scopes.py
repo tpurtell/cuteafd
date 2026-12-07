@@ -938,6 +938,45 @@ def ernie55_target_manifest_ok(manifest):
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
 
 
+MIMO_NAMESPACES = ('mimo', 'mimo2', 'mimof', 'mimof2', 'mimop', 'mimop2')
+MIMO_LIVE_NAMESPACES = ('mimop', 'mimop2')
+MIMO_LIVE_OPS = frozenset({'norm', 'router_scores', 'expert_input_quant', 'qkv_projection', 'qkv_post',
+                           'attention', 'o', 'ffn'})
+
+
+def mimo_live_manifest_ok(manifest, decode_rows=64):
+    """Seal either no MiMo `*_live` twins or exactly the twins the `mimo` live-rows namespace exports.
+
+    A CUTEAFD_WIP_LIVE_ROW_FAMILIES=...,mimo build (#312) adds one twin (params.live_rows,
+    name `{exact}_live`) of every MiMo V2.6 Pro (mimop, mimop2) decode program of the
+    norm, router_scores, expert_input_quant, qkv_projection, qkv_post, attention, o and
+    ffn ops: never a prefill program (route or fp8_only prefill, the BF16 prefill o), the
+    E4M3 head, or a V2 / V2.6 Flash program. Each twin carries its exact program's params
+    plus live_rows (qkv_post at the decode capacity). This contract is independent of the
+    exporter's live namespace; do not import it here.
+    """
+    programs = [p for p in manifest.get('programs', []) if isinstance(p, dict)]
+    live = lambda p: bool((p.get('params') or {}).get('live_rows'))
+    mimo = [p for p in programs if p.get('family') in MIMO_NAMESPACES]
+    twins = [p for p in mimo if live(p)]
+    if not twins:
+        return True
+    expected = {}
+    for p in mimo:
+        params = p.get('params') or {}
+        if (live(p) or p.get('family') not in MIMO_LIVE_NAMESPACES or p.get('op') not in MIMO_LIVE_OPS
+                or params.get('route') == 'prefill' or params.get('fp8_only') == 'prefill'
+                or (p.get('op') == 'o' and params.get('fp8') is False)):
+            continue
+        twin = {**params, 'live_rows': True}
+        if p.get('op') == 'qkv_post':
+            twin['max_rows'] = decode_rows
+        expected[f"{p.get('name')}_live"] = (p.get('family'), p.get('op'), twin)
+    names = [p.get('name') for p in twins]
+    return (bool(expected) and len(names) == len(set(names)) and set(names) == set(expected)
+            and all((p.get('family'), p.get('op'), p.get('params')) == expected[p.get('name')] for p in twins))
+
+
 def lfm3_manifest_ok(manifest):
     """Seal only the fused SM120 LFM3 coordinator program inventory (50 programs)."""
     target = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
@@ -1099,6 +1138,9 @@ def check_programs(family, path, role='coordinator', *,
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
+    if family == 'mimo_v2' and not mimo_live_manifest_ok(manifest):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} carries MiMo *_live twins other than '
+                         'exactly the V2.6 Pro decode twins of the mimo live-rows namespace')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
     if family == 'ergo':
