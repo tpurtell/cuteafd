@@ -679,17 +679,52 @@ pub(crate) fn score_plan(len: usize, from: usize, prefill_rows: usize, verify_ca
     Ok(steps)
 }
 
+/// The eager appends (a decode-shaped scoring step or cold replay) of the rows `range`: the
+/// range whole, or on BMS pages (`bms`) cut at every 64-token page end, so each append's
+/// writers stage one open page and its rows see the pages plain decode sees
+/// ([`cuteafd_core::bms_append_end`]).
+pub(crate) fn eager_appends(range: std::ops::Range<usize>, bms: bool) -> Vec<std::ops::Range<usize>> {
+    if !bms { return vec![range]; }
+    let mut appends = Vec::new();
+    let mut start = range.start;
+    while start < range.end {
+        let end = cuteafd_core::bms_append_end(start, range.end);
+        appends.push(start..end);
+        start = end;
+    }
+    appends
+}
+
+/// `steps` with every decode step cut into its [`eager_appends`]; prefill steps unchanged.
+fn decode_appends(steps: Vec<ScoreStep>, bms: bool) -> Vec<ScoreStep> {
+    steps.into_iter().flat_map(|step| match step.path {
+        ScorePath::Prefill => vec![step],
+        ScorePath::Decode => eager_appends(step.tokens, bms).into_iter().map(|tokens|
+            ScoreStep { logit_rows: tokens.len(), position: tokens.start + 1, tokens, path: ScorePath::Decode }).collect(),
+    }).collect()
+}
+
 /// Teacher-forced scoring; `prefill` requests 0, 1, or every chunk row's
 /// logits. Its cache commit is identical to ordinary prefill. Decode remains
 /// the default, with no drafts, retained prefix, or diagnostic workspace growth.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score<S>(library: &NativeLibrary, probe: &ProbeRef, tokens: &[u32], from: usize, prefill_rows: usize,
     verify_capacity: usize, requested_verify_rows: Option<usize>, prefill_scoring: bool, state: &mut S,
-    mut prefill: impl FnMut(&mut S, &[u32], usize, usize) -> Result<Option<ScoreLogits>>,
+    prefill: impl FnMut(&mut S, &[u32], usize, usize) -> Result<Option<ScoreLogits>>,
+    verify: impl FnMut(&mut S, &[u32]) -> Result<DeviceLogits>) -> Result<usize> {
+    score_appends(library, probe, tokens, from, prefill_rows, verify_capacity, requested_verify_rows, prefill_scoring,
+        false, state, prefill, verify)
+}
+
+/// [`score`] whose decode steps are each family's [`eager_appends`] (`bms`: on BMS pages).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_appends<S>(library: &NativeLibrary, probe: &ProbeRef, tokens: &[u32], from: usize,
+    prefill_rows: usize, verify_capacity: usize, requested_verify_rows: Option<usize>, prefill_scoring: bool, bms: bool,
+    state: &mut S, mut prefill: impl FnMut(&mut S, &[u32], usize, usize) -> Result<Option<ScoreLogits>>,
     mut verify: impl FnMut(&mut S, &[u32]) -> Result<DeviceLogits>) -> Result<usize> {
     let path = ScorePath::parse(probe.as_ref().and_then(|p| p.spec.score_path.as_deref()), ScorePath::Decode)?;
-    let steps = score_plan(tokens.len(), from, prefill_rows, verify_capacity, requested_verify_rows, path,
-        prefill_scoring)?;
+    let steps = decode_appends(score_plan(tokens.len(), from, prefill_rows, verify_capacity, requested_verify_rows, path,
+        prefill_scoring)?, bms);
     if let Some(probe) = probe { probe.selected_score_path(path.name()); }
     let mut scored = 0;
     for step in steps {
@@ -878,6 +913,37 @@ mod tests {
                         replay(rows, true, optional, prompt + 8)?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// On BMS pages no eager append crosses a page end: scoring steps and cold replays split at
+    /// each page end and still cover every row once, with every scored row's logits recorded at
+    /// its own position. Without BMS pages the plan is unchanged.
+    #[test]
+    fn bms_eager_appends_stay_in_one_page() -> Result<()> {
+        assert_eq!(eager_appends(60..200, false), [60..200]);
+        assert_eq!(eager_appends(60..200, true), [60..64, 64..128, 128..192, 192..200]);
+        assert_eq!(eager_appends(64..128, true), [64..128]);
+        assert!(eager_appends(5..5, true).is_empty());
+        for requested in [None, Some(1), Some(13), Some(64)] {
+            for (len, from) in [(513, 1), (300, 100), (65, 64)] {
+                let plan = score_plan(len, from, 2752, 64, requested, ScorePath::Decode, false)?;
+                let paged = decode_appends(score_plan(len, from, 2752, 64, requested, ScorePath::Decode, false)?, true);
+                assert_eq!(decode_appends(score_plan(len, from, 2752, 64, requested, ScorePath::Decode, false)?, false), plan);
+                let mut next = 0;
+                for step in &paged {
+                    assert_eq!(step.tokens.start, next);
+                    next = step.tokens.end;
+                    if step.path == ScorePath::Decode {
+                        assert_eq!(step.tokens.start / 64, (step.tokens.end - 1) / 64, "{step:?} crosses a page end");
+                        assert_eq!((step.logit_rows, step.position), (step.tokens.len(), step.tokens.start + 1));
+                    }
+                }
+                assert_eq!(next, len - 1);
+                let scored = |steps: &[ScoreStep]| steps.iter().map(|step| step.logit_rows).sum::<usize>();
+                assert_eq!(scored(&paged), scored(&plan));
             }
         }
         Ok(())

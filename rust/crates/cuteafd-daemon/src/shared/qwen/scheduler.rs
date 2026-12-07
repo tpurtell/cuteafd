@@ -1235,9 +1235,10 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             }));
             if let Some(from) = probe::scoring(&job.probe) {
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
-                let scored = probe::score(engine.library(), &job.probe, &tokens, from, geometry.prefill_rows,
+                // On BMS pages a decode-shaped step stays in one open page (`eager_appends`).
+                let scored = probe::score_appends(engine.library(), &job.probe, &tokens, from, geometry.prefill_rows,
                     engine.scoring_verify_capacity().min(geometry.decode_rows), probe::verify_rows(&job.probe),
-                    streamed_scoring, &mut placement,
+                    streamed_scoring, engine.bms_sealer().is_some(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if streamed_scoring {
@@ -1336,9 +1337,15 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                         .is_some_and(|step| step.decode);
                     let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
                     let logits = if decode {
-                        engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?
+                        // On BMS pages one append per open page, each sealing the page it completed.
+                        let mut logits = None;
+                        for rows in probe::eager_appends(start..start + count, engine.bms_sealer().is_some()) {
+                            let chunk = &chunk[rows.start - start..rows.end - start];
+                            logits = engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?;
+                            seal_appended(engine, &p.placement, rows.start, cache.pool().page_rows())?;
+                        }
+                        logits
                     } else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
-                    if decode { seal_appended(engine, &p.placement, start, cache.pool().page_rows())?; }
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
                         // The first token, while this prompt's logits are the workspace's.
