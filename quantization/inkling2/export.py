@@ -252,6 +252,10 @@ class DirectMCWriter:
             atomic_json(self.state_path, self.state)
         packed = {kind: {} for kind in KINDS}
         receipts = {}
+        pending = sum(sizes[origin[row['stack'], n][0]][n] for f, row in plan.items()
+                      if not (self.output / (f + '.receipt.json')).exists() for n in row['names'])
+        if shutil.disk_usage(self.output).free < pending:
+            raise ValueError(f'packing needs {pending} free bytes beside the sealed groups')
         for filename, row in plan.items():
             entries, proofs = {}, {}
             for name in row['names']:
@@ -268,14 +272,18 @@ class DirectMCWriter:
                 raise ValueError('packed tensor bytes differ from the sealed group copy proof')
             # Source proofs (reviewed snapshot path and identity) survive the repack.
             receipts[filename] = dict(receipt, original_tensor_proofs=dict(copied, **proofs))
+        # Idempotent: a retry (or a restore after an interrupted move) moves
+        # whatever sealed group shard is still in the output.
+        self.group_root.mkdir(exist_ok=True)
+        for source in group_shards:
+            for name in (source, source + '.receipt.json'):
+                if (self.output / name).exists():
+                    if (self.group_root / name).exists():
+                        raise ValueError(f'sealed group shard is both in the output and moved: {name}')
+                    os.replace(self.output / name, self.group_root / name)
+        fsync_directory(self.group_root)
+        fsync_directory(self.output)
         if not self.state['layout']['moved']:
-            self.group_root.mkdir(exist_ok=True)
-            for source in group_shards:
-                for name in (source, source + '.receipt.json'):
-                    if (self.output / name).exists():
-                        os.replace(self.output / name, self.group_root / name)
-            fsync_directory(self.group_root)
-            fsync_directory(self.output)
             self.state['layout']['moved'] = True
             atomic_json(self.state_path, self.state)
         return packed, receipts

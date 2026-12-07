@@ -104,22 +104,35 @@ def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
     ordered = sorted(units, key=_order)
     total = sum(sizes.values())
     target = total / max(1, math.ceil(total / max_bytes))
-    files, current, used = [], [], 0
+    files, current = [], []
+    used = 0
     for key in ordered:
         names = sorted(units[key])
         size = sum(sizes[n] for n in names)
         if current and (used + size > max_bytes or used >= target):
-            files.append((current, used))
+            files.append(current)
             current, used = [], 0
-        current.extend(names)
+        current.append((names, size))
         used += size
     if current:
-        files.append((current, used))
-    # Fold a small tail into its neighbour when both still fit one file.
-    if len(files) > 1 and files[-1][1] < min_bytes and files[-2][1] + files[-1][1] <= max_bytes:
-        tail = files.pop()
-        files[-1] = (files[-1][0] + tail[0], files[-1][1] + tail[1])
-    return [names for names, _ in files]
+        files.append(current)
+    if len(files) > 1 and sum(s for _, s in files[-1]) < min_bytes:
+        # Re-split the last two files at the whole-unit boundary that is most
+        # even within max_bytes; this merges them when one file fits.
+        tail = files.pop(-2) + files.pop()
+        total_tail = sum(s for _, s in tail)
+        best, prefix = None, 0
+        for cut in range(1, len(tail) + 1):
+            prefix += tail[cut - 1][1]
+            rest = total_tail - prefix
+            if prefix > max_bytes or (cut < len(tail) and rest > max_bytes):
+                continue
+            score = (cut < len(tail), abs(prefix - rest))
+            if best is None or score < best[0]:
+                best = (score, cut)
+        cut = best[1]
+        files.extend(part for part in (tail[:cut], tail[cut:]) if part)
+    return [[n for names, _ in part for n in names] for part in files]
 
 
 def plan_files(stacks, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):

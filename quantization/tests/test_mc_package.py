@@ -117,6 +117,9 @@ def fixture(tmp_path, monkeypatch, family='glmf', calibration_key='samples', cal
         reviewed_core_modules=lambda **kwargs: selection)
     monkeypatch.setattr(package, 'family_recipe', lambda family: (recipe, selection))
     monkeypatch.setitem(package.PARENTS, family, ('test-parent', 'parent-sha'))
+    # Legacy seed packages inherit a mixed parent shard; validate refuses that layout
+    # (test_validate_refuses_legacy_mixed_layout), these fixtures cover everything else.
+    monkeypatch.setattr(package, 'file_layout', SimpleNamespace(require_snapshot_layout=lambda *a, **k: None))
     shared = {'expert.weight': torch.ones(128, 128, dtype=torch.bfloat16)}
     indexed(parent, {'mixed.safetensors': tensors('head', geometry, 6) | shared})
     indexed(source, {'source.safetensors': {'head.weight': torch.arange(128*128, dtype=torch.float32).reshape(128,128).bfloat16()}})
@@ -386,6 +389,15 @@ def test_wrong_source_revision_rejected_before_writes(tmp_path, monkeypatch):
     with pytest.raises(ValueError,match='exact reviewed revisions'):
         package.assemble(**args)
     assert not args['output'].exists()
+
+
+def test_validate_refuses_legacy_mixed_layout(tmp_path, monkeypatch):
+    import file_layout
+    args = fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(package, 'file_layout', file_layout)
+    with pytest.raises(ValueError, match='mixed.safetensors mixes stacks'):
+        package.assemble(**args)
+    assert not (args['output'] / 'package-validation.json').exists()
 
 
 def test_publication_packet_is_local_and_detects_changed_metadata(tmp_path, monkeypatch):

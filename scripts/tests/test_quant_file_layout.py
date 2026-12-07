@@ -53,6 +53,10 @@ def test_oversized_layer_gets_its_own_file_and_small_tail_folds():
     tail = file_layout.pack_stack({'layers.0.a': 40, 'layers.1.a': 40, 'norm.weight': 1},
                                   min_bytes=20, max_bytes=45)
     assert tail == [['layers.0.a'], ['layers.1.a', 'norm.weight']]
+    # A short tail that cannot merge is rebalanced across the last two files.
+    for count, size, expected in ((9, 11, [44, 22, 33]), (7, 14, [42, 28, 28])):
+        files = file_layout.pack_stack({f'layers.{i}.a': size for i in range(count)}, min_bytes=20, max_bytes=50)
+        assert [len(f) * size for f in files] == expected
     with pytest.raises(ValueError):
         file_layout.pack_stack({'a': 1}, min_bytes=10, max_bytes=5)
 
@@ -155,7 +159,12 @@ def test_repack_snapshot_is_byte_identical_and_loader_consistent(tmp_path):
 
     record = repack_layout.repack(source, staging, workers=1, max_bytes=10_000, log=lambda _: None)
     assert record['complete']
-    assert file_layout.require_snapshot_layout(staging)['files'] == len(record['receipts'])
+    sealed = {f: row for f, row in record['files'].items() if 'sha256' in row}
+    assert file_layout.require_snapshot_layout(staging)['files'] == len(sealed)
+    for filename, row in sealed.items():
+        assert hashlib.sha256((staging / filename).read_bytes()).hexdigest() == row['sha256']
+    assert record['tensor_map']['k6-compact']['layers.1.attention.wo.trellis']['source'] == (
+        'k6-compact-layer-001-0001.safetensors')
     assert (staging / 'README.md').read_text() == 'card\n'
     manifest = json.loads((staging / 'cuteafd-mc.json').read_text())
     mc_manifest.validate(manifest, staging)  # loader-equivalent digests and fingerprints
@@ -187,7 +196,8 @@ def test_repack_one_stack_slice_and_plan_only(tmp_path, capsys):
     assert not (tmp_path / 'unused').exists()
     record = repack_layout.repack(source, staging, stacks=['original'], workers=1, max_bytes=10_000,
                                   log=lambda _: None)
-    assert not record['complete'] and list(record['receipts']) == ['original-00001-of-00001.safetensors']
+    assert not record['complete']
+    assert [f for f, row in record['files'].items() if 'sha256' in row] == ['original-00001-of-00001.safetensors']
     assert sorted(p.name for p in staging.iterdir()) == ['layout-repack-original.json',
                                                          'original-00001-of-00001.safetensors']
     with pytest.raises(ValueError, match='outside'):
@@ -201,3 +211,42 @@ def test_engram_table_found_through_index_under_any_shard_name():
     mc_manifest._check_engram_index(engram, {table: 'tables-00001-of-00001.safetensors'}, [])
     with pytest.raises(ValueError, match='BF16 Engram'):
         mc_manifest._check_engram_index(engram, {table: 't.safetensors', 'x.weight': 't.safetensors'}, [])
+
+
+def test_repack_resume_reverifies_and_rejected_shards_never_get_final_names(tmp_path, monkeypatch):
+    source, staging = tmp_path / 'snapshot', tmp_path / 'staging'
+    source.mkdir()
+    build_mc_snapshot(source)
+    repack_layout.repack(source, staging, stacks=['original'], workers=1, max_bytes=10_000, log=lambda _: None)
+    full = repack_layout.repack(source, staging, workers=1, max_bytes=10_000, resume=True, log=lambda _: None)
+    assert full['complete'] and full['producer_check'] == dict(status='no-producer-validation')
+    # A readback mismatch leaves only the .partial, so a rerun is not blocked by a bad final file.
+    target = tmp_path / 'bad'
+    real = repack_layout._hash_span
+    monkeypatch.setattr(repack_layout, '_hash_span', lambda *a: real(*a)[::-1])
+    with pytest.raises(ValueError, match='differ from source'):
+        repack_layout.repack(source, target, stacks=['native'], workers=1, max_bytes=10_000, log=lambda _: None)
+    assert not list(target.glob('native-*.safetensors'))
+    assert list(target.glob('.native-*.partial'))
+
+
+def test_truncated_readback_raises_instead_of_spinning(tmp_path):
+    path = tmp_path / 'short.bin'
+    path.write_bytes(b'abc')
+    with open(path, 'rb') as stream, pytest.raises(ValueError, match='truncated'):
+        repack_layout._hash_span(stream, 0, 10)
+
+
+def test_producer_hashes_checked_for_every_source_file(tmp_path):
+    source = tmp_path / 'snapshot'
+    source.mkdir()
+    build_mc_snapshot(source)
+    weights = sorted(p.name for p in source.glob('*.safetensors'))
+    good = {n: hashlib.sha256((source / n).read_bytes()).hexdigest() for n in weights}
+    (source / 'package-validation.json').write_text(json.dumps(dict(new_file_sha256=good)))
+    record = repack_layout.repack(source, tmp_path / 'a', workers=1, max_bytes=10_000, log=lambda _: None)
+    assert record['producer_check']['source_files'] == len(weights)
+    bad = dict(good, **{weights[0]: '0' * 64})
+    (source / 'package-validation.json').write_text(json.dumps(dict(new_file_sha256=bad)))
+    with pytest.raises(ValueError, match='producer SHA256'):
+        repack_layout.repack(source, tmp_path / 'b', workers=1, max_bytes=10_000, log=lambda _: None)

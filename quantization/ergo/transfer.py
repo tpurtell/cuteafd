@@ -501,12 +501,19 @@ def assemble(writer, remote_root, *, allowed_identities=None):
     atomic_json(writer.state_path, writer.state)
 
 
+def _group_path(writer, filename):
+    """A sealed group shard, in the output or where finalize moved it."""
+    locate = getattr(writer, 'group_path', None)
+    return locate(filename) if locate is not None else writer.output / filename
+
+
 def _restore_groups(writer, *, remote_checkout, remote_root, allowed_identities=None):
     groups = writer.state['groups']
     missing = 0
     for group in groups.values():
         for shard in group['shards']:
-            target = writer.output / shard['filename']
+            # Shards that finalize already moved aside are present, not missing.
+            target = _group_path(writer, shard['filename'])
             partial = target.with_suffix('.restore-partial')
             if partial.exists():
                 regular(partial).unlink()
@@ -521,7 +528,7 @@ def _restore_groups(writer, *, remote_checkout, remote_root, allowed_identities=
         updated = deepcopy(group)
         absent = {}
         for shard in updated['shards']:
-            target = writer.output / shard['filename']
+            target = _group_path(writer, shard['filename'])
             if not target.exists():
                 absent[shard['filename']] = shard
                 continue

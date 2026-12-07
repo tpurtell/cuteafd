@@ -842,9 +842,8 @@ def validate(output, *, verification='full'):
                       for filename in state['new_shards'])
         if payload != state['direct_payload_bytes']:
             raise ValueError('direct physical payload differs from committed inventory')
-        maps = state['direct_expected_mappings']
-        file_layout.require_layout(file_layout.files_of(maps.values()), file_layout.mc_tensor_stacks(maps),
-                                   what='MC package')
+    # Direct and legacy packages alike: the published indexes must meet the file layout rule.
+    file_layout.require_snapshot_layout(output, what='MC package')
     if family != 'ml4':
         manifest = mc_manifest.validate(load_json(output / mc_manifest.MANIFEST), output)
         _validate_direct_engram(output, manifest, state)

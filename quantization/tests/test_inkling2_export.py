@@ -123,6 +123,14 @@ def test_expert_blocks_publish_as_one_file_per_layer_and_stack(tmp_path):
             loaded = package.read_header(output / maps['original'][name])[0][name]
             assert loaded['shape'] == [64]
     assert writer.finalize(**final)['views'] == receipt['views']
+    # A restore after an interrupted move puts a sealed shard back: the retry moves it again.
+    back = sorted(grouped)[0]
+    for name in (back, back + '.receipt.json'):
+        (writer.group_root / name).rename(output / name)
+    writer = DirectMCWriter(**args)
+    assert writer.group_path(back) == output / back
+    assert writer.finalize(**final)['views'] == receipt['views']
+    assert not (output / back).exists() and (writer.group_root / back).exists()
 
 
 def test_nested_tokenizer_asset_preserved_without_escaping_output(tmp_path):
