@@ -115,20 +115,6 @@ pub fn prefill_seal_rows(page: usize, unit: &Range<usize>, end: usize) -> Option
     (!prefill_stages(first, unit, end) && first >= unit.start).then(|| first - unit.start)
 }
 
-/// The page-bounded pieces of rows `start..end` a decode-shaped append (a teacher-forced
-/// scoring step, a cold replay's decode chunk) runs one launch each, sealing after each: a
-/// decode writer stages every row at `position % 64`, so rows past a page end would overwrite
-/// the staged rows that page's seal still reads.
-pub fn page_pieces(start: usize, end: usize) -> impl Iterator<Item = Range<usize>> {
-    let mut first = start;
-    std::iter::from_fn(move || (first < end).then(|| {
-        let last = end.min(page_end(first));
-        let piece = first..last;
-        first = last;
-        piece
-    }))
-}
-
 /// The one admission owner of every launch's BF16 BMS rows.
 pub const KV_BMS_LAUNCH_ROWS_OWNER: &str = "kv bms launch rows";
 
