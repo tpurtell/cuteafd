@@ -264,12 +264,42 @@ impl LiveDecodeRequirements {
     }
 }
 
+/// Whether a launch will actually capture decode graphs: `--decode-graphs`
+/// alone is not enough, because a zero resolved graph reserve on every rank
+/// (`GPU_GRAPH_RESERVE=0`) hard-stops every cache and runs decode eagerly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeGraphState {
+    /// `--decode-graphs false`.
+    Off,
+    /// `--decode-graphs true`, but every rank resolved a zero graph reserve.
+    NoReserve,
+    /// Graphs capture on at least one rank.
+    Captured,
+}
+
+impl DecodeGraphState {
+    /// The effective state from the engine flag and the per-rank resolved
+    /// reserve policy the graph caches attach with.
+    pub(crate) fn effective(decode_graphs: bool,
+        reserve: impl IntoIterator<Item = cuteafd_loader::placement::graph_reserve::Resolved>) -> Self {
+        if !decode_graphs { Self::Off }
+        else if reserve.into_iter().all(|policy| policy.bytes == 0) { Self::NoReserve }
+        else { Self::Captured }
+    }
+}
+
+/// The engine flag alone, for callers whose reserve cannot be zero.
+impl From<bool> for DecodeGraphState {
+    fn from(decode_graphs: bool) -> Self { if decode_graphs { Self::Captured } else { Self::Off } }
+}
+
 /// Resolves whether zero-waste `*d_live_rows` bucketed decode graphs activate for `family`.
 ///
 /// Evaluation order (fail-closed for [`DecodeGraphBuckets::On`], fall back to exact-row for
 /// [`DecodeGraphBuckets::Auto`]):
 /// 1. [`DecodeGraphBuckets::Off`] returns `Ok(false)` without evaluating requirements or thresholds.
-/// 2. `!use_graphs` fails closed for `On` and returns `Ok(false)` for `Auto`.
+/// 2. Graphs that will not capture ([`DecodeGraphState::Off`] or [`DecodeGraphState::NoReserve`])
+///    fail closed for `On` and return `Ok(false)` for `Auto`.
 /// 3. Non-empty `requirements().ineligible` fails closed for `On` and returns `Ok(false)` for `Auto`.
 /// 4. Non-empty `requirements().missing` fails closed for `On` and returns `Ok(false)` for `Auto`.
 /// 5. A failing `check_thresholds(buckets)` fails closed for `On` and returns `Ok(false)` for `Auto`.
@@ -277,21 +307,24 @@ impl LiveDecodeRequirements {
 pub(crate) fn resolve_decode_graph_buckets(
     family: &str,
     mode: DecodeGraphBuckets,
-    use_graphs: bool,
+    graphs: impl Into<DecodeGraphState>,
     buckets: &[usize],
     requirements: impl FnOnce() -> LiveDecodeRequirements,
     check_thresholds: impl FnOnce(&[usize]) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
+    let graphs = graphs.into();
     if mode == DecodeGraphBuckets::Off {
-        tracing::info!(family, ?mode, active = false, use_graphs, "decode graph buckets");
+        tracing::info!(family, ?mode, active = false, ?graphs, "decode graph buckets");
         return Ok(false);
     }
-    if !use_graphs {
+    if graphs != DecodeGraphState::Captured {
         anyhow::ensure!(
             mode != DecodeGraphBuckets::On,
-            "{family}: --decode-graph-buckets on requires --decode-graphs true"
+            "{family}: --decode-graph-buckets on requires {}",
+            if graphs == DecodeGraphState::Off { "--decode-graphs true" }
+            else { "a non-zero GPU_GRAPH_RESERVE (a zero reserve runs decode eagerly)" }
         );
-        tracing::info!(family, ?mode, active = false, use_graphs = false, "decode graph buckets");
+        tracing::info!(family, ?mode, active = false, ?graphs, "decode graph buckets");
         return Ok(false);
     }
     let req = requirements();
@@ -684,6 +717,24 @@ mod tests {
             "test_family", DecodeGraphBuckets::On, false, buckets, ok_req, aligned,
         ).unwrap_err();
         assert!(err.to_string().contains("test_family") && err.to_string().contains("--decode-graphs true"), "{err:#}");
+
+        // A zero reserve on every rank: Auto -> false before requirements; On -> fail closed.
+        use cuteafd_loader::placement::graph_reserve::disabled;
+        let zero = DecodeGraphState::effective(true, [disabled(0), disabled(1)]);
+        assert_eq!(zero, DecodeGraphState::NoReserve);
+        assert_eq!(DecodeGraphState::effective(false, [disabled(0)]), DecodeGraphState::Off);
+        let mut one = disabled(1);
+        one.bytes = 1 << 20;
+        assert_eq!(DecodeGraphState::effective(true, [disabled(0), one]), DecodeGraphState::Captured);
+        assert!(!resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::Auto, zero, buckets,
+            || panic!("a zero reserve must short-circuit before requirements"),
+            |_| panic!("a zero reserve must short-circuit before thresholds"),
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::On, zero, buckets, ok_req, aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("GPU_GRAPH_RESERVE"), "{err:#}");
 
         // Ineligible launch: Auto -> false, On -> fail closed with reason.
         assert!(!resolve_decode_graph_buckets(

@@ -57,15 +57,23 @@ pub(crate) fn buckets_active() -> bool { BUCKETS.with(std::cell::Cell::get) }
 /// the shared resolver. Call before [`attach`] and before any startup capture;
 /// `on` fails closed; `auto` falls back to exact-row when anything is missing.
 pub(crate) fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
-    mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool) -> Result<bool> {
+    mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool, ranks: usize, lanes: u8) -> Result<bool> {
     use super::v41_live_rows::{live_decode_requirements, resolve, QUALIFIED};
+    // Resolve against the reserve [`attach`] charges: a zero reserve on every
+    // rank runs decode eagerly, so `on` must fail closed rather than report active.
+    // Only `--decode-graphs false` or `GPU_GRAPH_RESERVE=0` zero it, in either
+    // bucket mode, so the exact-row reserve answers before the mode resolves.
+    let reserve = (0..ranks).map(|rank| cuteafd_loader::placement::graph_reserve::v41_current(
+        ranks, rank, lanes, max_decode_rows(), decode_graphs, false).map_err(anyhow::Error::msg))
+        .collect::<Result<Vec<_>>>()?;
+    let graphs = crate::shared::decode_graph::DecodeGraphState::effective(decode_graphs, reserve);
     // Correctness needs no `*_live` kernel: every captured V4.1 kernel is
     // per-row, persistent writes (KV/index/pool commits, route counts, expert
     // dispatch, D2H) run outside capture at the host live count, and every
     // consumer reads the host count. Banks that would need sentinel metadata
     // stay exact-row (see `v41_live_rows` module docs). The shared contract
     // still requires every V4.1 `*_live` entry point in the loaded library.
-    let active = resolve(mode, QUALIFIED, decode_graphs, max_decode_rows() as usize,
+    let active = resolve(mode, QUALIFIED, graphs, max_decode_rows() as usize,
         || live_decode_requirements(library))?;
     BUCKETS.with(|buckets| buckets.set(active));
     Ok(active)
