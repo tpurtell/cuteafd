@@ -193,6 +193,8 @@ pub struct Hy4Inputs {
     pub prefill: PrefillShape,
     pub decode_rows: u32,
     pub sequences: u64,
+    /// Device mark slots: a BMS launch's positional marks (its open pages); 0 otherwise.
+    pub prefix_mark_slots: usize,
     pub targets: Vec<CoordinatorWeights>,
     pub target_mount_load: crate::shared::dense_read::MountLoad,
     pub draft: Option<crate::families::hy4::draft::Admission>,
@@ -511,6 +513,32 @@ impl Hy4Inputs {
         Ok(out)
     }
 
+    /// A BMS launch's owners on `gpu` holding `layers` DSA layers (RFC #402 C4, C6, C8): the
+    /// open-page staging, the seal list, the writer operands with their pinned uploads, and the
+    /// positional marks of its open pages.
+    fn bms_owners(&self, gpu: usize, layers: usize, rows: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let location = Location::coordinator(gpu as u8);
+        let waves = usize::try_from(self.prefill.waves).map_err(|_| Refusal::Overflow("Hy4 waves"))?;
+        let owners = crate::families::hy4_bms::BmsOwners::new("hy4", gpu, layers, self.sequences as usize,
+            self.decode_rows as usize, rows, waves).map_err(refusal)?;
+        let marks = (owners.staging.mark_segment().bytes() as u64).checked_mul(self.prefix_mark_slots as u64)
+            .ok_or(Refusal::Overflow("Hy4 BMS prefix marks"))?;
+        Ok([
+            buffer(crate::families::hy4_bms::BmsOwners::staging_id("hy4", gpu), location, owners.staging_bytes().map_err(refusal)?,
+                Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER, maximum),
+            buffer(crate::families::hy4_bms::BmsOwners::seal_list_id("hy4", gpu), location, owners.seal_bytes().map_err(refusal)?,
+                Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_SEAL_LIST_OWNER, maximum),
+            buffer(crate::families::hy4_bms::BmsOwners::seal_upload_id("hy4", gpu), Location::PINNED,
+                owners.seal_bytes().map_err(refusal)?, Lifetime::TARGET, Category::Staging, "BMS seal list upload", maximum),
+            buffer(owners.operands.id(), location, owners.operands.bytes() as u64, Lifetime::TARGET, Category::Workspace,
+                "BMS writer latent, RoPE and staging slots", maximum),
+            buffer(owners.uploads.id(), Location::PINNED, owners.uploads.bytes() as u64, Lifetime::TARGET, Category::Staging,
+                "BMS staging-slot uploads", maximum),
+            buffer(format!("hy4.cache.{gpu}.marks"), location, marks, Lifetime::TARGET, Category::Prefix,
+                "exact retained BMS open-page prefix marks", maximum),
+        ].into_iter().flatten().collect())
+    }
+
     fn rank_owners(&self, gpu: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let location = Location::coordinator(gpu as u8);
         let cfg = &self.cfg;
@@ -712,6 +740,10 @@ impl Hy4Inputs {
                 false,
                 maximum,
             ));
+        }
+
+        if self.kv_format.is_bms() && owned_kv > 0 {
+            out.extend(self.bms_owners(gpu, owned_kv, capacity_rows, maximum)?);
         }
 
         // Packed rank scratch arena + packed per-wave scratch arenas (with per-wave IndexCache selection).

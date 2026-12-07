@@ -15,6 +15,9 @@ use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader::families::hy4_flash::{execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES}, records::KvFormats, Hy4FlashConfig};
+use crate::families::hy4_common::bms::BmsCache;
+use cuteafd_core::{BmsStaging, KV_BMS_MLA_CHANNELS};
+use cuteafd_loader::families::hy4_bms::BmsOwners;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -53,6 +56,8 @@ pub(crate) struct Hy4CacheRank<'a> {
     pub(crate) marks: Option<Allocation<'a>>,
     /// Per-sequence count of pending token keys (`0..=3`) per DSA layer.
     pub(crate) pending_counts: RefCell<Vec<Vec<usize>>>,
+    /// A BMS launch's open-page staging `[sequences][dsa_layers][64][512]` BF16 (RFC #402 C4).
+    pub(crate) bms_staging: Option<(Allocation<'a>, BmsStaging)>,
 }
 
 impl<'a> Hy4CacheRank<'a> {
@@ -65,6 +70,7 @@ impl<'a> Hy4CacheRank<'a> {
         sequences: usize,
         max_chunk_rows: usize,
         mark_slots: usize,
+        decode_rows: usize,
     ) -> Result<Self> {
         let first = readers.first().context("Hy4-flash cache requires at least one reader stream")?;
         let device = first.device;
@@ -105,6 +111,16 @@ impl<'a> Hy4CacheRank<'a> {
         let dsa_index = Allocation::new(device, dsa_index_bytes, Tag::kv("hy4_flash/dsa-index"))?;
         let swa_rings = Allocation::new(device, swa_rings_bytes, Tag::kv("hy4_flash/swa-rings"))?;
         let pending_keys = Allocation::new(device, pending_bytes, Tag::kv("hy4_flash/dsa-pending-keys"))?;
+        // BMS pages on the DSA layers only: the SWA-512 rings keep their own record.
+        let bms_staging = if formats.dsa.is_bms() {
+            // Request slots, then a launch's scratch slots (`cuteafd_core::bms_mla_scratch_slots`).
+            let slots = sequences + cuteafd_core::bms_mla_scratch_slots(max_chunk_rows);
+            let staging = BmsStaging::new(slots, dsa_layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
+            let bytes = usize::try_from(staging.bytes()?)?;
+            Some((Allocation::new(device, bytes, Tag::kv("hy4_flash/bms-staging"))?, staging))
+        } else {
+            None
+        };
         let marks = if mark_slots > 0 {
             let bytes = mark_slots
                 .checked_mul(mark_bytes_per_slot)
@@ -143,6 +159,7 @@ impl<'a> Hy4CacheRank<'a> {
             pending_keys,
             marks,
             pending_counts: RefCell::new(vec![vec![0; dsa_layers]; sequences]),
+            bms_staging,
         };
         owner.zero_all()?;
         Ok(owner)
@@ -156,6 +173,9 @@ impl<'a> Hy4CacheRank<'a> {
                 self.device.library.cuda_zero_bytes_async(self.dsa_index.buffer, self.dsa_index.buffer.bytes, stream)?;
                 self.device.library.cuda_zero_bytes_async(self.swa_rings.buffer, self.swa_rings.buffer.bytes, stream)?;
                 self.device.library.cuda_zero_bytes_async(self.pending_keys.buffer, self.pending_keys.buffer.bytes, stream)?;
+                if let Some((staging, _)) = &self.bms_staging {
+                    self.device.library.cuda_zero_bytes_async(staging.buffer, staging.buffer.bytes, stream)?;
+                }
             }
             Ok(())
         })?;
@@ -258,8 +278,29 @@ impl<'a> Hy4CacheRank<'a> {
         let live_pending = slice_buf(self.pending_keys.buffer, seq * pending_bytes, pending_bytes)?;
         let saved_pending = slice_buf(mark, pending_offset, pending_bytes)?;
         copies.push(if capture { (0, saved_pending, live_pending) } else { (0, live_pending, saved_pending) });
+        // BMS: the open page's staged rows of every DSA layer, fixed width (RFC #402 C6). A capture
+        // zero-fills the rows past the committed ones, so one prefix always gives one mark.
+        let mut stale = Vec::new();
+        if let (Some((staging, layout)), Some((segment, offset))) = (&self.bms_staging, self.layout.bms_marks) {
+            let bytes = layout.slot_bytes()?;
+            ensure!(bytes == segment.bytes(), "Hy4-flash BMS mark segment differs from the staging slot");
+            let live = slice_buf(staging.buffer, seq * bytes, bytes)?;
+            let saved = slice_buf(mark, offset, bytes)?;
+            copies.push(if capture { (0, saved, live) } else { (0, live, saved) });
+            if capture {
+                stale = segment.stale(len).map(|range| slice_buf(saved, range.start, range.len())).collect::<Result<_>>()?;
+            }
+        }
         // SAFETY: disjoint active/mark regions fenced across all registered readers.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        if stale.is_empty() { return Ok(()); }
+        self.copies.ordered(0, |stream| {
+            // SAFETY: the stale rows belong to this mark slot, ordered after its capture copy.
+            unsafe {
+                for range in &stale { self.device.library.cuda_zero_bytes_async(*range, range.bytes, stream)?; }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn capture(&self, seq: usize, mark_slot: usize, len: usize) -> Result<()> {
@@ -278,11 +319,19 @@ impl<'a> Hy4CacheRank<'a> {
         let kv_bytes = rows * self.formats.dsa.record_bytes();
         let idx_groups = rows / 4;
         let idx_bytes = idx_groups * (self.layout.dsa_index_page_bytes / (PAGE_ROWS / 4));
-        let mut copies = Vec::with_capacity(self.dsa_layers * 2);
+        // BMS pages: the block headers after the 64 records travel with the rows (RFC #402 C4).
+        let records = PAGE_ROWS * self.formats.dsa.record_bytes();
+        let headers = self.layout.dsa_kv_page_bytes - records;
+        let mut copies = Vec::with_capacity(self.dsa_layers * 3);
         for dsa_idx in 0..self.dsa_layers {
             let src_kv = slice_buf(self.dsa_kv_page(dsa_idx, from)?, 0, kv_bytes)?;
             let dst_kv = slice_buf(self.dsa_kv_page(dsa_idx, to)?, 0, kv_bytes)?;
             copies.push((0, dst_kv, src_kv));
+            if headers > 0 {
+                let src = slice_buf(self.dsa_kv_page(dsa_idx, from)?, records, headers)?;
+                let dst = slice_buf(self.dsa_kv_page(dsa_idx, to)?, records, headers)?;
+                copies.push((0, dst, src));
+            }
             if idx_bytes > 0 {
                 let src_idx = slice_buf(self.dsa_index_page(dsa_idx, from)?, 0, idx_bytes)?;
                 let dst_idx = slice_buf(self.dsa_index_page(dsa_idx, to)?, 0, idx_bytes)?;
@@ -312,6 +361,9 @@ impl<'a> Hy4CacheRank<'a> {
         self.pending_keys.inventory(inventory, &format!("hy4_flash.cache.{gpu}.pending_keys"))?;
         if let Some(marks) = &self.marks {
             marks.inventory(inventory, &format!("hy4_flash.cache.{gpu}.marks"))?;
+        }
+        if let Some((staging, _)) = &self.bms_staging {
+            staging.inventory(inventory, &BmsOwners::staging_id("hy4_flash", usize::from(gpu)))?;
         }
         self.copies.allocation_receipts(inventory, &format!("hy4_flash.cache.{gpu}.copies"))
     }
@@ -467,6 +519,15 @@ impl Hy4RankStateSnapshot {
             }
         }
         diffs
+    }
+}
+
+impl BmsCache for Hy4CacheRank<'_> {
+    /// BMS layers are the DSA layers in order; each bank is `[pages, page stride]`.
+    fn bms_bank(&self, layer: usize) -> Result<CuteafdDeviceBuffer> { self.dsa_kv_layer(layer) }
+
+    fn bms_staging(&self) -> Option<(CuteafdDeviceBuffer, BmsStaging)> {
+        self.bms_staging.as_ref().map(|(allocation, staging)| (allocation.buffer, *staging))
     }
 }
 
@@ -673,6 +734,11 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
         placement.len.min(placement.state_len)
     }
 
+    /// A BMS launch rewrites the open page when it seals, so capture and fork copy it privately.
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.ranks[0].formats.dsa.is_bms() { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
+
     fn capture(
         &self,
         slot: cuteafd_engine::prefix::MarkSlot,
@@ -800,13 +866,9 @@ mod tests {
         FORMATS.into_iter().try_for_each(exact_restore)
     }
 
-    fn exact_restore(formats: KvFormats) -> Result<()> {
-        let fixture = Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.immediate_copies(&library)?;
-        let device = Device { library: &library, id: 0 };
-        let reader = Rc::new(Stream::new(device)?);
-        let cfg = Hy4FlashConfig {
+    /// A two-layer Hy4-flash: one DSA layer, one SWA-512 layer.
+    fn test_cfg() -> Hy4FlashConfig {
+        Hy4FlashConfig {
             vocab_size: 120_832,
             hidden: 3072,
             layers: 2,
@@ -858,8 +920,80 @@ mod tests {
             image_token_id: 120_120,
             video_token_id: 120_124,
             eos: vec![120_025],
-        };
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, formats, 32, 2, 64, 3)?);
+        }
+    }
+
+    /// BMS pages (#421): only the DSA layer stages, a mark grows by its fixed-width open-page
+    /// segment (a capture keeps the committed rows and zero-fills the rest, a restore puts them
+    /// back), a COW tail carries the page's headers and the open page is rewritten by its seal.
+    #[test]
+    fn hy4_flash_bms_marks_carry_the_open_page_and_tails_carry_headers() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let reader = Rc::new(Stream::new(device)?);
+        let cfg = test_cfg();
+        let plain = KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 };
+        let bms = KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 };
+        let base = Rc::new(Hy4CacheRank::new(vec![reader.clone()], &cfg, plain, 32, 2, 64, 3, 64)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, bms, 32, 2, 64, 3, 64)?);
+        assert!(base.bms_staging.is_none() && BmsCache::bms_staging(&*base).is_none());
+        let (staging, layout) = BmsCache::bms_staging(&*rank).context("BMS staging")?;
+        // Two request slots and one scratch slot for a 64-row launch.
+        assert_eq!((layout.slots, layout.layers, layout.channels), (3, 1, 512));
+        let slot_bytes = 64 * 512 * 2;
+        assert_eq!(staging.bytes, 3 * slot_bytes);
+        // The SWA ring and pending keys keep their bytes; DSA pages gain four 272 B headers.
+        assert_eq!((rank.swa_rings.buffer.bytes, rank.pending_keys.buffer.bytes),
+            (base.swa_rings.buffer.bytes, base.pending_keys.buffer.bytes));
+        assert_eq!(rank.layout.dsa_kv_page_bytes, base.layout.dsa_kv_page_bytes + 4 * 272);
+        let pad = cfg.engram_pad_id;
+        let (family, plain_family) = (Hy4Prefix::new(vec![rank.clone()], pad, false)?, Hy4Prefix::new(vec![base.clone()], pad, false)?);
+        assert_eq!(family.layout().mark_bytes, plain_family.layout().mark_bytes.div_ceil(16) * 16 + slot_bytes);
+        assert_eq!(family.layout().page_bytes, plain_family.layout().page_bytes + 4 * 272);
+        assert_eq!((family.write_frontier(100), family.write_frontier(128), plain_family.write_frontier(100)), (64, 128, 100));
+
+        // Capture at 100: rows 64..100 of the open page (36) are kept, the rest zero-filled.
+        let staged: Vec<u8> = (0..slot_bytes).map(|i| (i % 251) as u8 + 1).collect();
+        library.copy_h2d(slice_buf(staging, 0, slot_bytes)?, &staged)?;
+        rank.capture(0, 1, 100)?;
+        rank.drain()?;
+        let (_, offset) = rank.layout.bms_marks.context("BMS marks")?;
+        let mut mark = vec![0u8; slot_bytes];
+        library.copy_d2h_quiescent(&mut mark, slice_buf(rank.mark(1)?, offset, slot_bytes)?)?;
+        let live = 36 * 512 * 2;
+        assert_eq!(&mark[..live], &staged[..live]);
+        assert!(mark[live..].iter().all(|&b| b == 0));
+        rank.restore(1, 1, 100)?;
+        rank.drain()?;
+        let mut restored = vec![0u8; slot_bytes];
+        library.copy_d2h_quiescent(&mut restored, slice_buf(staging, slot_bytes, slot_bytes)?)?;
+        assert_eq!(restored, mark);
+
+        // A COW tail of 10 rows copies those records and the whole header region.
+        let page = rank.dsa_kv_page(0, 3)?;
+        let bytes: Vec<u8> = (0..page.bytes).map(|i| (i % 253) as u8 + 1).collect();
+        library.copy_h2d(page, &bytes)?;
+        rank.copy_page_rows(3, 5, 10)?;
+        rank.drain()?;
+        let mut copied = vec![0u8; page.bytes];
+        library.copy_d2h_quiescent(&mut copied, rank.dsa_kv_page(0, 5)?)?;
+        let (rows, records) = (10 * 416, 64 * 416);
+        assert_eq!(&copied[..rows], &bytes[..rows]);
+        assert!(copied[rows..records].iter().all(|&b| b == 0));
+        assert_eq!(&copied[records..], &bytes[records..]);
+        Ok(())
+    }
+
+    fn exact_restore(formats: KvFormats) -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let reader = Rc::new(Stream::new(device)?);
+        let cfg = test_cfg();
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, formats, 32, 2, 64, 3, 64)?);
         assert_eq!(rank.mark_bytes_per_slot, rank.layout.mark_bytes_per_slot);
         let family = Hy4Prefix::new(vec![rank.clone()], cfg.engram_pad_id, false)?;
         let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
@@ -1038,8 +1172,8 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, formats, 16, 2, 64, 3)?);
-        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, formats, 16, 2, 64, 3)?);
+        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, formats, 16, 2, 64, 3, 64)?);
+        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, formats, 16, 2, 64, 3, 64)?);
         let family = Hy4Prefix::new(vec![rank0.clone(), rank1.clone()], cfg.engram_pad_id, true)?;
         let layout = family.layout();
         assert_eq!(layout.page_rows, PAGE_ROWS);

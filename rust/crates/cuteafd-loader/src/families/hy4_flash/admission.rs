@@ -351,7 +351,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     } else {
         PAGE_ROWS as u64
     };
-    let per_dsa_layer_page_bytes = PAGE_ROWS as u64 * request.kv_format.record_bytes() as u64
+    let per_dsa_layer_page_bytes = request.kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS) as u64
         + (PAGE_ROWS / cfg.indexer_compress_ratio) as u64 * INDEX_GROUP_RECORD_BYTES as u64;
     let dsa_layers_on = |gpu: usize| -> u64 {
         modes

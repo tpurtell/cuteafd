@@ -978,7 +978,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
             // integer records (`i8`, `i8:i8`, `i4`, `i4:i8`) when their lane serving switch is on.
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
-            "hy4" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?,
+            // Hy4 also serves BMS pages (`i4m`, `i4m:i8`, #421); a launch needs the BMS programs.
+            "hy4" => {
+                let layout = set.mla_with_bms(kv.mla)?;
+                kv.mla = if layout.is_bms() && serving.hy4 { layout.hy4()? } else { layout.k2_int_with(family, serving.hy4)? };
+            }
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -989,7 +993,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     }
                 };
                 let formats = cuteafd_loader::families::hy4_flash::records::KvFormats::resolve(
-                    set.mla(default_formats.dsa)?,
+                    set.mla_with_bms(default_formats.dsa)?,
                     set.swa.unwrap_or(default_formats.swa.format().content),
                     set.swa.is_none(),
                     serving.hy4_flash,

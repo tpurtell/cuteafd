@@ -32,12 +32,13 @@ impl KvFormats {
     /// strictly matched `(Fp8, Fp8)` or `(Bf16, Bf16)` records (`(Fp8, Bf16)` is unqualified and
     /// refused). Once this build serves Hy4-flash's integer records (`serving`), integer KV
     /// requires integer records on both MLA and SWA layers (only the 4 GPU-qualified integer
-    /// pairs: `i8`/`i8`, `i8:i8`/`i8`, `i4`/`i8`, `i4:i8`/`i8`).
+    /// pairs: `i8`/`i8`, `i8:i8`/`i8`, `i4`/`i8`, `i4:i8`/`i8`). BMS pages (`i4m`, `i4m:i8`) are
+    /// DSA records only and pair the same way (`i4m`/`i8`, `i4m:i8`/`i8`): a window has no BMS.
     pub fn resolve(dsa: MlaKvLayout, swa: KvPrecision, default: bool, serving: bool) -> Result<Self> {
         let rope = dsa.format().rope;
-        let dsa = dsa.k2_int_with("hy4_flash", serving)?;
-        ensure!(swa != KvPrecision::I4, "hy4_flash SWA-512 rings have no i4 record \
-            (SWA_KV_CACHE: bf16, i8; fp8 with MLA_KV_CACHE=fp8)");
+        let dsa = if dsa.is_bms() && serving { dsa.hy4_flash()? } else { dsa.k2_int_with("hy4_flash", serving)? };
+        ensure!(!matches!(swa, KvPrecision::I4 | KvPrecision::I4m | KvPrecision::I4mr), "hy4_flash SWA-512 rings have \
+            no i4 record (SWA_KV_CACHE: bf16, i8; fp8 with MLA_KV_CACHE=fp8)");
         let ring = MlaKvLayout::resolve(MlaKvFormat { content: swa, rope })
             .with_context(|| format!("hy4_flash SWA_KV_CACHE={swa} keeps MLA_KV_CACHE={dsa}'s {rope} RoPE key"))?
             .k2_int_with("hy4_flash SWA-512", serving)?;
@@ -92,6 +93,10 @@ impl KvFormats {
     /// record. Single-GPU (`whole`/`heads`) and 2-GPU `context` (ContextSplit, default) are
     /// qualified; 2-GPU `heads` remains allowed for BF16/FP8.
     pub fn check_attention_placement(self, gpus: usize, attention: crate::placement::AttentionPlacement) -> Result<()> {
+        // BMS pages (#421) run on one GPU: ContextSplit's gathered prefill attends a staging copy
+        // of the pages, which its seals do not cover yet.
+        ensure!(!(self.dsa.is_bms() && gpus == 2), "hy4_flash 2-GPU MLA_KV_CACHE={} (BMS pages) needs \
+            ContextSplit gathered-prefill seals; use one GPU, or MLA_KV_CACHE=i4 or i4:i8 on two GPUs", self.dsa);
         if self.has_int() && gpus == 2 && attention == crate::placement::AttentionPlacement::Heads {
             anyhow::bail!(
                 "hy4_flash integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) is not qualified with 2-GPU \
@@ -132,13 +137,18 @@ pub fn record_programs(formats: KvFormats, scope: RecordScope) -> RecordPrograms
     let KvFormats { dsa, swa } = formats;
     let (tag, ring) = (dsa.program_tag(), swa.program_tag());
     let target = prefix(scope.gpus);
-    let mut names = vec![
-        (format!("{target}_mla_rank_norm_pack_{tag}"), dsa),
+    // BMS pages on the DSA layers only (the SWA-512 rings never store them, RFC #402 C2): the
+    // pre-pass and open-page writer replace the DSA rank pack, and the DSA layers seal.
+    let mut names = match crate::families::hy4_bms::BmsPrograms::new(target, dsa) {
+        Some(bms) => bms.names().map(|name| (name.clone(), dsa)).to_vec(),
+        None => vec![(format!("{target}_mla_rank_norm_pack_{tag}"), dsa)],
+    };
+    names.extend([
         (format!("{target}_mla_rank_norm_pack_{ring}"), swa),
         (format!("{target}_mla_dsa_decode_{tag}"), dsa),
         (format!("{target}_mla_swa_decode_{ring}"), swa),
         (format!("{target}_mla_swa_extend_{ring}"), swa),
-    ];
+    ]);
     if scope.context_split {
         names.extend([0, 16].map(|head| (format!("{target}_mla_dsa_partial_{tag}_h{head}"), dsa)));
         names.push((format!("{target}_paged_staging_gather_kv_{tag}"), dsa));
@@ -390,6 +400,62 @@ pub(crate) mod tests {
     fn every_integer_program_of_a_pair_is_required() {
         for formats in pairs() {
             for scope in scopes() { assert_each_program_is_required("Hy4-flash", &record_programs(formats, scope)); }
+        }
+    }
+
+    /// Design B BMS pages (#421): DSA records only, paired with the integer ring of their RoPE
+    /// key; the rings never store them.
+    #[test]
+    fn bms_dsa_records_pair_with_integer_rings_and_load_a_seal() {
+        use MlaKvLayout::*;
+        for (dsa, ring) in [(I4m, I8), (I4mRopeI8, I8RopeI8)] {
+            assert_eq!(KvFormats::resolve(dsa, KvPrecision::I8, false, true).unwrap(), KvFormats { dsa, swa: ring });
+            assert_eq!(KvFormats { dsa, swa: ring }.validate().unwrap(), KvFormats { dsa, swa: ring });
+            assert!(KvFormats::launch(dsa, None).unwrap_err().to_string().contains("no i4 record"));
+            for swa in [KvPrecision::I4m, KvPrecision::I4mr, KvPrecision::I4] {
+                assert!(KvFormats::resolve(dsa, swa, false, true).unwrap_err().to_string().contains("no i4 record"), "{swa}");
+            }
+            assert!(KvFormats::resolve(dsa, KvPrecision::Bf16, false, true).is_err());
+            // Not serving integer records refuses them as every family before its rollout.
+            assert!(KvFormats::resolve(dsa, KvPrecision::I8, false, false).is_err());
+            let formats = KvFormats { dsa, swa: ring };
+            for scope in scopes() {
+                let programs = record_programs(formats, scope);
+                let target = prefix(scope.gpus);
+                let seal = format!("{target}_mla_bms_seal_{}", dsa.program_tag());
+                assert_eq!(programs.get(&seal), Some(&dsa), "{scope:?}");
+                // Only the SWA programs take the ring's record, and none is a BMS program.
+                for (name, layout) in programs.iter().filter(|(name, _)| name.contains("_swa_")) {
+                    assert_eq!(*layout, ring, "{name}");
+                }
+                // Each existing integer record's programs, the pre-pass and open-page writer in
+                // place of the DSA rank pack, plus the seal.
+                let plain = record_programs(KvFormats { dsa: if dsa == I4m { I4 } else { I4RopeI8 }, swa: ring }, scope);
+                // (A DFly2 drafter on the target's ranks keeps its K1 rank pack name.)
+                assert_eq!(programs.len(), plain.len() + if scope.draft_tp == Some(scope.gpus) { 3 } else { 2 }, "{scope:?}");
+                assert!(programs.contains_key(&format!("{target}_mla_bms_latent"))
+                    && programs.contains_key(&format!("{target}_mla_bms_open_write_{}", dsa.program_tag())));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bms_launch_without_its_kernels_is_refused_as_not_exported() {
+        use crate::families::hy4_records::{exported_manifest, require_in_manifest};
+        let formats = KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 };
+        for scope in scopes() {
+            let programs = record_programs(formats, scope);
+            // Today's builds: the i4 and i8 programs, no BMS ones.
+            let today = record_programs(KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 }, scope);
+            let error = require_in_manifest("Hy4-flash", &exported_manifest(&today), &programs).unwrap_err().to_string();
+            let seal = format!("{}_mla_bms_seal_i4m", prefix(scope.gpus));
+            assert!(error.contains("BMS kernels") && error.contains(&seal) && error.contains("MLA_KV_CACHE=i4m"), "{error}");
+            // Once exported, every program (the i8 ring's included) is checked as before.
+            require_in_manifest("Hy4-flash", &exported_manifest(&programs), &programs).unwrap();
+            let mut partial = exported_manifest(&programs);
+            partial["programs"].as_array_mut().unwrap().retain(|entry| entry["name"] != seal.as_str());
+            let error = require_in_manifest("Hy4-flash", &partial, &programs).unwrap_err().to_string();
+            assert!(error.contains(&format!("(absent from PROGRAMS.json: {seal})")), "{error}");
         }
     }
 }

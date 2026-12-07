@@ -10,7 +10,13 @@ fn prefix(tp: usize) -> &'static str { if tp == 1 { "hy4" } else { "hy42" } }
 pub fn record_programs(layout: MlaKvLayout, scope: RecordScope) -> RecordPrograms {
     let tag = layout.program_tag();
     let target = prefix(scope.gpus);
-    let mut names = vec![format!("{target}_mla_rank_norm_pack_{tag}"), format!("{target}_mla_dsa_decode_{tag}")];
+    // BMS pages (RFC #402 C4): the pre-pass and open-page writer replace the K1 rank pack, and
+    // every DSA layer seals its 64-token pages.
+    let mut names = match crate::families::hy4_bms::BmsPrograms::new(target, layout) {
+        Some(bms) => bms.names().map(String::clone).to_vec(),
+        None => vec![format!("{target}_mla_rank_norm_pack_{tag}")],
+    };
+    names.push(format!("{target}_mla_dsa_decode_{tag}"));
     if scope.context_split {
         names.extend([0, 32].map(|head| format!("{target}_mla_dsa_partial_{tag}_h{head}")));
         names.push(format!("{target}_paged_staging_gather_kv_{tag}"));
@@ -188,6 +194,41 @@ mod tests {
             let programs = all_record_programs(layout);
             crate::families::hy4_records::assert_published(&programs)
                 .unwrap_or_else(|error| panic!("{layout:?}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn bms_launches_add_their_seal_and_fail_closed_without_their_kernels() {
+        use crate::families::hy4_records::require_in_manifest;
+        for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let tag = layout.program_tag();
+            for scope in SCOPES {
+                let programs = record_programs(layout, scope);
+                let target = if scope.gpus == 1 { "hy4" } else { "hy42" };
+                // The K1 `i4` set under BMS names, the pre-pass and open-page writer in place of
+                // the target's rank pack, plus one seal program.
+                let k1 = MlaKvLayout::I4.program_tag();
+                let base = if layout == MlaKvLayout::I4m { k1.to_owned() } else { "i4_i8".to_owned() };
+                let expected = record_programs(if layout == MlaKvLayout::I4m { MlaKvLayout::I4 } else { MlaKvLayout::I4RopeI8 }, scope)
+                    // A DFly2 drafter on the target's ranks keeps its K1 rank pack name.
+                    .into_keys().filter(|name| scope.draft_tp == Some(scope.gpus) || *name != format!("{target}_mla_rank_norm_pack_{base}"))
+                    .map(|name| name.replace(&format!("_{base}"), &format!("_{tag}")))
+                    .chain([format!("{target}_mla_bms_latent"), format!("{target}_mla_bms_open_write_{tag}"),
+                        format!("{target}_mla_bms_seal_{tag}")]).collect::<BTreeSet<_>>();
+                assert_eq!(programs.keys().cloned().collect::<BTreeSet<_>>(), expected, "{layout:?} {scope:?}");
+                assert!(programs.values().all(|record| *record == layout));
+                require_in_manifest("Hy4", &exported_manifest(&programs), &programs).unwrap();
+                // Today's builds: the K1 programs only. The refusal names every missing BMS kernel.
+                let today = exported_manifest(&record_programs(MlaKvLayout::I4, scope));
+                let error = require_in_manifest("Hy4", &today, &programs).unwrap_err().to_string();
+                assert!(error.contains(&format!("Hy4 MLA_KV_CACHE={} needs BMS kernels", layout.label()))
+                    && error.contains(&format!("{target}_mla_bms_seal_{tag}")) && error.contains(&format!("{target}_mla_bms_latent")),
+                    "{error}");
+            }
+        }
+        // No K1 or float launch loads a seal.
+        for &layout in MlaKvLayout::ALL {
+            for scope in SCOPES { assert!(record_programs(layout, scope).keys().all(|name| !name.contains("bms_seal"))); }
         }
     }
 

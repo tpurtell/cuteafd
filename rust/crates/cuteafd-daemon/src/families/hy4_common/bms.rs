@@ -1,0 +1,258 @@
+//! Design B BMS KV pages (RFC #402) in the Hy4 and Hy4-flash runtimes: the open-page writer,
+//! the seal launch and the operands one rank owns. Hy4 seals all 78 DSA layers; Hy4-flash its
+//! full-history DSA layers only (the SWA-512 rings keep their own record, RFC C2). A family
+//! binds a [`BmsRank`] only when its launch stores BMS pages, which needs the BMS programs: a
+//! launch without them was refused before any allocation (`hy4_records::require_installed`).
+//! BMS launches run on one GPU (two-GPU launches are refused at admission).
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ops::Range;
+use std::rc::Rc;
+
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{BmsStaging, MlaKvLayout};
+use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
+use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
+use cuteafd_loader::families::hy4_bms::{BmsOwners, BmsPrograms};
+use cuteafd_loader::families::hy4_common::PAGE_ROWS;
+
+use super::weights::slice_buf;
+use crate::shared::bms_kernels::{bind_mla, MlaSealLayer, MlaSealer, MLA_OPEN_WRITE_POINTERS, MLA_SEAL_POINTERS};
+use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
+use crate::shared::memory::device::{Allocation, Device, Event, Stream};
+use crate::shared::memory::receipts::Inventory;
+use crate::shared::memory::{HostAllocation, Tag};
+use crate::shared::prefill_pipeline::Unit;
+
+/// What a family's cache rank lends BMS writers and seals: each BMS layer's `[pages, stride]`
+/// bank (layers numbered `0..` in the family's BMS order) and the rank's open-page staging.
+pub(crate) trait BmsCache {
+    fn bms_bank(&self, layer: usize) -> Result<CuteafdDeviceBuffer>;
+    fn bms_staging(&self) -> Option<(CuteafdDeviceBuffer, BmsStaging)>;
+}
+
+/// The end of each sequence's prefill call over `units` (RFC C4: one call's units and waves
+/// together); `starts` for a sequence the call does not extend.
+pub(crate) fn call_ends(units: &[Unit], starts: &[usize]) -> Vec<usize> {
+    let mut ends = starts.to_vec();
+    for segment in units.iter().flat_map(|unit| &unit.segments) {
+        if let Some(end) = ends.get_mut(segment.sequence) { *end = (*end).max(segment.tokens.end); }
+    }
+    ends
+}
+
+/// One rank's BMS launch state (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): the open-page
+/// writer, the seal, the writer operands ([`BmsOwners`]) and their pinned upload source.
+pub(crate) struct BmsRank<'a> {
+    device: Device<'a>,
+    stream: Rc<Stream<'a>>,
+    cache: Rc<dyn BmsCache + 'a>,
+    layers: usize,
+    family: &'static str,
+    gpu: usize,
+    open_write: BoundProgram<'a>,
+    owners: BmsOwners,
+    operands: Allocation<'a>,
+    seal_list: Allocation<'a>,
+    sealer: MlaSealer<'a>,
+    uploads: RefCell<HostAllocation<'a>>,
+    /// The last upload into each wave's staging slots: a pinned region is rewritten only after
+    /// its previous copy completed.
+    uploaded: RefCell<Vec<Event<'a>>>,
+}
+
+impl<'a> BmsRank<'a> {
+    /// Bind the BMS writer and seal of target `prefix` (their records checked like every KV
+    /// program) over this rank's admitted `owners`; `family` names the owners.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(family: &'static str, prefix: &str, gpu: usize, stream: Rc<Stream<'a>>, cache: Rc<dyn BmsCache + 'a>,
+        layers: usize, programs: &Programs<'a>, layout: MlaKvLayout, owners: BmsOwners) -> Result<Self> {
+        let device = stream.device;
+        let (staging_buffer, staging) = cache.bms_staging().context("BMS rank without open-page staging")?;
+        ensure!(staging == owners.staging && staging.layers == layers,
+            "{family} BMS staging {staging:?} is not the admitted {:?}", owners.staging);
+        let bms = BmsPrograms::new(prefix, layout).context("BMS rank of a non-BMS record")?;
+        let open_write = bind_mla(programs, &bms.open_write, MLA_OPEN_WRITE_POINTERS, layout)?;
+        let seal = bind_mla(programs, &bms.seal, MLA_SEAL_POINTERS, layout)?;
+        let operands = Allocation::new(device, owners.operands.bytes(), Tag::workspace("hy4/bms-operands"))?;
+        let seal_list = Allocation::new(device, usize::try_from(owners.seal_bytes()?)?, Tag::workspace("hy4/bms-seal-list"))?;
+        let uploads = HostAllocation::new(device.library, owners.uploads.bytes(), Tag::staging("hy4/bms-uploads"))?;
+        let seal_layers = (0..layers).map(|layer| Ok(MlaSealLayer {
+            staging: staging_layer(staging_buffer, staging, layer)?.ptr, bank: cache.bms_bank(layer)?.ptr,
+        })).collect::<Result<Vec<_>>>()?;
+        let sealer = MlaSealer::new(device, stream.raw, seal, seal_list.buffer, seal_layers, staging, owners.sequences, PAGE_ROWS)?;
+        let uploaded = (0..owners.waves).map(|_| Event::new(device)).collect::<Result<_>>()?;
+        Ok(Self { device, stream, cache, layers, family, gpu, open_write, owners, operands, seal_list, sealer,
+            uploads: RefCell::new(uploads), uploaded: RefCell::new(uploaded) })
+    }
+
+    pub(crate) fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
+        self.operands.inventory(inventory, self.owners.operands.id())?;
+        self.seal_list.inventory(inventory, &BmsOwners::seal_list_id(self.family, self.gpu))?;
+        inventory.pinned(self.owners.uploads.id(), self.uploads.borrow().buffer)?;
+        let upload = self.device.library.ordered_h2d_staging_buffer(self.seal_list.buffer, self.stream.raw)?
+            .context("BMS seal list without its ordered upload staging")?;
+        inventory.pinned(&BmsOwners::seal_upload_id(self.family, self.gpu), upload)
+    }
+
+    fn operand(&self, name: &str) -> Result<CuteafdDeviceBuffer> {
+        let view = self.owners.operands.view(name).with_context(|| format!("BMS operand view {name} missing"))?;
+        slice_buf(self.operands.buffer, view.offset(), view.bytes())
+    }
+
+    /// The pre-pass's outputs: the launch's BF16 latent and RoPE rows.
+    pub(crate) fn latent_rope(&self) -> Result<[*mut c_void; 2]> {
+        Ok([self.operand("latent")?.ptr, self.operand("rope")?.ptr])
+    }
+
+    /// Write `rows` rows of BMS layer `layer` for wave slot `wave` into `bank` from the pre-pass's
+    /// rows: K1 records at `physical_slots` (`i64`), every row staged at its uploaded slot.
+    pub(crate) fn open_write(&self, layer: usize, wave: usize, physical_slots: *mut c_void, rows: usize) -> Result<()> {
+        ensure!(layer < self.layers && wave < self.owners.waves && (1..=self.owners.rows).contains(&rows),
+            "BMS open-page write outside layer {layer}, wave {wave}, {rows} rows");
+        let (buffer, staging) = self.cache.bms_staging().context("BMS rank without open-page staging")?;
+        let pointers = [self.operand("latent")?.ptr, self.operand("rope")?.ptr, self.cache.bms_bank(layer)?.ptr,
+            staging_layer(buffer, staging, layer)?.ptr, physical_slots, self.operand(&format!("slots.{wave}"))?.ptr];
+        let scalars = [Scalar::I64(i64::try_from(staging.slot_bytes()? / 2)?), Scalar::I32(i32::try_from(rows)?)];
+        // SAFETY: every operand is admitted device memory of this rank, alive with the engine; the
+        // writer reads the pre-pass's rows and the uploaded slots in stream order.
+        self.device.run(|| unsafe { self.open_write.launch(&pointers, &scalars, self.stream.raw) })
+    }
+
+    /// Upload the staging slot of each row of wave slot `wave`, before the wave's writers run.
+    pub(crate) fn upload_slots(&self, wave: usize, slots: &[i32]) -> Result<()> {
+        ensure!(wave < self.owners.waves && slots.len() <= self.owners.rows, "BMS staging slots outside wave {wave}");
+        let name = format!("slots.{wave}");
+        let bytes = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect::<Vec<_>>();
+        if bytes.is_empty() { return Ok(()); }
+        let view = self.owners.uploads.view(&name).with_context(|| format!("BMS upload view {name} missing"))?;
+        let mut events = self.uploaded.borrow_mut();
+        let event = events.get_mut(wave).context("BMS upload event missing")?;
+        // SAFETY: the event belongs to this rank's device; an unrecorded event completes at once.
+        self.device.run(|| unsafe { self.device.library.cuda_event_synchronize(event.raw) })?;
+        let mut uploads = self.uploads.borrow_mut();
+        let source = uploads.buffer;
+        uploads.bytes_mut()[view.offset()..view.offset() + bytes.len()].copy_from_slice(&bytes);
+        let source = CuteafdHostBuffer { ptr: source.ptr.wrapping_byte_add(view.offset()), bytes: bytes.len(), ..source };
+        let destination = self.operand(&name)?;
+        self.device.run(|| {
+            // SAFETY: the pinned region stays unchanged until `event` completes; the device view
+            // is read only by launches enqueued after this copy on the same stream.
+            unsafe {
+                self.device.library.copy_host_buffers_h2d_batch_async(&[destination], &[source], &[bytes.len()],
+                    self.stream.raw)
+            }
+        })?;
+        event.record(&self.stream)
+    }
+
+    /// Each row's staging slot of a launch: `(request slot, rows, prefill call end and first
+    /// launch row)` per member ([`crate::shared::bms_kernels::mla_staging_slots`]).
+    pub(crate) fn staging_slots(&self, members: impl IntoIterator<Item = (usize, Range<usize>, Option<(usize, usize)>)>)
+        -> Result<Vec<i32>> {
+        crate::shared::bms_kernels::mla_staging_slots(self.owners.sequences, members)
+    }
+}
+
+/// `layer`'s staging from slot 0.
+fn staging_layer(buffer: CuteafdDeviceBuffer, staging: BmsStaging, layer: usize) -> Result<CuteafdDeviceBuffer> {
+    let offset = staging.offset(0, layer).with_context(|| format!("BMS staging has no layer {layer}"))?;
+    slice_buf(buffer, offset, buffer.bytes - offset)
+}
+
+impl BmsPageSealer for BmsRank<'_> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> { self.sealer.seal(site, seals) }
+}
+
+/// One prefill launch's member: its request slot and pages, the rows it runs
+/// (`tokens`), the end of its whole call and its first row in the launch.
+pub(crate) struct SealMember<'p> {
+    pub slot: i32,
+    pub units: &'p [u32],
+    pub tokens: Range<usize>,
+    pub end: usize,
+    pub launch_row: usize,
+}
+
+/// The seals of one prefill launch over `members` (none: nothing to seal, the launch may run
+/// a captured graph).
+pub(crate) fn prefill_sealer<'p>(members: impl IntoIterator<Item = SealMember<'p>>, page_rows: usize)
+    -> Result<PrefillSealer> {
+    let mut sealer = PrefillSealer::default();
+    for member in members {
+        sealer.member(member.slot, member.units, page_rows, member.tokens, member.end, member.launch_row)?;
+    }
+    Ok(sealer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::bms_seal::RecordingSealer;
+    use crate::shared::prefill_pipeline::UnitSegment;
+
+    fn unit(index: usize, segments: &[(usize, Range<usize>)]) -> Unit {
+        let mut row = 0;
+        let segments = segments.iter().map(|(sequence, tokens)| {
+            let rows = row..row + tokens.len();
+            row = rows.end;
+            UnitSegment { sequence: *sequence, rows, tokens: tokens.clone(), prompt_end: false, snapshot: false, head: false }
+        }).collect::<Vec<_>>();
+        Unit { index, sequence: segments[0].sequence, rows: 0..row, segments, layers: 0..78, slot: index % 2, barrier: false }
+    }
+
+    #[test]
+    fn a_call_ends_where_its_last_unit_of_each_sequence_ends() {
+        let units = [unit(0, &[(0, 0..2048), (1, 100..300)]), unit(1, &[(0, 2048..4096)]), unit(2, &[(0, 4096..4160)])];
+        assert_eq!(call_ends(&units, &[0, 100, 7]), [4160, 300, 7]);
+    }
+
+    /// Prompt lengths 64, 65, 128 and 8192 (four 2048-row units), sealed around the attention of
+    /// each of 78 layers as a Hy4 prefill call does.
+    #[test]
+    fn prefill_launches_seal_each_page_once_by_the_call_end() -> Result<()> {
+        let pages = |prompt: usize| (0..prompt.div_ceil(64) as u32).map(|page| 200 + page).collect::<Vec<_>>();
+        let run = |prompt: usize, step: usize| -> Result<Vec<(SealSite, Vec<BmsSeal>)>> {
+            let units = pages(prompt);
+            let sealer = RecordingSealer::default();
+            let mut start = 0;
+            while start < prompt {
+                let end = (start + step).min(prompt);
+                let launch = prefill_sealer([SealMember { slot: 2, units: &units, tokens: start..end, end: prompt,
+                    launch_row: 0 }], 64)?;
+                for layer in 0..78 {
+                    launch.before_attention(&sealer, layer)?;
+                    launch.after_attention(&sealer, layer)?;
+                }
+                start = end;
+            }
+            Ok(sealer.launches.into_inner())
+        };
+        let sealed = |launches: &[(SealSite, Vec<BmsSeal>)]| {
+            let mut pages = launches.iter().filter(|(site, _)| matches!(site,
+                SealSite::PrefillBefore { layer: 0 } | SealSite::PrefillAfter { layer: 0 }))
+                .flat_map(|(_, seals)| seals.iter().map(|seal| seal.unit - 200)).collect::<Vec<_>>();
+            pages.sort_unstable();
+            pages
+        };
+        // 64: page 0 after attention only (row 63 sees it open).
+        let launches = run(64, 64)?;
+        assert_eq!(launches.len(), 78);
+        assert!(launches.iter().all(|(site, _)| matches!(site, SealSite::PrefillAfter { .. })));
+        assert_eq!(sealed(&launches), [0]);
+        // 65: page 0 before attention, page 1 stays open.
+        let launches = run(65, 65)?;
+        assert!(launches.iter().all(|(site, _)| matches!(site, SealSite::PrefillBefore { .. })));
+        assert_eq!(sealed(&launches), [0]);
+        // 128: page 0 before, page 1 after.
+        assert_eq!(sealed(&run(128, 128)?), [0, 1]);
+        // 8192 in four units: every page once, the last after attention.
+        let launches = run(8192, 2048)?;
+        assert_eq!(sealed(&launches), (0..128).collect::<Vec<_>>());
+        assert_eq!(launches.iter().filter(|(site, _)| matches!(site, SealSite::PrefillAfter { .. })).count(), 78);
+        assert_eq!(launches.len(), 5 * 78);
+        // Short prompts and decode-sized launches inside one page seal nothing.
+        assert!(prefill_sealer([SealMember { slot: 0, units: &[1], tokens: 0..40, end: 40, launch_row: 0 }], 64)?.is_empty());
+        Ok(())
+    }
+}

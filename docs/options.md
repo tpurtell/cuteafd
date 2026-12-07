@@ -1659,7 +1659,21 @@ and `glm_mla_bms_seal_kvi4m_i8`; ML4 adds `_nope_kvi4m` ones; GLM Flash
 is refused before any allocation, naming every absent or mismatched program. GLM pages are BMS pages whole (64 records, then 4 headers), Flash's 256-row units hold
 four of them, and `ATTENTION_PLACEMENT=context` is refused with BMS pages. GLM 5.3 / ML4 with BMS
 pages resume prefix snapshots at sealed page boundaries only; GLM Flash marks carry the open
-page's staged rows. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
+page's staged rows. ERNIE (`MLA_KV_CACHE=i4m` or `i4m:i8` on its six MLA-DSA layers), Hy4 (all
+DSA layers) and Hy4-flash (its DSA layers only: the SWA-512 ring keeps its `SWA_KV_CACHE` record,
+so `i4m` pairs with `SWA_KV_CACHE=i8` and stores `i8` rings, `i4m:i8` stores `i8:i8` rings) have
+their BMS admission and seal plan wired: `cuteafd plan`, the launcher and serve refuse these
+values with "`<family>` MLA_KV_CACHE=`<value>` needs BMS kernels this build does not export",
+listing the programs absent from `PROGRAMS.json`. Their writers are the family's BF16 latent
+pre-pass then the shared MLA open-page writer (`<prefix>_mla_bms_open_write_<tag>`, sealed by
+`<prefix>_mla_bms_seal_<tag>`), which stages every row: a launch adds one scratch staging slot per
+64 rows it can run to the request slots, and the seal list (`kv bms seal list`) is charged beside
+the staging. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
+`layers` on two RTX), and Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
+calls, and a call resuming mid-page runs that page's rows as its own first unit. Every one of
+these families still refuses a BMS launch when every program is exported, after naming any
+absent or mismatched one: its engine does not yet run the BMS readers, latent pre-pass and seals
+end to end, so it would serve unsealed pages. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity
