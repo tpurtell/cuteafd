@@ -43,10 +43,23 @@ pub fn program_set(manifest: &serde_json::Value, gpus: usize,
     program_set_with_formats(manifest, gpus, format.into(), format.into())
 }
 
+/// Stem of a BMS page seal program (`{prefix}_bms_seal{suffix}`, the daemon's
+/// `shared::bms_kernels::SEAL_STEM`).
+pub const BMS_SEAL_STEM: &str = "bms_seal";
+
+/// Whether `name` is a BMS seal program the selected full format launches: a seal of another
+/// suffix (or any seal under a non-BMS format) is never loaded.
+pub fn bms_seal_program(name: &str, full: cuteafd_core::GqaRowServingLayout) -> Option<bool> {
+    let (family, stem) = name.split_once('_')?;
+    let suffix = stem.strip_prefix(BMS_SEAL_STEM).filter(|_| matches!(family, "muse" | "muse2"))?;
+    Some(full.bms_layout().is_some_and(|bms| suffix == bms.program_suffix()))
+}
+
 pub fn program_set_with_formats(manifest: &serde_json::Value, gpus: usize,
     full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout) -> ProgramSet {
     let mut set = ProgramSet::from_manifest(manifest, program_families(gpus));
-    let keep = |name: &str| cuteafd_core::coordinator_programs::muse_kv_program(name, full, sliding);
+    let keep = |name: &str| bms_seal_program(name, full)
+        .unwrap_or_else(|| cuteafd_core::coordinator_programs::muse_kv_program(name, full, sliding));
     set.names.retain(|name| keep(name));
     set.scratch.retain(|(name, _)| keep(name));
     set
@@ -128,18 +141,24 @@ pub fn mark_bytes_with_sliding(cfg: &MuseSparkConfig, ranks: usize,
     (cfg.sliding_layers() * cfg.window * format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim)) as u64
 }
 
-/// Prefix mark budgets apply to all GPU ranks together, after each rank aligns its own record.
-pub fn total_mark_bytes(cfg: &MuseSparkConfig, ranks: usize, format: cuteafd_core::GqaRowServingLayout) -> u64 {
-    mark_bytes_with_sliding(cfg, ranks, format) * ranks as u64
+/// Prefix mark budgets apply to all GPU ranks together, after each rank aligns its own record:
+/// each rank's sliding windows, then (BMS full pages) its open-page segment.
+pub fn total_mark_bytes(cfg: &MuseSparkConfig, ranks: usize,
+    formats: crate::families::muse_spark::cache::MuseKvFormats) -> u64 {
+    use crate::families::muse_spark::cache::{mark_with_open_page, open_page_segment};
+    let windows = mark_bytes_with_sliding(cfg, ranks, formats.sliding);
+    mark_with_open_page(windows, open_page_segment(cfg, ranks, formats.full)).expect("Muse mark bytes") * ranks as u64
 }
 
 /// The step metadata a rank allocates: a bank per in-flight prefill slot and a
 /// decode bank whose page table serves `slots` sequences each stepping up to
 /// the 64-row rollback step (decode and verify), capped at the unit's rows.
-pub fn step_tables(unit_rows: usize, slots: usize, context: u64, waves: usize)
-    -> Result<crate::families::muse_spark::lane::StepTables> {
+/// BMS full pages add each row's open-page staging slot to every bank.
+pub fn step_tables(unit_rows: usize, slots: usize, context: u64, waves: usize,
+    full: cuteafd_core::GqaRowServingLayout) -> Result<crate::families::muse_spark::lane::StepTables> {
     let decode = (slots * crate::families::muse_spark::cache::SWA_RING_STEP as usize).min(unit_rows);
-    crate::families::muse_spark::lane::StepTables::new(unit_rows, decode, context, waves)
+    let tables = crate::families::muse_spark::lane::StepTables::new(unit_rows, decode, context, waves)?;
+    Ok(if full.bms_layout().is_some() { tables.with_bms_staging() } else { tables })
 }
 
 /// The sliding layers' rotary tables: the module's default RoPE over the head
