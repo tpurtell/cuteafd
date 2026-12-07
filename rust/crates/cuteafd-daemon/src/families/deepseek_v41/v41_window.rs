@@ -732,28 +732,30 @@ impl WindowWave<'_, '_> {
         let _ = keys;
         for &row in rows {
             ensure!(row > 0 && row <= self.capacity, "window startup row exceeds capacity");
-            let Some(key) = super::graph_policy::startup_capture_key(row as u32, self.capacity as u32,
-                |key| self.graphs.get(&(key as usize, state.owner)).is_some()) else { continue };
-            let row = key as usize;
-            let library = self.stream().library;
-            let stream = self.stream().raw;
-            // SAFETY: capture records the exact proposal operations on owned
-            // buffers; it neither executes them nor commits cache storage.
-            let Some(mut ticket) = self.graphs.cache_ticket(&(row, state.owner),
-                super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, row as u32), None) else { continue };
-            unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
-            let queued = unsafe { self.enqueue(row) };
-            let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
-            match (queued, captured) {
-                (Ok(()), Ok((graph, nodes, width, spans, _))) => self.insert_graph(row, state.owner, graph, ticket, nodes as u64, width, spans)?,
-                (Err(error), Ok((graph, ..))) => {
-                    unsafe { library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
+            let (capacity, owner) = (self.capacity as u32, state.owner);
+            super::graph_policy::startup_capture(self, row as u32, capacity,
+                |this, key| this.graphs.get(&(key as usize, owner)).is_some(), |this, key| {
+                let key = key as usize;
+                let library = this.stream().library;
+                let stream = this.stream().raw;
+                // SAFETY: capture records the exact proposal operations on owned
+                // buffers; it neither executes them nor commits cache storage.
+                let Some(mut ticket) = this.graphs.cache_ticket(&(key, owner),
+                    super::graph_policy::pinned_shape(this.storage.input.buffer.device_id, key as u32), None) else { return Ok(()) };
+                unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
+                let queued = unsafe { this.enqueue(key) };
+                let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
+                match (queued, captured) {
+                    (Ok(()), Ok((graph, nodes, width, spans, _))) => this.insert_graph(key, owner, graph, ticket, nodes as u64, width, spans)?,
+                    (Err(error), Ok((graph, ..))) => {
+                        unsafe { library.cuda_graph_exec_destroy(graph)?; }
+                        return Err(error);
+                    }
+                    (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
+                    (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
                 }
-                (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
-            }
-            crate::shared::decode_graph::device::observe_device(library, self.storage.input.buffer.device_id)?;
+                crate::shared::decode_graph::device::observe_device(library, this.storage.input.buffer.device_id)
+            })?;
         }
 
         self.graph = None;

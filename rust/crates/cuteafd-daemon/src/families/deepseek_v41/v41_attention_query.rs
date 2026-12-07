@@ -487,12 +487,14 @@ impl AttentionQueryWave<'_, '_> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
         let prefix = self.weights.split_query_b;
-        let graphs = if prefix { &self.tp2_prefix_graphs } else { &self.graphs };
-        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
-            |key| graphs.get_shape(self.weights.layer, self.weights, key).is_some()) else { return Ok(()) };
-        // SAFETY: capture records only this owner's stable buffers and bound
-        // weights. It does not execute kernels or publish a query binding.
-        unsafe { self.capture_ready_kind(key, prefix) }
+        let capacity = self.capacity;
+        super::graph_policy::startup_capture(self, rows, capacity, |this, key| {
+            let graphs = if prefix { &this.tp2_prefix_graphs } else { &this.graphs };
+            graphs.get_shape(this.weights.layer, this.weights, key).is_some()
+        },
+            // SAFETY: capture records only this owner's stable buffers and bound
+            // weights. It does not execute kernels or publish a query binding.
+            |this, key| unsafe { this.capture_ready_kind(key, prefix) })
     }
     /// Capture only after the input producer and warmup have completed.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
