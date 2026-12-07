@@ -44,6 +44,9 @@ pub enum KvRecords {
     Mimo { layout: MimoKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
     /// MiMo K3 native asymmetric codes (new layout, not its legacy signed i8).
     MimoInt { layout: GqaRowIntKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
+    /// BMS pages of MiMo's K1 rows with block-mean headers over unequal key and value dims
+    /// ([`BmsPageLayout::gqa_rows`]).
+    MimoBms { layout: GqaBmsKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
     /// Checkpoint-native records outside these layouts (DeepSeek V4/V4.1's fixed caches),
     /// identified by the family schema alone.
     Native,
@@ -104,6 +107,7 @@ impl KvRecords {
         match layout {
             MimoServingKvLayout::Legacy(layout) => Self::mimo(layout, kv_heads, k_dim, v_dim),
             MimoServingKvLayout::Integer(layout) => Self::MimoInt { layout, kv_heads, k_dim, v_dim },
+            MimoServingKvLayout::Bms(layout) => Self::MimoBms { layout, kv_heads, k_dim, v_dim },
         }
     }
 
@@ -124,6 +128,7 @@ impl KvRecords {
             }
             Self::Mimo { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
             Self::MimoInt { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
+            Self::MimoBms { layout, kv_heads, k_dim, v_dim } => layout.token_rows().record_bytes(kv_heads, k_dim, v_dim),
             Self::Native => return None,
         })
     }
@@ -143,6 +148,8 @@ impl KvRecords {
                 let [k, v] = BmsPageLayout::gqa_planes(layout, kv_heads, head_dim, rows);
                 k.stride() + v.stride()
             }
+            Self::MimoBms { layout, kv_heads, k_dim, v_dim } =>
+                BmsPageLayout::gqa_rows(layout, kv_heads, k_dim, v_dim, rows).stride(),
             _ => match self.record_bytes() { Some(bytes) => rows * bytes, None => return None },
         })
     }
@@ -181,6 +188,9 @@ impl std::fmt::Display for KvRecords {
             }
             Self::MimoInt { layout: l, kv_heads, k_dim, v_dim } => {
                 write!(f, "mimo-{}-v{}[{kv_heads}x{k_dim}+{v_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
+            }
+            Self::MimoBms { layout: l, kv_heads, k_dim, v_dim } => {
+                write!(f, "mimo-{}-v{}[{kv_heads}x{k_dim}+{v_dim}]", l.label(), KV_BMS_PAGE_VERSION)
             }
             Self::Native => f.write_str("native"),
         }
@@ -380,7 +390,24 @@ mod tests {
         for layout in GqaRowIntKvLayout::ALL {
             all.push(KvRecords::MimoInt { layout, kv_heads: 4, k_dim: 192, v_dim: 128 });
         }
+        for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr] {
+            all.push(KvRecords::MimoBms { layout, kv_heads: 4, k_dim: 192, v_dim: 128 });
+        }
         all
+    }
+
+    #[test]
+    fn mimo_bms_pages_never_restore_as_k1_rows() {
+        use MimoServingKvLayout::{Bms, Integer};
+        let bms = KvRecords::mimo_serving(Bms(GqaBmsKvLayout::I4m), 4, 192, 128);
+        let k1 = KvRecords::mimo_serving(Integer(GqaRowIntKvLayout::I4), 4, 192, 128);
+        assert_eq!(bms.to_string(), "mimo-i4m-v1[4x192+128]");
+        assert_eq!(KvRecords::mimo_serving(Bms(GqaBmsKvLayout::I8I4mr), 2, 192, 128).to_string(), "mimo-i8:i4mr-v1[2x192+128]");
+        // The same token records; the page adds four 672 B headers (RFC #402: 45,056 -> 47,744).
+        assert_eq!((bms.record_bytes(), k1.record_bytes()), (Some(704), Some(704)));
+        assert_eq!((k1.page_bytes(64), bms.page_bytes(64)), (Some(45_056), Some(47_744)));
+        assert_ne!(bms, k1);
+        assert_ne!(PrefixIdentity::new("mimo_swa_rings_v1", bms), PrefixIdentity::new("mimo_swa_rings_v1", k1));
     }
 
     #[test]
@@ -515,7 +542,7 @@ mod tests {
             .into_iter().sum()));
         // Every other record's page is rows x record, as before.
         for records in every_records() {
-            let bms = matches!(records, KvRecords::GqaBmsRows { .. } | KvRecords::GqaBmsPlanes { .. })
+            let bms = matches!(records, KvRecords::GqaBmsRows { .. } | KvRecords::GqaBmsPlanes { .. } | KvRecords::MimoBms { .. })
                 || matches!(records, KvRecords::Mla { layout, .. } if layout.is_bms());
             if !bms { assert_eq!(records.page_bytes(64), records.record_bytes().map(|bytes| 64 * bytes), "{records}"); }
         }
