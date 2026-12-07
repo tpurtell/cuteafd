@@ -2,6 +2,7 @@
 //! programs' layer chain, and the golden comparison command.
 mod graph_sites;
 pub(crate) mod admission;
+pub(crate) mod bms;
 pub(crate) mod dflash;
 pub(crate) mod engine;
 pub(crate) mod mtp;
@@ -1171,6 +1172,10 @@ impl Opened {
         if args.kv_formats().requires_p3c() {
             let mut families = vec![self.cfg.program_family()?];
             if split_device.is_some() { families.push(self.cfg.head_split(2)?.program_family()?); }
+            // BMS pages fail closed first, naming every program this build lacks; the pages a
+            // launch seals are its geometry family's (the head-split share under a split).
+            let seal_family = *families.last().context("MiMo program families")?;
+            bms::require_kernels(args.kv_formats(), &families, seal_family, |name| programs.spec(name).is_ok())?;
             args.kv_formats().validate_p3c_programs(&families, |name| programs.spec(name).is_ok())?;
         }
         let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.mimo_prefix_draft);
@@ -1391,6 +1396,7 @@ impl Opened {
                 engine.attach_peer(device, std::rc::Rc::clone(peer_owner), shares.pop().context("head-split shares")?,
                     usize::try_from(preflight.working_set.prefill_lanes)?)?;
             }
+            engine.bind_bms()?;
             if preflight.graph_layout.enabled {
                 engine.configure_graph_cache(&preflight.graph_layout.reserves,
                     &preflight.graph_layout.bootstraps, &preflight.graph_layout.policies)?;
@@ -1920,6 +1926,8 @@ fn golden_body(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'
                 decode_logits.extend(logits);
             }
         }
+        // Teacher-forced rows are committed: seal the BMS pages they completed.
+        engine.seal_committed(&[(&placement, first)])?;
         position += n;
         step_times.push(step_started.elapsed().as_secs_f64());
     }
@@ -2252,7 +2260,11 @@ fn kv_rows(engine: &engine::MimoEngine<'_>, placement: &engine::MimoPlacement, f
                     // A page or ring run is contiguous even when logical pages are not.
                     let rows = (to - position).min(run_rows - position % run_rows);
                     let offset = match attention {
-                        cuteafd_loader::families::mimo_v2::MimoAttention::Full => placement.slot(position)? as usize * record,
+                        // Records sit at `in_page * record` of their page (BMS headers follow them).
+                        cuteafd_loader::families::mimo_v2::MimoAttention::Full => {
+                            let slot = placement.slot(position)? as usize;
+                            slot / engine::PAGE_ROWS * engine.kv_page_bytes_on(rank, layer) + slot % engine::PAGE_ROWS * record
+                        }
                         cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => placement.ring_slot(position) as usize * record,
                     };
                     let bytes = rows * record;
@@ -2423,8 +2435,10 @@ fn token_check(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'
     let (mut placement, last) = prefill_prompt(args, engine, &mut allocator, tokens, steps)?;
     let first = cuteafd_core::TargetSamplingParams::greedy().select_token(&last, None, 0)? as u32;
     let result = crate::shared::token_io::gate(&opened.library, &engine.embedding, first, steps, |token| {
-        engine.verify_device(&mut [(&mut placement, 1)], &[token], None)?
-            .ok_or_else(|| anyhow::anyhow!("decode needs every layer"))
+        let logits = engine.verify_device(&mut [(&mut placement, 1)], &[token], None)?
+            .ok_or_else(|| anyhow::anyhow!("decode needs every layer"))?;
+        engine.seal_committed(&[(&placement, placement.len - 1)])?;
+        Ok(logits)
     });
     allocator.release(placement);
     result
@@ -2448,6 +2462,7 @@ fn greedy_digest(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine
     let started = Instant::now();
     while plain.len() < count {
         let logits = engine.verify(&mut [(&mut placement, 1)], &[next], None)?.context("decode needs every layer")?;
+        engine.seal_committed(&[(&placement, placement.len - 1)])?;
         for v in &logits {
             digest = (digest ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
         }
@@ -2474,7 +2489,9 @@ fn greedy_digest(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine
         draft_s += timer.elapsed().as_secs_f64();
         all_drafts.extend_from_slice(&drafts);
         let room = count - out.len();
-        let rows: Vec<u32> = std::iter::once(*history.last().unwrap()).chain(drafts.iter().copied())
+        // The BMS page clamp after the cut: a verify window never crosses a page end.
+        let clamp = crate::shared::draft::length::DraftLength::page_clamp(engine.bms_pages(), placement.len);
+        let rows: Vec<u32> = std::iter::once(*history.last().unwrap()).chain(drafts.iter().copied().take(clamp))
             .take(room.max(1)).collect();
         let start = placement.len;
         let logits = engine.verify(&mut [(&mut placement, rows.len())], &rows, None)?
@@ -2490,6 +2507,7 @@ fn greedy_digest(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine
             }
         }
         placement.len = start + kept;
+        engine.seal_committed(&[(&placement, start)])?;
         cycles += 1;
         accepted += kept - 1;
     }

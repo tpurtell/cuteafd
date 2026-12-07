@@ -1,0 +1,351 @@
+//! MiMo's Design B BMS pages (RFC #402) on the host side of its own serve loop: the programs a
+//! BMS launch needs (and the refusal while a build lacks them), the prefill units, per-row
+//! staging slots and page seals of one prefill call, the seals after a host commit, and the
+//! engine's per-rank open-page staging, launch rows, seal lists and seal programs.
+//!
+//! Only full-attention layers hold BMS pages; sliding rings and drafters never do. Every
+//! request slot is its SWA ring (`MimoPlacement::ring`), which also indexes the staging.
+use super::engine::{MimoPlacement, PAGE_ROWS};
+use crate::shared::bms_kernels::{bind_seal, require_exported, seal_name, BmsKernelsNotExported, ProgramSealer,
+    RankSealer, SealGeometry, SealPlane};
+use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
+use crate::shared::memory::device::{Allocation, Device};
+use crate::shared::memory::Tag;
+use crate::shared::prefill_pipeline::{sequence_units, Unit};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsSealList, BmsStaging, GqaBmsKvLayout,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
+use cuteafd_ffi::programs::Programs;
+use cuteafd_loader::families::mimo_v2::bms::MimoBmsRank;
+use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+use std::ffi::c_void;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// The family named in refusals.
+const FAMILY: &str = "mimo_v2";
+
+/// The BMS programs of `layout`: each program family's full-attention record writer and its
+/// decode and prefill readers (the P3-C staged names, `{family}_full_qkv_post{suffix}`, ...),
+/// and the page seal of the geometry family whose pages a launch seals (`seal_family`: the
+/// whole family on one GPU, the head-split share's under a split).
+pub(crate) fn program_names(families: &[&str], seal_family: &str, layout: GqaBmsKvLayout) -> Vec<String> {
+    let suffix = layout.program_suffix();
+    families.iter().flat_map(|family| [format!("{family}_full_qkv_post{suffix}"),
+        format!("{family}_full_attention{suffix}_decode_m64"), format!("{family}_full_attention{suffix}_prefill_m4096")])
+        .chain([seal_name(seal_family, suffix)]).collect()
+}
+
+/// Fail closed, before any allocation, unless the manifest exports every BMS program of the
+/// selected records; nothing to check for other records.
+pub(crate) fn require_kernels(kv: MimoKvFormats, families: &[&str], seal_family: &str,
+    exported: impl Fn(&str) -> bool) -> Result<(), BmsKernelsNotExported> {
+    let Some(layout) = kv.full.bms_layout() else { return Ok(()) };
+    require_exported(FAMILY, layout.label(), &program_names(families, seal_family, layout), exported)
+}
+
+/// The prefill units of one call of `span` rows starting at position `start`: the shared plan
+/// when every unit satisfies the BMS unit rule (non-final units end on page boundaries, a
+/// unit resuming mid-page ends by that page's end), else page-bounded units of at most
+/// `unit_rows` rows ([`prefill_unit_end`]) in the same slots. Unit rows are call-relative.
+pub(crate) fn call_units(start: usize, span: usize, unit_rows: usize, waves: usize, layers: usize) -> Result<Vec<Unit>> {
+    let shared = sequence_units(span, unit_rows, waves, layers)?;
+    let end = start + span;
+    if shared.iter().all(|unit| prefill_seals(start + unit.rows.start..start + unit.rows.end, end).is_ok()) {
+        return Ok(shared);
+    }
+    let mut units = Vec::new();
+    let mut first = start;
+    while first < end {
+        let last = prefill_unit_end(first, end, unit_rows)?;
+        let index = units.len();
+        units.push(Unit { index, sequence: 0, segments: Vec::new(), rows: first - start..last - start,
+            layers: 0..layers, slot: index % waves, barrier: false });
+        first = last;
+    }
+    Ok(units)
+}
+
+/// Each row's open-page staging slot in a prefill launch of `unit` (positions) of a call ending
+/// at `end`: the request's slot where the writer stages the row, -1 elsewhere.
+pub(crate) fn prefill_staging_slots(slot: i32, unit: &Range<usize>, end: usize) -> Vec<i32> {
+    unit.clone().map(|position| if prefill_stages(position, unit, end) { slot } else { -1 }).collect()
+}
+
+/// The seals of one request's prefill launch of `unit` (positions) of a call ending at `end`;
+/// MiMo launches each request's rows on their own, from launch row 0.
+pub(crate) fn launch_seals(placement: &MimoPlacement, unit: Range<usize>, end: usize) -> Result<PrefillSealer> {
+    let mut seals = PrefillSealer::default();
+    seals.member(placement.ring, &placement.pages, PAGE_ROWS, unit, end, 0)?;
+    Ok(seals)
+}
+
+/// The seals of every page the commits `(placement, length before)` completed.
+pub(crate) fn commit_list<'p>(commits: impl IntoIterator<Item = (&'p MimoPlacement, usize)>) -> Result<Vec<BmsSeal>> {
+    let mut seals = Vec::new();
+    for (placement, before) in commits {
+        seals.extend(commit_seals(placement.ring, &placement.pages, PAGE_ROWS, before, placement.len)?);
+    }
+    Ok(seals)
+}
+
+/// Whether packed members `(start, rows)` may share a unit over BMS pages: each member is one
+/// whole call in one launch, so its rows must form a legal BMS unit.
+pub(crate) fn packable(chunks: &[(usize, usize)]) -> bool {
+    chunks.iter().all(|&(start, rows)| rows > 0 && prefill_seals(start..start + rows, start + rows).is_ok())
+}
+
+/// One rank's BMS storage, allocated with its KV pages and charged by admission under the
+/// named owners (`kv bms open pages`, `kv bms seal list`, `kv bms launch rows`).
+struct RankStorage<'a> {
+    staging: Rc<Allocation<'a>>,
+    rows: Rc<Allocation<'a>>,
+    list: Rc<Allocation<'a>>,
+    /// Per BMS layer, the layer's full-attention page pool on this rank.
+    pools: Vec<*mut c_void>,
+}
+
+/// The engine's BMS pages: geometry, per-rank storage and, once bound, one seal program owner
+/// per rank (each rank seals on its own stream, between its own writer and attention).
+pub(crate) struct MimoBms<'a> {
+    pub rank: MimoBmsRank,
+    pub staging: BmsStaging,
+    pub list: BmsSealList,
+    pub launch_rows: usize,
+    /// Model layer to BMS layer (full-attention layers in order).
+    layers: Vec<Option<usize>>,
+    storage: Vec<RankStorage<'a>>,
+    sealers: Vec<ProgramSealer<'a>>,
+}
+
+impl<'a> MimoBms<'a> {
+    /// The plan for `attention` (the loaded layers) over one rank's geometry `rank`: `slots`
+    /// request slots, prefill launches of at most `prefill_rows` rows, verify steps of
+    /// `decode_rows`. Exactly what capacity admission charges.
+    pub fn plan(rank: MimoBmsRank, attention: &[MimoAttention], slots: usize, prefill_rows: usize, decode_rows: usize)
+        -> Result<Self> {
+        let launch_rows = prefill_rows.max(decode_rows);
+        let mut next = 0;
+        let layers = attention.iter().map(|&a| (a == MimoAttention::Full).then(|| { next += 1; next - 1 })).collect();
+        ensure!(next == rank.layers, "MiMo BMS layers {next} differ from the admitted {}", rank.layers);
+        Ok(Self { rank, staging: rank.staging(slots, decode_rows)?, list: BmsSealList::new(slots, launch_rows)?,
+            launch_rows, layers, storage: Vec::new(), sealers: Vec::new() })
+    }
+
+    /// The BMS layer of model layer `layer` (`None`: a sliding layer).
+    pub fn layer(&self, layer: usize) -> Option<usize> { self.layers.get(layer).copied().flatten() }
+
+    /// Allocate the next rank's storage on `device`; `pools` are its full layers' page pools.
+    pub fn allocate(&mut self, device: Device<'a>, pools: Vec<*mut c_void>) -> Result<()> {
+        ensure!(pools.len() == self.rank.layers, "MiMo BMS rank needs one pool per BMS layer");
+        let launch = cuteafd_core::BmsLaunchRows { rows: self.launch_rows, channels: self.rank.channels };
+        let alloc = |owner: &str, bytes: u64, tag: &'static str| -> Result<Rc<Allocation<'a>>> {
+            let _owner = cuteafd_ffi::memory_ledger::owner(owner);
+            let allocation = Allocation::new(device, usize::try_from(bytes)?, Tag::kv(tag))?;
+            let allocated = cuteafd_ffi::memory_ledger::snapshot().by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
+                .get(owner).copied().unwrap_or(0) as u64;
+            ensure!(allocated == bytes, "MiMo {owner} on GPU {}: allocated {allocated} B != admitted {bytes} B", device.id);
+            Ok(Rc::new(allocation))
+        };
+        let staging = alloc(KV_BMS_STAGING_OWNER, self.staging.bytes()?, "mimo/kv-bms-staging")?;
+        let rows = alloc(KV_BMS_LAUNCH_ROWS_OWNER, launch.bytes()?, "mimo/kv-bms-launch-rows")?;
+        let list = alloc(KV_BMS_SEAL_LIST_OWNER, self.list.bytes()?, "mimo/kv-bms-seal-list")?;
+        self.storage.push(RankStorage { staging, rows, list, pools });
+        Ok(())
+    }
+
+    /// Ranks with storage.
+    pub fn ranks(&self) -> usize { self.storage.len() }
+
+    /// The writer operands of BMS layer `layer` on `rank` after its K1 operands
+    /// ([`crate::shared::bms_kernels::WRITER_POINTERS`]): the layer's staging (slot 0), the
+    /// launch's per-row staging slots `slots`, and the launch rows.
+    pub fn writer_operands(&self, rank: usize, layer: usize, slots: *mut c_void) -> Result<[*mut c_void; 3]> {
+        let storage = self.storage.get(rank).context("MiMo BMS rank without storage")?;
+        let offset = self.staging.offset(0, layer).context("MiMo BMS layer past its staging")?;
+        Ok([storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), slots, storage.rows.buffer.ptr])
+    }
+
+    /// Bind each rank's seal program (`families[rank]`: the program family of its pages) over
+    /// its storage, on its stream. Every rank's pages share one geometry.
+    pub fn bind(&mut self, programs: &Programs<'a>, families: &[&str], streams: &[*mut c_void]) -> Result<()> {
+        ensure!(families.len() == self.storage.len() && streams.len() == self.storage.len(),
+            "MiMo BMS seal binding needs one family and stream per rank");
+        let geometry = SealGeometry { kv_cache: self.rank.layout.label(), page: self.rank.page,
+            row_bytes: self.rank.channels * 2, slot_bytes: self.staging.slot_bytes()? };
+        let mut sealers = Vec::with_capacity(self.storage.len());
+        for ((storage, family), &stream) in self.storage.iter().zip(families).zip(streams) {
+            let device = Device { library: programs.library(), id: storage.staging.buffer.device_id };
+            let program = bind_seal(programs, &seal_name(family, self.rank.layout.program_suffix()), geometry)?;
+            let layers = storage.pools.iter().enumerate().map(|(layer, &pool)| {
+                let offset = self.staging.offset(0, layer).context("MiMo BMS layer past its staging")?;
+                // Row pages carry one header record per block: one plane at channel 0.
+                Ok(vec![SealPlane { program: 0, rows: storage.rows.buffer.ptr,
+                    staging: storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), pool }])
+            }).collect::<Result<Vec<_>>>()?;
+            sealers.push(ProgramSealer::new(vec![RankSealer::new(device, stream, vec![program], storage.list.buffer, layers)?]));
+        }
+        self.sealers = sealers;
+        Ok(())
+    }
+
+    /// Rank `rank`'s seal launches.
+    pub fn sealer(&self, rank: usize) -> Result<&dyn BmsPageSealer> {
+        self.sealers.get(rank).map(|sealer| sealer as &dyn BmsPageSealer).context("MiMo BMS seals are not bound")
+    }
+
+    /// Seal `seals` (one commit's completed pages) on every rank; no launch when empty.
+    pub fn seal_commits(&self, seals: &[BmsSeal]) -> Result<()> {
+        if seals.is_empty() { return Ok(()); }
+        for rank in 0..self.storage.len() { seal_commits(self.sealer(rank)?, seals)?; }
+        Ok(())
+    }
+
+    /// Rank `rank`'s staging slot `slot` (every BMS layer), the bytes a positional mark copies.
+    pub fn staging_slot(&self, rank: usize, slot: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        let storage = self.storage.get(rank).context("MiMo BMS rank without storage")?;
+        let offset = self.staging.offset(slot, 0).context("MiMo BMS slot past its staging")?;
+        crate::shared::prefix::view(storage.staging.buffer, offset, self.staging.slot_bytes()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
+    use crate::shared::draft::length::DraftLength;
+
+    fn placement(len: usize, pages: usize) -> MimoPlacement {
+        MimoPlacement { pages: (0..pages as u32).map(|page| 100 + page).collect(), ring: 3, len }
+    }
+
+    /// The seal launches of one prefill call of `span` rows at `start`, `layers` BMS layers,
+    /// through the engine's unit plan and per-launch sealers.
+    fn prefill(start: usize, span: usize, unit_rows: usize, waves: usize, layers: usize)
+        -> (Vec<Range<usize>>, Vec<(SealSite, Vec<BmsSeal>)>) {
+        let sealer = RecordingSealer::default();
+        let at = placement(start, (start + span).div_ceil(64));
+        let units = call_units(start, span, unit_rows, waves, 48).unwrap();
+        for unit in &units {
+            let rows = start + unit.rows.start..start + unit.rows.end;
+            let seals = launch_seals(&at, rows.clone(), start + span).unwrap();
+            assert_eq!(prefill_staging_slots(3, &rows, start + span).len(), rows.len());
+            for layer in 0..layers {
+                seals.before_attention(&sealer, layer).unwrap();
+                seals.after_attention(&sealer, layer).unwrap();
+            }
+        }
+        (units.iter().map(|unit| unit.rows.clone()).collect(), sealer.launches.into_inner())
+    }
+
+    fn from_launch(pages: Range<u32>, unit_start: u32) -> Vec<BmsSeal> {
+        pages.map(|page| BmsSeal { slot: 3, unit: 100 + page, row: 0, start: (64 * page - unit_start) as i32 }).collect()
+    }
+
+    fn from_staging(pages: Range<u32>) -> Vec<BmsSeal> {
+        pages.map(|page| BmsSeal { slot: 3, unit: 100 + page, row: 0, start: FROM_STAGING }).collect()
+    }
+
+    #[test]
+    fn prefill_seals_each_bms_layer_around_its_attention() {
+        use SealSite::{PrefillAfter as After, PrefillBefore as Before};
+        // 64: page 0 after attention, from staging, in every layer.
+        assert_eq!(prefill(0, 64, 4096, 1, 2).1, [(After { layer: 0 }, from_staging(0..1)), (After { layer: 1 }, from_staging(0..1))]);
+        // 65: page 0 before attention from the launch's own rows; page 1 stays open.
+        assert_eq!(prefill(0, 65, 4096, 1, 2).1, [(Before { layer: 0 }, from_launch(0..1, 0)), (Before { layer: 1 }, from_launch(0..1, 0))]);
+        // 128: page 0 before, page 1 after.
+        assert_eq!(prefill(0, 128, 4096, 1, 1).1, [(Before { layer: 0 }, from_launch(0..1, 0)), (After { layer: 0 }, from_staging(1..2))]);
+        // 8192 in two 4096-row units: every page once; the last after attention.
+        let (units, launches) = prefill(0, 8192, 4096, 2, 1);
+        assert_eq!(units, [0..4096, 4096..8192]);
+        assert_eq!(launches, [(Before { layer: 0 }, from_launch(0..64, 0)), (Before { layer: 0 }, from_launch(64..127, 4096)),
+            (After { layer: 0 }, from_staging(127..128))]);
+        // Short prompts seal nothing.
+        assert!(prefill(0, 40, 4096, 1, 4).1.is_empty());
+    }
+
+    #[test]
+    fn mid_page_resumes_end_their_first_unit_at_the_page_end() {
+        use SealSite::{PrefillAfter as After, PrefillBefore as Before};
+        // An exact restore at 100 continues with 300 rows: 100..128 finishes page 1 from staging;
+        // the call ends mid-page 6, which stays open.
+        let (units, launches) = prefill(100, 300, 4096, 2, 1);
+        assert_eq!(units, [0..28, 28..300]);
+        assert_eq!(launches, [(Before { layer: 0 }, from_staging(1..2)), (Before { layer: 0 }, from_launch(2..6, 128))]);
+        // Ending on a page boundary seals the final page after attention, from staging.
+        let (units, launches) = prefill(100, 348, 4096, 2, 1);
+        assert_eq!(units, [0..28, 28..348]);
+        assert_eq!(launches, [(Before { layer: 0 }, from_staging(1..2)), (Before { layer: 0 }, from_launch(2..6, 128)),
+            (After { layer: 0 }, from_staging(6..7))]);
+        // The shared plan stays when it already obeys the rule (a page-aligned call).
+        assert_eq!(call_units(128, 300, 4096, 2, 48).unwrap(), sequence_units(300, 4096, 2, 48).unwrap());
+        // Mid-page staging rows: the resumed page's rows, then only the call's last page.
+        assert_eq!(prefill_staging_slots(3, &(100..128), 400), vec![3; 28]);
+        let staged = prefill_staging_slots(3, &(128..400), 400);
+        assert_eq!((staged[..256].iter().all(|&s| s == -1), staged[256..].iter().all(|&s| s == 3)), (true, true));
+        // A resume shorter than its page is one unit, sealing nothing.
+        assert_eq!(prefill(100, 20, 4096, 1, 1), (vec![0..20], vec![]));
+    }
+
+    #[test]
+    fn verify_clamp_and_commit_seals_follow_the_host_commit() {
+        // The clamp after the policy cut: no verify window crosses a page end.
+        for (position, drafts) in [(0, 63), (1, 62), (47, 16), (62, 1), (63, 0), (64, 63), (127, 0)] {
+            assert_eq!(DraftLength::page_clamp(true, position), drafts);
+            assert_eq!(DraftLength::page_clamp(false, position), usize::MAX);
+        }
+        let sealer = RecordingSealer::default();
+        // A round verifying 60..64 that keeps 3 rows completes nothing; the next, keeping row 63, page 0.
+        let mut request = placement(63, 3);
+        let other = placement(130, 3);
+        let seals = commit_list([(&request, 60), (&other, 129)]).unwrap();
+        assert!(seals.is_empty());
+        seal_commits(&sealer, &seals).unwrap();
+        request.len = 64;
+        let mut other_done = other.clone();
+        other_done.len = 192;
+        let seals = commit_list([(&request, 63), (&other_done, 130)]).unwrap();
+        seal_commits(&sealer, &seals).unwrap();
+        assert_eq!(sealer.launches.into_inner(), [(SealSite::Commit, vec![BmsSeal { slot: 3, unit: 100, row: 0, start: FROM_STAGING },
+            BmsSeal { slot: 3, unit: 102, row: 0, start: FROM_STAGING }])]);
+        // A rewind below a page end seals nothing.
+        assert!(commit_list([(&placement(70, 3), 75)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn packed_members_must_each_be_a_legal_bms_unit() {
+        assert!(packable(&[(0, 64), (128, 300), (100, 20), (100, 28)]));
+        assert!(!packable(&[(0, 64), (100, 100)]), "a mid-page member past its page end needs two launches");
+    }
+
+    #[test]
+    fn every_bms_value_refuses_until_the_manifest_exports_its_programs() {
+        use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
+        let formats = |full| MimoKvFormats { full, sliding: MimoKvLayout::I8.into() };
+        for (layout, suffix) in [(GqaBmsKvLayout::I4m, "_kv_i4m"), (GqaBmsKvLayout::I8I4m, "_kv_i8_i4m"),
+            (GqaBmsKvLayout::I8I4mr, "_kv_i8_i4mr")] {
+            let kv = formats(MimoServingKvLayout::Bms(layout));
+            let names = program_names(&["mimop", "mimop2"], "mimop2", layout);
+            assert_eq!(names, [format!("mimop_full_qkv_post{suffix}"), format!("mimop_full_attention{suffix}_decode_m64"),
+                format!("mimop_full_attention{suffix}_prefill_m4096"), format!("mimop2_full_qkv_post{suffix}"),
+                format!("mimop2_full_attention{suffix}_decode_m64"), format!("mimop2_full_attention{suffix}_prefill_m4096"),
+                format!("mimop2_bms_seal{suffix}")]);
+            // Today's manifests export none of them: fail closed naming every one.
+            let refused = require_kernels(kv, &["mimop", "mimop2"], "mimop2", |name| !name.contains("_kv_i")).unwrap_err();
+            assert_eq!((refused.family, refused.choice), ("mimo_v2", layout.label()));
+            assert_eq!(refused.missing, names.join(", "));
+            assert!(refused.to_string().contains("PROGRAMS.json"));
+            // One missing program (the seal) still refuses; all present pass the gate.
+            let partial = require_kernels(kv, &["mimof"], "mimof", |name| !name.contains("bms_seal")).unwrap_err();
+            assert_eq!(partial.missing, format!("mimof_bms_seal{suffix}"));
+            assert_eq!(require_kernels(kv, &["mimof"], "mimof", |_| true), Ok(()));
+            // A MiMo staged-program inventory keeps them for this record only.
+            for name in &names { assert!(kv.program_enabled(name), "{name}"); }
+            assert!(names.iter().all(|name| !MimoKvFormats::default().program_enabled(name)));
+        }
+        // Other records never ask for BMS programs.
+        assert_eq!(require_kernels(MimoKvFormats::default(), &["mimof"], "mimof", |_| false), Ok(()));
+        assert_eq!(require_kernels(formats(MimoServingKvLayout::Integer(cuteafd_core::GqaRowIntKvLayout::I4)),
+            &["mimof"], "mimof", |_| false), Ok(()));
+    }
+}
