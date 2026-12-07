@@ -577,7 +577,7 @@ mod tests {
     /// The wrapper may run exact-row eager or graph-captured work; neither may
     /// touch the transport ledger inside the passed closure.
     fn captured(body: &str) -> Vec<&str> {
-        ["graphs.run(", "run_target_section("].into_iter()
+        ["graphs.run(", "run_target_section(", "run_section_then("].into_iter()
             .flat_map(|kind| body.match_indices(kind)).map(|(at, needle)| {
             let mut depth = 0usize;
             let open = at + needle.len() - 1;
@@ -605,16 +605,16 @@ mod tests {
             // and its captured post reads the plane; then the routed FFN.
             "if let Some(owner) = cfg.mla_owner(layer, 2) {", "let slot = receive::ATTENTION_SLOTS[1];",
             "self.exchange.push(owner, slot,", "self.exchange.wait(other, slot)?", "self.exchange.recv(other, slot)?",
-            "Section::HcaPostAndRoute", "attn.post_pre(layer, true, section_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
-            "self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[0],", "self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1],",
+            "Section::HcaPostAndRoute", "attn.post_pre(layer, true, rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
+            "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0],", "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1],",
             // HCA: VHA meet, captured finish, output meet, then the FFN.
-            "} else {", "self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[0],", "Section::HcaFinish",
-            "self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[1],",
+            "} else {", "self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0],", "Section::HcaFinish",
+            "self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1],",
             "self.enter(if dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?",
             "Section::HcaPostAndRoute", "let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };",
-            "self.meet.sum_live(&self.exchange, shared,", "self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1],"]);
+            "self.meet.sum(&self.exchange, shared,", "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1],"]);
         assert_eq!(graphed.matches("self.enter(").count(), 4);
-        assert_eq!(graphed.matches("self.meet.sum_live(").count(), 6);
+        assert_eq!(graphed.matches("self.meet.sum(").count(), 6);
         assert_eq!(graphed.matches("self.exchange.push(").count() + graphed.matches("self.exchange.wait(").count(), 2);
         for absent in ["fence_section", "enter_external", "self.ledger", "PairTransportAdmission::"] {
             assert!(!graphed.contains(absent), "{absent}");

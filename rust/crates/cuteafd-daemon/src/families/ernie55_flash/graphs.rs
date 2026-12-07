@@ -576,6 +576,31 @@ impl<'a> TargetGraphs<'a> {
         unsafe { self.run(Key::new(layer, members, section, prev_ffn), work) }
     }
 
+    /// One target section and the work that ends it: the resident expert
+    /// dispatch and local landing, or the TP1 head. Without live buckets
+    /// (unset, `auto`, `off`) this is the padded ladder's single bucket graph
+    /// with both parts captured at bucket rows, exactly as before live rows.
+    /// With live buckets `live_section` runs the frontend (live twins in a
+    /// bucket graph) and `tail` runs eagerly after it at the actual rows.
+    ///
+    /// # Safety
+    /// As [`Self::run`], for the section and its tail.
+    pub(super) unsafe fn run_then(
+        &self,
+        key: Key,
+        actual_rows: usize,
+        live_section: impl FnOnce(&mut dyn FnMut(usize) -> Result<()>) -> Result<()>,
+        mut section: impl FnMut(usize) -> Result<()>,
+        mut tail: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if !self.live_active() {
+            return unsafe { self.run(key, || { section(key.rows)?; tail(key.rows) }) };
+        }
+        ensure!((1..=key.rows).contains(&actual_rows), "ERNIE live section rows");
+        live_section(&mut section)?;
+        tail(actual_rows)
+    }
+
     pub fn drain(&self) -> Result<()> {
         self.stream.drain()?;
         self.bank.borrow_mut().cache_clear_drained();
@@ -815,6 +840,72 @@ mod tests {
         ];
         assert!(variants.into_iter().all(|other| other != k));
         assert_eq!(HashSet::<Key>::from_iter(variants.into_iter().chain([k])).len(), 5);
+    }
+
+    /// The CPU fake DSO's event trace of one key over its first-touch,
+    /// capture and post-capture steps. `C` is a section operation, `J` a
+    /// tail operation, `G` the end of a capture. `dev` is the pre-live form:
+    /// one `run` whose closure enqueues the section and then its tail.
+    #[test]
+    fn run_then_keeps_dev_capture_unless_live_and_runs_live_tails_at_actual_rows() -> Result<()> {
+        use crate::shared::memory::{Tag, device::Allocation};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let plane = Allocation::new(device, 64, Tag::workspace("test/ernie-run-then"))?;
+        let other = Allocation::new(device, 64, Tag::workspace("test/ernie-run-then"))?;
+        let key = Key::new(3, 8, Section::MlaPostLocal, false);
+        let actual = 5;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Form { Dev, Off, Live }
+        let trace = |form: Form| -> Result<(Vec<String>, Vec<(char, usize)>)> {
+            let graphs = TargetGraphs::new(stream.clone(), 0, 43, 64, 1, TARGET_BASE_BUCKETS.to_vec())?;
+            if form == Form::Live {
+                graphs.configure_live_buckets(vec![1, 4, 8, 16, 32, 48, 64])?;
+            }
+            graphs.attach_for_test(-5502, 64 << 20)?;
+            graphs.cycle(Cycle::Decode);
+            let rows = RefCell::new(Vec::new());
+            let section = |n: usize| -> Result<()> {
+                rows.borrow_mut().push(('C', n));
+                // SAFETY: fake-DSO host allocations outlive the drained stream.
+                unsafe { library.copy_d2d_async(plane.buffer, other.buffer, 16, stream.raw) }
+            };
+            let tail = |n: usize| -> Result<()> {
+                rows.borrow_mut().push(('J', n));
+                let mut host = [0u8; 16];
+                // SAFETY: as above; the fixture copies immediately.
+                unsafe { library.copy_d2h_async(&mut host, plane.buffer, stream.raw) }
+            };
+            let mut steps = Vec::new();
+            for _ in 0..3 {
+                let before = fixture.events()?.len();
+                // SAFETY: rank-local ordered fixture section with retained operands.
+                unsafe {
+                    match form {
+                        Form::Dev => graphs.run(key, || { section(key.rows)?; tail(key.rows) })?,
+                        _ => graphs.run_then(key, actual, |live| graphs.run(key, || live(key.rows)),
+                            section, tail)?,
+                    }
+                }
+                steps.push(fixture.events()?[before..].chars().filter(|c| "CJG".contains(*c)).collect());
+            }
+            graphs.drain()?;
+            Ok((steps, rows.into_inner()))
+        };
+        let (dev, dev_rows) = trace(Form::Dev)?;
+        assert!(dev[1].contains('G') && dev[1].find('J') < dev[1].find('G'), "dev captures the tail: {dev:?}");
+        // Unset, auto and off: the same launches, captures and rows as dev.
+        assert_eq!(trace(Form::Off)?, (dev.clone(), dev_rows.clone()));
+        assert!(dev_rows.iter().all(|&(_, n)| n == key.rows));
+        // Live: the tail never enters a capture and covers only actual rows.
+        let (live, live_rows) = trace(Form::Live)?;
+        assert!(live[1].contains('G') && !live[1][..live[1].find('G').unwrap()].contains('J'), "{live:?}");
+        assert!(live.iter().all(|step| step.ends_with('J') && step.matches('J').count() == 1), "{live:?}");
+        assert!(live_rows.iter().all(|&(op, n)| n == if op == 'J' { actual } else { key.rows }));
+        Ok(())
     }
 
     #[test]
