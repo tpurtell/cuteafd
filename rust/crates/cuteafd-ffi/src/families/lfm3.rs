@@ -1,6 +1,6 @@
 //! Fused SM120 LFM3 native program ABI contracts, shared by offline admission and runtime binding.
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+use cuteafd_core::{BmsPageLayout, GqaRowServingLayout, PhysicalKvLayout, KV_BMS_PAGE_VERSION};
 use serde_json::Value;
 
 pub const WIDTH: usize = 2048;
@@ -13,6 +13,46 @@ pub const MAX_SPLITS: usize = 32;
 pub const PAGE_ROWS: usize = 64;
 pub const SLIDING_WINDOW: usize = 256;
 pub const NORM_EPS: f64 = 1e-5;
+
+/// Geometry shared by the native full-GQA writer/reader and future cache owners.
+/// Only the two unrotated formats exported by the LFM3 native adapter qualify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsFullLayout {
+    pub page: BmsPageLayout,
+    pub channels: usize,
+}
+
+impl BmsFullLayout {
+    pub fn new(layout: GqaRowServingLayout, world: usize) -> Result<Self> {
+        ensure!(matches!(world, 1 | 2), "LFM3 BMS requires TP1 or TP2");
+        let bms = layout.bms_layout().context("LFM3 requires a BMS format")?;
+        ensure!(!bms.rotated(), "rotated BMS is not supported by LFM3");
+        let kv_heads = FULL_KV_HEADS / world;
+        Ok(Self {
+            page: BmsPageLayout::gqa_rows(bms, kv_heads, HEAD_DIM, HEAD_DIM, PAGE_ROWS),
+            channels: bms.channels(kv_heads, HEAD_DIM, HEAD_DIM),
+        })
+    }
+
+    fn validate_geometry(self, name: &str, geometry: &Value, writer: bool) -> Result<()> {
+        ensure!(
+            geometry["bms_version"] == KV_BMS_PAGE_VERSION
+                && geometry["header_bytes"] == self.page.header
+                && geometry["page_stride_bytes"] == self.page.stride(),
+            "{name}: LFM3 BMS page geometry or version mismatch"
+        );
+        if writer {
+            ensure!(
+                geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
+                    && geometry["page_rows"] == PAGE_ROWS
+                    && geometry["staging_channels"] == self.channels
+                    && geometry["staging_row_bytes"] == self.channels * 2,
+                "{name}: LFM3 BMS writer staging geometry mismatch"
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Packed Q | K | V | G projection output width on a rank of `world` (1 or 2).
 pub const fn qkvg_width(world: usize) -> usize {
@@ -116,7 +156,10 @@ fn ensure_norm_geometry(name: &str, entry: &Value) -> Result<()> {
 
 fn parse_layout(tag: &str, sliding: bool) -> Option<GqaRowServingLayout> {
     let layout = *GqaRowServingLayout::ALL
-        .into_iter()
+        .iter()
+        .chain(GqaRowServingLayout::BMS.iter().filter(|layout| {
+            matches!(layout, GqaRowServingLayout::I4m | GqaRowServingLayout::I8I4m)
+        }))
         .find(|layout| layout.program_tag() == tag)?;
     if sliding && !matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8) {
         return None;
@@ -147,12 +190,13 @@ fn validate_qkvg_post(
     let (cache_dtype, cache_width, record_bytes) = cache_operand(layout, kv_heads);
     let in_shape = format!("[rows,{in_width}]");
     let query_shape = format!("[rows,{heads},{HEAD_DIM}]");
-    let cache_shape = format!("[slots,{cache_width}]");
+    let bms = layout.bms_layout().map(|_| BmsFullLayout::new(layout, world)).transpose()?;
+    let cache_shape = match bms {
+        Some(bms) => format!("[pages,{}]", bms.page.stride()),
+        None => format!("[slots,{cache_width}]"),
+    };
     let gate_shape = format!("[rows,{heads}]");
-    validate_abi(
-        name,
-        entry,
-        &[
+    let mut pointers: Vec<(&str, &str, &str, &str)> = vec![
             ("qkvg", "bfloat16", &in_shape, "in"),
             ("q_weight", "bfloat16", "[128]", "in"),
             ("k_weight", "bfloat16", "[128]", "in"),
@@ -163,10 +207,28 @@ fn validate_qkvg_post(
             ("query", "bfloat16", &query_shape, "out"),
             ("cache", cache_dtype, &cache_shape, "inout"),
             ("gate", "bfloat16", &gate_shape, "out"),
-        ],
-        &[("rows", "int32")],
-    )?;
+        ];
+    let mut scalars = vec![("rows", "int32")];
+    let staging_shape;
+    let launch_shape;
     let g = &entry["geometry"];
+    if let Some(bms) = bms {
+        ensure!(!sliding, "{name}: BMS is full-GQA only");
+        staging_shape = format!("[staging_slots,{PAGE_ROWS},{}]", bms.channels);
+        launch_shape = format!("[rows,{}]", bms.channels);
+        pointers.extend([
+            ("staging", "bfloat16", staging_shape.as_str(), "inout"),
+            ("staging_slots", "int32", "[rows]", "in"),
+            ("launch_rows", "bfloat16", launch_shape.as_str(), "out"),
+        ]);
+        scalars.extend([
+            ("staging_slot_stride", "int64"),
+            ("launch_rows_stride", "int64"),
+        ]);
+        bms.validate_geometry(name, g, true)?;
+        ensure!(g["kv_cache"] == layout.label(), "{name}: BMS writer cache format mismatch");
+    }
+    validate_abi(name, entry, &pointers, &scalars)?;
     ensure!(
         g["heads"] == heads
             && g["kv_heads"] == kv_heads
@@ -194,7 +256,11 @@ fn validate_full_gated(
     let kv_heads = FULL_KV_HEADS / world;
     let (cache_dtype, cache_width, record_bytes) = cache_operand(layout, kv_heads);
     let q_shape = format!("[rows,{heads},{HEAD_DIM}]");
-    let cache_shape = format!("[page_slots,{cache_width}]");
+    let bms = layout.bms_layout().map(|_| BmsFullLayout::new(layout, world)).transpose()?;
+    let cache_shape = match bms {
+        Some(bms) => format!("[pages,{}]", bms.page.stride()),
+        None => format!("[page_slots,{cache_width}]"),
+    };
     let gate_shape = format!("[rows,{heads}]");
     validate_abi(
         name,
@@ -211,6 +277,9 @@ fn validate_full_gated(
         &[("rows", "int32"), ("table_stride", "int32"), ("splits", "int32")],
     )?;
     let g = &entry["geometry"];
+    if let Some(bms) = bms {
+        bms.validate_geometry(name, g, false)?;
+    }
     let split_row_capacity = usize::try_from(
         g["split_row_capacity"]
             .as_u64()
@@ -804,6 +873,79 @@ mod tests {
             }
         }
         entries
+    }
+
+    #[test]
+    fn native_bms_full_page_abi_rejects_headerless_and_rotated_contracts() -> Result<()> {
+        // Explicit Wave-B adapter dimensions from dd15198a, not inferred from
+        // the validator. Reuse only the unchanged K1 fields of the old fixture.
+        let entries = fused_entries(64);
+        for (world, layout, record, header, stride, channels) in [
+            (1, GqaRowServingLayout::I4m, 560, 544, 38016, 1024),
+            (1, GqaRowServingLayout::I8I4m, 816, 272, 53312, 512),
+            (2, GqaRowServingLayout::I4m, 288, 288, 19584, 512),
+            (2, GqaRowServingLayout::I8I4m, 416, 144, 27200, 256),
+        ] {
+            let bms = BmsFullLayout::new(layout, world)?;
+            assert_eq!((bms.page.record, bms.page.header, bms.page.stride(), bms.channels),
+                       (record, header, stride, channels));
+            let k1 = if layout == GqaRowServingLayout::I4m { "i4" } else { "i8_i4" };
+            for op in ["qkvg_post_full", "full_gated"] {
+                let writer = op == "qkvg_post_full";
+                let name = format!("lfm3_tp{world}_{op}_{}", layout.program_tag());
+                let old_name = format!("lfm3_tp{world}_{op}_{k1}");
+                let mut entry = entries.iter().find(|e| e["name"] == old_name).unwrap().clone();
+                // Renaming a K1 program cannot substitute for a BMS export.
+                entry["name"] = json!(name);
+                entry["geometry"]["kv_format"] = json!(layout.label());
+                assert!(validate_record_entry(&name, &entry).is_err());
+                entry["pointers"][if writer { 8 } else { 1 }]["shape"] = json!(format!("[pages,{stride}]"));
+                entry["geometry"]["bms_version"] = json!(1);
+                entry["geometry"]["header_bytes"] = json!(header);
+                entry["geometry"]["page_stride_bytes"] = json!(stride);
+                if writer {
+                    let p = entry["pointers"].as_array_mut().unwrap();
+                    p.extend([
+                        ptr("staging", "bfloat16", &format!("[staging_slots,64,{channels}]"), "inout"),
+                        ptr("staging_slots", "int32", "[rows]", "in"),
+                        ptr("launch_rows", "bfloat16", &format!("[rows,{channels}]"), "out"),
+                    ]);
+                    entry["scalars"].as_array_mut().unwrap().extend([
+                        scalar("staging_slot_stride", "int64"),
+                        scalar("launch_rows_stride", "int64"),
+                    ]);
+                    entry["geometry"]["page_rows"] = json!(64);
+                    entry["geometry"]["kv_cache"] = json!(layout.label());
+                    entry["geometry"]["kv_bms_page_version"] = json!(1);
+                    entry["geometry"]["staging_channels"] = json!(channels);
+                    entry["geometry"]["staging_row_bytes"] = json!(2 * channels);
+                }
+                validate_record_entry(&name, &entry)?;
+                for field in ["header_bytes", "page_stride_bytes", "bms_version"] {
+                    let mut bad = entry.clone();
+                    bad["geometry"][field] = json!(0);
+                    assert!(validate_record_entry(&name, &bad).is_err(), "{name} {field}");
+                }
+                if writer {
+                    let mut bad = entry.clone();
+                    bad["scalars"][2]["type"] = json!("int32");
+                    assert!(validate_record_entry(&name, &bad).is_err());
+                    bad = entry.clone();
+                    bad["pointers"].as_array_mut().unwrap().pop();
+                    assert!(validate_record_entry(&name, &bad).is_err());
+                    bad = entry.clone();
+                    bad["geometry"]["staging_channels"] = json!(channels + 8);
+                    assert!(validate_record_entry(&name, &bad).is_err());
+                }
+                let rotated = format!("{name}r");
+                entry["name"] = json!(rotated);
+                assert!(validate_record_entry(&rotated, &entry).is_err());
+            }
+        }
+        assert!(BmsFullLayout::new(GqaRowServingLayout::I4m, 0).is_err());
+        assert!(BmsFullLayout::new(GqaRowServingLayout::I4mr, 1).is_err());
+        assert!(parse_layout("i4m", true).is_none());
+        Ok(())
     }
 
     #[test]

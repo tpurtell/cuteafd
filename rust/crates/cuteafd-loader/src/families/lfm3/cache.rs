@@ -3,7 +3,9 @@ use super::{Config, Layer};
 use crate::serving_capacity::{
     CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry,
 };
-use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{BmsStaging, GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
+use cuteafd_ffi::lfm3::BmsFullLayout;
 
 pub const PAGE_ROWS: u64 = 64;
 
@@ -51,7 +53,52 @@ impl KvFormats {
     }
 }
 
+/// Offline CPU plan for the eventual native BMS owner. This does not change
+/// public admission; `cache_geometry` still refuses BMS until the runtime
+/// allocates and retires these same extents and preserves exact marks.
+#[derive(Debug, Clone, Copy)]
+pub struct BmsFullPlan {
+    pub layout: BmsFullLayout,
+    /// Per rank: sum of all full layers' page strides.
+    pub page_bytes: usize,
+    /// Slot-major BF16 open pages, full layers only.
+    pub staging: BmsStaging,
+}
+
+impl BmsFullPlan {
+    /// BF16 elements between corresponding layers of successive slots, as
+    /// required by the native writer's int64 staging_slot_stride scalar.
+    pub fn staging_slot_stride(self) -> Result<i64> {
+        Ok(i64::try_from(self.staging.slot_bytes()? / 2)?)
+    }
+
+    /// Offset and total bytes of a positional mark including all open pages.
+    pub fn mark_extent(self, base_bytes: usize) -> Result<(usize, usize)> {
+        self.staging.mark_segment().extend(base_bytes).context("LFM3 BMS mark overflow")
+    }
+}
+
 impl Config {
+    pub fn bms_full_plan(
+        &self,
+        layout: GqaRowServingLayout,
+        ranks: usize,
+        slots: usize,
+        decode_rows: usize,
+    ) -> Result<BmsFullPlan> {
+        ensure!(
+            self.num_key_value_heads == cuteafd_ffi::lfm3::FULL_KV_HEADS
+                && self.head_dim == cuteafd_ffi::lfm3::HEAD_DIM,
+            "unsupported LFM3 BMS head geometry"
+        );
+        let layout = BmsFullLayout::new(layout, ranks)?;
+        let layers = self.layer_types.iter().filter(|&&layer| layer == Layer::FullAttention).count();
+        ensure!(layers > 0 && slots > 0 && decode_rows > 0, "empty LFM3 BMS plan");
+        let page_bytes = layout.page.stride().checked_mul(layers).context("LFM3 BMS page bytes overflow")?;
+        let staging = BmsStaging::new(slots, layers, layout.channels, decode_rows)?;
+        Ok(BmsFullPlan { layout, page_bytes, staging })
+    }
+
     /// Whole GQA heads and whole convolution channels per RTX rank. Each live
     /// slot needs an append ring; the retained mark stores only its visible
     /// rows. The convolution state contains B*x, before applying the 7 taps.

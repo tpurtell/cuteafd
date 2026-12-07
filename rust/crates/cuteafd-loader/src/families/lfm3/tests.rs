@@ -40,6 +40,37 @@ fn bms_full_pages_remain_fail_closed_before_family_rollout() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn bms_full_plan_accounts_only_full_layers_and_exact_mark_extent() -> Result<()> {
+    let cfg = Config::parse(&synthetic_checkpoint())?;
+    for (world, layout, page_bytes, slot_bytes) in [
+        (1, GqaRowServingLayout::I4m, 228096, 786432),
+        (1, GqaRowServingLayout::I8I4m, 319872, 393216),
+        (2, GqaRowServingLayout::I4m, 117504, 393216),
+        (2, GqaRowServingLayout::I8I4m, 163200, 196608),
+    ] {
+        let plan = cfg.bms_full_plan(layout, world, 3, 64)?;
+        assert_eq!(plan.page_bytes, page_bytes);
+        assert_eq!(plan.staging.layers, 6);
+        assert_eq!(plan.staging.slot_bytes()?, slot_bytes);
+        assert_eq!(plan.staging_slot_stride()?, (slot_bytes / 2) as i64);
+        let owner = plan.staging.owner()?;
+        assert_eq!(owner.name, cuteafd_core::KV_BMS_STAGING_OWNER);
+        assert_eq!(owner.bytes, (3 * slot_bytes) as u64);
+        assert_eq!(plan.mark_extent(17)?, (32, 32 + slot_bytes));
+        assert_eq!(plan.staging.offset(2, 5), Some(2 * slot_bytes + 5 * slot_bytes / 6));
+        assert_eq!(plan.staging.offset(2, 6), None);
+        let stale = plan.staging.mark_segment().stale(64 + 1).collect::<Vec<_>>();
+        assert_eq!(stale.len(), 6);
+        assert_eq!(stale[0], 2 * plan.layout.channels..slot_bytes / 6);
+        assert!(cfg.bms_full_plan(layout, world, 3, 65).is_err());
+    }
+    assert!(cfg.bms_full_plan(GqaRowServingLayout::I4mr, 1, 1, 1).is_err());
+    assert!(cfg.bms_full_plan(GqaRowServingLayout::I4m, 3, 1, 1).is_err());
+    assert!(cfg.bms_full_plan(GqaRowServingLayout::I4m, 1, 0, 1).is_err());
+    Ok(())
+}
+
 fn synthetic_checkpoint() -> Checkpoint {
     use crate::catalog::SafetensorsTensorMetadata;
     use crate::plan::checkpoint::CheckpointTensor;
