@@ -528,15 +528,18 @@ impl MiniMaxInputs {
 
     pub fn heads(&self) -> bool { self.gpus == 2 && self.attention == AttentionPlacement::Heads }
 
-    /// A BMS layout plans only with its seal program in the manifest, like its writers and
+    /// A BMS layout plans only with both seal programs in the manifest, like its writers and
     /// readers (`MsaPrograms`, `ForwardPrograms`).
     fn require_seal_export(&self, bms: MsaBms, context: u32) -> Result<(), Refusal> {
-        let export = cuteafd_ffi::minimax_m3::bms_seal_export(self.heads(), bms.layout);
-        let exported = self.manifest["programs"].as_array()
-            .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == export.as_str()));
-        if exported { return Ok(()); }
-        Err(Refusal::MissingExport { export, geometry: "MiniMax BMS page seal".into(), context: u64::from(context),
-            detail: "absent from PROGRAMS.json".into() })
+        for export in cuteafd_ffi::minimax_m3::bms_seal_exports(self.heads(), bms.layout) {
+            let exported = self.manifest["programs"].as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == export.as_str()));
+            if !exported {
+                return Err(Refusal::MissingExport { export, geometry: "MiniMax BMS page seal".into(),
+                    context: u64::from(context), detail: "absent from PROGRAMS.json".into() });
+            }
+        }
+        Ok(())
     }
 
     pub fn split(&self) -> bool { self.gpus == 2 && self.attention == AttentionPlacement::Layers }
