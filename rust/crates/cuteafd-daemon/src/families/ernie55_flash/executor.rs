@@ -420,7 +420,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                 }
                 self.prepare_head_rows(residual, rows)
             }, |rows| {
-                // Live: like TP2's eager head_pair, only the contiguous live features.
+                // `Section::Tail` has no live twin: in every bucket mode the
+                // head is captured with the rest of the Tail graph at bucket
+                // rows, exactly as off (`run_then`'s exact branch).
                 self.forward.head_project(&self.head, rows, b("features")?, b("logits")?, stream)?;
                 self.forward.head_finish(rows, b("logits")?, b("transformed")?, stream)
             })
