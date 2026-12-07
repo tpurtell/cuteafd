@@ -1445,6 +1445,10 @@ parse_layout!(MimoKvLayout, GqaKvFormat);
 pub enum MimoServingKvLayout {
     Legacy(MimoKvLayout),
     Integer(super::GqaRowIntKvLayout),
+    /// Design B BMS pages of K1 rows (RFC #402): `i4m`, `i8:i4m` and `i8:i4mr`, each page's
+    /// block-mean headers after its records ([`BmsPageLayout::gqa_rows`] over the unequal key
+    /// and value dims). Full attention only; `i4mr` has no MiMo layout ([`Self::full`]).
+    Bms(GqaBmsKvLayout),
 }
 
 impl From<MimoKvLayout> for MimoServingKvLayout {
@@ -1460,21 +1464,43 @@ impl MimoServingKvLayout {
         match (format.k, format.v) {
             (I8, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I8I4)),
             (I4, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I4)),
-            (I8, I4m | I4mr) | (I4m, I4m) | (I4mr, I4mr) => Err(KvFormatError::NeedsBmsRollout { cache: "MiMo GQA", choice: format.to_string() }),
+            (I8, I4m) => Ok(Self::Bms(GqaBmsKvLayout::I8I4m)),
+            (I4m, I4m) => Ok(Self::Bms(GqaBmsKvLayout::I4m)),
+            (I8, I4mr) => Ok(Self::Bms(GqaBmsKvLayout::I8I4mr)),
+            // RHT-128 rotates whole 128-dim blocks: the 128-dim values of `i8:i4mr` fit, the
+            // 192-dim keys of `i4mr` do not.
+            (I4mr, I4mr) => Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice: format.to_string(),
+                supported: "i8, bf16, fp8, i8:i4, i4, i4m, i8:i4m, i8:i4mr (i4mr would rotate the 192-dim keys, \
+                    which the 128-point RHT does not divide)" }),
             (Bf16, Bf16) | (Fp8, Fp8) | (I8, I8) => MimoKvLayout::resolve(format).map(Self::Legacy),
             _ => Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice: format.to_string(),
-                supported: "i8, bf16, fp8, i8:i4, i4" }),
+                supported: "i8, bf16, fp8, i8:i4, i4, i4m, i8:i4m, i8:i4mr" }),
+        }
+    }
+
+    /// The BMS choice of a BMS page format.
+    pub const fn bms_layout(self) -> Option<GqaBmsKvLayout> {
+        match self { Self::Bms(layout) => Some(layout), Self::Legacy(_) | Self::Integer(_) => None }
+    }
+
+    /// Bytes of one page of `rows` tokens: `rows` records, plus a BMS page's block headers.
+    pub const fn page_bytes(self, heads: usize, k_dim: usize, v_dim: usize, rows: usize) -> usize {
+        match self {
+            Self::Bms(layout) => BmsPageLayout::gqa_rows(layout, heads, k_dim, v_dim, rows).stride(),
+            Self::Legacy(_) | Self::Integer(_) => rows * self.record_bytes(heads, k_dim, v_dim),
         }
     }
 
     pub const fn legacy(self) -> Option<MimoKvLayout> {
-        match self { Self::Legacy(layout) => Some(layout), Self::Integer(_) => None }
+        match self { Self::Legacy(layout) => Some(layout), Self::Integer(_) | Self::Bms(_) => None }
     }
 
+    /// One token's record; a BMS page stores the unchanged K1 rows ([`Self::page_bytes`]).
     pub const fn record_bytes(self, heads: usize, k_dim: usize, v_dim: usize) -> usize {
         match self {
             Self::Legacy(layout) => layout.record_bytes(heads, k_dim, v_dim),
             Self::Integer(layout) => layout.record_bytes(heads, k_dim, v_dim),
+            Self::Bms(layout) => layout.token_rows().record_bytes(heads, k_dim, v_dim),
         }
     }
 
@@ -1482,6 +1508,7 @@ impl MimoServingKvLayout {
         match self {
             Self::Legacy(layout) => layout.program_tag(),
             Self::Integer(layout) => layout.program_suffix(),
+            Self::Bms(layout) => layout.program_suffix(),
         }
     }
 
@@ -1489,6 +1516,7 @@ impl MimoServingKvLayout {
         match self {
             Self::Legacy(layout) => layout.label(),
             Self::Integer(layout) => layout.label(),
+            Self::Bms(layout) => layout.label(),
         }
     }
 
@@ -1498,6 +1526,7 @@ impl MimoServingKvLayout {
             Self::Legacy(MimoKvLayout::I8) => "int8",
             Self::Legacy(layout) => layout.label(),
             Self::Integer(layout) => layout.label(),
+            Self::Bms(layout) => layout.label(),
         }
     }
 
@@ -1508,8 +1537,9 @@ impl MimoServingKvLayout {
         matches!(self, Self::Legacy(MimoKvLayout::I8 | MimoKvLayout::Fp8))
     }
 
+    /// Sliding rings hold no `i4` component, and no BMS page (RFC C2).
     pub const fn allowed_in_sliding(self) -> bool {
-        !matches!(self, Self::Integer(super::GqaRowIntKvLayout::I4 | super::GqaRowIntKvLayout::I8I4))
+        !matches!(self, Self::Integer(super::GqaRowIntKvLayout::I4 | super::GqaRowIntKvLayout::I8I4) | Self::Bms(_))
     }
 }
 
@@ -1808,6 +1838,40 @@ mod tests {
     }
 
     #[test]
+    fn mimo_full_attention_serves_bms_pages_except_rotated_192_dim_keys() {
+        use MimoServingKvLayout::{Bms, Integer, Legacy};
+        let full = |value: &str| KvFormatSet { gqa: Some(value.parse().unwrap()), ..Default::default() }
+            .mimo_full(MimoKvLayout::I8.into());
+        for (value, layout) in [("i4m", GqaBmsKvLayout::I4m), ("i4m:i4m", GqaBmsKvLayout::I4m),
+            ("i8:i4m", GqaBmsKvLayout::I8I4m), ("i8:i4mr", GqaBmsKvLayout::I8I4mr)] {
+            let served = full(value).unwrap();
+            assert_eq!((served, served.bms_layout()), (Bms(layout), Some(layout)), "{value}");
+            assert_eq!((served.label(), served.manifest_label(), served.program_tag()),
+                (layout.label(), layout.label(), layout.program_suffix()));
+            assert!(!served.allowed_in_sliding() && !served.full_prefill_wide() && served.legacy().is_none());
+        }
+        // RFC #402 section 2: MiMo 4 x (K192 / V128) `i4m` rows are 704 B, pages 47,744 B (746 B/token).
+        assert_eq!(Bms(GqaBmsKvLayout::I4m).record_bytes(4, 192, 128), 704);
+        assert_eq!(Bms(GqaBmsKvLayout::I4m).page_bytes(4, 192, 128, 64), 47_744);
+        assert_eq!(Bms(GqaBmsKvLayout::I8I4mr).page_bytes(2, 192, 128, 64),
+            Bms(GqaBmsKvLayout::I8I4m).page_bytes(2, 192, 128, 64));
+        // Every other record's page is its records, as before.
+        for layout in [Legacy(MimoKvLayout::I8), Legacy(MimoKvLayout::Bf16), Integer(super::super::GqaRowIntKvLayout::I4)] {
+            assert_eq!(layout.page_bytes(4, 192, 128, 64), 64 * layout.record_bytes(4, 192, 128));
+            assert_eq!(layout.bms_layout(), None);
+        }
+        // `i4mr` would rotate the 192-dim keys: refused, typed, naming why.
+        let refused = full("i4mr").unwrap_err();
+        assert!(matches!(&refused, KvFormatError::Unsupported { cache: "MiMo GQA", choice, .. } if choice == "i4mr"));
+        assert!(refused.to_string().contains("192-dim keys"), "{refused}");
+        // Sliding rings never take a BMS page: `SWA_KV_CACHE` does not even parse one.
+        for value in ["i4m", "i4mr"] {
+            assert!(value.parse::<KvPrecision>().is_err() && parse_single_kv::<MimoKvLayout>(value).is_err(), "{value}");
+        }
+        assert!(KvFormatSet { swa: Some(KvPrecision::I4m), ..Default::default() }.mimo_swa(MimoKvLayout::I8).is_err());
+    }
+
+    #[test]
     fn mimo_records_keep_grouped_scales() {
         // MiMo V2.6 Pro sliding attention: 8 KV heads, 192 key + 128 value dims.
         assert_eq!(MimoKvLayout::Bf16.record_bytes(8, 192, 128), 5120);
@@ -2038,7 +2102,6 @@ mod tests {
             let set = gqa(value);
             assert!(refused(value.parse::<GqaRowServingLayout>().map(|_| ())), "{value}");
             assert!(refused(value.parse::<GqaPlaneServingLayout>().map(|_| ())), "{value}");
-            assert!(refused(set.mimo_full(MimoKvLayout::I8.into()).map(|_| ())), "{value}");
             for family in ["qwen4", "qwen4_moe", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
                 assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
             }

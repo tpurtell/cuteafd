@@ -253,19 +253,26 @@ pub fn program_namespace(name: &str) -> Option<&str> {
 }
 
 /// Extract the attention role and physical record tag from an exact staged MiMo kernel stem.
+/// The BMS page seal (`bms_seal{tag}`) belongs to the full-attention pages it writes.
 pub fn mimo_staged_kv_record(stem: &str) -> Option<(&str, &str)> {
     let (role, kernel) = stem.split_once('_')?;
-    let tag = if let Some(tag) = kernel.strip_prefix("qkv_post") {
-        tag
+    let (role, tag) = if let Some(tag) = kernel.strip_prefix("qkv_post") {
+        (role, tag)
+    } else if role == "bms" {
+        ("full", kernel.strip_prefix("seal").filter(|tag| MIMO_BMS_TAGS.contains(tag))?)
     } else {
         let attention = kernel.strip_prefix("attention")?;
-        attention.strip_suffix("_decode_m64").or_else(|| attention.strip_suffix("_prefill_m4096"))?
+        (role, attention.strip_suffix("_decode_m64").or_else(|| attention.strip_suffix("_prefill_m4096"))?)
     };
     match (role, tag) {
         ("full", "_kvfp8" | "_kv_i8" | "_kv_i8_i4" | "_kv_i4") | ("swa", "_kv_i8") => Some((role, tag)),
+        ("full", tag) if MIMO_BMS_TAGS.contains(&tag) => Some((role, tag)),
         _ => None,
     }
 }
+
+/// Program tags of the BMS page formats MiMo full attention serves (`i4m`, `i8:i4m`, `i8:i4mr`).
+const MIMO_BMS_TAGS: [&str; 3] = ["_kv_i4m", "_kv_i8_i4m", "_kv_i8_i4mr"];
 
 /// Only the known P3-C staged exports are excluded from legacy runtime
 /// inventories. Other new program names must still pass the family's normal
@@ -609,8 +616,17 @@ mod tests {
             assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kv_i8_i4_prefill_m4096")));
             assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kvfp8_decode_m64")));
             for dormant in ["swa_attention_kvfp8_decode_m64", "full_attention_kv_i8_decode_m640",
-                "full_qkv_post_kv_i8_i4_extra", "full_attention_kv_i4_prefill_m64", "other_qkv_post_kv_i8"] {
+                "full_qkv_post_kv_i8_i4_extra", "full_attention_kv_i4_prefill_m64", "other_qkv_post_kv_i8",
+                "swa_qkv_post_kv_i4m", "full_qkv_post_kv_i4mr", "bms_seal_kv_i4mr", "bms_seal_kv_i4", "bms_seal"] {
                 assert!(!p3c_staged_kv_program(&format!("{family}_{dormant}")));
+            }
+            // BMS writers, readers and the page seal belong to the full-attention record they serve.
+            for tag in ["_kv_i4m", "_kv_i8_i4m", "_kv_i8_i4mr"] {
+                for stem in [format!("full_qkv_post{tag}"), format!("full_attention{tag}_decode_m64"),
+                    format!("full_attention{tag}_prefill_m4096"), format!("bms_seal{tag}")] {
+                    assert!(p3c_staged_kv_program(&format!("{family}_{stem}")), "{stem}");
+                    assert_eq!(mimo_staged_kv_record(&stem), Some(("full", tag)), "{stem}");
+                }
             }
         }
         for family in ["step5", "step52"] {
