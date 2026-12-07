@@ -357,6 +357,7 @@ fn decode_appends_split_at_every_page_end() {
     assert_eq!(pieces(64, 65), [64..65]);
     assert_eq!(pieces(10, 200), [10..64, 64..128, 128..192, 192..200]);
     assert!(pieces(5, 5).is_empty());
+    assert_eq!(pieces(usize::MAX - 1, usize::MAX), [usize::MAX - 1..usize::MAX], "the last page saturates");
     for (start, end) in [(0, 1), (63, 65), (1, 8192), (127, 129)] {
         let all = pieces(start, end);
         assert_eq!(all.first().map(|p| p.start), Some(start));
