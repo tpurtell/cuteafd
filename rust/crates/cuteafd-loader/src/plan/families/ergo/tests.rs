@@ -1080,6 +1080,36 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
 }
 
 #[test]
+fn automatic_context_resolves_to_the_position_limit_and_the_planned_pool_bounds_it() {
+    use crate::placement::families::ergo::{requested_context, serving_context};
+    use crate::placement::planner::Pin;
+    const LIMIT: u64 = 1 << 20;
+    // run-family.sh launches serve-ergo with `--max-context-tokens auto`, parsed as 0.
+    for automatic in [None, Some(0)] {
+        assert_eq!(requested_context(LIMIT, automatic), Ok(LIMIT));
+        let ctx = serving_context(LIMIT, automatic);
+        assert_eq!((ctx.maximum, ctx.pin), (LIMIT, Pin::Auto));
+    }
+    assert_eq!(requested_context(LIMIT, Some(16_384)), Ok(16_384));
+    assert_eq!(requested_context(LIMIT, Some(LIMIT)), Ok(LIMIT));
+    assert!(requested_context(LIMIT, Some(LIMIT + 1)).is_err());
+
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(1, 6, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 0;
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.wip_launchable(), "{:?}", report.hints);
+    let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
+    let served = report.phase_ledger.as_ref().unwrap().served_context_tokens;
+    assert_eq!(served, LIMIT.min(pool), "pool {pool}");
+    opts.layout.as_mut().unwrap().context_tokens = LIMIT + 1;
+    let report = input.plan(&opts).unwrap();
+    assert!(!report.fits && !report.wip_launchable());
+    assert!(report.hints.iter().any(|h| h.what.contains("exceeds the checkpoint's")), "{:?}", report.hints);
+}
+
+#[test]
 fn partial_mc_and_original_snapshots_report_missing_shared_and_core_shards() {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
     use crate::plan::files::{manifest, manifest_roles_view, ReadRole};

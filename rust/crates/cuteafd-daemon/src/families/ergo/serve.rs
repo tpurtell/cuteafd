@@ -501,11 +501,11 @@ pub(super) fn with_runtime<T>(
         decode <= cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
         "Ergo decode row allocation outside native capacity"
     );
-    let context = req.max_context.unwrap_or(cfg.max_position);
-    ensure!(
-        (1..=cfg.max_position).contains(&context),
-        "Ergo context exceeds configured position limit"
-    );
+    // `--max-context-tokens auto` parses to 0: resolve it with the planner's rule.
+    let context = usize::try_from(
+        fit::requested_context(cfg.max_position as u64, req.max_context.map(|n| n as u64))
+            .map_err(anyhow::Error::msg)?,
+    )?;
     let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
     let global = GlobalLayout::new(&cfg, &core)?;
     ensure!(
@@ -1211,6 +1211,9 @@ mod tests {
         assert_eq!(args.prefill_rows, Some(2752));
         assert_eq!(args.prefill_waves, Some(3));
         assert_eq!(args.prefill_span_rows, Some(8256));
+        // The launcher's `auto` context serves the checkpoint's position limit.
+        assert_eq!(args.max_context, Some(0));
+        assert_eq!(fit::requested_context(1 << 20, args.max_context.map(|n| n as u64)), Ok(1 << 20));
         Ok(())
     }
 

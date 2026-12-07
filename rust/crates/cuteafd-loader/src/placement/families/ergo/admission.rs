@@ -119,6 +119,18 @@ pub fn embedding_homes(requested: Option<EmbeddingHome>, sparknest: bool)
     }
 }
 
+/// The served context extent for a `--max-context-tokens` request: automatic
+/// (`auto`, parsed as `0`, or absent) serves the checkpoint's position limit,
+/// an explicit request serves itself and must fit that limit. Planner and
+/// serve-ergo share this so the launcher's `auto` resolves identically in both.
+pub fn requested_context(max_position: u64, requested: Option<u64>) -> Result<u64, String> {
+    match requested.filter(|&tokens| tokens > 0) {
+        None => Ok(max_position),
+        Some(tokens) if tokens <= max_position => Ok(tokens),
+        Some(tokens) => Err(format!("Ergo context {tokens} exceeds the checkpoint's {max_position}")),
+    }
+}
+
 /// The admitted context domain for a served `--max-context-tokens` request:
 /// its maximum is the served context (the recipe's `context`), not the
 /// checkpoint's position limit. Planner and serve-ergo share this so a

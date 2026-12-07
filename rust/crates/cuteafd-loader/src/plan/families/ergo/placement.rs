@@ -89,21 +89,10 @@ pub(super) fn layout(
     report.bytes_by_owner.clear();
     report.attention_placement = AttentionPlacement::Heads;
 
-    let context = if opts.context_tokens == 0 {
-        cfg.max_position as u64
-    } else {
-        opts.context_tokens
+    let context = match shared::requested_context(cfg.max_position as u64, Some(opts.context_tokens)) {
+        Ok(context) => context,
+        Err(error) => return refused(report, error, "Lower --max-context-tokens to at most 1M."),
     };
-    if context > cfg.max_position as u64 {
-        return refused(
-            report,
-            format!(
-                "Ergo context {context} exceeds the checkpoint's {}",
-                cfg.max_position
-            ),
-            "Lower --max-context-tokens to at most 1M.",
-        );
-    }
     if !model.complete {
         return refused(
             report,
