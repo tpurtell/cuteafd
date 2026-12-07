@@ -598,7 +598,7 @@ mod tests {
         let executor = include_str!("../executor.rs");
         let graphed = body(executor, "unsafe fn execute_resident_graphed(");
         in_order(graphed, &["self.enter(receive::Shape::BEGIN)?",
-            "self.begin_resident_tokens(unit_slot, &step.tokens[..self.ranks[0].eager_rows(actual_rows, bucket_rows)], receive::BEGIN_SLOT)?",
+            "self.begin_resident_tokens(unit_slot, &step.tokens, receive::BEGIN_SLOT)?",
             "for layer in 0..cfg.layers {", "self.enter(match cfg.mla_owner(layer, 2) {",
             "Some(owner) => receive::Shape::mla(owner)?", "None => receive::Shape::HCA",
             // MLA: the owner pushes its delta on OUTPUT; the non-owner waits
