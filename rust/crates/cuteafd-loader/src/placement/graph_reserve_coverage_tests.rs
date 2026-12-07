@@ -278,10 +278,11 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         for (lanes, rows) in [(1, 64), (1, 128), (2, 64)] {
             push(V41, (0..ranks).map(|rank| working(v41_working_set(ranks, rank, lanes, rows, false).unwrap())).collect());
         }
+        // GLM 5.3 / ML4: exact rows (the bucketed working set never exceeds them).
         for family in [crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
             crate::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
             let name = if family == crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5 { Glm5 } else { Ml4 };
-            push(name, (0..ranks).map(|rank| working(glm_default(family, ranks, rank))).collect());
+            push(name, (0..ranks).map(|rank| working(glm_default(family, ranks, rank, false))).collect());
         }
         for split in [false, true] {
             push(GlmFlash, (0..ranks).map(|rank| working(crate::serving_capacity::glmf_graphs::working_set(ranks, split, rank))).collect());
@@ -416,7 +417,10 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 // GLM 5.3 / ML4, GLM Flash and Qwen4 always resolve a measured working set.
                 for family in [crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
                     crate::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
-                    assert!(current_working_set(rank, glm_default(family, ranks, rank)).unwrap().bytes > 0);
+                    for buckets in [false, true] {
+                        assert!(glm_current(family, ranks, rank, true, buckets).unwrap().bytes > 0);
+                        assert_eq!(glm_current(family, ranks, rank, false, buckets).unwrap().bytes, 0);
+                    }
                 }
                 for split in [false, true] {
                     assert!(current_working_set(rank, crate::serving_capacity::glmf_graphs::working_set(ranks, split, rank)).unwrap().bytes > 0);

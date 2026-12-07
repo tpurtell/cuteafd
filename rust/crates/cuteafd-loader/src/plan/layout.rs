@@ -197,8 +197,8 @@ pub struct LayoutOptions {
     /// engine default on for every family). Off charges no graph reserve.
     pub decode_graphs: bool,
     /// Requested zero-waste decode-graph bucket mode (`--decode-graph-buckets`,
-    /// `DECODE_GRAPH_BUCKETS`; default `auto`). V4.1 charges the graph working
-    /// set of the mode its engine resolves this to.
+    /// `DECODE_GRAPH_BUCKETS`; default `auto`). V4.1 and GLM 5.3 / Mistral Large 4
+    /// charge the graph working set of the mode their engines resolve this to.
     pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     /// Physical SM count for scratch when simulating a smaller memory budget.
     pub physical_sms: Option<u32>,

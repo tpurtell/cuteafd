@@ -9254,8 +9254,14 @@ def test_glm5_and_ml4_decode_graph_buckets_qualified_forwards_explicit_values(tm
         assert "serve-glm --snapshot" not in result.stderr
         return
     assert result.returncode == 0, result.stderr
+    plan = next(
+        line for line in result.stderr.splitlines()
+        if "cuteafd plan " in line and "--resolve-settings-only" not in line
+    )
     serve = next(line for line in result.stderr.splitlines() if "serve-glm --snapshot" in line)
     if buckets is None:
         assert "--decode-graph-buckets" not in serve
+        assert "--decode-graph-buckets" not in plan
     else:
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
+        assert _kv_flag(plan, "--decode-graph-buckets") == buckets

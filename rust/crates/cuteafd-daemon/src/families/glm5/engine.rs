@@ -1282,15 +1282,11 @@ impl<'a> GlmEngine<'a> {
     }
 
     fn live_decode_requirements(&mut self) -> LiveDecodeRequirements {
-        if self.layer_execution.is_some() {
-            return LiveDecodeRequirements::ineligible(
-                "requires rank-local decode graphs (not per-layer execution)",
-            );
-        }
-        if !self.native_dense.is_empty() || !self.native_experts.is_empty() {
-            return LiveDecodeRequirements::ineligible(
-                "not yet enabled for EXLR8 native checkpoints",
-            );
+        if let Some(reqs) = glm_live_decode_precheck(
+            self.layer_execution.is_some(),
+            !self.native_dense.is_empty() || !self.native_experts.is_empty(),
+        ) {
+            return reqs;
         }
         let is_ml4 = self.cfg.variant.ml4().is_some();
         let specs: Vec<GlmLayerLiveSpec> = self.weights.layers.iter().enumerate()
@@ -1954,28 +1950,30 @@ impl<'a> GlmEngine<'a> {
         cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily::of(&self.cfg.variant)
     }
 
-    pub fn configure_graph_cache(&self, inventory: &cuteafd_loader::placement::families::glm5::admission::StartupGraphs,
-        reserves: &[u64], bootstraps: &[u64]) -> Result<()> {
+    pub fn configure_graph_cache(&self, policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        bootstraps: &[u64]) -> Result<()> {
         use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
         ensure!(self.selection_dump.is_none(), "{} refuses CUDA graph capture",
             crate::shared::selection_dump::ENV_DIR);
+        ensure!(policies.len() == self.ranks() && bootstraps.len() == self.ranks(),
+            "glm5: graph cache attach requires one reserve policy and bootstrap per rank");
         for rank in 0..self.ranks() {
             let graphs = if rank == 0 { &self.graphs } else { &self.peer()?.graphs };
             let device = self.on(rank, || self.library.cuda_get_device())?;
-            graphs.borrow_mut().attach_device(self.library, device, reserves[rank], Site {
+            let policy = policies[rank];
+            graphs.borrow_mut().attach_device(self.library, device, policy.bytes, Site {
                 name: "glm5.decode_local", cycle: Cycle::Decode, preference: Preference::Adaptive,
                 bootstrap: bootstraps[rank],
                 basis: Basis::Bytes,
                 spans_devices: super::graph_sites::spans("glm5.decode_local", false),
             })?;
-            let policy = inventory.reserve_policy(rank)?;
             crate::shared::decode_graph::device::set_reserve_policy(device, policy)?;
         }
         let streams: Vec<_> = (0..self.ranks()).map(|rank| {
             let device = self.peer.as_ref().filter(|_| rank == 1).map_or(self.device, |peer| peer.device);
             (device, self.stream_of(rank))
         }).collect();
-        if reserves.iter().any(|&bytes| bytes > 0) {
+        if policies.iter().any(|policy| policy.bytes > 0) {
             *self.graph_cycles.borrow_mut() = Some(crate::shared::decode_graph::device::EventCycles::new(self.library, &streams)?);
         }
         if self.decode_workspace.borrow().is_none() {
@@ -4101,6 +4099,20 @@ where
     out
 }
 
+fn glm_live_decode_precheck(layer_execution: bool, exlr8_native: bool) -> Option<LiveDecodeRequirements> {
+    if layer_execution {
+        return Some(LiveDecodeRequirements::ineligible(
+            "requires rank-local decode graphs (not per-layer execution)",
+        ));
+    }
+    if exlr8_native {
+        return Some(LiveDecodeRequirements::ineligible(
+            "not yet enabled for EXLR8 native checkpoints",
+        ));
+    }
+    None
+}
+
 fn evaluate_glm_live_decode_requirements(
     caps: &GlmLiveDecodeCaps,
     layers: &[GlmLayerLiveSpec],
@@ -5721,6 +5733,116 @@ mod live_bucket_tests {
             "latent-borrowing ML4 layer must not require ml4_rank_pack: {:?}", borrower_req.missing
         );
         Ok(())
+    }
+
+    /// Admission charges the graph working set of the mode the planner resolves
+    /// (`cuteafd_loader::placement::graph_reserve::glm_buckets`, before any library
+    /// or programs load); the engine charges the mode `set_decode_graph_buckets`
+    /// resolves. They agree for every requested mode, graph switch, attention
+    /// placement, EXLR8 native flag, and static W8A8 FFN flag when every `*_live`
+    /// twin and ABI symbol is present and thresholds align.
+    #[test]
+    fn planned_bucket_mode_agrees_with_engine_resolver() {
+        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader::placement::graph_reserve::{glm_buckets, GlmBucketEligibility};
+
+        assert!(GlmEngine::QUALIFIED, "GLM 5.3 and ML4 are qualified for bucketed decode graphs");
+        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let all_present = |_: &str| Ok(());
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let caps = GlmLiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            is_ml4: false,
+            ranks: 2,
+            dense_intermediate: 16384,
+            moe_intermediate: 2048,
+            context_split: true,
+            context_partials: vec![
+                "glm_sparse_mla_partial_h0_s2_m64".to_string(),
+                "glm_sparse_mla_partial_h32_s2_m64".to_string(),
+            ],
+            needs_fp8_expert_input: true,
+        };
+
+        let mut outcomes = std::collections::BTreeSet::new();
+        for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
+            for decode_graphs in [false, true] {
+                for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
+                    for exlr8_native in [false, true] {
+                        for static_w8a8_mlp in [false, true] {
+                            let eligibility = GlmBucketEligibility {
+                                decode_graphs,
+                                decode_rows: DECODE_ROWS as u32,
+                                attention,
+                                exlr8_native,
+                                static_w8a8_mlp,
+                            };
+                            let planned = glm_buckets(mode.into(), eligibility);
+                            let effective = GlmEngine::effective_mode(mode, GlmEngine::QUALIFIED);
+                            let layer = GlmLayerLiveSpec {
+                                dense: true,
+                                full_indexer: true,
+                                rope: true,
+                                owns_kv: true,
+                                split: true,
+                                attention_split: true,
+                                w8a8_mlp: static_w8a8_mlp,
+                                core_qa: false,
+                                core_qb: false,
+                                core_kva: false,
+                                core_index_q: false,
+                                core_o: false,
+                                core_gate: false,
+                                core_gate_inter: None,
+                                core_split_o: false,
+                                core_split_down: false,
+                                bf16_q_b: false,
+                                bf16_iq: false,
+                                bf16_o: false,
+                                bf16_gate_up: false,
+                            };
+                            let engine = resolve_decode_graph_buckets(
+                                "glm5",
+                                effective,
+                                decode_graphs,
+                                buckets,
+                                || {
+                                    if let Some(reqs) = glm_live_decode_precheck(
+                                        attention == AttentionPlacement::Layers,
+                                        exlr8_native,
+                                    ) {
+                                        return reqs;
+                                    }
+                                    evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
+                                },
+                                aligned,
+                            );
+                            match engine {
+                                Ok(active) => assert_eq!(
+                                    planned, Ok(active),
+                                    "{mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}"
+                                ),
+                                Err(error) => {
+                                    assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
+                                    assert!(
+                                        planned.is_err(),
+                                        "{mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}: {error:#}"
+                                    );
+                                }
+                            }
+                            outcomes.insert((format!("{mode:?}"), decode_graphs, planned.ok()));
+                        }
+                    }
+                }
+            }
+        }
+        // Both outcomes occur under Auto and On with graphs enabled, so the sweep is non-vacuous.
+        assert!(outcomes.contains(&("Auto".into(), true, Some(true)))
+            && outcomes.contains(&("Auto".into(), true, Some(false))));
+        assert!(outcomes.contains(&("On".into(), true, Some(true)))
+            && outcomes.contains(&("On".into(), true, None)));
+        assert!(outcomes.contains(&("On".into(), false, None))
+            && !outcomes.contains(&("On".into(), false, Some(false))));
     }
 }
 

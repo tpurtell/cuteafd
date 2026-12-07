@@ -52,7 +52,9 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
             baseline: Baseline::Forecast { occupied: 0, source: "test physical witness".into(), assumed: false },
             headroom: 0 });
     }
-    ProductionInput { decode_graphs: true, expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: crate::placement::prepare_pool(pool_facts(
+    ProductionInput { decode_graphs: true,
+        decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
+        expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: crate::placement::prepare_pool(pool_facts(
         cfg, &vec![96 << 30; gpus], 4096, Some(4096), if gpus == 2 { 128 } else { 64 })).unwrap(),
         attention: if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads },
         gpus, prefill, blas_head: serving::BlasHead::TensorLt, blas: vec![],
@@ -61,7 +63,7 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
                 core_loading: Default::default(), dense_mount: Default::default() })],
             hooks: (0..gpus).map(|rank| HookBuffers { device: rank as u8, maximum_pages: 1,
                 native: None, core: None, shared_workspace: None, }).collect(),
-            embedding_read: None, native_load: None,
+            embedding_read: None, native_load: None, static_w8a8_mlp: false,
         },
         draft: DraftFacts::default(), scratch: Default::default(),
         context_scratch: (gpus == 2).then(super::super::GlmContext::default),
@@ -93,9 +95,18 @@ fn ml4_alpha_is_one_pinned_load_owner_not_a_host_rss_subset() {
 
 #[test]
 fn decode_graphs_off_disables_both_rank_reserves() {
-    let graphs = StartupGraphs::new(4096, AttentionPlacement::Heads, 2,
-        &[GlmGraphLayer { dense: true, local: false, attention_owner: None }], 0).unwrap()
-        .with_decode_graphs(false);
+    let eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
+        decode_graphs: false,
+        decode_rows: super::super::DECODE_ROWS as u32,
+        attention: AttentionPlacement::Heads,
+        exlr8_native: false,
+        static_w8a8_mlp: false,
+    };
+    let graphs = StartupGraphs::with_family(
+        GlmPrewarmFamily::Glm5, 4096, 2,
+        &[GlmGraphLayer { dense: true, local: false, attention_owner: None }], 0,
+        crate::serving_capacity::decode_graph_buckets::BucketsMode::Off, eligibility,
+    ).unwrap();
     assert_eq!(graphs.reserves().unwrap(), vec![0, 0]);
     assert_eq!(graphs.reserve_policy(0).unwrap().source, "DECODE_GRAPHS=off");
     assert!(graphs.components(64).unwrap().is_empty());
@@ -2600,4 +2611,93 @@ fn pool_facts_preserve_shared_default_and_explicit_target() {
         facts.target = Some(3 << 20);
         assert_eq!(crate::placement::prepare_pool(facts).unwrap().target(), 3 << 20);
     }
+}
+
+#[test]
+fn production_input_charges_mode_dependent_graph_reserves_and_fails_closed_on_ineligible_on() {
+    use crate::placement::graph_reserve::{glm_default, resolve_working_set};
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    use crate::serving_capacity::glm_graphs::GlmPrewarmFamily;
+    use cuteafd_core::memory_policy::MemoryPolicy;
+
+    let glm_cfg = cfg();
+    let ml4_cfg = GlmDsaConfig::from_hf(&crate::plan::testing::mistral_large4_config()).unwrap();
+    let cases = [
+        (&glm_cfg, GlmPrewarmFamily::Glm5, 1usize, vec![278u64 << 20], vec![180u64 << 20], vec![98u64 << 20]),
+        (&glm_cfg, GlmPrewarmFamily::Glm5, 2, vec![454 << 20, 458 << 20], vec![250 << 20, 246 << 20], vec![204 << 20, 212 << 20]),
+        (&ml4_cfg, GlmPrewarmFamily::MistralLarge4, 1, vec![300 << 20], vec![178 << 20], vec![122 << 20]),
+        (&ml4_cfg, GlmPrewarmFamily::MistralLarge4, 2, vec![396 << 20, 394 << 20], vec![320 << 20, 316 << 20], vec![76 << 20, 78 << 20]),
+    ];
+
+    MemoryPolicy::default().scoped(|| {
+        for (cfg, family, gpus, exact_reserves, bucket_reserves, reclaimed) in cases {
+            let admit_mode = |mode: BucketsMode, decode_graphs: bool,
+                              attention: AttentionPlacement, static_w8a8_mlp: bool| {
+                let mut input = production_input(cfg, gpus, 4, PrefillShape { rows: 128, waves: 1 });
+                input.decode_graphs = decode_graphs;
+                input.decode_graph_buckets = mode;
+                input.attention = attention;
+                input.context_scratch = (attention == AttentionPlacement::Context).then(super::super::GlmContext::default);
+                input.target.static_w8a8_mlp = static_w8a8_mlp;
+                let mut req = request();
+                req.prefill = Pin::Exact(PrefillShape { rows: 128, waves: 1 });
+                input.prepare().and_then(|prepared| prepared.admit(req))
+            };
+
+            let default_attn = if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
+            let off = admit_mode(BucketsMode::Off, true, default_attn, false).unwrap();
+            let auto = admit_mode(BucketsMode::Auto, true, default_attn, false).unwrap();
+            let on = admit_mode(BucketsMode::On, true, default_attn, false).unwrap();
+
+            assert!(!off.graphs.buckets());
+            assert!(auto.graphs.buckets());
+            assert!(on.graphs.buckets());
+            assert_eq!(off.graphs.reserves().unwrap(), exact_reserves);
+            assert_eq!(auto.graphs.reserves().unwrap(), bucket_reserves);
+            assert_eq!(on.graphs.reserves().unwrap(), bucket_reserves);
+            for rank in 0..gpus {
+                assert_eq!(off.graphs.reserves().unwrap()[rank] - auto.graphs.reserves().unwrap()[rank], reclaimed[rank]);
+                assert_eq!(off.graphs.default_reserve(rank), glm_default(family, gpus, rank, false));
+                assert_eq!(auto.graphs.default_reserve(rank), glm_default(family, gpus, rank, true));
+                let off_expected = resolve_working_set(None, None, None, rank, glm_default(family, gpus, rank, false)).unwrap();
+                let on_expected = resolve_working_set(None, None, None, rank, glm_default(family, gpus, rank, true)).unwrap();
+                assert_eq!(off.graphs.soft_caps()[rank], off_expected.base_bytes);
+                assert_eq!(auto.graphs.soft_caps()[rank], on_expected.base_bytes);
+                let owner_bytes = |admitted: &AdmittedGlm| {
+                    admitted.placement.items[rank].iter()
+                        .filter(|item| item.group == crate::placement::graph_reserve::source(&format!("glm.graphs.{rank}")))
+                        .map(|item| item.bytes).sum::<u64>()
+                };
+                assert_eq!(owner_bytes(&off), exact_reserves[rank]);
+                assert_eq!(owner_bytes(&auto), bucket_reserves[rank]);
+                assert_eq!(owner_bytes(&on), bucket_reserves[rank]);
+            }
+
+            // DECODE_GRAPHS=off: Off and Auto resolve zero reserve; On fails closed.
+            for mode in [BucketsMode::Off, BucketsMode::Auto] {
+                let disabled = admit_mode(mode, false, default_attn, false).unwrap();
+                assert!(!disabled.graphs.buckets());
+                assert_eq!(disabled.graphs.reserves().unwrap(), vec![0; gpus]);
+                assert_eq!(disabled.graphs.reserve_policy(0).unwrap().source, "DECODE_GRAPHS=off");
+            }
+            let err = admit_mode(BucketsMode::On, false, default_attn, false).err().unwrap();
+            assert!(format!("{err:?}").contains("requires DECODE_GRAPHS=on"), "{err:?}");
+
+            // Static per-tensor W8A8 dense FFN: Auto keeps exact-row reserve; On fails closed.
+            let w8a8_auto = admit_mode(BucketsMode::Auto, true, default_attn, true).unwrap();
+            assert!(!w8a8_auto.graphs.buckets());
+            assert_eq!(w8a8_auto.graphs.reserves().unwrap(), exact_reserves);
+            let err = admit_mode(BucketsMode::On, true, default_attn, true).err().unwrap();
+            assert!(format!("{err:?}").contains("W8A8"), "{err:?}");
+
+            // ATTENTION_PLACEMENT=layers (2 GPUs): Auto keeps exact-row reserve; On fails closed.
+            if gpus == 2 {
+                let layers_auto = admit_mode(BucketsMode::Auto, true, AttentionPlacement::Layers, false).unwrap();
+                assert!(!layers_auto.graphs.buckets());
+                assert_eq!(layers_auto.graphs.reserves().unwrap(), exact_reserves);
+                let err = admit_mode(BucketsMode::On, true, AttentionPlacement::Layers, false).err().unwrap();
+                assert!(format!("{err:?}").contains("ATTENTION_PLACEMENT=layers"), "{err:?}");
+            }
+        }
+    });
 }

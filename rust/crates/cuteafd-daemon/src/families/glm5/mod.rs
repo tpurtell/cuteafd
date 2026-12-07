@@ -412,6 +412,360 @@ mod draft_cli_tests {
         );
     }
 
+    /// Engine attach charges the resolved bucket mode's reserve and fails closed
+    /// when runtime resolves exact-row graphs after admission budgeted only the
+    /// smaller bucketed reserve, naming both byte counts and `DECODE_GRAPH_BUCKETS=off`
+    /// unless an explicit `GPU_GRAPH_RESERVE` override already satisfies that rank.
+    #[test]
+    fn attach_reserve_refuses_exact_row_fallback_under_bucketed_admission() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader::placement::graph_reserve::{glm_resolve, GlmBucketEligibility};
+        use cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily;
+
+        for (family, ranks) in [
+            (GlmPrewarmFamily::Glm5, 1usize),
+            (GlmPrewarmFamily::Glm5, 2),
+            (GlmPrewarmFamily::MistralLarge4, 1),
+            (GlmPrewarmFamily::MistralLarge4, 2),
+        ] {
+            let attn = if ranks == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
+            let elig = GlmBucketEligibility {
+                decode_graphs: true,
+                decode_rows: cuteafd_loader::placement::families::glm5::DECODE_ROWS as u32,
+                attention: attn,
+                exlr8_native: false,
+                static_w8a8_mlp: false,
+            };
+            for rank in 0..ranks {
+                let reserve = |buckets| glm_resolve(None, None, None, family, ranks, rank, true, buckets).unwrap();
+                // Matching planned and active modes succeed with the resolved mode's reserve.
+                for (requested, active) in [
+                    (DecodeGraphBuckets::Auto, true),
+                    (DecodeGraphBuckets::On, true),
+                    (DecodeGraphBuckets::Off, false),
+                ] {
+                    assert_eq!(
+                        attach_reserve_with_overrides(None, None, None, family, ranks, rank, elig, requested, active).unwrap(),
+                        reserve(active),
+                        "{family:?} {ranks}x/{rank} {requested:?} active={active}"
+                    );
+                }
+
+                // Auto fell back to exact-row graphs while admission budgeted only the bucketed reserve: fail closed.
+                let err = attach_reserve_with_overrides(
+                    None, None, None, family, ranks, rank, elig, DecodeGraphBuckets::Auto, false,
+                ).unwrap_err().to_string();
+                for needle in [
+                    reserve(false).bytes.to_string(),
+                    reserve(true).bytes.to_string(),
+                    "DECODE_GRAPH_BUCKETS=off".to_string(),
+                ] {
+                    assert!(err.contains(&needle), "{family:?} {ranks}x/{rank}: {needle} missing in {err}");
+                }
+
+                // Explicit scalar GPU_GRAPH_RESERVE override covers both planned and exact-row fallback.
+                let scalar = attach_reserve_with_overrides(
+                    Some("512MiB"), None, None, family, ranks, rank, elig, DecodeGraphBuckets::Auto, false,
+                ).unwrap();
+                assert_eq!(scalar.bytes, 512 << 20);
+                assert_eq!(scalar.source, "user total");
+
+                // Partial per-GPU override covers only gpu0; gpu1 still fails closed on fallback.
+                let partial = attach_reserve_with_overrides(
+                    Some("gpu0=512MiB"), None, None, family, ranks, rank, elig, DecodeGraphBuckets::Auto, false,
+                );
+                if rank == 0 {
+                    assert_eq!(partial.unwrap().bytes, 512 << 20);
+                } else {
+                    let msg = partial.unwrap_err().to_string();
+                    assert!(msg.contains(&reserve(false).bytes.to_string()) && msg.contains("DECODE_GRAPH_BUCKETS=off"), "{msg}");
+                }
+
+                // A smaller resolved set than admitted (`Off` planned exact-row, `active = true`) charges as resolved.
+                assert_eq!(
+                    attach_reserve_with_overrides(
+                        None, None, None, family, ranks, rank, elig, DecodeGraphBuckets::Off, true,
+                    ).unwrap(),
+                    reserve(true),
+                );
+
+                // Ineligible layouts (`Layers`, EXLR8 native, W8A8): `Auto` already admitted exact-row, so active=false succeeds; `On` fails closed.
+                let mut ineligible_cases = vec![
+                    GlmBucketEligibility { exlr8_native: true, ..elig },
+                    GlmBucketEligibility { static_w8a8_mlp: true, ..elig },
+                ];
+                if ranks == 2 {
+                    ineligible_cases.push(GlmBucketEligibility { attention: AttentionPlacement::Layers, ..elig });
+                }
+                for inelig in ineligible_cases {
+                    assert_eq!(
+                        attach_reserve_with_overrides(
+                            None, None, None, family, ranks, rank, inelig, DecodeGraphBuckets::Auto, false,
+                        ).unwrap(),
+                        reserve(false),
+                    );
+                    assert!(attach_reserve_with_overrides(
+                        None, None, None, family, ranks, rank, inelig, DecodeGraphBuckets::On, false,
+                    ).is_err());
+                }
+
+                // Graphs off charges zero for Off/Auto and fails closed for On.
+                let disabled = GlmBucketEligibility { decode_graphs: false, ..elig };
+                for requested in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto] {
+                    let pol = attach_reserve_with_overrides(
+                        None, None, None, family, ranks, rank, disabled, requested, false,
+                    ).unwrap();
+                    assert_eq!(pol.bytes, 0);
+                    assert_eq!(pol.source, "DECODE_GRAPHS=off");
+                }
+                assert!(attach_reserve_with_overrides(
+                    None, None, None, family, ranks, rank, disabled, DecodeGraphBuckets::On, false,
+                ).is_err());
+            }
+        }
+    }
+
+    /// Offline planner (`plan::layout::glm5::layout`) and runtime admission
+    /// (`ProductionInput::prepare()?.admit(...)`) charge identical per-rank graph
+    /// reserves, identical KV pools, and identical bucket flags across `Off`, `Auto`,
+    /// and `On` for GLM 5.3 and Mistral Large 4 (1x and 2x).
+    #[test]
+    fn planner_and_runtime_admit_identical_graph_reserves_across_bucket_modes() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        use cuteafd_loader::placement::{
+            AttentionPlacement,
+            families::glm5::{
+                self as glm,
+                admission::{
+                    production_budgets, production_links, production_request, DraftFacts,
+                    ProductionInput, TargetFacts,
+                },
+            },
+            planner::{
+                self, serving, EmbeddingHome, Operation, PrefillShape,
+            },
+            PoolFacts, PoolMemory,
+        };
+        use cuteafd_loader::plan::{
+            self,
+            layout::LayoutOptions,
+            testing::{fp8, glm5_config, glm5_native_programs, glm5_tensors, write_snapshot, SimulatedHost},
+            ExpertPlacement, PlanInput, PlanOptions,
+        };
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
+
+        let glm_dir = tempfile::tempdir().unwrap();
+        write_snapshot(glm_dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let glm_manifest_path = glm_dir.path().join("programs.json");
+        let glm_manifest = glm5_native_programs();
+        std::fs::write(&glm_manifest_path, glm_manifest.to_string()).unwrap();
+        let glm_plan_input = PlanInput::open(glm_dir.path()).unwrap();
+
+        let ml4_dir = tempfile::tempdir().unwrap();
+        plan::testing::write_mistral_large4_snapshot(ml4_dir.path(), None, true);
+        let ml4_manifest_path = ml4_dir.path().join("PROGRAMS.json");
+        let ml4_manifest = {
+            let ckpt = plan::Checkpoint::open(ml4_dir.path()).unwrap();
+            let cfg = GlmDsaConfig::from_hf(&ckpt.config).unwrap();
+            let core = cuteafd_loader::families::glm5::core::CoreInventory::from_checkpoint(&cfg, &ckpt).unwrap();
+            let mut progs = plan::testing::glm_k6_programs(&cfg, &core).unwrap();
+            let entries = progs["programs"].as_array_mut().unwrap();
+            let mut context: Vec<String> = glm::context_program_list(&cfg)
+                .split(", ").map(|name| name.replace("_s*_", "_s2_")).collect();
+            let split = cfg.split_program_family().unwrap();
+            for cap in ["m64", "m4096"] {
+                context.push(format!("{split}_values_{cap}"));
+                for tag in ["", "_nope"] {
+                    context.push(format!("{split}_query_scale{tag}_{cap}"));
+                    context.push(format!("{split}_absorb{tag}_{cap}"));
+                    context.push(format!("{split}_absorb{tag}_context_{cap}"));
+                }
+                context.push(format!("{split}_query_scale_context_{cap}"));
+            }
+            for name in context {
+                if !entries.iter().any(|e| e["name"] == name) {
+                    entries.push(serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 256}}));
+                }
+            }
+            std::fs::write(&ml4_manifest_path, progs.to_string()).unwrap();
+            progs
+        };
+        let ml4_plan_input = PlanInput::open(ml4_dir.path()).unwrap();
+        let host = SimulatedHost::raptor().host_ram;
+
+        MemoryPolicy::default().scoped(|| {
+            for (label, plan_input, manifest_path, manifest, gpus, spark_ranks, attention, expected_off_mib, expected_on_mib) in [
+                ("glm53-min", &glm_plan_input, &glm_manifest_path, &glm_manifest, 1usize, 4usize, AttentionPlacement::Heads, vec![278u64], vec![180u64]),
+                ("glm53-max", &glm_plan_input, &glm_manifest_path, &glm_manifest, 2, 6, AttentionPlacement::Context, vec![454, 458], vec![250, 246]),
+                ("ml4-min", &ml4_plan_input, &ml4_manifest_path, &ml4_manifest, 1, 5, AttentionPlacement::Heads, vec![300], vec![178]),
+                ("ml4-max", &ml4_plan_input, &ml4_manifest_path, &ml4_manifest, 2, 6, AttentionPlacement::Context, vec![396, 394], vec![320, 316]),
+            ] {
+                let checkpoint = plan_input.checkpoint();
+                let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
+                let core_inv = cuteafd_loader::families::glm5::core::CoreInventory::from_checkpoint(&cfg, checkpoint).unwrap();
+                for (mode, expected_mib, expected_bucketed) in [
+                    (DecodeGraphBuckets::Off, &expected_off_mib, false),
+                    (DecodeGraphBuckets::Auto, &expected_on_mib, true),
+                    (DecodeGraphBuckets::On, &expected_on_mib, true),
+                ] {
+                    // 1. Offline planner path (`cuteafd plan`).
+                    let opts = LayoutOptions {
+                        rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                        physical_sms: Some(188),
+                        context_tokens: 65536,
+                        pool_tokens: None,
+                        prefill_rows: 2752,
+                        prefill_waves: 3,
+                        onboard: Some(cuteafd_loader::placement::OnboardSetting::Layers(0)),
+                        glm5_drafter_disabled: true,
+                        host_memory: Some(host),
+                        host_cache_bytes: Some(0),
+                        workspace_manifest: Some(manifest_path.clone()),
+                        decode_graphs: true,
+                        decode_graph_buckets: mode.into(),
+                        ..Default::default()
+                    };
+                    let report = plan_input.plan(&PlanOptions {
+                        placement: ExpertPlacement::Sparks { ranks: spark_ranks },
+                        attention_placement: Some(attention),
+                        vision: plan::MediaMode::Off,
+                        layout: Some(opts.clone()),
+                        ..Default::default()
+                    }).unwrap();
+                    assert!(report.placement_supported, "{label} {mode:?}: {:?}", report.hints);
+                    let planned = report.memory_layout.as_ref().unwrap();
+
+                    // 2. Runtime admission path (`ProductionInput` as `Opened::with_engine` builds it).
+                    let page_tokens = if attention == AttentionPlacement::Context { 128 } else { 64 };
+                    let cache = match cfg.variant.ml4() {
+                        Some(ml4) => cuteafd_loader::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, gpus).unwrap(),
+                        None => cuteafd_loader::serving_capacity::glm_cache_geometry(&cfg, cfg.layers, gpus).unwrap(),
+                    };
+                    let card_bytes = vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; gpus];
+                    let mut pool_facts = PoolFacts::new(
+                        planner::Context::resolve(opts.context_tokens, Some(opts.context_tokens)), None, page_tokens,
+                    );
+                    pool_facts.memory = cache.ranks.iter().zip(&card_bytes).map(|(r, &avail)| PoolMemory {
+                        available_bytes: avail, bytes_per_unit: r.persistent_unit_bytes,
+                    }).collect();
+                    pool_facts.target = opts.target_pool_tokens;
+                    let pool = cuteafd_loader::placement::prepare_pool(pool_facts).unwrap();
+                    let max_pages = pool.maximum_tokens().div_ceil(page_tokens);
+                    let prefill = PrefillShape { rows: opts.prefill_rows, waves: opts.prefill_waves };
+                    let core_charges = (!core_inv.projections.is_empty() || !core_inv.native.is_empty()).then(|| {
+                        cuteafd_loader::families::glm5::core::CoreCharges::from_package(
+                            &cfg, &core_inv, cfg.layers, gpus, None, opts.prefill_rows as usize,
+                            opts.prefill_waves as usize, None, manifest,
+                        ).unwrap()
+                    });
+                    let embeddings = if gpus == 2 {
+                        vec![EmbeddingHome::Device(0), EmbeddingHome::Device(1)]
+                    } else {
+                        vec![EmbeddingHome::Device(0)]
+                    };
+                    let target = TargetFacts::checkpoint(
+                        checkpoint, cfg.layers, gpus, None, true, &embeddings, core_charges.as_ref(),
+                    ).unwrap();
+                    let mut selected_manifest = manifest.clone();
+                    let attn_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
+                        glm::DECODE_ROWS as usize, None, None,
+                    ).unwrap();
+                    let family_progs = cuteafd_core::coordinator_programs::CoordinatorPrograms {
+                        family: cfg.program_family(),
+                        split_family: if gpus == 2 { cfg.split_program_family() } else { None },
+                    };
+                    cuteafd_core::coordinator_programs::select_core_view_plans(
+                        &mut selected_manifest, attn_plan, |name| family_progs.contains(name),
+                    ).unwrap();
+                    let scratch = glm::manifest_scratch(&cfg, gpus == 2, &selected_manifest).unwrap();
+                    let context_scratch = (attention == AttentionPlacement::Context).then(|| {
+                        glm::manifest_context_for_cards(&cfg, manifest, &[188], attn_plan).unwrap().unwrap()
+                    });
+                    let (decode_link, prefill_link) = production_links(
+                        &cfg, spark_ranks, prefill,
+                        if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
+                        cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
+                        opts.spark_reply_formats,
+                    ).unwrap();
+                    let serving = serving::ServingOwners {
+                        selector: serving::SelectorOwners {
+                            location: planner::Location::coordinator(0),
+                            capacity: 64, vocab: cfg.vocab_size, device_sampling: true,
+                        },
+                        prefix: serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 },
+                    };
+                    let owners = serving.components(max_pages).unwrap();
+                    let budgets = production_budgets(
+                        &card_bytes.iter().map(|&n| (n, n)).collect::<Vec<_>>(),
+                        cuteafd_loader::placement::reserve::gpu("glm5"),
+                        host,
+                        cuteafd_loader::placement::reserve::host(host.0, cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR),
+                        &opts.spark_capacities(spark_ranks),
+                    ).unwrap();
+                    let req = production_request(
+                        planner::Context::resolve(opts.context_tokens, Some(opts.context_tokens)), None,
+                        cuteafd_loader::placement::Onboard::Layers(0), prefill, Operation::Serving,
+                        cuteafd_loader::placement::ResidentWeights(opts.weight_budget_bytes), opts.spark_reply_formats,
+                    );
+                    let blas_head = if core_charges.as_ref().is_some_and(|c| c.ranks[0].target_head.is_some() || c.ranks[0].fp8_head_scratch.is_some()) {
+                        serving::BlasHead::Native
+                    } else { opts.bf16_target_head };
+                    let admitted = ProductionInput {
+                        decode_graphs: true,
+                        decode_graph_buckets: mode.into(),
+                        expert_usage: opts.expert_usage,
+                        cfg: &cfg,
+                        layers: cfg.layers,
+                        context: opts.context_tokens,
+                        pool,
+                        attention,
+                        gpus,
+                        prefill,
+                        blas_head,
+                        blas: vec![],
+                        target,
+                        draft: DraftFacts::default(),
+                        scratch,
+                        context_scratch,
+                        exchange_element_bytes: 2,
+                        peer_diagnostics: false,
+                        local: None,
+                        spark_ranks,
+                        prefix_host: false,
+                        decode_link,
+                        prefill_link,
+                        skip_routed_experts: false,
+                        operation: Operation::Serving,
+                        sync_upload_bytes: 0,
+                        owners,
+                        budgets,
+                    }.prepare().unwrap().admit(req).unwrap();
+
+                    assert_eq!(admitted.graphs.buckets(), expected_bucketed, "{label} {mode:?}");
+                    assert_eq!(planned.pool_tokens, admitted.placement.pool_tokens,
+                        "{label} {mode:?}: planner and runtime pool_tokens must match");
+                    let runtime_reserves = admitted.graphs.reserves().unwrap();
+                    for rank in 0..gpus {
+                        let group = cuteafd_loader::placement::graph_reserve::source(&format!("glm.graphs.{rank}"));
+                        let planned_reserve: u64 = planned.devices[rank].items.iter()
+                            .filter(|i| i.group == group).map(|i| i.bytes).sum();
+                        assert_eq!(planned_reserve, expected_mib[rank] << 20, "{label} rank {rank} {mode:?}");
+                        assert_eq!(planned_reserve, runtime_reserves[rank],
+                            "{label} rank {rank} {mode:?}: planner vs runtime graph reserve");
+                        let attached = attach_reserve(
+                            admitted.graphs.family(), gpus, rank, admitted.graphs.eligibility(),
+                            mode, expected_bucketed,
+                        ).unwrap();
+                        assert_eq!(attached.bytes, runtime_reserves[rank]);
+                    }
+                    assert_eq!(BucketsMode::from(mode), opts.decode_graph_buckets);
+                }
+            }
+        });
+    }
+
     #[derive(Parser)]
     struct Parse {
         #[command(flatten)]
@@ -1221,6 +1575,118 @@ fn check_decode_graph_buckets_graph_prereqs(
     Ok(())
 }
 
+/// Resolve one coordinator rank's graph reserve for the bucket mode startup
+/// resolved (`active`). Admission budgeted the mode `requested` plans to
+/// (`glm_buckets`, pinned to the engine resolver by
+/// `planned_bucket_mode_agrees_with_engine_resolver`). If startup resolved a
+/// mode whose working set is larger (for example `auto` falling back to
+/// exact-row graphs because a `*_live` program/ABI or threshold check failed),
+/// fail closed before any graph bank attaches, naming both byte counts and the
+/// `DECODE_GRAPH_BUCKETS=off` escape hatch (unless an explicit
+/// `GPU_GRAPH_RESERVE` override already covers that rank). A smaller resolved
+/// set is charged as resolved and logged.
+pub(crate) fn attach_reserve(
+    family: cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    eligibility: cuteafd_loader::placement::graph_reserve::GlmBucketEligibility,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    active: bool,
+) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
+    attach_reserve_with_resolver(
+        family,
+        rank,
+        eligibility,
+        requested,
+        active,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_current(
+            family, ranks, rank, eligibility.decode_graphs, buckets,
+        ),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn attach_reserve_with_overrides(
+    override_text: Option<&str>,
+    extra_text: Option<&str>,
+    cap_text: Option<&str>,
+    family: cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    eligibility: cuteafd_loader::placement::graph_reserve::GlmBucketEligibility,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    active: bool,
+) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
+    attach_reserve_with_resolver(
+        family,
+        rank,
+        eligibility,
+        requested,
+        active,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_resolve(
+            override_text, extra_text, cap_text, family, ranks, rank, eligibility.decode_graphs, buckets,
+        ),
+    )
+}
+
+fn attach_reserve_with_resolver(
+    family: cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily,
+    rank: usize,
+    eligibility: cuteafd_loader::placement::graph_reserve::GlmBucketEligibility,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    active: bool,
+    resolve: impl Fn(bool) -> std::result::Result<
+        cuteafd_loader::placement::graph_reserve::Resolved,
+        cuteafd_loader::placement::graph_reserve::Error,
+    >,
+) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
+    let planned = cuteafd_loader::placement::graph_reserve::glm_buckets(requested.into(), eligibility)
+        .map_err(anyhow::Error::msg)?;
+    let policy = resolve(active).map_err(anyhow::Error::msg)?;
+    if planned != active {
+        let admitted = resolve(planned).map_err(anyhow::Error::msg)?;
+        check_attach_reserve_fit(family, rank, requested, planned, active, admitted, policy)?;
+    }
+    Ok(policy)
+}
+
+fn check_attach_reserve_fit(
+    family: cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily,
+    rank: usize,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    planned: bool,
+    active: bool,
+    admitted: cuteafd_loader::placement::graph_reserve::Resolved,
+    policy: cuteafd_loader::placement::graph_reserve::Resolved,
+) -> Result<()> {
+    let mode = |buckets| if buckets { "bucketed" } else { "exact-row" };
+    ensure!(
+        policy.bytes <= admitted.bytes,
+        "{} GPU {rank}: decode graph buckets ({requested:?}) resolved {} graphs needing a {} byte \
+         reserve, but admission budgeted the {} reserve of {} bytes; set DECODE_GRAPH_BUCKETS=off \
+         to admit exact-row graphs, set an explicit GPU_GRAPH_RESERVE covering exact-row graphs, \
+         or load a build exporting every {} *_live program and ABI symbol",
+        family.name(),
+        mode(active),
+        policy.bytes,
+        mode(planned),
+        admitted.bytes,
+        family.name(),
+    );
+    tracing::warn!(
+        family = family.name(),
+        ?requested,
+        planned,
+        active,
+        rank,
+        admitted_bytes = admitted.bytes,
+        charged_bytes = policy.bytes,
+        "GLM decode graph buckets resolved unlike admission planned; charging the resolved reserve (fits admission)"
+    );
+    Ok(())
+}
+
 impl Opened {
     fn startup_probe(&self, devices: &[i32], stage: &str,
         census: Option<&crate::shared::memory::receipts::Census>, finish: bool) -> Result<()> {
@@ -1646,7 +2112,9 @@ impl Opened {
         let request = production_request(*serving_context, requested_pool,
             if args.skip_routed_experts { cuteafd_loader::placement::Onboard::Layers(0) } else { onboard },
             prefill, operation, crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
-        let mut admitted = ProductionInput { decode_graphs: args.decode_graphs, expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
+        let admitted = ProductionInput { decode_graphs: args.decode_graphs,
+            decode_graph_buckets: args.decode_graph_buckets.into(),
+            expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!native
                 && !core.as_ref().is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some())), blas, target,
@@ -2197,13 +2665,11 @@ impl Opened {
         let selection_dump_active = engine.selection_dump.is_some();
         let loaded_layers = engine.weights.layers.len();
         let has_graph_reserve = graph_reserves.iter().any(|&bytes| bytes > 0);
-        let graphs_enabled = !selection_dump_active
+        let graphs_enabled = args.decode_graphs
+            && !selection_dump_active
             && loaded_layers == self.cfg.layers
             && has_graph_reserve;
-        engine.set_decode_graphs(args.decode_graphs && graphs_enabled);
-        if graphs_enabled {
-            engine.configure_graph_cache(&admitted.graphs, &graph_reserves, &graph_bootstraps)?;
-        }
+        engine.set_decode_graphs(graphs_enabled);
         check_decode_graph_buckets_graph_prereqs(
             self.cfg.family_id(),
             args.decode_graph_buckets,
@@ -2218,8 +2684,32 @@ impl Opened {
             "decode-graph-buckets",
             if buckets_active { "on" } else { "off" },
         );
-        for rank in 0..admitted.graphs.ranks().len() {
-            let reserve = admitted.graphs.reserve_policy(rank)?;
+        let attach_policies = if graphs_enabled {
+            let ranks = admitted.graphs.ranks().len();
+            let eligibility = admitted.graphs.eligibility();
+            let planned = cuteafd_loader::placement::graph_reserve::glm_buckets(
+                args.decode_graph_buckets.into(), eligibility,
+            ).map_err(anyhow::Error::msg)?;
+            ensure!(
+                planned == admitted.graphs.buckets(),
+                "{}: admitted bucket mode ({}) differs from startup eligibility ({planned})",
+                self.cfg.family_id(),
+                admitted.graphs.buckets(),
+            );
+            let policies = (0..ranks)
+                .map(|rank| attach_reserve(
+                    admitted.graphs.family(), ranks, rank, eligibility,
+                    args.decode_graph_buckets, buckets_active,
+                ))
+                .collect::<Result<Vec<_>>>()?;
+            engine.configure_graph_cache(&policies, &graph_bootstraps)?;
+            policies
+        } else {
+            (0..admitted.graphs.ranks().len())
+                .map(|rank| admitted.graphs.reserve_policy(rank).map_err(|e| anyhow::anyhow!("{e}")))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (rank, reserve) in attach_policies.iter().enumerate() {
             tracing::info!(rank, reserve = reserve.bytes, source = reserve.source,
                 base = reserve.base_bytes, base_source = reserve.base_source,
                 extra = reserve.extra_bytes, extra_source = reserve.extra_source,
@@ -2228,8 +2718,7 @@ impl Opened {
         }
         engine.check_tp2_routes(transport.as_mut().map(|t| (t, &runtime)))?;
         self.startup_probe(&devices, "glm/graphs-before-serving", None, false)?;
-        for rank in 0..admitted.graphs.ranks().len() {
-            let reserve = admitted.graphs.reserve_policy(rank)?;
+        for (rank, reserve) in attach_policies.iter().enumerate() {
             tracing::info!(rank, reserve = reserve.bytes, source = reserve.source,
                 base = reserve.base_bytes, base_source = reserve.base_source,
                 extra = reserve.extra_bytes, extra_source = reserve.extra_source,

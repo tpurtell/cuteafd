@@ -6,8 +6,11 @@
 //! the shared zero-waste bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (`--decode-graph-buckets auto|on`)
 //! with no rank-local startup prewarm.
 //! Reserves are sized through the shared `graph_reserve::resolve_working_set` rule from
-//! measured exact-row C1 `(w1, step_growth, capture_growth)` inputs, which stay the charge
-//! for every bucket mode so `DECODE_GRAPH_BUCKETS=off` (and exact-row fallback) remains safe.
+//! mode-dependent measured `(w1, step_growth, capture_growth)` inputs: exact-row launches
+//! (`DECODE_GRAPH_BUCKETS=off`, or `auto` on ineligible layouts) charge the exact-row C1
+//! census, while eligible bucketed launches (`DECODE_GRAPH_BUCKETS=auto|on`) charge the
+//! Stage 2 measured `C1..C16` bucketed plateaus (#315) with exact-row step/capture upper
+//! bounds.
 use crate::families::glm5::GlmVariant;
 use crate::placement::graph_reserve::WorkingSet;
 
@@ -40,10 +43,12 @@ impl GlmPrewarmFamily {
     }
 }
 
-/// Measured short + 32K C1 exact-row working-set inputs for GLM 5.3 / Mistral Large 4.
+/// Measured working-set inputs for GLM 5.3 / Mistral Large 4 rank-local decode graphs.
 ///
-/// Shipping-config C1 census (donor-off, no-prewarm, normalized non-indexer keys,
-/// `MIN_PAGE_STRIDE=64`, head `1c58d8fce0`, `GRAPH_TRACE` at 1536 MiB ceiling):
+/// Exact-row (`buckets == false`, i.e., `DECODE_GRAPH_BUCKETS=off` or `auto` on ineligible
+/// layouts — `ATTENTION_PLACEMENT=layers`, EXLR8 native checkpoints, or static per-tensor
+/// W8A8 dense FFN): shipping-config short + 32K C1 census (donor-off, no-prewarm, normalized
+/// non-indexer keys, `MIN_PAGE_STRIDE=64`, head `1c58d8fce0`, `GRAPH_TRACE` at 1536 MiB ceiling):
 /// - GLM 5.3 1x RTX min (`k8-compact`, `heads`, DFlash2 whole): W1 174 MiB,
 ///   step 24 MiB, capture 4 MiB -> soft 270 / hard 278 MiB.
 /// - GLM 5.3 2x RTX max (`k8-compact`, `context`, DFlash2 remote): W1 350/354 MiB,
@@ -53,27 +58,35 @@ impl GlmPrewarmFamily {
 /// - Mistral Large 4 1x RTX (scaled from GLM 5.3 1x by 88/78 layers; unmeasured / non-gated):
 ///   W1 196 MiB, step 28 MiB, capture 4 MiB -> soft 292 / hard 300 MiB.
 ///
-/// Soft and hard caps are derived by `graph_reserve::resolve_working_set`.
-///
-/// Exact-row reserve constants stay unchanged so `DECODE_GRAPH_BUCKETS=off` (and `auto`
-/// fallback) remains safe; the reserve is admitted before buckets resolve. Measured Stage 2
-/// zero-waste buckets-on `graph_arena_bytes` / `C1..C16` plateau census (`#315`,
-/// `peerswarm.state/work/data/2026/12/06/glm5-live-315-qual/STAGE2_REPORT.md`), in MiB:
-/// - `glm53-min` (`rtx0`): `first_request` 18 (off 64), `C1..C16` plateau 76 (off 252, -69.8%,
-///   reserve 278).
+/// Zero-waste bucketed (`buckets == true`, i.e., `DECODE_GRAPH_BUCKETS=auto|on` resolving
+/// bucketed graphs on eligible rank-local layouts): measured Stage 2 `C1..C16` full-bucket
+/// plateaus (`#315`, `peerswarm.state/work/data/2026/12/06/glm5-live-315-qual/STAGE2_REPORT.md`
+/// §5, identical across all 3 ABBA pairs, `ready = 0`), keeping the exact-row `step_growth`
+/// and `4 MiB` `capture_growth` as conservative upper bounds for long-context 32K page-table
+/// width growth and adaptive soft-cap headroom:
+/// - `glm53-min` (`rtx0`): `first_request` 18 (off 64), `C1..C16` plateau 76 (off 252, -69.8%)
+///   -> W1 76 MiB, step 24 MiB, capture 4 MiB -> soft 172 / hard 180 MiB (-98 MiB vs exact-row).
 /// - `glm53-max` (`rtx0/rtx1`): `first_request` 40/40 (off 126/122), `C1..C16` plateau 146/142
-///   (off 422/434, -66.4% combined / -65.4% and -67.3% per rank, reserve 454/458).
-/// - `ml4-min` (`rtx0`): `first_request` 20 (off 28), `C1..C16` plateau 74 (off 280, -73.6%,
-///   reserve 300).
+///   (off 422/434, -65.4%/-67.3%) -> W1 146/142 MiB, step 38/40 MiB, capture 4/4 MiB
+///   -> soft 242/238 / hard 250/246 MiB (-204/-212 MiB vs exact-row).
+/// - `ml4-min` (`rtx0`): `first_request` 20 (off 28), `C1..C16` plateau 74 (off 280, -73.6%)
+///   -> W1 74 MiB, step 28 MiB, capture 4 MiB -> soft 170 / hard 178 MiB (-122 MiB vs exact-row).
 /// - `ml4-max` (`rtx0/rtx1`): `first_request` 60/60 (off 124/122), `C1..C16` plateau 216/212
-///   (off 346/340, -37.6%, reserve 396/394).
-pub fn glm_working_set(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> WorkingSet {
+///   (off 346/340, -37.6%) -> W1 216/212 MiB, step 34/36 MiB, capture 4/4 MiB
+///   -> soft 312/308 / hard 320/316 MiB (-76/-78 MiB vs exact-row).
+///
+/// Soft and hard caps are derived by `graph_reserve::resolve_working_set`.
+pub fn glm_working_set(family: GlmPrewarmFamily, ranks: usize, rank: usize, buckets: bool) -> WorkingSet {
     let idx = rank.min(1);
-    let (w1_mib, step_growth, capture_growth_mib) = match (family, ranks) {
-        (GlmPrewarmFamily::Glm5, 0 | 1) => (174, 24 << 20, 4),
-        (GlmPrewarmFamily::Glm5, _) => [(350, 38 << 20, 4), (354, 40 << 20, 4)][idx],
-        (GlmPrewarmFamily::MistralLarge4, 0 | 1) => (196, 28 << 20, 4),
-        (GlmPrewarmFamily::MistralLarge4, _) => [(292, 34 << 20, 4), (290, 36 << 20, 4)][idx],
+    let (w1_mib, step_growth, capture_growth_mib) = match (family, ranks, buckets) {
+        (GlmPrewarmFamily::Glm5, 0 | 1, false) => (174, 24 << 20, 4),
+        (GlmPrewarmFamily::Glm5, 0 | 1, true) => (76, 24 << 20, 4),
+        (GlmPrewarmFamily::Glm5, _, false) => [(350, 38 << 20, 4), (354, 40 << 20, 4)][idx],
+        (GlmPrewarmFamily::Glm5, _, true) => [(146, 38 << 20, 4), (142, 40 << 20, 4)][idx],
+        (GlmPrewarmFamily::MistralLarge4, 0 | 1, false) => (196, 28 << 20, 4),
+        (GlmPrewarmFamily::MistralLarge4, 0 | 1, true) => (74, 28 << 20, 4),
+        (GlmPrewarmFamily::MistralLarge4, _, false) => [(292, 34 << 20, 4), (290, 36 << 20, 4)][idx],
+        (GlmPrewarmFamily::MistralLarge4, _, true) => [(216, 34 << 20, 4), (212, 36 << 20, 4)][idx],
     };
     WorkingSet { w1: w1_mib << 20, step_growth, capture_growth: capture_growth_mib << 20 }
 }
@@ -160,9 +173,12 @@ mod tests {
         for family in [GlmPrewarmFamily::Glm5, GlmPrewarmFamily::MistralLarge4] {
             for ranks in [1, 2] {
                 for rank in 0..ranks {
-                    let measured = glm_working_set(family, ranks, rank);
-                    assert!(measured.w1 > 0 && measured.w1 % CHUNK == 0, "{family:?} ranks={ranks} rank={rank}");
-                    assert!(measured.step_growth > 0 && measured.capture_growth > 0);
+                    for buckets in [false, true] {
+                        let measured = glm_working_set(family, ranks, rank, buckets);
+                        assert!(measured.w1 > 0 && measured.w1 % CHUNK == 0,
+                            "{family:?} ranks={ranks} rank={rank} buckets={buckets}");
+                        assert!(measured.step_growth > 0 && measured.capture_growth > 0);
+                    }
                     assert!(glm_bootstrap_bytes(family, ranks, rank) > 0);
                 }
             }
@@ -172,19 +188,35 @@ mod tests {
     #[test]
     fn working_set_inputs_derive_expected_soft_and_hard_caps() {
         use crate::placement::graph_reserve::resolve_working_set;
-        for (family, ranks, rank, soft_mib, hard_mib) in [
-            (GlmPrewarmFamily::Glm5, 1, 0, 270, 278),
-            (GlmPrewarmFamily::Glm5, 2, 0, 446, 454),
-            (GlmPrewarmFamily::Glm5, 2, 1, 450, 458),
-            (GlmPrewarmFamily::MistralLarge4, 1, 0, 292, 300),
-            (GlmPrewarmFamily::MistralLarge4, 2, 0, 388, 396),
-            (GlmPrewarmFamily::MistralLarge4, 2, 1, 386, 394),
+        // Exact-row (`buckets = false`) figures remain completely unchanged.
+        for (family, ranks, rank, exact_w1, exact_soft, exact_hard, bucket_w1, bucket_soft, bucket_hard, reclaimed_mib) in [
+            (GlmPrewarmFamily::Glm5, 1, 0, 174u64, 270u64, 278u64, 76u64, 172u64, 180u64, 98u64),
+            (GlmPrewarmFamily::Glm5, 2, 0, 350, 446, 454, 146, 242, 250, 204),
+            (GlmPrewarmFamily::Glm5, 2, 1, 354, 450, 458, 142, 238, 246, 212),
+            (GlmPrewarmFamily::MistralLarge4, 1, 0, 196, 292, 300, 74, 170, 178, 122),
+            (GlmPrewarmFamily::MistralLarge4, 2, 0, 292, 388, 396, 216, 312, 320, 76),
+            (GlmPrewarmFamily::MistralLarge4, 2, 1, 290, 386, 394, 212, 308, 316, 78),
         ] {
-            let measured = glm_working_set(family, ranks, rank);
-            let policy = resolve_working_set(None, None, None, rank, measured).unwrap();
-            assert_eq!((policy.base_bytes, policy.bytes), (soft_mib << 20, hard_mib << 20),
-                "{family:?} ranks={ranks} rank={rank}");
-            assert_eq!(policy.growth_headroom, Some(8 << 20));
+            let off_ws = glm_working_set(family, ranks, rank, false);
+            assert_eq!(off_ws.w1, exact_w1 << 20, "{family:?} {ranks}x/{rank} exact w1");
+            let off = resolve_working_set(None, None, None, rank, off_ws).unwrap();
+            assert_eq!((off.base_bytes, off.bytes), (exact_soft << 20, exact_hard << 20),
+                "{family:?} {ranks}x/{rank} exact caps");
+            assert_eq!(off.growth_headroom, Some(8 << 20));
+
+            let on_ws = glm_working_set(family, ranks, rank, true);
+            assert_eq!(on_ws.w1, bucket_w1 << 20, "{family:?} {ranks}x/{rank} bucketed w1");
+            assert_eq!(on_ws.step_growth, off_ws.step_growth);
+            assert_eq!(on_ws.capture_growth, off_ws.capture_growth);
+            let on = resolve_working_set(None, None, None, rank, on_ws).unwrap();
+            assert_eq!((on.base_bytes, on.bytes), (bucket_soft << 20, bucket_hard << 20),
+                "{family:?} {ranks}x/{rank} bucketed caps");
+            assert_eq!(on.growth_headroom, Some(8 << 20));
+            // Comfortable headroom above Stage 2 full-bucket plateau (96 MiB soft / 104 MiB hard).
+            assert!(on.base_bytes >= on_ws.w1 + (96 << 20));
+            assert!(on.bytes >= on_ws.w1 + (104 << 20));
+            assert_eq!(off.bytes - on.bytes, reclaimed_mib << 20,
+                "{family:?} {ranks}x/{rank} reclaimed bytes");
         }
     }
 

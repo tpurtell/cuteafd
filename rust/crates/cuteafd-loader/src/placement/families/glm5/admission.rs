@@ -423,6 +423,9 @@ pub struct TargetFacts {
     pub hooks: Vec<HookBuffers>,
     pub embedding_read: Option<crate::shared::dense_read::ReadBatch>,
     pub native_load: Option<NativeLoad>,
+    /// True when any non-core layer's FFN declares static per-tensor W8A8
+    /// (`glm_ffn_*_pt_m64`, which has no `*_live` bucketed dispatcher).
+    pub static_w8a8_mlp: bool,
 }
 
 impl TargetFacts {
@@ -454,13 +457,26 @@ impl TargetFacts {
         let weights = embedding.iter().map(|&home| Ok((home, WeightInventory::from_checkpoint(
             checkpoint, gpus, layers, attention_owners, native_bf16, false, home)?)))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let core_inventory = crate::families::glm5::core::CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+        let mut static_w8a8_mlp = false;
+        for layer in 0..layers {
+            if let Some(gate) = cfg.stem(layer, crate::families::glm5::names::Operand::Gate) {
+                let gate_weight = format!("{gate}.weight");
+                let core_gate = core_inventory.get_weight(&gate_weight).is_some()
+                    || core_inventory.native.contains_key(&gate);
+                if !core_gate && checkpoint.module_numerics(&gate)? == crate::plan::checkpoint::ModuleNumerics::W8A8 {
+                    static_w8a8_mlp = true;
+                    break;
+                }
+            }
+        }
         let hooks = (0..gpus).map(|rank| HookBuffers { device: rank as u8,
             maximum_pages: 1, native: None, core: core.map(|core| core.ranks[rank].clone()),
             shared_workspace: None, }).collect();
         let row = cfg.hidden.checked_mul(2).context("GLM embedding row overflow")?;
         let embedding_read = Some(crate::shared::dense_read::ReadBatch::new(
             cfg.vocab_size, row, row, crate::shared::dense_read::STEP_BYTES)?);
-        Ok(Self { weights, hooks, embedding_read, native_load: None })
+        Ok(Self { weights, hooks, embedding_read, native_load: None, static_w8a8_mlp })
     }
 
     pub fn native(selection: &crate::plan::exlr8::dense::DenseSelection, layers: usize,
@@ -482,7 +498,7 @@ impl TargetFacts {
             device: rank as u8, maximum_pages: 1, native: Some(layouts.clone()), core: None,
             shared_workspace: Some(workspace.clone()), }).collect();
         Ok(Self { weights: vec![(EmbeddingHome::Device(0), weights)], hooks,
-            embedding_read: None, native_load: Some(load) })
+            embedding_read: None, native_load: Some(load), static_w8a8_mlp: false })
     }
 }
 
@@ -918,6 +934,7 @@ impl DraftFacts {
 /// assembler runs; none of them may be changed by a failed allocation.
 pub struct ProductionInput<'a> {
     pub decode_graphs: bool,
+    pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     pub expert_usage: bool,
     pub cfg: &'a GlmDsaConfig,
     pub layers: usize,
@@ -1093,7 +1110,18 @@ impl<'a> ProductionInput<'a> {
         {
             return Err(invalid("incomplete production geometry"));
         }
-        let TargetFacts { mut weights, hooks, embedding_read, native_load } = self.target;
+        let TargetFacts { mut weights, hooks, embedding_read, native_load, static_w8a8_mlp } = self.target;
+        let bucket_eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
+            decode_graphs: self.decode_graphs,
+            decode_rows: super::DECODE_ROWS as u32,
+            attention: self.attention,
+            exlr8_native: native_load.is_some(),
+            static_w8a8_mlp,
+        };
+        let _ = crate::placement::graph_reserve::glm_buckets(
+            self.decode_graph_buckets,
+            bucket_eligibility,
+        ).map_err(Refusal::InvalidFact)?;
         for (_, inventory) in &mut weights {
             inventory.add_rotary(self.context, self.cfg.qk_rope_head_dim)
                 .map_err(|error| invalid(&error.to_string()))?;
@@ -1288,7 +1316,7 @@ impl<'a> ProductionInput<'a> {
                 else if count < routed { self.spark_ranks } else { 0 };
             recipe.graphs.push(Case { when, value: StartupGraphs::with_family(
                 GlmPrewarmFamily::of(&self.cfg.variant), self.context,
-                self.attention, self.gpus, &layers, return_ranks)?.with_decode_graphs(self.decode_graphs) });
+                self.gpus, &layers, return_ranks, self.decode_graph_buckets, bucket_eligibility)? });
             local.insert(count, inventory);
         }
         if self.skip_routed_experts {
@@ -1718,12 +1746,16 @@ fn ordinary_heap_subset(component: &Component) -> bool {
     }
 }
 
-/// Exact-row rank-local decode graph admission for GLM 5.3 / Mistral Large 4.
-/// Reserves use the shared working-set reserve policy (`S + max(20% S, 100 MB)`
+/// Mode-dependent rank-local decode graph admission for GLM 5.3 / Mistral Large 4.
+/// Reserves use the shared working-set reserve policy (`S + max(20% S, 100 MB, 2x step)`
 /// rounded up to 2 MiB, retaining the 96 MiB floor), with zero rank-local startup prewarm.
+/// Exact-row launches (`buckets = false`) keep the exact-row C1 census; eligible bucketed
+/// launches (`buckets = true`) charge the Stage 2 measured bucketed plateaus (#315).
 #[derive(Debug, Clone)]
 pub struct StartupGraphs {
     enabled: bool,
+    buckets: bool,
+    eligibility: crate::placement::graph_reserve::GlmBucketEligibility,
     family: GlmPrewarmFamily,
     context: u64,
     attention: AttentionPlacement,
@@ -1737,12 +1769,33 @@ impl StartupGraphs {
     /// GLM 5.3's exact-row W1 working-set reserve.
     pub fn new(context: u64, attention: AttentionPlacement, gpus: usize,
         layers: &[GlmGraphLayer], return_ranks: usize) -> Result<Self, Refusal> {
-        Self::with_family(GlmPrewarmFamily::Glm5, context, attention, gpus, layers, return_ranks)
+        let eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
+            decode_graphs: true,
+            decode_rows: super::DECODE_ROWS as u32,
+            attention,
+            exlr8_native: false,
+            static_w8a8_mlp: false,
+        };
+        Self::with_family(
+            GlmPrewarmFamily::Glm5, context, gpus, layers, return_ranks,
+            crate::serving_capacity::decode_graph_buckets::BucketsMode::Off, eligibility,
+        )
     }
 
-    /// A glm5-engine family's exact-row W1 working-set reserve for this layout.
-    pub fn with_family(family: GlmPrewarmFamily, context: u64, attention: AttentionPlacement,
-        gpus: usize, layers: &[GlmGraphLayer], _return_ranks: usize) -> Result<Self, Refusal> {
+    /// A glm5-engine family's working-set reserve validated against its requested bucket mode
+    /// and eligibility facts by construction (`buckets == glm_buckets(mode, eligibility)`).
+    pub fn with_family(
+        family: GlmPrewarmFamily,
+        context: u64,
+        gpus: usize,
+        layers: &[GlmGraphLayer],
+        _return_ranks: usize,
+        mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        eligibility: crate::placement::graph_reserve::GlmBucketEligibility,
+    ) -> Result<Self, Refusal> {
+        let attention = eligibility.attention;
+        let buckets = crate::placement::graph_reserve::glm_buckets(mode, eligibility)
+            .map_err(Refusal::InvalidFact)?;
         if context == 0 { return Err(invalid("zero graph context")); }
         if !(1..=2).contains(&gpus) || layers.is_empty()
             || (attention != AttentionPlacement::Heads && gpus != 2)
@@ -1757,7 +1810,7 @@ impl StartupGraphs {
         let mut bootstraps = Vec::with_capacity(gpus);
         let mut soft_caps = Vec::with_capacity(gpus);
         for rank in 0..gpus {
-            let measured = glm_working_set(family, gpus, rank);
+            let measured = glm_working_set(family, gpus, rank, buckets);
             let bootstrap = glm_bootstrap_bytes(family, gpus, rank);
             let policy = crate::placement::graph_reserve::current_working_set(rank, measured)
                 .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
@@ -1771,10 +1824,13 @@ impl StartupGraphs {
             bootstraps.push(bootstrap);
             soft_caps.push(policy.base_bytes);
         }
-        Ok(Self { enabled: true, family, context, attention, layers: layers.to_vec(), ranks, bootstraps, soft_caps })
+        Ok(Self { enabled: eligibility.decode_graphs, buckets, eligibility, family, context, attention,
+            layers: layers.to_vec(), ranks, bootstraps, soft_caps })
     }
 
     pub fn family(&self) -> GlmPrewarmFamily { self.family }
+    pub fn buckets(&self) -> bool { self.buckets }
+    pub fn eligibility(&self) -> crate::placement::graph_reserve::GlmBucketEligibility { self.eligibility }
     pub fn ranks(&self) -> &[GraphRank] { &self.ranks }
     pub fn bootstraps(&self) -> &[u64] { &self.bootstraps }
     pub fn soft_caps(&self) -> &[u64] { &self.soft_caps }
@@ -1784,26 +1840,14 @@ impl StartupGraphs {
         GraphSet { ranks: self.ranks.clone(), lifetime: crate::placement::Lifetime::Startup, shapes: 0 }
     }
 
-    /// This layout's checked-in C1 working-set inputs before user overrides.
+    /// This layout's checked-in working-set inputs before user overrides.
     pub fn default_reserve(&self, rank: usize) -> crate::placement::graph_reserve::WorkingSet {
-        crate::placement::graph_reserve::glm_default(self.family, self.ranks.len(), rank)
-    }
-
-    fn with_decode_graphs(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
+        crate::placement::graph_reserve::glm_default(self.family, self.ranks.len(), rank, self.buckets)
     }
 
     pub fn reserve_policy(&self, rank: usize) -> Result<crate::placement::graph_reserve::Resolved, Refusal> {
-        use crate::placement::graph_reserve;
-        let measured = self.default_reserve(rank);
-        (if self.enabled { graph_reserve::current_working_set(rank, measured) } else {
-            graph_reserve::resolve_working_set(Some("0"), None, None, rank, measured).map(|mut policy| {
-                policy.source = "DECODE_GRAPHS=off";
-                policy.base_source = policy.source;
-                policy
-            })
-        }).map_err(|error| Refusal::InvalidFact(error.to_string()))
+        crate::placement::graph_reserve::glm_current(self.family, self.ranks.len(), rank, self.enabled, self.buckets)
+            .map_err(|error| Refusal::InvalidFact(error.to_string()))
     }
 
     pub fn reserves(&self) -> Result<Vec<u64>, Refusal> {
