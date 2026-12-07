@@ -106,12 +106,31 @@ impl ForwardLayout {
             return Ok(self.validate(b.rows, base, [16; 5], &[3, 4])?.to_vec());
         };
         let [key, value, slots, key_cache, value_cache] = base;
+        // The writer's strides (`gqa_bms_seal.py` host checks): a non-negative 16 B multiple
+        // between request slots of at least one slot's 64 rows, and `C` between launch rows
+        // in prefill or 0 in decode and verify (no launch rows written).
+        let c = i64::try_from(channels).map_err(|_| invalid("BMS channels"))?;
+        if bms.staging_slot_stride < 64 * c || bms.staging_slot_stride % 8 != 0
+            || (bms.launch_rows_stride != 0 && bms.launch_rows_stride != c) {
+            return Err(invalid("BMS staging slot stride or launch rows stride"));
+        }
         // The staging view is this layer's open pages from the first request slot: at
-        // least one slot's 64 rows; its slot stride is the export's geometry.
+        // least one slot's 64 rows (`[slot][layer][64][C]`, slots `staging_slot_stride` apart).
         Ok(self.validate(b.rows, [key, value, slots, key_cache, value_cache,
             (bms.staging, bytes(64, channels * 2)?), (bms.staging_slots, bytes(b.rows, 4)?),
             (bms.rows, bytes(b.rows, channels * 2)?)], [16, 16, 16, 16, 16, 16, 4, 16], &[3, 4, 5, 7])?.to_vec())
     }
+}
+
+/// The exported scalars: `rows`, and a BMS writer's `staging_slot_stride` and
+/// `launch_rows_stride` after it ([`ForwardLayout::from_spec`]'s kinds).
+fn scalar_metadata(layout: ForwardLayout) -> serde_json::Value {
+    let mut scalars = vec![serde_json::json!({"name": "rows", "type": "int32"})];
+    if layout.kind.kv_heads().is_some() && layout.kv_layout.bms().is_some() {
+        scalars.extend([serde_json::json!({"name": "staging_slot_stride", "type": "int64"}),
+            serde_json::json!({"name": "launch_rows_stride", "type": "int64"})]);
+    }
+    serde_json::Value::Array(scalars)
 }
 
 pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<ForwardLayout> {
@@ -145,7 +164,7 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<F
         || pointers.iter().zip(layout.kind.pointer_names(layout.kv_layout).iter().zip(operands))
             .any(|(p, (name, (dtype, shape, role)))| p["name"] != *name || p["dtype"] != *dtype
                 || p["shape"] != *shape || p["role"] != *role)
-        || entry["scalars"] != serde_json::json!([{"name":"rows","type":"int32"}]) {
+        || entry["scalars"] != scalar_metadata(layout) {
         return Err(invalid("forward exported operand or operation contract"));
     }
     Ok(layout)
@@ -168,20 +187,20 @@ pub struct KvBatch {
     pub bms: Option<BmsWriterBatch>,
 }
 
-/// A BMS record writer's operands after its K1 writer's ([`BMS_WRITER_POINTERS`]).
+/// A BMS record writer's operands after its K1 writer's ([`BMS_WRITER_POINTERS`]), in agy's
+/// locked MiniMax ABI: every buffer row-major with `[K | V]` rows of `C` BF16 channels
+/// (`[V]` for `i8:i4m`), like every GQA family's.
 #[derive(Clone, Copy)]
 pub struct BmsWriterBatch {
-    /// This layer's open-page staging from request slot 0, plane-major
-    /// (`[slot][layer][plane][64][kv_heads x 128]`).
+    /// This layer's open-page staging from request slot 0 (`[slot][layer][64][C]`).
     pub staging: Buffer,
     /// Each row's staging slot, `i32`; `-1` writes the row without staging it.
     pub staging_slots: Buffer,
-    /// The launch's BF16 BMS rows, plane-major (`[plane][rows][kv_heads x 128]`), read by
-    /// prefill seals.
+    /// The launch's BF16 BMS rows (`[rows][C]`), read by prefill seals.
     pub rows: Buffer,
-    /// BF16 elements between request slots of the staging.
+    /// BF16 elements between request slots of the staging (`layers x 64 x C`).
     pub staging_slot_stride: i64,
-    /// BF16 elements between launch rows in prefill; 0 in decode (no launch rows written).
+    /// BF16 elements between launch rows: `C` in prefill, 0 in decode (no launch rows written).
     pub launch_rows_stride: i64,
 }
 
@@ -333,11 +352,22 @@ mod tests {
                     format!("[rows,{channels}]")];
                 let dtypes = ["bfloat16", "bfloat16", "int64", "uint8", "uint8", "bfloat16", "int32", "bfloat16"];
                 let roles = ["in", "in", "in", "out", "out", "out", "in", "out"];
-                let entry = serde_json::json!({"op": kind.op(), "scalars": [{"name":"rows","type":"int32"}],
+                let scalars = serde_json::json!([{"name":"rows","type":"int32"},
+                    {"name":"staging_slot_stride","type":"int64"}, {"name":"launch_rows_stride","type":"int64"}]);
+                let entry = serde_json::json!({"op": kind.op(), "scalars": scalars,
                     "pointers": (0..8).map(|i| serde_json::json!({"name": kind.pointer_names(layout)[i],
                         "dtype": dtypes[i], "shape": shapes[i], "role": roles[i]})).collect::<Vec<_>>()});
                 let got = validate_entry(&export, &entry).unwrap();
                 assert_eq!(got.kv_layout, layout);
+                // The manifest's scalar metadata names both strides (SparkInfer's 3-scalar
+                // writers); a 1-scalar entry, or one missing either stride, is not this ABI.
+                for wrong_scalars in [serde_json::json!([{"name":"rows","type":"int32"}]),
+                    serde_json::json!([{"name":"rows","type":"int32"}, {"name":"staging_slot_stride","type":"int64"}]),
+                    serde_json::json!([{"name":"rows","type":"int32"}, {"name":"launch_rows_stride","type":"int64"},
+                        {"name":"staging_slot_stride","type":"int64"}])] {
+                    let mut wrong = entry.clone(); wrong["scalars"] = wrong_scalars;
+                    assert!(validate_entry(&export, &wrong).is_err());
+                }
                 let mut wrong = export.clone(); wrong.geometry["staging_channels"] = (channels * 2).into();
                 assert!(ForwardLayout::from_spec(&wrong).is_err());
                 let mut wrong = export.clone(); wrong.pointers.truncate(5);
@@ -352,6 +382,15 @@ mod tests {
                         staging_slot_stride: 64 * channels as i64, launch_rows_stride: channels as i64 }) };
                 assert_eq!(got.kv(batch).unwrap().len(), 8);
                 assert!(got.kv(KvBatch { bms: None, ..batch }).is_err());
+                // Strides: launch rows exactly `C` apart in prefill or 0 in decode; slots a 16 B
+                // multiple holding at least one slot's 64 rows.
+                let decode = BmsWriterBatch { launch_rows_stride: 0, ..batch.bms.unwrap() };
+                assert!(got.kv(KvBatch { bms: Some(decode), ..batch }).is_ok());
+                for (slot, rows) in [(64 * channels as i64, channels as i64 * 2), (64 * channels as i64, channels as i64 / 2),
+                    (64 * channels as i64 - 8, channels as i64), (64 * channels as i64 + 4, channels as i64), (-8, 0)] {
+                    let wrong = BmsWriterBatch { staging_slot_stride: slot, launch_rows_stride: rows, ..batch.bms.unwrap() };
+                    assert!(got.kv(KvBatch { bms: Some(wrong), ..batch }).is_err(), "{slot} {rows}");
+                }
                 let short = BmsWriterBatch { rows: Buffer { bytes: 7 * channels * 2 - 1, ..buffer(7) }, ..batch.bms.unwrap() };
                 assert!(got.kv(KvBatch { bms: Some(short), ..batch }).is_err());
                 let pages = KvBatch { key_cache: Buffer { bytes: 11 * 64 * k.record, ..buffer(3) }, ..batch };

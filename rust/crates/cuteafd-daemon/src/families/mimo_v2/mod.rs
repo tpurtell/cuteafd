@@ -265,6 +265,28 @@ impl EngineArgs {
 }
 
 #[cfg(test)]
+mod golden_piece_tests {
+    use super::golden_pieces;
+
+    /// Over BMS pages the golden's prefill chunks are legal BMS units and its decode steps stay
+    /// in their page; K1 records keep the requested sizes.
+    #[test]
+    fn golden_chunks_and_steps_respect_bms_page_ends() {
+        assert_eq!(golden_pieces(0..200, 100, true, false), [0..100, 100..128, 128..200]);
+        assert_eq!(golden_pieces(0..200, 100, false, false), [0..100, 100..200]);
+        assert_eq!(golden_pieces(60..70, 4, true, true), [60..64, 64..68, 68..70]);
+        assert_eq!(golden_pieces(62..70, 8, true, true), [62..64, 64..70]);
+        assert_eq!(golden_pieces(62..70, 8, false, true), [62..70]);
+        for piece in golden_pieces(0..300, 100, true, false) {
+            assert!(crate::shared::bms_seal::packable(&[(piece.start, piece.len())]), "{piece:?}");
+        }
+        for piece in golden_pieces(65..400, 16, true, true) {
+            assert!(piece.len() <= cuteafd_core::max_verify_drafts(piece.start) + 1, "{piece:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod draft_storage_tests {
     use super::*;
     use clap::Parser;
@@ -1783,6 +1805,23 @@ impl GoldenDump {
     }
 }
 
+/// The golden's calls over `rows`, at most `step` rows each. Over BMS pages (`bms`) a prefill
+/// chunk resuming mid-page first finishes its page (one legal BMS unit), and a decode step
+/// (`decode`) never crosses a page end (the verify clamp, `max_verify_drafts + 1` rows).
+fn golden_pieces(rows: std::ops::Range<usize>, step: usize, bms: bool, decode: bool) -> Vec<std::ops::Range<usize>> {
+    let mut pieces = Vec::new();
+    let mut first = rows.start;
+    while first < rows.end {
+        let mut n = step.max(1).min(rows.end - first);
+        if bms && (decode || first % cuteafd_core::KV_BMS_SEAL_ROWS != 0) {
+            n = n.min(cuteafd_core::max_verify_drafts(first) + 1);
+        }
+        pieces.push(first..first + n);
+        first += n;
+    }
+    pieces
+}
+
 fn golden_body(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'_>) -> Result<()> {
     if let Some(dir) = &args.draft_oracle {
         return draft_oracle(args, opened, engine, dir);
@@ -1876,8 +1915,8 @@ fn golden_body(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'
     } else { None };
     let mut logits = None;
     let mut prefill_metrics = crate::shared::golden_scores::RowMetrics::default();
-    for first in (0..prefill).step_by(chunk) {
-        let n = chunk.min(prefill - first);
+    for rows in golden_pieces(0..prefill, chunk, engine.bms_pages(), false) {
+        let (first, n) = (rows.start, rows.len());
         let mut prefill_compare = |layer: usize, stream: &[u8]| compare(layer, first, stream, &mut worst);
         let hook = (!unit_execution).then_some(&mut prefill_compare as &mut dyn FnMut(usize, &[u8]) -> Result<()>);
         let forced = args.teacher_force.then_some(&forced as &dyn Fn(usize) -> Option<Vec<u8>>);
@@ -1912,14 +1951,12 @@ fn golden_body(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'
     let started = Instant::now();
     let mut decode_worst = Vec::new();
     let mut decode_logits: Vec<f32> = Vec::new();
-    let mut position = prefill;
     let mut step_times = Vec::new();
-    while position < tokens.len() {
+    for rows in golden_pieces(prefill..tokens.len(), args.step_rows, engine.bms_pages(), true) {
         let step_started = Instant::now();
-        let n = args.step_rows.min(tokens.len() - position);
-        let first = position;
+        let (first, n) = (rows.start, rows.len());
         let mut step_compare = |layer: usize, stream: &[u8]| compare(layer, first, stream, &mut decode_worst);
-        if let Some(logits) = engine.verify(&mut [(&mut placement, n)], &tokens[position..position + n],
+        if let Some(logits) = engine.verify(&mut [(&mut placement, n)], &tokens[first..first + n],
             (!unit_execution).then_some(&mut step_compare as &mut dyn FnMut(usize, &[u8]) -> Result<()>))? {
             // --timing: step times without the scoring copy of every row's logits.
             if !args.timing {
@@ -1928,7 +1965,6 @@ fn golden_body(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine<'
         }
         // Teacher-forced rows are committed: seal the BMS pages they completed.
         engine.seal_committed(&[(&placement, first)])?;
-        position += n;
         step_times.push(step_started.elapsed().as_secs_f64());
     }
     if prefill < tokens.len() {

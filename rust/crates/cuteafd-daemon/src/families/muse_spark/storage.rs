@@ -76,6 +76,11 @@ impl<'a> RankBms<'a> {
             launch_rows: allocate(launch_rows.bytes, Tag::workspace("muse/kv-bms-launch-rows"))? })
     }
 
+    /// The named device owners, as the startup census lists them.
+    pub(crate) fn owners(&self) -> [(&'static str, &Allocation<'a>); 3] {
+        [("bms.open_pages", &self.staging), ("bms.seal_list", &self.seal_list), ("bms.launch_rows", &self.launch_rows)]
+    }
+
     /// The writer's and the seals' view of BMS layer `index`: its staging from slot 0 on (slots
     /// `staging.slot_bytes()` apart) and the launch rows.
     pub(crate) fn layer(&self, index: usize) -> Result<BmsLayer> {
@@ -87,11 +92,15 @@ impl<'a> RankBms<'a> {
 }
 
 impl<'a> RankKv<'a> {
-    /// Observe the two physical backings and each strided FP32 scale subplane.
+    /// Observe the two physical backings, each strided FP32 scale subplane and, with BMS pages,
+    /// the open-page staging, seal list and launch rows.
     pub(crate) fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         cfg: &MuseSparkConfig, ranks: usize) -> Result<()> {
         inventory.device("pool", self.pool.buffer)?;
         inventory.device("rings", self.rings.buffer)?;
+        if let Some(bms) = &self.bms {
+            for (name, owner) in bms.owners() { inventory.device(name, owner.buffer)?; }
+        }
         let heads = cfg.kv_heads / ranks;
         for (name, buffer, format) in [
             ("pool", self.pool.buffer, self.full_format),

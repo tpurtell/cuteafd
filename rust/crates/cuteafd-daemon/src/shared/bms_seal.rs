@@ -18,6 +18,13 @@ use cuteafd_core::{committed_seals, max_verify_drafts, prefill_seal_rows, prefil
 use super::prefill_pipeline::{sequence_units, Unit};
 use std::ops::Range;
 
+/// Whether packed prefill members `(start, rows)` may share one launch over BMS pages: each
+/// member is one whole unit of that launch, so its rows must form a legal BMS unit (a member
+/// resuming mid-page ends at or before that page's end; [`cuteafd_core::prefill_seals`]).
+pub(crate) fn packable(chunks: &[(usize, usize)]) -> bool {
+    chunks.iter().all(|&(start, rows)| rows > 0 && prefill_seals(start..start + rows, start + rows).is_ok())
+}
+
 /// One 64-token page of one request to seal: the pool page holding it, its first row in that
 /// page, the request's open-page staging slot, and where the page's 64 BF16 rows are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +310,14 @@ mod tests {
 
     /// Stage each piece into the one open-page slot, then commit and seal it: a row may only
     /// land in a slot row whose page is sealed or still its own.
+    #[test]
+    fn packed_members_must_each_be_a_legal_bms_unit() {
+        assert!(packable(&[(0, 64), (128, 300), (100, 20), (100, 28)]));
+        assert!(!packable(&[(0, 64), (100, 100)]), "a mid-page member past its page end needs two launches");
+        assert!(!packable(&[(60, 10), (0, 20)]), "a resume at 60 crossing its page end");
+        assert!(!packable(&[(0, 0)]));
+    }
+
     fn eager_append(prefill: usize, rows: usize, pieces: &[Range<usize>]) -> Result<Vec<usize>> {
         let sealer = RecordingSealer::default();
         let units = [10, 11, 12];

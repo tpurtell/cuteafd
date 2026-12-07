@@ -151,7 +151,7 @@ impl<'a> RankResources<'a> {
         let bound = device.run(|| RankPrograms::bind_with_formats(programs, ranks, built.cache.full_format, built.cache.sliding_format))?;
         let bms = cuteafd_loader::families::muse_spark::cache::MuseBmsPlan::new(cfg, &built.cache, usize::try_from(slots)?,
             decode_rows, unit_rows)?;
-        let seal = bms.map(|plan| device.run(|| bind_bms_seal(programs, ranks, &built.cache, plan))).transpose()?;
+        let seal = bms.map(|plan| bind_bms_seal(device, programs, cfg, &built.cache, plan)).transpose()?;
         let core = CorePrograms::load(programs, device, built.projections.get(rank).context("Muse rank projections")?)?;
         let layers = load_rank(device, cfg, checkpoint, &built.layouts, rank, arena)?;
         let kv = RankKv::allocate(device, cfg, &built.cache, placement, rank, slots, decode_rows, unit_rows)?;
@@ -220,18 +220,19 @@ impl<'a> RankResources<'a> {
 
 /// The seal geometry one rank's BMS pages and staging have: the one export a rank's seal
 /// launches bind (every BMS layer's single K|V row plane shares it).
-pub(crate) fn seal_geometry(cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
+pub(crate) fn seal_geometry(cfg: &MuseSparkConfig, cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
     plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealGeometry> {
-    Ok(SealGeometry { kv_format: cache.full_format.label(), page: plan.page, channels: plan.channels })
+    Ok(SealGeometry { kv_format: cache.full_format.label(), kv_heads: cfg.kv_heads / cache.ranks, k_dim: cfg.head_dim,
+        v_dim: cfg.head_dim, page: plan.page, channels: plan.channels })
 }
 
 /// Bind this rank's two seal programs after checking their exported geometry, before any
 /// allocation.
-fn bind_bms_seal<'a>(programs: &'a Programs<'a>, ranks: usize,
+fn bind_bms_seal<'a>(device: Device<'a>, programs: &'a Programs<'a>, cfg: &MuseSparkConfig,
     cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
     plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealPrograms<'a>> {
     let bms = cache.full_format.bms_layout().context("Muse BMS plan without a BMS format")?;
-    bind_seals(programs, super::programs::prefix(ranks)?, bms.program_suffix(), seal_geometry(cache, plan)?)
+    bind_seals(device, programs, super::programs::prefix(cache.ranks)?, bms.program_suffix(), seal_geometry(cfg, cache, plan)?)
 }
 
 /// The seal planes of every BMS layer of a rank, in BMS layer order: one K|V row plane each
@@ -424,8 +425,9 @@ mod bms_tests {
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         let cache = MuseCacheLayout::with_formats(&cfg, 2, I4m, I8)?;
         let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
-        let geometry = seal_geometry(&cache, plan)?;
+        let geometry = seal_geometry(&cfg, &cache, plan)?;
         assert_eq!((geometry.kv_format, geometry.page, geometry.channels), ("i4m", plan.page, 8 * 128));
+        assert_eq!((geometry.kv_heads, geometry.k_dim, geometry.v_dim), (cfg.kv_heads / 2, 64, 64));
         let buffer = |at: usize| Buffer { ptr: at as *mut c_void, bytes: 64, device_id: 0, flags: 0 };
         let layers = [super::super::device::LayerKv::Ring { ring: buffer(1) },
             super::super::device::LayerKv::Paged { cache: buffer(10), bms: Some(super::super::device::BmsLayer {

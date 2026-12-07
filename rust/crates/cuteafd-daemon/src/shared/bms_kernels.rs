@@ -120,18 +120,33 @@ pub(crate) fn writer_pointers(base: &[&'static str]) -> Vec<&'static str> {
 /// checked against the family's storage before binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SealGeometry {
-    /// The launch value (`i4m`, `i8:i4m`, ...).
+    /// The sealed record's value: the launch value for a `[K|V]` row page (`i4m`, `i8:i4m`),
+    /// `i4m` (`i4mr`) for one plane of planar pages.
     pub kv_format: &'static str,
+    /// KV heads of the rank's record, and its key and value dims (`v_dim` 0: one plane).
+    pub kv_heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
     /// The sealed plane's pages: rows, token record and header bytes.
     pub page: BmsPageLayout,
-    /// BF16 channels of one staged (and launch) row: every BMS channel of the layer.
+    /// BF16 channels of one staged (and launch) row: every BMS channel of the layer (a planar
+    /// plane reads its own channels at its offset inside the row).
     pub channels: usize,
 }
 
+/// The `mode` of the staging seal export.
+pub(crate) const SEAL_MODE: &str = "staging";
+/// The `mode` of the launch-row seal export.
+pub(crate) const SEAL_FROM_MODE: &str = "launch_rows";
+
 impl SealGeometry {
-    /// Whether an export's `geometry` describes exactly these pages and staging rows.
-    pub(crate) fn matches(&self, geometry: &serde_json::Value) -> bool {
-        geometry["kv_format"] == self.kv_format
+    /// Whether an export's `geometry` describes exactly these pages and staging rows, for the
+    /// seal of `mode` ([`SEAL_MODE`], [`SEAL_FROM_MODE`]).
+    pub(crate) fn matches(&self, geometry: &serde_json::Value, mode: &str) -> bool {
+        geometry["mode"] == mode
+            && geometry["kv_format"] == self.kv_format
+            && geometry["kv_heads"] == self.kv_heads && geometry["k_dim"] == self.k_dim
+            && geometry["v_dim"] == self.v_dim
             && geometry["bms_version"] == KV_BMS_PAGE_VERSION
             && geometry["page_rows"] == self.page.rows
             && geometry["record_bytes"] == self.page.record
@@ -147,15 +162,16 @@ pub(crate) struct SealPrograms<'a> {
     pub from_rows: BoundProgram<'a>,
 }
 
-/// Bind both seal programs of `prefix` and `suffix` after checking their geometry.
-pub(crate) fn bind_seals<'a>(programs: &Programs<'a>, prefix: &str, suffix: &str, geometry: SealGeometry)
-    -> Result<SealPrograms<'a>> {
+/// Bind both seal programs of `prefix` and `suffix` on `device` (its modules load in that
+/// device's context) after checking their geometry.
+pub(crate) fn bind_seals<'a>(device: Device<'a>, programs: &Programs<'a>, prefix: &str, suffix: &str,
+    geometry: SealGeometry) -> Result<SealPrograms<'a>> {
     let [staging, from_rows] = seal_names(prefix, suffix);
-    for name in [&staging, &from_rows] {
-        ensure!(geometry.matches(&programs.spec(name)?.geometry), "{name}: BMS seal geometry differs from {geometry:?}");
+    for (name, mode) in [(&staging, SEAL_MODE), (&from_rows, SEAL_FROM_MODE)] {
+        ensure!(geometry.matches(&programs.spec(name)?.geometry, mode), "{name}: BMS seal geometry differs from {geometry:?}");
     }
-    Ok(SealPrograms { staging: programs.bound(&staging, SEAL_POINTERS)?,
-        from_rows: programs.bound(&from_rows, SEAL_FROM_POINTERS)? })
+    device.run(|| Ok(SealPrograms { staging: programs.bound(&staging, SEAL_POINTERS)?,
+        from_rows: programs.bound(&from_rows, SEAL_FROM_POINTERS)? }))
 }
 
 /// One launch's seal lists as the programs read them, `entries` long each: the staging seals'
@@ -219,10 +235,15 @@ impl<'a> RankSealer<'a> {
     /// holding it). Each plane's views span the extents its programs' geometry
     /// ([`SealGeometry`], checked by [`bind_seals`]) addresses: every request slot's staging at
     /// `staging_slot_stride`, the widest launch's rows, and the plane's `pages` pool pages.
-    /// `programs` are bound on `device`.
+    /// `programs` are bound on `device` ([`bind_seals`]).
     pub(crate) unsafe fn new(device: Device<'a>, stream: *mut c_void, programs: Vec<SealPrograms<'a>>, list: Buffer,
         staging_slot_stride: i64, layers: Vec<Vec<SealPlane>>) -> Result<Self> {
+        ensure!(!stream.is_null(), "BMS seals need a stream");
+        ensure!(staging_slot_stride >= 0 && staging_slot_stride % 8 == 0,
+            "BMS staging slot stride {staging_slot_stride} is not a non-negative multiple of 8 BF16");
         ensure!(layers.iter().flatten().all(|plane| plane.program < programs.len()), "BMS seal plane without its programs");
+        ensure!(layers.iter().flatten().all(|plane| plane.pages > 0 && !plane.staging.is_null()
+            && !plane.cache.is_null() && !plane.rows.is_null()), "BMS seal plane without its pool, staging or launch rows");
         ensure!(list.bytes % cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES == 0 && list.bytes > 0, "BMS seal list of {} B", list.bytes);
         // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer (the
         // caller's contract).
@@ -521,17 +542,21 @@ mod tests {
     #[test]
     fn seal_exports_bind_only_their_exact_pages_and_staging() {
         let page = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I4m, 8, 128, 128, KV_BMS_SEAL_ROWS);
-        let geometry = SealGeometry { kv_format: "i4m", page, channels: 2048 };
+        let geometry = SealGeometry { kv_format: "i4m", kv_heads: 8, k_dim: 128, v_dim: 128, page, channels: 2048 };
         // `gqa_bms_seal.py` `_bms_geometry_dict` of an 8 x 128 i4m page.
         let mut exported = serde_json::json!({ "kv_heads": 8, "k_dim": 128, "v_dim": 128, "kv_format": "i4m",
             "bms_version": KV_BMS_PAGE_VERSION, "page_rows": 64, "block_rows": 16, "record_bytes": 1104,
             "header_bytes": 1056, "page_stride_bytes": 74_880, "staging_channels": 2048, "mode": "staging" });
-        assert!(geometry.matches(&exported));
+        assert!(geometry.matches(&exported, SEAL_MODE));
+        assert!(!geometry.matches(&exported, SEAL_FROM_MODE), "the launch-row seal is its own export");
+        // A 16 x 64 record has the same staging channels: the dims tell them apart.
         for (key, value) in [("kv_format", serde_json::json!("i4")), ("page_stride_bytes", serde_json::json!(70_656)),
-            ("staging_channels", serde_json::json!(1024)), ("bms_version", serde_json::json!(2))] {
+            ("staging_channels", serde_json::json!(1024)), ("bms_version", serde_json::json!(2)),
+            ("kv_heads", serde_json::json!(16)), ("k_dim", serde_json::json!(64)), ("v_dim", serde_json::json!(0)),
+            ("mode", serde_json::json!("from_kv"))] {
             let saved = exported[key].clone();
             exported[key] = value;
-            assert!(!geometry.matches(&exported), "{key}");
+            assert!(!geometry.matches(&exported, SEAL_MODE), "{key}");
             exported[key] = saved;
         }
     }

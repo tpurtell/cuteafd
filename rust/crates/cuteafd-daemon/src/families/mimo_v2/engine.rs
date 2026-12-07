@@ -390,13 +390,14 @@ pub(crate) struct Peer<'a> {
     graphs: RefCell<crate::shared::decode_graph::GraphBank<GraphKey, GraphExec<'a>>>,
     pub device: i32,
     pub stream: *mut c_void,
-    stream_owner: Rc<crate::shared::memory::device::Stream<'a>>,
     pub layers: Vec<MimoLayer<'a>>,
     kv: Vec<Rc<Allocation<'a>>>,
     workspace: RefCell<Option<Workspace<'a>>>,
     prefill_kv_wide: RefCell<Option<Rc<Dev<'a>>>>,
     unit_done: Vec<crate::shared::memory::device::Event<'a>>,
     decode_workspace: RefCell<Option<Workspace<'a>>>,
+    /// The peer stream, declared last so it outlives everything launched on it.
+    stream_owner: Rc<crate::shared::memory::device::Stream<'a>>,
 }
 
 /// Exchange slot of layer `index`'s attention partials (`ffn` false) or its
@@ -824,7 +825,6 @@ pub(crate) struct MimoEngine<'a> {
     pub cfg: MimoV2Config,
     pub weights: MimoWeights<'a>,
     pub stream: *mut c_void,
-    stream_owner: Rc<crate::shared::memory::device::Stream<'a>>,
     pub max_context: usize,
     pub prefill_rows: usize,
     pub prefill_unit_waves: usize,
@@ -893,6 +893,9 @@ pub(crate) struct MimoEngine<'a> {
     /// Serving graph-cycle completion proofs: one event per rank stream per
     /// cycle. Created after the startup prewarm's drained boundaries.
     graph_cycles: RefCell<Option<crate::shared::decode_graph::device::EventCycles<'a>>>,
+    /// The engine stream: declared last, so it outlives every owner that launches or copies
+    /// on it (the BMS sealers, the workspaces, the graphs).
+    stream_owner: Rc<crate::shared::memory::device::Stream<'a>>,
 }
 
 /// The tables of one decode-shaped step appending `count` rows to each placement: a decode
@@ -1829,8 +1832,12 @@ impl<'a> MimoEngine<'a> {
         use crate::shared::prefill_pipeline::{Unit, UnitSegment, run_prefill_units};
         ensure!(self.weights.layers.len() == self.cfg.layers, "packed prefill requires every layer");
         let _program_inventory = self.packed_programs.enter(|| self.packed_program_inventory())?;
-        let segments = crate::shared::prefill_packing::plan(&sequences.iter()
-            .map(|(p, tokens)| (p.len, tokens.len())).collect::<Vec<_>>(), &self.packed_limits())?;
+        let chunks = sequences.iter().map(|(p, tokens)| (p.len, tokens.len())).collect::<Vec<_>>();
+        // Over BMS pages each member is one unit of the launch: refuse an illegal one before the
+        // submission, whose failure would latch the engine.
+        ensure!(self.bms.is_none() || crate::shared::bms_seal::packable(&chunks),
+            "MiMo packed BMS members {chunks:?} are not each one legal BMS unit");
+        let segments = crate::shared::prefill_packing::plan(&chunks, &self.packed_limits())?;
         self.submit(|| {
             self.graph_cycle_prefill();
             self.prepare_scoring_prefill()?;
@@ -4335,6 +4342,23 @@ mod bms_route_tests {
     use super::{attention_program, verify_tables, MimoPlacement, PAGE_ROWS};
     use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
     use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+
+    /// Fields drop in declaration order: the BMS sealers drop before the pools they seal, and
+    /// each stream after every owner that launches on it.
+    #[test]
+    fn sealers_drop_before_their_pools_and_streams_last() {
+        let source = include_str!("engine.rs");
+        let fields = |name: &str| {
+            let body = source.split_once(&format!("struct {name}<'a> {{")).unwrap().1.split_once("\n}\n").unwrap().0;
+            body.lines().filter_map(|line| line.trim().trim_start_matches("pub(super) ").trim_start_matches("pub ")
+                .split_once(':').map(|(field, _)| field.to_owned())).filter(|field| !field.starts_with("//")).collect::<Vec<_>>()
+        };
+        let engine = fields("MimoEngine");
+        let at = |field: &str| engine.iter().position(|f| f == field).unwrap_or_else(|| panic!("{field} in {engine:?}"));
+        assert!(at("bms") < at("peer") && at("bms") < at("kv"));
+        assert_eq!(engine.last().map(String::as_str), Some("stream_owner"));
+        assert_eq!(fields("Peer").last().map(String::as_str), Some("stream_owner"));
+    }
 
     /// One launch-rows scratch serves every BMS layer: `attention_on` runs part 0 (the
     /// `qkv_post` writer) before part 1's launch-row seals and attention, layer by layer on the
