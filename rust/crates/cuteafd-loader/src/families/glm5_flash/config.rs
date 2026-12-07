@@ -145,6 +145,13 @@ impl GlmNextConfig {
     /// One MLA layer's NoPE latent record in [`Self::kv_cache`]: FP8 528, BF16 1024, `i8` 544, `i4` 288.
     pub fn record_bytes(&self) -> usize { self.kv_cache.nope_record_bytes() }
 
+    /// One MLA layer's latent records over `rows` (whole 64-row pages): `rows` records, plus each
+    /// BMS page's four 272 B block headers (`i4m`, RFC #402 C9: 64 records then 4 headers).
+    pub fn records_bytes(&self, rows: usize) -> usize {
+        debug_assert!(rows % cuteafd_core::KV_BMS_SEAL_ROWS == 0, "whole 64-row pages");
+        rows / cuteafd_core::KV_BMS_SEAL_ROWS * self.kv_cache.page_bytes(0, cuteafd_core::KV_BMS_SEAL_ROWS)
+    }
+
     /// Longest context whose DSA selection is every earlier token (no indexer needed).
     pub fn dense_context(&self) -> usize {
         self.index_topk + self.index_kpool - 1

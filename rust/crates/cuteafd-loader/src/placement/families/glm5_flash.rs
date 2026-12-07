@@ -386,6 +386,26 @@ pub struct GlmfFacts {
     pub drafter_requests: Option<DrafterRequests>,
 }
 
+/// A BMS launch's (`MLA_KV_CACHE=i4m`) named owners on a GPU holding `mla` MLA layers (RFC #402
+/// C4): the open-page staging of `slots` state slots, the seal list and the launch rows of its
+/// widest launch (`launch_rows`: every in-flight prefill unit's rows). None for another record.
+pub fn glmf_bms_owners(cfg: &GlmNextConfig, mla: u64, slots: u64, decode_rows: u64, launch_rows: u64)
+    -> Result<Vec<(&'static str, u64)>, PlacementError> {
+    if !cfg.kv_cache.is_bms() || mla == 0 { return Ok(Vec::new()); }
+    let int = |n: u64| usize::try_from(n).map_err(|_| PlacementError::Overflow("GLM Flash BMS owners"));
+    let bms = |error: cuteafd_core::BmsError| PlacementError::Inventory(match error {
+        cuteafd_core::BmsError::DecodeRows(_) => "GLM Flash BMS pages need DECODE_ROWS of at most 64",
+        _ => "GLM Flash BMS owner geometry",
+    });
+    let rows = int(launch_rows.max(decode_rows))?;
+    let staging = cuteafd_core::BmsStaging::new(int(slots)?, int(mla)?, cuteafd_core::KV_BMS_MLA_CHANNELS, int(decode_rows)?).map_err(bms)?;
+    let list = cuteafd_core::BmsSealList::new(int(slots)?, rows).map_err(bms)?;
+    let launch = cuteafd_core::BmsLaunchRows { rows, channels: cuteafd_core::KV_BMS_MLA_CHANNELS };
+    Ok(vec![(cuteafd_core::KV_BMS_STAGING_OWNER, staging.bytes().map_err(bms)?),
+        (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, list.bytes().map_err(bms)?),
+        (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, launch.bytes().map_err(bms)?)])
+}
+
 pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     let ranks = i.gpus.len();
     if !(1..=2).contains(&ranks) || i.layers == 0 || i.layers > i.cfg.layers
@@ -400,6 +420,11 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
         return Err(PlacementError::Inventory("GLM Flash drafter request inventory"));
     }
     let prefill_lanes = admitted_prefill_waves(i.attention.mode, i.prefill_lanes)?;
+    // Context attention commits and gathers latent rows at a uniform row stride; BMS pages have
+    // their headers inside each 64-row page.
+    if i.cfg.kv_cache.is_bms() && i.attention.mode == AttentionPlacement::Context {
+        return Err(PlacementError::Inventory("GLM Flash MLA_KV_CACHE=i4m has no context-attention page writer"));
+    }
     let geometry = cache::glm_flash_placed_cache_geometry_rows(i.cfg, i.layers, ranks, i.index,
         i.kda_state_bytes, i.decode_rows, i.attention.mode, i.attention.first_owner as usize)
         .map_err(|_| PlacementError::Inventory("GLM Flash cache geometry"))?;
@@ -414,7 +439,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     let mut layers = Vec::new();
     for layer in 0..i.layers {
         let mla = i.cfg.attention[layer] == GlmNextAttention::Mla;
-        let unit = if mla { 256 * (i.cfg.record_bytes() as u64 + if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132 } else { 0 };
+        let unit = if mla { i.cfg.records_bytes(256) as u64 + 256 * if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 } + 64 * 132 } else { 0 };
         layers.push(LayerDemand { kind: if mla { AttentionClass::Dsa } else { AttentionClass::Kda },
             weights: ModeBytes::default(), kv_unit: KvDemand { unit_bytes_whole: unit, unit_bytes_split: [unit; 2],
                 unit_bytes_context: mla.then_some([unit / 2; 2]) },
@@ -454,6 +479,9 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
         fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Kv, "DSA index tails and replay",
             mul(tails, i.state_slots)? + index_replay, Basis::Formula));
         fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Kv, "commit tables", g.fixed_state_bytes, Basis::Formula));
+        for (owner, bytes) in glmf_bms_owners(i.cfg, local_mla, i.state_slots, i.decode_rows, i.prefill_rows * prefill_lanes as u64)? {
+            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Kv, owner, bytes, Basis::Formula));
+        }
         if !i.pool_marks {
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "marks", mul(g.retained_mark_bytes, i.mark_slots)?, Basis::Formula));
         } else {

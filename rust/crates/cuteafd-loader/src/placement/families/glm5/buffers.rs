@@ -449,7 +449,7 @@ impl TargetBuffers {
         let mut small = Vec::new();
         for (layer, &owned) in self.owned_layers.iter().enumerate() {
             let kv = if owned && cfg.owns_kv(layer) {
-                let page = mul(PAGE_ROWS, cfg.record_bytes(layer) as u64)?;
+                let page = cfg.page_bytes(layer) as u64;
                 pool_curve(mul(local_pages, page)?, page, self.maximum_pages)?
             } else {
                 small.push(format!("glm.target.gpu.{}.kv.{layer}", self.device));
@@ -489,6 +489,9 @@ impl TargetBuffers {
                 self.maximum_pages,
             )?);
         }
+        for (owner, bytes) in self.bms_owners(cfg)? {
+            b.fixed(owner, bytes, Lifetime::TARGET, Category::Kv)?;
+        }
         let tables = mul(self.page_tokens / PAGE_ROWS, 4)?;
         if let Some(scratch) = self.decode {
             b.workspace(
@@ -507,6 +510,32 @@ impl TargetBuffers {
             b.workspace(cfg, self, false, shape, scratch, tables)?;
         }
         Ok(b.out)
+    }
+
+    /// A BMS launch's named owners on this GPU (`MLA_KV_CACHE=i4m`, `i4m:i8`; RFC #402 C4): its
+    /// owned latent layers' open-page staging for every decode request slot (at most
+    /// `DECODE_ROWS` requests decode together), the seal list, and the BF16 launch rows of its
+    /// in-flight prefill units. None for another record or a GPU owning no latent.
+    pub fn bms_owners(&self, cfg: &GlmDsaConfig) -> Result<Vec<(&'static str, u64)>, Refusal> {
+        let layers = self.owned_layers.iter().enumerate().filter(|&(layer, &owned)| owned && cfg.owns_kv(layer)).count();
+        if !cfg.kv_cache.is_bms() || layers == 0 { return Ok(Vec::new()); }
+        // Context attention commits and gathers latent rows at a uniform row stride; BMS pages
+        // have their headers inside each page.
+        if self.partitioned {
+            return Err(Refusal::InvalidFact(format!("GLM MLA_KV_CACHE={} has no context-attention page writer: \
+                use ATTENTION_PLACEMENT=heads or layers", cfg.kv_cache)));
+        }
+        let invalid = |error: cuteafd_core::BmsError| Refusal::InvalidFact(format!("GLM BMS owners: {error}"));
+        let int = |n: u64| usize::try_from(n).map_err(|_| Refusal::Overflow("GLM BMS owners"));
+        let slots = int(DECODE_ROWS)?;
+        let launch = self.prefill.as_ref().map_or(Ok(0), |(shape, _)| mul(shape.rows, shape.waves))?.max(DECODE_ROWS);
+        let rows = int(launch)?;
+        let staging = cuteafd_core::BmsStaging::new(slots, layers, cuteafd_core::KV_BMS_MLA_CHANNELS, slots).map_err(invalid)?;
+        let list = cuteafd_core::BmsSealList::new(slots, rows).map_err(invalid)?;
+        let launch = cuteafd_core::BmsLaunchRows { rows, channels: cuteafd_core::KV_BMS_MLA_CHANNELS };
+        Ok(vec![(cuteafd_core::KV_BMS_STAGING_OWNER, staging.bytes().map_err(invalid)?),
+            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, list.bytes().map_err(invalid)?),
+            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, launch.bytes().map_err(invalid)?)])
     }
 
     /// Every KV-pool cudaMalloc request this rank makes at `pages` solver
@@ -532,7 +561,7 @@ impl TargetBuffers {
         let mut floors = Vec::new();
         for (layer, &owned) in self.owned_layers.iter().enumerate() {
             if owned && cfg.owns_kv(layer) {
-                let page = mul(PAGE_ROWS, cfg.record_bytes(layer) as u64)?;
+                let page = cfg.page_bytes(layer) as u64;
                 out.push((format!("{prefix}.kv.{layer}"),
                     pool_request(pages, mul(local_pages, page)?, page)?));
             } else {

@@ -109,8 +109,8 @@ pub fn context_programs<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = 
 /// Index records per page (64 keys) and their bytes (64 x 128 E4M3, 64 FP32 scales).
 pub const INDEX_PAGE_BYTES: u64 = PAGE_ROWS * 132;
 /// The widest latent record page over `cfg`'s layers in its `kv_cache` records (staging
-/// reused across layers): GLM 5.x FP8 64 x 656 B.
-pub fn record_page_bytes(cfg: &GlmDsaConfig) -> u64 { PAGE_ROWS * cfg.max_record_bytes() as u64 }
+/// reused across layers): GLM 5.x FP8 64 x 656 B; a BMS page adds its block headers.
+pub fn record_page_bytes(cfg: &GlmDsaConfig) -> u64 { cfg.max_page_bytes() as u64 }
 
 /// Most pages one GPU commits per prefill lane of `rows` rows (a range of
 /// rows spans one more page than it fills; every second page is this GPU's).

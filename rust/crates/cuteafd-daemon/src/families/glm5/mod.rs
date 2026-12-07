@@ -2,6 +2,7 @@
 //! programs' layer chain, and the golden comparison command.
 use crate::shared::speculation::dflash;
 mod graph_sites;
+pub(crate) mod bms;
 pub(crate) mod engine;
 pub(crate) mod prefix;
 mod packed_check;
@@ -58,12 +59,22 @@ fn check_native_record(record: cuteafd_core::MlaKvLayout, native: bool) -> Resul
     Ok(())
 }
 
+/// The BMS programs of `cfg`'s latent pages (none for another record): SparkInfer's open-page
+/// writer and seal per page geometry of its latent owners.
+pub(crate) fn bms_programs(cfg: &GlmDsaConfig) -> Vec<bms::PageProgram> {
+    bms::page_programs(cfg.program_family(), cfg.kv_cache, (0..cfg.layers).filter(|&l| cfg.owns_kv(l)).map(|l| cfg.rope(l)))
+}
+
 /// This launch's program selection, from its only read of the manifest. The loaded programs,
 /// admission, context and native bindings all use it, so they can't use different records' programs.
+/// A BMS record is refused first, naming its absent programs, while the manifest lacks them.
 fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
     -> Result<cuteafd_core::coordinator_programs::launch::SelectedManifest> {
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if cfg.kv_cache.is_bms() {
+        bms::require_programs(cfg.family_id(), cfg.kv_cache, &serde_json::from_slice(&bytes)?, &bms_programs(cfg))?;
+    }
     Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
         family: cfg.family_id(), record: cfg.kv_cache, precision: args.attention.attention_precision })?)
 }
@@ -101,8 +112,9 @@ pub(crate) struct EngineArgs {
     /// what [`cuteafd_core::MlaKvLayout::ml4_draft`] serves. [`check_records`] checks it.
     #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::KvPrecision,
-    /// `MLA_KV_CACHE`: the target's latent KV records. [`check_records`] checks it.
-    #[arg(long, default_value = "fp8")]
+    /// `MLA_KV_CACHE`: the target's latent KV records, the BMS pages included. [`check_records`]
+    /// checks it; [`select_launch`] refuses a BMS value whose programs are not exported.
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_with_bms)]
     pub mla_kv_cache: cuteafd_core::MlaKvLayout,
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]
@@ -1128,6 +1140,27 @@ mod draft_cli_tests {
         let default = Parse::try_parse_from(["test", "--snapshot", "/model", "--native-lib", "/native.so"]).unwrap().engine;
         assert_eq!(default.mla_kv_cache, MlaKvLayout::Fp8);
         assert_eq!(check_records(&default, &glm).unwrap(), MlaKvLayout::Fp8);
+        // The BMS pages (#419) parse and pass the record check whatever the K2 switch says; the
+        // launch is refused, naming the BMS readers and seals, while the manifest lacks them.
+        for (cfg, family) in [(&glm, "glm5"), (&ml4, "mistral_large4")] {
+            for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+                let args = Parse::try_parse_from(["test", "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--mla-kv-cache", record.label()]).unwrap().engine;
+                for k2 in [false, true] { assert_eq!(check_records_with(&args, cfg, k2).unwrap(), record); }
+                let cfg = cfg.clone().with_kv_cache(record);
+                let error = format!("{:#}", select_launch(&args, &cfg, &path).unwrap_err());
+                let reader = format!("{}_sparse_mla_decode{}_m64", cfg.program_family(), record.fp8_base_program_suffix(true));
+                assert!(error.contains(&format!("{family} MLA_KV_CACHE={record} needs BMS kernels this build does not export"))
+                    && error.contains(&reader), "{error}");
+                for program in bms_programs(&cfg) { assert!(error.contains(&program.name), "{error}"); }
+            }
+        }
+        let names = |cfg: &GlmDsaConfig| bms_programs(cfg).into_iter().map(|program| program.name).collect::<Vec<_>>();
+        assert_eq!(names(&glm.clone().with_kv_cache(MlaKvLayout::I4mRopeI8)),
+            ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8"]);
+        assert_eq!(names(&ml4.clone().with_kv_cache(MlaKvLayout::I4mRopeI8)), ["ml4_mla_bms_open_write_kvi4m_i8",
+            "ml4_mla_bms_seal_kvi4m_i8", "ml4_mla_bms_open_write_nope_kvi4m", "ml4_mla_bms_seal_nope_kvi4m"]);
+        assert!(bms_programs(&glm).is_empty());
     }
 
     #[test]

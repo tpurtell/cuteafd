@@ -33,6 +33,11 @@ const NOPE_RECORDS: [MlaKvLayout; 3] = [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaK
 /// The records a layer with a RoPE key can have besides FP8 (GLM 5.3, and ML4's RoPE layers).
 const ROPE_RECORDS: [MlaKvLayout; 5] = [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I8RopeI8,
     MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
+/// The BMS page records (#419): K1 `i4` records in 64-row pages that end in their block
+/// headers. A NoPE layer of an `i4m:i8` launch stores `i4m`; GLM Flash takes `i4m` only. Their
+/// programs carry their own tags (`_kvi4m`, `_kvi4m_i8`), and their gathers copy whole pages
+/// of a stride no other record has.
+const BMS_RECORDS: [MlaKvLayout; 2] = [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MlaRecordError {
@@ -189,6 +194,7 @@ fn stored_record(record: MlaKvLayout, rope: bool) -> MlaKvLayout {
     match (record, rope) {
         (MlaKvLayout::I8RopeI8, false) => MlaKvLayout::I8,
         (MlaKvLayout::I4RopeI8, false) => MlaKvLayout::I4,
+        (MlaKvLayout::I4mRopeI8, false) => MlaKvLayout::I4m,
         _ => record,
     }
 }
@@ -208,7 +214,7 @@ fn listed(lane: Lane, name: &str) -> Listed {
         None => format!("{stem}{live}"),
     };
     if lane.listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record: MlaKvLayout::Fp8 }; }
-    for record in ROPE_RECORDS {
+    for record in ROPE_RECORDS.into_iter().chain(BMS_RECORDS) {
         for rope in [true, false] {
             if stored_record(record, rope) != record { continue; }
             let Some(stem) = stem.strip_suffix(record.fp8_base_program_suffix(rope)) else { continue };
@@ -239,7 +245,9 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if record == MlaKvLayout::Fp8 { return Ok(None); }
     let Some(lane) = Lane::of(family) else { return Err(MlaRecordError::Family { family: family.into(), record }) };
-    if lane == Lane::Flash && !NOPE_RECORDS.contains(&record) { return Err(MlaRecordError::Record(record)); }
+    if lane == Lane::Flash && !NOPE_RECORDS.contains(&record) && record != MlaKvLayout::I4m {
+        return Err(MlaRecordError::Record(record));
+    }
     let (mut seen, mut bases) = (BTreeSet::new(), BTreeSet::new());
     let mut selection = MlaRecordSelection::empty();
     let mut found = HashMap::new();
@@ -275,6 +283,23 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
     Ok(Some(selection))
 }
 
+/// The export names a launch of `family` with `record` needs among `names` (the raw manifest's):
+/// `record`'s own export of every listed program any record exports, as [`select_mla_record`]
+/// requires them. A BMS launch's program gate names the absent ones before selecting.
+pub fn record_exports<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
+    -> Result<BTreeSet<String>, MlaRecordError> {
+    let Some(lane) = Lane::of(family) else { return Err(MlaRecordError::Family { family: family.into(), record }) };
+    let mut exports = BTreeSet::new();
+    for name in names {
+        let stem = match sparse_mla_precision_stem(name) {
+            Some((stem, AttentionPrecision::Bf16)) => stem,
+            _ => std::borrow::Cow::Borrowed(name),
+        };
+        if let Listed::Program { base, .. } = listed(lane, stem.as_ref()) { exports.insert(export_name(&base, record)); }
+    }
+    Ok(exports)
+}
+
 /// The export name of normal program `base` for `record`: the tag goes before `_m{rows}` (and any
 /// trailing `_live`), else before `_live` / last.
 fn export_name(base: &str, record: MlaKvLayout) -> String {
@@ -294,8 +319,10 @@ fn export_name(base: &str, record: MlaKvLayout) -> String {
 /// Producers, readers, partials, `rank_norm` and `rank_pack` report their record's tag and size;
 /// both must match. The gathers copy whole pages and report only sizes, with no tag. That is
 /// enough because each layer kind's six (RoPE) or four (NoPE) records all have different sizes,
-/// and the two kinds share none (a test keeps that true). A layout without that property must
-/// check a tag (or another exact fact) instead.
+/// and the two kinds share none (a test keeps that true); a BMS page's records are the size of
+/// its K1 `i4` record, but its page stride (records then block headers) is its own. A layout
+/// without that property must check a tag (or another exact fact) instead. BMS readers and
+/// writers also report their page stride.
 pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &serde_json::Value)
     -> Result<(), MlaRecordError> {
     let rope = has_rope(name);
@@ -306,13 +333,17 @@ pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &ser
         (*found == expected).then_some(()).ok_or_else(|| MlaRecordError::Metadata {
             name: name.into(), record, field, expected: expected.to_string(), found: found.to_string() })
     };
+    // A BMS page's 64 records end in their block headers.
+    let page_bytes = record.page_bytes(if rope { crate::MLA_ROPE_DIMS } else { 0 }, PAGE_ROWS as usize) as u64;
     if name.contains("_paged_staging_gather_kv") {
         check("row_bytes", bytes.into())?;
         check("page_rows", PAGE_ROWS.into())?;
-        check("page_bytes", (bytes * PAGE_ROWS).into())
+        check("page_bytes", page_bytes.into())
     } else {
         check("kv_cache", record.program_tag().into())?;
-        check("record_bytes", bytes.into())
+        check("record_bytes", bytes.into())?;
+        if record.is_bms() { check("page_stride_bytes", page_bytes.into())?; }
+        Ok(())
     }
 }
 
@@ -852,6 +883,61 @@ mod tests {
     }
 
     /// [`check_mla_record_geometry`] relies on this for the untagged gather, and only for GLM Flash.
+    /// GLM 5.3, ML4 and Flash BMS launches (#419) select their `_kvi4m` / `_kvi4m_i8` exports like
+    /// any record, and their gate names what a manifest without them lacks.
+    #[test]
+    fn bms_records_select_their_own_exports() {
+        // Today's manifest: no BMS export, so every listed program is missing for i4m.
+        let today = manifest(mixed());
+        let names: Vec<&str> = today["programs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        let exports = record_exports(SELECTING_FAMILY, MlaKvLayout::I4m, names.iter().copied()).unwrap();
+        assert_eq!(exports.len(), BASES.len());
+        assert!(exports.contains("glmf_mla_producer_kvi4m_m64") && exports.contains("glmf_paged_staging_gather_kv_kvi4m"));
+        assert!(exports.iter().all(|name| !names.contains(&name.as_str())));
+        assert!(matches!(select_mla_record(SELECTING_FAMILY, MlaKvLayout::I4m, names.iter().copied()),
+            Err(MlaRecordError::Missing { .. })));
+        assert_eq!(select_mla_record(SELECTING_FAMILY, MlaKvLayout::I4mRopeI8, names.iter().copied()),
+            Err(MlaRecordError::Record(MlaKvLayout::I4mRopeI8)));
+        // With them exported, i4m selects them and removes every other record's.
+        let mut programs = mixed();
+        programs.extend(BASES.iter().map(|base| {
+            let bytes = MlaKvLayout::I4m.nope_record_bytes() as u64;
+            let page = MlaKvLayout::I4m.page_bytes(0, 64) as u64;
+            let geometry = if base.contains("gather_kv") { json!({"row_bytes": bytes, "page_rows": 64, "page_bytes": page}) }
+                else { json!({"kv_cache": "i4m", "record_bytes": bytes, "page_stride_bytes": page}) };
+            json!({"name": export_name(base, MlaKvLayout::I4m), "geometry": geometry})
+        }));
+        let mut exported = manifest(programs);
+        let selection = select_mla_record_manifest(&mut exported, SELECTING_FAMILY, MlaKvLayout::I4m).unwrap().unwrap();
+        assert_eq!(selection.rename().len(), BASES.len());
+        assert!(selection.rename().keys().all(|name| name.contains("_kvi4m")));
+        assert!(selection.remove().contains("glmf_mla_producer_kvi4_m64"));
+        // A page stride that is the K1 i4 one is not an i4m export.
+        let gather = export_name("glmf_paged_staging_gather_kv", MlaKvLayout::I4m);
+        assert!(check_mla_record_geometry(&gather, MlaKvLayout::I4m,
+            &json!({"row_bytes": 288, "page_rows": 64, "page_bytes": 288 * 64})).is_err());
+        // ML4's NoPE layers of an i4m:i8 launch store i4m; GLM's RoPE layers i4m:i8.
+        assert_eq!(export_name("ml4_sparse_mla_nope_decode_m64", MlaKvLayout::I4mRopeI8), "ml4_sparse_mla_nope_decode_kvi4m_m64");
+        assert_eq!(export_name("glm_sparse_mla_decode_m64", MlaKvLayout::I4mRopeI8), "glm_sparse_mla_decode_kvi4m_i8_m64");
+        assert!(matches!(listed_in(Lane::Ml4, "ml4_sparse_mla_nope_decode_kvi4m_m64"),
+            Listed::Program { record: MlaKvLayout::I4m, .. }));
+        assert!(check_mla_record_geometry("ml4_sparse_mla_decode_kvi4m_i8_m64", MlaKvLayout::I4mRopeI8,
+            &json!({"kv_cache": "i4m_i8", "record_bytes": 352, "page_stride_bytes": 23_616})).is_ok());
+        assert_eq!(record_exports("kimi_k3", MlaKvLayout::I4m, []), Err(MlaRecordError::Family {
+            family: "kimi_k3".into(), record: MlaKvLayout::I4m }));
+    }
+
+    #[test]
+    fn bms_page_strides_differ_from_every_record_page() {
+        let pages = |rope| -> Vec<usize> { ROPE_RECORDS.into_iter().chain(BMS_RECORDS).chain([MlaKvLayout::Fp8])
+            .filter(|&record| rope || stored_record(record, false) == record)
+            .map(|record| record.page_bytes(if rope { 64 } else { 0 }, 64)).collect() };
+        for rope in [true, false] {
+            let pages = pages(rope);
+            assert_eq!(pages.iter().collect::<BTreeSet<_>>().len(), pages.len(), "{pages:?}");
+        }
+    }
+
     #[test]
     fn nope_record_sizes_are_all_different() {
         let sizes: BTreeSet<_> = NOPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8]).map(|r| r.nope_record_bytes()).collect();

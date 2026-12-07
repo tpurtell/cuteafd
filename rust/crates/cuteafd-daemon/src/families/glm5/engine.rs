@@ -795,9 +795,10 @@ fn caches<'a>(library: &'a NativeLibrary, cfg: &GlmDsaConfig, layers: &[GlmLayer
     // One page past the pool is the scratch page padded decode rows write.
     let owns = |layer: &GlmLayer<'_>| layer.holds_attention();
     // Each latent owner's records at its own size (656 B with RoPE, 528 B
-    // without); a latent-sharing layer reads its source's pool and holds none.
+    // without; a BMS page's headers after its 64 records); a latent-sharing layer
+    // reads its source's pool and holds none.
     let kv = layers.iter().enumerate().map(|(index, layer)| zeroed(if owns(layer) && cfg.owns_kv(index) {
-        (pages + 1) * PAGE_ROWS * cfg.record_bytes(index) } else { 256 })).collect::<Result<Vec<_>>>()?;
+        (pages + 1) * cfg.page_bytes(index) } else { 256 })).collect::<Result<Vec<_>>>()?;
     let index = layers.iter()
         .map(|l| (owns(l) && l.full_indexer).then(|| zeroed((pages + 1) * INDEX_PAGE_BYTES)).transpose())
         .collect::<Result<Vec<_>>>()?;

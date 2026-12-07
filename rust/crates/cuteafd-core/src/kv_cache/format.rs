@@ -288,6 +288,12 @@ impl KvFormatSet {
         self.mla.map_or(Ok(default), MlaKvLayout::resolve)
     }
 
+    /// [`Self::mla`] for a family whose BMS rollout is wired (`i4m`, `i4m:i8` resolve): its
+    /// launch then needs the BMS kernels in the installed programs.
+    pub fn mla_with_bms(&self, default: MlaKvLayout) -> Result<MlaKvLayout, KvFormatError> {
+        self.mla.map_or(Ok(default), MlaKvLayout::resolve_with_bms)
+    }
+
     pub fn gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
         self.gqa.map_or(Ok(default), GqaPlaneKvLayout::resolve)
     }
@@ -668,14 +674,16 @@ impl MlaKvLayout {
 
     /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4; GLM 5.3 Flash has
     /// [`Self::glm_flash`]; ML4's drafter has [`Self::ml4_draft`]). FP8 always serves. BF16 and
-    /// the integer records serve with [`K2_MLA_KV_SERVING`].
+    /// the integer records serve with [`K2_MLA_KV_SERVING`]. The BMS pages (`i4m`, `i4m:i8`,
+    /// #419) pass here; the launch's program gate refuses them while their kernels are not
+    /// exported.
     pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
         self.glm_with(family, K2_MLA_KV_SERVING)
     }
 
     /// This layout for GLM 5.3 Flash, whose NoPE records have no RoPE part: a RoPE component is
     /// refused whatever the switch says. FP8 always serves; BF16, `i8` and `i4` serve with
-    /// [`GLM_FLASH_K2_MLA_KV_SERVING`].
+    /// [`GLM_FLASH_K2_MLA_KV_SERVING`]; `i4m` passes to the launch's program gate.
     pub fn glm_flash(self) -> Result<Self, KvFormatError> {
         self.format().nope()?;
         self.glm_with("glm5_flash", GLM_FLASH_K2_MLA_KV_SERVING)
@@ -683,9 +691,9 @@ impl MlaKvLayout {
 
     /// [`Self::glm`] with the K2 switch given (tests cover both sides of the pin bump).
     pub fn glm_with(self, family: &str, k2_kernels: bool) -> Result<Self, KvFormatError> {
-        match self.refuse_bms()? {
+        match self {
             Self::Fp8 => Ok(self),
-            _ if k2_kernels => Ok(self),
+            _ if k2_kernels || self.is_bms() => Ok(self),
             _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into(), served: "fp8" }),
         }
     }
@@ -718,6 +726,13 @@ impl MlaKvLayout {
 
     /// [`Self::k2_int_with`] for Kimi K3 / K3.1 target and MLA drafter records.
     pub fn kimi(self, family: &str) -> Result<Self, KvFormatError> { self.k2_int_with(family, KIMI_K2_MLA_KV_SERVING) }
+
+    /// A launch value of a family whose BMS rollout is wired, BMS pages included (a clap
+    /// `value_parser`; GLM 5.3, ML4 and GLM Flash, which then check it with [`Self::glm`] and
+    /// [`Self::glm_flash`]).
+    pub fn parse_with_bms(value: &str) -> Result<Self, KvFormatError> {
+        Self::resolve_with_bms(value.parse::<MlaKvFormat>()?)
+    }
 
     /// A Kimi target launch value [`Self::kimi`] accepts (a clap `value_parser`).
     pub fn parse_kimi(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.kimi("kimi_k3") }
@@ -2025,14 +2040,21 @@ mod tests {
         }
         // A layout that reached a family some other way (a deserialized plan) is refused too.
         for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
-            for result in [layout.glm_with("glm5", true), layout.k2_int_with("kimi_k3", true), layout.hy4(),
-                layout.hy4_flash(), layout.kimi("kimi_k3"), layout.glm("glm5")] {
+            for result in [layout.k2_int_with("kimi_k3", true), layout.hy4(), layout.hy4_flash(), layout.kimi("kimi_k3")] {
                 assert!(refused(result.map(|_| ())), "{layout:?}");
             }
             assert!(matches!(layout.float(), Err(KvFormatError::Unsupported { .. })));
+            // GLM 5.3 and ML4 (#419) take them whatever the K2 switch says; their program gate
+            // refuses a launch whose kernels are not exported.
+            for k2 in [false, true] { assert_eq!(layout.glm_with("glm5", k2), Ok(layout)); }
+            assert_eq!(layout.glm("mistral_large4"), Ok(layout));
+            assert_eq!(MlaKvLayout::parse_with_bms(layout.label()), Ok(layout));
+            let set = KvFormatSet { mla: Some(layout.format()), ..Default::default() };
+            assert_eq!(set.mla_with_bms(MlaKvLayout::Fp8), Ok(layout));
         }
-        assert!(matches!(MlaKvLayout::I4m.glm_flash(), Err(KvFormatError::NeedsBmsRollout { .. })));
+        assert_eq!(MlaKvLayout::I4m.glm_flash(), Ok(MlaKvLayout::I4m));
         assert!(matches!(MlaKvLayout::I4mRopeI8.glm_flash(), Err(KvFormatError::NoRope(..))));
+        assert_eq!(MlaKvLayout::parse_with_bms("fp8"), Ok(MlaKvLayout::Fp8));
         let error = KvFormatError::NeedsBmsRollout { cache: "GQA", choice: "i8:i4m".into() }.to_string();
         assert_eq!(error, "GQA KV cache i8:i4m is a BMS page format (Design B i4m) that no family serves in this build yet");
     }

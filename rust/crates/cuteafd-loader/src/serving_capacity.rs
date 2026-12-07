@@ -436,7 +436,54 @@ mod fixed_record_tests {
             let mla = cfg.attention.iter().filter(|&&a| a == crate::families::glm5_flash::GlmNextAttention::Mla).count() as u64;
             assert_eq!(geometry.ranks[0].persistent_unit_bytes + 256 * 528 * mla,
                 base.ranks[0].persistent_unit_bytes + 256 * nope * mla, "{layout}");
+            assert_eq!(geometry.ranks[0].retained_mark_bytes, base.ranks[0].retained_mark_bytes, "{layout}");
         }
+    }
+
+    /// #419 BMS pages (`i4m`, `i4m:i8`): every 64 records end in four 272 B headers, in GLM 5.3's
+    /// and ML4's 64-row pages and in each of the four 64-row pages of a GLM Flash 256-row unit;
+    /// Flash's marks gain each MLA layer's 64 BF16 open-page rows (RFC #402 C6), and its GPUs
+    /// charge the staging, seal list and launch rows under their named owners.
+    #[test]
+    fn glm_family_pools_charge_bms_pages_and_flash_marks_their_open_page() {
+        use cuteafd_core::MlaKvLayout::{I4m, I4mRopeI8};
+        let headers = 4 * 272;
+        let glm = crate::families::glm5::GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config()).unwrap();
+        let indexers = glm.indexers.iter().filter(|&&kind| kind == crate::families::glm5::GlmIndexer::Full).count() as u64;
+        for (layout, rope) in [(I4m, 416), (I4mRopeI8, 352)] {
+            let cfg = glm.clone().with_kv_cache(layout);
+            let geometry = super::glm_cache_geometry(&cfg, cfg.layers, 1).unwrap();
+            assert_eq!(geometry.ranks[0].persistent_unit_bytes,
+                cfg.layers as u64 * (64 * rope + headers) + indexers * 64 * 132, "{layout}");
+            assert_eq!(crate::placement::families::glm5::record_page_bytes(&cfg), 64 * rope + headers);
+        }
+        let ml4 = crate::families::glm5::GlmDsaConfig::from_hf(&crate::plan::testing::mistral_large4_config()).unwrap();
+        let ml4_cfg = ml4.variant.ml4().unwrap().clone();
+        let owners = |rope: bool| ml4_cfg.kv_owners().filter(|&layer| ml4_cfg.rope[layer] == rope).count() as u64;
+        let ml4_indexers = ml4_cfg.indexers.iter().filter(|&&kind| kind == crate::families::mistral_large4::Ml4Indexer::Full).count() as u64;
+        let geometry = super::mistral_large4_cache_geometry(&ml4_cfg, I4mRopeI8, 1).unwrap();
+        assert_eq!(geometry.ranks[0].persistent_unit_bytes,
+            owners(true) * (64 * 352 + headers) + owners(false) * (64 * 288 + headers) + ml4_indexers * 64 * 132);
+        let glmf = crate::families::glm5_flash::GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
+        let cfg = glmf.clone().with_kv_cache(I4m).unwrap();
+        assert!(glmf.clone().with_kv_cache(I4mRopeI8).is_err(), "Flash records are NoPE");
+        assert_eq!(cfg.records_bytes(256) as u64, 4 * (64 * 288 + headers));
+        assert_eq!(super::glm_flash_mla_unit_pieces(&cfg, super::GlmfIndexCache::Compact,
+            crate::placement::AttentionPlacement::Context)[0], ("records", 2 * (64 * 288 + headers) as u64));
+        let mla = cfg.attention.iter().filter(|&&a| a == crate::families::glm5_flash::GlmNextAttention::Mla).count() as u64;
+        let plain = super::glm_flash_rank_cache_geometry(&glmf.clone().with_kv_cache(cuteafd_core::MlaKvLayout::I4).unwrap(),
+            glmf.layers, 1, super::GlmfIndexCache::Keys, 4).unwrap();
+        let bms = super::glm_flash_rank_cache_geometry(&cfg, cfg.layers, 1, super::GlmfIndexCache::Keys, 4).unwrap();
+        assert_eq!(bms.ranks[0].persistent_unit_bytes, plain.ranks[0].persistent_unit_bytes + mla * 4 * headers as u64);
+        assert_eq!(bms.ranks[0].retained_mark_bytes, plain.ranks[0].retained_mark_bytes + mla * 64 * 512 * 2);
+        assert_eq!(super::glm_flash_bms_mark_segment(&glmf, mla), 0);
+        let owners = crate::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 64, 3 * 4096).unwrap();
+        assert_eq!(owners, [(cuteafd_core::KV_BMS_STAGING_OWNER, 8 * mla * 64 * 512 * 2),
+            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (8 + 3 * 4096 / 64) * 16),
+            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 3 * 4096 * 512 * 2)]);
+        assert!(crate::placement::families::glm5_flash::glmf_bms_owners(&glmf, mla, 8, 64, 4096).unwrap().is_empty());
+        assert!(crate::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 128, 4096).is_err(),
+            "BMS pages need DECODE_ROWS of at most 64");
     }
 }
 
@@ -563,15 +610,15 @@ pub fn glm_cache_geometry(
         .iter()
         .filter(|&&kind| kind == GlmIndexer::Full)
         .count() as u64;
-    let record_bytes = sum(
-        "GLM records",
+    let page_bytes = sum(
+        "GLM pages",
         &[
-            product("GLM latent records", &[layers as u64, cfg.record_bytes(0) as u64])?,
-            product("GLM index records", &[indexers, 132])?,
+            product("GLM latent pages", &[layers as u64, cfg.page_bytes(0) as u64])?,
+            product("GLM index pages", &[indexers, 64 * 132])?,
         ],
     )?;
     let cost = RankCacheGeometry {
-        persistent_unit_bytes: product("GLM pages", &[64, record_bytes])?,
+        persistent_unit_bytes: page_bytes,
         context_table_bytes_per_token: product(
             "GLM RoPE table",
             &[cfg.qk_rope_head_dim as u64, 4],
@@ -608,13 +655,14 @@ pub fn mistral_large4_cache_geometry(
     }
     let owners = |rope: bool| cfg.kv_owners().filter(|&layer| cfg.rope[layer] == rope).count() as u64;
     let indexers = cfg.indexers.iter().filter(|&&kind| kind == Ml4Indexer::Full).count() as u64;
-    let record_bytes = sum("Mistral Large 4 records", &[
-        product("Mistral Large 4 RoPE latent records", &[owners(true), kv.record_bytes() as u64])?,
-        product("Mistral Large 4 NoPE latent records", &[owners(false), kv.nope_record_bytes() as u64])?,
-        product("Mistral Large 4 index records", &[indexers, 132])?,
+    let page = |rope: usize| kv.page_bytes(rope, 64) as u64;
+    let page_bytes = sum("Mistral Large 4 pages", &[
+        product("Mistral Large 4 RoPE latent pages", &[owners(true), page(64)])?,
+        product("Mistral Large 4 NoPE latent pages", &[owners(false), page(0)])?,
+        product("Mistral Large 4 index pages", &[indexers, 64 * 132])?,
     ])?;
     let cost = RankCacheGeometry {
-        persistent_unit_bytes: product("Mistral Large 4 pages", &[64, record_bytes])?,
+        persistent_unit_bytes: page_bytes,
         context_table_bytes_per_token: product("Mistral Large 4 RoPE table", &[cfg.qk_rope_head_dim as u64, 4])?,
         ..Default::default()
     };
@@ -697,16 +745,24 @@ pub fn glm_flash_kda_state_pieces(cfg: &GlmNextConfig, ranks: usize, state_bytes
 }
 
 /// One unit's pool storage in one resident MLA layer, split by the physical
-/// allocation that owns it: the 256 latent records ([`GlmNextConfig::record_bytes`], FP8 528 B each), the full index
+/// allocation that owns it: the 256 latent records ([`GlmNextConfig::records_bytes`], FP8 528 B each, a BMS
+/// page's headers after its 64), the full index
 /// cache's 256 key | gate rows (512 B each, absent when the cache is compact) and
 /// the 64-entry pool-key page (132 B each). The engine allocates one request per
 /// piece and MLA layer, so each piece carries its own driver granularity.
 pub fn glm_flash_mla_unit_pieces(cfg: &GlmNextConfig, index: GlmfIndexCache,
     attention: crate::placement::AttentionPlacement) -> [(&'static str, u64); 3] {
     let half = if attention == crate::placement::AttentionPlacement::Context { 2 } else { 1 };
-    [("records", 256 * cfg.record_bytes() as u64 / half),
+    [("records", cfg.records_bytes(256) as u64 / half),
         ("pool-keys", 64 * 132 / half),
         ("index-keys", if index == GlmfIndexCache::Keys { 256 * 512 / half } else { 0 })]
+}
+
+/// The open-page segment of a GLM Flash mark over `mla` resident MLA layers: 64 BF16 latent rows
+/// per layer for BMS pages (`i4m`), none for every other record.
+pub fn glm_flash_bms_mark_segment(cfg: &GlmNextConfig, mla: u64) -> u64 {
+    if !cfg.kv_cache.is_bms() { return 0; }
+    cuteafd_core::BmsMarkSegment { layers: mla as usize, channels: cuteafd_core::KV_BMS_MLA_CHANNELS }.bytes() as u64
 }
 
 pub fn glm_flash_placed_cache_geometry_rows(
@@ -795,7 +851,8 @@ pub fn glm_flash_placed_cache_geometry_rows(
             persistent_unit_bytes: product("GLM Flash MLA pools", &[resident_mla, per_layer_unit])?,
             pool_metadata_unit_bytes: 4,
             active_state_per_sequence_bytes: sum("GLM Flash active state", &[kda_state, tails])?,
-            retained_mark_bytes: sum("GLM Flash mark", &[kda_state, tails])?,
+            // A BMS launch's marks also carry each MLA layer's open-page staging rows (RFC #402 C6).
+            retained_mark_bytes: sum("GLM Flash mark", &[kda_state, tails, glm_flash_bms_mark_segment(cfg, resident_mla)])?,
             speculative_replay_bytes: sum("GLM Flash replay",
                 &[product("GLM Flash KDA replay", &[kda, replay])?, index_replay])?,
             fixed_state_bytes: product("GLM Flash commit tables", &[3, decode_rows, 4])?,

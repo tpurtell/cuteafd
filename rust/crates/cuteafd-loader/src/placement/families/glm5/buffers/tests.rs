@@ -372,3 +372,41 @@ fn target_buffer_curves_cover_floor_breaks_and_reject_invalid_geometry() {
         Err(Refusal::Overflow(_))
     ));
 }
+
+/// #419: every existing record keeps its plain 64-record pages and adds no owner, so its charges
+/// are unchanged; a BMS record's pages carry four 272 B headers, and the GPU charges its open-page
+/// staging, seal list and launch rows under their named owners (never `other_bytes`).
+#[test]
+fn bms_records_charge_header_pages_and_their_named_owners() {
+    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
+    let ml4 = GlmDsaConfig::from_hf(&crate::plan::testing::mistral_large4_config()).unwrap();
+    for base in [cfg(), ml4.clone()] {
+        for &record in MlaKvLayout::ALL {
+            let config = base.clone().with_kv_cache(record);
+            for layer in 0..config.layers { assert_eq!(config.page_bytes(layer), 64 * config.record_bytes(layer)); }
+            assert!(target(0).bms_owners(&config).unwrap().is_empty(), "{record}");
+            let ids: Vec<String> = facts_for_config(&target(0), 32, &config).allocations.into_iter().map(|a| a.id).collect();
+            assert!(ids.iter().all(|id| !id.contains("kv bms")), "{record}");
+        }
+    }
+    let config = cfg().with_kv_cache(MlaKvLayout::I4mRopeI8);
+    let target = |device| TargetBuffers { partitioned: false, ..target(device) };
+    assert_eq!((config.page_bytes(0), config.record_bytes(0)), (64 * 352 + 4 * 272, 352));
+    // One owned latent layer, 64 decode slots, three 64-row prefill units in flight.
+    let owners = target(0).bms_owners(&config).unwrap();
+    assert_eq!(owners, [(cuteafd_core::KV_BMS_STAGING_OWNER, 64 * 64 * 512 * 2),
+        (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (64 + 3) * 16), (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 192 * 512 * 2)]);
+    let facts = facts_for_config(&target(0), 32, &config);
+    for (owner, bytes) in owners {
+        let id = format!("glm.target.gpu.0.{owner}");
+        let found: Vec<_> = facts.allocations.iter().filter(|a| a.id == id).collect();
+        assert_eq!(found.len(), 1, "{id}");
+        assert_eq!(found[0].bytes, searched(bytes), "{id}");
+    }
+    // ML4: its NoPE owners' pages carry the same headers; its shared-latent readers own none.
+    // Context attention (partitioned pages) has no BMS page writer.
+    assert!(TargetBuffers { partitioned: true, ..target(0) }.bms_owners(&config).is_err());
+    let ml4 = ml4.with_kv_cache(MlaKvLayout::I4mRopeI8);
+    let nope = (0..ml4.layers).find(|&l| ml4.owns_kv(l) && !ml4.rope(l)).unwrap();
+    assert_eq!(ml4.page_bytes(nope), 64 * 288 + 4 * 272);
+}

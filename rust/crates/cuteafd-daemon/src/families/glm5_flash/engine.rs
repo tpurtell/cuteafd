@@ -1514,7 +1514,7 @@ impl<'a> Caches<'a> {
                         index.push(None);
                         continue;
                     }
-                    kv.push(Some(zeroed(pages * PAGE_ROWS * cfg.record_bytes(), Tag::kv("glmf/kv-records"))?));
+                    kv.push(Some(zeroed(cfg.records_bytes(pages * PAGE_ROWS), Tag::kv("glmf/kv-records"))?));
                     index.push(Some(IndexLayer {
                         keys: if keys { Some(zeroed(pages * PAGE_ROWS * KEY_BYTES, Tag::kv("glmf/index-keys"))?) } else { None },
                         pools: zeroed(pool_pages * PAGE_ROWS * 132, Tag::kv("glmf/pool-keys"))?,
@@ -1532,7 +1532,7 @@ impl<'a> Caches<'a> {
             .map(|(tails, replay)| -> Result<_> { Ok((zeroed(tails, Tag::kv("glmf/index-tails"))?,
                 zeroed(replay, Tag::workspace("glmf/index-replay"))?)) }).transpose()?;
         let mark_geometry = cuteafd_loader::serving_capacity::RankCacheGeometry {
-            persistent_unit_bytes: (mla_layers * (UNIT_ROWS * (cfg.record_bytes() + if keys { KEY_BYTES } else { 0 })
+            persistent_unit_bytes: (mla_layers * (cfg.records_bytes(UNIT_ROWS) + UNIT_ROWS * if keys { KEY_BYTES } else { 0 }
                 + PAGE_ROWS * 132)) as u64,
             retained_mark_bytes: kda_layers.checked_mul(state + conv).context("KDA mark size overflow")? as u64,
             ..Default::default()

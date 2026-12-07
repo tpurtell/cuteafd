@@ -37,16 +37,24 @@ const INDEX_SCALES: usize = PAGE_ROWS * INDEX_KEY_BYTES;
 /// another's latent) and, on full-indexer layers, its index pages.
 type PagedBuffers = (usize, Option<(CuteafdDeviceBuffer, usize)>, Option<CuteafdDeviceBuffer>);
 
+/// Bytes of one latent page's block headers after its 64 records: four 272 B `sealkv_i4`
+/// headers on a BMS page (`i4m`, `i4m:i8`, RFC #402 C9; RoPE and NoPE alike), none otherwise.
+fn latent_headers(record: cuteafd_core::MlaKvLayout) -> usize {
+    record.bms_page(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS).map_or(0, |page| page.headers() * page.header)
+}
+
 fn locate_page(parity: bool, page: u32) -> (usize, usize) {
     if parity { ((page & 1) as usize, (page >> 1) as usize) } else { (0, page as usize) }
 }
 
-fn page_segments(paged: &[PagedBuffers], parity: bool, layers: bool, page: u32) -> Vec<DeviceRange> {
+/// Every device range of logical page `page`: whole latent pages (`headers`: their block-header
+/// bytes, [`latent_headers`]) and index pages.
+fn page_segments(paged: &[PagedBuffers], parity: bool, layers: bool, headers: usize, page: u32) -> Vec<DeviceRange> {
     let (owner, page) = locate_page(parity, page);
     let mut out = Vec::new();
     for &(_, records, index) in paged.iter().filter(|(rank, _, _)| layers || *rank == owner) {
         if let Some((records, row_bytes)) = records {
-            let record_page = PAGE_ROWS * row_bytes;
+            let record_page = PAGE_ROWS * row_bytes + headers;
             out.push(DeviceRange { addr: records.ptr as u64 + (page * record_page) as u64, bytes: record_page });
         }
         if let Some(index) = index {
@@ -56,7 +64,10 @@ fn page_segments(paged: &[PagedBuffers], parity: bool, layers: bool, page: u32) 
     out
 }
 
-fn copy_rows(paged: &[PagedBuffers], parity: bool, copy: TailCopy,
+/// A tail copy's views: `rows` records of each latent page, then (a BMS page, `headers` > 0) its
+/// header region, which travels with the rows (RFC #402 C4: an open page's headers are zero, and a
+/// reused destination page must not keep a sealed page's headers), and the index rows.
+fn copy_rows(paged: &[PagedBuffers], parity: bool, headers: usize, copy: TailCopy,
     mut submit: impl FnMut(usize, CuteafdDeviceBuffer, CuteafdDeviceBuffer) -> Result<()>) -> Result<()> {
     let (rows, owner) = (copy.rows, copy.owner.map(usize::from));
     let ((from_rank, from), (to_rank, to)) = (locate_page(parity, copy.from), locate_page(parity, copy.to));
@@ -65,9 +76,14 @@ fn copy_rows(paged: &[PagedBuffers], parity: bool, copy: TailCopy,
         "tail copy {copy:?} crosses GPUs or exceeds a page");
     for &(rank, records, index) in paged.iter().filter(|(rank, _, _)| owner.is_none_or(|o| o == *rank)) {
         if let Some((records, row_bytes)) = records {
-            let record_page = PAGE_ROWS * row_bytes;
+            let record_page = PAGE_ROWS * row_bytes + headers;
             submit(rank, view(records, to * record_page, rows * row_bytes)?,
                 view(records, from * record_page, rows * row_bytes)?)?;
+            if headers > 0 {
+                let region = PAGE_ROWS * row_bytes;
+                submit(rank, view(records, to * record_page + region, headers)?,
+                    view(records, from * record_page + region, headers)?)?;
+            }
         }
         if let Some(index) = index {
             let (from, to) = (from * INDEX_PAGE_BYTES, to * INDEX_PAGE_BYTES);
@@ -250,9 +266,12 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
     /// parity-owned under context, or split into disjoint owner-local layer segments.
     pub fn page_bytes(&self) -> usize {
         self.paged.iter().filter(|(rank, _, _)| self.engine.layers_kv() || *rank == 0)
-            .map(|(_, records, index)| records.map_or(0, |(_, row_bytes)| PAGE_ROWS * row_bytes)
+            .map(|(_, records, index)| records.map_or(0, |(_, row_bytes)| PAGE_ROWS * row_bytes + self.headers())
                 + index.map_or(0, |_| INDEX_PAGE_BYTES)).sum()
     }
+
+    /// Block-header bytes of each latent page ([`latent_headers`]).
+    fn headers(&self) -> usize { latent_headers(self.engine.cfg.kv_cache) }
 
     /// Whether pages are partitioned by parity (context attention).
     fn parity(&self) -> bool {
@@ -319,11 +338,17 @@ pub(crate) trait PrefixDevice {
     fn page_segments(&self, page: u32) -> Vec<DeviceRange>;
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange>;
     fn host_tail(&self) -> Vec<DeviceRange>;
+    /// Whether the latent pages are BMS pages (`i4m`, `i4m:i8`).
+    fn bms(&self) -> bool { false }
 }
 
 impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     type Placement = GlmPlacement;
     fn layout(&self) -> FamilyLayout{ self.device.layout() }
+    /// A BMS open page is rewritten when it seals, so capture and fork copy it (RFC #402 C6).
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.device.bms() { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.device.identity() }
     fn pages<'p>(&self, placement: &'p GlmPlacement) -> &'p [u32] {
         &placement.pages
@@ -362,6 +387,8 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
 }
 
 impl PrefixDevice for NativePrefix<'_, '_> {
+    fn bms(&self) -> bool { self.engine.cfg.kv_cache.is_bms() }
+
     /// The GLM latent records (with each paged layer's DSA index keys), split as the engine
     /// places attention, plus the drafter records a snapshot carries: a window-ring drafter's
     /// marks or pooled draft pages. The geometry names every paged layer's owner and record
@@ -391,7 +418,9 @@ impl PrefixDevice for NativePrefix<'_, '_> {
             mark_bytes: self.mark_bytes(),
             draft_bytes: 0,
             draft_page_bytes: self.draft_page_bytes(),
-            rule: if self.partial { ReuseRule::paged(PAGE_ROWS) } else { ReuseRule::EXACT },
+            // BMS pages resume only at sealed page boundaries (RFC #402 C6): GLM keeps no mark
+            // to carry an open page's staged rows.
+            rule: if self.partial || self.bms() { ReuseRule::paged(PAGE_ROWS) } else { ReuseRule::EXACT },
             mark_store: MarkStore::Arena,
             page_owners: if self.parity() { PageOwners::Parity } else { PageOwners::Uniform },
         }
@@ -500,7 +529,7 @@ impl PrefixDevice for NativePrefix<'_, '_> {
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let mut copies = Vec::new();
-        copy_rows(&self.paged, self.parity(), copy, |rank, dst, src| { copies.push((rank, dst, src)); Ok(()) })?;
+        copy_rows(&self.paged, self.parity(), self.headers(), copy, |rank, dst, src| { copies.push((rank, dst, src)); Ok(()) })?;
         // SAFETY: every view lies inside a live page pool of its rank (checked by `view`); the
         // cache drains the copy stream before it hands either page to anyone else.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
@@ -515,7 +544,7 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     }
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
-        page_segments(&self.paged, self.parity(), self.engine.layers_kv(), page)
+        page_segments(&self.paged, self.parity(), self.engine.layers_kv(), self.headers(), page)
     }
 
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
@@ -602,7 +631,8 @@ fn paged_rows(family: &GlmPrefix<'_, '_>, placement: &GlmPlacement, len: usize) 
         let (owner, page) = locate_page(family.parity(), page);
         for &(_, records, index) in family.paged.iter().filter(|(rank, _, _)| !family.parity() || *rank == owner) {
             if let Some((records, row_bytes)) = records {
-                out.extend_from_slice(&download(family.engine, records.ptr as u64 + (page * PAGE_ROWS * row_bytes) as u64,
+                let record_page = PAGE_ROWS * row_bytes + family.headers();
+                out.extend_from_slice(&download(family.engine, records.ptr as u64 + (page * record_page) as u64,
                     rows * row_bytes, records)?);
             }
             if let Some(index) = index {
@@ -1016,6 +1046,42 @@ mod ownership_tests {
         CuteafdDeviceBuffer { ptr: addr as *mut std::ffi::c_void, bytes, device_id: rank as i32, flags: 0 }
     }
 
+    /// BMS latent pages (#419): each page is its 64 records then four 272 B headers; snapshots and
+    /// host offload carry the whole page, a tail copy carries the rows and the header region, and
+    /// every other record keeps its plain page (no header bytes).
+    #[test]
+    fn bms_pages_snapshot_their_headers_with_their_rows() {
+        use cuteafd_core::MlaKvLayout::{Fp8, I4, I4m, I4mRopeI8};
+        assert_eq!([Fp8, I4].map(latent_headers), [0, 0]);
+        assert_eq!([I4m, I4mRopeI8].map(latent_headers), [4 * 272, 4 * 272]);
+        let (rope, nope, headers) = (352, 288, 4 * 272);
+        let (rope_page, nope_page) = (PAGE_ROWS * rope + headers, PAGE_ROWS * nope + headers);
+        assert_eq!((rope_page, nope_page), (23_616, 19_520));
+        let paged = vec![
+            (0, Some((buffer(0x100000, 4 * rope_page, 0), rope)), Some(buffer(0x200000, 4 * INDEX_PAGE_BYTES, 0))),
+            (0, Some((buffer(0x300000, 4 * nope_page, 0), nope)), None),
+        ];
+        let segments = page_segments(&paged, false, true, headers, 2);
+        assert_eq!(segments.iter().map(|s| (s.addr, s.bytes)).collect::<Vec<_>>(), vec![
+            (0x100000 + 2 * rope_page as u64, rope_page), (0x200000 + 2 * INDEX_PAGE_BYTES as u64, INDEX_PAGE_BYTES),
+            (0x300000 + 2 * nope_page as u64, nope_page)]);
+        let mut copies = Vec::new();
+        copy_rows(&paged, false, headers, TailCopy { from: 1, to: 3, rows: 5, owner: None }, |_, dst, src| {
+            copies.push((dst.ptr as usize, src.ptr as usize, src.bytes)); Ok(())
+        }).unwrap();
+        assert_eq!(copies, [
+            (0x100000 + 3 * rope_page, 0x100000 + rope_page, 5 * rope),
+            (0x100000 + 3 * rope_page + 64 * rope, 0x100000 + rope_page + 64 * rope, headers),
+            (0x200000 + 3 * INDEX_PAGE_BYTES, 0x200000 + INDEX_PAGE_BYTES, 5 * INDEX_KEY_BYTES),
+            (0x200000 + 3 * INDEX_PAGE_BYTES + INDEX_SCALES, 0x200000 + INDEX_PAGE_BYTES + INDEX_SCALES, 5 * 4),
+            (0x300000 + 3 * nope_page, 0x300000 + nope_page, 5 * nope),
+            (0x300000 + 3 * nope_page + 64 * nope, 0x300000 + nope_page + 64 * nope, headers)]);
+        // A BMS family's continuing writer rewrites the open page when it seals (RFC #402 C6).
+        for (len, frontier) in [(0, 0), (63, 0), (64, 64), (65, 64), (8191, 8128)] {
+            assert_eq!(cuteafd_core::bms_write_frontier(len), frontier);
+        }
+    }
+
     #[test]
     fn layers_page_segments_and_copy_rows_cover_each_owner_once() {
         let record_page = PAGE_ROWS * RECORD_BYTES;
@@ -1024,7 +1090,7 @@ mod ownership_tests {
             (1, Some((buffer(0x300000, 4 * record_page, 1), RECORD_BYTES)), None),
             (1, Some((buffer(0x400000, 4 * record_page, 1), RECORD_BYTES)), Some(buffer(0x500000, 4 * INDEX_PAGE_BYTES, 1))),
         ];
-        let segments = page_segments(&paged, false, true, 2);
+        let segments = page_segments(&paged, false, true, 0, 2);
         assert_eq!(segments.iter().map(|s| (s.addr, s.bytes)).collect::<Vec<_>>(), vec![
             (0x100000 + (2 * record_page) as u64, record_page),
             (0x200000 + (2 * INDEX_PAGE_BYTES) as u64, INDEX_PAGE_BYTES),
@@ -1034,7 +1100,7 @@ mod ownership_tests {
         ]);
         for rows in [1, 17, PAGE_ROWS] {
             let mut copies = Vec::new();
-            copy_rows(&paged, false, TailCopy { from: 1, to: 2, rows, owner: None }, |rank, dst, src| {
+            copy_rows(&paged, false, 0, TailCopy { from: 1, to: 2, rows, owner: None }, |rank, dst, src| {
                 assert_eq!((src.device_id, dst.device_id), (rank as i32, rank as i32));
                 copies.push((rank, dst.ptr as usize, src.ptr as usize, src.bytes));
                 Ok(())
@@ -1053,7 +1119,7 @@ mod ownership_tests {
             }
             assert_eq!(copies, expected);
         }
-        assert!(copy_rows(&paged, false, TailCopy { from: 1, to: 2, rows: 1, owner: Some(0) },
+        assert!(copy_rows(&paged, false, 0, TailCopy { from: 1, to: 2, rows: 1, owner: Some(0) },
             |_, _, _| panic!("invalid owner must not submit")).is_err());
     }
 
@@ -1067,12 +1133,12 @@ mod ownership_tests {
             (0, Some((buffer(0x300000, 4 * nope, 0), 528)), None),
             (0, None, Some(buffer(0x400000, 4 * INDEX_PAGE_BYTES, 0))),
         ];
-        let segments = page_segments(&paged, false, true, 1);
+        let segments = page_segments(&paged, false, true, 0, 1);
         assert_eq!(segments.iter().map(|s| (s.addr, s.bytes)).collect::<Vec<_>>(), vec![
             (0x100000 + rope as u64, rope), (0x200000 + INDEX_PAGE_BYTES as u64, INDEX_PAGE_BYTES),
             (0x300000 + nope as u64, nope), (0x400000 + INDEX_PAGE_BYTES as u64, INDEX_PAGE_BYTES)]);
         let mut copies = Vec::new();
-        copy_rows(&paged, false, TailCopy { from: 0, to: 3, rows: 5, owner: None }, |_, dst, src| {
+        copy_rows(&paged, false, 0, TailCopy { from: 0, to: 3, rows: 5, owner: None }, |_, dst, src| {
             copies.push((dst.ptr as usize, src.ptr as usize, src.bytes)); Ok(())
         }).unwrap();
         assert_eq!(copies[0], (0x100000 + 3 * rope, 0x100000, 5 * 656));
@@ -1107,11 +1173,11 @@ mod ownership_tests {
                     .collect();
                 let owners: Vec<usize> = (0..cfg.layers).filter(|&layer| cfg.owns_kv(layer))
                     .map(|layer| if cfg.rope(layer) { rope } else { nope }).collect();
-                let segments = page_segments(&paged, false, true, 1);
+                let segments = page_segments(&paged, false, true, 0, 1);
                 assert_eq!(segments.iter().map(|s| s.bytes).collect::<Vec<_>>(),
                     owners.iter().map(|bytes| PAGE_ROWS * bytes).collect::<Vec<_>>(), "{record}");
                 let mut copies = Vec::new();
-                copy_rows(&paged, false, TailCopy { from: 0, to: 3, rows: 5, owner: None }, |_, _, src| {
+                copy_rows(&paged, false, 0, TailCopy { from: 0, to: 3, rows: 5, owner: None }, |_, _, src| {
                     copies.push(src.bytes); Ok(())
                 }).unwrap();
                 assert_eq!(copies, owners.iter().map(|bytes| 5 * bytes).collect::<Vec<_>>(), "{record}");
@@ -1137,7 +1203,7 @@ mod ownership_tests {
 
     #[test]
     fn parity_tail_copy_rejects_cross_owner_pages() {
-        assert!(copy_rows(&[], true, TailCopy { from: 0, to: 1, rows: 1, owner: Some(0) },
+        assert!(copy_rows(&[], true, 0, TailCopy { from: 0, to: 1, rows: 1, owner: Some(0) },
             |_, _, _| panic!("cross-owner copy must not submit")).is_err());
     }
 }

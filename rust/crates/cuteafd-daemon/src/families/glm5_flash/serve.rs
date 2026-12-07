@@ -1471,9 +1471,12 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     let room = verify_room(verify_rows, active.len());
     let mut limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
         room.min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len - 1) }).collect();
-    // Verify writes stay inside each request's reserved units.
+    // Verify writes stay inside each request's reserved units; over BMS pages no verify window
+    // crosses a page end (RFC #402 C5).
+    let bms = engine.cfg.kv_cache.is_bms();
     for (limit, a) in limits.iter_mut().zip(active.iter()) {
-        *limit = (*limit).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS));
+        *limit = (*limit).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
+            .min(crate::shared::draft::length::DraftLength::page_clamp(bms, a.placement.len));
     }
     // The drafter's batch takes the first requests with a ring slot and room.
     let mut batch = drafter.map_or(0, |d| d.max_batch_sequences());

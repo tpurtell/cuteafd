@@ -76,8 +76,9 @@ pub(crate) struct EngineArgs {
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8", value_parser = cuteafd_core::GqaPlaneKvLayout::parse_float_draft)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
-    /// `MLA_KV_CACHE`: the target's latent KV records.
-    #[arg(long, default_value = "fp8")]
+    /// `MLA_KV_CACHE`: the target's latent KV records, `i4m` included ([`select_launch`] refuses
+    /// it while its programs are not exported).
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_with_bms)]
     pub mla_kv_cache: cuteafd_core::MlaKvLayout,
     /// Checkpoint snapshot (coordinator weights, config, tokenizer).
     #[arg(long)]
@@ -629,6 +630,17 @@ mod draft_cli_tests {
                 format!("EXLR8 GLM Flash stores fp8 latent records, not {value}"));
         }
         check_native_record(MlaKvLayout::Fp8).unwrap();
+        // i4m (#419) parses and passes the record check; the launch is refused, naming the BMS
+        // programs, while the manifest has none. Its RoPE value names a key Flash does not store.
+        let record = parse(&["--mla-kv-cache", "i4m"]).mla_kv_cache;
+        assert_eq!((record, record.glm_flash()), (MlaKvLayout::I4m, Ok(MlaKvLayout::I4m)));
+        assert!(parse(&["--mla-kv-cache", "i4m:i8"]).mla_kv_cache.glm_flash().is_err());
+        std::fs::write(&path, raw.to_string()).unwrap();
+        let error = format!("{:#}", select_launch(&parse(&["--manifest", manifest]), record).unwrap_err());
+        assert!(error.contains("glm5_flash MLA_KV_CACHE=i4m needs BMS kernels this build does not export")
+            && error.contains("glmf_sparse_mla_decode_kvi4m_m64") && error.contains("glmf_mla_bms_open_write_kvi4m")
+            && error.contains("glmf_mla_bms_seal_kvi4m"), "{error}");
+        assert!(bms_programs(MlaKvLayout::I4).is_empty());
     }
 
     #[test]
@@ -2004,6 +2016,7 @@ fn resolve_attention(args: &EngineArgs, available: Option<engine::GlmfAttention>
 
 /// This launch's program selection, from its only read of the manifest. The loaded programs, K6
 /// admission and context all use it, so they can't use different records' programs.
+/// A BMS record (`i4m`) is refused first, naming its absent programs, while the manifest lacks them.
 fn select_launch(args: &EngineArgs, record: cuteafd_core::MlaKvLayout)
     -> Result<cuteafd_core::coordinator_programs::launch::SelectedManifest> {
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
@@ -2013,8 +2026,16 @@ fn select_launch(args: &EngineArgs, record: cuteafd_core::MlaKvLayout)
         &fallback
     } else { &args.manifest };
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if record.is_bms() {
+        super::glm5::bms::require_programs("glm5_flash", record, &serde_json::from_slice(&bytes)?, &bms_programs(record))?;
+    }
     Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
         family: "glm5_flash", record, precision: args.attention.attention_precision })?)
+}
+
+/// SparkInfer's open-page writer and seal of Flash's BMS NoPE latent pages (none for another record).
+pub(crate) fn bms_programs(record: cuteafd_core::MlaKvLayout) -> Vec<super::glm5::bms::PageProgram> {
+    super::glm5::bms::page_programs("glmf", record, [false])
 }
 
 /// EXLR8's native programs write and read FP8 records only.

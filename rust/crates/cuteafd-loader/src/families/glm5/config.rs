@@ -252,6 +252,15 @@ impl GlmDsaConfig {
         self.kv_cache.record_bytes_for(self.kv_lora_rank, if self.rope(layer) { self.qk_rope_head_dim } else { 0 })
     }
 
+    /// Bytes of one 64-row page of `layer`'s latent records: 64 records, plus the four 272 B
+    /// block headers of a BMS page (`i4m`, `i4m:i8`, RFC #402 C9).
+    pub fn page_bytes(&self, layer: usize) -> usize {
+        self.kv_cache.page_bytes(if self.rope(layer) { self.qk_rope_head_dim } else { 0 }, cuteafd_core::KV_BMS_SEAL_ROWS)
+    }
+
+    /// The widest latent page over every layer (staging reused across layers).
+    pub fn max_page_bytes(&self) -> usize { (0..self.layers).map(|l| self.page_bytes(l)).max().unwrap_or(0) }
+
     /// The plan family descriptor this checkpoint is admitted under.
     pub fn family_id(&self) -> &'static str {
         if self.variant.is_glm() { "glm5" } else { "mistral_large4" }

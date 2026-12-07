@@ -321,7 +321,8 @@ pub fn muse_legacy_kv_program(name: &str, format: crate::GqaRowKvLayout) -> bool
 /// The MLA records program `name` reads or writes in the families whose base programs use FP8
 /// records (GLM 5.3, GLM 5.3 Flash, Mistral Large 4): the exact
 /// [`crate::MlaKvLayout::fp8_base_program_suffix`] before its `_m{rows}` capacity (else at its
-/// end). FP8 for a base program, a record-independent one, and every other family.
+/// end; a BMS seal ends in its record's tag). FP8 for a base program, a record-independent
+/// one, and every other family.
 pub fn fp8_base_record(name: &str) -> crate::MlaKvLayout {
     use crate::{MlaKvLayout, PhysicalKvLayout};
     if !matches!(program_namespace(name), Some("glm" | "glm2" | "glm_stage" | "glm2_stage"
@@ -330,7 +331,8 @@ pub fn fp8_base_record(name: &str) -> crate::MlaKvLayout {
     let stem = base.rsplit_once("_m")
         .filter(|(_, rows)| !rows.is_empty() && rows.bytes().all(|b| b.is_ascii_digit()))
         .map_or(base, |(stem, _)| stem);
-    MlaKvLayout::ALL.iter().copied()
+    // The BMS records' programs (`_kvi4m`, `_kvi4m_i8`, their seals included) are never FP8's.
+    MlaKvLayout::ALL.iter().chain(MlaKvLayout::BMS).copied()
         .find(|record| *record != MlaKvLayout::Fp8 && stem.ends_with(record.fp8_base_program_suffix(true)))
         .unwrap_or(MlaKvLayout::Fp8)
 }
@@ -684,8 +686,14 @@ mod tests {
     #[test]
     fn fp8_launches_select_no_other_record_program() {
         use crate::{MlaKvLayout, PhysicalKvLayout};
-        for &record in MlaKvLayout::ALL.iter().filter(|r| **r != MlaKvLayout::Fp8) {
+        for &record in MlaKvLayout::ALL.iter().chain(MlaKvLayout::BMS).filter(|r| **r != MlaKvLayout::Fp8) {
             let tag = record.fp8_base_program_suffix(true);
+            // A BMS record's seal programs (#419) are its own too.
+            if record.is_bms() {
+                for name in [format!("glm_mla_bms_seal{tag}"), format!("glmf_mla_bms_open_write{tag}")] {
+                    assert_eq!(fp8_base_record(&name), record, "{name}");
+                }
+            }
             for (family, split, name) in [("glm", None, format!("glm_sparse_mla_prefill{tag}_m4096")),
                 ("glm", Some("glm2"), format!("glm2_producer{tag}_m64")),
                 ("glm", None, format!("glm_paged_staging_gather_kv{tag}")),

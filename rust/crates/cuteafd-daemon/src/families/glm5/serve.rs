@@ -1261,11 +1261,14 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
     let drafter = engine.drafter.as_ref();
     let mut tally = console::Step::begin(lease.index());
     let (phases_before, engine_before) = (*phases, tally.live().then(|| *engine.profile.borrow()));
-    // Rows each sequence may add after its next token.
+    // Rows each sequence may add after its next token. Over BMS pages no verify window crosses
+    // a page end (RFC #402 C5).
     let room = DECODE_ROWS.saturating_sub(active.len());
+    let bms = engine.cfg.kv_cache.is_bms();
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
         room.min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len - 1)
-            .min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS)) }).collect();
+            .min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
+            .min(crate::shared::draft::length::DraftLength::page_clamp(bms, a.placement.len)) }).collect();
     // The drafter's batch takes the first requests with a ring slot and room.
     let mut batch = drafter.map_or(0, |d| d.max_batch_sequences());
     let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)| {

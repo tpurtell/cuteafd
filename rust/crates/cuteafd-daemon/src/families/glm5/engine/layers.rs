@@ -74,7 +74,7 @@ fn peer_ffn_front(dense: bool, ffn_on: impl FnOnce() -> Result<()>,
 }
 
 fn validate_owned_kv(cfg: &GlmDsaConfig, index: usize, pages: usize, owned: bool, bytes: usize) -> Result<()> {
-    ensure!(bytes == if owned { (pages + 1) * PAGE_ROWS * cfg.record_bytes(index) } else { 256 },
+    ensure!(bytes == if owned { (pages + 1) * cfg.page_bytes(index) } else { 256 },
         "GLM layer {index} KV ownership differs from placement");
     Ok(())
 }

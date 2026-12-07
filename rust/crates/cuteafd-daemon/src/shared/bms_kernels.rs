@@ -38,20 +38,22 @@ pub(crate) const WRITER_POINTERS: &[&str] = &["bms_staging", "bms_staging_slots"
 
 /// A BMS layout this build cannot serve: the family's manifest lacks its kernels.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{family} GQA_KV_CACHE={choice} needs BMS kernels this build does not export (absent from PROGRAMS.json: {missing}); \
-    pick another GQA_KV_CACHE value or a build whose kernels include the {choice} programs")]
+#[error("{family} {key}={choice} needs BMS kernels this build does not export (absent from PROGRAMS.json: {missing}); \
+    pick another {key} value or a build whose kernels include the {choice} programs")]
 pub(crate) struct BmsKernelsNotExported {
     pub family: &'static str,
+    /// The launch key naming the BMS value (`GQA_KV_CACHE`, `MLA_KV_CACHE`).
+    pub key: &'static str,
     pub choice: &'static str,
     pub missing: String,
 }
 
-/// Fail closed unless the manifest exports every program in `names`.
-pub(crate) fn require_exported(family: &'static str, choice: &'static str, names: &[String],
+/// Fail closed unless the manifest exports every program in `names` (`key`=`choice` names the launch value).
+pub(crate) fn require_exported(family: &'static str, key: &'static str, choice: &'static str, names: &[String],
     exported: impl Fn(&str) -> bool) -> Result<(), BmsKernelsNotExported> {
     let missing: Vec<&str> = names.iter().map(String::as_str).filter(|name| !exported(name)).collect();
     if missing.is_empty() { return Ok(()); }
-    Err(BmsKernelsNotExported { family, choice, missing: missing.join(", ") })
+    Err(BmsKernelsNotExported { family, key, choice, missing: missing.join(", ") })
 }
 
 /// The seal program of a family prefix and BMS program suffix.
@@ -222,14 +224,14 @@ mod tests {
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {
         let names = vec!["muse_qk_norm_nope_full_kv_i4m".to_owned(), seal_name("muse", "_kv_i4m")];
-        let error = require_exported("muse_spark", "i4m", &names, |_| false).unwrap_err();
+        let error = require_exported("muse_spark", "GQA_KV_CACHE", "i4m", &names, |_| false).unwrap_err();
         assert_eq!(error.missing, "muse_qk_norm_nope_full_kv_i4m, muse_bms_seal_kv_i4m");
         let message = error.to_string();
         assert!(message.contains("muse_spark GQA_KV_CACHE=i4m needs BMS kernels this build does not export"), "{message}");
         assert!(message.contains("PROGRAMS.json"));
-        let partial = require_exported("muse_spark", "i4m", &names, |name| name.starts_with("muse_qk")).unwrap_err();
+        let partial = require_exported("muse_spark", "GQA_KV_CACHE", "i4m", &names, |name| name.starts_with("muse_qk")).unwrap_err();
         assert_eq!(partial.missing, "muse_bms_seal_kv_i4m");
-        assert_eq!(require_exported("muse_spark", "i4m", &names, |_| true), Ok(()));
+        assert_eq!(require_exported("muse_spark", "GQA_KV_CACHE", "i4m", &names, |_| true), Ok(()));
     }
 
     #[test]

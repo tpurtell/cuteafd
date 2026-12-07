@@ -934,10 +934,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         match family {
             // GLM 5.3 and Mistral Large 4 latent records: FP8 (default), BF16 and the K1 integer
             // records (`i8`, `i8:i8`, `i4`, `i4:i8`; ML4 NoPE owners store the latent alone), the
-            // non-FP8 records refused until this build serves the K2 records.
-            "glm5" | "mistral_large4" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?.glm_with(family, serving.glm)?,
+            // non-FP8 records refused until this build serves the K2 records, and the BMS pages
+            // (`i4m`, `i4m:i8`), which the launch refuses while their kernels are not exported.
+            "glm5" | "mistral_large4" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?.glm_with(family, serving.glm)?,
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
-            "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
+            "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve_with_bms))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
             "ernie55_flash" => kv.ernie_mla = cuteafd_loader::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
