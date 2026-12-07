@@ -55,7 +55,7 @@ pub(crate) fn buckets_active() -> bool { BUCKETS.with(std::cell::Cell::get) }
 
 /// Startup: resolve `--decode-graph-buckets` for this engine thread through
 /// the shared resolver. Call before [`attach`] and before any startup capture;
-/// `on` fails closed, unqualified `auto` stays exact-row.
+/// `on` fails closed; `auto` falls back to exact-row when anything is missing.
 pub(crate) fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
     mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool) -> Result<bool> {
     use super::v41_live_rows::{live_decode_requirements, resolve, QUALIFIED};

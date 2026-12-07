@@ -36,17 +36,18 @@ use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "deepseek_v41";
 
-/// Whether V4.1 bucketed decode graphs have cleared bitwise `spec == decode`,
-/// fidelity, graph VRAM and ABBA qualification. Until then the shared
-/// default `auto` keeps V4.1 on exact-row graphs and only an explicit `on`
-/// captures buckets (failing closed when anything is missing).
-pub(crate) const QUALIFIED: bool = false;
+/// V4.1 bucketed decode graphs have cleared the load-matched ABBA card bar on
+/// the min and max cards, so `auto` captures buckets when every `*_live`
+/// symbol is present, the launch is eligible and thresholds align, and keeps
+/// exact-row graphs otherwise; `on` fails closed on anything missing; `off`
+/// stays exact-row.
+pub(crate) const QUALIFIED: bool = true;
 
 /// Head, greedy and drafter stay outside the bucketed graphs at exact rows.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
     BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
-/// The mode V4.1 resolves: `auto` on an unqualified family stays exact-row.
+/// The mode V4.1 resolves: `auto` on an unqualified build stays exact-row.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
     match requested {
         DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
@@ -119,13 +120,13 @@ pub(crate) fn live_decode_requirements(library: &cuteafd_ffi::NativeLibrary) -> 
 
 /// Resolves `--decode-graph-buckets` for this V4.1 instance through the shared
 /// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
-/// symbols or a straddled V4.1 route threshold; `auto` stays exact-row until
-/// [`QUALIFIED`].
+/// symbols or a straddled V4.1 route threshold; `auto` resolves like `on` on a
+/// [`QUALIFIED`] family but falls back to exact-row graphs instead of failing.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
     if mode != requested {
-        tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until V4.1 qualifies");
+        tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs on an unqualified build");
     }
     let rungs = ladder(max_rows);
     let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &rungs, requirements,
@@ -338,34 +339,39 @@ mod tests {
     fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }
 
     #[test]
-    fn v41_is_admitted_under_the_shared_switch_and_keeps_its_default() {
-        // The shared CLI default is `auto`; unqualified V4.1 keeps exact-row
-        // graphs on it, so default serving is unchanged until qualification.
+    fn v41_is_qualified_so_auto_captures_buckets() {
+        // The shared CLI default is `auto`; qualified V4.1 captures buckets on it
+        // when every live symbol is present.
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
+        assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, QUALIFIED), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, QUALIFIED), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, QUALIFIED), DecodeGraphBuckets::Off);
         let probed = std::cell::Cell::new(false);
-        let watch = || { probed.set(true); ready() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, watch).unwrap());
+        assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(probed.get(), "qualified auto probes the live requirements");
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Auto, false, true, 64, || { probed.set(true); ready() }).unwrap());
         assert!(!probed.get(), "unqualified auto never probes or captures buckets");
-        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready).unwrap());
-        // An explicit `on` admits V4.1 buckets at both shipped decode widths.
+        let probed = std::cell::Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Off, QUALIFIED, true, 64, || { probed.set(true); ready() }).unwrap());
+        assert!(!probed.get(), "off never probes");
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, false, 64, ready).unwrap());
+        // `on` and `auto` admit V4.1 buckets at both shipped decode widths.
         for max_rows in [64, 128] {
             assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
-            assert!(resolve(DecodeGraphBuckets::Auto, true, true, max_rows, ready).unwrap(), "{max_rows}");
+            assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, max_rows, ready).unwrap(), "{max_rows}");
         }
         // `on` fails closed on eager decode, missing symbols and ineligible launches.
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true"), "{error}");
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["cuteafd_v41_hc_pre_live".into()]);
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, missing).unwrap());
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
         assert!(error.contains("cuteafd_v41_hc_pre_live"), "{error}");
         let ineligible = || LiveDecodeRequirements::ineligible("windowed rows");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, ineligible).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, ineligible).unwrap());
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible).is_err());
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
     }
@@ -385,7 +391,7 @@ mod tests {
         for symbol in V41_LIVE_DECODE_SYMBOLS {
             assert!(error.contains(symbol), "{symbol} not reported: {error}");
         }
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, || live_decode_requirements(&library))?);
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || live_decode_requirements(&library))?);
         Ok(())
     }
 }
