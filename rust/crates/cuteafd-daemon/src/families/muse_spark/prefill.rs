@@ -47,6 +47,34 @@ fn score_chunks(total: usize, requested: usize, unit: std::ops::Range<usize>)
     }).collect())
 }
 
+/// The units of a prefill call of `rows` rows from position `start`, relative to the call:
+/// the shared wave cut (`prefill_units`). On BMS pages a call resuming mid-page first runs
+/// the rest of that page alone ([`cuteafd_core::prefill_unit_end`]), so no unit straddles a
+/// page it did not start and every unit but the last ends on a page boundary
+/// ([`cuteafd_core::prefill_seals`]).
+pub(crate) fn call_units(start: usize, rows: usize, unit_rows: usize, waves: usize, bms: bool)
+    -> Result<Vec<std::ops::Range<usize>>> {
+    let cut = |rows| crate::shared::prefill_pipeline::prefill_units(rows, unit_rows, waves, 64);
+    if !bms || start % super::step::PAGE_ROWS == 0 { return cut(rows); }
+    let head = cuteafd_core::prefill_unit_end(start, start + rows, unit_rows)? - start;
+    let rest = if head < rows { cut(rows - head)? } else { Vec::new() };
+    Ok(std::iter::once(0..head).chain(rest.into_iter().map(|unit| unit.start + head..unit.end + head)).collect())
+}
+
+/// One BMS prefill launch's page seals: each member's unit of its call (`ends[i]`), its rows
+/// after the earlier members' in the launch.
+pub(crate) fn unit_seals(sequences: &[StepSequence<'_>], ends: &[usize]) -> Result<crate::shared::bms_seal::PrefillSealer> {
+    ensure!(sequences.len() == ends.len(), "Muse BMS seals: one call end per member");
+    let mut seals = crate::shared::bms_seal::PrefillSealer::default();
+    let mut first_row = 0;
+    for (sequence, &end) in sequences.iter().zip(ends) {
+        seals.member(i32::try_from(sequence.slot)?, sequence.pages, super::step::PAGE_ROWS,
+            sequence.start..sequence.start + sequence.rows, end, first_row)?;
+        first_row += sequence.rows;
+    }
+    Ok(seals)
+}
+
 /// A unit's per-rank state between hooks.
 struct UnitState { lanes: Vec<LaneViews>, planes: Vec<StepPlanes>, wave: Option<Wave> }
 
@@ -149,7 +177,14 @@ impl PrefillHooks for MusePrefill<'_, '_, '_> {
             pages: self.call.pages };
         let sequences = if self.call.packed.is_empty() { vec![sequence] }
             else { self.call.packed.iter().map(|(sequence, _)| sequence.clone()).collect() };
-        let meta = StepMetadata::build(&sequences, self.call.ring_rows, self.call.slots, self.ranks[0].lane.views.rows, true)?;
+        let mut meta = StepMetadata::build(&sequences, self.call.ring_rows, self.call.slots, self.ranks[0].lane.views.rows, true)?;
+        // BMS pages: each member's call ends with its rows (a packed member is one whole call).
+        let seals = if self.ranks[0].kv.bms.is_some() {
+            let ends = if self.call.packed.is_empty() { vec![self.call.start + self.call.tokens.len()] }
+                else { sequences.iter().map(|sequence| sequence.start + sequence.rows).collect() };
+            meta = meta.with_bms_staging(&sequences, Some(&ends))?;
+            Some(unit_seals(&sequences, &ends)?)
+        } else { None };
         let segments = if self.call.packed.is_empty() { vec![WaveSegment { request: self.call.request, rows }] }
             else { sequences.iter().map(|s| WaveSegment { request: s.slot as u64 + 1, rows: s.rows }).collect() };
         let wave = WaveStep { segments,
@@ -164,7 +199,9 @@ impl PrefillHooks for MusePrefill<'_, '_, '_> {
         for (index, rank) in self.ranks.iter().enumerate() {
             let lane = rank.lane.views.slot(unit.slot)?;
             let stream = self.streams[index];
-            planes.push(rank.device.run(|| rank.step.upload(rank.device.library, unit.slot, &meta, true, wave.clone(), stream))?);
+            let mut uploaded = rank.device.run(|| rank.step.upload(rank.device.library, unit.slot, &meta, true, wave.clone(), stream))?;
+            uploaded.seals = seals.clone();
+            planes.push(uploaded);
             super::forward::embed(self.cfg, rank, &lane, self.table, tokens, stream)?;
             super::forward::inject_media(self.cfg, rank, &lane, &media, rows, stream)?;
             lanes.push(lane);
@@ -254,6 +291,112 @@ mod tests {
         assert!(streamed.contains("scoring.record(rank.device.library, offset, &device_logits)"));
         assert!(!streamed.contains("prefill_logits"));
         assert!(end.find("super::forward::head").unwrap() < end.find("scoring.record").unwrap());
+    }
+
+    /// BMS calls cut units the seal rule accepts: every unit but the last ends on a page
+    /// boundary, a call resuming mid-page first runs the rest of that page alone, and calls
+    /// starting on a page keep the shared cut unchanged.
+    #[test]
+    fn bms_calls_cut_units_on_page_boundaries() -> anyhow::Result<()> {
+        use crate::shared::prefill_pipeline::prefill_units;
+        for start in [0usize, 1, 63, 64, 100, 4095, 8192] {
+            for rows in [1usize, 27, 64, 65, 128, 700, 2048, 8192, 8257] {
+                for (unit_rows, waves) in [(64usize, 1usize), (1024, 2), (2752, 3), (4096, 4)] {
+                    let units = super::call_units(start, rows, unit_rows, waves, true)?;
+                    let k1 = super::call_units(start, rows, unit_rows, waves, false)?;
+                    assert_eq!(k1, prefill_units(rows, unit_rows, waves, 64)?);
+                    if start % 64 == 0 { assert_eq!(units, k1); }
+                    assert_eq!(units.first().unwrap().start, 0);
+                    assert_eq!(units.last().unwrap().end, rows);
+                    for pair in units.windows(2) { assert_eq!(pair[0].end, pair[1].start); }
+                    for unit in &units {
+                        assert!(unit.len() <= unit_rows);
+                        cuteafd_core::prefill_seals(start + unit.start..start + unit.end, start + rows)
+                            .unwrap_or_else(|error| panic!("start {start} rows {rows} unit {unit:?}: {error}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sealed attention through the family's prefill cut, unit seals and layer loop with a
+    /// recording sealer: per BMS (full) layer, the unit's completed pages before its attention
+    /// (from the launch's rows), the call's final page after it (from staging) when the call ends
+    /// on a page boundary; sliding layers seal nothing; every page seals once per layer. Each
+    /// row stages exactly when its page is read from staging.
+    #[test]
+    fn bms_prefill_seals_around_each_full_layers_attention() -> anyhow::Result<()> {
+        use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
+        use super::super::{device::sealed_attention, step::{StepMetadata, StepSequence}};
+        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let full = cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == cuteafd_loader::families::muse_spark::MuseAttention::Full)
+            .map(|(layer, _)| layer).collect::<Vec<_>>();
+        let pages: Vec<u32> = (0..200).map(|page| 1000 + page).collect();
+        // (start, rows, unit rows) -> per BMS layer: (before pages and their launch rows, after page).
+        for (start, rows, unit_rows) in [(0usize, 64usize, 2048usize), (0, 65, 2048), (0, 128, 2048), (0, 8192, 2048),
+            (100, 300, 2048), (64, 64, 64)] {
+            let end = start + rows;
+            let sealer = RecordingSealer::default();
+            let mut sealed = vec![Vec::new(); full.len()];
+            for unit in super::call_units(start, rows, unit_rows, 1, true)? {
+                let member = StepSequence { slot: 3, start: start + unit.start, rows: unit.len(), pages: &pages };
+                let seals = super::unit_seals(std::slice::from_ref(&member), &[end])?;
+                let staged = StepMetadata::build(std::slice::from_ref(&member), 2112, 4, 8192, true)?
+                    .with_bms_staging(std::slice::from_ref(&member), Some(&[end]))?.staging_slots.unwrap();
+                for (layer, kind) in cfg.attention.iter().enumerate() {
+                    let Some(index) = full.iter().position(|&f| f == layer) else {
+                        assert_eq!(*kind, cuteafd_loader::families::muse_spark::MuseAttention::Sliding);
+                        continue;
+                    };
+                    let before = sealer.launches.borrow().len();
+                    sealed_attention(Some((&seals, &sealer, index)), || {
+                        // Attention reads after the unit's before-seals and before its after-seal.
+                        let launches = sealer.launches.borrow();
+                        for (site, _) in &launches[before..] { assert_eq!(*site, SealSite::PrefillBefore { layer: index }); }
+                        Ok(())
+                    })?;
+                    for (site, list) in &sealer.launches.borrow()[before..] {
+                        let after = matches!(site, SealSite::PrefillAfter { .. });
+                        assert!(after || *site == SealSite::PrefillBefore { layer: index });
+                        if after { assert_eq!(*site, SealSite::PrefillAfter { layer: index }); }
+                        for seal in list {
+                            let page = (seal.unit - 1000) as usize + seal.row as usize / 64;
+                            assert_eq!((seal.slot, seal.row), (3, 0));
+                            // Launch rows hold the page whole, unstaged; staging holds the rest.
+                            let first = page * 64;
+                            if seal.start == FROM_STAGING {
+                                assert!(after || first < start + unit.start, "{start}+{rows}: page {page}");
+                            } else {
+                                assert_eq!(seal.start as usize, first - (start + unit.start));
+                                assert!(staged[seal.start as usize..seal.start as usize + 64].iter().all(|&slot| slot == -1));
+                            }
+                            sealed[index].push((page, after));
+                        }
+                    }
+                }
+                // Rows stage exactly when the seal rule says (decode-style rows stage every row).
+                for (row, &slot) in staged.iter().enumerate() {
+                    let unit = start + unit.start..start + unit.end;
+                    assert_eq!(slot, if cuteafd_core::prefill_stages(unit.start + row, &unit, end) { 3 } else { -1 });
+                }
+            }
+            let expected = (start / 64..end / 64).map(|page| (page, end % 64 == 0 && page == end / 64 - 1)).collect::<Vec<_>>();
+            for layer in sealed { assert_eq!(layer, expected, "start {start} rows {rows}"); }
+        }
+        // The worked examples (RFC C4): 64 after only, 65 before only, 128 both.
+        let launches = |rows: usize| -> anyhow::Result<Vec<SealSite>> {
+            let sealer = RecordingSealer::default();
+            let member = StepSequence { slot: 0, start: 0, rows, pages: &pages };
+            let seals = super::unit_seals(&[member], &[rows])?;
+            sealed_attention(Some((&seals, &sealer, 0)), || Ok(()))?;
+            Ok(sealer.launches.into_inner().into_iter().map(|(site, _)| site).collect())
+        };
+        assert_eq!(launches(64)?, [SealSite::PrefillAfter { layer: 0 }]);
+        assert_eq!(launches(65)?, [SealSite::PrefillBefore { layer: 0 }]);
+        assert_eq!(launches(128)?, [SealSite::PrefillBefore { layer: 0 }, SealSite::PrefillAfter { layer: 0 }]);
+        assert!(launches(40)?.is_empty());
+        Ok(())
     }
 
     #[test]

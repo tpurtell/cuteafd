@@ -19,6 +19,7 @@ use cuteafd_loader::families::muse_spark::tp2::Channel;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Program, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader::families::muse_spark::{MuseAttention, MuseSparkConfig};
+use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use std::{collections::BTreeMap, ffi::c_void};
 
 /// One rank's end of the TP2 exchange (implemented over the shared
@@ -53,10 +54,38 @@ pub(crate) struct Tp2Ops<'a> {
 /// A rank's view of one layer's KV storage.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LayerKv {
-    /// Full (NoPE): the layer's paged K|V records.
-    Paged { cache: Buffer },
+    /// Full (NoPE): the layer's paged K|V records, and its open-page operands when the pages
+    /// are BMS.
+    Paged { cache: Buffer, bms: Option<BmsLayer> },
     /// Sliding: every sequence's ring of this layer.
     Ring { ring: Buffer },
+}
+
+/// A BMS full layer's open-page operands on one rank (RFC #402 C4).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BmsLayer {
+    /// Its index among the full (BMS) layers: its staging layer and its seal planes.
+    pub index: usize,
+    /// Its open-page staging from request slot 0 on.
+    pub staging: Buffer,
+    /// The launch's BF16 BMS rows, which the prefill seals read a whole page from.
+    pub rows: Buffer,
+}
+
+/// The attention route a step's rows read through: a prefill unit's `prefill` program, every
+/// decode and verify step's `decode` program at any width. BMS pages need it (spec == decode:
+/// a verify row must read the raw-decode realization a plain decode row reads).
+pub(crate) const fn attention_route(prefill: bool) -> &'static str { if prefill { "prefill" } else { "decode" } }
+
+/// One full layer's attention between its BMS prefill seals (RFC #402 C4), on the rank's
+/// stream: the pages its unit completes below the call's last page before it, the call's final
+/// page after it. `seals`: the unit's seals, the rank's sealer and the layer's BMS index.
+pub(crate) fn sealed_attention(seals: Option<(&PrefillSealer, &dyn BmsPageSealer, usize)>,
+    attention: impl FnOnce() -> Result<()>) -> Result<()> {
+    if let Some((seals, sealer, layer)) = seals { seals.before_attention(sealer, layer)?; }
+    attention()?;
+    if let Some((seals, sealer, layer)) = seals { seals.after_attention(sealer, layer)?; }
+    Ok(())
 }
 
 /// Bound programs of one rank, by stem (`muse_` or `muse2_` resolved).
@@ -144,6 +173,8 @@ pub(crate) struct RankDevice<'a, 'w> {
     pub wire_grid: crate::shared::launch_grid::Fp8QuantizeGrid,
     pub stream: *mut c_void,
     pub graphs: Option<&'w super::graphs::Graphs<'a>>,
+    /// This rank's BMS page seal (a BMS full format only).
+    pub sealer: Option<&'w dyn BmsPageSealer>,
 }
 
 /// One step's device metadata planes (copied from [`StepMetadata`] before the layers).
@@ -164,6 +195,10 @@ pub(crate) struct StepPlanes {
     pub wave: super::experts::WaveStep,
     pub trace: Option<crate::shared::activation_trace::RowTrace>,
     pub segments: Vec<(std::ops::Range<usize>, Vec<i32>)>,
+    /// BMS full pages: each row's open-page staging slot (`-1`: not staged).
+    pub staging_slots: Option<Buffer>,
+    /// A BMS prefill unit's page seals, around each full layer's attention.
+    pub seals: Option<PrefillSealer>,
 }
 
 impl StepPlanes {
@@ -171,7 +206,9 @@ impl StepPlanes {
         ensure!(self.rows == meta.positions.len() && self.table_stride == meta.table_stride
             && self.positions.bytes >= self.rows * 8 && self.ring_slots.bytes >= self.rows * 8
             && self.seq_first.bytes >= self.rows * 4 && self.page_slots.bytes >= self.rows * 8
-            && self.step_slots.bytes >= self.rows * 8 && self.page_table.bytes >= meta.page_table.len() * 4,
+            && self.step_slots.bytes >= self.rows * 8 && self.page_table.bytes >= meta.page_table.len() * 4
+            && self.staging_slots.is_none_or(|plane| plane.bytes >= self.rows * 4)
+            && self.staging_slots.is_some() == meta.staging_slots.is_some(),
             "Muse step planes differ from the step metadata");
         Ok(())
     }
@@ -283,21 +320,37 @@ impl RankDevice<'_, '_> {
         }
         let v = lane.rows("attention", rows)?;
         let full = self.cfg.attention[layer] == MuseAttention::Full;
-        let (kv_dst, slots) = match (self.kv.get(layer).context("Muse layer KV absent")?, full) {
-            (LayerKv::Paged { cache }, true) => (*cache, step.page_slots),
-            (LayerKv::Ring { .. }, false) => (lane.rows("kv_step", rows)?, step.step_slots),
+        let (kv_dst, slots, bms) = match (self.kv.get(layer).context("Muse layer KV absent")?, full) {
+            (LayerKv::Paged { cache, bms }, true) => (*cache, step.page_slots, *bms),
+            (LayerKv::Ring { .. }, false) => (lane.rows("kv_step", rows)?, step.step_slots, None),
             _ => anyhow::bail!("Muse layer {layer} KV kind differs from its attention"),
         };
         let q = lane.rows("q", rows)?;
         let qk = if full { "qk_norm_nope_full" } else { "qk_norm_rope_swa" };
-        // SAFETY: as `project`; record writes precede the attention on this stream.
-        unsafe {
-            self.programs.launch(qk, &[lane.rows("q_raw", rows)?, lane.rows("k_raw", rows)?, v, step.positions,
-                self.rope.0, self.rope.1, slots, q, kv_dst], &[rows_i32(rows)?], self.stream)?;
+        let mut writer = vec![lane.rows("q_raw", rows)?, lane.rows("k_raw", rows)?, v, step.positions,
+            self.rope.0, self.rope.1, slots, q, kv_dst];
+        // A BMS writer also stages each row into its request's open page and leaves the launch's
+        // BF16 rows for the prefill seals (`bms_kernels::WRITER_POINTERS`).
+        if let Some(bms) = bms {
+            writer.extend([bms.staging, step.staging_slots.context("Muse BMS step without staging slots")?, bms.rows]);
         }
+        // SAFETY: as `project`; record writes precede the attention on this stream.
+        unsafe { self.programs.launch(qk, &writer, &[rows_i32(rows)?], self.stream)?; }
+        let seals = match (bms, &step.seals) {
+            (Some(bms), Some(seals)) => Some((seals, self.sealer.context("Muse BMS prefill without its rank's sealer")?,
+                bms.index)),
+            _ => None,
+        };
+        sealed_attention(seals, || self.attention_routes(layer, step, full, q))
+    }
+
+    /// The attention route of every member of the step, then the output gate.
+    fn attention_routes(&self, layer: usize, step: &StepPlanes, full: bool, q: Buffer) -> Result<()> {
+        let rows = step.rows;
+        let lane = self.lane;
         let out = lane.rows("attention", rows)?;
         let scratch = self.attention_scratch;
-        let route = if step.prefill { "prefill" } else { "decode" };
+        let route = attention_route(step.prefill);
         let full_splits = self.programs.full_decode_splits();
         let swa_splits = self.programs.swa_decode_splits();
         let segments = if step.segments.is_empty() { vec![(0..rows, Vec::new())] } else { step.segments.clone() };
@@ -327,7 +380,7 @@ impl RankDevice<'_, '_> {
                     self.library.copy_h2d_ordered(step.page_table, super::engine::bytes_of(table), self.stream)?;
                 }
                 match self.kv[layer] {
-                    LayerKv::Paged { cache } => {
+                    LayerKv::Paged { cache, .. } => {
                         let mut scalars = vec![rows_i32(range.len())?, Scalar::I32(i32::try_from(step.table_stride)?)];
                         // Pass exact compiled grid depth (`max_splits`) so captured graphs and eager
                         // decode launches never launch shallower than any row's split count (which writes NaN).

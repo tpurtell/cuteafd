@@ -26,12 +26,25 @@ pub(crate) fn preflight_with_formats(manifest: &Path, gpus: usize,
         .with_context(|| format!("Muse program manifest {}", manifest.display()))?)?;
     let names = inventory["programs"].as_array().context("Muse PROGRAMS.json has no program list")?
         .iter().filter_map(|program| program["name"].as_str()).collect::<std::collections::BTreeSet<_>>();
+    require_bms_programs(gpus, full, |name| names.contains(name))?;
     let mut required = programs::required_with_formats(gpus, full, sliding)?.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     // The shared rotary-table builder (sliding layers, span 64).
     required.push(programs::ROPE_TABLES.into());
     let missing = required.into_iter().filter(|name| !names.contains(name.as_str())).collect::<Vec<_>>();
     ensure!(missing.is_empty(), "Muse Spark image lacks coordinator programs {missing:?}");
     Ok(inventory)
+}
+
+/// A BMS full format serves only when the manifest exports every BMS program a rank binds
+/// (`programs::bms_programs`): otherwise the launch fails closed here, before any module load
+/// or allocation, with [`crate::shared::bms_kernels::BmsKernelsNotExported`]. Other formats
+/// pass untouched.
+pub(crate) fn require_bms_programs(gpus: usize, full: cuteafd_core::GqaRowServingLayout,
+    exported: impl Fn(&str) -> bool) -> Result<()> {
+    let names = programs::bms_programs(gpus, full)?;
+    if names.is_empty() { return Ok(()); }
+    crate::shared::bms_kernels::require_exported("muse_spark", full.label(), &names, exported)?;
+    Ok(())
 }
 
 /// Startup's measured view of each coordinator GPU, sampled before weights.
@@ -180,6 +193,43 @@ mod tests {
         Ok(())
     }
 
+    /// Every BMS value fails closed at the manifest, before any module load or allocation,
+    /// naming each missing BMS program, while this build exports none; a manifest that exports
+    /// them all passes the gate, and the existing formats never consult it.
+    #[test]
+    fn bms_values_refuse_until_the_manifest_exports_their_kernels() -> Result<()> {
+        use crate::shared::bms_kernels::BmsKernelsNotExported;
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("PROGRAMS.json");
+        for gpus in [1, 2] {
+            let head = programs::prefix(gpus)?;
+            std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
+            for (full, suffix) in [(Layout::I4m, "_kv_i4m"), (Layout::I8I4m, "_kv_i8_i4m")] {
+                let error = preflight_with_formats(&path, gpus, full, Layout::I8).unwrap_err();
+                let refusal = error.downcast_ref::<BmsKernelsNotExported>().unwrap_or_else(|| panic!("{error:#}"));
+                assert_eq!(refusal.choice, full.label());
+                assert_eq!(refusal.missing, [format!("{head}_qk_norm_nope_full{suffix}"),
+                    format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
+                    format!("{head}_bms_seal{suffix}")].join(", "));
+                // The gate is the manifest's: a fake exporter that has them all passes.
+                require_bms_programs(gpus, full, |_| true)?;
+                let mut exported = manifest(gpus);
+                let names = programs::required_with_formats(gpus, full, Layout::I8)?.into_iter().map(|(name, _)| name)
+                    .chain(programs::bms_programs(gpus, full)?);
+                exported["programs"].as_array_mut().unwrap().extend(names.map(|name| serde_json::json!({"name": name})));
+                std::fs::write(&path, serde_json::to_vec(&exported)?)?;
+                preflight_with_formats(&path, gpus, full, Layout::I8)?;
+                std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
+            }
+            for full in [Layout::Bf16, Layout::Fp8, Layout::I8] {
+                require_bms_programs(gpus, full, |_| false)?;
+                preflight_with_formats(&path, gpus, full, full)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Plan == serve admission for every override serve-muse takes: the
     /// partial-reply cutoff and wide format, the drafter (none, RadixArk d128,
     /// NVIDIA d64) and its ring format. The coordinator ledgers match item by
@@ -279,7 +329,8 @@ mod tests {
                 assert_eq!(rings, plan.model.ring_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK)? as u64);
                 // Step metadata: the runtime's StepStorage extent is the charged item.
                 let charged = placement.items[0].iter().find(|item| item.group == "Muse step metadata").context("charge")?.bytes;
-                let tables = shared::step_tables(prefill.unit_rows as usize, 16, opts.context_tokens, prefill.waves as usize)?;
+                let tables = shared::step_tables(prefill.unit_rows as usize, 16, opts.context_tokens, prefill.waves as usize,
+                    opts.muse_kv.full)?;
                 assert_eq!(charged, tables.bytes() as u64);
                 // The coordinator intake the link allocates (ranks x waves x unit x row) is the charge.
                 let (row, planes) = shared::intake(&cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(

@@ -45,6 +45,8 @@ pub(crate) struct StepMetadata {
     pub table_stride: usize,
     /// Packed prefill members: local query range and its private shared table.
     pub segments: Vec<(std::ops::Range<usize>, Vec<i32>)>,
+    /// BMS full pages: each row's open-page staging slot ([`Self::with_bms_staging`]).
+    pub staging_slots: Option<Vec<i32>>,
 }
 
 impl StepMetadata {
@@ -68,6 +70,31 @@ impl StepMetadata {
         Ok(self)
     }
 
+    /// Each row's open-page staging slot for BMS full pages (RFC #402 C4), `sequences` as
+    /// [`Self::build`] took them. A decode/verify row (`ends` `None`) stages into its request's
+    /// slot; a prefill row of a member whose call ends at `ends[i]` stages only when
+    /// [`cuteafd_core::prefill_stages`] says so, `-1` otherwise (the pages its unit seals from the
+    /// launch's own rows).
+    pub(crate) fn with_bms_staging(mut self, sequences: &[StepSequence<'_>], ends: Option<&[usize]>) -> Result<Self> {
+        ensure!(ends.is_none_or(|ends| ends.len() == sequences.len()), "Muse BMS staging: one call end per member");
+        let mut slots = Vec::with_capacity(self.positions.len());
+        for (index, sequence) in sequences.iter().enumerate() {
+            let slot = i32::try_from(sequence.slot)?;
+            let unit = sequence.start..sequence.start + sequence.rows;
+            match ends {
+                None => slots.extend(std::iter::repeat_n(slot, sequence.rows)),
+                Some(ends) => {
+                    ensure!(unit.end <= ends[index], "Muse BMS unit {unit:?} past its call's end {}", ends[index]);
+                    slots.extend(unit.clone().map(|position|
+                        if cuteafd_core::prefill_stages(position, &unit, ends[index]) { slot } else { -1 }));
+                }
+            }
+        }
+        ensure!(slots.len() == self.positions.len(), "Muse BMS staging rows differ from the step's");
+        self.staging_slots = Some(slots);
+        Ok(self)
+    }
+
     /// `ring_rows`: rows of one sequence's ring; `slots`: rings admitted.
     /// `shared_table`: the prefill route reads one table row for its one sequence.
     pub(crate) fn build(sequences: &[StepSequence<'_>], ring_rows: usize, slots: usize, step_capacity: usize,
@@ -79,7 +106,7 @@ impl StepMetadata {
         let mut seen = std::collections::HashSet::new();
         let mut out = Self { positions: Vec::with_capacity(rows), ring_slots: Vec::with_capacity(rows),
             seq_first: Vec::with_capacity(rows), page_slots: Vec::with_capacity(rows), page_table: Vec::new(),
-            table_stride: if shared_table { 0 } else { stride }, segments: Vec::new() };
+            table_stride: if shared_table { 0 } else { stride }, segments: Vec::new(), staging_slots: None };
         for sequence in sequences {
             ensure!(sequence.rows > 0 && sequence.slot < slots && seen.insert(sequence.slot),
                 "Muse step sequence slot {} invalid or repeated", sequence.slot);
@@ -235,6 +262,30 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// BMS staging slots: every decode/verify row stages into its request's slot; a prefill
+    /// unit stages only its call's last page and a resumed page (`-1` elsewhere), members of a
+    /// packed launch each by their own call.
+    #[test]
+    fn bms_staging_slots_follow_the_seal_rule() -> Result<()> {
+        let pages: Vec<u32> = (0..8).collect();
+        let decode = [StepSequence { slot: 1, start: 130, rows: 3, pages: &pages },
+            StepSequence { slot: 3, start: 63, rows: 2, pages: &pages }];
+        let meta = StepMetadata::build(&decode, 2112, 4, 64, false)?.with_bms_staging(&decode, None)?;
+        assert_eq!(meta.staging_slots.as_deref(), Some(&[1, 1, 1, 3, 3][..]));
+        let prefill = [StepSequence { slot: 0, start: 0, rows: 130, pages: &pages },
+            StepSequence { slot: 2, start: 100, rows: 20, pages: &pages }];
+        let meta = StepMetadata::build(&prefill, 2112, 4, 256, true)?.with_bms_staging(&prefill, Some(&[130, 120]))?;
+        let slots = meta.staging_slots.unwrap();
+        // Member 0 seals pages 0 and 1 from its rows; its open page 2 stages.
+        assert!(slots[..128].iter().all(|&slot| slot == -1) && slots[128..130] == [0, 0]);
+        // Member 1 resumes page 1 mid-page: every row stages.
+        assert!(slots[130..].iter().all(|&slot| slot == 2));
+        assert!(StepMetadata::build(&prefill, 2112, 4, 256, true)?.with_bms_staging(&prefill, Some(&[130])).is_err());
+        assert!(StepMetadata::build(&prefill, 2112, 4, 256, true)?.with_bms_staging(&prefill, Some(&[129, 120])).is_err());
+        assert_eq!(StepMetadata::build(&decode, 2112, 4, 64, false)?.staging_slots, None);
         Ok(())
     }
 

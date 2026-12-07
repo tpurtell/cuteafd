@@ -144,11 +144,7 @@ impl HostInput {
 
     pub fn quotas_for_layout(self, cfg: &MuseSparkConfig, context: u64, slots: u64,
         cache: &crate::families::muse_spark::cache::MuseCacheLayout) -> Result<HostAdmission, Refusal> {
-        let state = crate::families::muse_spark::cache::MuseStateLayout::new(cfg, cache, slots)
-            .map_err(|error| invalid(&error.to_string()))?;
-        let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
-            page_bytes: cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum(),
-            mark_bytes: state.mark_bytes() * cache.ranks as u64, draft_bytes: 0, draft_page_bytes: 0 };
+        let geometry = host_geometry(cfg, cache, slots)?;
         let prefix_bytes = if self.prefix_entries == 0 { 0 } else {
             geometry.resolve(self.prefix_bytes, context, slots, self.total, geometry.chunk_bytes())
                 .ok_or_else(|| invalid("host prefix quota geometry overflow"))? };
@@ -157,6 +153,22 @@ impl HostInput {
         }
         Ok(HostAdmission { prefix_bytes, prefix_chunk: geometry.chunk_bytes().min(prefix_bytes),
             media_bytes: self.media_bytes.unwrap_or((8 << 30).min(self.total / 20)) })
+    }
+}
+
+/// The host prefix tier's page and mark geometry: every rank's full-layer pages, and a mark of
+/// every rank's sliding windows plus, for BMS pages, the open-page segment of the model's
+/// channels (`HostCacheGeometry::with_bms_marks`; the device marks carry it split per rank).
+pub fn host_geometry(cfg: &MuseSparkConfig, cache: &crate::families::muse_spark::cache::MuseCacheLayout, slots: u64)
+    -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
+    let state = crate::families::muse_spark::cache::MuseStateLayout::new(cfg, cache, slots)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
+        page_bytes: cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum(),
+        mark_bytes: state.window_bytes() * cache.ranks as u64, draft_bytes: 0, draft_page_bytes: 0 };
+    match crate::families::muse_spark::cache::open_page_segment(cfg, 1, cache.full_format) {
+        Some(segment) => geometry.with_bms_marks(segment).ok_or_else(|| invalid("Muse BMS mark geometry overflow")),
+        None => Ok(geometry),
     }
 }
 
@@ -338,6 +350,10 @@ fn scale_alias(id: String, backing: String, location: Location, lifetime: Lifeti
     component
 }
 
+/// Item kinds of one rank's BMS owners (`muse.kv_bms.{gpu}.{kind}`), in
+/// [`crate::families::muse_spark::cache::MuseBmsPlan::owners`] order.
+pub const BMS_OWNERS: [&str; 3] = ["staging", "seal_list", "launch_rows"];
+
 impl<'a> ProductionInput<'a> {
     pub fn prepare(self) -> Result<PreparedMuse<'a>, Refusal> {
         let ProductionInput { full_format, sliding_format, cfg, core, projections, catalog, mut budgets, host, prefill, bf16_target_head, slots, decode_rows, mark_slots,
@@ -381,7 +397,7 @@ impl<'a> ProductionInput<'a> {
         let marks = state.mark_bytes();
         let lane = crate::families::muse_spark::lane::LanePlanes::with_sliding_format(cfg, gpus, unit_rows, waves, sliding_format)
             .and_then(|planes| planes.bytes()).map_err(anyhow_refusal)? as u64;
-        let tables = step_tables(unit_rows, slots_usize, context, waves).map_err(anyhow_refusal)?.bytes()
+        let tables = step_tables(unit_rows, slots_usize, context, waves, full_format).map_err(anyhow_refusal)?.bytes()
             as u64;
         if projections.len() != gpus { return Err(invalid("projection rank count differs from budgets")); }
         for (gpu, admitted) in projections.iter().enumerate() {
@@ -394,6 +410,10 @@ impl<'a> ProductionInput<'a> {
         let combine = combine_tables_bytes(unit_rows) as u64 * prefill.waves;
         let rope = rope_tables(cfg, context).map_err(anyhow_refusal)?.allocation_bytes;
         let decode_rows_usize = usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Muse decode rows"))?;
+        // BMS full pages: each rank's open-page staging, seal list and launch rows (RFC #402 C8).
+        let bms = crate::families::muse_spark::cache::MuseBmsPlan::new(cfg, &cache, slots_usize, decode_rows_usize, unit_rows)
+            .map_err(|error| invalid(&error.to_string()))?
+            .map(|plan| plan.owners()).transpose().map_err(|error| invalid(&error.to_string()))?;
         let attention_scratch = crate::families::muse_spark::lane::attention_scratch_for_formats(
             cfg, gpus, decode_rows_usize, full_format, sliding_format)
             .map_err(anyhow_refusal)? as u64;
@@ -505,9 +525,14 @@ impl<'a> ProductionInput<'a> {
             }
             components.extend(buffer(format!("muse.rope.{gpu}"), location, rope, Lifetime::RESIDENT,
                 Category::Workspace, "Muse RoPE tables", maximum_pages));
-            // Full layers page complete payload+scale records: the only pool slope, split
-            // across a head-split pair like every other per-layer owner.
-            let slope = cache.record_bytes.checked_mul(PAGE_ROWS).ok_or(Refusal::Overflow("Muse full-layer KV"))?;
+            for (kind, owner) in BMS_OWNERS.iter().zip(bms.iter().flatten()) {
+                components.extend(buffer(format!("muse.kv_bms.{gpu}.{kind}"), location, owner.bytes,
+                    Lifetime::RESIDENT, Category::Kv, &owner.name, maximum_pages));
+            }
+            // Full layers page complete payload+scale records (and a BMS page's block-mean
+            // headers): the only pool slope, split across a head-split pair like every other
+            // per-layer owner.
+            let slope = cache.page_bytes;
             for layer in 0..cfg.layers {
                 if cfg.attention[layer] != MuseAttention::Full { continue; }
                 components.push(Component::allocation(
@@ -1182,6 +1207,122 @@ mod contract_tests {
         Ok(())
     }
 
+    /// BMS full pages (RFC #402 C8): the pool slope is the BMS page stride per 64 rows per full
+    /// layer, each rank charges its open pages, seal list and launch rows as named owners with
+    /// exact bytes, marks grow by exactly the open-page segment, and nothing else changes; the
+    /// K1 formats keep their items and bytes (the K1 slope, no BMS owner).
+    #[test]
+    fn bms_pages_charge_their_stride_and_named_open_page_owners() -> anyhow::Result<()> {
+        use crate::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, MuseStateLayout}, weight_layout::projections};
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, GqaRowServingLayout as Layout};
+        use crate::plan::{testing, MediaMode};
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_spark_complete_headers(dir.path());
+        let model = testing::BudgetedPlanInput::open(dir.path())?;
+        let checkpoint = model.checkpoint();
+        let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+        let (slots, unit_rows, decode_rows) = (2u64, 128u64, 64usize);
+        let facts = |full: Layout, ranks: usize, pages: u64| -> anyhow::Result<Facts> {
+            let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, Layout::I8)?;
+            let cards = vec![96 << 30; ranks];
+            let mut budgets = cards.iter().enumerate().map(|(rank, &bytes)|
+                planned_budget(rank as u8, bytes, bytes, 0, 0)).collect::<Vec<_>>();
+            budgets.extend((0..6).map(|rank| spark_budget(rank, 120 << 30)));
+            let units = cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
+            let pool = crate::placement::prepare_pool(testing::pool_facts(&cards, 256, Some(256), PAGE_ROWS, &units))?;
+            let prepared = ProductionInput {
+                full_format: full, sliding_format: Layout::I8, cfg: &cfg, core: &core,
+                projections: projections(&cfg, &core, ranks, unit_rows as usize)?, catalog: model.expert_catalog()?, budgets,
+                host: HostInput { total: 256 << 30, available: 256 << 30, reserve: 0, prefix_bytes: Some(0),
+                    prefix_entries: 0, media_bytes: None, device_sampling: true },
+                prefill: PrefillPlan { unit_rows, waves: 1, span_rows: unit_rows }, bf16_target_head: serving::BlasHead::TensorLt,
+                slots, decode_rows: decode_rows as u32, mark_slots: 3, context: 256, pool,
+                partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+                partial_reply_formats: Default::default(), local: LocalPackage::Unknown,
+                drafter: None, fixed: vec![], media: MediaOptions::from_checkpoint(checkpoint, MediaMode::Off, MediaMode::Off, ranks)?,
+                decode_graphs: true,
+            }.prepare()?;
+            let request = production_request(256, Some(256), crate::placement::Onboard::Auto,
+                PrefillShape { rows: unit_rows, waves: 1 }, Operation::Serving, None, Default::default());
+            let contract = prepared.recipe.prepare(&request)?;
+            Ok(contract.facts(&vec![0; contract.variables.len()], pages)?)
+        };
+        let read = |facts: &Facts, id: &str| facts.allocations.iter().find(|owner| owner.id == id).map(|owner| owner.bytes);
+        let full_layers = cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == MuseAttention::Full)
+            .map(|(layer, _)| layer).collect::<Vec<_>>();
+        assert_eq!(full_layers.len(), 16);
+        for ranks in [1usize, 2] {
+            let heads = cfg.kv_heads / ranks;
+            // K1 i4: the K1 slope (64 records), no BMS owner.
+            let k1 = facts(Layout::I4, ranks, 3)?;
+            let k1_record = GqaRowIntKvLayout::I4.record_bytes(heads, 64, 64) as u64;
+            for &layer in &full_layers { assert_eq!(read(&k1, &format!("muse.kv.0.{layer}")), Some(3 * PAGE_ROWS * k1_record)); }
+            assert!(k1.allocations.iter().all(|owner| !owner.id.starts_with("muse.kv_bms")
+                && !owner.group.starts_with("kv bms")));
+            for (value, bms) in [(Layout::I4m, GqaBmsKvLayout::I4m), (Layout::I8I4m, GqaBmsKvLayout::I8I4m)] {
+                let page = BmsPageLayout::gqa_rows(bms, heads, 64, 64, 64);
+                let channels = bms.channels(heads, 64, 64);
+                assert_eq!(page.stride(), 64 * page.record + 4 * page.header);
+                let (one, three) = (facts(value, ranks, 1)?, facts(value, ranks, 3)?);
+                let cache = MuseCacheLayout::with_formats(&cfg, ranks, value, Layout::I8)?;
+                let state = MuseStateLayout::new(&cfg, &cache, slots)?;
+                let k1_state = MuseStateLayout::new(&cfg, &MuseCacheLayout::with_formats(&cfg, ranks, Layout::I4, Layout::I8)?, slots)?;
+                for rank in 0..ranks {
+                    for &layer in &full_layers {
+                        let id = format!("muse.kv.{rank}.{layer}");
+                        assert_eq!(read(&three, &id).unwrap() - read(&one, &id).unwrap(), 2 * page.stride() as u64, "{value:?}");
+                        assert_eq!(read(&one, &id), Some(page.stride() as u64));
+                    }
+                    let owner = |kind: &str| one.allocations.iter().find(|owner| owner.id == format!("muse.kv_bms.{rank}.{kind}"))
+                        .map(|owner| (owner.group.clone(), owner.bytes)).unwrap();
+                    let launch = unit_rows as usize;
+                    assert_eq!(owner("staging"), ("kv bms open pages".into(), (slots as usize * 16 * 64 * channels * 2) as u64));
+                    assert_eq!(owner("seal_list"), ("kv bms seal list".into(), ((slots as usize + launch / 64) * 16) as u64));
+                    assert_eq!(owner("launch_rows"), ("kv bms launch rows".into(), (launch * channels * 2) as u64));
+                    let plan = MuseBmsPlan::new(&cfg, &cache, slots as usize, decode_rows, launch)?.unwrap();
+                    assert_eq!(plan.owners()?.map(|owner| owner.bytes),
+                        [owner("staging").1, owner("seal_list").1, owner("launch_rows").1]);
+                    // Marks grow by exactly the open-page segment.
+                    assert_eq!(read(&one, &format!("muse.marks.{rank}")), Some(3 * state.mark_bytes()));
+                    assert_eq!(state.mark_bytes() - k1_state.mark_bytes(), (64 * channels * 2 * 16) as u64);
+                }
+                // Everything else matches the K1 i4 ledger: same ids, same bytes.
+                let k1_one = facts(Layout::I4, ranks, 1)?;
+                let others = |facts: &Facts| facts.allocations.iter().filter(|owner| !owner.id.starts_with("muse.kv")
+                    && !owner.id.starts_with("muse.marks") && !owner.id.starts_with("muse.step_tables"))
+                    .map(|owner| (owner.id.clone(), owner.bytes)).collect::<Vec<_>>();
+                assert_eq!(others(&one), others(&k1_one), "{value:?}");
+                // The step tables gain only the per-row staging-slot plane in each bank.
+                let tables = |full| step_tables(unit_rows as usize, slots as usize, 256, 1, full).unwrap().bytes() as u64;
+                assert_eq!(read(&one, "muse.step_tables.0"), Some(tables(value)));
+                assert_eq!(tables(value) - tables(Layout::I4), 2 * (unit_rows * 4).next_multiple_of(256));
+            }
+        }
+        Ok(())
+    }
+
+    /// The host tier's mark and page bytes are the device ranks' together (the runtime's
+    /// `FamilyLayout`): a BMS mark grows by exactly the segment of every rank's channels.
+    #[test]
+    fn host_marks_carry_every_ranks_open_page_segment() -> anyhow::Result<()> {
+        use crate::families::muse_spark::cache::{MuseCacheLayout, MuseStateLayout, DEFAULT_KV};
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config())?;
+        for ranks in [1, 2] {
+            for (full, segment) in [(Layout::I8, 0), (Layout::I4, 0), (Layout::I4m, 64 * 16 * 128 * 2 * 16),
+                (Layout::I8I4m, 64 * 16 * 64 * 2 * 16)] {
+                let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, DEFAULT_KV)?;
+                let geometry = host_geometry(&cfg, &cache, 2)?;
+                let state = MuseStateLayout::new(&cfg, &cache, 2)?;
+                assert_eq!(geometry.mark_bytes, state.mark_bytes() * ranks as u64, "{ranks} {full:?}");
+                assert_eq!(geometry.mark_bytes, state.window_bytes() * ranks as u64 + segment);
+                assert_eq!(geometry.page_bytes, cache.page_bytes * 16 * ranks as u64);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn program_inventory_retains_only_the_selected_kv_modules() {
         use cuteafd_core::GqaRowKvLayout;
@@ -1210,6 +1351,17 @@ mod contract_tests {
         assert!(selected.names.iter().any(|name| name == "muse2_attention_full_decode_kv_i8_i4"));
         assert!(selected.names.iter().any(|name| name == "muse_qk_norm_rope_swa_kv_i8"));
         assert_eq!(selected.scratch.iter().map(|(_, bytes)| *bytes).sum::<u64>(), 3072);
+        // BMS seals load only under their own full format.
+        let mut sealed = manifest.clone();
+        sealed["programs"].as_array_mut().unwrap().extend([serde_json::json!({"name": "muse2_bms_seal_kv_i4m"}),
+            serde_json::json!({"name": "muse2_bms_seal_kv_i8_i4m"}), serde_json::json!({"name": "muse2_attention_full_decode_kv_i4m"})]);
+        for (full, expected) in [(GqaRowServingLayout::I8I4, None), (GqaRowServingLayout::I4m, Some("muse2_bms_seal_kv_i4m")),
+            (GqaRowServingLayout::I8I4m, Some("muse2_bms_seal_kv_i8_i4m"))] {
+            let set = super::super::program_set_with_formats(&sealed, 2, full, GqaRowServingLayout::I8);
+            let seals = set.names.iter().filter(|name| name.contains("bms_seal")).map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(seals, expected.into_iter().collect::<Vec<_>>(), "{full:?}");
+            assert_eq!(set.names.iter().any(|name| name == "muse2_attention_full_decode_kv_i4m"), full == GqaRowServingLayout::I4m);
+        }
 
     }
 

@@ -8,6 +8,18 @@
 use anyhow::{ensure, Result};
 use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
 use cuteafd_ffi::programs::{Program, Programs};
+use std::borrow::Cow;
+
+/// A program's exported name and checked pointer order.
+pub(crate) type Required = (String, Cow<'static, [&'static str]>);
+
+/// The full layers' record writer: a BMS full format binds it with the open-page staging
+/// operands after its K1 pointers (`bms_kernels::writer_pointers`).
+pub(crate) const FULL_WRITER: &str = "qk_norm_nope_full";
+
+/// The full layers' attention readers: a BMS page reads its headers from the page bytes, so
+/// their pointers are the K1 programs'.
+pub(crate) const FULL_READERS: [&str; 2] = ["attention_full_prefill", "attention_full_decode"];
 
 /// The shared rotary-table builder the sliding layers' tables come from
 /// (`rope_tables_bf16` at span 64; `shared/rope.rs`).
@@ -60,24 +72,45 @@ pub(crate) fn prefix(ranks: usize) -> Result<&'static str> {
 }
 
 /// Every program a coordinator rank binds, as (exported name, pointer order).
-pub(crate) fn required(ranks: usize) -> Result<Vec<(String, &'static [&'static str])>> {
+pub(crate) fn required(ranks: usize) -> Result<Vec<Required>> {
     required_with_format(ranks, cuteafd_core::GqaRowKvLayout::Bf16)
 }
 
-pub(crate) fn required_with_format(ranks: usize,
-    format: cuteafd_core::GqaRowKvLayout) -> Result<Vec<(String, &'static [&'static str])>> {
+pub(crate) fn required_with_format(ranks: usize, format: cuteafd_core::GqaRowKvLayout) -> Result<Vec<Required>> {
     required_with_formats(ranks, format.into(), format.into())
 }
 
+/// The layer programs a rank binds by stem. A BMS full format binds its writer and readers
+/// under the BMS suffix, the writer with [`crate::shared::bms_kernels::writer_pointers`]; its
+/// seal program binds apart ([`bms_seal_name`], `bms_kernels::bind_seal`).
 pub(crate) fn required_with_formats(ranks: usize, full: GqaRowServingLayout,
-    sliding: GqaRowServingLayout) -> Result<Vec<(String, &'static [&'static str])>> {
-    ensure!(!matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4),
+    sliding: GqaRowServingLayout) -> Result<Vec<Required>> {
+    ensure!(!matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) && sliding.bms_layout().is_none(),
         "Muse SWA may not contain i4");
     let head = prefix(ranks)?;
-    Ok(POINTWISE.iter().map(|(stem, pointers)| (format!("muse_{stem}"), *pointers))
+    Ok(POINTWISE.iter().map(|(stem, pointers)| (format!("muse_{stem}"), Cow::Borrowed(*pointers)))
         .chain(PER_HEADS.iter().map(|(stem, pointers)| {
-            (name_for_formats(head, stem, full, sliding).expect("catalogued per-heads program"), *pointers)
+            let pointers = if *stem == FULL_WRITER && full.bms_layout().is_some() {
+                Cow::Owned(crate::shared::bms_kernels::writer_pointers(pointers))
+            } else { Cow::Borrowed(*pointers) };
+            (name_for_formats(head, stem, full, sliding).expect("catalogued per-heads program"), pointers)
         })).collect())
+}
+
+/// The seal program a BMS full format launches on a rank of `ranks` (`None` otherwise).
+pub(crate) fn bms_seal_name(ranks: usize, full: GqaRowServingLayout) -> Result<Option<String>> {
+    let head = prefix(ranks)?;
+    Ok(full.bms_layout().map(|bms| crate::shared::bms_kernels::seal_name(head, bms.program_suffix())))
+}
+
+/// Every BMS program a rank of `ranks` needs for `full` (none for a non-BMS format): the full
+/// layers' writer and readers under the BMS suffix, then the seal. The launch refuses unless the
+/// manifest exports all of them (`bms_kernels::require_exported`).
+pub(crate) fn bms_programs(ranks: usize, full: GqaRowServingLayout) -> Result<Vec<String>> {
+    let Some(seal) = bms_seal_name(ranks, full)? else { return Ok(Vec::new()) };
+    let head = prefix(ranks)?;
+    Ok(std::iter::once(FULL_WRITER).chain(FULL_READERS).map(|stem| format!("{head}_{stem}{}", full.program_suffix()))
+        .chain([seal]).collect())
 }
 
 /// Exact lookup, using the same catalogue and KV suffix as startup binding.
@@ -174,30 +207,45 @@ pub(crate) fn bind_with_formats<'a>(programs: &'a Programs<'a>, ranks: usize,
     let heads = 128 / ranks;
     let kv_heads = 16 / ranks;
     required_with_formats(ranks, full, sliding)?.into_iter().map(|(name, pointers)| {
-        // The exported K3 pointer ABI is identical to legacy, but integer
-        // geometry names its version, grouping and K/V code widths.
         let stem = name.split_once('_').map(|(_, stem)| stem).unwrap_or_default();
         for base in cuteafd_core::coordinator_programs::MUSE_KV_STEMS {
             if stem == *base || stem.strip_prefix(*base).is_some_and(|suffix| suffix.starts_with("_kv_")) {
                 let is_swa = cuteafd_core::coordinator_programs::muse_kv_stem_is_swa(base) == Some(true);
                 let format = if is_swa { sliding } else { full };
-                if let Some(layout) = format.integer() {
-                    let g = &programs.spec(&name)?.geometry;
-                    ensure!(g["heads"] == heads && g["kv_heads"] == kv_heads
-                        && g["kv_cache"] == layout.label()
-                        && g["record_bytes"] == format.record_bytes(kv_heads, 64)
-                        && g["kv_layout_version"] == cuteafd_core::KV_INT_LAYOUT_VERSION
-                        && g["kv_group"] == cuteafd_core::KV_INT_GROUP
-                        && g["k_format"] == layout.k().label() && g["v_format"] == layout.v().label(),
-                        "{name}: Muse integer KV geometry differs from retained layout");
-                }
+                ensure!(kv_geometry_matches(&programs.spec(&name)?.geometry, format, heads, kv_heads),
+                    "{name}: Muse integer KV geometry differs from retained layout");
                 break;
             }
         }
-        let program = programs.program(&name, pointers)?;
+        let program = programs.program(&name, &pointers)?;
         Ok((name, program))
     }).collect()
 }
+
+/// Whether a KV program's exported `geometry` stores `format` on a rank of `heads` query and
+/// `kv_heads` KV heads. The exported K3 pointer ABI is identical to legacy, but integer
+/// geometry names its version, grouping and K/V code widths; a BMS export names its launch
+/// value and page (records, headers, stride and page version) instead of the K1 label.
+/// BF16 and FP8 programs carry no record geometry.
+pub(crate) fn kv_geometry_matches(g: &serde_json::Value, format: GqaRowServingLayout, heads: usize, kv_heads: usize)
+    -> bool {
+    let Some(layout) = format.integer() else { return true };
+    let records = g["heads"] == heads && g["kv_heads"] == kv_heads
+        && g["record_bytes"] == format.record_bytes(kv_heads, 64)
+        && g["kv_layout_version"] == cuteafd_core::KV_INT_LAYOUT_VERSION
+        && g["kv_group"] == cuteafd_core::KV_INT_GROUP
+        && g["k_format"] == layout.k().label() && g["v_format"] == layout.v().label();
+    match format.bms_layout() {
+        None => records && g["kv_cache"] == layout.label(),
+        Some(bms) => {
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(bms, kv_heads, 64, 64, PAGE_ROWS);
+            records && g["kv_cache"] == bms.label() && g["kv_bms_page_version"] == cuteafd_core::KV_BMS_PAGE_VERSION
+                && g["page_rows"] == page.rows && g["header_bytes"] == page.header && g["page_stride_bytes"] == page.stride()
+        }
+    }
+}
+
+const PAGE_ROWS: usize = super::step::PAGE_ROWS;
 
 #[cfg(test)]
 mod tests {
@@ -225,6 +273,80 @@ mod tests {
             }
             assert_eq!(replaced, 7);
         }
+    }
+
+    /// BMS full pages bind the full layers' writer and readers under the BMS suffix (the writer
+    /// with the staging operands after its K1 pointers) and need the seal: every other program
+    /// and pointer list is the K1 `i4` / `i8:i4` one.
+    #[test]
+    fn bms_formats_name_the_suffixed_writer_readers_and_seal() {
+        use cuteafd_core::GqaRowServingLayout::{I4, I4m, I8, I8I4, I8I4m};
+        for ranks in [1, 2] {
+            let head = prefix(ranks).unwrap();
+            for (bms, k1, suffix) in [(I4m, I4, "_kv_i4m"), (I8I4m, I8I4, "_kv_i8_i4m")] {
+                assert_eq!(bms_programs(ranks, bms).unwrap(), [format!("{head}_qk_norm_nope_full{suffix}"),
+                    format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
+                    format!("{head}_bms_seal{suffix}")]);
+                assert_eq!(bms_seal_name(ranks, bms).unwrap(), Some(format!("{head}_bms_seal{suffix}")));
+                let (bms_set, k1_set) = (required_with_formats(ranks, bms, I8).unwrap(), required_with_formats(ranks, k1, I8).unwrap());
+                assert_eq!(bms_set.len(), k1_set.len());
+                for ((name, pointers), (k1_name, k1_pointers)) in bms_set.iter().zip(&k1_set) {
+                    let stem = k1_name.split_once('_').unwrap().1.strip_suffix(k1.program_suffix());
+                    match stem {
+                        Some(FULL_WRITER) => {
+                            assert_eq!(name, &format!("{head}_{FULL_WRITER}{suffix}"));
+                            assert_eq!(*pointers, crate::shared::bms_kernels::writer_pointers(k1_pointers));
+                        }
+                        Some(stem) if FULL_READERS.contains(&stem) => {
+                            assert_eq!(name, &format!("{head}_{stem}{suffix}"));
+                            assert_eq!(pointers, k1_pointers);
+                        }
+                        _ => assert_eq!((name, pointers), (k1_name, k1_pointers)),
+                    }
+                }
+            }
+            assert!(required_with_formats(ranks, I8, I4m).is_err(), "rings never take BMS records");
+        }
+    }
+
+    /// Every existing format keeps its program names and catalogue pointer lists, and needs no
+    /// BMS program.
+    #[test]
+    fn existing_formats_bind_their_unchanged_catalogue() {
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I4, I8, I8I4};
+        for ranks in [1, 2] {
+            for full in [Bf16, Fp8, I8, I8I4, I4] {
+                for sliding in [Bf16, Fp8, I8] {
+                    assert!(bms_programs(ranks, full).unwrap().is_empty() && bms_seal_name(ranks, full).unwrap().is_none());
+                    let catalogue = POINTWISE.iter().chain(PER_HEADS).map(|(_, pointers)| *pointers);
+                    for ((name, pointers), expected) in required_with_formats(ranks, full, sliding).unwrap().into_iter().zip(catalogue) {
+                        assert!(matches!(pointers, Cow::Borrowed(_)), "{name}");
+                        assert_eq!(&*pointers, expected, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A BMS export's geometry names its value and page; a K1 export's names its K1 label, so
+    /// neither binds for the other.
+    #[test]
+    fn kv_geometry_binds_only_its_own_records_and_pages() {
+        use cuteafd_core::GqaRowServingLayout::{Bf16, I4, I4m};
+        let k1 = serde_json::json!({"heads": 64, "kv_heads": 8, "kv_cache": "i4", "record_bytes": I4.record_bytes(8, 64),
+            "kv_layout_version": cuteafd_core::KV_INT_LAYOUT_VERSION, "kv_group": 64, "k_format": "i4", "v_format": "i4"});
+        assert!(kv_geometry_matches(&k1, I4, 64, 8));
+        assert!(!kv_geometry_matches(&k1, I4m, 64, 8));
+        let page = cuteafd_core::BmsPageLayout::gqa_rows(cuteafd_core::GqaBmsKvLayout::I4m, 8, 64, 64, 64);
+        let mut bms = k1.clone();
+        for (key, value) in [("kv_cache", serde_json::json!("i4m")), ("kv_bms_page_version", serde_json::json!(cuteafd_core::KV_BMS_PAGE_VERSION)),
+            ("page_rows", serde_json::json!(64)), ("header_bytes", serde_json::json!(page.header)),
+            ("page_stride_bytes", serde_json::json!(page.stride()))] { bms[key] = value; }
+        assert!(kv_geometry_matches(&bms, I4m, 64, 8));
+        assert!(!kv_geometry_matches(&bms, I4, 64, 8));
+        bms["page_stride_bytes"] = serde_json::json!(64 * page.record);
+        assert!(!kv_geometry_matches(&bms, I4m, 64, 8), "a K1 page stride");
+        assert!(kv_geometry_matches(&serde_json::json!({}), Bf16, 64, 8));
     }
 
     #[test]
@@ -319,7 +441,7 @@ mod tests {
                 let program = &abi["programs"][&name];
                 assert!(program.is_object(), "{name} was not exported");
                 let names: Vec<&str> = program["pointers"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
-                assert_eq!(names, pointers, "{name} pointer order");
+                assert_eq!(names, *pointers, "{name} pointer order");
                 let stem = name.split_once('_').map(|(_, s)| s).unwrap_or_default();
                 if matches!(stem, "attention_full_decode" | "attention_full_prefill"
                     | "attention_swa_decode" | "attention_swa_prefill") {
