@@ -89,6 +89,28 @@ fn retire(
     result
 }
 
+/// Rows of a full decode/verify step whose head covers every bucket row in
+/// order. Only such a step runs as one whole-step executable: prefill-shaped,
+/// sliced or reordered heads keep the ordered eager path. Live metadata is
+/// uploaded; the graph key binds only rows and the table stride.
+fn full_step_rows(
+    tables: &Tables,
+    rows: usize,
+    head: &Range<usize>,
+    head_live: usize,
+    capacity: usize,
+    head_capacity: usize,
+) -> Option<usize> {
+    (tables.decode
+        && rows > 0
+        && rows == tables.positions.len()
+        && rows <= capacity
+        && rows <= head_capacity
+        && *head == (0..rows)
+        && head_live == rows)
+        .then_some(rows)
+}
+
 pub struct Engine<'a> {
     // Engine Drop publishes aborts and drains before Graphs Drop or any
     // exchange, stream, or buffer retirement.
@@ -476,8 +498,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// Execute forward and terminal vocabulary head together inside one graph cycle so
-    /// the final post-FFN residual (`finish_block(last_layer)`) folds into `Part::Head`.
+    /// Execute forward and terminal vocabulary head together inside one graph cycle.
+    /// A full TP1 decode step is one executable: target, last finish, head and widen.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_head(
         &self,
@@ -524,7 +546,45 @@ impl<'a> Engine<'a> {
         let layers = self.ranks[0].weights.blocks.len();
         ensure!(layers > 0, "LFM3 model has no blocks");
         self.execute(|| {
-            if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
+            let lead = &self.ranks[0];
+            let full = full_step_rows(
+                tables,
+                tokens.len(),
+                &head_rows,
+                head_live,
+                lead.work.capacity,
+                lead.work.head_rows,
+            );
+            if let (Some((bank, cycle)), Some(rows), 1) =
+                (self.graphs.as_ref().zip(cycle), full, self.ranks.len())
+            {
+                // Uploads stay outside capture; the body reads the stable device tables.
+                lead.work.upload(&lead.stream, tables, tokens)?;
+                let unit = step_unit(segments, rows, layers);
+                let out = view(self.logits.buffer, 0, rows * 128000 * 4)?;
+                // One body for first-touch eager, capture and every fallback: no
+                // upload, nested graph or host-state change; one last finish and widen.
+                let body = || {
+                    self.run_single_unit(tables, tokens, &unit, None, true, false, mode)?;
+                    let logits = lead.finish_block_and_logits(layers - 1, rows, lead.work.delta)?;
+                    self.widen(lead, logits, out, rows)
+                };
+                let key = Key::decode_step(rows, tables.table_stride);
+                bank.cycle(&self.ranks, cycle, || {
+                    bank.run(
+                        0,
+                        &lead.stream,
+                        key,
+                        prewarm,
+                        (&self.graph_coverage, mode, "decode_step"),
+                        body,
+                    )
+                })?;
+                // A replay skips the host body: the retained F32 view is written on
+                // the lead stream either way.
+                return Ok(out);
+            }
+            if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle).filter(|_| self.ranks.len() == 2) {
                 for r in &self.ranks {
                     r.work.upload(&r.stream, tables, tokens)?;
                 }
@@ -587,7 +647,8 @@ impl<'a> Engine<'a> {
             r.work.upload(&r.stream, tables, tokens)?;
         }
         let unit = step_unit(segments, tokens.len(), layers);
-        if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) {
+        // TP1 graphs only the whole decode step (`verify_and_head_with`).
+        if let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle).filter(|_| self.ranks.len() == 2) {
             bank.cycle(&self.ranks, cycle, || {
                 self.run_single_unit(tables, tokens, &unit, Some(bank), defer_last_finish, prewarm, mode)
             })
@@ -607,34 +668,39 @@ impl<'a> Engine<'a> {
         prewarm: bool,
         mode: &'static str,
     ) -> Result<()> {
-        let run = |bank| {
-            let mut step = Step {
-                engine: self,
-                tables,
-                unit_tables: None,
-                tokens,
-                upload_each_unit: false,
-                defer_last_finish,
-                prewarm,
-                graphs: bank,
-                mode,
-            };
-            prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
+        ensure!(
+            graphs.is_none() || self.ranks.len() == 2,
+            "LFM3 TP1 graphs only its whole decode step"
+        );
+        let mut step = Step {
+            engine: self,
+            tables,
+            unit_tables: None,
+            tokens,
+            upload_each_unit: false,
+            defer_last_finish,
+            prewarm,
+            graphs,
+            mode,
         };
-        if let Some(bank) = graphs.filter(|_| self.ranks.len() == 1) {
-            let rank = &self.ranks[0];
-            let key = Key::target(tokens.len(), tables.table_stride, defer_last_finish);
-            bank.run(
-                0,
-                &rank.stream,
-                key,
-                prewarm,
-                (&self.graph_coverage, mode, "target"),
-                || run(None),
+        prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(unit), 1)
+    }
+
+    /// Widen `rows` BF16 vocabulary rows to the lead's F32 logits on its stream.
+    fn widen(&self, lead: &Rank<'a>, bf16: B, out: B, rows: usize) -> Result<()> {
+        ensure!(
+            bf16.bytes >= rows * 128000 * 2 && out.bytes >= rows * 128000 * 4,
+            "LFM3 widen exceeds its logit views"
+        );
+        // SAFETY: both views are retained lead buffers; their producer precedes this widen on the lead stream.
+        lead.stream.device.run(|| unsafe {
+            lead.stream.device.library.load_widen_bf16_f32(
+                bf16.ptr,
+                out.ptr,
+                rows * 128000,
+                lead.stream.raw,
             )
-        } else {
-            run(graphs)
-        }
+        })
     }
 
     /// Run the same first-layer W4A4 program and TP reduction as the full target on reference activations.
@@ -712,15 +778,7 @@ impl<'a> Engine<'a> {
                 None => rank.logits(rows.clone(), live)?,
             };
             if let Some(f32_out) = widen_to_f32 {
-                // SAFETY: logits writes count * 128000 BF16 values on lead before widening on the same stream.
-                rank.stream.device.run(|| unsafe {
-                    rank.stream.device.library.load_widen_bf16_f32(
-                        logits.ptr,
-                        f32_out.ptr,
-                        count * 128000,
-                        rank.stream.raw,
-                    )
-                })?;
+                self.widen(rank, logits, f32_out, count)?;
             }
             Ok(())
         };
@@ -778,20 +836,9 @@ impl<'a> Engine<'a> {
             x.wait(1, DIRECT)?;
             Ok(out)
         } else {
-            let work = || rank_head(lead, Some(out));
-            if let Some(bank) = graphs.filter(|_| can_graph) {
-                let key = Key::head(count, finish_layer.is_some());
-                bank.run(
-                    0,
-                    &lead.stream,
-                    key,
-                    prewarm,
-                    (&self.graph_coverage, mode, "head"),
-                    work,
-                )?;
-            } else {
-                work()?;
-            }
+            // A TP1 head graphs only inside its whole decode step.
+            ensure!(graphs.is_none(), "LFM3 TP1 graphs only its whole decode step");
+            rank_head(lead, Some(out))?;
             Ok(out)
         }
     }
@@ -1001,9 +1048,44 @@ impl PrefillHooks for Step<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lane_bytes, retire, ReduceSlots, TerminalOwner, TerminalState};
+    use super::{decode_lane_bytes, full_step_rows, retire, ReduceSlots, Tables, TerminalOwner, TerminalState};
     use anyhow::Result;
     use std::cell::{Cell, RefCell};
+
+    /// Only a full decode step whose head covers its bucket rows in order runs
+    /// as one whole-step executable; its live positions are uploaded, not keyed.
+    #[test]
+    fn whole_step_requires_a_complete_in_order_decode_head() {
+        let mut tables = Tables {
+            decode: true,
+            positions: vec![7, 9, 13, -1],
+            full_slots: Vec::new(),
+            ring_slots: Vec::new(),
+            state_slots: Vec::new(),
+            first: Vec::new(),
+            step_slots: Vec::new(),
+            pages: Vec::new(),
+            table_stride: 64,
+        };
+        let full = |tables: &Tables| full_step_rows(tables, 4, &(0..4), 4, 4096, 64);
+        assert_eq!(full(&tables), Some(4));
+        tables.positions = vec![320, 608, 16, -1];
+        assert_eq!(full(&tables), Some(4));
+        // A sliced, short or wider-than-admitted head keeps the eager path.
+        assert_eq!(full_step_rows(&tables, 4, &(1..4), 4, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..3), 4, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 3, 4096, 64), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 4, 4096, 3), None);
+        assert_eq!(full_step_rows(&tables, 4, &(0..4), 4, 3, 64), None);
+        // The token count must equal the uploaded table rows.
+        assert_eq!(full_step_rows(&tables, 3, &(0..3), 3, 4096, 64), None);
+        // Prefill tables never alias a decode executable.
+        tables.decode = false;
+        assert_eq!(full(&tables), None);
+        tables.decode = true;
+        tables.positions.clear();
+        assert_eq!(full_step_rows(&tables, 0, &(0..0), 0, 4096, 64), None);
+    }
 
     #[test]
     fn decode_extent_covers_all_admitted_head_rows_and_short_prefill() -> Result<()> {
@@ -1300,15 +1382,15 @@ mod tests {
             assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
             let strides: BTreeSet<_> = plan.iter().map(|g| g.1).filter(|&s| s > 0).collect();
             assert_eq!(strides, BTreeSet::from([64, 128, 256, 512, 1024, 2048, 4096]));
-            // Native 256K context: TP1 1 + 3 x 7 targets + 4 heads; TP2 per rank
+            // Native 256K context: TP1 1 + 3 x 7 whole decode steps; TP2 per rank
             // 49 at one row, then 18 stride-free operators + 6 x 7 full operators
             // + 24 FFNs + 1 head per padded bucket.
             let geometries = plan.into_iter().collect();
-            assert_eq!(keys(&geometries, 1).len(), 26);
+            assert_eq!(keys(&geometries, 1).len(), 22);
             assert_eq!(keys(&geometries, 2).len(), 49 + 3 * (18 + 6 * 7 + 24 + 1));
             let short: BTreeSet<_> =
                 prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768).into_iter().collect();
-            assert_eq!(keys(&short, 1).len(), 17);
+            assert_eq!(keys(&short, 1).len(), 13);
             assert_eq!(keys(&short, 2).len(), 49 + 3 * (18 + 6 * 4 + 24 + 1));
         }
     }
