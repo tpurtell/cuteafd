@@ -518,7 +518,8 @@ mod tests {
         for ranks in [1, 2] {
             for rank in 0..ranks {
                 for lanes in [1u8, 2] {
-                    let owner = cuteafd_loader::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, 64, true).unwrap();
+                    let owner = cuteafd_loader::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, 64, true,
+                        cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap();
                     let items = [Item { category: Category::Runtime, group: owner.source.clone(),
                         format: String::new(), bytes: owner.bytes, basis: Basis::Calibrated,
                         lifetime: ItemLifetime::PostReadyReserve }];
@@ -529,7 +530,7 @@ mod tests {
                     assert_eq!(graphs.len(), 1);
                     assert!(graphs[0].bytes > 0);
                     assert_eq!(graphs[0].bytes, owner.bytes);
-                    let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64).unwrap();
+                    let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, true).unwrap();
                     let soft = cuteafd_loader::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured).unwrap().base_bytes;
                     let sample = row(&id, Some(i128::from(soft)), &owners, Some(soft), json!({}), None);
                     assert_eq!(sample["graph_reserve_bytes"], owner.bytes);

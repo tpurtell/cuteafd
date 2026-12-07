@@ -295,14 +295,33 @@ fn site_name(name: &'static str) -> &'static str {
 /// Whether this layout keeps any spanning site in its startup prewarm.
 pub(crate) fn spanning_layout(ranks: usize) -> bool { ranks > 1 }
 
+/// Attach every bank to its device's graph reserve. Call after
+/// [`configure_buckets`]: each device charges the working set of the bucket
+/// mode this engine thread resolved, never less than the run needs. Admission
+/// charged the mode `requested` plans to (`v41_buckets`, pinned to the
+/// resolver by `planned_bucket_mode_agrees_with_the_engine_resolver`); a
+/// startup that resolves otherwise is logged with both reserves.
 pub(crate) fn attach(library: &cuteafd_ffi::NativeLibrary, ranks: usize, lanes: u8, decode_graphs: bool,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
     mut visit: impl FnMut(&mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>) -> Result<()> {
     use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
+    use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
     tracing::warn!("V4.1 graph cache uses byte estimates: SM120 node rates are not calibrated");
     set_layout(ranks);
+    let rows = max_decode_rows();
+    let active = buckets_active();
+    let planned = v41_buckets(requested.into(), decode_graphs, rows);
+    if planned != active {
+        for rank in 0..ranks {
+            let reserve = |buckets| v41_current(ranks, rank, lanes, rows, decode_graphs, buckets)
+                .map(|policy| policy.bytes).map_err(anyhow::Error::msg);
+            tracing::warn!(?requested, planned, active, rank, admitted_bytes = reserve(planned)?,
+                charged_bytes = reserve(active)?,
+                "V4.1 decode graph buckets resolved unlike admission planned; the device charges the resolved mode's reserve");
+        }
+    }
     visit(&mut |device, name, spans, bank| {
-        let policy = cuteafd_loader::placement::graph_reserve::v41_current(
-            ranks, device as usize, lanes, max_decode_rows(), decode_graphs)
+        let policy = v41_current(ranks, device as usize, lanes, rows, decode_graphs, active)
             .map_err(anyhow::Error::msg)?;
         bank.attach(library, device, policy.bytes, Site { name: site_name(name), cycle: Cycle::Other,
             preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes,
@@ -617,8 +636,9 @@ mod tests {
         use cuteafd_loader::placement::graph_reserve::{disabled, v41_current};
         for (ranks, lanes, rows) in [(1usize, 1u8, 64u32), (1, 1, 128), (2, 2, 64), (2, 2, 128)] {
             for rank in 0..ranks {
-                let policy = v41_current(ranks, rank, lanes, rows, false).unwrap();
+                let policy = v41_current(ranks, rank, lanes, rows, false, false).unwrap();
                 assert_eq!(policy, disabled(rank));
+                assert_eq!(v41_current(ranks, rank, lanes, rows, false, true).unwrap(), disabled(rank));
                 assert_eq!(policy.bytes, 0);
                 let device = -4200 - (ranks as i32) * 100 - (lanes as i32) * 20 - (rows as i32 / 64) * 4 - rank as i32;
                 for name in ["window", "compressor", "target_head", "sparse_attention",

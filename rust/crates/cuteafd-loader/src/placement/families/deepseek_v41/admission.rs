@@ -131,9 +131,13 @@ pub struct Opaque {
 /// the shared `resolve_working_set` / `current_working_set` rule (`W1` per lane
 /// x `lanes` + shared, plus shared step and single-capture headroom).
 /// `GPU_GRAPH_RESERVE` overrides it per device and never splits across ranks.
+/// `buckets` is the requested `DECODE_GRAPH_BUCKETS` mode; the engine's rules
+/// resolve it (`v41_buckets`) to the bucketed or exact-row working set.
 /// Nothing here is live at Ready, so it prices only the post-ready phases.
-pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool) -> Result<Opaque, Refusal> {
-    let resolved = crate::placement::graph_reserve::v41_current(ranks, rank, lanes, decode_rows, decode_graphs)
+pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool,
+    buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode) -> Result<Opaque, Refusal> {
+    use crate::placement::graph_reserve::{v41_buckets, v41_current};
+    let resolved = v41_current(ranks, rank, lanes, decode_rows, decode_graphs, v41_buckets(buckets, decode_graphs, decode_rows))
         .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
     Ok(Opaque {
         location: Location::coordinator(rank as u8),
@@ -1809,17 +1813,42 @@ impl Recipe for V41Recipe<'_> {
 
 #[cfg(test)]
 mod explicit_budget_tests {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+
     #[test]
     fn graph_reserve_prices_only_the_named_arena() {
         for lanes in [1u8, 2] {
-            let owner = super::graph_allowance(1, 0, lanes, 64, true).unwrap();
-            let measured = crate::placement::graph_reserve::v41_working_set(1, 0, lanes, 64).unwrap();
+            let owner = super::graph_allowance(1, 0, lanes, 64, true, BucketsMode::Off).unwrap();
+            let measured = crate::placement::graph_reserve::v41_working_set(1, 0, lanes, 64, false).unwrap();
             assert_eq!(owner.bytes, crate::placement::graph_reserve::resolve_working_set(None, None, None, 0, measured).unwrap().bytes);
             assert_eq!(owner.source, "graph reserve: v41.graphs.0");
             // The old lazy envelope and runtime growth owner are gone, not renamed.
             assert!(!owner.source.contains("runtime"));
         }
-        assert!(super::graph_allowance(1, 0, 2, 64, true).unwrap().bytes > super::graph_allowance(1, 0, 1, 64, true).unwrap().bytes);
+        assert!(super::graph_allowance(1, 0, 2, 64, true, BucketsMode::Off).unwrap().bytes
+            > super::graph_allowance(1, 0, 1, 64, true, BucketsMode::Off).unwrap().bytes);
+    }
+
+    /// The owner charges the working set of the bucket mode the engine will
+    /// run: `off` the exact-row figures, `auto`/`on` the bucketed census.
+    #[test]
+    fn graph_reserve_follows_the_requested_bucket_mode() {
+        use crate::placement::graph_reserve::{resolve_working_set, v41_working_set};
+        for (ranks, lanes, rows) in [(1usize, 1u8, 128u32), (1, 1, 64), (2, 2, 64), (2, 2, 128), (2, 1, 256)] {
+            for rank in 0..ranks {
+                let charge = |buckets| resolve_working_set(None, None, None, rank,
+                    v41_working_set(ranks, rank, lanes, rows, buckets).unwrap()).unwrap().bytes;
+                let owner = |mode| super::graph_allowance(ranks, rank, lanes, rows, true, mode).unwrap().bytes;
+                assert_eq!(owner(BucketsMode::Off), charge(false));
+                assert_eq!(owner(BucketsMode::Auto), charge(rows <= 160));
+                assert_eq!(owner(BucketsMode::On), owner(BucketsMode::Auto));
+                for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+                    assert_eq!(super::graph_allowance(ranks, rank, lanes, rows, false, mode).unwrap().bytes, 0);
+                }
+            }
+        }
+        assert!(super::graph_allowance(1, 0, 1, 128, true, BucketsMode::Auto).unwrap().bytes
+            < super::graph_allowance(1, 0, 1, 128, true, BucketsMode::Off).unwrap().bytes);
     }
 }
 

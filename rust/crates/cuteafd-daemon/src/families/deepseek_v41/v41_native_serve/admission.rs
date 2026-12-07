@@ -633,7 +633,8 @@ pub(super) fn resolve_with_owners(
     // or replaces the configured reserve.
     let mut allowances = Vec::new();
     for gpu in 0..memory.len() {
-        allowances.push(admission::graph_allowance(memory.len(), gpu, args.resolved_decode_lanes(), args.resolved_decode_rows(), args.decode_graphs)?);
+        allowances.push(admission::graph_allowance(memory.len(), gpu, args.resolved_decode_lanes(), args.resolved_decode_rows(),
+            args.decode_graphs, args.decode_graph_buckets.into())?);
     }
     let mut retained = owners.iter().map(Owner::from_demand).collect::<Vec<_>>();
     for (gpu, &bytes) in deferred.iter().enumerate().filter(|(_, &bytes)| bytes > 0) {
@@ -1481,7 +1482,8 @@ mod admission_tests {
             }
             assert_eq!(admitted.placement.pool_tokens, args.pool_tokens.unwrap());
             assert_eq!(admitted.reservation_bytes, vec![total; ranks]);
-            let graph_reserves = (0..ranks).map(|rank| graph_reserve_bytes(ranks, rank, args.resolved_decode_lanes(), args.resolved_decode_rows())).collect::<Result<Vec<_>>>()?;
+            let graph_reserves = (0..ranks).map(|rank| graph_reserve_bytes(ranks, rank, args.resolved_decode_lanes(), args.resolved_decode_rows(),
+                args.decode_graph_buckets)).collect::<Result<Vec<_>>>()?;
             let exact = admitted
                 .cache_bytes
                 .iter()
@@ -1615,28 +1617,37 @@ mod admission_tests {
     }
 
     /// The same configured reserve admission charged, resolved through the
-    /// shared `current_working_set` rule and `GPU_GRAPH_RESERVE`, so a test
-    /// cannot invent a third graph budget.
-    fn graph_reserve_bytes(ranks: usize, rank: usize, lanes: u8, decode_rows: u32) -> Result<usize> {
-        Ok(cuteafd_loader::placement::graph_reserve::v41_current(ranks, rank, lanes, decode_rows, true)
+    /// shared `current_working_set` rule and `GPU_GRAPH_RESERVE` for the
+    /// planned bucket mode, so a test cannot invent a third graph budget.
+    fn graph_reserve_bytes(ranks: usize, rank: usize, lanes: u8, decode_rows: u32,
+        mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<usize> {
+        use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
+        Ok(v41_current(ranks, rank, lanes, decode_rows, true, v41_buckets(mode.into(), true, decode_rows))
             .map_err(anyhow::Error::msg)?.bytes as usize)
     }
 
     #[test]
     fn graph_reserves_and_uniform_layout_target_remain_distinct() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
         // Each physical rank owns its lane-scaled working-set reserve; card
-        // size and logical KV target do not change that owner.
+        // size and logical KV target do not change that owner. The bucket
+        // mode picks the bucketed or exact-row working set.
         for ranks in [1, 2] {
             for rank in 0..ranks {
                 for lanes in [1u8, 2] {
-                    let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64).unwrap();
-                    let expected = cuteafd_loader::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured)?;
-                    assert_eq!(graph_reserve_bytes(ranks, rank, lanes, 64)?, expected.bytes as usize);
+                    for (mode, buckets) in [(DecodeGraphBuckets::Off, false), (DecodeGraphBuckets::Auto, true),
+                        (DecodeGraphBuckets::On, true)] {
+                        let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, buckets).unwrap();
+                        let expected = cuteafd_loader::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured)?;
+                        assert_eq!(graph_reserve_bytes(ranks, rank, lanes, 64, mode)?, expected.bytes as usize);
+                    }
                 }
-                assert!(graph_reserve_bytes(ranks, rank, 2, 64)? > graph_reserve_bytes(ranks, rank, 1, 64)?);
+                assert!(graph_reserve_bytes(ranks, rank, 2, 64, DecodeGraphBuckets::Auto)?
+                    > graph_reserve_bytes(ranks, rank, 1, 64, DecodeGraphBuckets::Auto)?);
             }
         }
-        assert_ne!(graph_reserve_bytes(2, 0, 2, 64)?, graph_reserve_bytes(2, 1, 2, 64)?);
+        assert_ne!(graph_reserve_bytes(2, 0, 2, 64, DecodeGraphBuckets::Auto)?,
+            graph_reserve_bytes(2, 1, 2, 64, DecodeGraphBuckets::Auto)?);
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.json"),

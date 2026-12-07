@@ -121,6 +121,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 draft_context_window: args.draft_context_window,
                 draft_context_slots: args.draft_context_slots,
                 decode_graphs: args.decode_graphs == "on",
+                decode_graph_buckets: args.decode_graph_buckets.into(),
                 physical_sms: args.physical_sms,
                 mimo_draft_bf16: args.mimo_draft_bf16,
                 mimo_expert_manifest: args.mimo_expert_manifest.clone(),
@@ -734,6 +735,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("DECODE_GRAPHS") {
             anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "DECODE_GRAPHS must be on or off");
             args.decode_graphs = value.clone();
+        }
+    }
+    if !args.explicit_settings.contains("decode_graph_buckets") {
+        if let Some(value) = get("DECODE_GRAPH_BUCKETS") {
+            args.decode_graph_buckets = <crate::shared::decode_graph::DecodeGraphBuckets as clap::ValueEnum>::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("DECODE_GRAPH_BUCKETS must be auto, on, or off"))?;
         }
     }
     if !args.explicit_settings.contains("fp8_prefill") {
@@ -5163,6 +5170,7 @@ mod tests {
             draft_sequences: None,
             draft_context_slots: None,
             decode_graphs: "on".into(),
+            decode_graph_buckets: Default::default(),
             physical_sms: None,
             mimo_draft_bf16: false,
             glm5_draft_bf16: false,
@@ -5854,6 +5862,42 @@ mod tests {
                 assert_eq!(from_config.chat_template_from, explicit.chat_template_from, "{family} {key}");
             }
         }
+    }
+
+    /// The planner reads the bucket mode serving runs (flag over config key,
+    /// default `auto`) and hands it to the layout, where V4.1 charges the
+    /// matching graph working set.
+    #[test]
+    fn plan_resolves_decode_graph_buckets_from_flag_then_config() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use clap::{CommandFactory, FromArgMatches};
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
+        let parse = |args: &[&str]| {
+            let matches = crate::cli::Cli::command().try_get_matches_from(
+                ["cuteafd", "plan", "/unused"].into_iter().chain(args.iter().copied())).unwrap();
+            let crate::cli::Commands::Plan(mut plan) = crate::cli::Cli::from_arg_matches(&matches).unwrap().command
+                else { unreachable!() };
+            plan.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
+            plan
+        };
+        let mut default = parse(&[]);
+        resolve_config(&mut default, &Default::default()).unwrap();
+        assert_eq!(default.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        assert_eq!(BucketsMode::from(default.decode_graph_buckets), cuteafd_loader::plan::layout::LayoutOptions::default().decode_graph_buckets);
+        for (value, mode, layout) in [("off", DecodeGraphBuckets::Off, BucketsMode::Off),
+            ("auto", DecodeGraphBuckets::Auto, BucketsMode::Auto), ("on", DecodeGraphBuckets::On, BucketsMode::On)] {
+            let cfg = [("DECODE_GRAPH_BUCKETS".to_string(), value.to_string())].into_iter().collect();
+            let mut configured = parse(&[]);
+            resolve_config(&mut configured, &cfg).unwrap();
+            assert_eq!(configured.decode_graph_buckets, mode);
+            assert_eq!(BucketsMode::from(mode), layout);
+            let other = if value == "off" { "on" } else { "off" };
+            let mut explicit = parse(&["--decode-graph-buckets", other]);
+            resolve_config(&mut explicit, &cfg).unwrap();
+            assert_ne!(explicit.decode_graph_buckets, mode, "the flag wins over the config key");
+        }
+        let cfg = [("DECODE_GRAPH_BUCKETS".to_string(), "true".to_string())].into_iter().collect();
+        assert!(resolve_config(&mut parse(&[]), &cfg).unwrap_err().to_string().contains("DECODE_GRAPH_BUCKETS"));
     }
 
     #[test]

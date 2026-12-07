@@ -38,6 +38,32 @@ pub fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
     candidate.min(max_rows)
 }
 
+/// The requested `DECODE_GRAPH_BUCKETS` (`--decode-graph-buckets`) mode as
+/// placement sees it, before any native library loads. The daemon's CLI enum
+/// converts into it; each family's planner resolves it with the engine's rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BucketsMode {
+    /// Exact-row decode graphs.
+    Off,
+    /// Buckets on a qualified family when the launch supports them, else exact rows.
+    #[default]
+    Auto,
+    /// Buckets, or the engine refuses to start.
+    On,
+}
+
+impl std::str::FromStr for BucketsMode {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            _ => Err(format!("DECODE_GRAPH_BUCKETS must be auto, on, or off, got {value:?}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +89,14 @@ mod tests {
         // Workspace clamp when max_rows sits between rungs or above 128.
         assert_eq!(zero_waste_row_bucket(20, 24), 24);
         assert_eq!(zero_waste_row_bucket(129, 256), 256);
+    }
+
+    #[test]
+    fn buckets_mode_parses_the_launch_spellings_and_defaults_to_auto() {
+        assert_eq!(BucketsMode::default(), BucketsMode::Auto);
+        for (text, mode) in [("off", BucketsMode::Off), ("auto", BucketsMode::Auto), ("on", BucketsMode::On)] {
+            assert_eq!(text.parse::<BucketsMode>(), Ok(mode));
+        }
+        assert!("true".parse::<BucketsMode>().is_err());
     }
 }

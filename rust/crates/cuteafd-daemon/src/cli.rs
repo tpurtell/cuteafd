@@ -763,6 +763,11 @@ pub(crate) struct PlanArgs {
     /// `--decode-graphs`; on by default). Off charges no graph reserve.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     pub(crate) decode_graphs: String,
+    /// Zero-waste decode-graph buckets (matches serving's `--decode-graph-buckets`,
+    /// `DECODE_GRAPH_BUCKETS`; default `auto`). V4.1 charges the graph working set
+    /// of the mode its engine resolves this to.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Physical coordinator SM count for memory-budget simulations.
     #[arg(long)]
     pub(crate) physical_sms: Option<u32>,

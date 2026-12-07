@@ -273,9 +273,10 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
             charged(rank["reserve_base_bytes"].as_u64().unwrap(), rank["reserve_extra_bytes"].as_u64().unwrap())).collect());
     }
     for ranks in [1, 2] {
-        // V4.1: one lane at 64 and 128 rows, two lanes at 64 (the measured bands).
+        // V4.1: one lane at 64 and 128 rows, two lanes at 64 (the measured bands), exact
+        // rows (the bucketed working set never exceeds them).
         for (lanes, rows) in [(1, 64), (1, 128), (2, 64)] {
-            push(V41, (0..ranks).map(|rank| working(v41_working_set(ranks, rank, lanes, rows).unwrap())).collect());
+            push(V41, (0..ranks).map(|rank| working(v41_working_set(ranks, rank, lanes, rows, false).unwrap())).collect());
         }
         for family in [crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
             crate::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
@@ -360,7 +361,9 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 // V4.1: every lane count and row budget.
                 for lanes in [1, 2] {
                     for rows in [1, 64, 96, 128, 192, 256] {
-                        assert!(v41_current(ranks, rank, lanes, rows, true).unwrap().bytes > 0);
+                        for buckets in [false, true] {
+                            assert!(v41_current(ranks, rank, lanes, rows, true, buckets).unwrap().bytes > 0);
+                        }
                     }
                 }
                 // Hy4: every Spark count and attention placement.
@@ -496,16 +499,21 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         assert!(smoke_cards.contains(&("deepseek_v41".into(), 2, 6)));
         for (ranks, lanes, rows) in [(1, 1, 64), (1, 1, 128), (2, 1, 64), (2, 2, 64), (2, 2, 128)] {
             for rank in 0..ranks {
-                let on = v41_current(ranks, rank, lanes, rows, true).unwrap();
-                let expected = resolve_working_set(None, None, None, rank, v41_working_set(ranks, rank, lanes, rows).unwrap()).unwrap();
-                assert_eq!(on, expected, "V4.1 {ranks}x lanes={lanes} rows={rows} rank {rank}");
-                assert!(on.bytes > 0);
-                let off = v41_current(ranks, rank, lanes, rows, false).unwrap();
-                assert_eq!(off, disabled(rank));
-                let owner_on = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, true).unwrap();
-                let owner_off = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, false).unwrap();
-                assert_eq!(owner_on.bytes, expected.bytes);
-                assert_eq!(owner_off.bytes, 0);
+                for buckets in [false, true] {
+                    let on = v41_current(ranks, rank, lanes, rows, true, buckets).unwrap();
+                    let expected = resolve_working_set(None, None, None, rank,
+                        v41_working_set(ranks, rank, lanes, rows, buckets).unwrap()).unwrap();
+                    assert_eq!(on, expected, "V4.1 {ranks}x lanes={lanes} rows={rows} rank {rank} buckets={buckets}");
+                    assert!(on.bytes > 0);
+                    let off = v41_current(ranks, rank, lanes, rows, false, buckets).unwrap();
+                    assert_eq!(off, disabled(rank));
+                    let mode = if buckets { crate::serving_capacity::decode_graph_buckets::BucketsMode::Auto }
+                        else { crate::serving_capacity::decode_graph_buckets::BucketsMode::Off };
+                    let owner_on = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, true, mode).unwrap();
+                    let owner_off = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, false, mode).unwrap();
+                    assert_eq!(owner_on.bytes, expected.bytes);
+                    assert_eq!(owner_off.bytes, 0);
+                }
             }
         }
 
