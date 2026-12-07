@@ -3,8 +3,10 @@
   "shared_inputs": [
     "python/tools/lib/spark_packages.py",
     "python/tools/lib/mxfp4_layouts.py",
+    "python/tools/lib/v41_capacities.py",
     "scripts/build/mxfp4-layouts.json",
     "rust/crates/cuteafd-core/src/serving_capacity.rs",
+    "rust/crates/cuteafd-core/src/dspark_verify.rs",
     "scripts/build/spark-package-ranges.json",
     "scripts/lib/cuteafd_paths.py",
     "scripts/lib/wip_aot_scopes.py",
