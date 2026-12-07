@@ -163,6 +163,10 @@ impl<'a> DeploymentSpec<'a> {
             if native.is_none() {
                 for package in experts.package.split(" + ") {
                     let package = package.split_whitespace().next().context("expert package key")?;
+                    // Ergo workers bind their native Spark programs (ergo_mxfp4,
+                    // ergo_exl3) from the sealed union PROGRAMS.json; they read no
+                    // fp8/ or exl3/ package directory.
+                    if family == "ergo" { continue; }
                     // Unit-lookup ranks bind programs from the sealed ProgramKit the
                     // placement adapter attested; they read no fp8/ package directory.
                     let recipe = match super::experts::spark_package_recipe(package, intermediate, topology.tp)? {
