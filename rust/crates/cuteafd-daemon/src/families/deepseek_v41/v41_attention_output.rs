@@ -421,7 +421,7 @@ impl AttentionOutputWave<'_, '_> {
     }
     unsafe fn capture_ready_on(&mut self, rows: u32, stream: *mut std::ffi::c_void) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.b(0).device_id, rows), None) else {
-            super::graph_policy::note_miss(format!("attention_output rows={rows} layer={}", self.weights.layer), self.graphs.cache_site_cycle(), || "graph cache selected eager".into());
+            super::graph_policy::note_miss(format!("attention_output rows={rows} layer={}", self.weights.layer), self.graphs.miss_site(), || "graph cache selected eager".into());
             return Ok(());
         };
         self.ready = None;

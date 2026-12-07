@@ -240,12 +240,13 @@ fn prefill_rows(rank: usize, capacity: usize, chunk: Option<u32>) -> Vec<usize> 
 /// Records one eager run of a shape the policy would graph but this owner's
 /// bank cannot capture. Every site that chooses eager for that reason reports
 /// through here, so `/v1/stats["graph_missing_variants"]` holds one entry per
-/// variant and the first execution logs one structured warning. `cycle` is the
-/// reporting bank's attributed cycle: a prefill slot and a verify pass that
-/// miss the same shape are separate variants, never one variant run twice.
-pub(super) fn note_miss(shape: String, cycle: Option<crate::shared::decode_graph::device::Cycle>,
+/// variant and the first execution logs one structured warning. `site` is the
+/// reporting bank's `miss_site()`: the variant is that bank's site, device and
+/// `shape`, with runs attributed to the cycle that missed. `shape` names the
+/// bank key's rows (the bucket when buckets are active), never the live count.
+pub(super) fn note_miss(shape: String, site: Option<crate::shared::decode_graph::MissSite>,
     context: impl FnOnce() -> String) {
-    crate::shared::decode_graph::note_eager_in("deepseek_v41", &shape, cycle, context);
+    crate::shared::decode_graph::note_eager_in("deepseek_v41", &shape, site, context);
 }
 
 fn large_shape_captured(rows: u32, max_decode: u32, prefill: Option<u32>) -> bool {

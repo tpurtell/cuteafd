@@ -3,16 +3,37 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-/// One distinct shape that ran eagerly, with every reported execution of it.
+/// The bank a miss was reported by: its site, its physical device and the
+/// cycle its work is attributed to. `site` and `device` identify the graph
+/// that is missing; `cycle` is only attribution, because one bank switches
+/// cycles at whole-pass boundaries (a V4.1 target pass serves prefill, decode
+/// and verify passes through the same banks and keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MissSite {
+    pub site: &'static str,
+    pub device: i32,
+    pub cycle: super::device::Cycle,
+}
+
+/// One distinct graph that ran eagerly, with every reported execution of it.
 /// Kept process-wide rather than per bank so /v1/stats reports
-/// it without threading a bank handle through the scheduler. The reporting
-/// bank's cycle is part of the variant: a prefill slot and a verify pass can
-/// miss the same shape on different banks, and those are separate variants.
+/// it without threading a bank handle through the scheduler.
+///
+/// A variant is the bank's own graph identity (`device::Identity`) projected to
+/// stable values: family, the bank's site and device, and `shape`, the owner's
+/// text for the bank key (V4.1 owners report the key's rows, which are the
+/// bucket under `--decode-graph-buckets`, never the live count). The process
+/// local bank and key ids are left out, so lanes that miss the same key on one
+/// device share a variant. Runs are split by the cycle that missed: a key that
+/// misses in a decode and a verify pass of one bank is one missing graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MissingVariant {
     pub family: &'static str,
+    pub site: Option<&'static str>,
+    pub device: Option<i32>,
     pub shape: String,
-    pub cycle: Option<super::device::Cycle>,
+    /// Runs per attributed cycle, in first-seen order; empty without a bank.
+    pub cycles: Vec<(super::device::Cycle, u64)>,
     pub runs: u64,
 }
 
@@ -21,12 +42,28 @@ static MISSING: std::sync::Mutex<Vec<MissingVariant>> = std::sync::Mutex::new(Ve
 /// Counts one eager execution of `shape` and reports whether it is the first,
 /// which is the only occurrence that warns. Every caller goes through
 /// `note_eager`, so reported misses are recorded and warned about in one place.
-fn note_missing(family: &'static str, shape: &str, cycle: Option<super::device::Cycle>) -> bool {
+fn note_missing(family: &'static str, shape: &str, site: Option<MissSite>) -> bool {
     let mut missing = MISSING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match missing.iter_mut().find(|entry| entry.family == family && entry.shape == shape && entry.cycle == cycle) {
-        Some(entry) => { entry.runs += 1; false }
-        None => { missing.push(MissingVariant { family, shape: shape.to_owned(), cycle, runs: 1 }); true }
+    let (name, device) = (site.map(|site| site.site), site.map(|site| site.device));
+    let entry = missing.iter_mut().find(|entry| entry.family == family && entry.site == name
+        && entry.device == device && entry.shape == shape);
+    let first = entry.is_none();
+    let entry = match entry {
+        Some(entry) => entry,
+        None => {
+            missing.push(MissingVariant { family, site: name, device, shape: shape.to_owned(),
+                cycles: Vec::new(), runs: 0 });
+            missing.last_mut().expect("pushed variant")
+        }
+    };
+    entry.runs += 1;
+    if let Some(cycle) = site.map(|site| site.cycle) {
+        match entry.cycles.iter_mut().find(|(seen, _)| *seen == cycle) {
+            Some((_, runs)) => *runs += 1,
+            None => entry.cycles.push((cycle, 1)),
+        }
     }
+    first
 }
 
 /// Every distinct startup-set miss, in first-seen order (its /v1/stats form).
@@ -41,18 +78,19 @@ pub(crate) fn note_eager(family: &'static str, shape: &str, context: impl FnOnce
     note_eager_in(family, shape, None, context)
 }
 
-/// `note_eager` for a bank-owned miss: `cycle` is the reporting bank's
-/// attributed cycle (`GraphBank::cache_site_cycle`), kept in the variant key.
-pub(crate) fn note_eager_in(family: &'static str, shape: &str, cycle: Option<super::device::Cycle>,
+/// `note_eager` for a bank-owned miss: `site` is the reporting bank's
+/// `GraphBank::miss_site`, so the variant carries the bank's identity.
+pub(crate) fn note_eager_in(family: &'static str, shape: &str, site: Option<MissSite>,
     context: impl FnOnce() -> String) -> bool {
     // `GRAPH_PREWARM=off` defers rank-local startup shapes; they are not misses.
     if super::sites::deferring() { return false; }
-    if !note_missing(family, shape, cycle) { return false; }
+    if !note_missing(family, shape, site) { return false; }
     // Built outside the macro so the description is produced even when the
     // current subscriber filters this target out.
     let context = context();
     tracing::warn!(target: "cuteafd::graph_capture", family = family, key = %shape,
-        cycle = ?cycle, context = %context,
+        site = ?site.map(|site| site.site), device = ?site.map(|site| site.device),
+        cycle = ?site.map(|site| site.cycle), context = %context,
         "graph cache selected eager; consider adding this shape to prewarm");
     true
 }
@@ -352,9 +390,11 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
 
     pub fn cache_attached(&self) -> bool { self.device.is_some() }
 
-    /// The cycle this bank's hits and misses are attributed to, if attached.
-    pub fn cache_site_cycle(&self) -> Option<super::device::Cycle> {
-        self.device.as_ref().map(|binding| binding.site.cycle)
+    /// This bank's site, device and currently attributed cycle, if attached:
+    /// the identity a missing variant it reports is recorded under.
+    pub fn miss_site(&self) -> Option<MissSite> {
+        self.device.as_ref().map(|binding| MissSite { site: binding.site.name,
+            device: binding.launches.device(), cycle: binding.site.cycle })
     }
 
     /// A capture reservation independent of the bank borrow. Dropping it on any
@@ -605,31 +645,55 @@ mod missing_variant_tests {
     use super::*;
     use super::super::device::Cycle;
 
+    fn site(site: &'static str, device: i32, cycle: Cycle) -> Option<MissSite> {
+        Some(MissSite { site, device, cycle })
+    }
+
     #[test]
     fn prefill_and_verify_misses_of_one_shape_are_separate_variants() {
-        // One prefill-slot miss and one verify miss of the same shape are two
-        // first misses, not one variant that ran twice.
+        // A prefill-slot bank and a verify-pass bank that miss the same shape
+        // are two missing graphs: their sites (or devices) differ.
         let family = "missing-variant-cycle-test";
         let shape = "backbone_shared rows=62 layer=0";
-        assert!(note_eager_in(family, shape, Some(Cycle::Prefill), String::new));
-        assert!(note_eager_in(family, shape, Some(Cycle::Verify), String::new),
-            "a verify miss merged into the prefill variant of the same shape");
-        assert!(!note_eager_in(family, shape, Some(Cycle::Verify), String::new));
+        assert!(note_eager_in(family, shape, site("prefill-slot", -1, Cycle::Prefill), String::new));
+        assert!(note_eager_in(family, shape, site("verify-pass", -1, Cycle::Verify), String::new),
+            "a verify bank miss merged into the prefill bank variant of the same shape");
+        assert!(note_eager_in(family, shape, site("verify-pass", -2, Cycle::Verify), String::new),
+            "a miss on another device merged into this device's variant");
+        assert!(!note_eager_in(family, shape, site("verify-pass", -1, Cycle::Verify), String::new));
         let ours: Vec<_> = missing_variants().into_iter().filter(|variant| variant.family == family)
-            .map(|variant| (variant.shape, variant.cycle, variant.runs)).collect();
-        assert_eq!(ours, vec![(shape.to_owned(), Some(Cycle::Prefill), 1), (shape.to_owned(), Some(Cycle::Verify), 2)]);
+            .map(|variant| (variant.site, variant.device, variant.cycles, variant.runs)).collect();
+        assert_eq!(ours, vec![(Some("prefill-slot"), Some(-1), vec![(Cycle::Prefill, 1)], 1),
+            (Some("verify-pass"), Some(-1), vec![(Cycle::Verify, 2)], 2),
+            (Some("verify-pass"), Some(-2), vec![(Cycle::Verify, 1)], 1)]);
+    }
+
+    #[test]
+    fn one_bank_key_missing_in_several_cycles_is_one_variant() {
+        // One bank switches cycles at pass boundaries but keeps its keys: the
+        // same key missing in a decode and a verify pass is one missing graph,
+        // with its runs attributed per cycle.
+        let family = "missing-variant-one-bank-test";
+        let shape = "backbone_shared rows=4 layer=0";
+        assert!(note_eager_in(family, shape, site("target", -1, Cycle::Decode), String::new));
+        assert!(!note_eager_in(family, shape, site("target", -1, Cycle::Verify), String::new),
+            "a cycle switch split one missing graph into two variants");
+        assert!(!note_eager_in(family, shape, site("target", -1, Cycle::Decode), String::new));
+        let ours: Vec<_> = missing_variants().into_iter().filter(|variant| variant.family == family)
+            .map(|variant| (variant.cycles, variant.runs)).collect();
+        assert_eq!(ours, vec![(vec![(Cycle::Decode, 2), (Cycle::Verify, 1)], 3)]);
     }
 
     #[test]
     fn a_bank_reports_its_attributed_cycle() -> anyhow::Result<()> {
         use super::super::device::{Basis, Preference, Site};
         let mut bank = GraphBank::<u32, ()>::with_family("deepseek_v41");
-        assert_eq!(bank.cache_site_cycle(), None);
+        assert_eq!(bank.miss_site(), None);
         bank.attach_device_for_test(-88551, 64 << 20, Site { name: "missing-variant-cycle", cycle: Cycle::Prefill,
             preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: false })?;
-        assert_eq!(bank.cache_site_cycle(), Some(Cycle::Prefill));
+        assert_eq!(bank.miss_site(), site("missing-variant-cycle", -88551, Cycle::Prefill));
         bank.cache_cycle(Cycle::Verify);
-        assert_eq!(bank.cache_site_cycle(), Some(Cycle::Verify));
+        assert_eq!(bank.miss_site(), site("missing-variant-cycle", -88551, Cycle::Verify));
         Ok(())
     }
 }

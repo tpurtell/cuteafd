@@ -395,7 +395,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
     }
     unsafe fn capture_ready(&mut self, rows: usize) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&rows, crate::families::deepseek_v41::graph_policy::pinned_shape(self.storage.output.buffer.device_id, rows as u32), None) else {
-            crate::families::deepseek_v41::graph_policy::note_miss(format!("engram_gate rows={rows} layer={}", self.layer()), self.graphs.cache_site_cycle(), || "graph cache selected eager".into());
+            crate::families::deepseek_v41::graph_policy::note_miss(format!("engram_gate rows={rows} layer={}", self.layer()), self.graphs.miss_site(), || "graph cache selected eager".into());
             return Ok(());
         };
         self.ready_rows = None;

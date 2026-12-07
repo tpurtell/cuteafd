@@ -135,7 +135,10 @@ pub(crate) fn graph_capture_stats(stats: &mut serde_json::Value) {
     record_graph_captures(stats, cuteafd_ffi::graph_captures(), sites, &mut previous);
     stats["graph_missing_variants"] = serde_json::json!(crate::shared::decode_graph::missing_variants()
         .into_iter().map(|miss| serde_json::json!({
-            "family": miss.family, "shape": miss.shape, "cycle": miss.cycle, "runs": miss.runs })).collect::<Vec<_>>());
+            "family": miss.family, "shape": miss.shape, "site": miss.site, "device": miss.device,
+            "cycles": miss.cycles.iter().map(|(cycle, runs)| (serde_json::json!(cycle).as_str()
+                .unwrap_or_default().to_owned(), serde_json::json!(runs))).collect::<serde_json::Map<_, _>>(),
+            "runs": miss.runs })).collect::<Vec<_>>());
     let decoding = stats.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     stats["phases"] = crate::shared::phase_stats::GLOBAL.snapshot(
         &crate::shared::prefill_share::round_stats::GLOBAL,
@@ -193,6 +196,27 @@ mod graph_stats_tests {
         let qwen4: Vec<_> = variants.iter().filter(|variant| variant["family"] == "qwen4").collect();
         assert_eq!(qwen4.len(), 1);
         assert_eq!((qwen4[0]["shape"].as_str(), qwen4[0]["runs"].as_u64()), (Some(shape), Some(2)));
+        // An owner without a bank has no site, device or cycle attribution.
+        assert_eq!((&qwen4[0]["site"], &qwen4[0]["device"]), (&serde_json::Value::Null, &serde_json::Value::Null));
+        assert_eq!(qwen4[0]["cycles"], serde_json::json!({}));
+    }
+
+    /// A bank-owned miss publishes the bank's site and device beside the
+    /// existing fields, and its runs per attributed cycle.
+    #[test]
+    fn stats_publish_a_bank_miss_with_its_site_device_and_cycles() {
+        use crate::shared::decode_graph::{device::Cycle, note_eager_in, MissSite};
+        let site = |cycle| Some(MissSite { site: "probe.test.site", device: -7, cycle });
+        note_eager_in("probe-test-site", "rows=4", site(Cycle::Decode), String::new);
+        note_eager_in("probe-test-site", "rows=4", site(Cycle::Verify), String::new);
+        note_eager_in("probe-test-site", "rows=4", site(Cycle::Verify), String::new);
+        let mut stats = serde_json::json!({});
+        graph_capture_stats(&mut stats);
+        let variants = stats["graph_missing_variants"].as_array().expect("variant array");
+        let ours: Vec<_> = variants.iter().filter(|variant| variant["family"] == "probe-test-site").collect();
+        assert_eq!(ours.len(), 1);
+        assert_eq!(*ours[0], serde_json::json!({"family": "probe-test-site", "shape": "rows=4",
+            "site": "probe.test.site", "device": -7, "cycles": {"decode": 1, "verify": 2}, "runs": 3}));
     }
 }
 

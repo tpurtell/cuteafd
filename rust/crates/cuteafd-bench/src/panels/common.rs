@@ -376,14 +376,24 @@ pub fn graph_interval(before: Option<&Value>, after: Option<&Value>) -> Option<V
             "by_cycle": by_cycle, "sites": sites, "lane_cycles_completed": lanes}));
     }
     let mut eager = Vec::new();
+    // A variant is its family, bank site, device and shape; site and device are
+    // absent (null) on daemons that predate them and on owners without a bank.
+    let same = |old: &Value, variant: &Value| ["family", "site", "device", "shape"].iter()
+        .all(|key| old[key] == variant[key]);
     for variant in after["missing_variants"].as_array().into_iter().flatten() {
         let old = before["missing_variants"].as_array().into_iter().flatten()
-            .find(|old| old["family"] == variant["family"] && old["shape"] == variant["shape"])
+            .find(|old| same(old, variant))
             .and_then(|old| old["runs"].as_u64()).unwrap_or(0);
         let Some(runs) = variant["runs"].as_u64().and_then(|runs| runs.checked_sub(old)) else {
             return unavailable("a missing-variant run count went backwards");
         };
-        if runs > 0 { eager.push(json!({"family": variant["family"], "shape": variant["shape"], "runs": runs})); }
+        if runs > 0 {
+            let mut entry = json!({"family": variant["family"], "shape": variant["shape"], "runs": runs});
+            for key in ["site", "device"] {
+                if !variant[key].is_null() { entry[key] = variant[key].clone(); }
+            }
+            eager.push(entry);
+        }
     }
     let zero = captures.unwrap_or(0) == 0 && sites.is_empty()
         && devices.iter().all(|device| device["totals"]["captures"] == 0);
@@ -782,6 +792,28 @@ mod tests {
         let steady = super::graph_interval(before.as_ref(), steady.as_ref()).unwrap();
         assert_eq!(steady["devices"][0]["sites"]["glm5.decode"]["totals"], json!({"hits": 32}));
         assert_eq!(super::graph_band("levels C1".into(), &steady, None)["sites"], json!([]));
+    }
+
+    #[test]
+    fn missing_variants_of_one_shape_on_two_banks_difference_separately() {
+        // The daemon keys a variant by family, bank site, device and shape: two
+        // banks missing one shape are two variants, each with its own runs.
+        let variant = |site: &str, device: i64, runs: u64| json!({"family": "deepseek_v41",
+            "shape": "backbone_shared rows=4 layer=0", "site": site, "device": device,
+            "cycles": {"decode": runs}, "runs": runs});
+        let mut before = graph_stats(6, 1, 3, 40);
+        before["graph_missing_variants"] = json!([variant("deepseek_v41.backbone.shared", 0, 5)]);
+        let mut after = graph_stats(6, 1, 3, 72);
+        after["graph_missing_variants"] = json!([variant("deepseek_v41.backbone.shared", 0, 6),
+            variant("deepseek_v41.backbone.shared", 1, 2)]);
+        let (before, after) = (super::phase_counters_from(&before).graph, super::phase_counters_from(&after).graph);
+        let band = super::graph_interval(before.as_ref(), after.as_ref()).unwrap();
+        assert_eq!(band["available"], true, "a second bank's variant read as a run count going backwards");
+        assert_eq!(band["missing_variant_runs"], json!([
+            {"family": "deepseek_v41", "shape": "backbone_shared rows=4 layer=0",
+             "site": "deepseek_v41.backbone.shared", "device": 0, "runs": 1},
+            {"family": "deepseek_v41", "shape": "backbone_shared rows=4 layer=0",
+             "site": "deepseek_v41.backbone.shared", "device": 1, "runs": 2}]));
     }
 
     #[test]
