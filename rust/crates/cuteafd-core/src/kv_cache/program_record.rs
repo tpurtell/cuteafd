@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MlaProgramRecordError {
-    #[error("program {0} does not say which KV record it was compiled for (kv_cache, record_bytes or row_bytes)")]
+    #[error("program {0} does not say which KV record it was compiled for (kv_cache, record_bytes, row_bytes or a BMS page)")]
     Unrecorded(String),
     #[error("program {program} was compiled for {field} {found}; {layout} MLA records need {expected}")]
     Mismatch { program: String, field: &'static str, found: String, layout: &'static str, expected: String },
@@ -21,8 +21,12 @@ impl MlaKvLayout {
     /// record: readers and writers name the kernel's `kv_cache` (writers also `record_bytes`),
     /// raw page gathers the `row_bytes` they copy. A program that records none is refused.
     pub fn require_program_record(self, program: &str, geometry: &Value) -> Result<(), MlaProgramRecordError> {
-        let expected = [("kv_cache", Value::from(self.kernel_kv_cache(true))),
+        let mut expected = vec![("kv_cache", Value::from(self.kernel_kv_cache(true))),
             ("record_bytes", Value::from(self.record_bytes())), ("row_bytes", Value::from(self.record_bytes()))];
+        // A BMS page program (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`) records its page.
+        if let Some(Value::Object(page)) = super::bms::mla_program_geometry(self) {
+            expected.extend([("page_stride_bytes", page["page_stride_bytes"].clone()), ("rope_fmt", page["rope_fmt"].clone())]);
+        }
         let mut recorded = false;
         for (field, expected) in expected {
             let Some(found) = geometry.get(field) else { continue };

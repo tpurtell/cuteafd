@@ -218,7 +218,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         if first.is_none() { self.rank.draft_begin(0, input.tokens.len(), false)?; }
         let graphed = self.rank.graphs.active()
             && first.unwrap_or(0) == 0
-            && contiguous_head_rows(&input.heads, input.tokens.len());
+            && contiguous_head_rows(&input.heads, input.tokens.len())
+            && !(self.rank.cache.mla_format().is_bms() && input.batch.seals_pages());
         if graphed {
             return unsafe { self.unit_graphed(input, kind, first.is_some(), consume) };
         }
@@ -324,12 +325,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         self.rank.check_input(input)?;
         let actual_rows = input.tokens.len();
         let bucket_rows = self.rank.graphs.bucket_rows(actual_rows);
-        let step = PreparedStep::new(
-            input,
-            bucket_rows,
-            self.rank.cache.page_count(),
-            self.rank.section.context(),
-        )?;
+        let step = PreparedStep::new(input, bucket_rows, &self.rank.cache, self.rank.section.context())?;
         self.rank.upload_step_metadata(&step)?;
         self.rank.embed_tokens(0, &step.tokens, self.rank.slot(0)?.buffer("residual")?)?;
         let descriptors = input
