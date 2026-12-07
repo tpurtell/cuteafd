@@ -315,9 +315,10 @@ def jobs(scope):
         for role, artifact in artifacts.items():
             width = 192 if family == "v41" and (
                 not role.startswith("spark_w") or artifact.logical % 192 == 0) else 128
+            rows = ",".join(map(str, _v41.spark_target_capacities(role))) if family == "v41" else CAPACITIES
             result.append((f"{family}-{role}", "export_b12x_slices_aot.py",
-                           ["--geometry", family, "--role", role, "--rows", V41_CAPACITIES if family == "v41" else CAPACITIES,
-                            "--width", ",".join(f"{capacity}:{width}" for capacity in (V41_CAPACITIES if family == "v41" else CAPACITIES).split(",")),
+                           ["--geometry", family, "--role", role, "--rows", rows,
+                            "--width", ",".join(f"{capacity}:{width}" for capacity in rows.split(",")),
                             *(["--atomic-min-capacity", "256"] if family == "dsv4p" and not role.startswith("spark_w") else []),
                             "--standard-names"]))
     result.extend([
