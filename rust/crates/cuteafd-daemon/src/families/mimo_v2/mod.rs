@@ -195,9 +195,9 @@ pub(crate) struct EngineArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode graph buckets (#300, V2.6 Pro only): `on`
     /// preloads the `*_live` twins and keys graphs on the shared ladder, failing
-    /// closed when it cannot; `auto` does the same when the build exports the
-    /// twins on a graphed launch and keeps exact-row graphs otherwise; `off`
-    /// keeps exact-row graphs.
+    /// closed when it cannot; `auto` resolves like `on` when everything `on` needs
+    /// is present and starts exactly like `off` otherwise; `off` keeps exact-row
+    /// graphs.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Expert input rows sent to the Spark ranks: FP8 K32 wire rows, BF16
@@ -230,12 +230,50 @@ pub(crate) enum DraftRepresentationArg {
 pub(crate) enum WeightPolicyArg { Auto, Checkpoint }
 
 impl EngineArgs {
-    /// Whether this launch binds the MiMo `*_live` twins ([`engine::live_requested`]):
-    /// `on`, or a qualified `auto` when `names` exports `family`'s twins and decode
-    /// graphs replay every layer (graphs on, every layer and routed expert resident).
-    pub(crate) fn binds_live_twins<'a>(&self, family: &str, names: impl Iterator<Item = &'a str>) -> bool {
-        engine::live_requested(self.decode_graph_buckets, self.decode_graphs && !self.skip_experts
-            && self.expert_window.is_none() && self.layers.is_none() && engine::twins_exported(family, names))
+    /// Whether this launch binds the MiMo `*_live` twins, decided before any module
+    /// loads because the preload, the admission charge and the graph sites all follow
+    /// it: `on` always binds (and fails closed later if it cannot bucket); `off` never
+    /// does; a qualified `auto` binds only when [`engine::decide`] resolves `on` on the
+    /// startup [`engine::LiveFacts`], so an `auto` launch that cannot bucket starts
+    /// exactly like `off` and loads no twin.
+    pub(crate) fn binds_live_twins(&self, cfg: &MimoV2Config, ranks: usize, programs: &cuteafd_ffi::programs::Programs<'_>,
+        library: &cuteafd_ffi::NativeLibrary) -> Result<bool> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        match engine::effective_mode(self.decode_graph_buckets) {
+            DecodeGraphBuckets::Off => Ok(false),
+            DecodeGraphBuckets::On => Ok(true),
+            DecodeGraphBuckets::Auto => engine::decide(DecodeGraphBuckets::Auto, &self.startup_live_facts(cfg, ranks)?,
+                |facts| engine::missing_live(facts, programs, library)),
+        }
+    }
+
+    /// The [`engine::LiveFacts`] known before any module loads, never weaker than the
+    /// placed engine's: the same graph layout and reserve admission charges, every
+    /// layer's twins for both o_proj formats and quantized expert input, the embedding
+    /// gather symbol, and the debug shapes (layer cap, skipped experts, expert window)
+    /// ineligible.
+    fn startup_live_facts(&self, cfg: &MimoV2Config, ranks: usize) -> Result<engine::LiveFacts> {
+        let layout = admission::graph_layout(cfg, self, ranks)?;
+        let family = cfg.program_family()?;
+        let split_family = if ranks > 1 { Some(cfg.head_split(ranks)?.program_family()?) } else { None };
+        let mut ineligible = Vec::new();
+        if family != "mimop" {
+            ineligible.push("only the MiMo V2.6 Pro geometry exports live programs".to_string());
+        }
+        if self.layers.is_some_and(|layers| layers < cfg.layers) || self.skip_experts || self.expert_window.is_some() {
+            ineligible.push("decode graph needs resident layers and routed experts".to_string());
+        }
+        let layers = (0..cfg.layers).map(|layer| engine::LiveLayer {
+            attention: cfg.attention[layer], dense: cfg.dense[layer], split: ranks > 1, o_fp8: None, expert_quant: None,
+        }).collect::<Vec<_>>();
+        Ok(engine::LiveFacts {
+            graphs: crate::shared::decode_graph::DecodeGraphState::effective(layout.enabled, layout.policies.iter().copied()),
+            ineligible,
+            required: engine::required_programs(family, split_family, self.kv_formats(), &layers, ranks > 1),
+            abi: cuteafd_ffi::LiveDecodeAbiRequirements {
+                router_select: cfg.dense.iter().any(|&dense| !dense), embed_gather_bf16: true, ..Default::default()
+            },
+        })
     }
 
     fn expert_usage_enabled(&self) -> Result<bool> {
@@ -1219,7 +1257,7 @@ impl Opened {
         // Load only selected modules, then measure the admission baseline before tensors.
         // The configured bound remains a sanity cap, not a reserved GiB.
         let module_bound = cuteafd_loader::families::mimo_v2::admission::tensor_bytes("MiMo module sanity bound", &[args.runtime_reserve_mib, 1 << 20])?;
-        let bind_live = args.binds_live_twins(self.cfg.program_family()?, programs.names());
+        let bind_live = args.binds_live_twins(&self.cfg, 1 + usize::from(split_device.is_some()), &programs, &self.library)?;
         for device in std::iter::once(args.device).chain(split_device) {
             crate::shared::peer_split::on_device(&self.library, device, || {
                 let before = self.library.cuda_memory_info()?.0;
@@ -1241,7 +1279,7 @@ impl Opened {
                 Ok(())
             })?;
         }
-        let preflight = admission::preflight(self, args, &programs, split_device, serving, prefill_output, prefix_draft, cuteafd_loader::placement::planner::Context::resolve(resolved.max_context as u64, requested_context))?;
+        let preflight = admission::preflight(self, args, &programs, split_device, bind_live, serving, prefill_output, prefix_draft, cuteafd_loader::placement::planner::Context::resolve(resolved.max_context as u64, requested_context))?;
         resolved.max_context = usize::try_from(preflight.capacity.effective_max_context_tokens)?;
         cuteafd_bench::context::set_rtx_expert_layers(preflight.placement.onboard_layers);
         resolved.prefill_rows = preflight.prefill_rows;

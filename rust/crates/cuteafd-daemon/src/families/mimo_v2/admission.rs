@@ -259,12 +259,13 @@ pub(super) fn preflight(
     args: &super::EngineArgs,
     programs: &Programs<'_>,
     split_device: Option<i32>,
+    bind_live: bool,
     serving: Option<(&crate::shared::prefix::PrefixArgs, usize)>,
     prefill_output: MimoPrefillOutput,
     prefix_draft: bool,
     serving_context: cuteafd_loader::placement::planner::Context,
 ) -> Result<Preflight> {
-    preflight_shape(opened, args, programs, split_device, serving,
+    preflight_shape(opened, args, programs, split_device, bind_live, serving,
         prefill_output, prefix_draft, serving_context)
 }
 
@@ -273,6 +274,7 @@ fn preflight_shape(
     args: &super::EngineArgs,
     programs: &Programs<'_>,
     split_device: Option<i32>,
+    bind_live: bool,
     serving: Option<(&crate::shared::prefix::PrefixArgs, usize)>,
     prefill_output: MimoPrefillOutput,
     prefix_draft: bool,
@@ -368,14 +370,7 @@ fn preflight_shape(
     );
     // One bounded graph reserve per physical device, selected by the resolved
     // layout and charged once, before KV sizing.
-    let graph_layout = cuteafd_loader::families::mimo_v2::decode_graph::graph_layout(
-        cfg,
-        ranks,
-        backend == ExpertBackend::Spark,
-        args.decode_graphs
-            && layers == cfg.layers
-            && (routed_layers == 0 || backend != ExpertBackend::None),
-    )?;
+    let graph_layout = self::graph_layout(cfg, args, ranks)?;
     let transport_lanes = resolved_prefill_shape(usize::from(args.peers.is_some()),
         args.prefill_rows, args.prefill_waves)?.waves as usize;
     let spark_ranks = match args
@@ -403,7 +398,7 @@ fn preflight_shape(
     let mut draft_packing = vec![vec![]; ranks];
     let family = cfg.program_family()?;
     let pending_programs = args.kv_formats().pending_programs(family, ranks == 2,
-        args.binds_live_twins(family, programs.names()), programs.names());
+        bind_live, programs.names());
     for (rank, &device) in devices.iter().enumerate() {
         let device_id = u32::try_from(device).context("negative CUDA device id")?;
         let (free, total) =
@@ -758,6 +753,24 @@ enum ExpertBackend {
 }
 
 /// Match `Opened::experts`: unused CLI sources must not reserve their storage.
+/// The decode graph layout and per-rank reserve a launch admits: the one
+/// preflight charges and startup's bucket binding reads
+/// ([`super::EngineArgs::binds_live_twins`]).
+pub(super) fn graph_layout(cfg: &MimoV2Config, args: &super::EngineArgs, ranks: usize)
+    -> Result<cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout> {
+    let layers = args.layers.unwrap_or(cfg.layers).min(cfg.layers);
+    let routed_layers = cfg.dense.iter().take(layers).filter(|&&dense| !dense).count();
+    let backend = expert_backend(routed_layers, args.skip_experts, args.local_experts, args.peers.is_some());
+    Ok(cuteafd_loader::families::mimo_v2::decode_graph::graph_layout(
+        cfg,
+        ranks,
+        backend == ExpertBackend::Spark,
+        args.decode_graphs
+            && layers == cfg.layers
+            && (routed_layers == 0 || backend != ExpertBackend::None),
+    )?)
+}
+
 fn expert_backend(routed_layers: usize, skip: bool, local: bool, peers: bool) -> ExpertBackend {
     if routed_layers == 0 {
         ExpertBackend::None
