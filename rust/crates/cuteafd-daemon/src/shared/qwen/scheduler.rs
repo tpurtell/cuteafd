@@ -206,6 +206,9 @@ pub(crate) trait Backend<'a> {
         speculative: bool) -> Result<()>;
     /// Drop any unaccepted replay owned by this request before its storage is released.
     fn cancel(&self, _placement: &Self::Placement) -> Result<()> { Ok(()) }
+    /// The seal launch of a family whose KV is BMS pages (`i4m`, RFC #402); `None` (the default)
+    /// for every other cache, which leaves commits and verify windows exactly as they are.
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { None }
 }
 
 
@@ -224,6 +227,8 @@ use crate::shared::console;
 use crate::shared::loop_abort::{LoopAbort, LoopAbortConfig};
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use crate::shared::kv_reserve::{reserved_drafts, Holding, Reserve, Reserving};
+use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer};
+use crate::shared::draft::length::DraftLength;
 use cuteafd_engine::reserve::Lease;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -702,7 +707,7 @@ mod readiness_tests {
         assert_eq!(failed.len(), 1);
         assert!(releases.iter().chain(&failed).all(|line| line.contains("|| engine.cancel(")));
         // A failed accept cancels every member's replay through the lane commit.
-        assert!(round.contains("lanes::commit(&mut Accept { engine, verified, spec }).await?;"));
+        assert!(round.contains("lanes::commit(&mut Accept { engine, verified, spec, page_rows: cache.pool().page_rows() }).await?;"));
         assert!(source.contains("for verified in &self.verified { self.engine.cancel(verified.placement)?; }"));
     }
 
@@ -1243,8 +1248,11 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     },
                     |placement, chunk| {
                         offer()?;
-                        engine.score_device(&mut [(placement, chunk)], cache.pool())?
-                            .context("scoring needs every layer")
+                        let before = placement.len();
+                        let logits = engine.score_device(&mut [(placement, chunk)], cache.pool())?
+                            .context("scoring needs every layer")?;
+                        seal_appended(engine, placement, before, cache.pool().page_rows())?;
+                        Ok(logits)
                     });
                 if let Err(stall) = turn.check() {
                     let error = anyhow::Error::from(stall);
@@ -1328,7 +1336,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                         .is_some_and(|step| step.decode);
                     let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
                     let logits = if decode {
-                        engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?
+                        let logits = engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?;
+                        seal_appended(engine, &p.placement, start, cache.pool().page_rows())?;
+                        logits
                     } else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
@@ -1570,15 +1580,36 @@ struct Accept<'e, 'v, 'a, B: Backend<'a>> {
     engine: &'e B,
     verified: Vec<Verified<'v, B::Placement, B::Draft, B::History>>,
     spec: bool,
+    page_rows: usize,
 }
 
 impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
-    fn begin(&mut self) -> Result<()> { self.engine.accept(&mut self.verified, self.spec) }
+    /// Accept, then seal in one launch every BMS page the host commit completed, before the
+    /// next step, any prefix capture or fork and host offload (RFC #402 C4).
+    fn begin(&mut self) -> Result<()> {
+        self.engine.accept(&mut self.verified, self.spec)?;
+        let Some(sealer) = self.engine.bms_sealer() else { return Ok(()) };
+        let mut seals = Vec::new();
+        for verified in &self.verified {
+            let placement = &*verified.placement;
+            seals.extend(commit_seals(placement.slot(), placement.units(), self.page_rows, verified.start, placement.len())?);
+        }
+        seal_commits(sealer, &seals)
+    }
     fn ready(&mut self) -> Result<bool> { Ok(true) }
     fn publish(&mut self) -> Result<()> { Ok(()) }
     fn abort_and_drain(&mut self) -> Result<()> {
         for verified in &self.verified { self.engine.cancel(verified.placement)?; }
         Ok(())
+    }
+}
+
+/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
+/// completed, as the lane commit does for live decode.
+fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
+    match engine.bms_sealer() {
+        Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
+        None => Ok(()),
     }
 }
 
@@ -1603,10 +1634,12 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     // Each sequence verifies its next token plus its drafts within the decode programs' rows.
     let room = geometry.decode_rows.saturating_sub(active.len());
     let per_sequence = engine.max_verify_rows_per_sequence();
+    let bms = engine.bms_sealer().is_some();
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
         draft_room(room, per_sequence)
             .min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len() - 1)
-            .min(reserved_drafts(a.placement.len(), a.placement.units().len(), cache.pool().page_rows())) }).collect();
+            .min(reserved_drafts(a.placement.len(), a.placement.units().len(), cache.pool().page_rows()))
+            .min(DraftLength::page_clamp(bms, a.placement.len())) }).collect();
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
         Some(policy) => {
@@ -1630,7 +1663,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         crate::shared::draft::copy::trace_window(&a.history, p.len() + crate::shared::draft::copy::COPY_EXTENSION))
         .collect::<Vec<_>>());
     // Cut each proposal to its plan, extend agreeing ones with a history copy, fit the row budget.
-    let neural_lengths = match shared.as_mut() {
+    let mut neural_lengths = match shared.as_mut() {
         Some(policy) => {
             let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).map(|(a, tokens)| Proposal {
                 id: a.ticket.id(), tokens, head: engine.draft_head(&a.draft), history: &a.history,
@@ -1640,6 +1673,12 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         }
         None => vec![0; active.len()],
     };
+    // The BMS page clamp, after the policy cut: drafted and copied tokens alike end in the anchor's page.
+    for ((a, tokens), neural) in active.iter().zip(proposals.iter_mut()).zip(neural_lengths.iter_mut()) {
+        let cap = DraftLength::page_clamp(bms, a.placement.len());
+        tokens.truncate(cap);
+        *neural = (*neural).min(cap);
+    }
     let sequences: Vec<Vec<u32>> = active.iter().zip(&proposals).map(|(a, drafted)| {
         let mut rows: Vec<u32> = std::iter::once(a.next).chain(drafted.iter().copied()).collect();
         // Drafts the grammar rejects could never be kept: verify none of them.
@@ -1774,7 +1813,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             neural: effective_neural(neural, &request.job.probe) });
         first_row += rows.len();
     }
-    lanes::commit(&mut Accept { engine, verified, spec }).await?;
+    lanes::commit(&mut Accept { engine, verified, spec, page_rows: cache.pool().page_rows() }).await?;
     let commit_us = console::us(commit_timer);
     if let Some(policy) = shared.as_mut() {
         // The same round time the trace's `cycle_ms` records.
@@ -2411,7 +2450,8 @@ mod probed_decode_tests {
     #[derive(Default)]
     struct Draft;
     impl DraftState for Draft {
-        fn pending_rows(&self) -> usize { 0 }
+        /// A continuation always exists: a speculating round drafts from its first step.
+        fn pending_rows(&self) -> usize { 1 }
         fn close(&mut self, _: u32) {}
     }
 
@@ -2444,6 +2484,10 @@ mod probed_decode_tests {
         served: Cell<usize>,
         eager: Cell<usize>,
         packed: RefCell<Option<Result<Vec<Result<()>>>>>,
+        /// BMS pages: the recording seal launch.
+        sealer: Option<crate::shared::bms_seal::RecordingSealer>,
+        /// Every served step's sequences: first row, rows, and pages sealed when it ran.
+        rounds: RefCell<Vec<(usize, usize, usize)>>,
     }
 
     /// Row logits: greedy argmax `(slot + position) % VOCAB`, every row distinct.
@@ -2502,6 +2546,8 @@ mod probed_decode_tests {
         fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool,
             _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
             self.served.set(self.served.get() + 1);
+            let sealed = self.sealer.as_ref().map_or(0, |sealer| sealer.launches.borrow().iter().map(|(_, s)| s.len()).sum());
+            self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
             self.step(sequences)
         }
         fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool)
@@ -2514,9 +2560,16 @@ mod probed_decode_tests {
             crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
         }
         fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+        /// Drafts the target's own greedy continuation, so every draft is accepted.
         fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>)
-            -> Result<Vec<Vec<u32>>> { Ok(vec![Vec::new(); sequences.len()]) }
+            -> Result<Vec<Vec<u32>>> {
+            Ok(sequences.iter().map(|seq| (0..seq.depth)
+                .map(|k| ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32).collect()).collect())
+        }
         fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+        fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
+            self.sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer)
+        }
     }
 
     fn request(dir: &tempfile::TempDir, slot: i32, probe: Option<Arc<Probe>>)
@@ -2545,7 +2598,8 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default() };
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default() };
         let dir = super::loop_abort_tests::byte_tokenizer();
         for (pass, failed) in [
             (Err(anyhow::anyhow!("head failure after target advance")), true),
@@ -2613,7 +2667,8 @@ mod probed_decode_tests {
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
-            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default() };
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default() };
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
         let family = Family::default();
@@ -2664,6 +2719,71 @@ mod probed_decode_tests {
                     (expected.position, &expected.hash, expected.argmax));
             }
         }
+        Ok(())
+    }
+
+    /// RFC #402 C4/C5 through the shared round: over BMS pages every verify window ends in its
+    /// anchor's page and sees the pages below it sealed, and each completed page is sealed once,
+    /// at the commit that completed it. Without BMS pages nothing seals and windows cross page
+    /// ends; the generated tokens are the same either way.
+    #[test]
+    fn bms_verify_windows_end_in_their_page_and_commits_seal_once() -> Result<()> {
+        use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut generated = Vec::new();
+        for bms in [false, true] {
+            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default() };
+            let geometry = engine.geometry();
+            let family = Family::default();
+            let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+                entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+            let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+            let (mut request, _receive) = request(&dir, 0, None);
+            // Four-row rounds from position 5 reach page ends mid-window.
+            request.job.max_tokens = 150;
+            request.placement = Placed { len: 5, slot: 0, pages: vec![10, 11, 12, 13] };
+            request.history.push(1);
+            let mut active = vec![request];
+            let mut policy = Some(Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3,
+                cuteafd_core::HeadScore::None));
+            let lanes = crate::shared::serve::lanes::LaneSet::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+                stats: VerifyStats::new(geometry.decode_rows) };
+            let (mut free, mut trace) = (Vec::new(), None);
+            for _ in 0..200 {
+                let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+                    Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
+                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    .context("decode round failed")?;
+                if finished[0] { break; }
+            }
+            assert_eq!(active[0].placement.len, 5 + 150);
+            let rounds = engine.rounds.take();
+            assert!(rounds.iter().any(|&(_, rows, _)| rows == 4), "rounds speculate");
+            let crossing = rounds.iter().filter(|&&(start, rows, _)| (start + rows - 1) / 64 != start / 64).count();
+            match &engine.sealer {
+                Some(sealer) => {
+                    assert_eq!(crossing, 0, "no window crosses a page end");
+                    // A round's rows see every page below their own sealed and their own open.
+                    for &(start, _, sealed) in &rounds { assert_eq!(sealed, start / 64, "round at {start}"); }
+                    assert_eq!(sealer.launches.take(), [(SealSite::Commit, vec![BmsSeal { slot: 0, unit: 10, row: 0 }]),
+                        (SealSite::Commit, vec![BmsSeal { slot: 0, unit: 11, row: 0 }])]);
+                }
+                None => assert!(crossing > 0, "unclamped windows cross page ends"),
+            }
+            generated.push(active[0].history.clone());
+        }
+        assert_eq!(generated[0], generated[1], "the clamp changes rounds, never tokens");
         Ok(())
     }
 }

@@ -33,7 +33,10 @@
 //! layout only. Defaults are per family; no format here has a default.
 use serde::{Deserialize, Serialize};
 
-use super::int_format::{DraftIntKvLayout, GqaPlaneIntKvLayout, GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRope, KV_INT_LAYOUT_VERSION};
+use super::int_format::{
+    BmsPageLayout, DraftIntKvLayout, GqaBmsKvLayout, GqaPlaneIntKvLayout, GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout,
+    MlaIntRope, KV_BMS_PAGE_VERSION, KV_INT_LAYOUT_VERSION,
+};
 
 /// Precision of one stored KV component, as a launch value names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,9 +51,14 @@ pub enum KvPrecision {
     /// 4-bit integer: the v1 MLA records ([`MlaKvLayout::I4`], [`MlaKvLayout::I4RopeI8`]); every
     /// other cache refuses it until its layout lands.
     I4,
+    /// 4-bit integer with Design B block-mean subtraction: K1 `i4` token records in pages that
+    /// carry one mean header per 16 tokens ([`super::BmsPageLayout`]). A component of a
+    /// full-history cache (`MLA_KV_CACHE`, `GQA_KV_CACHE`) only: the single-valued keys refuse it.
+    I4m,
 }
 
 impl KvPrecision {
+    /// Every precision a single-valued key names.
     pub const ALL: [Self; 4] = [Self::Bf16, Self::Fp8, Self::I8, Self::I4];
 
     pub const fn label(self) -> &'static str {
@@ -59,12 +67,23 @@ impl KvPrecision {
             Self::Fp8 => "fp8",
             Self::I8 => "i8",
             Self::I4 => "i4",
+            Self::I4m => "i4m",
         }
+    }
+
+    /// Whether this component stores block means (a BMS page format).
+    pub const fn bms(self) -> bool { matches!(self, Self::I4m) }
+
+    /// One component of a composite `MLA_KV_CACHE` / `GQA_KV_CACHE` value, BMS included.
+    fn component(value: &str) -> Result<Self, KvFormatError> {
+        Self::ALL.into_iter().chain([Self::I4m]).find(|precision| precision.label() == value)
+            .ok_or_else(|| KvFormatError::Unknown(value.into()))
     }
 }
 
-/// One component's precision. A colon names two components, which only the
-/// composite MLA and GQA values take.
+/// The precision of a single-valued key (`SWA_KV_CACHE`, `DRAFT_KV_CACHE`). A colon names two
+/// components, which only the composite MLA and GQA values take; `i4m` is a page format of a
+/// full-history cache, which no single-valued key stores.
 impl std::str::FromStr for KvPrecision {
     type Err = KvFormatError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -100,6 +119,11 @@ pub enum KvFormatError {
     /// A format this build has the programs for but doesn't serve yet.
     #[error("{family} {choice} KV isn't available yet: this build serves only {served}")]
     NotAvailableYet { family: &'static str, choice: &'static str, served: &'static str },
+    /// A Design B BMS page format (`i4m`, `i8:i4m`, `i4m:i8`): it parses and resolves to its
+    /// layout, and every family refuses it until that family's BMS rollout wires the kernels,
+    /// the page seal and the open-page staging.
+    #[error("{cache} KV cache {choice} is a BMS page format (Design B i4m) that no family serves in this build yet")]
+    NeedsBmsRollout { cache: &'static str, choice: String },
     /// A record gated behind an unfinished K3/K4 serving phase (e.g. P3-D).
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 {phase}); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String, phase: &'static str },
@@ -164,8 +188,9 @@ pub fn resolve_active_mla_draft_kv(
 /// Split `first[:second]`; a bare value is `None` for the second component.
 fn components(value: &str) -> Result<(KvPrecision, Option<KvPrecision>), KvFormatError> {
     match value.split_once(':') {
-        None => Ok((value.parse()?, None)),
-        Some((first, second)) if !second.contains(':') => Ok((first.parse()?, Some(second.parse()?))),
+        None => Ok((KvPrecision::component(value)?, None)),
+        Some((first, second)) if !second.contains(':') =>
+            Ok((KvPrecision::component(first)?, Some(KvPrecision::component(second)?))),
         Some(_) => Err(KvFormatError::Unknown(value.into())),
     }
 }
@@ -337,8 +362,11 @@ pub fn canonical_kv_value(flag: &str, value: &str) -> Option<String> {
 /// A versioned physical KV record layout and the logical choice it stores.
 pub trait PhysicalKvLayout: Copy + Sized + 'static {
     type Format: Copy + PartialEq + std::fmt::Display;
-    /// Every layout of this kind, in launch-value order.
+    /// Every layout of this kind a family can serve, in launch-value order.
     const ALL: &'static [Self];
+    /// The Design B BMS page formats of this kind ([`super::BmsPageLayout`]): they resolve to
+    /// their layouts ([`Self::resolve_with_bms`]) and no family serves them yet.
+    const BMS: &'static [Self] = &[];
     /// The cache kind named in errors.
     const CACHE: &'static str;
     /// The logical choice this layout stores.
@@ -351,12 +379,25 @@ pub trait PhysicalKvLayout: Copy + Sized + 'static {
     /// This layout's name in prefix identities ([`super::KvRecords`]): the snapshot contract's
     /// own spelling, independent of later launch spellings, so identities only change with bytes.
     fn identity_name(self) -> &'static str { self.label() }
+    /// Whether this is one of [`Self::BMS`].
+    fn bms(self) -> bool { false }
 
-    /// The existing layout storing `format`; a choice no layout stores fails closed.
-    fn resolve(format: Self::Format) -> Result<Self, KvFormatError> {
-        Self::ALL.iter().copied().find(|layout| layout.format() == format)
+    /// The layout storing `format`, BMS page formats included: the resolution a family takes
+    /// once its BMS rollout serves them. A choice no layout stores fails closed.
+    fn resolve_with_bms(format: Self::Format) -> Result<Self, KvFormatError> {
+        Self::ALL.iter().chain(Self::BMS).copied().find(|layout| layout.format() == format)
             .ok_or_else(|| KvFormatError::Unsupported {
                 cache: Self::CACHE, choice: format.to_string(), supported: Self::SUPPORTED })
+    }
+
+    /// The existing layout storing `format`; a choice no layout stores fails closed, and a BMS
+    /// page format is refused ([`KvFormatError::NeedsBmsRollout`]) until a family serves it.
+    fn resolve(format: Self::Format) -> Result<Self, KvFormatError> {
+        let layout = Self::resolve_with_bms(format)?;
+        if layout.bms() {
+            return Err(KvFormatError::NeedsBmsRollout { cache: Self::CACHE, choice: format.to_string() });
+        }
+        Ok(layout)
     }
 
     /// Accepted launch values, for errors.
@@ -406,6 +447,12 @@ pub enum MlaKvLayout {
     /// `i4` latent, `i8` RoPE key (K1 `i4:i8`, 352 B; NoPE 288 B).
     #[serde(rename = "i4:i8")]
     I4RopeI8,
+    /// BMS pages of K1 `i4:bf16` records (416 B; NoPE 288 B) with a latent-mean header per 16
+    /// tokens ([`Self::bms_page`]).
+    I4m,
+    /// BMS pages of K1 `i4:i8` records (352 B; NoPE 288 B) with a latent-mean header per 16 tokens.
+    #[serde(rename = "i4m:i8")]
+    I4mRopeI8,
 }
 
 /// MLA latent width of every existing record.
@@ -468,8 +515,29 @@ impl MlaKvLayout {
             Self::Bf16 | Self::Fp8 => None,
             Self::I8 => Some(MlaIntKvLayout::new(KvIntCode::I8, MlaIntRope::Bf16)),
             Self::I8RopeI8 => Some(MlaIntKvLayout::new(KvIntCode::I8, MlaIntRope::I8)),
-            Self::I4 => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::Bf16)),
-            Self::I4RopeI8 => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::I8)),
+            Self::I4 | Self::I4m => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::Bf16)),
+            Self::I4RopeI8 | Self::I4mRopeI8 => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::I8)),
+        }
+    }
+
+    /// Whether these are BMS pages (the token records are [`Self::int`]'s K1 `i4` records).
+    pub const fn is_bms(self) -> bool { matches!(self, Self::I4m | Self::I4mRopeI8) }
+
+    /// The BMS page of a layer with `rope` RoPE dims (0: NoPE), `rows` per page, headers of
+    /// `code`; `None` for every non-BMS layout.
+    pub const fn bms_page(self, rope: usize, code: KvIntCode, rows: usize) -> Option<BmsPageLayout> {
+        match (self.is_bms(), self.int_for(rope)) {
+            (true, Some(int)) => Some(BmsPageLayout::mla(int.rope, code, rows)),
+            _ => None,
+        }
+    }
+
+    /// Bytes of one page of `rows` 512-latent tokens of a layer with `rope` RoPE dims: `rows`
+    /// records, plus the block headers of a BMS page.
+    pub const fn page_bytes(self, rope: usize, code: KvIntCode, rows: usize) -> usize {
+        match self.bms_page(rope, code, rows) {
+            Some(page) => page.stride(),
+            None => rows * self.record_bytes_for(MLA_LATENT_DIMS, rope),
         }
     }
 
@@ -491,7 +559,7 @@ impl MlaKvLayout {
         match self {
             Self::Bf16 => 2 * (latent + rope),
             Self::Fp8 => latent + 4 * (latent / MLA_FP8_SCALE_GROUP) + 2 * rope,
-            Self::I8 | Self::I8RopeI8 | Self::I4 | Self::I4RopeI8 => match self.int_for(rope) {
+            Self::I8 | Self::I8RopeI8 | Self::I4 | Self::I4RopeI8 | Self::I4m | Self::I4mRopeI8 => match self.int_for(rope) {
                 Some(int) => int.record_for(latent).record_bytes,
                 None => unreachable!(),
             },
@@ -506,18 +574,23 @@ impl MlaKvLayout {
 
     /// Suffix of the attention programs reading these records, BF16 the base (Kimi K3).
     pub const fn program_suffix(self) -> &'static str {
-        match self.int() {
-            Some(int) => int.program_suffix(),
-            None => match self { Self::Fp8 => "_fp8", _ => "" },
+        match (self, self.int()) {
+            (Self::I4m, _) => "_i4m",
+            (Self::I4mRopeI8, _) => "_i4m_i8",
+            (_, Some(int)) => int.program_suffix(),
+            (Self::Fp8, None) => "_fp8",
+            (_, None) => "",
         }
     }
 
     /// The symbol-safe record tag of sparkinfer `mla_kv_cache_tag` (`bf16`, `fp8`, `i8`,
-    /// `i8_i8`, `i4`, `i4_i8`): a NoPE layer's record has the same tag as its launch.
+    /// `i8_i8`, `i4`, `i4_i8`, `i4m`, `i4m_i8`): a NoPE layer's record has the same tag as its launch.
     pub const fn program_tag(self) -> &'static str {
-        match self.int() {
-            Some(int) => int.program_tag(),
-            None => self.label(),
+        match (self, self.int()) {
+            (Self::I4m, _) => "i4m",
+            (Self::I4mRopeI8, _) => "i4m_i8",
+            (_, Some(int)) => int.program_tag(),
+            (_, None) => self.label(),
         }
     }
 
@@ -536,6 +609,8 @@ impl MlaKvLayout {
             (Self::I8RopeI8, true) => "_kvi8_i8",
             (Self::I4, _) | (Self::I4RopeI8, false) => "_kvi4",
             (Self::I4RopeI8, true) => "_kvi4_i8",
+            (Self::I4m, _) | (Self::I4mRopeI8, false) => "_kvi4m",
+            (Self::I4mRopeI8, true) => "_kvi4m_i8",
         }
     }
 
@@ -548,17 +623,31 @@ impl MlaKvLayout {
             Self::I8RopeI8 => "i8:i8",
             Self::I4 => "i4",
             Self::I4RopeI8 => "i4:i8",
+            Self::I4m => "i4m",
+            Self::I4mRopeI8 => "i4m:i8",
         }
     }
 
     /// The `kv_cache` string sparkinfer's K2 entry points take for this record
     /// (`canonical_mla_kv_cache`: `i8` is `i8:bf16`; NoPE geometries take the bare content).
     pub const fn kernel_kv_cache(self, rope: bool) -> &'static str {
-        match (self.int(), rope) {
-            (Some(int), false) => int.content.label(),
-            (Some(int), true) => int.label(),
-            (None, _) => self.label(),
+        match (self, self.int(), rope) {
+            (Self::I4m | Self::I4mRopeI8, _, false) => "i4m",
+            (Self::I4m, _, true) => "i4m:bf16",
+            (Self::I4mRopeI8, _, true) => "i4m:i8",
+            (_, Some(int), false) => int.content.label(),
+            (_, Some(int), true) => int.label(),
+            (_, None, _) => self.label(),
         }
+    }
+
+    /// A BMS page format is refused until its family's rollout (also for a layout that reached
+    /// a family without [`PhysicalKvLayout::resolve`], such as a deserialized plan).
+    fn refuse_bms(self) -> Result<Self, KvFormatError> {
+        if self.is_bms() {
+            return Err(KvFormatError::NeedsBmsRollout { cache: "MLA", choice: self.label().into() });
+        }
+        Ok(self)
     }
 
     /// This layout for a consumer that runs BF16 and FP8 records only: an integer record
@@ -590,7 +679,7 @@ impl MlaKvLayout {
 
     /// [`Self::glm`] with the K2 switch given (tests cover both sides of the pin bump).
     pub fn glm_with(self, family: &str, k2_kernels: bool) -> Result<Self, KvFormatError> {
-        match self {
+        match self.refuse_bms()? {
             Self::Fp8 => Ok(self),
             _ if k2_kernels => Ok(self),
             _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into(), served: "fp8" }),
@@ -616,7 +705,7 @@ impl MlaKvLayout {
     /// records wait for its K2 lane (`serving`: [`KIMI_K2_MLA_KV_SERVING`],
     /// [`HY4_K2_MLA_KV_SERVING`], [`HY4_FLASH_K2_MLA_KV_SERVING`]; tests pass either side).
     pub fn k2_int_with(self, family: &str, serving: bool) -> Result<Self, KvFormatError> {
-        match self.int() {
+        match self.refuse_bms()?.int() {
             Some(_) if !serving => Err(KvFormatError::NeedsK2Kernels {
                 family: family.into(), choice: self.label().into(), served: "bf16 or fp8" }),
             _ => Ok(self),
@@ -644,13 +733,18 @@ impl MlaKvLayout {
 impl PhysicalKvLayout for MlaKvLayout {
     type Format = MlaKvFormat;
     const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8RopeI8, Self::I4, Self::I4RopeI8];
+    const BMS: &'static [Self] = &[Self::I4m, Self::I4mRopeI8];
     const CACHE: &'static str = "MLA";
     const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i8, i4, i4:i8";
     fn format(self) -> MlaKvFormat {
         let rope = |rope| match rope { MlaIntRope::I8 => KvPrecision::I8, MlaIntRope::Bf16 | MlaIntRope::NoPe => KvPrecision::Bf16 };
         match self.int() {
             Some(int) => MlaKvFormat {
-                content: match int.content { KvIntCode::I8 => KvPrecision::I8, KvIntCode::I4 => KvPrecision::I4 },
+                content: match int.content {
+                    KvIntCode::I8 => KvPrecision::I8,
+                    KvIntCode::I4 if self.is_bms() => KvPrecision::I4m,
+                    KvIntCode::I4 => KvPrecision::I4,
+                },
                 rope: rope(int.rope),
             },
             None => MlaKvFormat::content(match self { Self::Bf16 => KvPrecision::Bf16, _ => KvPrecision::Fp8 }),
@@ -659,19 +753,24 @@ impl PhysicalKvLayout for MlaKvLayout {
     fn label(self) -> &'static str { MlaKvLayout::label(self) }
     fn version(self) -> u8 {
         match self.int() {
+            Some(_) if self.is_bms() => KV_BMS_PAGE_VERSION as u8,
             Some(_) => super::int_format::KV_INT_LAYOUT_VERSION as u8,
             None => 1,
         }
     }
     /// BF16 and FP8 keep their launch names; an integer record is named by its K1 format
     /// string (`i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`), the snapshot contract's own spelling,
-    /// so a later change of launch spelling never changes the identity of the same bytes.
+    /// so a later change of launch spelling never changes the identity of the same bytes. BMS
+    /// pages name their own page format (`i4m:bf16`, `i4m:i8`).
     fn identity_name(self) -> &'static str {
-        match self.int() {
-            Some(int) => int.label(),
-            None => self.label(),
+        match (self, self.int()) {
+            (Self::I4m, _) => "i4m:bf16",
+            (Self::I4mRopeI8, _) => "i4m:i8",
+            (_, Some(int)) => int.label(),
+            (_, None) => self.label(),
         }
     }
+    fn bms(self) -> bool { self.is_bms() }
 }
 parse_layout!(MlaKvLayout, MlaKvFormat);
 
@@ -855,6 +954,11 @@ pub enum GqaPlaneServingLayout {
     #[serde(rename = "i8:i4")]
     I8I4,
     I4,
+    /// BMS pages of K1 `i8:i4` planes, means on the V plane.
+    #[serde(rename = "i8:i4m")]
+    I8I4m,
+    /// BMS pages of K1 `i4` planes, means on both planes.
+    I4m,
 }
 
 impl GqaPlaneServingLayout {
@@ -862,6 +966,31 @@ impl GqaPlaneServingLayout {
         match self {
             Self::Bf16 => "bf16", Self::Fp8 => "fp8", Self::I8 => "i8",
             Self::I8I4 => "i8:i4", Self::I4 => "i4",
+            Self::I8I4m => "i8:i4m", Self::I4m => "i4m",
+        }
+    }
+
+    /// The BMS choice of a BMS page format; its token planes are [`Self::integer`].
+    pub const fn bms_layout(self) -> Option<GqaBmsKvLayout> {
+        match self {
+            Self::I8I4m => Some(GqaBmsKvLayout::I8I4m),
+            Self::I4m => Some(GqaBmsKvLayout::I4m),
+            _ => None,
+        }
+    }
+
+    /// K and V plane page bytes of `rows` tokens: `rows` plane records, plus the block headers
+    /// (of `code`) of a BMS plane.
+    pub const fn plane_page_bytes(self, heads: usize, dim: usize, code: KvIntCode, rows: usize) -> [usize; 2] {
+        match self.bms_layout() {
+            Some(bms) => {
+                let [k, v] = BmsPageLayout::gqa_planes(bms, heads, dim, code, rows);
+                [k.stride(), v.stride()]
+            }
+            None => {
+                let [k, v] = self.plane_record_bytes(heads, dim);
+                [rows * k, rows * v]
+            }
         }
     }
 
@@ -876,9 +1005,9 @@ impl GqaPlaneServingLayout {
     pub const fn integer(self) -> Option<GqaPlaneIntKvLayout> {
         match self {
             Self::I8 => Some(GqaPlaneIntKvLayout::I8),
-            Self::I8I4 => Some(GqaPlaneIntKvLayout::I8I4),
-            Self::I4 => Some(GqaPlaneIntKvLayout::I4),
-            _ => None,
+            Self::I8I4 | Self::I8I4m => Some(GqaPlaneIntKvLayout::I8I4),
+            Self::I4 | Self::I4m => Some(GqaPlaneIntKvLayout::I4),
+            Self::Bf16 | Self::Fp8 => None,
         }
     }
 
@@ -903,6 +1032,7 @@ impl From<GqaPlaneKvLayout> for GqaPlaneServingLayout {
 impl PhysicalKvLayout for GqaPlaneServingLayout {
     type Format = GqaKvFormat;
     const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8I4, Self::I4];
+    const BMS: &'static [Self] = &[Self::I8I4m, Self::I4m];
     const CACHE: &'static str = "GQA planes";
     const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i4, i4";
     fn format(self) -> GqaKvFormat {
@@ -912,12 +1042,16 @@ impl PhysicalKvLayout for GqaPlaneServingLayout {
             Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
             Self::I8I4 => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 },
             Self::I4 => GqaKvFormat::uniform(KvPrecision::I4),
+            Self::I8I4m => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4m },
+            Self::I4m => GqaKvFormat::uniform(KvPrecision::I4m),
         }
     }
     fn label(self) -> &'static str { GqaPlaneServingLayout::label(self) }
     fn version(self) -> u8 {
-        if self.integer().is_some() { KV_INT_LAYOUT_VERSION as u8 } else { 1 }
+        if self.bms_layout().is_some() { KV_BMS_PAGE_VERSION as u8 }
+        else if self.integer().is_some() { KV_INT_LAYOUT_VERSION as u8 } else { 1 }
     }
+    fn bms(self) -> bool { self.bms_layout().is_some() }
 }
 parse_layout!(GqaPlaneServingLayout, GqaKvFormat);
 
@@ -955,7 +1089,7 @@ impl std::str::FromStr for WindowedPlaneKvLayout {
             KvPrecision::Bf16 => Ok(Self::Bf16),
             KvPrecision::Fp8 => Ok(Self::Fp8),
             KvPrecision::I8 => Ok(Self::I8),
-            KvPrecision::I4 => Err(KvFormatError::Unsupported { cache: "drafter planes (windowed)",
+            KvPrecision::I4 | KvPrecision::I4m => Err(KvFormatError::Unsupported { cache: "drafter planes (windowed)",
                 choice: value.to_owned(), supported: "bf16, fp8, i8" }),
         }
     }
@@ -1032,6 +1166,11 @@ pub enum GqaRowServingLayout {
     #[serde(rename = "i8:i4")]
     I8I4,
     I4,
+    /// BMS pages of K1 `i8:i4` rows, means on the values.
+    #[serde(rename = "i8:i4m")]
+    I8I4m,
+    /// BMS pages of K1 `i4` rows, means on keys and values.
+    I4m,
 }
 
 impl GqaRowServingLayout {
@@ -1040,13 +1179,15 @@ impl GqaRowServingLayout {
         match self {
             Self::Bf16 => "bf16", Self::Fp8 => "fp8", Self::I8 => "i8",
             Self::I8I4 => "i8:i4", Self::I4 => "i4",
+            Self::I8I4m => "i8:i4m", Self::I4m => "i4m",
         }
     }
 
     pub const fn program_tag(self) -> &'static str {
-        match self.integer() {
-            Some(layout) => layout.program_tag(),
-            None => self.label(),
+        match (self.bms_layout(), self.integer()) {
+            (Some(bms), _) => bms.program_tag(),
+            (None, Some(layout)) => layout.program_tag(),
+            (None, None) => self.label(),
         }
     }
 
@@ -1054,16 +1195,35 @@ impl GqaRowServingLayout {
         match self {
             Self::Bf16 => Some(GqaRowKvLayout::Bf16),
             Self::Fp8 => Some(GqaRowKvLayout::Fp8),
-            Self::I8 | Self::I8I4 | Self::I4 => None,
+            Self::I8 | Self::I8I4 | Self::I4 | Self::I8I4m | Self::I4m => None,
         }
     }
 
+    /// The token records; BMS pages store the unchanged K1 records ([`Self::bms_layout`]).
     pub const fn integer(self) -> Option<GqaRowIntKvLayout> {
         match self {
             Self::Bf16 | Self::Fp8 => None,
             Self::I8 => Some(GqaRowIntKvLayout::I8),
-            Self::I8I4 => Some(GqaRowIntKvLayout::I8I4),
-            Self::I4 => Some(GqaRowIntKvLayout::I4),
+            Self::I8I4 | Self::I8I4m => Some(GqaRowIntKvLayout::I8I4),
+            Self::I4 | Self::I4m => Some(GqaRowIntKvLayout::I4),
+        }
+    }
+
+    /// The BMS choice of a BMS page format.
+    pub const fn bms_layout(self) -> Option<GqaBmsKvLayout> {
+        match self {
+            Self::I8I4m => Some(GqaBmsKvLayout::I8I4m),
+            Self::I4m => Some(GqaBmsKvLayout::I4m),
+            _ => None,
+        }
+    }
+
+    /// Bytes of one page of `rows` tokens: `rows` records, plus the block headers (of `code`)
+    /// of a BMS page.
+    pub const fn page_bytes(self, kv_heads: usize, head_dim: usize, code: KvIntCode, rows: usize) -> usize {
+        match self.bms_layout() {
+            Some(bms) => BmsPageLayout::gqa_rows(bms, kv_heads, head_dim, head_dim, code, rows).stride(),
+            None => rows * self.record_bytes(kv_heads, head_dim),
         }
     }
 
@@ -1078,9 +1238,10 @@ impl GqaRowServingLayout {
     }
 
     pub const fn program_suffix(self) -> &'static str {
-        match self.integer() {
-            Some(layout) => layout.program_suffix(),
-            None => match self.legacy() {
+        match (self.bms_layout(), self.integer()) {
+            (Some(bms), _) => bms.program_suffix(),
+            (None, Some(layout)) => layout.program_suffix(),
+            (None, None) => match self.legacy() {
                 Some(layout) => layout.program_suffix(),
                 None => unreachable!(),
             },
@@ -1097,6 +1258,7 @@ impl From<GqaRowKvLayout> for GqaRowServingLayout {
 impl PhysicalKvLayout for GqaRowServingLayout {
     type Format = GqaKvFormat;
     const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8I4, Self::I4];
+    const BMS: &'static [Self] = &[Self::I8I4m, Self::I4m];
     const CACHE: &'static str = "GQA";
     const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i4, i4";
     fn format(self) -> GqaKvFormat {
@@ -1106,12 +1268,19 @@ impl PhysicalKvLayout for GqaRowServingLayout {
             Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
             Self::I8I4 => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 },
             Self::I4 => GqaKvFormat::uniform(KvPrecision::I4),
+            Self::I8I4m => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4m },
+            Self::I4m => GqaKvFormat::uniform(KvPrecision::I4m),
         }
     }
     fn label(self) -> &'static str { GqaRowServingLayout::label(self) }
     fn version(self) -> u8 {
-        match self.integer() { Some(_) => KV_INT_LAYOUT_VERSION as u8, None => 1 }
+        match (self.bms_layout(), self.integer()) {
+            (Some(_), _) => KV_BMS_PAGE_VERSION as u8,
+            (None, Some(_)) => KV_INT_LAYOUT_VERSION as u8,
+            (None, None) => 1,
+        }
     }
+    fn bms(self) -> bool { self.bms_layout().is_some() }
 }
 parse_layout!(GqaRowServingLayout, GqaKvFormat);
 
@@ -1242,6 +1411,7 @@ impl MimoServingKvLayout {
         match (format.k, format.v) {
             (I8, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I8I4)),
             (I4, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I4)),
+            (I8, I4m) | (I4m, I4m) => Err(KvFormatError::NeedsBmsRollout { cache: "MiMo GQA", choice: format.to_string() }),
             (Bf16, Bf16) | (Fp8, Fp8) | (I8, I8) => MimoKvLayout::resolve(format).map(Self::Legacy),
             _ => Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice: format.to_string(),
                 supported: "i8, bf16, fp8, i8:i4, i4" }),
@@ -1367,11 +1537,22 @@ parse_layout!(DsparkRingKvLayout, KvPrecision);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::int_format::KV_BMS_HEADER_CODE;
 
     fn round_trips<L: PhysicalKvLayout + PartialEq + std::fmt::Debug + std::str::FromStr<Err = KvFormatError>>() {
-        for &layout in L::ALL {
-            assert_eq!(L::resolve(layout.format()), Ok(layout));
-            assert_eq!(layout.label().parse::<L>(), Ok(layout));
+        for &layout in L::ALL { assert!(!layout.bms()); }
+        for &layout in L::BMS { assert!(layout.bms()); }
+        for &layout in L::ALL.iter().chain(L::BMS) {
+            assert_eq!(L::resolve_with_bms(layout.format()), Ok(layout));
+            if layout.bms() {
+                // A BMS page format resolves to its layout and is refused until a family serves it.
+                let refused = KvFormatError::NeedsBmsRollout { cache: L::CACHE, choice: layout.format().to_string() };
+                assert_eq!(L::resolve(layout.format()), Err(refused.clone()));
+                assert_eq!(layout.label().parse::<L>(), Err(refused));
+            } else {
+                assert_eq!(L::resolve(layout.format()), Ok(layout));
+                assert_eq!(layout.label().parse::<L>(), Ok(layout));
+            }
         }
     }
 
@@ -1537,7 +1718,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<T>(&format!("\"{label}\"")).unwrap(), value);
         }
         for (precision, label) in [(KvPrecision::Bf16, "bf16"), (KvPrecision::Fp8, "fp8"), (KvPrecision::I8, "i8"),
-            (KvPrecision::I4, "i4")] {
+            (KvPrecision::I4, "i4"), (KvPrecision::I4m, "i4m")] {
             json(precision, label);
         }
         json(MlaKvLayout::Bf16, "bf16");
@@ -1729,5 +1910,149 @@ mod tests {
                 assert_eq!(non_mla, Ok(None), "{layout}");
             }
         }
+    }
+
+    #[test]
+    fn bms_values_parse_on_composite_keys_and_validate_their_components() {
+        use KvPrecision::*;
+        // GQA: `i4m` (K and V) and `i8:i4m` (V); MLA: `i4m` and `i4m:i8` (the latent).
+        assert_eq!("i4m".parse::<GqaKvFormat>(), Ok(GqaKvFormat::uniform(I4m)));
+        assert_eq!("i4m:i4m".parse::<GqaKvFormat>().unwrap().to_string(), "i4m");
+        assert_eq!("i8:i4m".parse::<GqaKvFormat>(), Ok(GqaKvFormat { k: I8, v: I4m }));
+        assert_eq!("i4m".parse::<MlaKvFormat>(), Ok(MlaKvFormat::content(I4m)));
+        assert_eq!("i4m:bf16".parse::<MlaKvFormat>().unwrap().to_string(), "i4m");
+        assert_eq!("i4m:i8".parse::<MlaKvFormat>(), Ok(MlaKvFormat { content: I4m, rope: I8 }));
+        for (value, rows, planes) in [("i4m", GqaRowServingLayout::I4m, GqaPlaneServingLayout::I4m),
+            ("i8:i4m", GqaRowServingLayout::I8I4m, GqaPlaneServingLayout::I8I4m)] {
+            let format = value.parse::<GqaKvFormat>().unwrap();
+            assert_eq!(GqaRowServingLayout::resolve_with_bms(format), Ok(rows));
+            assert_eq!(GqaPlaneServingLayout::resolve_with_bms(format), Ok(planes));
+            assert_eq!((rows.label(), planes.label()), (value, value));
+        }
+        assert_eq!(MlaKvLayout::resolve_with_bms("i4m".parse().unwrap()), Ok(MlaKvLayout::I4m));
+        assert_eq!(MlaKvLayout::resolve_with_bms("i4m:i8".parse().unwrap()), Ok(MlaKvLayout::I4mRopeI8));
+        // Means only on i4 components: no i8 BMS, no BMS keys over plain i4 values, no BMS RoPE.
+        for value in ["i4m:i4", "i4:i4m", "bf16:i4m", "i4m:bf16", "fp8:i4m", "i4m:i8", "i8m"] {
+            let refused = value.parse::<GqaKvFormat>().map_or(true, |format|
+                GqaRowServingLayout::resolve_with_bms(format).is_err() && GqaPlaneServingLayout::resolve_with_bms(format).is_err());
+            assert!(refused, "{value}");
+        }
+        for value in ["i8:i4m", "i4:i4m", "i4m:i4m", "i4m:fp8", "bf16:i4m"] {
+            let refused = value.parse::<MlaKvFormat>().map_or(true, |format| MlaKvLayout::resolve_with_bms(format).is_err());
+            assert!(refused, "{value}");
+        }
+        // No legacy, MiMo, MiniMax or drafter layout stores means.
+        let i4m = GqaKvFormat::uniform(I4m);
+        assert!(GqaRowKvLayout::resolve(i4m).is_err() && GqaPlaneKvLayout::resolve(i4m).is_err());
+        assert!(GqaPagePlaneKvLayout::resolve(i4m).is_err() && MimoKvLayout::resolve(i4m).is_err());
+        // Single-valued keys refuse `i4m` with the unknown-value error.
+        assert_eq!("i4m".parse::<KvPrecision>(), Err(KvFormatError::Unknown("i4m".into())));
+        assert_eq!(parse_single_kv::<GqaPlaneKvLayout>("i4m"), Err(KvFormatError::Unknown("i4m".into())));
+        assert!("i4m".parse::<WindowedPlaneKvLayout>().is_err() && "i4m".parse::<DsparkRingKvLayout>().is_err());
+        assert_eq!(canonical_kv_value("swa-kv-cache", "i4m"), None);
+        assert_eq!(canonical_kv_value("draft-kv-cache", "i4m"), None);
+        assert_eq!(canonical_kv_value("gqa-kv-cache", "i8:i4m").as_deref(), Some("i8:i4m"));
+        assert_eq!(canonical_kv_value("mla-kv-cache", "i4m:bf16").as_deref(), Some("i4m"));
+    }
+
+    #[test]
+    fn every_family_resolver_refuses_bms_until_its_rollout() {
+        let refused = |result: Result<(), KvFormatError>| matches!(result, Err(KvFormatError::NeedsBmsRollout { .. }));
+        let gqa = |value: &str| KvFormatSet { gqa: Some(value.parse().unwrap()), ..Default::default() };
+        for value in ["i4m", "i8:i4m"] {
+            let set = gqa(value);
+            assert!(refused(value.parse::<GqaRowServingLayout>().map(|_| ())), "{value}");
+            assert!(refused(value.parse::<GqaPlaneServingLayout>().map(|_| ())), "{value}");
+            assert!(refused(set.mimo_full(MimoKvLayout::I8.into()).map(|_| ())), "{value}");
+            for family in ["qwen4", "qwen4_moe", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
+                assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
+            }
+            assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err() && set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
+        }
+        for value in ["i4m", "i4m:i8"] {
+            let set = KvFormatSet { mla: Some(value.parse().unwrap()), ..Default::default() };
+            assert!(refused(set.mla(MlaKvLayout::Fp8).map(|_| ())), "{value}");
+            assert!(refused(value.parse::<MlaKvLayout>().map(|_| ())), "{value}");
+            assert!(refused(MlaKvLayout::parse_kimi(value).map(|_| ())), "{value}");
+            assert!(refused(MlaKvLayout::parse_hy4(value).map(|_| ())), "{value}");
+        }
+        // A layout that reached a family some other way (a deserialized plan) is refused too.
+        for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            for result in [layout.glm_with("glm5", true), layout.k2_int_with("kimi_k3", true), layout.hy4(),
+                layout.hy4_flash(), layout.kimi("kimi_k3"), layout.glm("glm5")] {
+                assert!(refused(result.map(|_| ())), "{layout:?}");
+            }
+            assert!(matches!(layout.float(), Err(KvFormatError::Unsupported { .. })));
+        }
+        assert!(matches!(MlaKvLayout::I4m.glm_flash(), Err(KvFormatError::NeedsBmsRollout { .. })));
+        assert!(matches!(MlaKvLayout::I4mRopeI8.glm_flash(), Err(KvFormatError::NoRope(..))));
+        let error = KvFormatError::NeedsBmsRollout { cache: "GQA", choice: "i8:i4m".into() }.to_string();
+        assert_eq!(error, "GQA KV cache i8:i4m is a BMS page format (Design B i4m) that no family serves in this build yet");
+    }
+
+    #[test]
+    fn bms_layouts_name_their_programs_records_and_identities() {
+        use MlaKvLayout::{I4m, I4mRopeI8};
+        assert_eq!((I4m.label(), I4mRopeI8.label()), ("i4m", "i4m:i8"));
+        assert_eq!((I4m.identity_name(), I4mRopeI8.identity_name()), ("i4m:bf16", "i4m:i8"));
+        assert_eq!((I4m.version(), I4mRopeI8.version()), (KV_BMS_PAGE_VERSION as u8, KV_BMS_PAGE_VERSION as u8));
+        assert_eq!((I4m.program_tag(), I4mRopeI8.program_tag()), ("i4m", "i4m_i8"));
+        assert_eq!((I4m.program_suffix(), I4mRopeI8.program_suffix()), ("_i4m", "_i4m_i8"));
+        // The RFC's program tags (the K2 `:` -> `_` rule).
+        assert_eq!((I4m.fp8_base_program_suffix(true), I4mRopeI8.fp8_base_program_suffix(true)), ("_kvi4m", "_kvi4m_i8"));
+        assert_eq!((I4m.fp8_base_program_suffix(false), I4mRopeI8.fp8_base_program_suffix(false)), ("_kvi4m", "_kvi4m"));
+        assert_eq!((I4m.kernel_kv_cache(true), I4mRopeI8.kernel_kv_cache(true), I4m.kernel_kv_cache(false)),
+            ("i4m:bf16", "i4m:i8", "i4m"));
+        assert_eq!((GqaRowServingLayout::I4m.program_suffix(), GqaRowServingLayout::I8I4m.program_suffix()),
+            ("_kv_i4m", "_kv_i8_i4m"));
+        assert_eq!((GqaRowServingLayout::I4m.program_tag(), GqaRowServingLayout::I8I4m.program_tag()), ("i4m", "i8_i4m"));
+        // Token records are K1's; pages add the headers.
+        assert_eq!((I4m.record_bytes(), I4m.nope_record_bytes(), I4mRopeI8.record_bytes()), (416, 288, 352));
+        assert_eq!((I4m.page_bytes(64, KV_BMS_HEADER_CODE, 64), I4mRopeI8.page_bytes(64, KV_BMS_HEADER_CODE, 64),
+            I4m.page_bytes(0, KV_BMS_HEADER_CODE, 64)), (27_776, 23_680, 19_584));
+        assert_eq!(GqaRowServingLayout::I4m.record_bytes(8, 128), 1_104);
+        assert_eq!(GqaRowServingLayout::I4m.page_bytes(8, 128, KV_BMS_HEADER_CODE, 64), 75_072);
+        assert_eq!(GqaRowServingLayout::I8I4m.page_bytes(8, 128, KV_BMS_HEADER_CODE, 64), 106_688);
+        assert_eq!(GqaPlaneServingLayout::I8I4m.plane_page_bytes(8, 128, KV_BMS_HEADER_CODE, 64),
+            [64 * 1_072, 64 * 560 + 4 * 560]);
+        for (layout, label) in [(I4m, "i4m"), (I4mRopeI8, "i4m:i8")] {
+            assert_eq!(serde_json::to_string(&layout).unwrap(), format!("\"{label}\""));
+        }
+        assert_eq!(serde_json::to_string(&GqaRowServingLayout::I8I4m).unwrap(), "\"i8:i4m\"");
+        assert_eq!(serde_json::to_string(&KvPrecision::I4m).unwrap(), "\"i4m\"");
+    }
+
+    #[test]
+    fn existing_formats_keep_their_bytes_names_and_resolution() {
+        // Inert unless an i4m value is selected: every other layout's page is rows x record,
+        // and its resolution, names and version are those it had.
+        let rows = 64;
+        for &layout in MlaKvLayout::ALL {
+            assert!(!layout.bms() && layout.bms_page(64, KV_BMS_HEADER_CODE, rows).is_none());
+            for rope in [0, 64] {
+                assert_eq!(layout.page_bytes(rope, KV_BMS_HEADER_CODE, rows), rows * layout.record_bytes_for(512, rope));
+            }
+            assert_eq!(MlaKvLayout::resolve(layout.format()), MlaKvLayout::resolve_with_bms(layout.format()));
+        }
+        for &layout in GqaRowServingLayout::ALL {
+            assert!(!PhysicalKvLayout::bms(layout) && layout.bms_layout().is_none());
+            assert_eq!(layout.page_bytes(8, 128, KV_BMS_HEADER_CODE, rows), rows * layout.record_bytes(8, 128));
+            assert_eq!(GqaRowServingLayout::resolve(layout.format()), Ok(layout));
+        }
+        for &layout in GqaPlaneServingLayout::ALL {
+            assert!(!PhysicalKvLayout::bms(layout) && layout.bms_layout().is_none());
+            let [k, v] = layout.plane_record_bytes(8, 128);
+            assert_eq!(layout.plane_page_bytes(8, 128, KV_BMS_HEADER_CODE, rows), [rows * k, rows * v]);
+            assert_eq!(GqaPlaneServingLayout::resolve(layout.format()), Ok(layout));
+        }
+        // The served sets every program list and planner sweeps are unchanged.
+        assert_eq!(KvPrecision::ALL, [KvPrecision::Bf16, KvPrecision::Fp8, KvPrecision::I8, KvPrecision::I4]);
+        assert!(KvPrecision::ALL.iter().all(|precision| !precision.bms()));
+        assert_eq!(MlaKvLayout::ALL, [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8,
+            MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8]);
+        use GqaRowServingLayout as R;
+        assert_eq!(R::ALL, [R::Bf16, R::Fp8, R::I8, R::I8I4, R::I4]);
+        use GqaPlaneServingLayout as P;
+        assert_eq!(P::ALL, [P::Bf16, P::Fp8, P::I8, P::I8I4, P::I4]);
     }
 }

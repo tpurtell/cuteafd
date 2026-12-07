@@ -71,7 +71,8 @@ fn kv_layout_label(layout: cuteafd_core::GqaRowServingLayout) -> Option<&'static
         cuteafd_core::GqaRowServingLayout::Bf16 => Some("bf16"),
         cuteafd_core::GqaRowServingLayout::Fp8 => Some("fp8"),
         cuteafd_core::GqaRowServingLayout::I8 => Some("i8"),
-        cuteafd_core::GqaRowServingLayout::I4 | cuteafd_core::GqaRowServingLayout::I8I4 => None,
+        cuteafd_core::GqaRowServingLayout::I4 | cuteafd_core::GqaRowServingLayout::I8I4
+        | cuteafd_core::GqaRowServingLayout::I8I4m | cuteafd_core::GqaRowServingLayout::I4m => None,
     }
 }
 
