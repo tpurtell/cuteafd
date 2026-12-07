@@ -525,24 +525,20 @@ family_prefill_mode() {
 # Families that have cleared bitwise spec==decode + ABBA qualification for
 # zero-waste `*d_live_rows` bucketed decode/verify graphs (#300): unset/auto
 # defaults to ON when *_live programs/ABI and thresholds align (glm5_flash #299,
-# minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315).
+# minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315,
+# step5 #319).
 family_supports_decode_graph_buckets() {
   case "$1" in
-    glm5_flash|minimax_m3|deepseek_v4|deepseek_v41|glm5) return 0 ;;
+    glm5_flash|minimax_m3|deepseek_v4|deepseek_v41|glm5|step5) return 0 ;;
     *) return 1 ;;
   esac
 }
-# Families whose serve CLI resolves DECODE_GRAPH_BUCKETS: qualified families
-# plus wired families under qualification (step5: `on` captures buckets, auto
-# stays exact-row until qualified). Explicit values are forwarded. Every other
-# family accepts unset/auto/off (staying on exact-row graphs) and fails closed
-# on `on`.
+# Families whose serve CLI resolves DECODE_GRAPH_BUCKETS: the qualified
+# families (no family is wired but unqualified). Explicit values are
+# forwarded. Every other family accepts unset/auto/off (staying on exact-row
+# graphs) and fails closed on `on`.
 family_wires_decode_graph_buckets() {
-  family_supports_decode_graph_buckets "$1" && return 0
-  case "$1" in
-    step5) return 0 ;;
-    *) return 1 ;;
-  esac
+  family_supports_decode_graph_buckets "$1"
 }
 release_check_decode_graph_buckets() {
   local family="$1" decode_graphs="$2" value="$3"
@@ -551,7 +547,7 @@ release_check_decode_graph_buckets() {
     on)
       [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
       family_wires_decode_graph_buckets "$family" ||
-        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5; wired: step5); use auto or off"
+        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5, step5); use auto or off"
       ;;
     auto|off) ;;
     *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
