@@ -883,6 +883,46 @@ def ernie55_target_manifest_ok(manifest):
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
 
 
+# Mirror of python/tools/aot/live_programs/_hy4.py (_OPS, _RECORD_OPS): the exact HY4 /
+# HY4-Flash programs whose `*_live` twin the hy4 / hy4f live-rows namespaces export.
+HY4_LIVE_OPS = frozenset("""
+    ihc_pre ihc_post ihc_post_pre engram_head_norm engram_gate_add
+    indexer_query_rope indexer_pool_group indexer_score_groups indexer_topk_expand
+    indexer_scored_topk indexer_merge_expand_owned index_post index_topk_decode
+    scored_index_topk_decode dsa_candidate_merge lse_combine2 mla_gate_uv_dsa
+    post_silu_split_dense post_silu_split_shared rms_norm_3072 rms_norm_128 rms_norm_6144
+    route_weights q_a kv_a q_b_dsa q_b_swa linear_gate_dsa linear_gate_swa
+    o_proj_dsa o_proj_swa indexer_wq_b indexer_wk indexer_weights engram_key
+    engram_value latent_down latent_up dense_gate_up dense_down shared_gate_up shared_down
+""".split())
+HY4_LIVE_RECORD_OPS = ("mla_rank_norm_pack_", "mla_dsa_decode_", "mla_dsa_partial_", "mla_swa_decode_",
+                       "mla_q_absorb_", "mla_sink_gate_uv_")
+HY4_PROGRAM_FAMILIES = {'hy4': ('hy4', 'hy42'), 'hy4_flash': ('hy4f', 'hy4f2')}
+
+
+def hy4_live_manifest_ok(manifest, family):
+    """Seal a HY4 / HY4-Flash coordinator with either no `*_live` twins of the family's
+    TP1/TP2 programs or exactly the twins its live-rows namespace exports (#318).
+
+    A CUTEAFD_WIP_LIVE_ROW_FAMILIES=...,hy4,hy4f build adds one twin (params.live_rows)
+    of every exact program named in HY4_LIVE_OPS or with a HY4_LIVE_RECORD_OPS prefix;
+    any other build adds none. A twin without its exact program, a duplicate or a twin
+    of any other program refuses the seal. Do not import CUDA or exporter code here.
+    """
+    groups = HY4_PROGRAM_FAMILIES[family]
+    programs = [p for p in manifest.get('programs', []) if p.get('family') in groups]
+    live = lambda p: bool((p.get('params') or {}).get('live_rows'))
+    twins = set()
+    for p in programs:
+        name, fam = str(p.get('name')), p.get('family')
+        suffix = name[len(fam) + 1:] if name.startswith(f'{fam}_') else None
+        if not live(p) and suffix and (suffix in HY4_LIVE_OPS or suffix.startswith(HY4_LIVE_RECORD_OPS)):
+            twins.add(f'{name}_live')
+    live_names = [p.get('name') for p in programs if live(p)]
+    return (bool(programs) and len(live_names) == len(set(live_names))
+            and set(live_names) in (set(), twins))
+
+
 def lfm3_manifest_ok(manifest):
     """Seal only the fused SM120 LFM3 coordinator program inventory (50 programs)."""
     target = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
@@ -1044,6 +1084,9 @@ def check_programs(family, path, role='coordinator', *,
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
+    if family in HY4_PROGRAM_FAMILIES and not hy4_live_manifest_ok(manifest, family):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} carries {family} *_live '
+                         f'twins other than exactly the hy4/hy4f live-rows namespace set')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
     if family == 'ergo':

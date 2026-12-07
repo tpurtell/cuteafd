@@ -247,32 +247,51 @@ impl<'a> Hy4NativeCore<'a> {
         self.linears.get(stem).map(Hy4NativeLinear::ranges)
     }
 
-    /// Only projections captured in target attention or FFN sections require a live twin.
-    /// The head, expert inputs, local experts and drafter execute at exact rows.
-    pub(crate) fn check_live_target(&self, max_rows: usize) -> Result<()> {
-        use crate::shared::decode_graph::{check_bucket_thresholds, zero_waste_row_bucket, ProjectionThreshold};
-        let mut buckets: Vec<_> = (1..=max_rows).map(|r| zero_waste_row_bucket(r, max_rows)).collect();
-        buckets.dedup();
-        for (stem, linear) in &self.linears {
-            if ![".self_attn.q_a_proj", ".self_attn.kv_a_proj_with_mqa", ".self_attn.q_b_proj",
-                ".self_attn.linear_gate", ".self_attn.o_proj", ".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj",
-                ".mlp.shared_experts.gate_proj", ".mlp.shared_experts.up_proj", ".mlp.shared_experts.down_proj"].iter().any(|suffix| stem.ends_with(*suffix)) {
-                continue;
-            }
+    /// Projections captured in bucketed target attention or FFN sections. The head,
+    /// expert inputs, local experts and drafter execute at exact rows outside them.
+    fn live_target_linears(&self) -> impl Iterator<Item = (&String, &Hy4NativeLinear<'a>)> {
+        const TARGET: [&str; 11] = [".self_attn.q_a_proj", ".self_attn.kv_a_proj_with_mqa", ".self_attn.q_b_proj",
+            ".self_attn.linear_gate", ".self_attn.o_proj", ".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj",
+            ".mlp.shared_experts.gate_proj", ".mlp.shared_experts.up_proj", ".mlp.shared_experts.down_proj"];
+        self.linears.iter().filter(|(stem, _)| TARGET.iter().any(|suffix| stem.ends_with(suffix)))
+    }
+
+    /// The `*_live` programs a bucketed target section launching these projections at
+    /// `buckets` needs and lacks. A trellis twin keeps its exact route class (fused K8
+    /// or the non-fused chain, `DenseTrellis::live_covers`); FP8 needs its shape's twin.
+    pub(crate) fn missing_live_target(&self, buckets: &[usize]) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (stem, linear) in self.live_target_linears() {
             match linear {
                 Hy4NativeLinear::Trellis { projection, .. } => {
                     let route = if linear.side() == TrellisSide::Input { TrellisRoute::Core } else { TrellisRoute::Local };
-                    let program = &projection.program;
-                    for &bucket in &buckets {
-                        ensure!(program.live_covers(route, bucket), "{stem} at {bucket} rows: missing {:?}", program.missing_live(route, bucket));
-                    }
-                    for skinny_rows in program.decode_route_thresholds(route, max_rows)? {
-                        check_bucket_thresholds(&buckets, &[ProjectionThreshold { name: "HY4 trellis", skinny_rows }])
-                            .with_context(|| stem.clone())?;
+                    for &bucket in buckets {
+                        missing.extend(projection.program.missing_live(route, bucket).into_iter()
+                            .map(|name| format!("{name} ({stem} at {bucket} rows)")));
                     }
                 }
                 Hy4NativeLinear::Fp8 { projection, .. } => {
-                    ensure!(projection.has_live(), "{stem}: missing {:?}", projection.missing_live());
+                    if !projection.has_live() {
+                        missing.extend(projection.missing_live().into_iter().map(|name| format!("{name} ({stem})")));
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    /// Every trellis route edge below `max_rows` sits on a rung of `buckets`, so a bucket
+    /// row count takes the same arithmetic route as the exact live rows.
+    pub(crate) fn check_live_thresholds(&self, buckets: &[usize], max_rows: usize) -> Result<()> {
+        use crate::shared::decode_graph::{check_bucket_thresholds, ProjectionThreshold};
+        for (stem, linear) in self.live_target_linears() {
+            if let Hy4NativeLinear::Trellis { projection, .. } = linear {
+                let route = if linear.side() == TrellisSide::Input { TrellisRoute::Core } else { TrellisRoute::Local };
+                for skinny_rows in projection.program.decode_route_thresholds(route, max_rows)? {
+                    check_bucket_thresholds(buckets, &[ProjectionThreshold { name: "HY4 trellis", skinny_rows }])
+                        .with_context(|| stem.clone())?;
                 }
             }
         }

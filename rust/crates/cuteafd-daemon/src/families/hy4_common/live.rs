@@ -1,8 +1,65 @@
 //! HY4 rank-local decode programs. Each live program is bound to the same
 //! physical device, KV record, scalar ABI and admitted scratch as its exact sibling.
+//!
+//! Zero-waste live buckets are a qualification option (`--decode-graph-buckets on`).
+//! Unset, `auto` and `off` keep dev's exact-row graphs: no `*_live` module is loaded,
+//! the capture header stays null and every [`LivePrograms::launch`] is the exact
+//! program's own launch.
+use crate::shared::decode_graph::{
+    resolve_decode_graph_buckets, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements,
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use std::{cell::Cell, collections::HashMap, ffi::c_void};
+
+/// Whether HY4 and HY4-Flash have cleared bitwise spec == decode, on == off and the ABBA
+/// no-regression gate for zero-waste live buckets. Until then unset/`auto` keep exact rows.
+pub(crate) const LIVE_QUALIFIED: bool = false;
+
+/// HY4 MLA/DSA decode programs are exported for at most 64 rows.
+pub(crate) const LIVE_MAX_ROWS: usize = 64;
+
+/// The distinct zero-waste buckets a `decode_rows` workspace captures.
+pub(crate) fn live_ladder(decode_rows: usize) -> Vec<usize> {
+    let mut buckets: Vec<_> = (1..=decode_rows)
+        .map(|rows| crate::shared::decode_graph::zero_waste_row_bucket(rows, decode_rows))
+        .collect();
+    buckets.dedup();
+    buckets
+}
+
+/// The `*_live` twins of `exact` programs absent from the loaded manifest.
+pub(crate) fn missing_twins(programs: &Programs<'_>, exact: &[&Program<'_>]) -> Vec<String> {
+    exact.iter().map(|p| cuteafd_ffi::live_program_name(&p.spec().name))
+        .filter(|name| !matches!(programs.spec_optional(name), Ok(Some(_))))
+        .collect()
+}
+
+/// The live ladder a HY4 engine captures, or `None` for dev's exact-row graphs.
+/// Shared resolver order: `off` and graphs that will not capture (`--decode-graphs
+/// false`, or a zero reserve on every rank) keep exact rows; unqualified `auto` keeps
+/// them without probing; `on` fails closed on decode rows past the MLA decode export,
+/// any `missing` live program, or a projection route threshold the ladder straddles.
+pub(crate) fn resolve_live_buckets(
+    family: &str, mode: DecodeGraphBuckets, graphs: DecodeGraphState, decode_rows: usize,
+    missing: impl FnOnce(&[usize]) -> Vec<String>,
+    thresholds: impl FnOnce(&[usize]) -> Result<()>,
+) -> Result<Option<Vec<usize>>> {
+    let buckets = live_ladder(decode_rows);
+    let active = resolve_decode_graph_buckets(family, mode, graphs, &buckets,
+        || {
+            if mode == DecodeGraphBuckets::Auto && !LIVE_QUALIFIED {
+                return LiveDecodeRequirements::ineligible("HY4 live buckets await physical qualification");
+            }
+            if decode_rows == 0 || decode_rows > LIVE_MAX_ROWS {
+                return LiveDecodeRequirements::ineligible(format!(
+                    "HY4 MLA decode exports support 1..={LIVE_MAX_ROWS} rows, not {decode_rows}"));
+            }
+            LiveDecodeRequirements::checked(Vec::new(), missing(&buckets))
+        },
+        thresholds)?;
+    Ok(active.then_some(buckets))
+}
 
 #[derive(Default)]
 pub(crate) struct LivePrograms<'a> {
@@ -115,6 +172,95 @@ pub(crate) fn pad_dsa_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_buckets_resolve_auto_exact_and_fail_on_closed() {
+        use DecodeGraphBuckets::{Auto, Off, On};
+        use DecodeGraphState::{Captured, NoReserve, Off as Eager};
+        let none = |_: &[usize]| Vec::new();
+        let aligned = |_: &[usize]| Ok(());
+        let ladder = vec![1, 4, 8, 16, 32, 48, 64];
+        assert!(!LIVE_QUALIFIED);
+        assert_eq!(live_ladder(64), ladder);
+        assert_eq!(live_ladder(40), vec![1, 4, 8, 16, 32, 40]);
+        // Unqualified auto and off keep exact rows without probing the live programs.
+        let probe = |_: &[usize]| -> Vec<String> { panic!("auto/off must not probe live programs") };
+        let edges = |_: &[usize]| -> Result<()> { panic!("auto/off must not check route edges") };
+        for mode in [Auto, Off] {
+            for graphs in [Captured, NoReserve, Eager] {
+                assert_eq!(resolve_live_buckets("hy4", mode, graphs, 64, probe, edges).unwrap(), None);
+            }
+        }
+        assert_eq!(resolve_live_buckets("hy4", On, Captured, 64, none, aligned).unwrap(), Some(ladder.clone()));
+        let seen = std::cell::RefCell::new(Vec::new());
+        resolve_live_buckets("hy4", On, Captured, 64, |b| { seen.borrow_mut().extend_from_slice(b); Vec::new() },
+            aligned).unwrap();
+        assert_eq!(*seen.borrow(), ladder);
+        // On fails closed: eager decode, an all-zero reserve, a missing twin, a straddled
+        // route edge, decode rows past the MLA decode export.
+        let missing = |_: &[usize]| vec!["hy4_ihc_pre_live".to_owned()];
+        let straddled = |_: &[usize]| -> Result<()> { anyhow::bail!("skinny threshold 24 straddled") };
+        for (graphs, rows, missing, edges, needle) in [
+            (Eager, 64, None, false, "--decode-graphs true"),
+            (NoReserve, 64, None, false, "GPU_GRAPH_RESERVE"),
+            (Captured, 64, Some(missing), false, "hy4_ihc_pre_live"),
+            (Captured, 64, None, true, "24"),
+            (Captured, 96, None, false, "1..=64 rows"),
+        ] {
+            let err = resolve_live_buckets("hy4", On, graphs, rows, |b| missing.map(|m| m(b)).unwrap_or_default(),
+                |b| if edges { straddled(b) } else { aligned(b) }).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
+        }
+    }
+
+    /// Fake-DSO trace: without a capture header (off, auto, prefill, eager decode)
+    /// [`LivePrograms::launch`] dispatches the exact program with the exact operands and
+    /// loads no `*_live` module; only a header-scoped launch dispatches the twin.
+    #[test]
+    fn exact_launch_without_header_and_twin_only_inside_capture() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use serde_json::json;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let entry = |name: &str, pointers: &[&str], geometry| json!({"name": name,
+            "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [{"type": "int32"}], "geometry": geometry, "capacity_rows": 64,
+            "scratch_bytes_at_capacity": {}});
+        let entries = [entry("hy4_ihc_pre", &["x", "out"], json!({"hidden": 6144})),
+            entry("hy4_ihc_pre_live", &["x", "out", "live_rows_ptr"], json!({"hidden": 6144, "live_rows": true}))];
+        fixture.register_programs(&library, &entries)?;
+        let path = fixture.directory().join("PROGRAMS.json");
+        std::fs::write(&path, json!({"programs": entries}).to_string())?;
+        let programs = library.programs()?.with_manifest(&path)?;
+        let ready = 0x5eed_u32;
+        fixture.register_reply(&library, 0, ready, b'e')?;
+        fixture.register_reply(&library, 1, ready, b'l')?;
+        fixture.record_program_loads(&library)?;
+        let exact = programs.program("hy4_ihc_pre", &["x", "out"])?;
+        let mut input = ready;
+        let mut out = 0_u32;
+        let args = [std::ptr::from_mut(&mut input).cast(), std::ptr::from_mut(&mut out).cast()];
+        let before = fixture.events()?;
+        // Off/auto: the default (unloaded) set launches the exact program and loads no twin.
+        let off = LivePrograms::default();
+        // SAFETY: fake DSO; the operands are host words it reads synchronously.
+        unsafe { off.launch(&exact, &args, &[Scalar::I32(3)], std::ptr::null_mut())? };
+        let trace = |before: &str| -> Result<String> { Ok(fixture.events()?[before.len()..].replace(|c| !matches!(c, 'e' | 'l'), "")) };
+        assert_eq!(trace(&before)?, "e");
+        assert_eq!(fixture.loaded_programs(&library, &entries)?.into_iter().collect::<Vec<_>>(), ["hy4_ihc_pre"]);
+        // On: outside a capture the same set still launches exact; inside, the twin.
+        let on = LivePrograms::load(&programs, &[&exact], 64)?;
+        let mut header = 3_u32;
+        let before = fixture.events()?;
+        // SAFETY: as above; the header word outlives the synchronous fake launch.
+        unsafe { on.launch(&exact, &args, &[Scalar::I32(3)], std::ptr::null_mut())? };
+        on.with_header(std::ptr::from_mut(&mut header).cast(), || unsafe {
+            on.launch(&exact, &args, &[Scalar::I32(4)], std::ptr::null_mut())
+        })?;
+        unsafe { on.launch(&exact, &args, &[Scalar::I32(3)], std::ptr::null_mut())? };
+        assert_eq!(trace(&before)?, "ele");
+        Ok(())
+    }
 
     #[test]
     fn capture_header_clears_on_unwind_and_can_be_reused() -> Result<()> {
