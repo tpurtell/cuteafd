@@ -1652,6 +1652,22 @@ fills, charges its open-page staging as `kv bms open pages`, and its prefix iden
 is its own (`i4m:bf16`, `gqa_rows-i4m-v1`), so BMS and K1 snapshots never cross-restore.
 P3-C integer and split full/SWA formats are unlocked for MiMo, Step-5 and Muse (defaults: MiMo legacy signed per-32 `i8` full/SWA and `i8` draft; Step-5 `fp8`/`fp8`; Muse `i8`/`i8` and `fp8` draft). The asymmetric K1/K3 per-64 integer layouts remain distinct from MiMo's shipping signed per-32 `i8` target record. Step-5 and Muse select full-attention GQA (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`) and sliding SWA (`bf16`, `fp8`, `i8`) independently; MiMo DFlash2 defaults to `DRAFT_KV_CACHE=i8` (`fp8` and `bf16` remain selectable) and Muse DFlash2 accepts opt-in `DRAFT_KV_CACHE=i8`. Windowed sliding-window rings (`SWA_KV_CACHE=i4`) and MiMo/Muse windowed drafter rings (`DRAFT_KV_CACHE=i4`) remain strictly refused. Step-5 native MTP still follows its existing cache rather than an independent drafter key. Selecting a K3 integer format requires its exported `--p3c-k3-kv` programs and fails closed if absent without affecting other formats.
 
+Step-5 `GQA_KV_CACHE=i4m` and `i8:i4m` page its CSA layers' K and V planes as BMS pages:
+each BMS plane page holds 64 unchanged K1 `i4` records, then four 400-B `sealkv_i4`
+headers (4 KV heads × 192), so a BMS plane costs 25 B per token more than its K1 `i4`
+plane (`i8:i4m` keeps a plain `i8` K plane). Each CSA rank also charges its open-page staging
+(`kv bms open pages`: 64 rows × 1,536 BF16 channels = 192 KiB per sequence and CSA layer for
+`i4m`, 96 KiB for `i8:i4m`; 69 MiB for 16 sequences over all 23 CSA layers of `i4m`), the
+`kv bms seal list` and the `kv bms launch rows` (one prefill unit), and every prefix mark
+carries the open-page segment of its rank's CSA layers. SWA and native-MTP rings keep
+their own records and refuse BMS values, and `i4mr`/`i8:i4mr` are refused because 192-dim
+heads are not whole 128-point RHT blocks. A BMS launch prefills every request alone (no
+packed prefill). Step-5 serves these values once its build exports
+`step5_csa_attention_kv_i4m` / `step5_csa_attention_kv_i8_i4m` and `step5_bms_seal_kv_i4m` /
+`step5_bms_seal_kv_i8_i4m`; until then a launch naming one fails closed before any
+allocation, naming the programs `PROGRAMS.json` lacks. Ergo stores no 4-bit KV at all
+(full and SWA layers take `bf16`, `fp8`, `i8`), so it refuses every BMS value.
+
 Qwen4 sparse GQA (`fp8` default), dense Qwen full GQA (`i8` default), Inkling Small and Mini global GQA (`i8` default), and MiniMax page-plane attention (`fp8` default) support `GQA_KV_CACHE=bf16|fp8|i8|i8:i4|i4`. Inkling's sliding-window banks independently support `SWA_KV_CACHE=i8|bf16` (`i8` default for both Small and Mini). Programs for these layouts are included when building each family. The selected native reader and writer must match the cache's physical record and route. Qwen4's native MTP follows its target. Dense Qwen external dSpark defaults to `DRAFT_KV_CACHE=i8` (`bf16` and `fp8` remain selectable), and Inkling Small and Mini accept opt-in `DRAFT_KV_CACHE=i8`. Each K or V plane stores unsigned 8-bit codes followed by one FP16 scale and one unsigned zero point per 64 elements per head. Each token’s plane is padded to 16 bytes. For eight 128-dimensional KV heads this uses 1,072 bytes per plane and 2,144 bytes per token per layer. Dense Qwen MTP defaults to `bf16` (accepting `bf16` or `fp8`, refusing `i8`) and MiniMax dSpark uses BF16 (default) or FP8 draft KV. Explicit non-default choices use the settings-only preflight before restart.
 
 Equivalent spellings are one choice: launch argv, logs, report settings and cards

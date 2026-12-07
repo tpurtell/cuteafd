@@ -144,6 +144,18 @@ pub(super) struct Step5Backend<'e, 'a> {
     packed_row_cap: Option<usize>,
     admitted_host: Option<(u64, cuteafd_core::prefix::HostCacheGeometry)>,
     vision: Option<crate::shared::vision::perception::Binding>,
+    /// BMS CSA pages (RFC #402): the seal launch over every rank's BMS planes.
+    bms: Option<&'e dyn crate::shared::bms_seal::BmsPageSealer>,
+}
+
+/// What a target step is to its BMS CSA pages (RFC #402 C4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    /// A prefill call: it seals its pages around each CSA layer's attention.
+    Prefill,
+    /// Decode, verify and teacher-forced rows: every row stages; the shared scheduler seals
+    /// the pages the host commit completes.
+    Append,
 }
 
 impl<'e, 'a> Step5Backend<'e, 'a> {
@@ -176,7 +188,16 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         };
         Ok(Self { state: BackendState::new(fail_verify_once), execution, ranks, embedding, inputs,
             profile: RefCell::new([0.0; 2]), rows, context, sequences, library, mtp: None,
-            prefill: (rows, 1), depth: None, packed_row_cap: None, admitted_host: None, vision: None })
+            prefill: (rows, 1), depth: None, packed_row_cap: None, admitted_host: None, vision: None, bms: None })
+    }
+
+    /// The BMS seal of BMS CSA pages; every rank's cache must hold its BMS storage. BMS pages
+    /// prefill every request alone: a packed member resuming mid-page would run past its page.
+    pub(super) fn with_bms_sealer(mut self, sealer: Option<&'e dyn crate::shared::bms_seal::BmsPageSealer>) -> Result<Self> {
+        let bms = self.ranks.iter().any(|rank| rank.borrow().layout().full_format.bms_layout().is_some());
+        ensure!(bms == sealer.is_some(), "Step-5 BMS seal differs from the CSA page format");
+        self.bms = sealer;
+        Ok(self)
     }
 
     pub(super) fn with_vision(mut self, binding: crate::shared::vision::perception::Binding) -> Self {
@@ -261,7 +282,7 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
                     for pass in 0..2 {
                         reset()?;
                         let (step, _) = self.execute_inner(&[(&mut placement, &tokens)], &pool,
-                            cuteafd_transport::ExpertV2SourceKind::MtpVerify, Some(0))?;
+                            cuteafd_transport::ExpertV2SourceKind::MtpVerify, Call::Append, Some(0))?;
                         drop(step);
                         if pass == 0 { self.execution.observe_graph_startup()?; }
                     }
@@ -328,13 +349,13 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
     /// `logit_rows` projects only the wave's last rows through the head (prefill
     /// needs its last row); None projects every row (decode and verify).
     fn execute(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool,
-        kind: cuteafd_transport::ExpertV2SourceKind, logit_rows: Option<usize>) -> Result<(Evidence<'e, 'a>, DeviceLogits)> {
-        let (step, logits) = self.execute_inner(sequences, pool, kind, logit_rows)?;
+        kind: cuteafd_transport::ExpertV2SourceKind, call: Call, logit_rows: Option<usize>) -> Result<(Evidence<'e, 'a>, DeviceLogits)> {
+        let (step, logits) = self.execute_inner(sequences, pool, kind, call, logit_rows)?;
         Ok((step, logits.context("Step-5 target omitted requested logits")?))
     }
 
     fn execute_inner(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool,
-        kind: cuteafd_transport::ExpertV2SourceKind, logit_rows: Option<usize>)
+        kind: cuteafd_transport::ExpertV2SourceKind, call: Call, logit_rows: Option<usize>)
         -> Result<(Evidence<'e, 'a>, Option<DeviceLogits>)> {
         self.execution.require_live()?;
         let input = self.inputs;
@@ -349,6 +370,9 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         // begin_wave validates the scheduler's actual COW pages before any input writes.
         let stages = self.execution.stages();
         let mut step = Step::begin_wave(self.ranks.clone(), stages.clone(), &descriptors, pool)?;
+        if let Some(sealer) = self.bms {
+            step.with_bms(super::transaction::StepBms { sealer, prefill: call == Call::Prefill })?;
+        }
         let tokens = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
         let entry = self.execution.ownership().execution().spec().entry_gpu as usize;
         step.compose(entry, input, |input, meta| meta.stream.device.run(|| {
@@ -377,10 +401,19 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
         // One sequence's prefill longer than a unit runs as row units with
         // waves in flight; every other step runs whole (at most one unit).
         let (unit, _) = self.prefill;
-        if kind == cuteafd_transport::ExpertV2SourceKind::Prefill && descriptors.len() == 1 && first_row > unit
-            && self.depth.as_ref().is_some_and(|depth| depth.waves > 1) {
+        // BMS prefill calls resuming mid-page run the rest of that page as their first unit.
+        let bms_units = match (self.bms, call, descriptors.as_slice(), self.depth.as_ref()) {
+            (Some(_), Call::Prefill, [only], Some(depth)) => {
+                let units = super::bms::call_units(only.base, first_row, depth.unit_rows, depth.waves)?;
+                (units.len() > 1).then_some(units)
+            }
+            _ => None,
+        };
+        if bms_units.is_some() || (kind == cuteafd_transport::ExpertV2SourceKind::Prefill && descriptors.len() == 1
+            && first_row > unit && self.depth.as_ref().is_some_and(|depth| depth.waves > 1)) {
             let next = *self.depth.as_ref().context("Step-5 prefill depth")?;
-            let units = crate::shared::prefill_pipeline::prefill_units(first_row, next.unit_rows, next.waves, 64)?
+            let units = bms_units.map_or_else(|| crate::shared::prefill_pipeline::prefill_units(first_row, next.unit_rows, next.waves, 64),
+                Ok)?
                 .into_iter().enumerate().map(|(index, rows)| crate::shared::prefill_pipeline::Unit { index,
                     sequence: 0, segments: Vec::new(), rows, layers: 0..92, slot: index % next.waves, barrier: false }).collect::<Vec<_>>();
             self.execution.enqueue_units(&mut step, &input.residual, kind, &units, next.waves)?;
@@ -446,10 +479,10 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
     }
 
     fn immediate(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool,
-        kind: cuteafd_transport::ExpertV2SourceKind, logit_rows: Option<usize>) -> Result<DeviceLogits> {
+        kind: cuteafd_transport::ExpertV2SourceKind, call: Call, logit_rows: Option<usize>) -> Result<DeviceLogits> {
         self.state.submit(|| {
             let submitted = ImmediateWave::record(sequences);
-            let (step, logits) = self.state.post_execution(self.execute(sequences, pool, kind, logit_rows)?)?;
+            let (step, logits) = self.state.post_execution(self.execute(sequences, pool, kind, call, logit_rows)?)?;
             let mut accepted = sequences.iter_mut().map(|(placement, tokens)| (&mut **placement, tokens.len()))
                 .collect::<Vec<_>>();
             step.publish_wave(&mut accepted)?;
@@ -555,7 +588,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         ensure!(logit_rows <= 1, "Step-5 multirow prefill logits require the bounded consumer");
         // The head projects only the rows serving needs, never the whole chunk.
         let logits = self.immediate(&mut [(placement, tokens)], pool,
-            cuteafd_transport::ExpertV2SourceKind::Prefill, Some(logit_rows.max(1)))?;
+            cuteafd_transport::ExpertV2SourceKind::Prefill, Call::Prefill, Some(logit_rows.max(1)))?;
         if logit_rows == 0 { return Ok(None); }
         Ok(Some(logits))
     }
@@ -570,7 +603,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         ensure!(logit_rows <= tokens.len(), "Step-5 scoring logits extent");
         self.state.submit(|| {
             let (mut step, _) = self.state.post_execution(self.execute_inner(&[(&mut *placement, tokens)], pool,
-                cuteafd_transport::ExpertV2SourceKind::Prefill, Some(0))?)?;
+                cuteafd_transport::ExpertV2SourceKind::Prefill, Call::Prefill, Some(0))?)?;
             let rank = self.execution.ownership().execution().spec().head_gpu as usize;
             let head = self.execution.head()?;
             let scoring = crate::shared::probe::ScoringRows { consumer: probe, position };
@@ -590,7 +623,8 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         })
     }
     fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
-        Some(self.packing_limits())
+        // BMS pages prefill every request alone ([`Self::with_bms_sealer`]).
+        self.bms.is_none().then(|| self.packing_limits())
     }
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Placement, NoDraft>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome)
@@ -602,7 +636,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         self.state.submit(|| {
             let mut target = sequences.iter_mut().map(|s| (&mut *s.placement, s.tokens)).collect::<Vec<_>>();
             let (step, _) = self.state.post_execution(self.execute_inner(&target, pool,
-                cuteafd_transport::ExpertV2SourceKind::Prefill, Some(0))?)?;
+                cuteafd_transport::ExpertV2SourceKind::Prefill, Call::Prefill, Some(0))?)?;
             let mut accepted = target.iter_mut().map(|(placement, tokens)| (&mut **placement, tokens.len()))
                 .collect::<Vec<_>>();
             step.publish_wave(&mut accepted)?;
@@ -633,14 +667,14 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool,
         pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        self.state.verify(|| self.execute(sequences, pool, verify_kind(speculative), None)).map(Some)
+        self.state.verify(|| self.execute(sequences, pool, verify_kind(speculative), Call::Append, None)).map(Some)
     }
     /// Teacher-forced rows reach the Sparks as prefill-shaped scoring rows.
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         self.state.retire();
         self.execution.without_graphs(|| self.immediate(sequences, pool,
-            cuteafd_transport::ExpertV2SourceKind::Prefill, None).map(Some))
+            cuteafd_transport::ExpertV2SourceKind::Prefill, Call::Append, None).map(Some))
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
@@ -669,6 +703,9 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         timing.steps += sequences.iter().map(|s| s.depth).sum::<usize>();
         output
     }
+    /// The shared scheduler seals the pages a host commit completes and clamps verify windows to
+    /// the anchor's page through this (RFC #402 C4, C5); `None` leaves every other format as is.
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> { self.bms }
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, NoDraft, ()>],
         speculative: bool) -> Result<()> {
         let pending = self.state.take_pending();
@@ -723,7 +760,7 @@ mod tests {
         let scoring = source.split("fn prefill_scoring(").nth(1).unwrap()
             .split("fn packed_limits(").next().unwrap();
         assert!(source.contains("fn streamed_prefill_scoring(&self) -> bool { true }"));
-        assert!(scoring.contains("ExpertV2SourceKind::Prefill, Some(0)"));
+        assert!(scoring.contains("ExpertV2SourceKind::Prefill, Call::Prefill, Some(0)"));
         assert!(scoring.contains("head_spans(logit_rows, self.rows.min(64))"));
         assert!(scoring.contains("self.inputs.residual.buffer"));
         assert!(scoring.find("step.compose(").unwrap() < scoring.find("scoring.record(").unwrap());

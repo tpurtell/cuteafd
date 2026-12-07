@@ -23,15 +23,25 @@ impl Step5KvFormats {
     pub fn resolve(defaults: Self, full: Option<cuteafd_core::GqaKvFormat>,
         sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, cuteafd_core::KvFormatError> {
         use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
-        let full = full.map(GqaPlaneServingLayout::resolve).transpose()?.unwrap_or(defaults.full);
+        // CSA pages also take the BMS page formats (RFC #402); a launch needs their programs.
+        let full = full.map(GqaPlaneServingLayout::resolve_with_bms).transpose()?.unwrap_or(defaults.full);
         let sliding = sliding.map(|p| GqaPlaneServingLayout::resolve(GqaKvFormat::uniform(p)))
             .transpose()?.unwrap_or(defaults.sliding);
         if matches!(sliding, GqaPlaneServingLayout::I4 | GqaPlaneServingLayout::I8I4) {
             return Err(cuteafd_core::KvFormatError::Unsupported { cache: "Step-5 SWA (windowed)",
                 choice: sliding.label().into(), supported: "fp8, bf16, i8" });
         }
+        // The RHT-128 values rotate whole 128-point blocks; Step-5's 192-dim heads have none.
+        if full.bms_layout().is_some_and(|bms| bms.rotated()) && HEAD_DIM % RHT_BLOCK != 0 {
+            return Err(cuteafd_core::KvFormatError::Unsupported {
+                cache: "Step-5 CSA (RHT-128 needs head dims divisible by 128; Step-5 heads are 192)",
+                choice: full.label().into(), supported: "bf16, fp8, i8, i8:i4, i4, i8:i4m, i4m" });
+        }
         Ok(Self { full, sliding })
     }
+
+    /// The BMS page format of the CSA pages, if any.
+    pub fn bms(self) -> Option<cuteafd_core::GqaBmsKvLayout> { self.full.bms_layout() }
 
     /// Candidate programs needed by the selected cache owners. CSA runs on a
     /// whole owner; target SWA can split its heads and MTP uses whole heads.
@@ -50,12 +60,18 @@ impl Step5KvFormats {
             "csa_attention_kv_i8" => csa && self.full == GqaPlaneServingLayout::I8,
             "csa_attention_kv_i8_i4" => csa && self.full == GqaPlaneServingLayout::I8I4,
             "csa_attention_kv_i4" => csa && self.full == GqaPlaneServingLayout::I4,
+            "csa_attention_kv_i8_i4m" | "bms_seal_kv_i8_i4m" => csa && self.full == GqaPlaneServingLayout::I8I4m,
+            "csa_attention_kv_i4m" | "bms_seal_kv_i4m" => csa && self.full == GqaPlaneServingLayout::I4m,
             _ => false,
         }
     }
 }
 
 pub const PAGE_ROWS: u64 = 64;
+/// Head dim of every Step-5 attention layer's K and V planes.
+pub const HEAD_DIM: usize = 192;
+/// Block of the 128-point RHT the rotated BMS values (`i4mr`, `i8:i4mr`) apply.
+const RHT_BLOCK: usize = 128;
 pub const REGION_ROWS: u64 = 8;
 pub const PROXY_DIM: u64 = 256;
 pub const SUMMARY_PAGE_BYTES: u64 = PAGE_ROWS / REGION_ROWS * PROXY_DIM;
@@ -92,9 +108,13 @@ pub struct SlidingState {
 pub struct RegionState {
     pub layer: usize,
     pub query_heads: usize,
-    /// K and V bytes per physical page on this layer's owner, independently sized.
+    /// K and V bytes per physical page on this layer's owner, independently sized: 64 token
+    /// records, then a BMS plane's four block-mean headers (RFC #402 C3).
     pub key_page_bytes: u64,
     pub value_page_bytes: u64,
+    /// K and V token record bytes; a page's records start at its first byte.
+    pub key_record_bytes: u64,
+    pub value_record_bytes: u64,
     /// BF16 [8,256], including deterministic unused slots, on each owner.
     pub pending_key: ByteSpan,
     pub pending_z: ByteSpan,
@@ -112,6 +132,41 @@ impl RegionState {
 
     pub fn persistent_page_bytes(&self) -> u64 {
         self.key_page_bytes + self.value_page_bytes + self.summary_page_bytes()
+    }
+
+    /// Bytes of a partial page's first `rows` K or V rows plus its header region, which a
+    /// tail copy carries (an open BMS page's headers are zero; RFC #402 C4); `rows` records
+    /// for every other format.
+    pub fn plane_tail_bytes(page_bytes: u64, record_bytes: u64, rows: u64) -> u64 {
+        rows * record_bytes + (page_bytes - PAGE_ROWS * record_bytes)
+    }
+
+    /// [`Self::plane_tail_bytes`] of both planes.
+    pub fn kv_tail_bytes(&self, rows: u64) -> u64 {
+        Self::plane_tail_bytes(self.key_page_bytes, self.key_record_bytes, rows)
+            + Self::plane_tail_bytes(self.value_page_bytes, self.value_record_bytes, rows)
+    }
+}
+
+/// One rank's BMS open-page storage (RFC #402 C4, C8): its staging over every CSA layer it
+/// owns, the seal list and the launch rows its prefill seals read, each a named owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step5BmsRank {
+    pub staging: cuteafd_core::BmsStaging,
+    pub seal_list: cuteafd_core::BmsSealList,
+    pub launch_rows: cuteafd_core::BmsLaunchRows,
+}
+
+impl Step5BmsRank {
+    /// The admission owners, in allocation order.
+    pub fn owners(self) -> Result<[cuteafd_core::memory_policy::ReserveComponent; 3], cuteafd_core::BmsError> {
+        Ok([self.staging.owner()?, self.seal_list.owner()?, self.launch_rows.owner()?])
+    }
+
+    pub fn bytes(self) -> Result<u64, cuteafd_core::BmsError> {
+        let overflow = cuteafd_core::BmsError::Overflow { slots: self.staging.slots, layers: self.staging.layers,
+            channels: self.staging.channels };
+        self.owners()?.iter().try_fold(0u64, |sum, owner| sum.checked_add(owner.bytes)).ok_or(overflow)
     }
 }
 
@@ -132,6 +187,9 @@ pub struct RankState {
     pub bytes: u64,
     pub mark_bytes: u64,
     mark_components: Vec<(ByteSpan, ByteSpan)>,
+    /// BMS CSA pages: the open-page segment of this rank's marks (RFC #402 C6, N1), at this
+    /// offset in each mark: every owned CSA layer's staged rows of the open page.
+    pub open_page: Option<(u64, cuteafd_core::BmsMarkSegment)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +360,7 @@ impl Step5CacheLayout {
                 next_length: ByteSpan { offset: 0, bytes: 0 },
                 mtp_lengths: Vec::new(), mtp_hidden: None,
                 mtp_stage_hidden: Vec::new(), bytes: 0, mark_bytes: 0, mark_components: Vec::new(),
+                open_page: None,
             };
             state.length = state.reserve(8)?;
             state.next_length = state.reserve(8)?;
@@ -315,8 +374,8 @@ impl Step5CacheLayout {
                 let record = kv_format.plane_record_bytes(groups, cfg.dim)[0] as u64;
                 if cfg.full[layer] {
                     let [key_row, value_row] = full_format.plane_record_bytes(groups, cfg.dim);
-                    let key_page_bytes = mul(&[PAGE_ROWS, key_row as u64])?;
-                    let value_page_bytes = mul(&[PAGE_ROWS, value_row as u64])?;
+                    let [key_page_bytes, value_page_bytes] = full_format.plane_page_bytes(groups, cfg.dim, PAGE_ROWS as usize)
+                        .map(|bytes| bytes as u64);
                     let pending_key = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
                     let pending_z = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
                     let next_key = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
@@ -325,6 +384,7 @@ impl Step5CacheLayout {
                         Some(state.reserve(mul(&[capacity, PROXY_DIM])?)?)
                     } else { None };
                     let region = RegionState { layer, query_heads: heads, key_page_bytes, value_page_bytes,
+                        key_record_bytes: key_row as u64, value_record_bytes: value_row as u64,
                         pending_key, pending_z, next_key, next_z, summaries };
                     page_bytes = page_bytes.checked_add(region.persistent_page_bytes())
                         .ok_or(CacheGeometryError::Overflow("Step-5 page layers"))?;
@@ -365,6 +425,19 @@ impl Step5CacheLayout {
                 for component in state.mtp_hidden.into_iter().chain(state.mtp_stage_hidden.clone()) {
                     state.reserve_mark(component, mul(&[component.bytes / history.rows, history.window])?)?;
                 }
+            }
+            if let Some(bms) = full_format.bms_layout().filter(|_| !state.regions.is_empty()) {
+                let groups = state.regions[0].query_heads / 16;
+                if state.regions.iter().any(|region| region.query_heads != state.regions[0].query_heads) {
+                    return Err(invalid("BMS staging needs one CSA head count per rank"));
+                }
+                let segment = cuteafd_core::BmsMarkSegment { layers: state.regions.len(),
+                    channels: bms.channels(groups, cfg.dim, cfg.dim) };
+                let overflow = CacheGeometryError::Overflow("Step-5 BMS mark segment");
+                let (offset, end) = segment.extend(usize::try_from(state.mark_bytes).map_err(|_| overflow.clone())?)
+                    .ok_or(overflow.clone())?;
+                state.mark_bytes = (end as u64).checked_add(255).map(|end| end & !255).ok_or(overflow)?;
+                state.open_page = Some((offset as u64, segment));
             }
             costs.push(RankCacheGeometry {
                 persistent_unit_bytes: page_bytes,
@@ -536,13 +609,25 @@ impl Step5CacheLayout {
 
     /// Partial CSA pages copy every retained K/V row, including the causal
     /// current region; summary state includes completed regions only.
+    /// A BMS page's header region rides along ([`RegionState::kv_tail_bytes`]).
     pub fn csa_tail_bytes(&self, rank: usize, rows: u64) -> Result<u64, CacheGeometryError> {
         if rows > PAGE_ROWS { return Err(invalid("CSA tail longer than a page")); }
-        let geometry = self.geometry.ranks.get(rank).ok_or_else(|| invalid("CSA tail rank"))?;
-        let state = &self.ranks[rank];
-        let summary = state.regions.iter().filter(|r| r.summaries.is_some()).count() as u64;
-        let kv = geometry.persistent_unit_bytes - summary * SUMMARY_PAGE_BYTES;
-        Ok(mul(&[kv / PAGE_ROWS, rows])? + summary * summary_prefix_bytes(rows))
+        let state = self.ranks.get(rank).ok_or_else(|| invalid("CSA tail rank"))?;
+        Ok(state.regions.iter().map(|region| region.kv_tail_bytes(rows)
+            + if region.summaries.is_some() { summary_prefix_bytes(rows) } else { 0 }).sum())
+    }
+
+    /// One rank's BMS open-page storage for `sequences` request slots, `decode_rows` verify
+    /// rows a step and launches of at most `launch_rows` rows; `None` when the CSA pages are
+    /// not BMS or the rank owns no CSA layer.
+    pub fn bms_rank(&self, rank: usize, sequences: usize, decode_rows: usize, launch_rows: usize)
+        -> Result<Option<Step5BmsRank>, cuteafd_core::BmsError> {
+        let Some((_, segment)) = self.ranks.get(rank).and_then(|state| state.open_page) else { return Ok(None) };
+        Ok(Some(Step5BmsRank {
+            staging: cuteafd_core::BmsStaging::new(sequences, segment.layers, segment.channels, decode_rows)?,
+            seal_list: cuteafd_core::BmsSealList::new(sequences, launch_rows)?,
+            launch_rows: cuteafd_core::BmsLaunchRows { rows: launch_rows, channels: segment.channels },
+        }))
     }
 
     /// Retention follows the shared slot policy. Its active-lane floor can

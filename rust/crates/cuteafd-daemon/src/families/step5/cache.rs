@@ -2,7 +2,8 @@
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::serving_capacity::step5::{summary_prefix_bytes, ByteSpan, Step5CacheLayout, PAGE_ROWS, PROXY_DIM, REGION_ROWS, SUMMARY_PAGE_BYTES};
+use cuteafd_loader::serving_capacity::step5::{summary_prefix_bytes, ByteSpan, RegionState, Step5BmsRank, Step5CacheLayout,
+    PAGE_ROWS, PROXY_DIM, REGION_ROWS, SUMMARY_PAGE_BYTES};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 
 pub(super) use cuteafd_loader::plan::families::step5::admission::Reservation;
@@ -34,6 +35,32 @@ pub(super) struct CacheRank<'a> {
     pub(super) poisoned: Cell<bool>,
     pub(super) busy: Vec<Cell<bool>>,
     reservation: Reservation,
+    /// BMS CSA pages: this rank's open-page storage (RFC #402 C4).
+    bms: Option<BmsStorage<'a>>,
+}
+
+/// One rank's BMS open-page storage, each allocation its admitted named owner
+/// ([`Step5BmsRank::owners`]): the open-page staging `[sequence][CSA layer][64][C]`, the seal
+/// list and the launch rows.
+pub(super) struct BmsStorage<'a> {
+    pub plan: Step5BmsRank,
+    pub staging: Allocation<'a>,
+    pub seal_list: Allocation<'a>,
+    pub launch_rows: Allocation<'a>,
+}
+
+impl BmsStorage<'_> {
+    /// The staging of `sequence`'s open page in the rank's CSA layer `at`.
+    pub fn staging_layer(&self, sequence: usize, at: usize) -> Result<CuteafdDeviceBuffer> {
+        let offset = self.plan.staging.offset(sequence, at).context("Step-5 BMS staging slot or layer")?;
+        view(self.staging.buffer, ByteSpan { offset: offset as u64, bytes: self.plan.staging.layer_bytes()? as u64 })
+    }
+
+    /// Every CSA layer's staging of `sequence`: the open-page segment a mark carries.
+    pub fn staging_slot(&self, sequence: usize) -> Result<CuteafdDeviceBuffer> {
+        let offset = self.plan.staging.offset(sequence, 0).context("Step-5 BMS staging slot")?;
+        view(self.staging.buffer, ByteSpan { offset: offset as u64, bytes: self.plan.staging.slot_bytes()? as u64 })
+    }
 }
 
 fn view(buffer: CuteafdDeviceBuffer, span: ByteSpan) -> Result<CuteafdDeviceBuffer> {
@@ -96,7 +123,7 @@ impl<'a> CacheRank<'a> {
         let owner = Self { stream, lane_streams: RefCell::new(Vec::new()), produced: RefCell::new(Vec::new()), landed,
             active, marks, pages, page_count, layout, rank, sequences, slots,
             marks_at, pending_bank: vec![Cell::new(false); usize::try_from(sequences)?], predictor_evidence,
-            poisoned: Cell::new(false), busy: vec![Cell::new(false); usize::try_from(sequences)?], reservation };
+            poisoned: Cell::new(false), busy: vec![Cell::new(false); usize::try_from(sequences)?], reservation, bms: None };
         let mut guard = owner.stream.cancellation_guard("Step-5 cache initialization");
         device.run(|| {
             // SAFETY: the active allocation is live through completion on the owned stream.
@@ -108,6 +135,35 @@ impl<'a> CacheRank<'a> {
         drop(guard);
         Ok(owner)
     }
+
+    /// Allocate the BMS open-page storage of [`Step5CacheLayout::bms_rank`] (`None`: not BMS
+    /// on this rank). The staging starts zeroed, so a mark's open-page segment is deterministic.
+    pub fn with_bms(mut self, plan: Option<Step5BmsRank>) -> Result<Self> {
+        ensure!(plan.is_some() == self.layout.ranks[self.rank].open_page.is_some(),
+            "Step-5 BMS storage differs from the CSA page format");
+        let Some(plan) = plan else { return Ok(self) };
+        ensure!(plan.staging.slots as u64 == self.sequences
+            && plan.staging.layers == self.layout.ranks[self.rank].regions.len(),
+            "Step-5 BMS staging differs from the admitted sequences or CSA layers");
+        let [staging, list, rows] = plan.owners()?;
+        let device = self.stream.device;
+        let storage = BmsStorage { plan,
+            staging: Allocation::new(device, usize::try_from(staging.bytes)?, Tag::kv("step5/kv-bms-open-pages"))?,
+            seal_list: Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv("step5/kv-bms-seal-list"))?,
+            launch_rows: Allocation::new(device, usize::try_from(rows.bytes)?, Tag::kv("step5/kv-bms-launch-rows"))? };
+        let mut guard = self.stream.cancellation_guard("Step-5 BMS staging initialization");
+        device.run(|| {
+            // SAFETY: the staging allocation is live through completion on the owned stream.
+            unsafe { device.library.cuda_zero_bytes_async(storage.staging.buffer, storage.staging.buffer.bytes, self.stream.raw) }
+        })?;
+        self.stream.drain()?;
+        guard.complete = true;
+        drop(guard);
+        self.bms = Some(storage);
+        Ok(self)
+    }
+
+    pub(super) fn bms(&self) -> Option<&BmsStorage<'a>> { self.bms.as_ref() }
 
     pub fn register_lane(&self, stream: &Rc<Stream<'a>>) -> Result<()> {
         ensure!(stream.device.id == self.stream.device.id
@@ -271,11 +327,27 @@ impl<'a> CacheRank<'a> {
         Ok(())
     }
 
-    /// Page ranges and the number of bytes of each range visible at `rows`.
+    /// Page ranges and the number of bytes of each range visible at `rows`: per CSA plane its
+    /// first `rows` records, plus a BMS plane's header region when the rows end inside the page
+    /// (a tail copy carries the open page's zero headers; RFC #402 C4); then the summaries.
     pub(super) fn page_parts(&self, page: u32, rows: u64) -> Result<Vec<(CuteafdDeviceBuffer, usize)>> {
         ensure!(rows <= PAGE_ROWS, "Step-5 CSA page row extent");
-        let mut result = self.page_views(page)?.into_iter().map(|plane|
-            (plane, plane.bytes / PAGE_ROWS as usize * rows as usize)).collect::<Vec<_>>();
+        let mut result = Vec::new();
+        let records = self.layout.ranks[self.rank].regions.iter()
+            .flat_map(|region| [region.key_record_bytes, region.value_record_bytes]);
+        for (plane, record) in self.page_views(page)?.into_iter().zip(records) {
+            let page_bytes = plane.bytes as u64;
+            if rows == PAGE_ROWS {
+                result.push((plane, plane.bytes));
+                continue;
+            }
+            result.push((plane, usize::try_from(rows * record)?));
+            let header = RegionState::plane_tail_bytes(page_bytes, record, 0);
+            if header > 0 {
+                let part = view(plane, ByteSpan { offset: page_bytes - header, bytes: header })?;
+                result.push((part, part.bytes));
+            }
+        }
         for region in &self.layout.ranks[self.rank].regions {
             if let Some(plane) = self.summary_plane(region.layer)? {
                 let part = view(plane, ByteSpan { offset: u64::from(page) * SUMMARY_PAGE_BYTES, bytes: SUMMARY_PAGE_BYTES })?;
@@ -437,11 +509,36 @@ impl<'a> CacheRank<'a> {
                 let target = view(marks, copy.mark)?;
                 self.copy(target, source)?;
             }
+            // BMS: the open page's staged rows, zero past `frontier % 64` in every layer, so one
+            // prefix always yields the same mark bytes (RFC #402 C6, N1).
+            if let Some((segment, staged, marked)) = self.open_page_segment(sequence, slot)? {
+                self.copy(marked, staged)?;
+                for stale in segment.stale(usize::try_from(frontier)?) {
+                    let part = view(marked, ByteSpan { offset: stale.start as u64, bytes: stale.len() as u64 })?;
+                    self.stream.device.run(|| {
+                        // SAFETY: a checked view of this owned, still unpublished mark slot.
+                        unsafe { self.stream.device.library.cuda_zero_bytes_async(part, part.bytes, self.stream.raw) }
+                    })?;
+                }
+            }
             Ok(())
         })?;
         guard.complete = true;
         self.marks_at[usize::try_from(slot)?] = Some(frontier);
         Ok(())
+    }
+
+    /// A BMS mark's open-page segment and the request's staging slot it mirrors:
+    /// `(segment, staging, mark segment)`; `None` without BMS pages on this rank.
+    fn open_page_segment(&self, sequence: u64, slot: u64)
+        -> Result<Option<(cuteafd_core::BmsMarkSegment, CuteafdDeviceBuffer, CuteafdDeviceBuffer)>> {
+        let (Some((offset, segment)), Some(bms)) = (self.layout.ranks[self.rank].open_page, self.bms.as_ref())
+            else { return Ok(None) };
+        let bytes = segment.checked_bytes().context("Step-5 BMS mark segment bytes")? as u64;
+        let staged = bms.staging_slot(usize::try_from(sequence)?)?;
+        ensure!(staged.bytes as u64 == bytes, "Step-5 BMS staging slot differs from the mark segment");
+        let marked = view(self.mark_view(u32::try_from(slot)?)?, ByteSpan { offset, bytes })?;
+        Ok(Some((segment, staged, marked)))
     }
 
     pub fn restore(&mut self, sequence: u64, slot: u64, frontier: u64) -> Result<()> {
@@ -451,7 +548,7 @@ impl<'a> CacheRank<'a> {
         let copies = self.snapshot_copies(sequence, slot, frontier, &stages)?;
         ensure!(self.marks_at[usize::try_from(slot)?] == Some(frontier),
             "Step-5 mark is absent or belongs to a different frontier");
-        self.restore_copies(copies)?;
+        self.restore_copies(sequence, slot, copies)?;
         for (stage, end) in stages.into_iter().enumerate() {
             self.record_predictor_frontier(sequence, stage, end)?;
         }
@@ -490,7 +587,7 @@ impl<'a> CacheRank<'a> {
         self.drain()?;
         let stages = self.predictor_frontiers(sequence, Some(slot))?;
         let copies = self.snapshot_copies(sequence, slot, frontier, &stages)?;
-        self.restore_copies(copies)?;
+        self.restore_copies(sequence, slot, copies)?;
         for (stage, end) in stages.into_iter().enumerate() {
             self.record_predictor_frontier(sequence, stage, end)?;
         }
@@ -503,8 +600,10 @@ impl<'a> CacheRank<'a> {
         Ok(())
     }
 
-    fn restore_copies(&self, copies: Vec<cuteafd_loader::serving_capacity::step5::SnapshotCopy>) -> Result<()> {
+    fn restore_copies(&self, sequence: u64, slot: u64,
+        copies: Vec<cuteafd_loader::serving_capacity::step5::SnapshotCopy>) -> Result<()> {
         let marks = self.marks.as_ref().context("Step-5 prefix retention is disabled")?.buffer;
+        let open_page = self.open_page_segment(sequence, slot)?;
         let mut guard = self.stream.cancellation_guard("Step-5 cache restore");
         // Every lane's next work on the restored state waits for these copies.
         self.ordered(|| {
@@ -513,6 +612,7 @@ impl<'a> CacheRank<'a> {
                 let target = view(self.active.buffer, copy.active)?;
                 self.copy(target, source)?;
             }
+            if let Some((_, staged, marked)) = open_page { self.copy(staged, marked)?; }
             Ok(())
         })?;
         guard.complete = true;
@@ -551,7 +651,12 @@ pub(super) mod tests {
 
     pub(in crate::families::step5) fn layout_with_format(context: u64, ranks: usize, mtp: usize, step: u64,
         kv_format: cuteafd_core::GqaPlaneKvLayout) -> Step5CacheLayout {
-        let config = cuteafd_loader::plan::families::step5::Config {
+        Step5CacheLayout::new(&config(), ranks, context, mtp, step, step, kv_format).unwrap()
+    }
+
+    /// The Step-5 geometry: 92 layers, every fourth a CSA layer, three MTP stages.
+    pub(in crate::families::step5) fn config() -> cuteafd_loader::plan::families::step5::Config {
+        cuteafd_loader::plan::families::step5::Config {
             norm_eps: 1e-5, hidden: 4096, vocab: 128896, layers: 92, mtp: 3,
             dense: 13824, experts: 352, intermediate: 1536, shared: 1536, topk: 8,
             heads: 64, groups: 4, dim: 192, window: 512, max_context: 1 << 20,
@@ -559,8 +664,7 @@ pub(super) mod tests {
             moe: Vec::new(), theta: Vec::new(), rotary: Vec::new(),
             rope_scaling: None, scale_full: false, scale_sliding: false,
             activation: Vec::new(), shared_activation: Vec::new(),
-        };
-        Step5CacheLayout::new(&config, ranks, context, mtp, step, step, kv_format).unwrap()
+        }
     }
 
     #[test]
