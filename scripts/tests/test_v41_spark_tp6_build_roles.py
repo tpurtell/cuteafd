@@ -55,7 +55,7 @@ def _write_export(directory: Path, role: str) -> Path:
             "topk": topk,
         },
         "variants": variants,
-        "decode_capacities": [1, 16, 64, 128] if wide else [1, 16, 64],
+        "decode_capacities": [1, 16, 64, 128, 256] if wide else [1, 16, 64],
         "artifact_sha256": artifact_sha256,
     }
     path = directory / "v41_experts.json"

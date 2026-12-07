@@ -81,12 +81,12 @@ def validate_native_wide_decode(path: Path, payload: dict) -> None:
         return
     expected = _capacity_module.spark_target_capacities(role)
     capacities = {v.get("capacity_rows") for v in payload.get("variants", []) if isinstance(v, dict) and type(v.get("capacity_rows")) is int}
-    decode = [*_capacity_module.DECODE_CAPACITIES, _capacity_module.SPARK_DECODE_ROWS]
+    decode = [*_capacity_module.DECODE_CAPACITIES, _capacity_module.SPARK_DECODE_ROWS, _capacity_module.SPARK_MAX_DECODE_ROWS]
     if not set(expected) <= capacities or payload.get("decode_capacities") != decode:
         fail(f"{path}: missing V4.1 {role} wide decode contract {decode}; have {sorted(capacities)}")
-    stem = f"v41_{role}_m{_capacity_module.SPARK_DECODE_ROWS}"
+    stems = [f"v41_{role}_m{rows}" for rows in (_capacity_module.SPARK_DECODE_ROWS, _capacity_module.SPARK_MAX_DECODE_ROWS)]
     hashes = payload.get("artifact_sha256") or {}
-    for name in (f"{stem}.o", f"{stem}.h"):
+    for name in (f"{stem}.{suffix}" for stem in stems for suffix in ("o", "h")):
         artifact = path.parent / name
         if not artifact.is_file() or sha256_file(artifact) != hashes.get(name):
             fail(f"{path}: {name} missing or not attested by artifact_sha256")

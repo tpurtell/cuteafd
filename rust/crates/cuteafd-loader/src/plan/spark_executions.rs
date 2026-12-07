@@ -95,9 +95,9 @@ impl SparkBackend {
     pub fn exports_for_world(self, world: usize, nvfp4: bool, decode_rows: u32) -> anyhow::Result<Vec<u32>> {
         if self != Self::V41 { return Ok(self.exports()); }
         if !nvfp4 && matches!(world, 4 | 6 | 8) {
-            anyhow::ensure!(decode_rows <= cuteafd_core::V41_SPARK_DECODE_ROWS as u32,
-                "V4.1 native MXFP4 Spark TP{world} DECODE_ROWS={decode_rows} exceeds the invariant decode recipe ({}); use a smaller decode extent",
-                cuteafd_core::V41_SPARK_DECODE_ROWS);
+            anyhow::ensure!(decode_rows <= cuteafd_core::V41_SPARK_MAX_DECODE_ROWS as u32,
+                "V4.1 native MXFP4 Spark TP{world} DECODE_ROWS={decode_rows} exceeds the invariant decode recipe ({})",
+                cuteafd_core::V41_SPARK_MAX_DECODE_ROWS);
             return Ok(self.exports());
         }
         Ok(cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec())

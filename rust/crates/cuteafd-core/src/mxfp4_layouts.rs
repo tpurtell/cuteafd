@@ -54,8 +54,15 @@ fn validate(data: &Layouts) -> Result<(), &'static str> {
             || row.capacities.iter().enumerate().any(|(i, capacity)| row.capacities[..i].contains(capacity)) {
             return Err("native MXFP4 capacities must pair uniquely with slices");
         }
+        let wide = matches!((row.hidden, row.width, row.sm), (5120, 576 | 384 | 288, 121));
+        let decode_bound = if wide { crate::V41_SPARK_MAX_DECODE_ROWS as u32 } else { DECODE_RECIPE_ROWS };
+        if wide && (!row.capacities.contains(&DECODE_RECIPE_ROWS)
+            || !row.capacities.contains(&decode_bound)
+            || row.prefill.iter().any(|&capacity| capacity <= decode_bound)) {
+            return Err("V4.1 wide Spark decode recipe must explicitly cover m128 and m256 without STREAM");
+        }
         let decode: Vec<_> = row.capacities.iter().zip(&row.slices)
-            .filter_map(|(&capacity, &slice)| (capacity <= DECODE_RECIPE_ROWS).then_some(slice)).collect();
+            .filter_map(|(&capacity, &slice)| (capacity <= decode_bound).then_some(slice)).collect();
         if (!row.capacities.is_empty() && decode.is_empty()) || !decode.windows(2).all(|pair| pair[0] == pair[1]) {
             return Err("native MXFP4 decode capacities must share one slice recipe");
         }
@@ -71,7 +78,7 @@ fn validate(data: &Layouts) -> Result<(), &'static str> {
             if ![1, 2, 4, 8].contains(&split) {
                 return Err("invalid native MXFP4 FC1 K split");
             }
-            if capacity <= DECODE_RECIPE_ROWS {
+            if capacity <= decode_bound {
                 if decode_split.replace(split).is_some_and(|previous| previous != split) {
                     return Err("native MXFP4 decode capacities must share one FC1 K split");
                 }
@@ -110,11 +117,12 @@ pub fn native_export_capacities(family: &str, role: &str) -> crate::spark_execut
         decode.sort_unstable();
     }
     if family == "v41" && matches!(role, "spark" | "spark_tp6" | "spark_tp8") {
-        decode.push(crate::V41_SPARK_DECODE_ROWS as u32);
+        decode.extend([crate::V41_SPARK_DECODE_ROWS as u32, crate::V41_SPARK_MAX_DECODE_ROWS as u32]);
     }
     let mut capacities = decode.clone();
     capacities.extend(&layouts().prefill_capacities);
     capacities.sort_unstable();
+    capacities.dedup();
     crate::spark_executions::ExpertExportCapacities { capacities, decode }
 }
 
@@ -274,9 +282,9 @@ mod tests {
             end
         };
         for (hidden, experts, topk, width, role, coded, tiles) in [
-            (5120, 384, 6, 576, 1, true, [128, 128, 128, 192, 192, 192]),
+            (5120, 384, 6, 576, 1, true, [128, 128, 128, 128, 192, 192]),
             (4096, 256, 6, 352, 65888, false, [32, 32, 32, 128, 128, 128]),
-            (5120, 384, 6, 288, 8, true, [128, 128, 128, 192, 192, 192]),
+            (5120, 384, 6, 288, 8, true, [128, 128, 128, 128, 192, 192]),
             (5120, 384, 6, 512, 66048, true, [128; 6]),
             (5120, 384, 6, 448, 65984, true, [128; 6]),
             (5120, 384, 6, 352, 65888, true, [128; 6]),
@@ -387,10 +395,10 @@ mod tests {
     }
 
     #[test]
-    fn v41_spark_wide_decode_ladders_cover_128_rows_on_one_recipe() {
+    fn v41_spark_wide_decode_ladders_cover_256_rows_on_one_recipe() {
         for (role, width, split) in [("spark", 576, 1), ("spark_tp6", 384, 2), ("spark_tp8", 288, 1)] {
             let exports = native_export_capacities("v41", role);
-            assert_eq!(exports.decode.last(), Some(&(crate::V41_SPARK_DECODE_ROWS as u32)));
+            assert_eq!(exports.decode.last(), Some(&(crate::V41_SPARK_MAX_DECODE_ROWS as u32)));
             let recipe = |capacity| (native_slice_width(5120, width, 121, capacity, 192),
                 native_fc1_k_splits(5120, width, 121, capacity));
             for &capacity in &exports.decode {
@@ -413,7 +421,7 @@ mod tests {
                 5 => data.native_slices[0].fc1_k_splits.as_mut().unwrap()[0] = 3,
                 6 => data.native_slices[0].fc1_k_splits.as_mut().unwrap()[1] = 1,
                 _ => {
-                    data.native_slices[0].capacities.push(256);
+                    data.native_slices[0].capacities.push(1024);
                     data.native_slices[0].slices.push(192);
                     data.native_slices[0].fc1_k_splits.as_mut().unwrap().push(2);
                 }
@@ -422,7 +430,7 @@ mod tests {
         }
         assert_eq!(native_slice_width(5120, 288, 120, 1, 192), 192);
         assert_eq!(native_slice_width(5120, 288, 121, 1, 192), 128);
-        assert_eq!(native_slice_width(5120, 288, 121, 256, 192), 192);
+        assert_eq!(native_slice_width(5120, 288, 121, 256, 192), 128);
         assert!(!native_prefill(5120, 288, 121, 256, 384, 6));
     }
 

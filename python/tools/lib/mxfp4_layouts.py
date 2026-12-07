@@ -60,7 +60,12 @@ def validate(data: dict) -> None:
         recipes = dict(zip(row["capacities"], row["slices"], strict=True))
         if len(recipes) != len(row["capacities"]):
             raise ValueError("native MXFP4 capacities must pair uniquely with slices")
-        if recipes and len({width for capacity, width in recipes.items() if capacity <= DECODE_RECIPE_ROWS}) != 1:
+        wide = key in ((5120, 576, 121), (5120, 384, 121), (5120, 288, 121))
+        decode_bound = _v41_capacity_contract().SPARK_MAX_DECODE_ROWS if wide else DECODE_RECIPE_ROWS
+        if wide and (not {DECODE_RECIPE_ROWS, decode_bound}.issubset(recipes)
+                     or any(capacity <= decode_bound for capacity in prefill)):
+            raise ValueError("V4.1 wide Spark decode recipe must explicitly cover m128 and m256 without STREAM")
+        if recipes and len({width for capacity, width in recipes.items() if capacity <= decode_bound}) != 1:
             raise ValueError("native MXFP4 decode capacities must share one slice recipe")
         if any(width not in (32, 64, 128, 192) for width in recipes.values()):
             raise ValueError("invalid native MXFP4 slice width")
@@ -68,9 +73,9 @@ def validate(data: dict) -> None:
         split_recipes = dict(zip(row["capacities"], splits, strict=True))
         if any(split not in (1, 2, 4, 8) for split in splits):
             raise ValueError("invalid native MXFP4 FC1 K split")
-        if split_recipes and len({split for capacity, split in split_recipes.items() if capacity <= DECODE_RECIPE_ROWS}) != 1:
+        if split_recipes and len({split for capacity, split in split_recipes.items() if capacity <= decode_bound}) != 1:
             raise ValueError("native MXFP4 decode capacities must share one FC1 K split")
-        if any(split != 1 for capacity, split in split_recipes.items() if capacity > DECODE_RECIPE_ROWS):
+        if any(split != 1 for capacity, split in split_recipes.items() if capacity > decode_bound):
             raise ValueError("native MXFP4 prefill FC1 K splitting is unqualified")
 
     for row in data["ownership"]:
@@ -217,9 +222,9 @@ def native_export_capacities(family: str, role: str) -> tuple[tuple[int, ...], t
     decode = (DECODE_CAPACITIES if family == "v41" and role not in ("coordinator", "dspark_tp2")
               else tuple(layouts()["decode_capacities"]))
     draft = (40,) if family == "v41" and role in ("coordinator", "dspark_tp2") else ()
-    spark_cover = (module.SPARK_DECODE_ROWS,) if family == "v41" and role in module.SPARK_WIDE_ROLES else ()
+    spark_cover = (module.SPARK_DECODE_ROWS, module.SPARK_MAX_DECODE_ROWS) if family == "v41" and role in module.SPARK_WIDE_ROLES else ()
     decode = tuple(sorted((*decode, *draft, *spark_cover)))
-    return (*decode, *layouts()["prefill_capacities"]), decode
+    return tuple(sorted(set(decode) | set(layouts()["prefill_capacities"]))), decode
 
 
 def native_fc1_k_splits(hidden: int, width: int, sm: int, capacity: int) -> int:

@@ -2652,9 +2652,9 @@ mod tests {
             let loaded = WorkerSelection::new(identity.clone(), &[13])?.with_model(model)?;
             let variants = |grouped| [1, grouped, 4096].into_iter().map(|capacity|
                 InstalledExpertVariant::from_queries(capacity, |_| Ok(16))).collect::<Result<Vec<_>>>();
-            // TP3 groups decode at V41_VERIFY_ROWS; wide native roles at m128.
+            // TP3 groups decode at V41_VERIFY_ROWS; wide native roles at m256.
             let grouped = *exports.decode.last().unwrap() as usize;
-            assert_eq!(grouped, if tp == 3 { V41_VERIFY_ROWS } else { cuteafd_core::V41_SPARK_DECODE_ROWS });
+            assert_eq!(grouped, if tp == 3 { V41_VERIFY_ROWS } else { cuteafd_core::V41_SPARK_MAX_DECODE_ROWS });
             let selector = ExpertGroupingSelector::Native { exports };
             let reports = (0..usize::from(tp)).map(|rank| InstalledExpertGrouping::new(
                 loaded.clone(), rank, 2752, selector.clone(), variants(grouped)?))
@@ -2664,7 +2664,7 @@ mod tests {
             let restored: InstalledExpertGrouping = serde_json::from_value(encoded.clone())?;
             restored.validate_for(&identity, 0, V41_VERIFY_ROWS, 13..14)?;
             assert_eq!(restored, reports[0]);
-            for bad in [16, 64, 80, 128].into_iter().filter(|&bad| bad != grouped) {
+            for bad in [16, 64, 80, 128, 256].into_iter().filter(|&bad| bad != grouped) {
                 assert!(InstalledExpertGrouping::new(loaded.clone(), 0, 2752,
                     selector.clone(), variants(bad)?).is_err(), "TP{tp} accepted m{bad}");
             }

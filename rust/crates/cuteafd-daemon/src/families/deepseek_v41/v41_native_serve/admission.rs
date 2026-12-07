@@ -100,7 +100,7 @@ mod spark_tests {
                         let served = spark_model(&catalog, live, waves, lanes, decode, false, world);
                         let planned = cuteafd_loader::plan::layout::planned_spark_executions_for_world(
                             "deepseek_v41", backend, None, &options, world, false);
-                        if matches!(world, 4 | 6 | 8) && decode > cuteafd_core::V41_SPARK_DECODE_ROWS as u32 {
+                        if matches!(world, 4 | 6 | 8) && decode > cuteafd_core::V41_SPARK_MAX_DECODE_ROWS as u32 {
                             assert!(served.is_err() && planned.is_err());
                         } else {
                             let served = served?.executions;

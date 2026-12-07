@@ -8,9 +8,12 @@ pub const V41_VERIFY_ROWS: usize = 64;
 pub const V41_DECODE_CAPACITIES: [usize; 3] = [1, 16, V41_VERIFY_ROWS];
 /// Spark TP4/TP6/TP8 native MXFP4 routed-expert decode cover. The m128
 /// variant uses the same slice width and FC1 split recipe as m1/m64,
-/// avoiding a prefill reduction order for decode rows 65..128.
+/// avoiding a prefill reduction order for decode rows 65..128. The existing
+/// m256 cover also uses this recipe, preserving the advertised 256 decode rows.
 /// Python and CMake read this literal; coordinator/drafter covers are separate.
 pub const V41_SPARK_DECODE_ROWS: usize = 128;
+/// Largest invariant native MXFP4 Spark decode cover for TP4/TP6/TP8.
+pub const V41_SPARK_MAX_DECODE_ROWS: usize = 256;
 /// Legacy drafter cover for 16 request sequences flattened at width five.
 /// This is not a target verifier capacity, even when a lane has fewer requests.
 pub const V41_DRAFT_LEGACY_ROWS: usize = 80;

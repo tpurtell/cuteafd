@@ -51,7 +51,7 @@ def test_native_manifest_decode_contract_matches_shared_planner_recipe():
             )
             assert actual == list(decode)
             expected = (80 if family != "v41" or role in ("coordinator", "dspark_tp2")
-                        else 128 if role in ("spark", "spark_tp6", "spark_tp8") else 64)
+                        else 256 if role in ("spark", "spark_tp6", "spark_tp8") else 64)
             assert decode[-1] == expected
     # V4.1 hidden 5120 inherits m80's tile/split recipe at m64 (not measured/tuned).
     # Follow-up: screen E384/top6 on kakapo/maxq.
@@ -90,6 +90,9 @@ def test_decode_recipe_bound_is_the_wide_spark_decode_cover():
     spec.loader.exec_module(module)
     assert module.DECODE_RECIPE_ROWS == rows == 128
     for width, role, split in [(576, "spark", 1), (384, "spark_tp6", 2), (288, "spark_tp8", 1)]:
-        assert module.native_export_capacities("v41", role)[1] == (1, 16, 64, rows)
+        assert module.native_export_capacities("v41", role)[1] == (1, 16, 64, rows, 256)
         assert module.native_slice_width(5120, width, 121, rows, 192) == module.native_slice_width(5120, width, 121, 1, 192) == 128
         assert module.native_fc1_k_splits(5120, width, 121, rows) == module.native_fc1_k_splits(5120, width, 121, 1) == split
+        assert module.native_slice_width(5120, width, 121, 256, 192) == 128
+        assert module.native_fc1_k_splits(5120, width, 121, 256) == split
+        assert not module.native_prefill(5120, width, 121, 256, 384, 6)
