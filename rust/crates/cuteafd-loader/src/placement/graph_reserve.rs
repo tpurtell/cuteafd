@@ -82,11 +82,22 @@ pub const V41_BUCKET_MAX_ROWS: u32 = 160;
 /// pinned by the daemon's agreement test): `off` keeps exact rows; `auto` and
 /// `on` bucket when decode graphs are on and the row cap's ladder aligns
 /// (V4.1 is qualified and its `*_live` entry points are native, so no twin
-/// is ever missing). `on` with graphs off or a straddled cap never starts.
+/// is ever missing). `on` with graphs off or a straddled cap fails closed
+/// here, as it does at engine startup, instead of planning a launch that
+/// never starts.
 pub fn v41_buckets(mode: crate::serving_capacity::decode_graph_buckets::BucketsMode, decode_graphs: bool,
-    decode_rows: u32) -> bool {
+    decode_rows: u32) -> Result<bool, String> {
     use crate::serving_capacity::decode_graph_buckets::BucketsMode;
-    mode != BucketsMode::Off && decode_graphs && decode_rows <= V41_BUCKET_MAX_ROWS
+    let aligned = decode_rows <= V41_BUCKET_MAX_ROWS;
+    match mode {
+        BucketsMode::Off => Ok(false),
+        BucketsMode::Auto => Ok(decode_graphs && aligned),
+        BucketsMode::On if !decode_graphs =>
+            Err("deepseek_v41: DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on".into()),
+        BucketsMode::On if !aligned => Err(format!("deepseek_v41: DECODE_GRAPH_BUCKETS=on: a V4.1 route threshold \
+            straddles the bucket ladder above {V41_BUCKET_MAX_ROWS} decode rows (got {decode_rows}); use auto or off")),
+        BucketsMode::On => Ok(true),
+    }
 }
 
 /// Resolve V4.1's reserve through the shared `current_working_set` rule for
@@ -776,8 +787,12 @@ mod tests {
         for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
             for decode_graphs in [false, true] {
                 for rows in [1u32, 64, 128, 160, 161, 256] {
-                    let buckets = v41_buckets(mode, decode_graphs, rows);
-                    assert_eq!(buckets, mode != BucketsMode::Off && decode_graphs && rows <= V41_BUCKET_MAX_ROWS);
+                    let fits = decode_graphs && rows <= V41_BUCKET_MAX_ROWS;
+                    let Ok(buckets) = v41_buckets(mode, decode_graphs, rows) else {
+                        assert!(mode == BucketsMode::On && !fits, "{mode:?} graphs={decode_graphs} rows={rows}");
+                        continue;
+                    };
+                    assert_eq!(buckets, mode != BucketsMode::Off && fits);
                     for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
                         let policy = v41_current(ranks, rank, 2, rows, decode_graphs, buckets).unwrap();
                         let expected = if decode_graphs {

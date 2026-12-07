@@ -297,37 +297,54 @@ pub(crate) fn spanning_layout(ranks: usize) -> bool { ranks > 1 }
 
 /// Attach every bank to its device's graph reserve. Call after
 /// [`configure_buckets`]: each device charges the working set of the bucket
-/// mode this engine thread resolved, never less than the run needs. Admission
-/// charged the mode `requested` plans to (`v41_buckets`, pinned to the
-/// resolver by `planned_bucket_mode_agrees_with_the_engine_resolver`); a
-/// startup that resolves otherwise is logged with both reserves.
+/// mode this engine thread resolved ([`attach_reserve`]), and startup fails
+/// before any bank attaches when that exceeds what admission budgeted.
 pub(crate) fn attach(library: &cuteafd_ffi::NativeLibrary, ranks: usize, lanes: u8, decode_graphs: bool,
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     mut visit: impl FnMut(&mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>) -> Result<()> {
     use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
-    use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
     tracing::warn!("V4.1 graph cache uses byte estimates: SM120 node rates are not calibrated");
     set_layout(ranks);
-    let rows = max_decode_rows();
-    let active = buckets_active();
-    let planned = v41_buckets(requested.into(), decode_graphs, rows);
-    if planned != active {
-        for rank in 0..ranks {
-            let reserve = |buckets| v41_current(ranks, rank, lanes, rows, decode_graphs, buckets)
-                .map(|policy| policy.bytes).map_err(anyhow::Error::msg);
-            tracing::warn!(?requested, planned, active, rank, admitted_bytes = reserve(planned)?,
-                charged_bytes = reserve(active)?,
-                "V4.1 decode graph buckets resolved unlike admission planned; the device charges the resolved mode's reserve");
-        }
-    }
+    let (rows, active) = (max_decode_rows(), buckets_active());
+    let policies = (0..ranks)
+        .map(|rank| attach_reserve(ranks, rank, lanes, rows, decode_graphs, requested, active))
+        .collect::<Result<Vec<_>>>()?;
     visit(&mut |device, name, spans, bank| {
-        let policy = v41_current(ranks, device as usize, lanes, rows, decode_graphs, active)
-            .map_err(anyhow::Error::msg)?;
+        let policy = usize::try_from(device).ok().and_then(|rank| policies.get(rank)).cloned()
+            .ok_or_else(|| anyhow::anyhow!("deepseek_v41: graph bank on device {device} outside {ranks} coordinator ranks"))?;
         bank.attach(library, device, policy.bytes, Site { name: site_name(name), cycle: Cycle::Other,
             preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes,
             spans_devices: spanning::spans(name, spans) })?;
         crate::shared::decode_graph::device::set_reserve_policy(device, policy)
     })
+}
+
+/// The reserve one coordinator rank charges for the bucket mode startup
+/// resolved (`active`). Admission budgeted the mode `requested` plans to
+/// (`v41_buckets`, pinned to the resolver by
+/// `planned_bucket_mode_agrees_with_the_engine_resolver`). If startup resolved
+/// a mode whose working set is larger (`auto` falling back to exact rows on a
+/// library missing a `*_live` entry point), the device was never budgeted for
+/// it: fail closed naming both reserves. A smaller resolved set is charged as
+/// is and logged.
+fn attach_reserve(ranks: usize, rank: usize, lanes: u8, rows: u32, decode_graphs: bool,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets, active: bool)
+    -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
+    use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
+    let planned = v41_buckets(requested.into(), decode_graphs, rows).map_err(anyhow::Error::msg)?;
+    let policy = v41_current(ranks, rank, lanes, rows, decode_graphs, active).map_err(anyhow::Error::msg)?;
+    if planned != active {
+        let admitted = v41_current(ranks, rank, lanes, rows, decode_graphs, planned).map_err(anyhow::Error::msg)?;
+        let mode = |buckets| if buckets { "bucketed" } else { "exact-row" };
+        ensure!(policy.bytes <= admitted.bytes,
+            "deepseek_v41 GPU {rank}: decode graph buckets ({requested:?}) resolved {} graphs needing a {} byte \
+             reserve, but admission budgeted the {} reserve of {} bytes; set DECODE_GRAPH_BUCKETS=off to admit \
+             exact-row graphs, or load a library exporting every V4.1 *_live entry point",
+            mode(active), policy.bytes, mode(planned), admitted.bytes);
+        tracing::warn!(?requested, planned, active, rank, admitted_bytes = admitted.bytes, charged_bytes = policy.bytes,
+            "V4.1 decode graph buckets resolved unlike admission planned; charging the smaller resolved reserve");
+    }
+    Ok(policy)
 }
 
 pub(crate) fn cycle(cycle: crate::shared::decode_graph::device::Cycle,
@@ -625,6 +642,38 @@ mod tests {
         assert!(large_shape_captured(96, 128, Some(2048)));
         assert!(!large_shape_captured(129, 128, Some(2048)));
         assert!(large_shape_captured(1982, default_decode, None));
+    }
+
+    /// Startup charges the resolved mode's reserve and refuses one larger
+    /// than admission budgeted (auto falling back to exact rows), naming both.
+    #[test]
+    fn attach_reserve_refuses_a_resolved_mode_admission_did_not_budget() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use cuteafd_loader::placement::graph_reserve::v41_current;
+        for (ranks, lanes, rows) in [(1usize, 1u8, 128u32), (2, 2, 64)] {
+            for rank in 0..ranks {
+                let reserve = |buckets| v41_current(ranks, rank, lanes, rows, true, buckets).unwrap();
+                for (requested, active) in [(DecodeGraphBuckets::Auto, true), (DecodeGraphBuckets::On, true),
+                    (DecodeGraphBuckets::Off, false)] {
+                    assert_eq!(attach_reserve(ranks, rank, lanes, rows, true, requested, active).unwrap(), reserve(active));
+                }
+                // Auto fell back to exact rows: admission budgeted only the bucketed set.
+                let error = attach_reserve(ranks, rank, lanes, rows, true, DecodeGraphBuckets::Auto, false)
+                    .unwrap_err().to_string();
+                for needle in [reserve(false).bytes.to_string(), reserve(true).bytes.to_string(),
+                    "DECODE_GRAPH_BUCKETS=off".into()] {
+                    assert!(error.contains(&needle), "{needle} missing: {error}");
+                }
+                // A smaller resolved set than admitted is charged as resolved.
+                assert_eq!(attach_reserve(ranks, rank, lanes, rows, true, DecodeGraphBuckets::Off, true).unwrap(),
+                    reserve(true));
+                // Graphs off charges nothing whatever was requested short of `on`.
+                for requested in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto] {
+                    assert_eq!(attach_reserve(ranks, rank, lanes, rows, false, requested, false).unwrap().bytes, 0);
+                }
+                assert!(attach_reserve(ranks, rank, lanes, rows, false, DecodeGraphBuckets::On, false).is_err());
+            }
+        }
     }
 
     #[test]

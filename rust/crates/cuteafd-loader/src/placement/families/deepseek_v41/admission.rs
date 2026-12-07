@@ -137,7 +137,8 @@ pub struct Opaque {
 pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool,
     buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode) -> Result<Opaque, Refusal> {
     use crate::placement::graph_reserve::{v41_buckets, v41_current};
-    let resolved = v41_current(ranks, rank, lanes, decode_rows, decode_graphs, v41_buckets(buckets, decode_graphs, decode_rows))
+    let buckets = v41_buckets(buckets, decode_graphs, decode_rows).map_err(Refusal::InvalidFact)?;
+    let resolved = v41_current(ranks, rank, lanes, decode_rows, decode_graphs, buckets)
         .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
     Ok(Opaque {
         location: Location::coordinator(rank as u8),
@@ -1841,10 +1842,19 @@ mod explicit_budget_tests {
                 let owner = |mode| super::graph_allowance(ranks, rank, lanes, rows, true, mode).unwrap().bytes;
                 assert_eq!(owner(BucketsMode::Off), charge(false));
                 assert_eq!(owner(BucketsMode::Auto), charge(rows <= 160));
-                assert_eq!(owner(BucketsMode::On), owner(BucketsMode::Auto));
-                for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+                if rows <= 160 {
+                    assert_eq!(owner(BucketsMode::On), owner(BucketsMode::Auto));
+                } else {
+                    // `on` refuses a straddled ladder, as engine startup does.
+                    let error = super::graph_allowance(ranks, rank, lanes, rows, true, BucketsMode::On).unwrap_err();
+                    assert!(format!("{error:?}").contains("DECODE_GRAPH_BUCKETS=on"), "{error:?}");
+                }
+                for mode in [BucketsMode::Off, BucketsMode::Auto] {
                     assert_eq!(super::graph_allowance(ranks, rank, lanes, rows, false, mode).unwrap().bytes, 0);
                 }
+                // `on` needs decode graphs: planning refuses it instead of budgeting zero.
+                let error = super::graph_allowance(ranks, rank, lanes, rows, false, BucketsMode::On).unwrap_err();
+                assert!(format!("{error:?}").contains("requires DECODE_GRAPHS=on"), "{error:?}");
             }
         }
         assert!(super::graph_allowance(1, 0, 1, 128, true, BucketsMode::Auto).unwrap().bytes

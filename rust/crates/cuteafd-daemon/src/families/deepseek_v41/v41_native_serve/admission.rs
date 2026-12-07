@@ -1622,7 +1622,7 @@ mod admission_tests {
     fn graph_reserve_bytes(ranks: usize, rank: usize, lanes: u8, decode_rows: u32,
         mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<usize> {
         use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
-        Ok(v41_current(ranks, rank, lanes, decode_rows, true, v41_buckets(mode.into(), true, decode_rows))
+        Ok(v41_current(ranks, rank, lanes, decode_rows, true, v41_buckets(mode.into(), true, decode_rows).map_err(anyhow::Error::msg)?)
             .map_err(anyhow::Error::msg)?.bytes as usize)
     }
 
