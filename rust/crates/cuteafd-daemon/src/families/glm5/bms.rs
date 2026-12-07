@@ -16,7 +16,7 @@
 use crate::shared::bms_kernels::require_exported;
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS, MLA_ROPE_DIMS};
+use cuteafd_core::{BmsEngineNotWired, MlaKvLayout, KV_BMS_SEAL_ROWS, MLA_ROPE_DIMS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -34,8 +34,8 @@ pub(crate) struct BmsAbi {
 /// (`staging_slots`, `-1`: not staged) and zeroes a recycled page's headers at row 0. One open
 /// page per staging slot per launch.
 pub(crate) const OPEN_WRITE: BmsAbi = BmsAbi {
-    stem: "mla_bms_open_write",
-    pointers: &["latent", "rope", "cache", "staging", "physical_slots", "staging_slots"],
+    stem: cuteafd_core::KV_BMS_MLA_OPEN_WRITE_STEM,
+    pointers: cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS,
     scalars: &[("staging_slot_stride", "int64"), ("rows", "int32")],
 };
 
@@ -43,8 +43,8 @@ pub(crate) const OPEN_WRITE: BmsAbi = BmsAbi {
 /// staging slot `source_slots[i]` (`staging_slot_stride` BF16 elements apart), stream-ordered
 /// after its rows' writes.
 pub(crate) const SEAL: BmsAbi = BmsAbi {
-    stem: "mla_bms_seal",
-    pointers: &["staging", "cache", "source_slots", "page_ids"],
+    stem: cuteafd_core::KV_BMS_MLA_SEAL_STEM,
+    pointers: cuteafd_core::KV_BMS_MLA_SEAL_POINTERS,
     scalars: &[("staging_slot_stride", "int64"), ("count", "int32")],
 };
 
@@ -62,11 +62,7 @@ impl PageProgram {
     /// payload format (`bf16`, `i8`; none for NoPE).
     fn geometry(&self, record: MlaKvLayout) -> (u64, u64, serde_json::Value) {
         let stride = record.page_bytes(if self.rope { MLA_ROPE_DIMS } else { 0 }, KV_BMS_SEAL_ROWS);
-        let rope_fmt = match (self.rope, record) {
-            (false, _) => serde_json::Value::Null,
-            (true, MlaKvLayout::I4mRopeI8) => "i8".into(),
-            (true, _) => "bf16".into(),
-        };
+        let rope_fmt = cuteafd_core::bms_mla_rope_fmt(record).filter(|_| self.rope).map_or(serde_json::Value::Null, Into::into);
         (KV_BMS_SEAL_ROWS as u64, stride as u64, rope_fmt)
     }
 
@@ -130,9 +126,9 @@ pub(crate) fn require_programs(family: &'static str, record: MlaKvLayout, raw: &
 pub(crate) fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
     programs: &[PageProgram]) -> Result<()> {
     require_programs(family, record, raw, programs)?;
-    ensure!(!record.is_bms(), "{family} MLA_KV_CACHE={record}: this build exports the BMS programs, but its engine \
-        does not launch the BMS writer and seals yet (it would serve unsealed pages); pick another MLA_KV_CACHE value");
-    Ok(())
+    if !record.is_bms() { return Ok(()); }
+    Err(BmsEngineNotWired { family, key: "MLA_KV_CACHE", choice: record.label(),
+        gap: "its engine does not launch the BMS writer and seals yet (it would serve unsealed pages)" }.into())
 }
 
 /// The BMS layer of each model layer: latent owners in layer order (`None` for a layer reading

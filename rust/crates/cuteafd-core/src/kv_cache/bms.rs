@@ -191,14 +191,6 @@ pub const fn max_verify_drafts(position: usize) -> usize {
     KV_BMS_SEAL_ROWS - 1 - position % KV_BMS_SEAL_ROWS
 }
 
-/// The end of an eager append (a scoring replay or a decode-shaped cold replay) of the rows
-/// from `position` up to `end` on BMS pages: at most `position`'s page end, like a verify
-/// window ([`max_verify_drafts`]). Its writers stage every row into one open page, and the
-/// page it completes seals after its commit.
-pub fn append_end(position: usize, end: usize) -> usize {
-    end.min((seal_page(position) + 1) * KV_BMS_SEAL_ROWS)
-}
-
 /// Stem of a family's BMS seal program (`{prefix}_bms_seal{suffix}`, [`seal_name`]).
 pub const KV_BMS_SEAL_STEM: &str = "bms_seal";
 
@@ -234,6 +226,18 @@ pub fn require_exported(family: &'static str, key: &'static str, choice: &'stati
     let missing: Vec<&str> = names.iter().map(String::as_str).filter(|name| !exported(name)).collect();
     if missing.is_empty() { return Ok(()); }
     Err(BmsKernelsNotExported { family, key, choice, missing: missing.join(", ") })
+}
+
+/// A BMS layout whose programs this build exports but whose family engine cannot serve its
+/// pages yet: `gap` names what the engine lacks. A launch is refused with it after
+/// [`require_exported`] passes, so absent programs are always named first.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{family} {key}={choice}: this build exports the BMS programs, but {gap}; pick another {key} value")]
+pub struct BmsEngineNotWired {
+    pub family: &'static str,
+    pub key: &'static str,
+    pub choice: &'static str,
+    pub gap: &'static str,
 }
 
 /// MLA BMS pages (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): an MLA family writes BMS

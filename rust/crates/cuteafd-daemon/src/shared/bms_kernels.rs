@@ -21,7 +21,7 @@ use super::bms_seal::FROM_STAGING;
 use crate::shared::memory::device::Device;
 use crate::shared::prefix::PrefixCopies;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsMarkSegment, BmsPageLayout, BmsStaging, MlaKvLayout, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ENTRY_BYTES,
+use cuteafd_core::{BmsEngineNotWired, BmsMarkSegment, BmsPageLayout, BmsStaging, MlaKvLayout, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ENTRY_BYTES,
     KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
@@ -172,6 +172,19 @@ impl BmsPageSealer for ProgramSealer<'_> {
     }
 }
 
+/// What the ERNIE, Hy4 and Hy4-flash engines lack to serve BMS latent pages: they stage, write
+/// and seal, but SparkInfer exports no BMS attention reader or BF16 latent pre-pass for them yet.
+pub(crate) const MLA_ENGINE_GAP: &str =
+    "its engine does not run the BMS latent pre-pass and attention readers yet (it would serve pages no reader decodes)";
+
+/// Refuse a BMS launch of `family` ([`MLA_ENGINE_GAP`]) even with every BMS program exported;
+/// called after the launch's program gate, so absent or mismatched programs are named first. A
+/// non-BMS record passes.
+pub(crate) fn require_mla_engine(family: &'static str, record: MlaKvLayout) -> Result<(), BmsEngineNotWired> {
+    if !record.is_bms() { return Ok(()); }
+    Err(BmsEngineNotWired { family, key: "MLA_KV_CACHE", choice: record.label(), gap: MLA_ENGINE_GAP })
+}
+
 /// Bind an MLA family's BMS program (`MlaBmsOpenWrite` or `MlaBmsSeal`) after checking its
 /// operands, scalars and page record.
 pub(crate) fn bind_mla<'a>(programs: &Programs<'a>, name: &str, pointers: &[&str], layout: MlaKvLayout)
@@ -224,12 +237,20 @@ pub(crate) struct MlaSealer<'a> {
 
 impl<'a> MlaSealer<'a> {
     /// Reserve the list's ordered upload on `stream` (startup, before readiness).
+    ///
+    /// # Safety
+    /// `stream`, `list` and every layer's `staging` and `bank` belong to `device` and stay
+    /// allocated, unmoved, for this sealer's lifetime. `list` holds the seal list's
+    /// [`cuteafd_core::KV_BMS_MLA_SEAL_ENTRY_BYTES`] per entry; each layer's `staging` spans
+    /// `staging`'s slots and its `bank` every 64-row page a seal names (`pool_rows` per pool
+    /// page). `program` is bound on `device`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(device: Device<'a>, stream: *mut c_void, program: BoundProgram<'a>, list: Buffer,
+    pub(crate) unsafe fn new(device: Device<'a>, stream: *mut c_void, program: BoundProgram<'a>, list: Buffer,
         layers: Vec<MlaSealLayer>, staging: BmsStaging, request_slots: usize, pool_rows: usize) -> Result<Self> {
         ensure!(pool_rows > 0 && pool_rows % KV_BMS_SEAL_ROWS == 0 && staging.layers == layers.len()
             && request_slots <= staging.slots, "MLA BMS sealer geometry");
-        // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer.
+        // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer (the
+        // caller's contract).
         device.run(|| unsafe { device.library.reserve_h2d_ordered(list, stream) })?;
         Ok(Self { device, stream, program, list, layers, slot_stride: i64::try_from(staging.slot_bytes()? / 2)?,
             request_slots, pool_rows, uploaded: RefCell::new(None) })
@@ -274,8 +295,9 @@ impl BmsPageSealer for MlaSealer<'_> {
                 *uploaded = Some(operands.clone());
             }
             for layer in layers {
-                // SAFETY: staging and bank are views of this rank's admitted owners, alive for the
-                // sealer's lifetime; the operands were uploaded above on `stream`.
+                // SAFETY: `MlaSealer::new`'s contract: staging and bank are views of this rank's
+                // owners at the seal's extents, alive for the sealer's lifetime; the operands were
+                // uploaded above on `stream`.
                 unsafe { self.program.launch(&[layer.staging, layer.bank, self.list.ptr, pages.ptr], &scalars, self.stream)? };
             }
             Ok(())
@@ -315,6 +337,19 @@ pub(crate) unsafe fn copy_open_page(copies: &PrefixCopies<'_>, library: &cuteafd
 mod tests {
     use super::*;
     use cuteafd_core::GqaBmsKvLayout;
+
+    /// ERNIE, Hy4 and Hy4-flash refuse BMS pages whatever the manifest exports, naming the gap;
+    /// every other record passes.
+    #[test]
+    fn mla_engines_refuse_bms_pages_until_they_serve_them() {
+        use cuteafd_core::PhysicalKvLayout;
+        for &record in MlaKvLayout::ALL { assert_eq!(require_mla_engine("Hy4", record), Ok(())); }
+        for (family, record) in [("ernie55_flash", MlaKvLayout::I4m), ("Hy4", MlaKvLayout::I4mRopeI8), ("Hy4-flash", MlaKvLayout::I4m)] {
+            let error = require_mla_engine(family, record).unwrap_err().to_string();
+            assert_eq!(error, format!("{family} MLA_KV_CACHE={}: this build exports the BMS programs, but {MLA_ENGINE_GAP}; \
+                pick another MLA_KV_CACHE value", record.label()));
+        }
+    }
 
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {

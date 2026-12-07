@@ -164,6 +164,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
     let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
+    crate::shared::bms_kernels::require_mla_engine("ernie55_flash", request.formats.mla)?;
     let catalog = input.expert_catalog()?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let package = exl3_rank_package(catalog, Some(program_manifest), 2)?;
@@ -570,6 +571,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
     let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
+    crate::shared::bms_kernels::require_mla_engine("ernie55_flash", request.formats.mla)?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library,
         cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });

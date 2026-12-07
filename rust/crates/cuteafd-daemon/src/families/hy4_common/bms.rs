@@ -67,6 +67,8 @@ impl<'a> BmsRank<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(family: &'static str, prefix: &str, gpu: usize, stream: Rc<Stream<'a>>, cache: Rc<dyn BmsCache + 'a>,
         layers: usize, programs: &Programs<'a>, layout: MlaKvLayout, owners: BmsOwners) -> Result<Self> {
+        // Refused before anything is bound or allocated (serve refused it before startup).
+        crate::shared::bms_kernels::require_mla_engine(family, layout)?;
         let device = stream.device;
         let (staging_buffer, staging) = cache.bms_staging().context("BMS rank without open-page staging")?;
         ensure!(staging == owners.staging && staging.layers == layers,
@@ -80,7 +82,11 @@ impl<'a> BmsRank<'a> {
         let seal_layers = (0..layers).map(|layer| Ok(MlaSealLayer {
             staging: staging_layer(staging_buffer, staging, layer)?.ptr, bank: cache.bms_bank(layer)?.ptr,
         })).collect::<Result<Vec<_>>>()?;
-        let sealer = MlaSealer::new(device, stream.raw, seal, seal_list.buffer, seal_layers, staging, owners.sequences, PAGE_ROWS)?;
+        // SAFETY: the seal list is this rank's allocation and the staging and banks the cache's
+        // admitted owners, all on `device`; this rank holds both (and the cache's `Rc`) for the
+        // sealer's lifetime.
+        let sealer = unsafe { MlaSealer::new(device, stream.raw, seal, seal_list.buffer, seal_layers, staging,
+            owners.sequences, PAGE_ROWS)? };
         let uploaded = (0..owners.waves).map(|_| Event::new(device)).collect::<Result<_>>()?;
         Ok(Self { device, stream, cache, layers, family, gpu, open_write, owners, operands, seal_list, sealer,
             uploads: RefCell::new(uploads), uploaded: RefCell::new(uploaded) })
