@@ -712,13 +712,17 @@ Per-slot state is charged for all 64 decode slots, not the default concurrency.
 
 ### Amazon Ergo
 
-Amazon Ergo (`ergo`, private qualification lane) supports native MXFP4
+Amazon Ergo (`ergo`, WIP family; see [Ergo](models/ergo.md)) supports native MXFP4
 (`Amazon-FMR/Ergo`) and EXL3 K4 MUL1 MC (`wrldsuksgo2mars/Ergo-EXL3-K4-MC`)
 checkpoints with matching AOT exports (`CUTEAFD_ENABLE_ERGO_AOT=ON`,
 `CUTEAFD_WIP_ERGO_AOT=ON` for WIP builds, `CUTEAFD_RELEASE_ERGO_AOT=ON` for
 scoped release builds; off by default in shipping builds). Coordinator exports
 carry `ergo_attention`, `ergo_mxfp4`, `ergo_exl3`, `ergo_tp` and
 `dense_trellis_k6`; Spark exports carry `ergo_mxfp4` and `ergo_exl3`.
+`./run.sh --wip SLOT` launches a layout that fits with native Spark expert
+ranks (MXFP4 TP4 or TP6; EXL3 TP1, 2, 4, 6, 7 or 8) on one RTX or a
+head-split pair; the family stays `Planned`, so a release image refuses it,
+and a layout without Spark expert ranks is sizing-only.
 
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core
 on MC checkpoints. `GQA_KV_CACHE` and `SWA_KV_CACHE` each default to `fp8` and

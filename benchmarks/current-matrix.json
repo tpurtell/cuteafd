@@ -240,6 +240,30 @@
         "status": "current",
         "report": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max"
       }
+    },
+    {
+      "family": "ergo",
+      "checkpoint": "Amazon-FMR/Ergo",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 WIP card ergo-mxfp4-min (vendor MXFP4, 1x RTX + 6 Sparks)"
+      },
+      "2rtx": {
+        "status": "na",
+        "reason": "Vendor MXFP4 runs the min card only; the max card is EXL3-K4-MC"
+      }
+    },
+    {
+      "family": "ergo",
+      "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 WIP card ergo-mc-k8-compact-min (K8 compact, 1x RTX + 6 Sparks)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 WIP card ergo-mc-k8-compact-max (K8 compact, 2x RTX + 6 Sparks)"
+      }
     }
   ],
   "mc_views": [
@@ -251,6 +275,16 @@
         "original": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max",
         "k6-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max",
         "fp8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max"
+      }
+    },
+    {
+      "family": "ergo",
+      "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
+      "views": {
+        "k8-compact": null,
+        "original": null,
+        "k6-compact": null,
+        "fp8-compact": null
       }
     }
   ],

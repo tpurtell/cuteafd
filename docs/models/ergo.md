@@ -1,0 +1,70 @@
+# Ergo
+
+Amazon Ergo (`ergo`) runs from two checkpoints:
+
+- the vendor MXFP4 release `Amazon-FMR/Ergo` (pinned revision
+  `746d7568105afa62f08e88f7632cef007897e1be`), served as published: W4A4
+  MXFP4 routed experts and FP8 KV;
+- `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (pinned revision
+  `2f920e7ecf3759b894cce2a074237237c92552d8`), EXL3 K4 MUL1 routed experts
+  (W4A16) with four multi-core dense views (`original`, `k8-compact`,
+  `k6-compact` and load-time `fp8-compact`).
+
+Ergo is a WIP family: launch it from an Ergo-capable `./wip.sh` slot
+(`--wip SLOT`). The planner keeps it `Planned`, so a release image refuses it.
+
+## Architecture
+
+64 layers, hidden size 8192, vocabulary 262144 (untied embedding and native
+vocabulary head program), 1,048,576-token maximum context:
+
+- **Attention:** GQA with 64 query and 8 KV heads of 128; every fourth layer
+  is global (paged full-layer KV), the rest use a 512-token sliding window
+  (per-sequence rings). RoPE tables are F32.
+- **FFN / MoE:** layer 0 is a dense ReLU² FFN (`I=32768`); layers 1..63 route
+  256 experts top-8 (sigmoid router, ungated ReLU², `I=4096`) plus a shared
+  expert (`I=8192`), with an F32 per-expert output norm.
+- **Spark experts:** tensor-parallel intermediate slices with per-expert
+  partial replies (BF16) combined on the coordinator. MXFP4 supports Spark
+  TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8.
+- No speculator and no media towers (`SPECULATOR=off`, `VISION=off`,
+  `AUDIO=off`).
+
+## Layouts and cards
+
+`./run.sh` admits a layout only when it fits and has native Spark expert
+ranks; a layout with every routed layer on the RTX GPUs stays sizing-only.
+The cards run through `scripts/bench/wip-cards.py` from the in-repo gate kit
+([matrix-ergo.json](../../scripts/bench/kits/gate/matrix-ergo.json)):
+
+| Card | Layout | Starting config |
+| --- | --- | --- |
+| `ergo-mxfp4-min` | vendor MXFP4, 1 RTX PRO 6000 + 6 Sparks | [Min](../../examples/configs/ergo-mxfp4-min.config) |
+| `ergo-mc-k8-compact-min` | EXL3-K4-MC `k8-compact`, 1 RTX + 6 Sparks | [Min](../../examples/configs/ergo-exl3-k4-mc-min.config) |
+| `ergo-mc-k8-compact-max` | EXL3-K4-MC `k8-compact`, 2 RTX + 6 Sparks | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) |
+| `ergo-mc-original-max`, `ergo-mc-k6-compact-max`, `ergo-mc-fp8-compact-max` | the other `CORE_VIEW`s on the max layout | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) with `CORE_VIEW` set |
+
+MXFP4 has no 1 RTX + 4 Spark fit and no TP5 recipe, so its natural minimum
+is six Sparks; the vendor MXFP4 checkpoint has the min card only.
+[MXFP4 max](../../examples/configs/ergo-mxfp4-max.config) stays a starting
+config for qualification.
+
+## Quality
+
+Fidelity is the shared generated-row verdict against the sealed BF16 Ergo
+reference. Measured numbers are the quants' real quality under the W4A4
+rule: the eager serving witnesses scored generated top-1 0.927 / compact KL
+0.096 (MXFP4) and 0.951 / 0.058 (EXL3-K4-MC, `original`) on the Quick tier,
+both under the MXFP4 mid-tier bar. A CPU emulation of the engine arithmetic
+reproduces the long-window error, and MXFP4 weight-only with BF16
+activations still scores KL 0.098, so most of the gap is the quantized
+weights.
+
+See [Amazon Ergo](../options.md#amazon-ergo) for accepted launch keys and
+defaults.
+
+## Changelog
+
+| Release | Date | Changes | Basic eval |
+| --- | --- | --- | --- |
+| v9 | pending | WIP launch through `./run.sh` and the gate kit cards | pending |

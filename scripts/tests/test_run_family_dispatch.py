@@ -8827,6 +8827,35 @@ def test_ergo_draft_configs_dispatch_through_run_family(tmp_path, variant, core_
     assert "cuteafd expertd-native" in result.stderr
 
 
+ERGO_GATE_CARDS = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json").read_text())["entries"]
+
+
+@pytest.mark.parametrize("card", ERGO_GATE_CARDS, ids=lambda card: card["name"])
+def test_ergo_gate_cards_dispatch_their_layout_through_run_family(tmp_path, card):
+    # Each Ergo gate card (config + card overrides) reaches serve-ergo and one
+    # expertd-native worker per card Spark with the card's RTX count and core view.
+    values = {}
+    for line in (ROOT / card["config"]).read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            values[key] = value.replace("REPLACE-ME-spark-", "spark-")
+    values.update(card["set"])
+    keys = "".join(f"{key}={value}\n" for key, value in values.items()
+                   if key not in ("MODEL_ID", "MODEL_REVISION")) + "MODEL_REVISION=\n"
+    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    rtx = len(card["gpus"])
+    assert f"--rtx {rtx}" in plan and f"--spark-ranks {len(card['sparks'])}" in plan
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert f"--listen {values['ADDR']}" in serve
+    assert _kv_flag(serve, "--core-view") == _kv_flag(plan, "--core-view") == values.get("CORE_VIEW", "original")
+    workers = [line for line in result.stderr.splitlines() if "cuteafd expertd-native" in line]
+    assert len(workers) == len(card["sparks"])
+    assert all(f"--world {len(card['sparks'])}" in line for line in workers)
+
+
 @pytest.mark.parametrize("extra,serve_checks,plan_checks,env_checks", [
     (
         "GQA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\nCORE_VIEW=fp8-compact\n",

@@ -46,6 +46,7 @@ pub fn family_title(family: &str) -> &str {
         "inkling2_mini" => "Inkling 2 Mini",
         "minimax_m3" => "MiniMax M3.1 Flash",
         "ernie55_flash" => "ERNIE 5.5 Flash",
+        "ergo" => "Ergo",
         other => other,
     }
 }
@@ -616,9 +617,9 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 18] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
+const FAMILIES: [&str; 19] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
     "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
-    "ernie55_flash"];
+    "ernie55_flash", "ergo"];
 
 fn without_release_candidate(name: &str) -> &str {
     name.rsplit_once("-rc").filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1143,6 +1144,25 @@ mod tests {
         assert!(super::FAMILIES.contains(&"ernie55_flash"));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         assert!(root.join("docs/models/ernie55_flash.md").is_file());
+    }
+
+    #[test]
+    fn ergo_is_named_and_its_pending_matrix_rows_render() {
+        assert_eq!(super::family_title("ergo"), "Ergo");
+        assert!(super::FAMILIES.contains(&"ergo"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        assert!(root.join("docs/models/ergo.md").is_file());
+        // The published matrix carries both Ergo checkpoints before their cards exist.
+        let matrix = super::Matrix::load(&root.join(super::MATRIX_FILE)).unwrap();
+        let placed = super::scan(&root).unwrap();
+        let results = super::results(&placed, &matrix).unwrap();
+        // The checked-in README carries exactly this rendering.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(readme.contains(&results), "README results differ from the matrix rendering");
+        for checkpoint in ["Amazon-FMR/Ergo", "wrldsuksgo2mars/Ergo-EXL3-K4-MC"] {
+            assert!(results.contains(&format!("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>{checkpoint}</sub>")),
+                "{checkpoint} row missing");
+        }
     }
 
     use super::*;

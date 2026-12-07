@@ -840,8 +840,11 @@ V7_MC = MC_CHECKPOINTS | {HY4_MC, HY4_FULL_MC, GLMF_MUL1}
 # TJ 2026-11-28: the v7 compact comparison set keeps only these four checkpoints.
 V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY4_FULL_MC}
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
+ERGO_MXFP4 = "Amazon-FMR/Ergo"
+ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 # Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
-POST_V7 = {("ernie55_flash", ERNIE_MC)}
+# Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json).
+POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC)}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -953,9 +956,56 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
     assert len(compact["retired"]) == 18
-    # TJ 2026-12-05: the v7 studies are retired from the published matrix; ERNIE's
-    # post-v7 study is the only current core-view comparison.
+    # TJ 2026-12-05: the v7 studies are retired from the published matrix; the
+    # post-v7 ERNIE and Ergo studies are the only current core-view comparisons.
     assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
+
+
+def test_ergo_gate_cards_match_the_pending_matrix_rows():
+    # TJ 2026-12-07 (#240): vendor MXFP4 min as served; EXL3-K4-MC K8 min and max;
+    # the usual core-view comparison on the max layout.
+    published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    matrix = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json").read_text())
+    entries = {entry["name"]: entry for entry in matrix["entries"]}
+    assert set(entries) == {"ergo-mxfp4-min", "ergo-mc-k8-compact-min", "ergo-mc-k8-compact-max",
+                            "ergo-mc-original-max", "ergo-mc-k6-compact-max", "ergo-mc-fp8-compact-max"}
+    revisions = {ERGO_MXFP4: "746d7568105afa62f08e88f7632cef007897e1be",
+                 ERGO_MC: "2f920e7ecf3759b894cce2a074237237c92552d8"}
+    for name, entry in entries.items():
+        assert entry["family"] == "ergo"
+        values = {**keys(ROOT / entry["config"]), **entry["set"]}
+        assert values["MODEL_REVISION"] == revisions[values["MODEL_ID"]] == keys(ROOT / entry["config"])["MODEL_REVISION"]
+        assert entry["gpus"] == ([1] if name.endswith("-min") else [0, 1])
+        assert values["COORDINATOR_GPUS"] == ",".join(map(str, entry["gpus"]))
+        assert int(values["RTX_GPUS"]) == len(entry["gpus"])
+        assert int(values["SPARK_COUNT"]) == len(entry["sparks"]) == 6
+        assert values["EXPERT_BACKEND"] == "spark"
+        assert values["ADDR"].startswith("127.0.0.1:")
+        for rank, host in enumerate(entry["sparks"]):
+            assert values[f"SPARK_{rank}_HOST"] == host
+        view = name.removeprefix("ergo-mc-").removesuffix("-min").removesuffix("-max")
+        if name.startswith("ergo-mc-"):
+            assert values["MODEL_ID"] == ERGO_MC and values["CORE_VIEW"] == view
+        else:
+            assert values["MODEL_ID"] == ERGO_MXFP4 and "CORE_VIEW" not in values
+    for key in ("ADDR", "EXPERT_PORT"):
+        assert len({entry["set"][key] for entry in entries.values()}) == len(entries)
+    base = {k: v for k, v in entries["ergo-mc-k8-compact-max"]["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")}
+    for view in ("original", "k6-compact", "fp8-compact"):
+        entry = entries[f"ergo-mc-{view}-max"]
+        assert entry["config"] == entries["ergo-mc-k8-compact-max"]["config"]
+        assert {k: v for k, v in entry["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")} == base
+    rows = {row["checkpoint"]: row for row in published["cells"] if row["family"] == "ergo"}
+    assert set(rows) == {ERGO_MXFP4, ERGO_MC}
+    assert rows[ERGO_MXFP4]["1rtx"]["status"] == "pending" and rows[ERGO_MXFP4]["2rtx"]["status"] == "na"
+    assert all(rows[ERGO_MC][column]["status"] == "pending" for column in ("1rtx", "2rtx"))
+    for checkpoint, row in rows.items():
+        for column in ("1rtx", "2rtx"):
+            if row[column]["status"] == "pending":
+                assert any(row[column]["reason"].startswith(f"Pending v9 WIP card {name} ")
+                           and len(entries[name]["gpus"]) == int(column[0]) for name in entries)
+    study, = [study for study in published["mc_views"] if study["family"] == "ergo"]
+    assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
 
 
 def test_ernie_cards_pin_the_k8_main_cards_and_every_core_view():
@@ -1247,7 +1297,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
 
 @pytest.mark.parametrize("variant,model,revision,core_view", [
     ("mxfp4", "Amazon-FMR/Ergo", "746d7568105afa62f08e88f7632cef007897e1be", None),
-    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", None, "k8-compact"),
+    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", "2f920e7ecf3759b894cce2a074237237c92552d8", "k8-compact"),
 ])
 @pytest.mark.parametrize("profile,rtx", [("min", "1"), ("max", "2")])
 def test_ergo_qualification_configs_keep_auto_fit_defaults(variant, model, revision, core_view, profile, rtx):

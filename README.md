@@ -130,6 +130,13 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k6-compact) on 2× RTX"></a></td>
 <td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (fp8-compact) on 2× RTX"></a></td>
 </tr>
+<tr>
+<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top">pending</td>
+</tr>
 </table>
 
 <table>
@@ -233,6 +240,16 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="19%" valign="top"><a href="docs/models/ernie55_flash.md"><b>ERNIE 5.5 Flash</b></a><br><sub>wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 445 W (395–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/420 W (350–495)"></a><br><sub>2× RTX</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>Amazon-FMR/Ergo</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mxfp4-min (vendor MXFP4, 1x RTX + 6 Sparks)</sub></td>
+<td width="27%" valign="top">n/a<br><sub>Vendor MXFP4 runs the min card only; the max card is EXL3-K4-MC</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mc-k8-compact-min (K8 compact, 1x RTX + 6 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mc-k8-compact-max (K8 compact, 2x RTX + 6 Sparks)</sub></td>
 </tr>
 </table>
 
