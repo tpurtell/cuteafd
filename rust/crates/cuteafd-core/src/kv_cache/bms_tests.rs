@@ -338,4 +338,8 @@ fn seal_lists_cover_a_commit_and_a_prefill_launch() {
     assert_eq!(list.bytes(), Ok(80 * 16));
     assert_eq!(list.owner(), Ok(ReserveComponent { name: "kv bms seal list".into(), bytes: 1280 }));
     assert!(BmsSealList::new(usize::MAX, 64).is_err());
+    // A 4096-row launch of GQA 8 x (128 + 128): 16 MiB of BF16 rows, its own owner.
+    let rows = BmsLaunchRows { rows: 4096, channels: crate::GqaBmsKvLayout::I4m.channels(8, 128, 128) };
+    assert_eq!(rows.owner(), Ok(ReserveComponent { name: "kv bms launch rows".into(), bytes: 16 << 20 }));
+    assert!(BmsLaunchRows { rows: usize::MAX, channels: 2 }.bytes().is_err());
 }
