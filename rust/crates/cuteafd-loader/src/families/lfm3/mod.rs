@@ -9,6 +9,17 @@ pub mod weights;
 /// may still read. The engine's exchange and its admission both use this count.
 pub const REDUCE_SLOTS: usize = 2;
 
+/// TP2 lead gathered-logit planes. A full decode step publishes its head into
+/// the plane of its starting reduce parity, so consecutive steps alternate and
+/// need no per-step reverse acknowledgement. Standalone heads keep their own.
+pub const GATHER_PLANES: usize = 2;
+
+/// The lead's gathered BF16 logit arena: `GATHER_PLANES` equal planes of
+/// `head_rows` vocabulary rows each.
+pub fn gathered_logit_bytes(head_rows: usize, vocab: usize) -> Option<usize> {
+    head_rows.checked_mul(vocab)?.checked_mul(2)?.checked_mul(GATHER_PLANES)
+}
+
 /// The engine's TP2 receive extents: one BF16 hidden row (2048 x 2 B) per unit row in each slot.
 pub fn reduce_receive_sizes(rows: usize) -> [usize; REDUCE_SLOTS] {
     [rows * 4096; REDUCE_SLOTS]

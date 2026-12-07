@@ -59,6 +59,23 @@ impl ReduceSlots {
         self.0.set((slot + 1) % cuteafd_loader::families::lfm3::REDUCE_SLOTS);
         slot
     }
+    /// The slot the next reduction uses: a full decode step's starting parity.
+    fn start(&self) -> usize {
+        self.0.get()
+    }
+}
+
+/// Byte range of gathered-logit plane `plane` for `rows` head rows inside the
+/// lead's `GATHER_PLANES` x `head_rows` arena (`gathered_logit_bytes`).
+fn gather_plane_range(head_rows: usize, plane: usize, rows: usize) -> Result<Range<usize>> {
+    ensure!(
+        plane < cuteafd_loader::families::lfm3::GATHER_PLANES && rows > 0 && rows <= head_rows,
+        "LFM3 gathered plane {plane} of {rows} rows is outside the admitted planes"
+    );
+    let row = 128000 * 2;
+    let plane_bytes = head_rows.checked_mul(row).context("LFM3 gathered plane overflow")?;
+    let start = plane.checked_mul(plane_bytes).context("LFM3 gathered plane overflow")?;
+    Ok(start..start + rows * row)
 }
 
 /// Decode/verify reductions (and short eager prefill reductions) use the SM
@@ -120,6 +137,10 @@ pub struct Engine<'a> {
     exchange: Option<PeerExchange<'a>>,
     reduce_slots: ReduceSlots,
     gathered: Option<Allocation<'a>>,
+    /// A full TP2 decode step published its head without the reverse
+    /// acknowledgement (its successor's reductions order plane reuse). The
+    /// next standalone head, which has no such reduction, acknowledges first.
+    head_ack: Cell<bool>,
     logits: Allocation<'a>,
     pub(crate) graph_coverage: LaunchCoverage,
     /// Zero-waste `*d_live_rows` bucketed decode (`live_rows::resolve`): every
@@ -236,7 +257,11 @@ impl<'a> Engine<'a> {
             .checked_mul(128000)
             .context("LFM3 logit capacity overflow")?;
         let gathered = (world == 2)
-            .then(|| Allocation::new(device, bytes * 2, Tag::workspace("lfm3/gathered-logits")))
+            .then(|| -> Result<_> {
+                let bytes = cuteafd_loader::families::lfm3::gathered_logit_bytes(cap.head_rows, 128000)
+                    .context("LFM3 gathered logit extent overflow")?;
+                Allocation::new(device, bytes, Tag::workspace("lfm3/gathered-logits"))
+            })
             .transpose()?;
         let logits = Allocation::new(device, bytes * 4, Tag::workspace("lfm3/f32-logits"))?;
         Ok(Self {
@@ -245,6 +270,7 @@ impl<'a> Engine<'a> {
             exchange,
             reduce_slots: ReduceSlots::default(),
             gathered,
+            head_ack: Cell::new(false),
             logits,
             graph_coverage: LaunchCoverage::new(),
             live,
@@ -514,7 +540,7 @@ impl<'a> Engine<'a> {
                 segments.len(),
                 |i| {
                     let end = segments[i].rows.end;
-                    self.head_inner(end - 1..end, live, None, None, false, mode)
+                    self.head_inner(end - 1..end, live, None, None, false, mode, None)
                 },
                 &mut consume,
             )
@@ -633,6 +659,8 @@ impl<'a> Engine<'a> {
                 }
                 let _live = live_rows::scope(header.map(|_| live_tokens));
                 let unit = step_unit(segments, tokens.len(), layers);
+                // A full step publishes its head into the plane of its starting parity.
+                let plane = full.map(|_| self.reduce_slots.start());
                 bank.cycle(&self.ranks, cycle, || {
                     self.run_single_unit(tables, tokens, &unit, Some(bank), true, prewarm, mode)?;
                     self.head_inner(
@@ -642,11 +670,12 @@ impl<'a> Engine<'a> {
                         Some(bank),
                         prewarm,
                         mode,
+                        plane,
                     )
                 })
             } else {
                 self.forward_inner(tables, tokens, segments, None, false, false, mode)?;
-                self.head_inner(head_rows, head_live, None, None, false, mode)
+                self.head_inner(head_rows, head_live, None, None, false, mode, None)
             }
         })
     }
@@ -796,9 +825,14 @@ impl<'a> Engine<'a> {
     }
 
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
-        self.execute(|| self.head_inner(rows, live, None, None, false, self.mode_label()))
+        self.execute(|| self.head_inner(rows, live, None, None, false, self.mode_label(), None))
     }
 
+    /// `step_plane` marks the head of a full TP2 decode step: it publishes into
+    /// that gathered plane (the step's starting reduce parity) and leaves the
+    /// reverse acknowledgement to the next step's reductions. Any other head
+    /// is standalone: plane 0, acknowledged before and after its publication.
+    #[allow(clippy::too_many_arguments)]
     fn head_inner(
         &self,
         rows: Range<usize>,
@@ -807,6 +841,7 @@ impl<'a> Engine<'a> {
         graphs: Option<&Graphs<'a>>,
         prewarm: bool,
         mode: &'static str,
+        step_plane: Option<usize>,
     ) -> Result<B> {
         let lead = &self.ranks[0];
         let count = rows.len();
@@ -853,40 +888,27 @@ impl<'a> Engine<'a> {
                     work()?;
                 }
             }
-            let stripe = 64000 * 2;
-            let source = view(lead.work.logits, 0, count * stripe)?;
-            let peer = view(self.ranks[1].work.logits, 0, count * stripe)?;
-            let library = lead.stream.device.library;
-            let stream = lead.stream.raw;
-            let gathered = view(
-                self.gathered
-                    .as_ref()
-                    .context("LFM3 lacks gathered logits")?
-                    .buffer,
-                0,
-                count * 128000 * 2,
-            )?;
-            let plane = |b: B, offset: usize| PeerPlane {
-                source: b.ptr,
-                destination: gathered.ptr.wrapping_byte_add(offset),
-                rows: count as u64,
-                row_bytes: stripe as u64,
-                source_pitch: stripe as u64,
-                destination_pitch: 2 * stripe as u64,
-            };
-            // SAFETY: each rank writes a disjoint vocabulary stripe of the lead's retained logit arena.
-            lead.stream.device.run(|| unsafe {
-                library.peer_push_planes(&[plane(source, 0)], None, 0, stream)
-            })?;
-            x.push_planes(1, DIRECT, &[plane(peer, stripe)])?;
-            x.wait(0, DIRECT)?;
-            // SAFETY: the gathered stripes completed before widening on the lead stream.
-            lead.stream.device.run(|| unsafe {
-                library.load_widen_bf16_f32(gathered.ptr, out.ptr, count * 128000, stream)
-            })?;
-            // In TP2 the next remote head must not replace its stripe before the widening is complete.
-            x.signal(0, DIRECT)?;
-            x.wait(1, DIRECT)?;
+            let step = step_plane.filter(|_| finish_layer.is_some() && can_graph);
+            let plane = self.gather_plane(step.unwrap_or(0), count)?;
+            if step.is_none() && self.head_ack.replace(false) {
+                // The last full step left its plane unacknowledged and no
+                // reduction follows it here: rank 1 waits for that widen.
+                x.signal(0, DIRECT)?;
+                x.wait(1, DIRECT)?;
+            }
+            for rank in &self.ranks {
+                self.gather_send(x, rank, count, plane)?;
+            }
+            self.gather_widen(x, count, plane, out)?;
+            if step.is_some() {
+                // The next step's reductions order rank 1's next write into this
+                // plane after the widen; the step after that reuses it.
+                self.head_ack.set(true);
+            } else {
+                // The next remote head must not replace its stripe before the widening is complete.
+                x.signal(0, DIRECT)?;
+                x.wait(1, DIRECT)?;
+            }
             Ok(out)
         } else {
             // A TP1 head graphs only inside its whole decode step.
@@ -896,10 +918,51 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The gathered plane `plane` for `rows` head rows.
+    fn gather_plane(&self, plane: usize, rows: usize) -> Result<B> {
+        let gathered = self.gathered.as_ref().context("LFM3 lacks gathered logits")?;
+        let range = gather_plane_range(self.ranks[0].work.head_rows, plane, rows)?;
+        view(gathered.buffer, range.start, range.len())
+    }
+
+    /// Queue `rank`'s vocabulary stripe into the lead's gathered `plane`: a
+    /// local copy on the lead, a DIRECT publication from rank 1.
+    fn gather_send(&self, x: &PeerExchange<'a>, rank: &Rank<'a>, rows: usize, plane: B) -> Result<()> {
+        let stripe = 64000 * 2;
+        let source = view(rank.work.logits, 0, rows * stripe)?;
+        let planes = [PeerPlane {
+            source: source.ptr,
+            destination: plane.ptr.wrapping_byte_add(rank.index * stripe),
+            rows: rows as u64,
+            row_bytes: stripe as u64,
+            source_pitch: stripe as u64,
+            destination_pitch: 2 * stripe as u64,
+        }];
+        if rank.index == 0 {
+            // SAFETY: each rank writes a disjoint vocabulary stripe of the lead's retained logit arena.
+            rank.stream.device.run(|| unsafe {
+                rank.stream
+                    .device
+                    .library
+                    .peer_push_planes(&planes, None, 0, rank.stream.raw)
+            })
+        } else {
+            x.push_planes(rank.index, DIRECT, &planes)
+        }
+    }
+
+    /// The lead waits for rank 1's stripe, then widens the plane to F32.
+    fn gather_widen(&self, x: &PeerExchange<'a>, rows: usize, plane: B, out: B) -> Result<()> {
+        x.wait(0, DIRECT)?;
+        self.widen(&self.ranks[0], plane, out, rows)
+    }
+
     fn drain_ranks(&self) -> Result<()> {
         for r in &self.ranks {
             r.stream.drain()?
         }
+        // Both streams are idle: no full-step plane awaits its reader.
+        self.head_ack.set(false);
         Ok(())
     }
 
@@ -1104,6 +1167,7 @@ impl PrefillHooks for Step<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::{decode_lane_bytes, full_step_rows, retire, ReduceSlots, Tables, TerminalOwner, TerminalState};
+    use cuteafd_loader::families::lfm3::{GATHER_PLANES, REDUCE_SLOTS};
     use anyhow::Result;
     use std::cell::{Cell, RefCell};
 
@@ -1480,88 +1544,151 @@ mod tests {
         }
     }
 
-    /// One queued operation of `Engine::reduce` on a rank's stream.
-    #[derive(Clone, Copy)]
-    enum Op {
-        /// Copy this rank's partial into the peer's receive slot.
-        Push(usize),
-        /// Block until the peer's next push into this rank's slot lands.
-        Wait(usize),
-        /// `add` reads this rank's receive slot.
-        Read(usize),
+    /// Symbolic device-order model of the TP2 exchange (the #358 ordering
+    /// contract): each rank's in-order stream of peer operations, joined only
+    /// by flag waits. Not a CUDA or numerical proof.
+    mod order {
+        use super::{GATHER_PLANES, REDUCE_SLOTS};
+
+        /// The reverse/forward head flag, after the reduce slots' flags.
+        pub(super) const DIRECT: usize = REDUCE_SLOTS;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Buf {
+            /// A reduce receive slot of the reading rank.
+            Recv(usize),
+            /// A gathered-logit plane of the lead.
+            Plane(usize),
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub(super) enum Sym {
+            /// Write `write` (a buffer of rank `to`), then publish the next
+            /// sequence of `to`'s flag `flag`.
+            Push { to: usize, flag: usize, write: Option<Buf> },
+            /// Wait for the next sequence of this rank's flag `flag`.
+            Wait(usize),
+            /// Read one of this rank's buffers.
+            Read(Buf),
+        }
+
+        pub(super) type Streams = [Vec<Sym>; 2];
+
+        /// Rank `rank`'s part of one reduction through `slot`.
+        pub(super) fn reduce(rank: usize, slot: usize) -> [Sym; 3] {
+            [
+                Sym::Push { to: 1 - rank, flag: slot, write: Some(Buf::Recv(slot)) },
+                Sym::Wait(slot),
+                Sym::Read(Buf::Recv(slot)),
+            ]
+        }
+
+        /// Rank `rank`'s part of a head gathered into `plane`.
+        pub(super) fn gather(rank: usize, plane: usize) -> Vec<Sym> {
+            assert!(plane < GATHER_PLANES);
+            if rank == 0 {
+                vec![Sym::Wait(DIRECT), Sym::Read(Buf::Plane(plane))]
+            } else {
+                vec![Sym::Push { to: 0, flag: DIRECT, write: Some(Buf::Plane(plane)) }]
+            }
+        }
+
+        /// The lead acknowledges its widen; rank 1 waits for it.
+        pub(super) fn ack(rank: usize) -> Sym {
+            if rank == 0 {
+                Sym::Push { to: 1, flag: DIRECT, write: None }
+            } else {
+                Sym::Wait(DIRECT)
+            }
+        }
+
+        /// A standalone head: plane 0, optionally acknowledging a full
+        /// step's unacknowledged plane first, and acknowledged after.
+        pub(super) fn standalone(streams: &mut Streams, pending: bool) {
+            for (rank, stream) in streams.iter_mut().enumerate() {
+                if pending {
+                    stream.push(ack(rank));
+                }
+                stream.extend(gather(rank, 0));
+                stream.push(ack(rank));
+            }
+        }
+
+        /// Runs both streams with vector clocks. Every read must follow a
+        /// write it reads and be ordered against every other write of that
+        /// buffer (before or after it); otherwise the streams race.
+        pub(super) fn check(streams: &Streams) -> Result<(), String> {
+            type Clock = [usize; 2];
+            let flags = DIRECT + 1;
+            let mut at = [0usize; 2];
+            let mut clock: [Clock; 2] = [[0; 2]; 2];
+            let mut published: [Vec<Vec<Clock>>; 2] = [vec![Vec::new(); flags], vec![Vec::new(); flags]];
+            let mut waited = [vec![0usize; flags], vec![0usize; flags]];
+            // (owner rank, buffer, writer rank, writer clock)
+            let mut writes: Vec<(usize, Buf, usize, Clock)> = Vec::new();
+            let mut reads: Vec<(usize, Buf, Clock)> = Vec::new();
+            loop {
+                let mut progressed = false;
+                for rank in 0..2 {
+                    let Some(&op) = streams[rank].get(at[rank]) else { continue };
+                    let mut now = clock[rank];
+                    now[rank] += 1;
+                    match op {
+                        Sym::Push { to, flag, write } => {
+                            if let Some(buf) = write {
+                                writes.push((to, buf, rank, now));
+                            }
+                            published[to][flag].push(now);
+                        }
+                        Sym::Wait(flag) => {
+                            let Some(push) = published[rank][flag].get(waited[rank][flag]) else { continue };
+                            now = [now[0].max(push[0]), now[1].max(push[1])];
+                            waited[rank][flag] += 1;
+                        }
+                        Sym::Read(buf) => reads.push((rank, buf, now)),
+                    }
+                    clock[rank] = now;
+                    at[rank] += 1;
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if at.iter().zip(streams).any(|(&i, s)| i != s.len()) {
+                return Err(format!("deadlock at {at:?}"));
+            }
+            for &(reader, buf, read) in &reads {
+                let mut fed = false;
+                for &(owner, written, writer, write) in &writes {
+                    if owner != reader || written != buf {
+                        continue;
+                    }
+                    let before = write[writer] <= read[writer];
+                    let after = write[reader] >= read[reader];
+                    if !before && !after {
+                        return Err(format!("rank {writer} write of {buf:?} races rank {reader}'s read"));
+                    }
+                    fed |= before;
+                }
+                if !fed {
+                    return Err(format!("rank {reader} reads {buf:?} before any write"));
+                }
+            }
+            Ok(())
+        }
     }
 
-    /// The queue order of `count` reductions as `Engine::reduce` issues them:
-    /// both pushes, then each rank's wait and add.
-    fn reductions(count: usize, mut slot: impl FnMut() -> usize) -> [Vec<Op>; 2] {
-        let mut streams = [Vec::new(), Vec::new()];
-        for _ in 0..count {
-            let slot = slot();
-            for stream in &mut streams {
-                stream.push(Op::Push(slot));
+    /// The per-rank stream of one full decode step from `start`: the
+    /// embedding plus two reductions per layer, then the head gathered into
+    /// the plane of the starting parity without a reverse acknowledgement.
+    fn full_step(streams: &mut order::Streams, layers: usize, start: usize) {
+        for (rank, stream) in streams.iter_mut().enumerate() {
+            for k in 0..1 + 2 * layers {
+                stream.extend(order::reduce(rank, (start + k) % REDUCE_SLOTS));
             }
-            for stream in &mut streams {
-                stream.extend([Op::Wait(slot), Op::Read(slot)]);
-            }
+            stream.extend(order::gather(rank, start));
         }
-        streams
-    }
-
-    /// Every push into a receive slot must happen after the receiver's reads
-    /// of the earlier publications in that slot. Happens-before is in-order
-    /// streams plus each wait joining its matching push (vector clocks).
-    /// Returns the first push that may overwrite a slot the peer still reads.
-    fn overwrite(streams: &[Vec<Op>; 2]) -> Option<String> {
-        type Clock = [usize; 2];
-        let mut at = [0usize; 2];
-        let mut clock: [Clock; 2] = [[0; 2]; 2];
-        // Per (destination rank, slot): every push clock in publication order.
-        let mut pushes: [[Vec<Clock>; 2]; 2] = Default::default();
-        let mut waited = [[0usize; 2]; 2];
-        // Per (rank, slot): (publication index, clock) of every read.
-        let mut reads: [[Vec<(usize, Clock)>; 2]; 2] = Default::default();
-        loop {
-            let mut progressed = false;
-            for rank in 0..2 {
-                let Some(&op) = streams[rank].get(at[rank]) else { continue };
-                let mut now = clock[rank];
-                now[rank] += 1;
-                match op {
-                    Op::Push(slot) => pushes[1 - rank][slot].push(now),
-                    Op::Wait(slot) => {
-                        let Some(push) = pushes[rank][slot].get(waited[rank][slot]) else { continue };
-                        now = [now[0].max(push[0]), now[1].max(push[1])];
-                        waited[rank][slot] += 1;
-                    }
-                    Op::Read(slot) => {
-                        assert!(waited[rank][slot] > 0, "read before any wait");
-                        reads[rank][slot].push((waited[rank][slot] - 1, now));
-                    }
-                }
-                clock[rank] = now;
-                at[rank] += 1;
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
-        }
-        assert!(at.iter().zip(streams).all(|(&i, s)| i == s.len()), "reductions deadlock");
-        for reader in 0..2 {
-            for slot in 0..2 {
-                for (index, push) in pushes[reader][slot].iter().enumerate() {
-                    if let Some((read, _)) = reads[reader][slot]
-                        .iter()
-                        .find(|(read, clock)| *read < index && clock[reader] > push[reader])
-                    {
-                        return Some(format!(
-                            "push {index} into rank {reader} slot {slot} races its read of publication {read}"
-                        ));
-                    }
-                }
-            }
-        }
-        None
     }
 
     #[test]
@@ -1569,9 +1696,96 @@ mod tests {
         // Embedding plus operator and FFN reductions of 24 layers, over three steps.
         let count = 3 * (1 + 2 * 24);
         let slots = ReduceSlots::default();
-        let streams = reductions(count, || slots.next());
-        assert_eq!(overwrite(&streams), None);
+        let mut streams = order::Streams::default();
+        for _ in 0..count {
+            let slot = slots.next();
+            for (rank, stream) in streams.iter_mut().enumerate() {
+                stream.extend(order::reduce(rank, slot));
+            }
+        }
+        assert_eq!(order::check(&streams), Ok(()));
         // A single reused slot without the reverse barrier races the peer's add.
-        assert!(overwrite(&reductions(count, || 0)).is_some());
+        let mut fixed = order::Streams::default();
+        for _ in 0..count {
+            for (rank, stream) in fixed.iter_mut().enumerate() {
+                stream.extend(order::reduce(rank, 0));
+            }
+        }
+        assert!(order::check(&fixed).is_err());
+    }
+
+    /// Whole steps alternate gathered planes with their starting parity: the
+    /// next step's reductions order rank 1's reuse of a plane after the lead's
+    /// widen, from either initial parity, over the actual 24-layer schedule.
+    #[test]
+    fn double_buffered_whole_steps_need_no_reverse_acknowledgement() {
+        let layers = 24;
+        for initial in 0..2 {
+            let slots = ReduceSlots(Cell::new(initial));
+            let mut streams = order::Streams::default();
+            for _ in 0..4 {
+                let start = slots.start();
+                full_step(&mut streams, layers, start);
+                for _ in 0..1 + 2 * layers {
+                    slots.next();
+                }
+                // 49 reductions: every whole step flips the starting parity.
+                assert_ne!(slots.start(), start);
+            }
+            assert_eq!(order::check(&streams), Ok(()), "initial parity {initial}");
+        }
+        // A replay that ignores the starting parity reuses a plane and a slot unordered.
+        let mut fixed = order::Streams::default();
+        for _ in 0..4 {
+            full_step(&mut fixed, layers, 0);
+        }
+        assert!(order::check(&fixed).is_err());
+    }
+
+    /// Standalone heads have no reduction between them: double-buffering
+    /// them without acknowledgement races, and a standalone head after a
+    /// whole step acknowledges the step's plane first.
+    #[test]
+    fn standalone_heads_keep_their_acknowledgements() {
+        // Alternating planes alone do not order rank 1's third write.
+        let mut unfenced = order::Streams::default();
+        for plane in [0, 1, 0] {
+            for (rank, stream) in unfenced.iter_mut().enumerate() {
+                stream.extend(order::gather(rank, plane));
+            }
+        }
+        assert!(order::check(&unfenced).unwrap_err().contains("races"));
+        // Whole step (plane 0), standalone heads, whole steps, standalone again.
+        let mut barriered = order::Streams::default();
+        full_step(&mut barriered, 24, 0);
+        order::standalone(&mut barriered, true);
+        order::standalone(&mut barriered, false);
+        full_step(&mut barriered, 24, 1);
+        full_step(&mut barriered, 24, 0);
+        order::standalone(&mut barriered, true);
+        assert_eq!(order::check(&barriered), Ok(()));
+        // Without the leading acknowledgement the standalone head races plane 0.
+        let mut missing = order::Streams::default();
+        full_step(&mut missing, 24, 0);
+        order::standalone(&mut missing, false);
+        assert!(order::check(&missing).unwrap_err().contains("races"));
+    }
+
+    /// Two equal, disjoint planes inside the admitted arena.
+    #[test]
+    fn gathered_planes_are_equal_disjoint_slices_of_the_admitted_arena() -> Result<()> {
+        use super::gather_plane_range;
+        for head_rows in [1, 4, 64] {
+            let total = cuteafd_loader::families::lfm3::gathered_logit_bytes(head_rows, 128000).unwrap();
+            let zero = gather_plane_range(head_rows, 0, head_rows)?;
+            let one = gather_plane_range(head_rows, 1, head_rows)?;
+            assert_eq!((zero.start, zero.end, one.start, one.end), (0, total / 2, total / 2, total));
+            assert_eq!(gather_plane_range(head_rows, 1, 1)?, total / 2..total / 2 + 256_000);
+            assert!(gather_plane_range(head_rows, 2, 1).is_err());
+            assert!(gather_plane_range(head_rows, 0, head_rows + 1).is_err());
+            assert!(gather_plane_range(head_rows, 0, 0).is_err());
+        }
+        assert!(gather_plane_range(usize::MAX, 1, 1).is_err());
+        Ok(())
     }
 }
