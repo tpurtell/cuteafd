@@ -56,8 +56,8 @@ impl MimoKvFormats {
 
     /// Whether startup preloads `name`: an enabled exact program, or an enabled
     /// `*_live` twin when the launch binds the twins (`live`: bucketed decode
-    /// graphs requested `on`). Exact-row launches keep dev's module set even
-    /// when the build exports twins.
+    /// graphs `on`, or a qualified `auto` on a build exporting the twins).
+    /// Exact-row launches keep dev's module set even when the build exports twins.
     pub fn preloads(self, name: &str, live: bool) -> bool {
         (live || !name.ends_with("_live")) && self.program_enabled(name)
     }
