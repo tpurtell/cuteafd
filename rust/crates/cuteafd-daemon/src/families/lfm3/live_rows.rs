@@ -81,9 +81,9 @@ pub(crate) fn step_rows(rows: usize, decode_rows: usize, live: bool) -> usize {
 }
 
 /// Every row-count route edge inside an LFM3 bucketed step. Embedding, norms,
-/// conv, QKVG post, sliding attention and the live W4A4 FFN (one invariant
-/// gate/up + down route, `_StreamNvfp4A4Route(live_rows=True)`) are per-row
-/// with no edge; full attention keeps `DECODE_SPLITS` in one group
+/// conv, QKVG post, sliding attention and the live W4A4 FFN (16-row chunks,
+/// each run by the same sparse gate/up and down kernels at every row count,
+/// `_StreamNvfp4A4Route(live_rows=True)`) are per-row with no edge; full attention keeps `DECODE_SPLITS` in one group
 /// ([`ineligible`]). The BF16 projections up to 8192 outputs retile their TMA
 /// route at 16, 32 and 64 rows (sparkinfer `b12x/gemm/bf16_gemv/_skinny.py`
 /// `default_decode_tma_tiles`); the retile keeps the ordered-K16 fold, and the

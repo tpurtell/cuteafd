@@ -169,12 +169,24 @@ impl<'a> Twin<'a> {
     }
 }
 
-/// The validated `{exact}_live` twin `programs` exports, if any (`validate_live_twin`).
+/// The scratch rule `exact`'s zero-waste twin declares. The NVFP4 W4A4 FFN twin
+/// (`lfm3_tp{1,2}_ffn_live`) cuts 16-row chunks (SparkInfer `A4_LIVE_TILE_ROWS`) where the
+/// exact program cuts 128-row chunks, so it needs at most the exact program's scratch, which
+/// the rank's shared scratch plane already holds ([`RankPrograms::load`]). Every other
+/// twin keeps the exact program's bytes.
+pub(crate) fn live_scratch_rule(exact: &str) -> cuteafd_ffi::LiveTwinScratch {
+    let ffn = exact.strip_prefix("lfm3_tp").and_then(|rest| rest.strip_suffix("_ffn"))
+        .is_some_and(|world| matches!(world, "1" | "2"));
+    if ffn { cuteafd_ffi::LiveTwinScratch::WithinExact } else { cuteafd_ffi::LiveTwinScratch::Exact }
+}
+
+/// The validated `{exact}_live` twin `programs` exports, if any
+/// (`validate_live_twin_with_scratch` under [`live_scratch_rule`]).
 fn live_spec<'p>(programs: &'p Programs<'_>, exact: &str) -> Result<Option<&'p ProgramSpec>> {
     let Some(live) = programs.spec_optional(&cuteafd_ffi::live_program_name(exact))? else {
         return Ok(None);
     };
-    cuteafd_ffi::validate_live_twin(programs.spec(exact)?, live, &[])?;
+    cuteafd_ffi::validate_live_twin_with_scratch(programs.spec(exact)?, live, &[], live_scratch_rule(exact))?;
     Ok(Some(live))
 }
 
@@ -825,6 +837,10 @@ pub(crate) mod tests {
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
 
+    fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
+        json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
+    }
+
     #[test]
     fn full_split_row_capacity_and_scratch_contract_bind_and_fail_closed() -> Result<()> {
         for (decode_rows, prefill_rows, expected_split_cap) in [
@@ -1119,7 +1135,54 @@ pub(crate) mod tests {
             let (_drifted_fixture, drifted_library) = fixture(&drifted)?;
             let drifted = drifted_library.programs()?.with_manifest_value(drifted)?;
             assert!(missing_live(&drifted, world, formats).is_err());
+
+            // Declared scratch: the FFN twin's 16-row chunk layout may need fewer bytes than
+            // its exact program and binds; more bytes fail closed, and a twin that declares no
+            // scratch rule (full attention) fails closed on any difference.
+            assert_eq!(live_scratch_rule(&names.ffn), cuteafd_ffi::LiveTwinScratch::WithinExact);
+            assert_eq!(live_scratch_rule(&names.global.attend), cuteafd_ffi::LiveTwinScratch::Exact);
+            let rescratched = |exact: &str, delta: i64| -> Value {
+                let mut manifest = live.clone();
+                let twin = format!("{exact}_live");
+                for e in manifest["programs"].as_array_mut().unwrap() {
+                    if e["name"] == twin.as_str() {
+                        let bytes = e["scratch_bytes_at_capacity"]["scratch"].as_i64().unwrap();
+                        e["scratch_bytes_at_capacity"]["scratch"] = json!(bytes + delta);
+                    }
+                }
+                manifest
+            };
+            let smaller = rescratched(&names.ffn, -612_864);
+            let (_smaller_fixture, smaller_library) = fixture(&smaller)?;
+            let smaller = smaller_library.programs()?.with_manifest_value(smaller)?;
+            assert!(missing_live(&smaller, world, formats)?.is_empty());
+            let (rank, scratch) = RankPrograms::load(&smaller, world, formats, 4096, 32768)?;
+            rank.bind_live(&smaller, world, formats)?;
+            assert!(rank.ffn.live().is_some());
+            let (_, exact_scratch) = RankPrograms::load(&programs, world, formats, 4096, 32768)?;
+            assert_eq!(scratch, exact_scratch, "the twin runs in the exact programs' scratch plane");
+            let bad = rescratched(&names.ffn, 1);
+            let (_bad_fixture, bad_library) = fixture(&bad)?;
+            let bad = bad_library.programs()?.with_manifest_value(bad)?;
+            let error = format!("{:#}", missing_live(&bad, world, formats).unwrap_err());
+            assert!(error.contains("outside the exact program"), "{error}");
+            // Full attention declares no rule (and its record pins the split-capacity extent).
+            let bad = rescratched(&names.global.attend, -1024);
+            let (_bad_fixture, bad_library) = fixture(&bad)?;
+            let bad = bad_library.programs()?.with_manifest_value(bad)?;
+            assert!(missing_live(&bad, world, formats).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_the_ffn_twins_declare_a_smaller_scratch_layout() {
+        use cuteafd_ffi::LiveTwinScratch::{Exact, WithinExact};
+        assert_eq!(live_scratch_rule("lfm3_tp1_ffn"), WithinExact);
+        assert_eq!(live_scratch_rule("lfm3_tp2_ffn"), WithinExact);
+        for name in ["lfm3_tp3_ffn", "lfm3_tp1_ffn_live", "lfm3_tp1_conv", "lfm3_tp1_full_gated_fp8", "ffn",
+                     "lfm3_tp1_embed", "lfm3_rope_tables"] {
+            assert_eq!(live_scratch_rule(name), Exact, "{name}");
+        }
     }
 }

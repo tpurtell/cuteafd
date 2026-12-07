@@ -13,7 +13,7 @@ pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaErr
 pub use families::kimi_k3_split::{KimiSplitError, KimiMlaSplit, KimiMlaRankBatch,
     KimiKdaCore, KimiKdaCoreWeights, KimiKdaCoreBatch};
 pub use shared::decode_step::{
-    live_program_name, validate_live_twin, DecodeStepHeader, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol,
+    live_program_name, validate_live_twin, validate_live_twin_with_scratch, DecodeStepHeader, LiveTwinScratch, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol,
     DECODE_STEP_FLAG_SPEC, LIVE_ROWS_POINTER,
 };
 pub use shared::vocab_head::{VOCAB_HEAD_ROWS_MAX, VOCAB_HEAD_ROWS_PASS};

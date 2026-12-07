@@ -11,9 +11,11 @@ TP ranks and every KV format.
 A twin keeps the exact program's operands plus a trailing ``live_rows_ptr``,
 its scalars, capacity, scratch and geometry plus ``live_rows: true``
 (``validate_live_twin`` in cuteafd-ffi, ``lfm3::validate_record_entry``). The
-bucket ``rows`` scalar still picks every route; ``*live_rows_ptr`` only bounds
-trip counts, row skips and masked stores, so a live row keeps the bits of an
-exact-row launch (SparkInfer #367 ``test_lfm3_live_rows_367_aot.py``).
+one declared exception is the W4A4 FFN twin: it cuts 16-row chunks where the
+exact program cuts 128-row chunks, so its scratch needs at most the exact
+program's bytes (``LiveTwinScratch::WithinExact``, cuteafd-loader
+``lfm3::programs::live_scratch_rule``). A live row keeps the bits of an
+exact-row launch (SparkInfer ``test_lfm3_live_rows_367_aot.py``).
 
 Not exported: ``rope_tables``, which fills once at startup.
 """
