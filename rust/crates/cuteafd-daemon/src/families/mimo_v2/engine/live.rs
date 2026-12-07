@@ -366,9 +366,9 @@ mod tests {
             .map(str::trim).filter(|line| !line.starts_with("//")).collect::<Vec<_>>();
         assert_eq!(guards, [
             "live_ptr: Cell<*const u32>,",
-            "bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),",
-            "if !self.live_ptr.get().is_null() {",
+            "decode_graphs: false, bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets::Off, bucketed: false, live_ptr: Cell::new(std::ptr::null()), graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),",
             "self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.preloads(name, self.bucketed))?;",
+            "if !self.live_ptr.get().is_null() {",
             "let media = media.filter(|request| !self.bucketed || !request.spans().is_empty());",
             "let padded = (graphed && self.bucketed && t != self.graph_rows(t))",
             ".then(|| tables.pad_to(self.graph_rows(t))).transpose()?;",
@@ -422,8 +422,9 @@ mod tests {
             "scalars": [{"name": "rows", "type": "int32"}, {"name": "deltas", "type": "int32"}],
             "scratch_bytes_at_capacity": {}});
         let live = [&exact[..], &["live_rows_ptr"]].concat();
-        let entries = vec![entry("mimof_norm", &exact), entry("mimof_norm_live", &live),
-            entry("mimof_norm_head_split", &exact)];
+        // The fixture config is the V2 Flash geometry: its programs are `mimo_*`.
+        let entries = vec![entry("mimo_norm", &exact), entry("mimo_norm_live", &live),
+            entry("mimo_norm_head_split", &exact)];
         fixture.register_programs(&library, &entries)?;
         fixture.register_reply(&library, 0, 0x6e6f726d, b'n')?;
         fixture.register_reply(&library, 1, 0x6e6f726d, b'N')?;
@@ -463,7 +464,7 @@ mod tests {
         engine.live_ptr.set(header.buffer.ptr.cast_const().cast());
         engine.run_on(0, false, "mimo_norm", &pointers, &scalars)?;
         let error = engine.run_on(0, false, "mimo_norm_head_split", &pointers, &scalars).unwrap_err();
-        assert!(format!("{error:#}").contains("mimof_norm_head_split_live"), "{error:#}");
+        assert!(format!("{error:#}").contains("mimo_norm_head_split_live"), "{error:#}");
         engine.live_ptr.set(std::ptr::null());
         engine.run_on(0, false, "mimo_norm", &pointers, &scalars)?;
         engine.run_on(0, false, "mimo_norm_head_split", &pointers, &scalars)?;
