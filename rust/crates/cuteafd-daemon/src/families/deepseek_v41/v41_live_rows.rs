@@ -29,7 +29,7 @@
 //! or the arithmetic route, which the host still selects from `B`. Every route
 //! threshold therefore sits on a ladder rung, checked by [`check_ladder`].
 use anyhow::Result;
-use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets,
+use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets, DecodeGraphState,
     zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
     ProjectionThreshold};
 
@@ -119,17 +119,18 @@ pub(crate) fn live_decode_requirements(library: &cuteafd_ffi::NativeLibrary) -> 
 }
 
 /// Resolves `--decode-graph-buckets` for this V4.1 instance through the shared
-/// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
-/// symbols or a straddled V4.1 route threshold; `auto` resolves like `on` on a
-/// [`QUALIFIED`] family but falls back to exact-row graphs instead of failing.
-pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
+/// resolver. `on` fails closed on `--decode-graphs false` or a zero graph
+/// reserve on every rank, missing `*_live` symbols or a straddled V4.1 route
+/// threshold; `auto` resolves like `on` on a [`QUALIFIED`] family but falls
+/// back to exact-row graphs instead of failing.
+pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into<DecodeGraphState>, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
     if mode != requested {
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs on an unqualified build");
     }
     let rungs = ladder(max_rows);
-    let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &rungs, requirements,
+    let active = resolve_decode_graph_buckets(FAMILY, mode, graphs, &rungs, requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
     if active { TAIL_CAPTURE_POLICY.validate("deepseek_v41 head/greedy/dSpark", None)?; }
     Ok(active)
@@ -366,6 +367,9 @@ mod tests {
         // `on` fails closed on eager decode, missing symbols and ineligible launches.
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true"), "{error}");
+        let error = resolve(DecodeGraphBuckets::On, QUALIFIED, DecodeGraphState::NoReserve, 64, ready).unwrap_err().to_string();
+        assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
+        assert!(!resolve(DecodeGraphBuckets::Auto, true, DecodeGraphState::NoReserve, 64, ready).unwrap());
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["cuteafd_v41_hc_pre_live".into()]);
         assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, missing).unwrap());
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing).unwrap_err().to_string();
