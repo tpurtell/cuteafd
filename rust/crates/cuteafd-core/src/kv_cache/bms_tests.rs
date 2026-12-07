@@ -282,6 +282,10 @@ fn units_end_on_pages_and_resumed_pages_first() {
     assert_eq!(unit_ends(100, 120, 2048), [120]);
     assert_eq!(unit_ends(100, 5000, 2048), [128, 2176, 4224, 5000]);
     assert!(prefill_unit_end(0, 300, 63).is_err(), "a unit holds at least one page");
+    // The last page of the address space ends at usize::MAX, not past it.
+    let (start, end) = (usize::MAX - 1, usize::MAX);
+    assert_eq!(prefill_unit_end(start, end, 64).unwrap(), end);
+    assert!(prefill_seals(start..end, end).is_ok(), "a mid-page unit ending at usize::MAX stays in its page");
     assert!(prefill_unit_end(300, 300, 64).is_err(), "nothing left to prefill");
     for start in [0, 1, 63, 64, 100, 4095] {
         for end in [start + 1, start + 63, start + 64, start + 65, start + 4097] {
@@ -353,6 +357,7 @@ fn decode_appends_split_at_every_page_end() {
     assert_eq!(pieces(64, 65), [64..65]);
     assert_eq!(pieces(10, 200), [10..64, 64..128, 128..192, 192..200]);
     assert!(pieces(5, 5).is_empty());
+    assert_eq!(pieces(usize::MAX - 1, usize::MAX), [usize::MAX - 1..usize::MAX], "the last page saturates");
     for (start, end) in [(0, 1), (63, 65), (1, 8192), (127, 129)] {
         let all = pieces(start, end);
         assert_eq!(all.first().map(|p| p.start), Some(start));
