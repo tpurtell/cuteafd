@@ -364,9 +364,9 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
 
     // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a
     //    Spark-attached ProgramKit for both decode_graphs=true and decode_graphs=false
-    //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON),
-    //    while preserving the unrelated qwen4moe:fp8 Spark-recipe refusal
-    //    (`placement_supported=false`) and Planned status (`executable=false`).
+    //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON).
+    //    The typed unit-lookup Spark recipe admits WIP serving at one and two prefill
+    //    waves while the family stays Planned (`executable=false`).
     let spark_kit_dir = tempfile::tempdir().unwrap();
     let (spark_manifest_path, _spark_lib_path) = build_union_program_kit(spark_kit_dir.path(), true).unwrap();
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
@@ -374,11 +374,12 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             ("SingleSparks", 1usize, 138u64 << 20),
             ("DualSparks", 2usize, 142u64 << 20),
         ] {
-            for decode_graphs in [true, false] {
+            for (decode_graphs, waves) in [(true, 1), (false, 1), (true, 2)] {
                 let mut opts = make_options(rtx_gpus, decode_graphs, Some(spark_manifest_path.clone()), MediaMode::Off);
                 opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
                 opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
                 opts.layout.as_mut().unwrap().prefill_rows = 2048;
+                opts.layout.as_mut().unwrap().prefill_waves = waves;
                 let report = input.plan(&opts).unwrap();
                 assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{label} graphs={decode_graphs}");
                 assert!(
@@ -394,9 +395,18 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                     "{label} decode_graphs={decode_graphs} must not hit QwenMoe placement or graph refusal: {:?}",
                     report.hints,
                 );
-                // Preserve the unrelated qwen4moe:fp8 Spark-recipe refusal (not weakened by graph calibration).
-                assert!(!report.placement_supported, "{label} graphs={decode_graphs} preserves qwen4moe:fp8 Spark-recipe refusal");
-                assert!(!report.wip_launchable() && !report.executable(), "{label} graphs={decode_graphs}");
+                assert!(report.fits && report.placement_supported, "{label} graphs={decode_graphs}: {:?}", report.hints);
+                if waves > 1 {
+                    assert_eq!((report.prefill_waves, report.prefill_unit_rows), (Some(waves), Some(2048)), "{label}");
+                }
+                assert_eq!(report.experts.as_ref().unwrap().spark_worlds, crate::plan::experts::TRANSPORT_WORLDS);
+                assert!(report.wip_launchable() && !report.executable(), "{label} graphs={decode_graphs}");
+                let options = crate::plan::deployment::DeploymentOptions { rtx_gpus,
+                    peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
+                let deployment = crate::plan::deployment::DeploymentSpec::from_report(&report, &options).unwrap();
+                assert_eq!((deployment.spark_expert_world, Some(deployment.prefill_waves)), (4, report.prefill_waves));
+                // Unit-lookup ranks bind the sealed kit's programs, not an fp8/ package tree.
+                assert!(deployment.artifact_requirements.spark_packages.is_empty(), "{label}");
                 let layout = report.memory_layout.as_ref().expect("solved Spark memory layout");
                 for device in &layout.devices {
                     let graph_items: Vec<_> = device
@@ -431,4 +441,54 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         .unwrap();
     assert!(!vision.fits && !vision.placement_supported);
     assert!(!vision.native_serving_admitted && !vision.wip_launchable() && !vision.executable());
+}
+
+#[test]
+fn spark_unit_lookup_recipe_matches_every_runtime_rank_arena() {
+    use crate::placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome};
+    use crate::plan::experts::{spark_package_recipe, spark_recipe, spark_serving_recipe, SparkPackageRecipe,
+        SparkRecipeRefusal, TRANSPORT_WORLDS};
+    let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
+    let mut geometries = std::collections::BTreeSet::new();
+    for world in TRANSPORT_WORLDS {
+        // The fixed-width recipes stay refused: they cannot describe the first-unit lookup.
+        assert!(matches!(spark_recipe(PACKAGE, 512, world), Err(SparkRecipeRefusal::MissingPackage { .. })));
+        assert!(spark_serving_recipe(PACKAGE, 512, world).is_err());
+        let Ok(SparkPackageRecipe::UnitLookup(recipe)) = spark_package_recipe(PACKAGE, 512, world) else {
+            panic!("TP{world} has no unit-lookup recipe");
+        };
+        assert_eq!((recipe.package, recipe.world, recipe.experts, recipe.unit_columns, recipe.units_per_expert),
+            (PACKAGE, world, 256, 128, 4));
+        let mut owned = vec![0usize; world];
+        for layer in 0..=cfg.layers {
+            for rank in 0..world {
+                let home = ExpertHome::Spark { world, rank };
+                let mtp = layer == cfg.layers;
+                let range = if mtp { 0..0 } else { layer..layer + 1 };
+                let arena = ExpertArena::assigned(&cfg, home, range, mtp).unwrap();
+                let runtime = &arena[0].layers[0];
+                let (map, compact) = recipe.rank_layer(rank, layer).unwrap();
+                assert_eq!(&map, runtime.map(), "TP{world} rank {rank} layer {layer}");
+                assert_eq!(compact.first_unit, runtime.first_unit().to_vec(), "TP{world} rank {rank} layer {layer}");
+                assert_eq!(runtime.program(), format!("qwen4moe_w8a8_h2048_i512_u{}", compact.units_per_present));
+                assert!(recipe.rank_geometries.contains(&(compact.units_per_present, compact.owned_units())));
+                owned[rank] += compact.owned_units();
+            }
+        }
+        // Every source unit of all 41 routed layers has exactly one owner.
+        assert_eq!(owned.iter().sum::<usize>(), 41 * 256 * 4, "TP{world}");
+        let widest = recipe.rank_geometries.iter().map(|&(_, units)| units).max().unwrap();
+        assert_eq!(recipe.widest_share(), widest as f64 / 1024.0);
+        geometries.extend(recipe.rank_geometries);
+    }
+    // Exactly the ten static rank slices the sealed qwen4moe ProgramKit links per capacity.
+    assert_eq!(geometries.into_iter().collect::<Vec<_>>(), [(1, 128), (1, 146), (1, 147), (1, 170), (1, 171),
+        (1, 204), (1, 205), (1, 256), (2, 512), (4, 1024)]);
+    for (intermediate, world) in [(640, 4), (512, 0), (512, 9)] {
+        assert!(matches!(spark_package_recipe(PACKAGE, intermediate, world),
+            Err(SparkRecipeRefusal::GeometryInvalid { .. })), "{intermediate} TP{world}");
+    }
+    // Other packages keep their fixed-width recipe; a mix with the unit-lookup package refuses.
+    assert!(matches!(spark_package_recipe("mimop:fp8", 2048, 6), Ok(SparkPackageRecipe::FixedWidth(_))));
+    assert!(spark_package_recipe(&format!("{PACKAGE} + qwen4:fp8"), 512, 4).is_err());
 }

@@ -182,6 +182,29 @@ pub fn layer_rule(units: usize, world: usize) -> UnitRule {
     }
 }
 
+/// Ownership of unit-major packages that store whole units of each present expert
+/// behind a compact first-unit lookup: exact-even splits stay contiguous, uneven
+/// splits rotate by layer, and worlds wider than an expert's units rotate across
+/// experts so every rank still holds whole units.
+pub fn unit_lookup_rule(units: usize, world: usize) -> UnitRule {
+    if world > units { UnitRule::Rotated } else { layer_rule(units, world) }
+}
+
+/// A rank map packed for a compact first-unit lookup: present experts each own
+/// `units_per_present` consecutive slots in global expert order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactUnits {
+    pub units_per_present: usize,
+    /// Per global expert, its first packed slot, or -1 when the rank holds none of it.
+    pub first_unit: Vec<i16>,
+}
+
+impl CompactUnits {
+    pub fn owned_units(&self) -> usize {
+        self.first_unit.iter().filter(|&&first| first >= 0).count() * self.units_per_present
+    }
+}
+
 /// One adjacent exact shard, rotated by layer only when native units do not
 /// divide evenly. Logical and resident columns are the same interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +355,22 @@ impl RankUnits {
         self.experts.iter().map(Vec::len).sum()
     }
 
+    /// The compact first-unit lookup of this map. Refuses a rank whose present
+    /// experts own different unit counts: one static program serves one count.
+    pub fn compact_first_units(&self) -> Result<CompactUnits, UnitMapError> {
+        let units_per_present = self.experts.iter().map(Vec::len).find(|&len| len > 0)
+            .ok_or(UnitMapError::Geometry)?;
+        let mut offset = 0usize;
+        let first_unit = self.experts.iter().map(|units| {
+            if units.is_empty() { return Ok(-1); }
+            if units.len() != units_per_present { return Err(UnitMapError::Geometry); }
+            let first = i16::try_from(offset).map_err(|_| UnitMapError::Geometry)?;
+            offset += units.len();
+            Ok(first)
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(CompactUnits { units_per_present, first_unit })
+    }
+
     /// Canonical little-endian seal of geometry and source units, not host paths.
     pub fn fingerprint(&self) -> String {
         let mut hash = Sha256::new();
@@ -378,6 +417,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn compact_first_units_pack_present_experts_and_refuse_mixed_counts() {
+        // 256 experts of four 128-column units: TP1/2/4 contiguous, TP3 layer-rotated, TP5+ rotated.
+        let rules: Vec<_> = (1..=8).map(|world| unit_lookup_rule(4, world)).collect();
+        assert_eq!(rules, [UnitRule::Contiguous, UnitRule::Contiguous, UnitRule::LayerRotation,
+            UnitRule::Contiguous, UnitRule::Rotated, UnitRule::Rotated, UnitRule::Rotated, UnitRule::Rotated]);
+        for layer in 0..3 {
+            let counts: Vec<_> = (0..3).map(|rank| {
+                let map = RankUnits::new(unit_lookup_rule(4, 3), 256, 512, 128, layer, 3, rank).unwrap();
+                let compact = map.compact_first_units().unwrap();
+                assert_eq!(compact.owned_units(), map.resident_units());
+                assert_eq!(compact.first_unit[1], compact.units_per_present as i16);
+                compact.units_per_present
+            }).collect();
+            assert_eq!(counts.iter().sum::<usize>(), 4);
+            assert_eq!(counts[layer % 3], 2, "layer {layer}: {counts:?}");
+        }
+        let six = RankUnits::new(unit_lookup_rule(4, 6), 256, 512, 128, 0, 6, 1).unwrap().compact_first_units().unwrap();
+        assert_eq!((six.units_per_present, six.owned_units()), (1, 171));
+        assert!(six.first_unit.iter().any(|&first| first < 0));
+        // A per-expert rotation at TP3 gives one rank both 1- and 2-unit experts.
+        let mixed = RankUnits::new(UnitRule::Rotated, 256, 512, 128, 0, 3, 0).unwrap();
+        assert_eq!(mixed.compact_first_units(), Err(UnitMapError::Geometry));
+    }
 
     #[test]
     fn every_unit_has_one_owner_and_each_expert_is_balanced() {

@@ -163,7 +163,12 @@ impl<'a> DeploymentSpec<'a> {
             if native.is_none() {
                 for package in experts.package.split(" + ") {
                     let package = package.split_whitespace().next().context("expert package key")?;
-                    let recipe = super::experts::spark_recipe(package, intermediate, topology.tp)?;
+                    // Unit-lookup ranks bind programs from the sealed ProgramKit the
+                    // placement adapter attested; they read no fp8/ package directory.
+                    let recipe = match super::experts::spark_package_recipe(package, intermediate, topology.tp)? {
+                        super::experts::SparkPackageRecipe::FixedWidth(recipe) => recipe,
+                        super::experts::SparkPackageRecipe::UnitLookup(_) => continue,
+                    };
                     if !recipe.native_artifacts.is_empty() { continue; }
                     let (family, format) = package.split_once(':').context("expert package format")?;
                     let (root, layouts) = if let Some(tiers) = format.strip_prefix("exl3-") {

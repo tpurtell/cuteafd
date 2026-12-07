@@ -1774,7 +1774,7 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
             }
         }
         if let Some(intermediate) = spec.moe.as_ref().map(|moe| moe.intermediate) {
-            first.spark_worlds.retain(|&world| experts::spark_recipe(&first.package, intermediate, world).is_ok());
+            first.spark_worlds.retain(|&world| experts::spark_package_recipe(&first.package, intermediate, world).is_ok());
         }
         first
     });
@@ -1784,8 +1784,9 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
         let share = |ranks: usize| -> Option<f64> {
             let contract = contract.as_ref()?;
             let i = intermediate?;
-            let recipe = match experts::spark_recipe(&contract.package, i, ranks) {
-                Ok(recipe) => recipe,
+            let recipe = match experts::spark_package_recipe(&contract.package, i, ranks) {
+                Ok(experts::SparkPackageRecipe::FixedWidth(recipe)) => recipe,
+                Ok(experts::SparkPackageRecipe::UnitLookup(recipe)) => return Some(recipe.widest_share()),
                 Err(_) => return experts::stored_slice(i, contract.block, ranks)
                     .map(|slice| slice as f64 / i as f64),
             };
@@ -1843,7 +1844,7 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
                     });
                 } else if !contract.spark_worlds.contains(&ranks) {
                     report.placement_supported = false;
-                    let refusal = intermediate.and_then(|i| experts::spark_recipe(&contract.package, i, ranks).err());
+                    let refusal = intermediate.and_then(|i| experts::spark_package_recipe(&contract.package, i, ranks).err());
                     report.hints.push(Hint {
                         what: refusal.as_ref().map(ToString::to_string).unwrap_or_else(||
                             format!("no {} layout for {ranks} Spark ranks (this build packages {:?})",

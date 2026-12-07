@@ -125,6 +125,90 @@ pub enum SparkRecipeRefusal {
     Placement(cuteafd_core::tp_units::UnitMapError),
 }
 
+/// Typed Spark recipe of a unit-major package (`qwen4moe:fp8`): each rank stores the
+/// whole native units it owns of every present expert, packed in global expert order
+/// behind a compact per-expert first-unit lookup, and binds one routed program per
+/// static `(units per present expert, owned units)` rank geometry. Rank extents vary by
+/// expert and layer, so a fixed-width [`SparkRecipe`] cannot describe this package.
+/// The Spark runtime packs exactly these maps (`moe_experts::ExpertArena`); the sealed
+/// ProgramKit attests each rank-layer binding when the placement adapter solves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitLookupRecipe {
+    pub package: &'static str,
+    pub world: usize,
+    pub experts: usize,
+    pub unit_columns: usize,
+    pub units_per_expert: usize,
+    pub rule: cuteafd_core::tp_units::UnitRule,
+    /// Every static rank geometry `(units per present expert, owned units)` over all layer rotations.
+    pub rank_geometries: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl UnitLookupRecipe {
+    /// The unit map and compact lookup of `rank` in `layer`, as the Spark arena packs it.
+    pub fn rank_layer(&self, rank: usize, layer: usize)
+        -> Result<(cuteafd_core::tp_units::RankUnits, cuteafd_core::tp_units::CompactUnits), cuteafd_core::tp_units::UnitMapError> {
+        let map = cuteafd_core::tp_units::RankUnits::new(self.rule, self.experts,
+            self.units_per_expert * self.unit_columns, self.unit_columns, layer, self.world, rank)?;
+        let compact = map.compact_first_units()?;
+        Ok((map, compact))
+    }
+
+    /// The widest rank-layer's share of the routed source bytes.
+    pub fn widest_share(&self) -> f64 {
+        let widest = self.rank_geometries.iter().map(|&(_, owned)| owned).max().unwrap_or(0);
+        widest as f64 / (self.experts * self.units_per_expert) as f64
+    }
+}
+
+/// A Spark package recipe of either storage kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparkPackageRecipe {
+    FixedWidth(SparkRecipe),
+    UnitLookup(UnitLookupRecipe),
+}
+
+/// The registered recipe of `package` at `world`: the unit-lookup recipe of a
+/// unit-major package, else the fixed-width [`spark_recipe`]. A unit-lookup package
+/// never mixes with another format; `spark_recipe` refuses such a mix.
+pub fn spark_package_recipe(package: &str, intermediate: usize, world: usize)
+    -> Result<SparkPackageRecipe, SparkRecipeRefusal> {
+    let key = package.split_whitespace().next().unwrap_or(package);
+    if !package.contains(" + ") && key == crate::placement::families::qwen4::moe_experts::PACKAGE {
+        return qwen4moe_recipe(intermediate, world).map(SparkPackageRecipe::UnitLookup);
+    }
+    spark_recipe(package, intermediate, world).map(SparkPackageRecipe::FixedWidth)
+}
+
+/// `qwen4moe:fp8`: 256 experts of four 128-column E4M3 units (FP32 128x128 scales).
+/// Every transport world gives each rank-layer one uniform present-expert count.
+fn qwen4moe_recipe(intermediate: usize, world: usize) -> Result<UnitLookupRecipe, SparkRecipeRefusal> {
+    use cuteafd_core::tp_units::unit_lookup_rule;
+    const UNIT: usize = 128;
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let units = geometry.intermediate as usize / UNIT;
+    if intermediate != geometry.intermediate as usize || !TRANSPORT_WORLDS.contains(&world) {
+        return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block: UNIT });
+    }
+    let mut recipe = UnitLookupRecipe {
+        package: crate::placement::families::qwen4::moe_experts::PACKAGE,
+        world,
+        experts: geometry.experts as usize,
+        unit_columns: UNIT,
+        units_per_expert: units,
+        rule: unit_lookup_rule(units, world),
+        rank_geometries: Default::default(),
+    };
+    // Ownership depends on the layer only modulo the world.
+    for layer in 0..world {
+        for rank in 0..world {
+            let (_, compact) = recipe.rank_layer(rank, layer).map_err(SparkRecipeRefusal::Placement)?;
+            recipe.rank_geometries.insert((compact.units_per_present, compact.owned_units()));
+        }
+    }
+    Ok(recipe)
+}
+
 /// Enumerate recipes from the format policy and checkpoint geometry.
 pub fn spark_worlds(package: &str, intermediate: usize) -> Vec<usize> {
     TRANSPORT_WORLDS.into_iter().filter(|&world| spark_recipe(package, intermediate, world).is_ok()).collect()
@@ -287,8 +371,9 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     }
     let key = package.split_whitespace().next().unwrap_or(package);
     let (family, format) = key.split_once(':').ok_or_else(|| SparkRecipeRefusal::UnknownPackage(package.into()))?;
-    // Its per-expert compact first-unit lookup has a separate typed recipe. A fixed-width
-    // serving recipe cannot describe or attest this package, even at matching widths.
+    // Its per-expert compact first-unit lookup has a separate typed recipe
+    // (`spark_package_recipe`). A fixed-width serving recipe cannot describe or attest
+    // this package, even at matching widths.
     if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
