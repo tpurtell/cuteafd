@@ -103,10 +103,10 @@ v41_nvfp4_aot=OFF
 exlr8_aot="${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
 case "$exlr8_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_EXLR8_AOT must be ON or OFF, got: $exlr8_aot" >&2; exit 2 ;; esac
 # Coordinator namespaces that export zero-waste *_live decode programs (#300):
-# comma- or semicolon-separated, default the qualified glmf,minimax,dsv4,glm,ml4
+# comma- or semicolon-separated, default the qualified glmf,minimax,dsv4,glm,ml4,step5
 # (the CMake default), empty disables. Always passed explicitly so a reused build
 # tree's CMake cache never keeps an earlier list.
-live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4}"
+live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5}"
 [[ "$live_row_families" =~ ^([a-z][a-z0-9_]*([,;][a-z][a-z0-9_]*)*)?$ ]] ||
   { echo "CUTEAFD_WIP_LIVE_ROW_FAMILIES must be a comma-separated list of live-row namespaces, got: $live_row_families" >&2; exit 2; }
 live_row_families="${live_row_families//,/;}"

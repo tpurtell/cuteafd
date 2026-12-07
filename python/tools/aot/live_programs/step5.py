@@ -1,6 +1,7 @@
 """Zero-waste ``*_live`` Step-5 decode section programs (#319, #300 W2).
 
-Opt-in only (``--live-rows step5``): default exports are unchanged. For each
+Namespace ``step5`` (``--live-rows step5``; in the default ``CUTEAFD_LIVE_ROW_FAMILIES``
+since Step-5 qualified in #319): without it Step-5 exports are unchanged. For each
 Step-5 geometry (``step5`` 64 heads, ``step52`` the two-GPU head split) this
 appends the ``*_live`` twin of every program a bucketed decode section launches
 (norms, rope norms, BF16 projections, pointwise joins, region scores and

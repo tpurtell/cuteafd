@@ -31,10 +31,12 @@ use std::{cell::Cell, ffi::c_void};
 /// Family name the shared resolver logs and errors with.
 pub(super) const FAMILY: &str = "step5";
 
-/// Whether Step-5 bucketed decode graphs have cleared bitwise `spec == decode`,
-/// fidelity, graph VRAM and ABBA qualification. Until then the default `auto`
-/// keeps exact-row graphs; only an explicit `on` captures buckets.
-pub(super) const QUALIFIED: bool = false;
+/// Step-5 bucketed decode graphs have cleared bitwise `spec == decode` (10/10,
+/// lossless 10/10) and the paired-median card bar (#319), so `auto` captures
+/// buckets when every `*_live` program and symbol is present and thresholds
+/// align, and keeps exact-row graphs otherwise; `on` fails closed on anything
+/// missing; `off` stays exact-row.
+pub(super) const QUALIFIED: bool = true;
 
 /// Head, greedy and the MTP predictor stay outside the bucketed graphs.
 pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
@@ -48,7 +50,7 @@ pub(super) const DECODE_ROWS: usize = 64;
 /// floored to the staging region granularity).
 pub(super) const HEADER_BYTES: usize = 256;
 
-/// The mode Step-5 resolves: `auto` on an unqualified family stays exact-row.
+/// The mode Step-5 resolves: `auto` on an unqualified build stays exact-row.
 pub(super) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
     match requested {
         DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
@@ -137,7 +139,8 @@ pub(super) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
 
 /// Resolves `--decode-graph-buckets` through the shared resolver. `on` fails
 /// closed on `--decode-graphs false`, a missing `*_live` program or symbol and
-/// a straddled route; `auto` stays exact-row until [`QUALIFIED`].
+/// a straddled route; `auto` resolves like `on` on a [`QUALIFIED`] family but
+/// falls back to exact-row graphs instead of failing.
 pub(super) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements, thresholds: &[ProjectionThreshold]) -> Result<bool> {
     let mode = effective_mode(requested, qualified);
@@ -317,19 +320,24 @@ mod tests {
     }
 
     #[test]
-    fn auto_is_unchanged_until_qualified_and_on_fails_closed() {
+    fn step5_is_qualified_so_auto_captures_buckets_and_on_fails_closed() {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
+        assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, QUALIFIED), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, QUALIFIED), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, QUALIFIED), DecodeGraphBuckets::Off);
         let probed = Cell::new(false);
-        let watch = || { probed.set(true); ready() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, watch, &[]).unwrap());
+        assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, || { probed.set(true); ready() }, &[]).unwrap());
+        assert!(probed.get(), "qualified auto probes the live requirements");
+        let probed = Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Auto, false, true, 64, || { probed.set(true); ready() }, &[]).unwrap());
         assert!(!probed.get(), "unqualified auto never probes or captures buckets");
-        assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, ready, &[]).unwrap());
+        let probed = Cell::new(false);
+        assert!(!resolve(DecodeGraphBuckets::Off, QUALIFIED, true, 64, || { probed.set(true); ready() }, &[]).unwrap());
+        assert!(!probed.get(), "off never probes");
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, false, 64, ready, &[]).unwrap());
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ready, &[]).unwrap());
-        assert!(resolve(DecodeGraphBuckets::Auto, true, true, 64, ready, &[]).unwrap());
         // `on` fails closed: eager decode, a missing twin, an ineligible launch,
         // a straddled route; a qualified `auto` falls back to exact rows instead.
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, ready, &[]).unwrap_err().to_string();
@@ -337,13 +345,13 @@ mod tests {
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["step5_hidden_norm_live".into()]);
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, missing, &[]).unwrap_err().to_string();
         assert!(error.contains("step5_hidden_norm_live") && error.contains(FAMILY), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, missing, &[]).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, missing, &[]).unwrap());
         let ineligible = || LiveDecodeRequirements::ineligible("context split");
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible, &[]).is_err());
         let straddled = thresholds(&[], &[24]);
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ready, &straddled).unwrap_err().to_string();
         assert!(error.contains("step5.program_route"), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, ready, &straddled).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, ready, &straddled).unwrap());
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
     }
 
@@ -357,7 +365,7 @@ mod tests {
         let probe = || LiveDecodeRequirements::checked(Vec::new(), missing_abi(&library));
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, probe, &[]).unwrap_err().to_string();
         assert!(error.contains("cuteafd_router_select_live"), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, probe, &[])?);
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, probe, &[])?);
         Ok(())
     }
 

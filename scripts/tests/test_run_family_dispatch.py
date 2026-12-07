@@ -9307,10 +9307,13 @@ def test_v4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, gr
     ("on", "off", None),
     ("on", "on", None),
     ("off", "auto", None),
+    ("off", "off", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_step5_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+def test_step5_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # Step-5 is qualified (#319): unset reaches serve-step5 as its auto default (buckets on
+    # when every twin is present); explicit values are forwarded, `on` failing closed there.
     from test_serve_launch_new_families import STEP5
     keys = f"DECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if buckets is not None:
