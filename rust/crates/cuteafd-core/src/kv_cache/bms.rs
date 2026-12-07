@@ -120,8 +120,10 @@ pub const KV_BMS_LAUNCH_ROWS_OWNER: &str = "kv bms launch rows";
 
 /// One device's launch rows (RFC C4): the BF16 BMS channels of every row of one launch, which
 /// a BMS writer leaves for the prefill seals that read a page from the launch itself
-/// ([`prefill_seal_rows`]). Rows are laid out like staging rows, `channels x 2` B apart;
-/// every BMS layer of a launch reuses it (a layer's seals run before the next layer writes).
+/// ([`prefill_seal_rows`]; sparkinfer `seal_gqa_bms_pages_from_kv(k, v, ..)`): the keys'
+/// block, contiguous `[rows, kv_heads, k_dim]`, then the values' block at
+/// [`Self::value_offset`] (`i8:i4m`: the values alone). Every BMS layer of a launch reuses it
+/// (a layer's seals run before the next layer writes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BmsLaunchRows {
     /// The widest launch's rows.
@@ -137,6 +139,12 @@ impl BmsLaunchRows {
             .ok_or(BmsError::Overflow { slots: self.rows, layers: 1, channels: self.channels })
     }
 
+    /// Byte offset of the values' block after a keys' block of `key_channels` per row (0 when
+    /// only the values carry means).
+    pub fn value_offset(self, key_channels: usize) -> Option<usize> {
+        self.rows.checked_mul(key_channels)?.checked_mul(STAGED_BYTES)
+    }
+
     /// The admission owner of these rows.
     pub fn owner(self) -> Result<ReserveComponent, BmsError> {
         Ok(ReserveComponent { name: KV_BMS_LAUNCH_ROWS_OWNER.into(), bytes: self.bytes()? })
@@ -146,12 +154,12 @@ impl BmsLaunchRows {
 /// The one admission owner of every device seal list.
 pub const KV_BMS_SEAL_LIST_OWNER: &str = "kv bms seal list";
 
-/// Bytes of one seal-list entry: `i32` request slot, pool page, first row in that page and
-/// launch row (`-1`: from staging).
+/// Bytes one seal-list entry reserves: four `i32` arrays of `entries` each, the staging seals'
+/// `source_slots` and `page_ids` and the launch-row seals' `token_starts` and `page_ids`.
 pub const KV_BMS_SEAL_ENTRY_BYTES: usize = 16;
 
-/// One device's seal list (RFC C4): the stream-ordered `i32 [entries][4]` table a seal launch
-/// reads, uploaded before each launch. One launch seals at most one page per request slot
+/// One device's seal list (RFC C4): the stream-ordered `i32` arrays the seal launches read,
+/// uploaded before each launch. One launch seals at most one page per request slot
 /// after a commit (the verify clamp) and, in prefill, at most `launch_rows / 64` whole pages
 /// plus one page per request, so `slots + launch_rows / 64` entries cover both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

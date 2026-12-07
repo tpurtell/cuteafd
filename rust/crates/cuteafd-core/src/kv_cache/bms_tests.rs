@@ -346,6 +346,9 @@ fn seal_lists_cover_a_commit_and_a_prefill_launch() {
     let rows = BmsLaunchRows { rows: 4096, channels: crate::GqaBmsKvLayout::I4m.channels(8, 128, 128) };
     assert_eq!(rows.owner(), Ok(ReserveComponent { name: "kv bms launch rows".into(), bytes: 16 << 20 }));
     assert!(BmsLaunchRows { rows: usize::MAX, channels: 2 }.bytes().is_err());
+    // The values' block follows the keys' 4096 x 8 x 128 BF16.
+    assert_eq!(rows.value_offset(8 * 128), Some(8 << 20));
+    assert_eq!(rows.value_offset(0), Some(0));
 }
 
 /// MLA BMS (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): every written row is staged, a page a
