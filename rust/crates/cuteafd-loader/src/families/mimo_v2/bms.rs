@@ -107,6 +107,31 @@ mod tests {
         }
     }
 
+    /// BMS pages are the full-attention layers' only (MiMo's SWA and sink layers refuse them,
+    /// sparkinfer `mimo_attention.py` `_check_kv`): with `i4m`/`i8:i4m` on the full layers, every
+    /// sliding layer keeps its own record and programs, and the BMS layers are exactly the full
+    /// layers in model order.
+    #[test]
+    fn bms_applies_to_the_full_layers_and_rings_keep_their_format() {
+        let cfg = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
+        let full_layers = cfg.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+        assert!(full_layers > 0 && full_layers < cfg.layers, "the fixture mixes full and sliding layers");
+        for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+            for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Fp8, MimoKvLayout::I8] {
+                let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(layout), sliding: sliding.into() };
+                assert_eq!(kv.record_layout(MimoAttention::Full), MimoServingKvLayout::Bms(layout));
+                assert_eq!(kv.record_layout(MimoAttention::Sliding), sliding.into(), "rings keep their format");
+                assert_eq!(MimoBmsRank::new(&cfg, kv, cfg.layers).unwrap().layers, full_layers);
+                // Only full-layer programs take the BMS tag: no sliding program of it exists.
+                let tag = layout.program_suffix();
+                assert!(kv.program_enabled(&format!("mimof_full_qkv_post{tag}")));
+                for stem in [format!("swa_qkv_post{tag}"), format!("swa_attention{tag}_decode_m64")] {
+                    assert!(!cuteafd_core::coordinator_programs::p3c_staged_kv_program(&format!("mimof_{stem}")), "{stem}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn verify_rows_past_a_page_refuse_staging() {
         let cfg = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
