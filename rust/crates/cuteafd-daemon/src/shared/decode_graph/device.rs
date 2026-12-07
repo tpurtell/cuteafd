@@ -45,6 +45,9 @@ impl BankLaunches {
 
     pub(super) fn set_lane(&self, lane: usize) { self.lane.store(lane as u8, Ordering::Release); }
 
+    /// Physical device of the owning bank.
+    pub(super) fn device(&self) -> i32 { self.device }
+
     #[inline]
     pub(crate) fn record(&self) {
         let cycle = self.cycle.load(Ordering::Relaxed) as usize;
