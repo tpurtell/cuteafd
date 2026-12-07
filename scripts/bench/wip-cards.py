@@ -4311,7 +4311,8 @@ got=marker(p)
 if got is not None:
     assert got==owner, 'foreign WIP owner task='+str(got.get('task') if isinstance(got,dict) else got)
 elif legacy!=p and marker(legacy) is not None:
-    assert marker(legacy)==owner, 'foreign WIP owner (pre-PeerSwarm marker)'
+    old=marker(legacy)
+    assert old==owner, 'foreign WIP owner (pre-PeerSwarm marker) task='+str(old.get('task') if isinstance(old,dict) else old)
     assert not any(p.iterdir()) or sealed_payload(p,INSTANCE), 'a pre-PeerSwarm marker vouches only for slots sealed for this instance'
 elif any(p.iterdir()):
     slots=p/'slots'

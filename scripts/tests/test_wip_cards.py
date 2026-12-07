@@ -6160,3 +6160,11 @@ def test_claim_root_foreign_owner_names_task_and_remedy(tmp_path, monkeypatch):
     text = str(caught.value)
     assert 'fo-test' in text and "'other-task'" in text and 'use a fresh instance name' in text and 'SCRIPT' not in text
     assert 'foreign WIP owner task=' in script
+
+
+def test_legacy_marker_foreign_owner_names_task_and_remedy():
+    error = subprocess.CalledProcessError(1, ['python3', '-c', 'X'], stderr="AssertionError: foreign WIP owner (pre-PeerSwarm marker) task='old-task'\n")
+    text = str(cards.inline_check_error(error, 'raptor', 'owner marker', 'fo-test'))
+    assert 'fo-test' in text and "'old-task'" in text and 'use a fresh instance name' in text
+    script = cards.owner_marker_script(str(cards.cuteafd_paths.builds_root(cards.REPO) / 'wip-fo-test'), 'mine', 'fo-test', 's', 'a' * 40, local=True)
+    assert '(pre-PeerSwarm marker) task=' in script
