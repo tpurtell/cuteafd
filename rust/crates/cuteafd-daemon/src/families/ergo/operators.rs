@@ -122,6 +122,11 @@ impl<'a> Mxfp4Rank<'a> {
         self.kernel.missing_live()
     }
 
+    /// Loads the `_live` twin once bucketed decode resolves active.
+    pub(crate) fn bind_live(&mut self) -> Result<()> {
+        self.kernel.bind_live()
+    }
+
     /// # Safety
     /// The caller keeps all arena/row/graph owners live on the active stream device.
     /// `identity_map` must be the ascending U32 indexes 0..rows. IDs are U32.
@@ -176,6 +181,11 @@ impl<'a> CoordinatorCombine<'a> {
     /// The `_live` twin a bucketed local combine needs and the package lacks.
     pub(crate) fn missing_live(&self) -> Option<String> {
         self.kernel.missing_live()
+    }
+
+    /// Loads the `_live` twin once bucketed decode resolves active.
+    pub(crate) fn bind_live(&mut self) -> Result<()> {
+        self.kernel.bind_live()
     }
 
     /// # Safety

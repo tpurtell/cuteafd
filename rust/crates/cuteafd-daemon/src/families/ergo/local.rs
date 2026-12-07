@@ -278,6 +278,13 @@ impl<'a> LocalRank<'a> {
             Backend::Exl3 { kernel, .. } => kernel.missing_live(),
         }
     }
+    /// Loads the local-expert `_live` twin once bucketed decode resolves active.
+    pub(crate) fn bind_live(&mut self) -> Result<()> {
+        match &mut self.backend {
+            Backend::Mxfp4 { kernel, .. } => kernel.bind_live(),
+            Backend::Exl3 { kernel, .. } => kernel.bind_live(),
+        }
+    }
     pub(crate) fn enqueue(
         &self,
         layer: usize,
