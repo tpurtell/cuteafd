@@ -5,13 +5,13 @@ use crate::{
     CuteafdDeviceBuffer as Buffer,
 };
 use std::ffi::c_void;
-use cuteafd_core::GqaPlaneIntKvLayout;
+use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaPlaneIntKvLayout, KV_BMS_PAGE_VERSION};
 pub mod producers;
 pub mod forward;
 pub mod wire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EntryValidator { Producer, Forward, Wire }
+pub(crate) enum EntryValidator { Producer, Forward, Wire, Seal }
 
 /// Producer stems are family-owned; unrecognized MiniMax entries retain the
 /// strict MSA validator rather than being accepted by a prefix alone.
@@ -23,7 +23,27 @@ pub(crate) fn entry_validator(name: &str) -> Option<EntryValidator> {
         Some(EntryValidator::Forward)
     } else if name == wire::NAME {
         Some(EntryValidator::Wire)
+    } else if bms_seal_layout(name).is_some() {
+        Some(EntryValidator::Seal)
     } else { None }
+}
+
+/// The BMS layout of a seal export name (`minimax[_h2]_bms_seal{suffix}`).
+fn bms_seal_layout(name: &str) -> Option<GqaBmsKvLayout> {
+    let (base, layout) = KvLayout::split_export_name(name);
+    layout.bms().filter(|_| matches!(base, "minimax_bms_seal" | "minimax_h2_bms_seal"))
+}
+
+/// A seal export's ABI: [`BMS_SEAL_POINTERS`] and one `int32` seal count; its page and
+/// staging geometry is checked against the family's storage when it is bound.
+fn validate_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
+    let layout = bms_seal_layout(&spec.name).ok_or_else(|| invalid("unknown BMS seal program"))?;
+    if spec.geometry["kv_cache"] != layout.label() || spec.scalar_kinds != b"i" || !spec.scratch.is_empty()
+        || spec.pointers.iter().map(String::as_str).ne(BMS_SEAL_POINTERS)
+        || entry["scalars"].as_array().is_none_or(|scalars| scalars.len() != 1 || scalars[0]["type"] != "int32") {
+        return Err(invalid("BMS seal geometry, pointer or scalar contract"));
+    }
+    Ok(())
 }
 
 impl EntryValidator {
@@ -32,6 +52,7 @@ impl EntryValidator {
             Self::Producer => producers::validate_producer_entry(spec, entry).map(|_| ()),
             Self::Forward => forward::validate_entry(spec, entry).map(|_| ()),
             Self::Wire => wire::validate_entry(spec, entry).map(|_| ()),
+            Self::Seal => validate_seal_entry(spec, entry),
         }
     }
 }
@@ -45,24 +66,52 @@ fn invalid(message: impl Into<String>) -> MsaError {
 }
 
 /// The frozen native MiniMax record ABIs: page-scoped FP8 codes/descales,
-/// or contiguous BF16/integer rows in independent K/V planes.
-/// Program selection and the memory ledger both use this layout.
+/// contiguous BF16/integer rows in independent K/V planes, or Design B BMS pages
+/// (RFC #402: K1 plane records followed by each plane's `sealkv_i4` block headers;
+/// the `i8` K plane of `i8:i4m` has none). Program selection and the memory ledger
+/// both use this layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout) }
+pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout), Bms(GqaBmsKvLayout) }
+
+/// Components a 128-point RHT (`i4mr`, `i8:i4mr`) rotates must split into whole blocks.
+pub const RHT_BLOCK: usize = 128;
+
+/// Operands a BMS record writer takes after its K1 writer's: this layer's open-page
+/// staging, each row's staging slot (`-1`: not staged) and the launch's BF16 BMS rows
+/// (the daemon's `bms_kernels::WRITER_POINTERS`).
+pub const BMS_WRITER_POINTERS: [&str; 3] = ["bms_staging", "bms_staging_slots", "bms_rows"];
+
+/// Operands of the BMS seal program (the daemon's `bms_kernels::SEAL_POINTERS`).
+pub const BMS_SEAL_POINTERS: [&str; 4] = ["rows", "staging", "kv_cache", "seals"];
+
+/// The seal program's family prefix: whole layers (4 KV heads) or a TP2 heads rank (2).
+pub const fn bms_seal_prefix(heads: bool) -> &'static str { if heads { "minimax_h2" } else { "minimax" } }
+
+/// The seal export of one rank geometry (`{prefix}_bms_seal{suffix}`, the daemon's `seal_name`).
+pub fn bms_seal_export(heads: bool, layout: GqaBmsKvLayout) -> String {
+    format!("{}_bms_seal{}", bms_seal_prefix(heads), layout.program_suffix())
+}
 
 impl KvLayout {
     pub const fn format(self) -> cuteafd_core::GqaKvFormat {
-        use cuteafd_core::{GqaKvFormat, KvPrecision::{Bf16, Fp8, I4, I8}};
+        use cuteafd_core::{GqaKvFormat, KvPrecision::{Bf16, Fp8, I4, I4m, I4mr, I8}};
         match self {
             Self::Fp8 => GqaKvFormat::uniform(Fp8),
             Self::Bf16 => GqaKvFormat::uniform(Bf16),
             Self::Integer(GqaPlaneIntKvLayout::I8) => GqaKvFormat::uniform(I8),
             Self::Integer(GqaPlaneIntKvLayout::I8I4) => GqaKvFormat { k: I8, v: I4 },
             Self::Integer(GqaPlaneIntKvLayout::I4) => GqaKvFormat::uniform(I4),
+            Self::Bms(GqaBmsKvLayout::I8I4m) => GqaKvFormat { k: I8, v: I4m },
+            Self::Bms(GqaBmsKvLayout::I4m) => GqaKvFormat::uniform(I4m),
+            Self::Bms(GqaBmsKvLayout::I8I4mr) => GqaKvFormat { k: I8, v: I4mr },
+            Self::Bms(GqaBmsKvLayout::I4mr) => GqaKvFormat::uniform(I4mr),
         }
     }
 
+    /// The build serves this record. BMS pages are gated where the daemon reads its
+    /// program manifest (their kernels must be exported), not by the shared K3 switch.
     pub fn require_serving(self) -> anyhow::Result<()> {
+        if self.bms().is_some() { return Ok(()); }
         cuteafd_core::require_p3d_kv_serving("minimax_m3", &cuteafd_core::KvFormatSet {
             gqa: Some(self.format()), ..Default::default()
         }, None)?;
@@ -70,16 +119,42 @@ impl KvLayout {
     }
 
     pub fn resolve(format: cuteafd_core::GqaKvFormat) -> std::result::Result<Self, cuteafd_core::KvFormatError> {
-        use cuteafd_core::KvPrecision::{Bf16, Fp8, I8, I4};
+        use cuteafd_core::KvPrecision::{Bf16, Fp8, I4, I4m, I4mr, I8};
         match (format.k, format.v) {
             (Fp8, Fp8) => Ok(Self::Fp8),
             (Bf16, Bf16) => Ok(Self::Bf16),
             (I8, I8) => Ok(Self::Integer(GqaPlaneIntKvLayout::I8)),
             (I8, I4) => Ok(Self::Integer(GqaPlaneIntKvLayout::I8I4)),
             (I4, I4) => Ok(Self::Integer(GqaPlaneIntKvLayout::I4)),
+            (I8, I4m) => Self::bms_for_dims(GqaBmsKvLayout::I8I4m, KV_HEAD_DIM),
+            (I4m, I4m) => Self::bms_for_dims(GqaBmsKvLayout::I4m, KV_HEAD_DIM),
+            (I8, I4mr) => Self::bms_for_dims(GqaBmsKvLayout::I8I4mr, KV_HEAD_DIM),
+            (I4mr, I4mr) => Self::bms_for_dims(GqaBmsKvLayout::I4mr, KV_HEAD_DIM),
             _ => Err(cuteafd_core::KvFormatError::Unsupported { cache: "MiniMax GQA", choice: format.to_string(),
-                supported: "fp8, bf16, i8, i8:i4, i4" }),
+                supported: "fp8, bf16, i8, i8:i4, i4, i8:i4m, i4m, i8:i4mr, i4mr" }),
         }
+    }
+
+    /// A BMS layout over heads of `head_dim` K and V dims: the RHT-128 values (`i4mr`,
+    /// `i8:i4mr`) need every rotated component to split into whole 128-point blocks.
+    pub fn bms_for_dims(layout: GqaBmsKvLayout, head_dim: usize)
+        -> std::result::Result<Self, cuteafd_core::KvFormatError> {
+        if layout.rotated() && (head_dim == 0 || head_dim % RHT_BLOCK != 0) {
+            return Err(cuteafd_core::KvFormatError::Unsupported { cache: "MiniMax GQA (RHT-128 needs head dims divisible by 128)",
+                choice: layout.label().into(), supported: "fp8, bf16, i8, i8:i4, i4, i8:i4m, i4m" });
+        }
+        Ok(Self::Bms(layout))
+    }
+
+    /// The BMS choice of a BMS page layout.
+    pub const fn bms(self) -> Option<GqaBmsKvLayout> {
+        match self { Self::Bms(layout) => Some(layout), _ => None }
+    }
+
+    /// K and V BMS pages of `heads` heads ([`BmsPageLayout::gqa_planes`]); `None` for K1 records.
+    pub const fn bms_pages(self, heads: usize) -> Option<[BmsPageLayout; 2]> {
+        match self { Self::Bms(layout) => Some(BmsPageLayout::gqa_planes(layout, heads, KV_HEAD_DIM, KV_PAGE_ROWS)),
+            _ => None }
     }
 
     pub(crate) fn split_export_name(name: &str) -> (&str, Self) {
@@ -91,6 +166,11 @@ impl KvLayout {
                 return (base, Self::Integer(layout));
             }
         }
+        for layout in GqaBmsKvLayout::ALL {
+            if let Some(base) = name.strip_suffix(layout.program_suffix()) {
+                return (base, Self::Bms(layout));
+            }
+        }
         (name, Self::Fp8)
     }
 
@@ -100,27 +180,44 @@ impl KvLayout {
         matches!(Self::record_export(name), Some(Self::Integer(_)))
     }
 
-    /// Identify only actual record-dependent writer/reader stems; the
-    /// independent index and all other operators have no target record ABI.
+    /// Identify only actual record-dependent writer/reader stems (and the BMS page
+    /// seals); the independent index and all other operators have no target record ABI.
     pub fn record_export(name: &str) -> Option<Self> {
         let (stem, wide) = name.strip_suffix("_m128").map_or((name, false), |stem| (stem, true));
         let (base, record) = Self::split_export_name(stem);
-        matches!((base, wide),
+        let seal = record.bms().is_some() && !wide && matches!(base, "minimax_bms_seal" | "minimax_h2_bms_seal");
+        (seal || matches!((base, wide),
             ("minimax_kv_pack" | "minimax_kv_pack_h2" |
              "minimax_attention_extend" | "minimax_attention_extend_h32", false)
-            | ("minimax_attention_decode" | "minimax_attention_decode_h32", _)).then_some(record)
+            | ("minimax_attention_decode" | "minimax_attention_decode_h32", _))).then_some(record)
     }
 
     pub const fn suffix(self) -> &'static str {
-        match self { Self::Fp8 => "", Self::Bf16 => "_kv_bf16", Self::Integer(layout) => layout.program_suffix() }
+        match self {
+            Self::Fp8 => "", Self::Bf16 => "_kv_bf16", Self::Integer(layout) => layout.program_suffix(),
+            Self::Bms(layout) => layout.program_suffix(),
+        }
     }
 
+    /// One token's K and V plane records (a BMS page's K1 token records, headers excluded).
     pub fn plane_bytes(self, heads: usize) -> [usize; 2] {
         match self {
             Self::Fp8 => [kv_plane_record_bytes(heads); 2],
             Self::Bf16 => [heads * KV_HEAD_DIM * 2; 2],
             Self::Integer(layout) => [layout.k_plane(heads, KV_HEAD_DIM).record_bytes,
                 layout.v_plane(heads, KV_HEAD_DIM).record_bytes],
+            Self::Bms(layout) => {
+                let planes = layout.token_planes();
+                [planes.k_plane(heads, KV_HEAD_DIM).record_bytes, planes.v_plane(heads, KV_HEAD_DIM).record_bytes]
+            }
+        }
+    }
+
+    /// Bytes of one 64-row K and V page: the rows' records, plus a BMS plane's block headers.
+    pub fn page_bytes(self, heads: usize) -> [usize; 2] {
+        match self.bms_pages(heads) {
+            Some(pages) => pages.map(BmsPageLayout::stride),
+            None => self.plane_bytes(heads).map(|bytes| KV_PAGE_ROWS * bytes),
         }
     }
 
@@ -129,6 +226,7 @@ impl KvLayout {
             Self::Fp8 => cuteafd_core::KvRecords::gqa_page_planes(KV_LAYOUT, heads, KV_HEAD_DIM),
             Self::Bf16 => cuteafd_core::KvRecords::gqa_planes(cuteafd_core::GqaPlaneKvLayout::Bf16, heads, KV_HEAD_DIM),
             Self::Integer(layout) => cuteafd_core::KvRecords::gqa_int_planes(layout, heads, KV_HEAD_DIM),
+            Self::Bms(layout) => cuteafd_core::KvRecords::GqaBmsPlanes { layout, kv_heads: heads, head_dim: KV_HEAD_DIM },
         }
     }
 
@@ -140,6 +238,9 @@ impl KvLayout {
         if self == Self::Bf16 {
             let shape = format!("[{pages},64,{heads},{KV_HEAD_DIM}]");
             return [shape.clone(), shape];
+        }
+        if self.bms().is_some() {
+            return self.page_bytes(heads).map(|stride| format!("[{pages},{stride}] BMS pages"));
         }
         self.plane_bytes(heads).map(|bytes| format!("[{pages},64,{bytes}]{}",
             if self == Self::Fp8 { " scaled E4M3 records" } else { "" }))
@@ -155,7 +256,19 @@ impl KvLayout {
                 && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
             Self::Integer(layout) => g["kv_format"] == layout.label() && g["value_record_bytes"] == v
                 && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
+            Self::Bms(layout) => {
+                let [key, value] = BmsPageLayout::gqa_planes(layout, heads, KV_HEAD_DIM, KV_PAGE_ROWS);
+                g["kv_format"] == layout.label() && g["value_record_bytes"] == v
+                    && g["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
+                    && g["key_header_bytes"] == key.header && g["value_header_bytes"] == value.header
+                    && g["scale_offset"].is_null() && g["scale_stride"].is_null()
+            }
         }
+    }
+
+    /// BF16 channels one token of one layer stages while its page is open (BMS only).
+    pub fn bms_channels(self, heads: usize) -> Option<usize> {
+        self.bms().map(|layout| layout.channels(heads, KV_HEAD_DIM, KV_HEAD_DIM))
     }
 }
 
@@ -747,13 +860,13 @@ impl Layout {
             b.lse,
             b.scratch,
         ];
-        let [k, v] = self.kv_layout.plane_bytes(self.kv_heads as usize);
+        let [k, v] = self.kv_layout.page_bytes(self.kv_heads as usize);
         self.validate(
             buffers,
             [
                 bytes(b.rows, self.query_heads() as usize * 256)?,
-                bytes(b.pool_pages, k * 64)?,
-                bytes(b.pool_pages, v * 64)?,
+                bytes(b.pool_pages, k)?,
+                bytes(b.pool_pages, v)?,
                 bytes(bytes(b.batch, b.table_stride)?, 4)?,
                 bytes(b.batch, 4)?,
                 bytes(b.batch + 1, 4)?,
@@ -900,6 +1013,7 @@ mod tests {
                     Some(EntryValidator::Producer) => "producer",
                     Some(EntryValidator::Forward) => "forward",
                     Some(EntryValidator::Wire) => "wire",
+                    Some(EntryValidator::Seal) => "seal",
                     None => "msa",
                 }
             };
@@ -1024,6 +1138,116 @@ mod tests {
         let (mut index, _) = fixture(Mode::IndexDecode);
         index.name.push_str("_kv_i8");
         assert!(Layout::from_spec(&index).is_err());
+    }
+
+    #[test]
+    fn bms_values_resolve_to_header_plane_pages_with_their_own_names_and_identity() {
+        use cuteafd_core::{GqaBmsKvLayout::*, GqaKvFormat, PhysicalKvLayout};
+        for (value, layout) in [("i4m", I4m), ("i8:i4m", I8I4m), ("i4mr", I4mr), ("i8:i4mr", I8I4mr)] {
+            let parsed = KvLayout::resolve(value.parse::<GqaKvFormat>().unwrap()).unwrap();
+            assert_eq!(parsed, KvLayout::Bms(layout), "{value}");
+            assert_eq!(KvLayout::resolve(parsed.format()), Ok(parsed));
+            assert!(parsed.require_serving().is_ok(), "the manifest gate, not the K3 switch, refuses BMS");
+            for heads in [4, 2] {
+                let [k, v] = BmsPageLayout::gqa_planes(layout, heads, 128, 64);
+                assert_eq!(parsed.page_bytes(heads), [k.stride(), v.stride()]);
+                assert_eq!(parsed.plane_bytes(heads), [k.record, v.record]);
+                assert_eq!(parsed.bms_channels(heads), Some(layout.channels(heads, 128, 128)));
+                assert_eq!(parsed.records(heads), cuteafd_core::KvRecords::gqa_serving_planes(
+                    cuteafd_core::GqaPlaneServingLayout::resolve_with_bms(parsed.format()).unwrap(), heads, 128));
+            }
+            // RFC C9: a 4-head i4 plane page is 64 x 288 records + 4 x 272 headers; the i8 K plane has none.
+            assert_eq!(parsed.page_bytes(4), if layout.key_means() { [19_520, 19_520] } else { [64 * 544, 19_520] });
+            assert_eq!(parsed.suffix(), layout.program_suffix());
+            for base in ["minimax_kv_pack", "minimax_kv_pack_h2", "minimax_attention_extend_h32", "minimax_attention_decode"] {
+                assert_eq!(KvLayout::record_export(&format!("{base}{}", layout.program_suffix())), Some(parsed));
+            }
+            assert_eq!(KvLayout::record_export(&format!("minimax_attention_decode_h32{}_m128", layout.program_suffix())), Some(parsed));
+            for heads in [false, true] {
+                let seal = bms_seal_export(heads, layout);
+                assert_eq!(KvLayout::record_export(&seal), Some(parsed), "{seal}");
+                assert_eq!(entry_validator(&seal), Some(EntryValidator::Seal));
+                assert!(!KvLayout::integer_export(&seal));
+            }
+            assert_eq!(KvLayout::record_export(&format!("minimax_bms_seal{}_m128", layout.program_suffix())), None);
+            // Rotated and plain pages share bytes, never identity or programs.
+            let plain = KvLayout::Bms(if layout.key_means() { I4m } else { I8I4m });
+            assert_eq!(parsed.page_bytes(4), plain.page_bytes(4));
+            assert_eq!(parsed.records(4) == plain.records(4), parsed == plain);
+        }
+        assert_eq!(bms_seal_export(false, I4m), "minimax_bms_seal_kv_i4m");
+        assert_eq!(bms_seal_export(true, I8I4mr), "minimax_h2_bms_seal_kv_i8_i4mr");
+        // RHT-128 needs whole 128-point blocks; plain means take any dims.
+        for layout in [I4mr, I8I4mr] {
+            assert!(matches!(KvLayout::bms_for_dims(layout, 64),
+                Err(cuteafd_core::KvFormatError::Unsupported { choice, .. }) if choice == layout.label()));
+            assert_eq!(KvLayout::bms_for_dims(layout, 256), Ok(KvLayout::Bms(layout)));
+        }
+        assert_eq!(KvLayout::bms_for_dims(I4m, 64), Ok(KvLayout::Bms(I4m)));
+        assert!(KvLayout::resolve("i4m:i4mr".parse::<GqaKvFormat>().unwrap()).is_err());
+    }
+
+    #[test]
+    fn existing_records_keep_their_page_bytes_names_and_identity() {
+        use cuteafd_core::GqaPlaneIntKvLayout::*;
+        for (layout, suffix, k, v) in [(KvLayout::Fp8, "", 528, 528), (KvLayout::Bf16, "_kv_bf16", 1024, 1024),
+            (KvLayout::Integer(I8), "_kv_i8", 544, 544), (KvLayout::Integer(I8I4), "_kv_i8_i4", 544, 288),
+            (KvLayout::Integer(I4), "_kv_i4", 288, 288)] {
+            assert_eq!((layout.suffix(), layout.plane_bytes(4), layout.page_bytes(4)), (suffix, [k, v], [64 * k, 64 * v]));
+            assert_eq!((layout.bms(), layout.bms_pages(4), layout.bms_channels(4)), (None, None, None));
+            assert_eq!(KvLayout::resolve(layout.format()), Ok(layout));
+            assert_eq!(forward::Kind::KvPack.pointer_names(layout), ["k", "v", "slots", "key_cache", "value_cache"]);
+        }
+        assert_eq!(entry_validator("minimax_bms_seal"), None);
+        assert_eq!(entry_validator("minimax_bms_seal_kv_i4"), None);
+    }
+
+    #[test]
+    fn bms_readers_bind_header_pages_and_seal_exports_their_operand_contract() {
+        use cuteafd_core::GqaBmsKvLayout::*;
+        for heads in [4u32, 2] {
+            for record in [I4m, I8I4m, I4mr, I8I4mr] {
+                let kv_layout = KvLayout::Bms(record);
+                let [kp, vp] = BmsPageLayout::gqa_planes(record, heads as usize, 128, 64);
+                for (mode, rows, extent) in [(Mode::AttentionDecode, 64, 64), (Mode::AttentionExtend, 4096, 64)] {
+                    let mut layout = Layout::with_heads(mode, rows, extent, heads).unwrap();
+                    layout.kv_layout = kv_layout;
+                    let (mut spec, _) = fixture(mode);
+                    spec.name = layout.name();
+                    spec.capacity_rows = rows;
+                    for (key, value) in [("max_rows", rows as usize), ("max_batch", extent as usize),
+                        ("query_heads", heads as usize * 16), ("kv_heads", heads as usize),
+                        ("record_bytes", kp.record), ("value_record_bytes", vp.record),
+                        ("key_header_bytes", kp.header), ("value_header_bytes", vp.header),
+                        ("kv_bms_page_version", KV_BMS_PAGE_VERSION as usize)] {
+                        spec.geometry[key] = value.into();
+                    }
+                    spec.geometry["kv_format"] = record.label().into();
+                    for field in ["scale_offset", "scale_stride"] { spec.geometry.as_object_mut().unwrap().remove(field); }
+                    spec.scratch.insert("scratch".into(), layout.scratch);
+                    assert_eq!(Layout::from_spec(&spec).unwrap(), layout);
+                    let operands = layout.operands();
+                    assert_eq!(operands[1].shape, format!("[pool_pages,{}] BMS pages", kp.stride()));
+                    assert_eq!(operands[2].shape, format!("[pool_pages,{}] BMS pages", vp.stride()));
+                    for key in ["key_header_bytes", "kv_bms_page_version"] {
+                        let mut wrong = spec.clone();
+                        wrong.geometry[key] = 2.into();
+                        assert!(Layout::from_spec(&wrong).is_err(), "{key}");
+                    }
+                }
+            }
+        }
+        let name = bms_seal_export(true, I4m);
+        let spec = ProgramSpec { name: name.clone(), pointers: BMS_SEAL_POINTERS.iter().map(|&p| p.into()).collect(),
+            scalar_kinds: b"i".to_vec(), scratch: Default::default(), capacity_rows: 4096,
+            geometry: json!({"kv_cache": "i4m"}) };
+        let entry = json!({"scalars": [{"name": "n", "type": "int32"}]});
+        assert!(EntryValidator::Seal.validate(&spec, &entry).is_ok());
+        let mut wrong = spec.clone(); wrong.geometry["kv_cache"] = "i8:i4m".into();
+        assert!(EntryValidator::Seal.validate(&wrong, &entry).is_err());
+        let mut wrong = spec.clone(); wrong.pointers.swap(0, 1);
+        assert!(EntryValidator::Seal.validate(&wrong, &entry).is_err());
+        assert!(EntryValidator::Seal.validate(&spec, &json!({"scalars": []})).is_err());
     }
 
     #[test]
