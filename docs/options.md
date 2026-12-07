@@ -1644,10 +1644,21 @@ NoPE 305), GQA 8×128 `i4m` 1170 B/token and `i8:i4m` 1665. `GQA_KV_CACHE=i4mr`/
 are the same pages for keys and values rotated by the 128-point RHT first (means taken in
 the rotated domain): the bytes per token are unchanged, the prefix identity is their own
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
-parse, and the defaults are unchanged. Families without a BMS rollout refuse them; MiMo, Muse
-and MiniMax size, admit and seal them (table below) and serve them once their build exports
-the BMS kernels: until then a launch naming one fails closed before any allocation, naming
-the programs `PROGRAMS.json` lacks. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
+parse, and the defaults are unchanged. Every family refuses them until its BMS rollout, except
+GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`) and GLM Flash (`i4m`; its NoPE records have no
+RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
+are exported: until the image's
+`PROGRAMS.json` has the record's `_kvi4m`/`_kvi4m_i8` writers, readers and gathers and, per
+latent page geometry, SparkInfer's open-page writer and seal (`glm_mla_bms_open_write_kvi4m_i8`
+and `glm_mla_bms_seal_kvi4m_i8`; ML4 adds `_nope_kvi4m` ones; GLM Flash
+`glmf_mla_bms_{open_write,seal}_kvi4m`) at SparkInfer's operands and page geometry, the launch
+is refused before any allocation, naming every absent or mismatched program. GLM pages are BMS pages whole (64 records, then 4 headers), Flash's 256-row units hold
+four of them, and `ATTENTION_PLACEMENT=context` is refused with BMS pages. GLM 5.3 / ML4 with BMS
+pages resume prefix snapshots at sealed page boundaries only; GLM Flash marks carry the open
+page's staged rows. MiMo, Muse and MiniMax (`GQA_KV_CACHE`) size, admit and seal them (table
+below) and serve them once their build exports the BMS kernels: until then a launch naming one
+fails closed before any allocation, naming the programs `PROGRAMS.json` lacks.
+`SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity

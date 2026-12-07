@@ -43,7 +43,7 @@ pub(crate) fn require_bms_programs(gpus: usize, full: cuteafd_core::GqaRowServin
     exported: impl Fn(&str) -> bool) -> Result<()> {
     let names = programs::bms_programs(gpus, full)?;
     if names.is_empty() { return Ok(()); }
-    crate::shared::bms_kernels::require_exported("muse_spark", full.label(), &names, exported)?;
+    crate::shared::bms_kernels::require_exported("muse_spark", "GQA_KV_CACHE", full.label(), &names, exported)?;
     Ok(())
 }
 

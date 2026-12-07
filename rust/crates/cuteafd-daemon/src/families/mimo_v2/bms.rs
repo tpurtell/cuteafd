@@ -41,7 +41,7 @@ pub(crate) fn program_names(families: &[&str], seal_family: &str, layout: GqaBms
 pub(crate) fn require_kernels(kv: MimoKvFormats, families: &[&str], seal_family: &str,
     exported: impl Fn(&str) -> bool) -> Result<(), BmsKernelsNotExported> {
     let Some(layout) = kv.full.bms_layout() else { return Ok(()) };
-    require_exported(FAMILY, layout.label(), &program_names(families, seal_family, layout), exported)
+    require_exported(FAMILY, "GQA_KV_CACHE", layout.label(), &program_names(families, seal_family, layout), exported)
 }
 
 /// The prefill units of one call of `span` rows starting at position `start`: the shared plan
