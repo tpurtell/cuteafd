@@ -25,6 +25,8 @@ pub(crate) struct Requests {
     context: usize,
     layers: usize,
     waves: usize,
+    /// BMS pages: units end on page boundaries and a mid-page resume by its page's end.
+    bms: bool,
 }
 
 impl Requests {
@@ -35,8 +37,11 @@ impl Requests {
         super::admission::serve_admission::validate_prefill(cuteafd_loader::placement::planner::PrefillShape {
             rows: u64::from(capacity.prefill.rows), waves: u64::try_from(waves)?,
         })?;
-        Ok(Self { capacity, context, layers, waves })
+        Ok(Self { capacity, context, layers, waves, bms: false })
     }
+
+    /// Cut every call into BMS units ([`super::bms::call_units`]).
+    pub fn with_bms(self, bms: bool) -> Self { Self { bms, ..self } }
 
     fn validate(&self, requests: &[RequestRows]) -> Result<()> {
         ensure!(!requests.is_empty() && requests.len() <= self.capacity.requests as usize,
@@ -73,6 +78,13 @@ impl Requests {
             chunk_rows: self.capacity.prefill.rows as usize, max_context: self.context, taps: None };
         let mut chunks = Vec::new();
         for (sequence, request) in requests.iter().enumerate() {
+            if self.bms {
+                let end = request.start.checked_add(request.rows).context("MiniMax verify position overflow")?;
+                for unit in super::bms::call_units(request.start, end, limits.rows)? {
+                    chunks.push((sequence, (unit.start, unit.len())));
+                }
+                continue;
+            }
             for rows in prefill_units(request.rows, limits.rows, 1, 1)? {
                 let start = request.start.checked_add(rows.start).context("MiniMax verify position overflow")?;
                 chunks.push((sequence, (start, rows.len())));
@@ -475,8 +487,10 @@ fn appends<'p>(unit: &Unit, requests: &'p [ServingRequest<'_>]) -> Result<Vec<Pl
 fn prepare_unit<'a>(bank: &PageBank<'a>, metadata: &mut Metadata<'a>, unit: &Unit,
     requests: &[ServingRequest<'_>]) -> Result<()> {
     let placements = appends(unit, requests)?;
-    let spans = unit.segments.iter().zip(&placements).map(|(segment, placement)|
-        Append { first_row: segment.rows.start, placement, rows: segment.rows.len() }).collect::<Vec<_>>();
+    let spans = unit.segments.iter().zip(&placements).map(|(segment, placement)| Ok(Append {
+        first_row: segment.rows.start, placement, rows: segment.rows.len(),
+        end: requests.get(segment.sequence).context("MiniMax packed sequence missing")?.end()? }))
+        .collect::<Result<Vec<_>>>()?;
     bank.prepare_segments(metadata, &spans)
 }
 
@@ -506,6 +520,20 @@ trait SlotArithmetic {
     fn head(&mut self, unit: &Unit, requests: &[ServingRequest<'_>]) -> Result<()>;
     fn commit(&mut self, unit: &Unit, requests: &mut [ServingRequest<'_>]) -> Result<()>;
     fn abort_split(&self) {}
+}
+
+/// A BMS bank's prepared prefill segments' page seals, in segment order (none otherwise).
+fn bms_seals<'m>(storage: &Storage<'_>, bank: &PageBank<'_>, metadata: &'m Metadata<'_>)
+    -> Result<Vec<&'m crate::shared::bms_seal::PrefillSealer>> {
+    if storage.bms.is_none() { return Ok(Vec::new()); }
+    bank.prefill_seals(metadata)
+}
+
+/// Rank `gpu`'s seals of its BMS layer `local` around each segment's attention.
+fn layer_seals<'s>(storage: &'s Storage<'_>, gpu: usize, seals: &'s [&'s crate::shared::bms_seal::PrefillSealer],
+    local: usize) -> Result<Option<super::bms::LayerSeals<'s>>> {
+    let Some(bms) = &storage.bms else { return Ok(None) };
+    Ok(Some(super::bms::LayerSeals { sealer: bms.rank(gpu)?, segments: seals, layer: local }))
 }
 
 struct NativeSlots<'s, 'a, F> {
@@ -567,11 +595,13 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
             for gpu in 0..2 {
                 let cache = &state.ranks[gpu];
                 let segments = cache.bank.segments(&cache.prefill[unit.slot], layer)?;
+                let seals = bms_seals(self.storage, &cache.bank, &cache.prefill[unit.slot])?;
                 let rank = &self.storage.ranks[gpu];
                 // SAFETY: each narrow owner has distinct local KV heads and
                 // retained metadata; the shared executor orders causal units.
                 unsafe { rank.prefill[unit.slot].borrow_mut().attention_segments(&rank.kernels,
-                    &rank.weights, &rank.layout, layer, &segments)?; }
+                    &rank.weights, &rank.layout, layer, &segments,
+                    layer_seals(self.storage, gpu, &seals, layer - cache.bank.layers.start)?)?; }
             }
             let a = self.storage.ranks[0].prefill[unit.slot].borrow();
             let b = self.storage.ranks[1].prefill[unit.slot].borrow();
@@ -581,6 +611,7 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
         let gpu = self.storage.split.as_ref().map(|split| split.owner(layer)).transpose()?.unwrap_or(0);
         let request = &state.ranks[gpu];
         let segments = request.bank.segments(&request.prefill[unit.slot], layer)?;
+        let seals = bms_seals(self.storage, &request.bank, &request.prefill[unit.slot])?;
         let rank = &self.storage.ranks[gpu];
         if let Some(taps) = &mut self.taps {
             taps.write(layer, "input", "residual", 4, unit, &rank.prefill[unit.slot].borrow())?;
@@ -588,7 +619,8 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
         // SAFETY: the retained bank and metadata cover disjoint physical append
         // slots; the shared executor orders causal units on one issuing stream.
         unsafe { rank.prefill[unit.slot].borrow_mut().attention_segments(&rank.kernels,
-            &rank.weights, &rank.layout, layer, &segments)?; }
+            &rank.weights, &rank.layout, layer, &segments,
+            layer_seals(self.storage, gpu, &seals, layer - request.bank.layers.start)?)?; }
         if let Some(split) = &self.storage.split {
             let a = self.storage.ranks[0].prefill[unit.slot].borrow();
             let b = self.storage.ranks[1].prefill[unit.slot].borrow();
@@ -2197,6 +2229,27 @@ mod tests {
             self.committed.push(unit.index);
             Ok(())
         }
+    }
+
+    #[test]
+    fn bms_units_end_on_pages_and_a_mid_page_resume_ends_with_its_page() -> Result<()> {
+        let capacity = RequestCapacity::new(4, 64)?;
+        let unit = capacity.prefill.rows as usize;
+        let batch = [RequestRows { slot: 0, start: 100, rows: 3 * unit }, RequestRows { slot: 1, start: 0, rows: unit + 65 }];
+        let bms = Requests::new(capacity, 16384, 60, 3)?.with_bms(true).verify_units(&batch)?;
+        for (sequence, request) in batch.iter().enumerate() {
+            let end = request.start + request.rows;
+            let tokens = bms.iter().flat_map(|unit| &unit.segments).filter(|segment| segment.sequence == sequence)
+                .map(|segment| segment.tokens.clone()).collect::<Vec<_>>();
+            assert_eq!(tokens, super::super::bms::call_units(request.start, end, unit)?);
+            for range in tokens { cuteafd_core::prefill_seals(range, end)?; }
+        }
+        assert_eq!(bms.iter().flat_map(|unit| &unit.segments).find(|segment| segment.sequence == 0).unwrap().tokens, 100..128);
+        // Existing records keep the shared planner's cut.
+        let k1 = Requests::new(capacity, 16384, 60, 3)?.verify_units(&batch)?;
+        assert_eq!(k1.iter().flat_map(|unit| &unit.segments).find(|segment| segment.sequence == 0).unwrap().tokens.start, 100);
+        assert_ne!(k1.iter().flat_map(|unit| &unit.segments).find(|segment| segment.sequence == 0).unwrap().tokens, 100..128);
+        Ok(())
     }
 
     #[test]
