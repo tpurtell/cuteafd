@@ -2033,8 +2033,33 @@ impl GroupedWorkspace {
 #[derive(Debug, Clone, Copy)]
 pub struct GroupedMember { pub payload: Buffer, pub suh: Buffer, pub svh: Buffer, pub output: Buffer }
 
+struct GroupedLive<'a> {
+    input: Program<'a>,
+    core: Program<'a>,
+    output: Program<'a>,
+    max_rows: usize,
+}
+
+fn validate_grouped_live(base: [&ProgramSpec; 3], live: [&ProgramSpec; 3], splits: usize, n: usize) -> Result<()> {
+    crate::validate_live_twin(base[0], live[0], &[])?;
+    validate_live_core_spec(base[1], live[1])?;
+    crate::validate_live_twin(base[2], live[2], &[])?;
+    let live_rows = live[1].capacity_rows as usize;
+    let expected_partial = GROUPS.checked_mul(live_rows)
+        .and_then(|v| v.checked_mul(splits))
+        .and_then(|v| v.checked_mul(n))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DenseTrellisError::Invalid("grouped live trellis core scratch overflow"))?;
+    if live[1].scratch.get("partial").copied() != Some(expected_partial as u64) {
+        return Err(DenseTrellisError::Invalid("grouped live trellis core scratch"));
+    }
+    Ok(())
+}
+
 pub struct GroupedTrellis<'a> {
     input: Program<'a>, core: Program<'a>, output: Program<'a>,
+    live: Option<GroupedLive<'a>>,
+    policy: GroupedPolicy,
     k: usize, n: usize, bits: usize, ctas: i32,
 }
 impl<'a> GroupedTrellis<'a> {
@@ -2061,17 +2086,75 @@ impl<'a> GroupedTrellis<'a> {
             || core.scratch.get("partial").copied() != Some((GROUPS * grouped.max_rows * splits * n * 4) as u64) {
             return Err(DenseTrellisError::Invalid("grouped manifest geometry/ABI"));
         }
+        parse_decode_route_thresholds(core)?;
+        let input_live_name = crate::live_program_name(&grouped.native_input);
+        let core_live_name = crate::live_program_name(&grouped.native);
+        let output_live_name = crate::live_program_name(&grouped.output_program);
+        let live = match (
+            programs.spec_optional(&input_live_name)?,
+            programs.spec_optional(&core_live_name)?,
+            programs.spec_optional(&output_live_name)?,
+        ) {
+            (_, None, _) => None,
+            (Some(in_spec), Some(core_spec), Some(out_spec)) => {
+                validate_grouped_live([input, core, output], [in_spec, core_spec, out_spec], splits, n)?;
+                Some(GroupedLive {
+                    input: programs.program(&input_live_name, &with_live_pointer(GROUPED_INPUT))?,
+                    core: programs.program(&core_live_name, &with_live_pointer(GROUPED_CORE))?,
+                    output: programs.program(&output_live_name, &with_live_pointer(GROUPED_OUTPUT))?,
+                    max_rows: core_spec.capacity_rows as usize,
+                })
+            }
+            (_, Some(_), _) => {
+                return Err(DenseTrellisError::Invalid("grouped live trellis core without its input/output twin"));
+            }
+        };
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
         Ok(Self { input: programs.program(&grouped.native_input, GROUPED_INPUT)?,
             core: programs.program(&grouped.native, GROUPED_CORE)?,
-            output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?, k, n, bits: base.bits, ctas })
+            output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?,
+            live, policy: grouped.clone(), k, n, bits: base.bits, ctas })
     }
 
     pub fn bits(&self) -> usize { self.bits }
 
     pub fn geometry(&self) -> (usize, usize) { (self.k, self.n) }
+
+    /// Whether the `_g4_live` twin chain (input, core, output) is bound.
+    pub fn has_live(&self) -> bool { self.live.is_some() }
+
+    /// Whether the `_g4_live` twin chain covers `rows`.
+    pub fn live_covers(&self, rows: usize) -> bool {
+        self.live.as_ref().is_some_and(|live| rows > 0 && rows <= live.max_rows)
+    }
+
+    /// Names of missing `_g4_live` twins needed to cover `rows`, or empty when covered.
+    pub fn missing_live(&self, rows: usize) -> Vec<String> {
+        if self.live_covers(rows) {
+            return Vec::new();
+        }
+        if self.live.is_some() {
+            return vec![crate::live_program_name(&self.policy.native)];
+        }
+        vec![
+            crate::live_program_name(&self.policy.native_input),
+            crate::live_program_name(&self.policy.native),
+            crate::live_program_name(&self.policy.output_program),
+        ]
+    }
+
+    /// Sorted unique decode route thresholds below `max_rows` declared by the grouped core.
+    pub fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+        let mut edges: Vec<usize> = parse_decode_route_thresholds(self.core.spec())?
+            .into_iter()
+            .filter(|&e| e < max_rows)
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        Ok(edges)
+    }
 
     /// Input H128 (per-member suh), grouped core, then per-member svh egress.
     /// `pointer_table` must already hold [`GroupedWorkspace::pointer_table`] of
@@ -2085,7 +2168,7 @@ impl<'a> GroupedTrellis<'a> {
         let mut checked = vec![("input", input, rows*k*2), ("rotated", rotated, w.rotated), ("pointer_table", pointer_table, w.pointer_table),
             ("scales", scales, w.block_scales), ("partial", partial, w.partial), ("accumulator", accumulator, w.accumulator)];
         for m in &members {
-            checked.extend([("member payload", m.payload, k*n*6/8), ("member suh", m.suh, k*2),
+            checked.extend([("member payload", m.payload, k*n*self.bits/8), ("member suh", m.suh, k*2),
                 ("member svh", m.svh, n*2), ("member output", m.output, rows*n*2)]);
         }
         buffers("grouped", &checked)?;
@@ -2121,6 +2204,71 @@ impl<'a> GroupedTrellis<'a> {
         }
         Ok(())
     }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// Keeps `rows` (`bucket_rows`) as the scalar `rows` argument so the `partial` plane stride
+    /// uses `bucket_rows` while every kernel clamps work and memory accesses to `*live_rows_ptr`.
+    /// A null `live_rows_ptr` delegates to [`Self::launch`]; a non-null pointer fails closed when
+    /// the `_g4_live` twin chain is unavailable or `rows` exceeds its capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_live(&self, rows: usize, input: Buffer, members: [GroupedMember; GROUPS],
+        rotated: Buffer, pointer_table: Buffer, scales: Buffer, partial: Buffer, accumulator: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.launch(rows, input, members, rotated, pointer_table, scales, partial, accumulator, stream);
+        }
+        if live_rows_ptr as usize % 4 != 0 {
+            return Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"));
+        }
+        let live = self.live.as_ref().filter(|live| rows > 0 && rows <= live.max_rows)
+            .ok_or(DenseTrellisError::Invalid("grouped live trellis program unavailable for bucket rows"))?;
+        let (k, n) = (self.k, self.n);
+        let w = GroupedWorkspace::new(k, n, rows)?;
+        let mut checked = vec![("input", input, rows*k*2), ("rotated", rotated, w.rotated), ("pointer_table", pointer_table, w.pointer_table),
+            ("scales", scales, w.block_scales), ("partial", partial, w.partial), ("accumulator", accumulator, w.accumulator)];
+        for m in &members {
+            checked.extend([("member payload", m.payload, k*n*self.bits/8), ("member suh", m.suh, k*2),
+                ("member svh", m.svh, n*2), ("member output", m.output, rows*n*2)]);
+        }
+        buffers("grouped_live", &checked)?;
+        disjoint(&checked.iter().map(|(_, b, _)| *b).collect::<Vec<_>>())?;
+        let quarters = |buffer: Buffer, need: usize| -> Result<Vec<Buffer>> {
+            let parts = (0..GROUPS).map(|i| GroupedWorkspace::slice(buffer, i)).collect::<Result<Vec<_>>>()?;
+            if parts[0].bytes < need { return Err(DenseTrellisError::Invalid("grouped quarter extent")); }
+            Ok(parts)
+        };
+        let rot = quarters(rotated, rows*k*2)?;
+        let sc = quarters(scales, k/128*2)?;
+        let acc = quarters(accumulator, rows*n*4)?;
+        let live_ptr: *mut c_void = live_rows_ptr.cast_mut().cast();
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
+        // SAFETY: every member extent, device, alignment and nonaliasing is
+        // checked above; quarters are fixed offsets inside checked owners. The
+        // caller retains all storage, pointer table, and `live_rows_ptr` valid
+        // through completion and every CUDA graph replay.
+        unsafe {
+            let mut p = vec![input.ptr];
+            p.extend(members.iter().map(|m| m.suh.ptr));
+            p.extend(rot.iter().map(|b| b.ptr));
+            p.extend(sc.iter().map(|b| b.ptr));
+            p.push(live_ptr);
+            live.input.launch(&p, &scalars, stream)?;
+            let mut p = vec![pointer_table.ptr];
+            p.extend(members.iter().map(|m| m.payload.ptr));
+            p.extend(sc.iter().map(|b| b.ptr));
+            p.push(partial.ptr);
+            p.extend(acc.iter().map(|b| b.ptr));
+            p.push(live_ptr);
+            live.core.launch(&p, &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
+            let mut p = acc.iter().map(|b| b.ptr).collect::<Vec<_>>();
+            p.extend(members.iter().map(|m| m.svh.ptr));
+            p.extend(members.iter().map(|m| m.output.ptr));
+            p.push(live_ptr);
+            live.output.launch(&p, &scalars, stream)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2151,6 +2299,212 @@ mod grouped_tests {
         assert_eq!(table.len(), 32);
         assert_eq!(u64::from_le_bytes(table[..8].try_into().unwrap()), 0x10000);
         assert_eq!(u64::from_le_bytes(table[24..].try_into().unwrap()), (0x10000 + 3*63*7168*2) as u64);
+    }
+
+    #[test]
+    fn grouped_live_twins_validate_abi_thresholds_and_launch_uniformly_across_1_to_64() {
+        use serde_json::json;
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.configure_memory(&library, 0, 1 << 30).unwrap();
+        fixture.immediate_copies(&library).unwrap();
+
+        let (k, n) = (128usize, 256usize);
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+
+        for (bits, codebook) in [(6usize, "mcg"), (6, "mul1"), (8, "mcg"), (8, "mul1")] {
+            let suffix = if bits == 8 { "_k8" } else { "" };
+            let in_name = format!("dense_trellis_k6_trellis_input_k{k}_bf16_g4");
+            let core_name = format!("dense_trellis_k6_trellis_kda_qkvg_tp2_{codebook}{suffix}_g4");
+            let out_name = format!("dense_trellis_k6_trellis_output_n{n}_bf16_g4");
+            let mk_in = |live: bool| json!({
+                "name": if live { format!("{in_name}_live") } else { in_name.clone() },
+                "capacity_rows": 4096,
+                "pointers": ptrs(GROUPED_INPUT, live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({
+                    "features": k, "input_dtype": "bf16", "output_dtype": "bf16",
+                    "max_rows": 4096, "groups": GROUPS,
+                }), live),
+            });
+            let mk_core = |live: bool, rows: usize, thresholds: serde_json::Value| json!({
+                "name": if live { format!("{core_name}_live") } else { core_name.clone() },
+                "capacity_rows": rows,
+                "pointers": ptrs(GROUPED_CORE, live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": GROUPS * rows * n * 4},
+                "geometry": geom(json!({
+                    "abi_version": 1, "input_features": k, "output_features": n,
+                    "bits": bits, "codebook": codebook, "sharded_side": 1,
+                    "rotation_count": GROUPS, "max_rows": rows, "groups": GROUPS,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                    "ctas_per_sm": 4, "exact_row_cap": 129,
+                    "decode_route_thresholds": thresholds,
+                }), live),
+            });
+            let mk_out = |live: bool| json!({
+                "name": if live { format!("{out_name}_live") } else { out_name.clone() },
+                "capacity_rows": 4096,
+                "pointers": ptrs(GROUPED_OUTPUT, live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({
+                    "features": n, "output_dtype": "bf16",
+                    "max_rows": 4096, "groups": GROUPS,
+                }), live),
+            });
+
+            let base_policy = DenseTrellisPolicy {
+                shape: "kda_qkvg_tp2".into(), input: k, output: n, side: 1, bits,
+                codebook: codebook.into(), native: format!("dense_trellis_k6_core_{codebook}{suffix}"),
+                native_input: format!("dense_trellis_k6_in_{k}"),
+                output_program: format!("dense_trellis_k6_out_{n}"),
+                fused_program: None, fused_f32_program: None,
+            };
+            let grouped_policy = GroupedPolicy {
+                groups: GROUPS, max_rows: 4096,
+                native: core_name.clone(), native_input: in_name.clone(), output_program: out_name.clone(),
+            };
+
+            // 1. Base-only package (no _g4_live): loads cleanly, has_live()==false, missing_live names all 3.
+            let base_entries = vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false)];
+            fixture.register_programs(&library, &base_entries).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": base_entries})).unwrap();
+            let g_base = GroupedTrellis::load(&programs, &base_policy, &grouped_policy).unwrap();
+            assert!(!g_base.has_live() && !g_base.live_covers(8));
+            assert_eq!(g_base.missing_live(8), vec![
+                format!("{in_name}_live"), format!("{core_name}_live"), format!("{out_name}_live"),
+            ]);
+            assert_eq!(g_base.decode_route_thresholds(64).unwrap(), vec![16, 32, 48]);
+            assert_eq!(g_base.decode_route_thresholds(32).unwrap(), vec![16]);
+
+            // 2. Partial package (core_live without input_live or output_live): fails closed.
+            for partial in [
+                vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false), mk_core(true, 64, json!([16, 32, 48])), mk_out(true)],
+                vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false), mk_in(true), mk_core(true, 64, json!([16, 32, 48]))],
+            ] {
+                fixture.register_programs(&library, &partial).unwrap();
+                let programs = library.programs().unwrap().with_manifest_value(json!({"programs": partial})).unwrap();
+                let err = GroupedTrellis::load(&programs, &base_policy, &grouped_policy).err().unwrap();
+                assert!(matches!(err, DenseTrellisError::Invalid("grouped live trellis core without its input/output twin")), "{err}");
+            }
+
+            // 3. Mismatched thresholds, bad capacity > 64, or wrong scratch on core_live: fail closed.
+            let bad_thr = vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false),
+                mk_in(true), mk_core(true, 64, json!([8, 32, 48])), mk_out(true)];
+            fixture.register_programs(&library, &bad_thr).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": bad_thr})).unwrap();
+            assert!(GroupedTrellis::load(&programs, &base_policy, &grouped_policy).is_err());
+
+            let bad_cap = vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false),
+                mk_in(true), mk_core(true, 128, json!([16, 32, 48])), mk_out(true)];
+            fixture.register_programs(&library, &bad_cap).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": bad_cap})).unwrap();
+            assert!(GroupedTrellis::load(&programs, &base_policy, &grouped_policy).is_err());
+
+            let mut bad_scratch_core = mk_core(true, 64, json!([16, 32, 48]));
+            bad_scratch_core["scratch_bytes_at_capacity"]["partial"] = json!(1234);
+            let bad_scratch = vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false),
+                mk_in(true), bad_scratch_core, mk_out(true)];
+            fixture.register_programs(&library, &bad_scratch).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": bad_scratch})).unwrap();
+            assert!(GroupedTrellis::load(&programs, &base_policy, &grouped_policy).is_err());
+
+            // 4. Full valid _g4_live package: loads cleanly, covers 1..=64, rejects >64 and unaligned ptr,
+            //    dispatches live input->core->output on non-null and exact input->core->output on null.
+            let full = vec![mk_in(false), mk_core(false, 4096, json!([16, 32, 48])), mk_out(false),
+                mk_in(true), mk_core(true, 64, json!([16, 32, 48])), mk_out(true)];
+            fixture.register_programs(&library, &full).unwrap();
+            for (idx, tag) in [b'I', b'C', b'O', b'i', b'c', b'o'].into_iter().enumerate() {
+                fixture.register_reply(&library, idx as u32, 7, tag).unwrap();
+            }
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": full})).unwrap();
+            let g = GroupedTrellis::load(&programs, &base_policy, &grouped_policy).unwrap();
+            assert!(g.has_live());
+            for bucket in [1usize, 4, 8, 16, 32, 48, 64] {
+                assert!(g.live_covers(bucket), "bits={bits} {codebook} bucket={bucket}");
+                assert!(g.missing_live(bucket).is_empty());
+            }
+            assert!(!g.live_covers(0) && !g.live_covers(65) && !g.live_covers(96));
+            assert_eq!(g.missing_live(96), vec![format!("{core_name}_live")]);
+
+            // Allocate real 16B-aligned host backing buffers (initialized with ready word `7` at offset 0)
+            // because `cuteafd_dsv4_program_launch` in the CPU fixture validates `*(u32*)ptrs[0] == 7`.
+            let cap = 96usize;
+            let w = GroupedWorkspace::new(k, n, cap).unwrap();
+            let mut backing: Vec<Vec<u128>> = Vec::new();
+            let mut next_buf = |bytes: usize| -> Buffer {
+                let words = bytes.div_ceil(16).max(1);
+                let mut v = vec![0u128; words];
+                // Fill first u32 with ready word 7 (and each quarter's start with 7 for grouped slices).
+                v[0] = 7u128;
+                let byte_len = words * 16;
+                if byte_len % (GROUPS * 16) == 0 {
+                    let q_words = words / GROUPS;
+                    for q in 0..GROUPS {
+                        v[q * q_words] = 7u128;
+                    }
+                }
+                let ptr = v.as_mut_ptr().cast::<c_void>();
+                backing.push(v);
+                Buffer { ptr, bytes: byte_len, device_id: 0, flags: 0 }
+            };
+            let align_group = |bytes: usize| bytes.div_ceil(GROUPS * 16) * (GROUPS * 16);
+            let input_buf = next_buf(cap * k * 2);
+            let rotated = next_buf(align_group(w.rotated));
+            let table = next_buf(w.pointer_table);
+            let scales = next_buf(align_group(w.block_scales));
+            let partial = next_buf(w.partial);
+            let accumulator = next_buf(align_group(w.accumulator));
+            let members = std::array::from_fn(|_| GroupedMember {
+                payload: next_buf(k * n * bits / 8),
+                suh: next_buf(k * 2),
+                svh: next_buf(n * 2),
+                output: next_buf(cap * n * 2),
+            });
+            let live_word = 5u32;
+            let live_ptr: *const u32 = &live_word;
+
+            // Every bucket in 1..=64 launches `ico` on non-null and `ICO` on null.
+            for bucket in [1usize, 4, 8, 16, 32, 48, 64] {
+                let before = fixture.events().unwrap().len();
+                g.launch_live(bucket, input_buf, members, rotated, table, scales, partial, accumulator,
+                    live_ptr, std::ptr::null_mut()).unwrap();
+                let got: String = fixture.events().unwrap()[before..].chars()
+                    .filter(|c| matches!(c, 'I'|'C'|'O'|'i'|'c'|'o')).collect();
+                assert_eq!(got, "ico", "bits={bits} {codebook} bucket={bucket}");
+
+                let before = fixture.events().unwrap().len();
+                g.launch_live(bucket, input_buf, members, rotated, table, scales, partial, accumulator,
+                    std::ptr::null(), std::ptr::null_mut()).unwrap();
+                let got: String = fixture.events().unwrap()[before..].chars()
+                    .filter(|c| matches!(c, 'I'|'C'|'O'|'i'|'c'|'o')).collect();
+                assert_eq!(got, "ICO", "bits={bits} {codebook} bucket={bucket} null");
+            }
+            // Fail closed on unaligned live_rows_ptr and rows > 64 (and when _g4_live absent).
+            assert!(matches!(
+                g.launch_live(8, input_buf, members, rotated, table, scales, partial, accumulator,
+                    0x40002usize as *const u32, std::ptr::null_mut()),
+                Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"))
+            ));
+            assert!(matches!(
+                g.launch_live(65, input_buf, members, rotated, table, scales, partial, accumulator,
+                    live_ptr, std::ptr::null_mut()),
+                Err(DenseTrellisError::Invalid("grouped live trellis program unavailable for bucket rows"))
+            ));
+            assert!(matches!(
+                g_base.launch_live(8, input_buf, members, rotated, table, scales, partial, accumulator,
+                    live_ptr, std::ptr::null_mut()),
+                Err(DenseTrellisError::Invalid("grouped live trellis program unavailable for bucket rows"))
+            ));
+        }
     }
 }
 

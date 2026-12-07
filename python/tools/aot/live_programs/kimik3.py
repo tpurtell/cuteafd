@@ -637,9 +637,10 @@ def _kimik3_shared_live_selector(*, include_native: bool, include_dense: bool):
     Selects Kimi body shapes across:
     - ``native_attention`` (FP8 W8A16 body projections, ``m64`` and ``m4096``, BF16/F32),
     - ``draft_bf16`` (partial-MC BF16 ``q_b_proj`` / ``o_proj`` body projections), and
-    - ``dense_trellis_k6`` (non-fused K6 body cores + input widths + body output egress).
-    Excludes ``lm_head`` (``output_features == 163840``), grouped KDA (``_g4``),
-    prefill ``_a8`` / ``_static`` schedules, and K8 cores covered by fused K8 programs.
+    - ``dense_trellis_k6`` (non-fused K6 body cores, grouped KDA ``_g4_live`` K6/K8 cores,
+      input widths, and body output egress including ``_g4_live``).
+    Excludes ``lm_head`` (``output_features == 163840``), prefill ``_a8`` / ``_static``
+    schedules, and ungrouped K8 cores covered by fused K8 programs.
     """
     from live_programs._shared import DRAFT_BF16_SUFFIX, NATIVE_FP8_SUFFIX
 

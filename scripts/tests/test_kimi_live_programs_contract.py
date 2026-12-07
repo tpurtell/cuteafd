@@ -332,22 +332,39 @@ def test_kimik3_appends_shared_309_live_twins_from_exact_worklist(kimi_env):
     actual_bf16 = {s for s in stem_set if s.startswith("draft_bf16_")}
     assert actual_bf16 == expected_bf16
 
-    # 3. Non-fused K6 trellis cores (at 64-row limit), inputs, and body outputs; no _g4, lm_head, or non-fused K8 cores.
+    # 3. Non-fused K6 trellis cores + grouped KDA _g4_live (K6 & K8, at 64-row limit), inputs, and
+    # body outputs; no lm_head or ungrouped non-fused K8 cores.
     live_cores = {
         kimi_env.program_stem(fam, suf, op): params
         for fam, suf, op, params, _ in added
         if fam == "dense_trellis_k6" and op == "trellis_linear"
     }
     assert live_cores
-    assert all(p["bits"] == 6 and p["max_rows"] == 64 and p.get("groups", 1) == 1 for p in live_cores.values())
-    assert "dense_trellis_k6_trellis_kda_o_tp2_mcg_live" in live_cores
-    assert "dense_trellis_k6_trellis_shared_down_owned_mul1_live" in live_cores
-    assert not any("lm_head" in s or "_g4" in s for s in stem_set)
-    # Every Kimi K6 input width and every Kimi body output width has a live transform twin.
+    ungrouped_cores = {s: p for s, p in live_cores.items() if p.get("groups", 1) == 1}
+    grouped_cores = {s: p for s, p in live_cores.items() if p.get("groups", 1) == 4}
+    assert ungrouped_cores
+    assert all(p["bits"] == 6 and p["max_rows"] == 64 for p in ungrouped_cores.values())
+    assert set(grouped_cores) == {
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mcg_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mul1_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mcg_k8_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mul1_k8_g4_live",
+    }
+    assert all(
+        p["groups"] == 4 and p["max_rows"] == 64 and p["live_rows"] is True
+        and p["input_features"] == 7168 and p["output_features"] == 6144 and p["sharded_side"] == 1
+        for p in grouped_cores.values()
+    )
+    assert "dense_trellis_k6_trellis_kda_o_tp2_mcg_live" in ungrouped_cores
+    assert "dense_trellis_k6_trellis_shared_down_owned_mul1_live" in ungrouped_cores
+    assert not any("lm_head" in s for s in stem_set)
+    # Every Kimi K6 input width + grouped _g4_live input/output transform has a live twin.
     for width in (1536, 3072, 3584, 6144, 7168, 12288):
         assert f"dense_trellis_k6_trellis_input_k{width}_bf16_live" in stem_set
+    assert "dense_trellis_k6_trellis_input_k7168_bf16_g4_live" in stem_set
     for width in (640, 1536, 3072, 3584, 6144, 7168, 9216, 12288, 18432):
         assert f"dense_trellis_k6_trellis_output_n{width}_bf16_live" in stem_set
+    assert "dense_trellis_k6_trellis_output_n6144_bf16_g4_live" in stem_set
     assert "dense_trellis_k6_trellis_output_n163840_f32_live" not in stem_set
 
     # Every newly added #309 twin thunk compiles with live_rows=True against stub b12x compilers.
@@ -675,3 +692,94 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
         assert fn == "compile_trellis_linear_fused_aot"
         assert kw == params
         assert f"dense_trellis_k6_trellis_shared_down_owned_{codebook}_k8_live" not in added_by_stem
+
+
+def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_env, monkeypatch):
+    """Pin Fix 1 (#316) _g4_live contracts against third_party/sparkinfer:
+    - groups=4, live_rows=True admitted for K6 & K8 (mcg/mul1), max_rows=64, sharded_side=1
+    - sharded_side=2 and max_rows > 64 rejected fail-closed
+    - decode_route_thresholds == [16, 32, 48] (every rung aligned with [1,4,8,16,32,48,64])
+    - C wrapper ABI arg counts: trellis_input=17, trellis_linear=19, trellis_output=16
+    """
+    b12x_root = ROOT / "third_party" / "sparkinfer" / "b12x"
+    native_py = b12x_root / "gemm" / "trellis_linear" / "_native.py"
+    glmf_k8_py = b12x_root / "gemm" / "trellis_linear" / "_glmf_k8.py"
+    trellis_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_linear.py"
+    transform_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_transform.py"
+
+    glmf_scope = _exec_ast_symbols(
+        glmf_k8_py,
+        names={"_GLMF_K8_SHAPES", "is_glmf_k8_mcg", "glmf_k8_route_thresholds"},
+    )
+    glmf_pkg = types.ModuleType("_kimi_g4_contract_trellis")
+    glmf_pkg.__path__ = []
+    glmf_mod = types.ModuleType("_kimi_g4_contract_trellis._glmf_k8")
+    glmf_mod.is_glmf_k8_mcg = glmf_scope["is_glmf_k8_mcg"]
+    glmf_mod.glmf_k8_route_thresholds = glmf_scope["glmf_k8_route_thresholds"]
+    monkeypatch.setitem(sys.modules, "_kimi_g4_contract_trellis", glmf_pkg)
+    monkeypatch.setitem(sys.modules, "_kimi_g4_contract_trellis._glmf_k8", glmf_mod)
+
+    native_scope = _exec_ast_symbols(
+        native_py,
+        names={
+            "LIVE_DECODE_MAX_ROWS",
+            "_FOLDED_DECODE_ROWS",
+            "_GEMINI_NARROW_ROWS",
+            "_K6_NARROW_ROWS",
+            "_K6_DECODE_ROWS",
+            "_K6_WIDE2_ROWS",
+            "_K6_WIDE3_ROWS",
+            "_GROUPED_DECODE_ROWS",
+            "_GROUPED_WIDE2_ROWS",
+            "DECODE_ROWS_BY_SHAPE",
+            "_K6_VERIFY_WIDE1",
+            "_k6_selective_routes",
+            "decode_rows",
+            "decode_route_thresholds",
+            "live_rows_unsupported",
+        },
+        extra_scope={"__package__": "_kimi_g4_contract_trellis"},
+    )
+    trellis_scope = _exec_ast_symbols(
+        trellis_aot_py,
+        names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+    )
+
+    assert native_scope["LIVE_DECODE_MAX_ROWS"] == 64
+    for bits in (6, 8):
+        for codebook in ("mcg", "mul1"):
+            g = trellis_scope["geometry"](
+                7168,
+                6144,
+                bits=bits,
+                codebook=codebook,
+                sharded_side=1,
+                rotation_count=4,
+                max_rows=64,
+                groups=4,
+                input_dtype="bf16",
+            )
+            assert native_scope["live_rows_unsupported"](g) is None, (bits, codebook)
+            assert list(native_scope["decode_route_thresholds"](g)) == [16, 32, 48], (bits, codebook)
+            # Reject > 64 rows and sharded_side != 1 fail-closed.
+            g_wide = {**g, "max_rows": 128}
+            assert native_scope["live_rows_unsupported"](g_wide) is not None
+            g_side2 = {**g, "sharded_side": 2}
+            assert native_scope["live_rows_unsupported"](g_side2) is not None
+
+    # AST-verify exact C wrapper arg counts (excluding self/module) on _Grouped*Live classes:
+    # _GroupedInputLive: 14 ptrs + 2 scalars + 1 stream = 17
+    # _GroupedPointersLive: 15 ptrs + 3 scalars + 1 stream = 19
+    # _GroupedOutputLive: 13 ptrs + 2 scalars + 1 stream = 16
+    def call_arg_names(source: Path, class_name: str) -> list[str]:
+        tree = ast.parse(source.read_text())
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        call = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__call__")
+        return [a.arg for a in call.args.args if a.arg != "self"]
+
+    in_args = call_arg_names(transform_aot_py, "_GroupedInputLive")
+    core_args = call_arg_names(trellis_aot_py, "_GroupedPointersLive")
+    out_args = call_arg_names(transform_aot_py, "_GroupedOutputLive")
+    assert len(in_args) == 17 and in_args[-4:] == ["live_rows_ptr", "rows", "cta_limit", "stream"]
+    assert len(core_args) == 19 and core_args[-5:] == ["live_rows_ptr", "rows", "rotation_id", "cta_limit", "stream"]
+    assert len(out_args) == 16 and out_args[-4:] == ["live_rows_ptr", "rows", "cta_limit", "stream"]

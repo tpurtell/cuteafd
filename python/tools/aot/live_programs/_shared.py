@@ -11,6 +11,10 @@ bucketed decode graphs launch:
 - ``trellis_{shape}_{book}{_k8}_live`` plus ``trellis_input_k{K}_bf16_live``: the
   non-fused K4/K6/K8 trellis core (``DenseTrellis``), compiled at 64 rows, the live
   decode limit. K8 shapes with a fused program keep the fused K8 live route instead.
+- ``trellis_{shape}_{book}{_k8}_g4_live``, ``trellis_input_k{K}_bf16_g4_live``, and
+  ``trellis_output_n{N}_{dtype}_g4_live``: the 4-way grouped trellis chain
+  (``GroupedTrellis``, K6 and K8), compiled at 64 rows for the core and 4096 rows
+  for the input/output transforms, preserving ``bucket_rows`` as the partial stride.
 - ``trellis_output_n{N}_{dtype}_live``: live H128/svh egress of a caller-owned F32
   accumulator (``DenseTrellis::output_live``), also after a fused core or a K-split meet.
 
@@ -130,8 +134,11 @@ def compile_dense_mxfp8_quant_live(**params):
 
 def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], stem: str) -> str | None:
     """Mirror of ``b12x.gemm.trellis_linear._native.live_rows_unsupported`` on export params."""
-    if params.get("groups", 1) != 1:
-        return "grouped trellis projections have no live-rows route"
+    groups = params.get("groups", 1)
+    if groups not in (1, 4):
+        return "grouped live trellis decode supports groups in (1, 4)"
+    if groups != 1 and params.get("sharded_side", 1) != 1:
+        return "grouped live trellis decode requires sharded_side == 1"
     if params.get("codebook", "e4m3") not in ("mcg", "mul1"):
         return "live trellis decode requires the mcg or mul1 codebook"
     if params.get("compact_head_shard") or (
@@ -175,7 +182,7 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> Wor
         kwargs = {**live_params, "max_rows": min(int(params.get("max_rows", 4096)), TRELLIS_LIVE_MAX_ROWS)}
         return (family, f"{suffix}_live", op, kwargs, partial(compile_trellis_linear_live, **kwargs))
     if op in ("trellis_input", "trellis_output"):
-        if params.get("groups", 1) != 1:
+        if params.get("groups", 1) not in (1, 4):
             return None
         build = compile_trellis_input_live if op == "trellis_input" else compile_trellis_output_live
         return (family, f"{suffix}_live", op, live_params, partial(build, **live_params))
@@ -185,23 +192,32 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> Wor
 def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool]) -> list[WorkItem]:
     """Live twins of the selected exact-row shared entries, in worklist order, deduplicated.
 
-    Trellis twins follow what the runtime binds (``DenseTrellis``): a core twin needs its input
-    twin (the non-fused live chain), an output twin stands alone as the live egress of a
-    caller-owned F32 accumulator (a fused K8 core or a K-split rank meet), and an input twin
-    is exported only for an input width some selected non-fused core twin reads.
+    Trellis twins follow what the runtime binds (``DenseTrellis`` / ``GroupedTrellis``): a core
+    twin needs its matching-group input twin (the non-fused or grouped live chain), an ungrouped
+    output twin stands alone as the live egress of a caller-owned F32 accumulator (a fused K8
+    core or a K-split rank meet), and a grouped input/output twin is exported only for a
+    (width, groups) served by some selected grouped core twin.
     """
     work = list(work)
     fused_stems = frozenset(suffix for _family, suffix, op, *_ in work if op == "trellis_linear_fused")
     existing = {(family, suffix) for family, suffix, *_ in work}
     selected = [(entry, live_twin(entry, fused_stems)) for entry in work
                 if entry[2] in SHARED_LIVE_OPS and select(entry)]
-    core_inputs = {(entry[0], entry[3]["input_features"]) for entry, twin in selected
+    core_inputs = {(entry[0], entry[3]["input_features"], entry[3].get("groups", 1))
+                   for entry, twin in selected
                    if twin is not None and entry[2] == "trellis_linear"}
+    grouped_core_outputs = {(entry[0], entry[3]["output_features"], entry[3].get("groups", 1))
+                            for entry, twin in selected
+                            if twin is not None and entry[2] == "trellis_linear" and entry[3].get("groups", 1) != 1}
     out = []
     for entry, twin in selected:
         if twin is None or (twin[0], twin[1]) in existing:
             continue
-        if entry[2] == "trellis_input" and (entry[0], entry[3]["features"]) not in core_inputs:
+        groups = entry[3].get("groups", 1)
+        if entry[2] == "trellis_input" and (entry[0], entry[3]["features"], groups) not in core_inputs:
+            continue
+        if (entry[2] == "trellis_output" and groups != 1
+                and (entry[0], entry[3]["features"], groups) not in grouped_core_outputs):
             continue
         existing.add((twin[0], twin[1]))
         out.append(twin)

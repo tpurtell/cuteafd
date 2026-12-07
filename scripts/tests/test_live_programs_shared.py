@@ -77,27 +77,49 @@ def test_shared_live_twins_cover_projections_and_trellis_chain(exporter, trellis
     assert sum(n.startswith("draft_bf16_") for n in by_name) == sum(
         op == "bf16_projection" and not n.endswith("_static") for n, (op, _) in exact.items())
 
-    # Non-fused trellis: ungrouped MCG/MUL1 cores at 64 rows; grouped, compact heads and fused-K8
-    # shapes get none.
+    # Non-fused trellis: ungrouped MCG/MUL1 cores + grouped 4-way KDA cores at 64 rows;
+    # compact heads and ungrouped fused-K8 shapes get none.
     cores = {n: p for n, (op, p, _) in by_name.items() if op == "trellis_linear"}
-    assert cores and all(p["max_rows"] == 64 and p.get("groups", 1) == 1 for p in cores.values())
+    assert cores and all(p["max_rows"] == 64 and p.get("groups", 1) in (1, 4) for p in cores.values())
     kimi_core = "dense_trellis_k6_trellis_kda_o_tp2_mcg_live"
     assert kimi_core in cores, sorted(cores)[:8]
     assert by_name[kimi_core][2].keywords == {**exact[kimi_core.removesuffix("_live")][1], "max_rows": 64,
                                                "live_rows": True}
-    assert not any("_g4" in n for n in by_name)
+    grouped_cores = {n: p for n, p in cores.items() if p.get("groups", 1) == 4}
+    assert set(grouped_cores) == {
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mcg_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mul1_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mcg_k8_g4_live",
+        "dense_trellis_k6_trellis_kda_qkvg_tp2_mul1_k8_g4_live",
+    }
+    assert all(p["max_rows"] == 64 and p["live_rows"] is True for p in grouped_cores.values())
     assert not any(p.get("compact_head_shard") for p in cores.values())
     fused = {n.removesuffix("_fused") for n, (op, _) in exact.items() if op == "trellis_linear_fused"}
     assert fused and not any(n.removesuffix("_live") in fused for n in cores)
     # K8 shapes excluded from the fused program (Hy4's heads) keep a non-fused live core.
     hy4_head = [n for n, p in cores.items() if p["bits"] == 8 and (p["input_features"], p["output_features"]) == (6144, 120832)]
     assert hy4_head
+    grouped_out_widths = {(p["output_features"], p.get("groups", 1)) for p in grouped_cores.values()}
     live_out = {n for n, (o, *_) in by_name.items() if o == "trellis_output"}
-    assert live_out == {f"{n}_live" for n, (o, p) in exact.items() if o == "trellis_output" and p.get("groups", 1) == 1}
-    core_widths = {p["input_features"] for p in cores.values()}
+    assert live_out == {
+        f"{n}_live" for n, (o, p) in exact.items()
+        if o == "trellis_output" and (
+            p.get("groups", 1) == 1
+            or (p["features"], p.get("groups", 1)) in grouped_out_widths
+        )
+    }
+    assert "dense_trellis_k6_trellis_output_n6144_bf16_g4_live" in live_out
+    core_widths = {(p["input_features"], p.get("groups", 1)) for p in cores.values()}
     live_in = {n for n, (o, *_) in by_name.items() if o == "trellis_input"}
     assert live_in == {f"{n}_live" for n, (o, p) in exact.items()
-                       if o == "trellis_input" and p.get("groups", 1) == 1 and p["features"] in core_widths}
+                       if o == "trellis_input" and (p["features"], p.get("groups", 1)) in core_widths}
+    assert "dense_trellis_k6_trellis_input_k7168_bf16_g4_live" in live_in
+
+    # Selecting only non-grouped shapes (even when sharing K=7168 or N=6144) emits zero _g4_live transforms.
+    ungrouped_only = shared.live_twins(
+        work, lambda entry: entry[0] == "dense_trellis_k6" and entry[3].get("groups", 1) == 1
+    )
+    assert not any("_g4" in f"{f}_{s}" for f, s, *_ in ungrouped_only)
 
     # Appending is idempotent and only ever adds after every exact program.
     appended = list(work)

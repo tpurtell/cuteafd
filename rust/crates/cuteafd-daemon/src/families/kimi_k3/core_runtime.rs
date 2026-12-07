@@ -53,9 +53,14 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
 }
 
 /// Zero-waste `*live_rows_ptr` variant of [`kda_projected`].
-/// Grouped trellis has no `live_rows` kernel in SparkInfer; when `live_rows_ptr` is non-null,
-/// falls through to the four standalone `local_live` projections (bitwise-equal per above)
-/// followed by `core.launch_live`.
+///
+/// Dispatches `GroupedTrellis::launch_live` (`_g4_live`) **uniformly across all buckets `1..=64`**
+/// whenever a matching grouped program is bound (both K6 and K8, `mcg` and `mul1`), with zero
+/// bucket-size route switching so `spec == decode` remains strictly bitwise-invariant across
+/// every decode/verify width. Falls through to the four standalone `local_live` projections only
+/// when `grouped` is `None` (e.g. 1-RTX whole KDA or diagnostic `set_grouped(false)`) or member
+/// formats differ; fails closed if a matching `grouped` program lacks `_g4_live` or `batch.rows`
+/// exceeds its capacity.
 ///
 /// # Safety
 /// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
@@ -70,8 +75,25 @@ pub(crate) unsafe fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Proje
         return kda_projected(core,projections,grouped,weights,batch,stream);
     }
     let outputs=[batch.q,batch.k,batch.v,batch.gate];
-    for (projection,output) in projections.iter().zip(outputs) {
-        projection.run_live(batch.rows,batch.input,output,live_rows_ptr,stream)?;
+    match grouped {
+        Some(grouped) if projections.iter().all(|p| p.weights.bits==grouped.bits()
+            && p.weights.codebook==projections[0].weights.codebook) => {
+            let scratch=projections[0].scratch;
+            ensure!(projections.iter().all(|p| std::ptr::eq(p.scratch,scratch)
+                && (p.weights.shape[1],p.weights.shape[0])==grouped.geometry()
+                && p.weights.bits==grouped.bits()
+                && p.projection.program.policy().bits==grouped.bits()),
+                "K6 grouped KDA members differ in scratch or geometry");
+            ensure!(batch.rows<=scratch.rows,"K6 scratch live-row ceiling");
+            let get=|name|scratch.buffers[name];
+            let members=std::array::from_fn(|i|GroupedMember{payload:projections[i].weights.payload.buffer,
+                suh:projections[i].weights.suh.buffer,svh:projections[i].weights.svh.buffer,output:outputs[i]});
+            grouped.launch_live(batch.rows,batch.input,members,get("rotated"),get("table"),get("scales"),
+                get("partial"),get("accumulator"),live_rows_ptr,stream)?;
+        }
+        _ => for (projection,output) in projections.iter().zip(outputs) {
+            projection.run_live(batch.rows,batch.input,output,live_rows_ptr,stream)?;
+        },
     }
     // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
     unsafe { core.launch_live(weights,batch,live_rows_ptr,stream)?; }
@@ -438,6 +460,11 @@ impl<'a> CorePrograms<'a> {
             let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
             probe_trellis_live_buckets(projection, route, max_bucket_rows, &mut ineligible, &mut missing);
         }
+        if self.grouped_enabled.get() {
+            for grouped in self.grouped.values() {
+                probe_grouped_trellis_live_buckets(grouped, max_bucket_rows, &mut ineligible, &mut missing);
+            }
+        }
 
         missing.extend(self.kda[0].missing_live());
         for (&(_, _, capacity), split) in &self.mla {
@@ -483,6 +510,16 @@ impl<'a> CorePrograms<'a> {
                     name: "kimi.trellis",
                     skinny_rows: edge,
                 });
+            }
+        }
+        if self.grouped_enabled.get() {
+            for grouped in self.grouped.values() {
+                for edge in grouped.decode_route_thresholds(max_rows)? {
+                    thresholds.push(crate::shared::decode_graph::ProjectionThreshold {
+                        name: "kimi.trellis_grouped",
+                        skinny_rows: edge,
+                    });
+                }
             }
         }
         if max_rows > 64 && self.native_fp8.iter().any(|registry| registry.program_names().next().is_some()) {
@@ -683,6 +720,26 @@ fn probe_trellis_live_buckets(
                 ));
             } else {
                 missing.extend(projection.missing_live(route, bucket));
+            }
+        }
+    }
+}
+
+fn probe_grouped_trellis_live_buckets(
+    grouped: &GroupedTrellis<'_>,
+    max_bucket_rows: usize,
+    ineligible: &mut Vec<String>,
+    missing: &mut Vec<String>,
+) {
+    use cuteafd_ffi::dense_trellis::TRELLIS_LIVE_MAX_ROWS;
+    for bucket in crate::shared::decode_graph::effective_zero_waste_row_buckets(max_bucket_rows) {
+        if !grouped.live_covers(bucket) {
+            if bucket > TRELLIS_LIVE_MAX_ROWS && grouped.live_covers(TRELLIS_LIVE_MAX_ROWS) {
+                ineligible.push(format!(
+                    "Kimi grouped trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
+                ));
+            } else {
+                missing.extend(grouped.missing_live(bucket));
             }
         }
     }
@@ -1178,6 +1235,372 @@ mod runtime_layout_tests {
             let err = whole_ffn_down_live(&side2_down, 8, clear(activated.buffer), clear(output.buffer),
                 ptr, std::ptr::null_mut()).unwrap_err().to_string();
             assert!(err.contains("whole Kimi FFN must have native local egress"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_kda_projected_dispatches_g4_live_uniformly_across_all_buckets_1_to_64_for_k6_and_k8() -> Result<()> {
+        use crate::shared::memory::device::{Allocation, Device};
+        use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, GROUPS, TrellisDType};
+        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+
+        let device = Device { library: &library, id: 0 };
+        let (k, n, heads, cap) = (7168usize, 6144usize, 48usize, 64usize);
+        let splits = k.div_ceil(1024);
+        let kda_geom = cuteafd_ffi::KimiKdaGeometry::new(heads)?;
+        let align1024 = |v: usize| v.div_ceil(1024) * 1024;
+        let fab_off = align1024(cap * kda_geom.input_width() * 2)
+            + align1024(cap * 2 * n * 2)
+            + align1024(cap * 3 * n * 2)
+            + 2 * align1024(cap * n * 2);
+        let kda_scratch_bytes = fab_off + align1024(cap * kda_geom.aux_width() * 2);
+
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+
+        let kda_ptrs: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_log",
+            "dt_bias", "o_norm", "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch"];
+        let g4_in_ptrs: &[&str] = &["input", "q_suh", "k_suh", "v_suh", "g_suh", "q_rotated", "k_rotated",
+            "v_rotated", "g_rotated", "q_input_block_scales", "k_input_block_scales",
+            "v_input_block_scales", "g_input_block_scales"];
+        let g4_core_ptrs: &[&str] = &["rotated_inputs", "q_payload", "k_payload", "v_payload", "g_payload",
+            "q_input_block_scales", "k_input_block_scales", "v_input_block_scales",
+            "g_input_block_scales", "partial", "q_output", "k_output", "v_output", "g_output"];
+        let g4_out_ptrs: &[&str] = &["q_input", "k_input", "v_input", "g_input", "q_svh", "k_svh",
+            "v_svh", "g_svh", "q_output", "k_output", "v_output", "g_output"];
+
+        let mk_kda = |live: bool| json!({
+            "name": if live { "kda_core_h48_m64_live" } else { "kda_core_h48_m64" },
+            "capacity_rows": cap,
+            "pointers": ptrs(kda_ptrs, live),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": kda_scratch_bytes},
+            "geometry": geom(json!({
+                "hidden": k, "kda_heads": heads, "kda_head_dim": 128, "conv_kernel": 4,
+                "gate_lower_bound": -5.0, "norm_eps": 1e-5, "output_gate": "full_rank",
+                "o_norm_dtype": "float32", "output_kind": "norm", "decode": true,
+                "max_rows": cap, "fab_offset": fab_off,
+            }), live),
+        });
+
+        let clear = |b: Buffer| Buffer { flags: 0, ..b };
+        // `cuteafd_dsv4_program_launch` in the CPU fixture checks `*(u32*)ptrs[0] == 7` on every
+        // launched program (`batch_input`, `table`, `accumulator`). Back those three with real
+        // 16B-aligned allocations initialized with `7`, and use high synthetic non-overlapping
+        // device addresses for the large read/write operands the fixture never dereferences.
+        let mut backing: Vec<Vec<u128>> = Vec::new();
+        let mut real_buf = |bytes: usize| -> Buffer {
+            let words = bytes.div_ceil(16).max(1);
+            let mut v = vec![0u128; words];
+            v[0] = 7u128;
+            if (words * 16) % (GROUPS * 16) == 0 {
+                let q_words = words / GROUPS;
+                for q in 0..GROUPS { v[q * q_words] = 7u128; }
+            }
+            let ptr = v.as_mut_ptr().cast::<c_void>();
+            backing.push(v);
+            Buffer { ptr, bytes: words * 16, device_id: 0, flags: 0 }
+        };
+        let mut cursor = 0x1_0000_0000usize;
+        let mut synth = |bytes: usize| -> Buffer {
+            let aligned = (bytes + 4095) & !4095;
+            let ptr = cursor as *mut c_void;
+            cursor += aligned;
+            Buffer { ptr, bytes: aligned, device_id: 0, flags: 0 }
+        };
+        let batch_input = real_buf(cap * k * 2);
+        let q_out = synth(cap * n * 2);
+        let k_out = synth(cap * n * 2);
+        let v_out = synth(cap * n * 2);
+        let g_out = synth(cap * n * 2);
+        let core_weights = KimiKdaCoreWeights {
+            fab: synth(kda_geom.aux_width() * k * 2),
+            forget: synth(n * 128 * 2),
+            convolution: synth(3 * n * 4 * 4),
+            a_log: synth(heads * 4),
+            dt_bias: synth(n * 4),
+            norm: synth(128 * 4),
+        };
+        let conv_state = synth(kda_geom.conv_state_bytes(cap)?);
+        let state = synth(kda_geom.state_bytes(cap)?);
+        let slots = synth(cap * 4);
+        let first = synth(cap * 4);
+        let kda_out = synth(cap * n * 2);
+        let replay = synth(kda_geom.replay_bytes_for(cap));
+        let kda_scratch = synth(kda_scratch_bytes);
+        let live_header = Allocation::new(device, 256, crate::shared::memory::TEST)?;
+        let live_ptr = live_header.buffer.ptr.cast::<u32>();
+
+        for (bits, codebook_str, codebook_enum) in [
+            (6usize, "mcg", Exl3Codebook::Mcg),
+            (6, "mul1", Exl3Codebook::Mul1),
+            (8, "mcg", Exl3Codebook::Mcg),
+            (8, "mul1", Exl3Codebook::Mul1),
+        ] {
+            let suffix = if bits == 8 { "_k8" } else { "" };
+            let core_stem = format!("trellis_kda_qkvg_tp2_{codebook_str}{suffix}");
+            let g4_stem = format!("{core_stem}_g4");
+            let fused_stem = format!("trellis_kda_qkvg_tp2_{codebook_str}_k8_fused");
+            let in_stem = format!("trellis_input_k{k}_bf16");
+            let g4_in_stem = format!("{in_stem}_g4");
+            let out_stem = format!("trellis_output_n{n}_bf16");
+            let g4_out_stem = format!("{out_stem}_g4");
+
+            let mk_in = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{in_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+            });
+            let mk_core = |live: bool| {
+                let rows = if live { 64 } else { 4096 };
+                json!({
+                    "name": format!("dense_trellis_k6_{core_stem}{}", if live { "_live" } else { "" }),
+                    "capacity_rows": rows,
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"], live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": rows * splits * n * 4},
+                    "geometry": geom(json!({
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
+                        "codebook": codebook_str, "sharded_side": 1, "rotation_count": 1, "max_rows": rows,
+                        "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16", "ctas_per_sm": 4,
+                        "decode_route_thresholds": [8, 32, 48],
+                    }), live),
+                })
+            };
+            let mk_out = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{out_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(&["input", "svh", "output"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}), live),
+            });
+            let mk_fused = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{fused_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": 129,
+                "pointers": ptrs(&["x", "payload", "suh", "svh", "scratch", "output"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": fused_scratch_bytes(129, k, n).unwrap()},
+                "geometry": geom(json!({
+                    "abi_version": 1, "fused_transform": true, "input_features": k, "output_features": n,
+                    "bits": 8, "codebook": codebook_str, "sharded_side": 1, "max_rows": 129,
+                    "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16", "output_dtype": "bf16",
+                    "ctas_per_sm": 4, "exact_row_cap": 129, "decode_route_thresholds": [],
+                }), live),
+            });
+            let mk_g4_in = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{g4_in_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(g4_in_ptrs, live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({
+                    "features": k, "input_dtype": "bf16", "output_dtype": "bf16",
+                    "max_rows": 4096, "groups": GROUPS,
+                }), live),
+            });
+            let mk_g4_core = |live: bool| {
+                let rows = if live { 64 } else { 4096 };
+                json!({
+                    "name": format!("dense_trellis_k6_{g4_stem}{}", if live { "_live" } else { "" }),
+                    "capacity_rows": rows,
+                    "pointers": ptrs(g4_core_ptrs, live),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"partial": GROUPS * rows * splits * n * 4},
+                    "geometry": geom(json!({
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
+                        "codebook": codebook_str, "sharded_side": 1, "rotation_count": GROUPS,
+                        "max_rows": rows, "groups": GROUPS, "split_k_blocks": 8, "splits": splits,
+                        "input_dtype": "bf16", "ctas_per_sm": 4, "exact_row_cap": 129,
+                        "decode_route_thresholds": [16, 32, 48],
+                    }), live),
+                })
+            };
+            let mk_g4_out = |live: bool| json!({
+                "name": format!("dense_trellis_k6_{g4_out_stem}{}", if live { "_live" } else { "" }),
+                "capacity_rows": 4096,
+                "pointers": ptrs(g4_out_ptrs, live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": geom(json!({
+                    "features": n, "output_dtype": "bf16", "max_rows": 4096, "groups": GROUPS,
+                }), live),
+            });
+
+            let mut policy = json!({
+                "shape": "kda_qkvg_tp2", "input_features": k, "output_features": n,
+                "sharded_side": 1, "bits": bits, "codebook": codebook_str,
+                "native_input": in_stem, "native_program": core_stem, "output_program": out_stem,
+                "grouped": {
+                    "groups": GROUPS, "max_rows": 4096,
+                    "native_input": g4_in_stem, "native_program": g4_stem, "output_program": g4_out_stem,
+                },
+            });
+            if bits == 8 {
+                policy["fused_program"] = json!(fused_stem);
+            }
+
+            // Build event-tagged entries:
+            //   KDA exact='R', live='r'
+            //   Standalone exact='I'/'C'/'O' (or 'F' for K8 fused), live='s'/'t'/'u' (or 'l' for K8 fused_live)
+            //   Grouped exact='X'/'Y'/'Z', live='x'/'y'/'z'
+            let mut entries = vec![
+                mk_kda(false), mk_kda(true),
+                mk_in(false), mk_core(false), mk_out(false), mk_out(true),
+                mk_g4_in(false), mk_g4_core(false), mk_g4_out(false),
+                mk_g4_in(true), mk_g4_core(true), mk_g4_out(true),
+            ];
+            let mut tags = vec![b'R', b'r', b'I', b'C', b'O', b'u', b'X', b'Y', b'Z', b'x', b'y', b'z'];
+            if bits == 8 {
+                entries.extend([mk_fused(false), mk_fused(true)]);
+                tags.extend([b'F', b'l']);
+            } else {
+                entries.extend([mk_in(true), mk_core(true)]);
+                tags.extend([b's', b't']);
+            }
+            fixture.register_programs(&library, &entries)?;
+            for (idx, &tag) in tags.iter().enumerate() {
+                fixture.register_reply(&library, idx as u32, 7, tag)?;
+            }
+            let programs = library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy.clone()]}},
+                "programs": entries,
+            }))?;
+
+            let projection = Projection::load_geometry_bits(&programs, k, n, 1, bits, codebook_str, cap, TrellisDType::Bf16)?;
+            let grouped_policy = GroupedPolicy::from_package_geometry_bits(&programs, k, n, 1, bits, codebook_str)?.unwrap();
+            let grouped = GroupedTrellis::load(&programs, projection.program.policy(), &grouped_policy)?;
+            let kda_core = KimiKdaCore::load(&programs, "kda_core_h48_m64", cap, true)?;
+
+            // Admission probe admits 1..=64 and marks 128 ineligible; thresholds equal [16, 32, 48].
+            let (mut inel, mut miss) = (Vec::new(), Vec::new());
+            probe_grouped_trellis_live_buckets(&grouped, 64, &mut inel, &mut miss);
+            assert!(inel.is_empty() && miss.is_empty(), "{inel:?} {miss:?}");
+            probe_grouped_trellis_live_buckets(&grouped, 128, &mut inel, &mut miss);
+            assert!(!inel.is_empty() && miss.is_empty(), "{inel:?} {miss:?}");
+            assert_eq!(grouped.decode_route_thresholds(64)?, vec![16, 32, 48]);
+
+            // Grouped scratch matching `ProjectionScratchLayout::grouped` + `fused` for K8.
+            // `table` and `accumulator` are real 16B-aligned buffers (ready word `7` at offset 0).
+            let gw = cuteafd_ffi::dense_trellis::GroupedWorkspace::new(k, n, cap)?;
+            let align_group = |bytes: usize| bytes.div_ceil(GROUPS * 16) * (GROUPS * 16);
+            let mut scratch_bufs = BTreeMap::from([
+                ("rotated", synth(align_group(gw.rotated))),
+                ("table", real_buf(gw.pointer_table)),
+                ("scales", synth(align_group(gw.block_scales))),
+                ("partial", synth(gw.partial)),
+                ("accumulator", real_buf(align_group(gw.accumulator))),
+            ]);
+            if bits == 8 {
+                scratch_bufs.insert("fused", synth(fused_scratch_bytes(cap, k, n)?));
+            }
+            let scratch = ProjectionScratch { _owners: BTreeMap::new(), buffers: scratch_bufs, rows: cap };
+
+            // Synthetic CoreWeights backed by 16B dummy Allocations overridden with synthetic pointers;
+            // restore real buffers before drop so strict_device_free stays happy.
+            let dummy_alloc = || Allocation::new(device, 16, crate::shared::memory::TEST);
+            let mut orig_bufs = Vec::new();
+            let mut weights_vec = Vec::new();
+            for _ in 0..4 {
+                let mut p = dummy_alloc()?;
+                let mut suh = dummy_alloc()?;
+                let mut svh = dummy_alloc()?;
+                orig_bufs.push((p.buffer, suh.buffer, svh.buffer));
+                p.buffer = synth(k * n * bits / 8);
+                suh.buffer = synth(k * 2);
+                svh.buffer = synth(n * 2);
+                weights_vec.push(CoreWeights {
+                    payload: p, suh, svh, shape: [n, k], side: TrellisSide::Output, bits, codebook: codebook_enum,
+                });
+            }
+
+            let mk_batch = |rows: usize| KimiKdaCoreBatch {
+                rows, sequences: 1, state_slots: cap, speculative: rows > 1,
+                input: batch_input, q: q_out, k: k_out, v: v_out, gate: g_out,
+                conv_state, state, slots, first, output: kda_out, replay, scratch: kda_scratch,
+            };
+            let projs = || -> [Projected<'_, '_>; 4] {
+                std::array::from_fn(|i| Projected { projection: &projection, weights: &weights_vec[i], scratch: &scratch })
+            };
+
+            // 1. UNIFORM _g4_live dispatch across ALL buckets [1, 4, 8, 16, 32, 48, 64] (no bucket switch!).
+            for bucket in [1usize, 4, 8, 16, 32, 48, 64] {
+                let before = fixture.events()?.len();
+                // SAFETY: synthetic fake-DSO fixture pointers are never dereferenced by GPU hardware.
+                unsafe {
+                    live_kda_projected(&kda_core, projs(), Some(&grouped), core_weights, mk_batch(bucket),
+                        clear(live_header.buffer).ptr.cast(), std::ptr::null_mut())?;
+                }
+                let got: String = fixture.events()?[before..].chars()
+                    .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
+                assert_eq!(got, "xyzr",
+                    "bits={bits} {codebook_str} bucket={bucket}: MUST uniformly launch _g4_live (xyz) + live KDA core (r)");
+
+                // Null live_rows_ptr delegates to exact _g4 (XYZ) + exact KDA core (R).
+                let before = fixture.events()?.len();
+                unsafe {
+                    live_kda_projected(&kda_core, projs(), Some(&grouped), core_weights, mk_batch(bucket),
+                        std::ptr::null(), std::ptr::null_mut())?;
+                }
+                let got: String = fixture.events()?[before..].chars()
+                    .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
+                assert_eq!(got, "XYZR", "bits={bits} {codebook_str} bucket={bucket} null");
+
+                // grouped=None (diagnostic set_grouped(false)) uses 4x standalone local_live + live KDA core.
+                let expected_standalone = if bits == 8 { "llllr" } else { "stustustustur" };
+                let before = fixture.events()?.len();
+                unsafe {
+                    live_kda_projected(&kda_core, projs(), None, core_weights, mk_batch(bucket),
+                        live_ptr, std::ptr::null_mut())?;
+                }
+                let got: String = fixture.events()?[before..].chars()
+                    .filter(|c| matches!(c, 'R'|'r'|'I'|'C'|'O'|'F'|'l'|'s'|'t'|'u'|'X'|'Y'|'Z'|'x'|'y'|'z')).collect();
+                assert_eq!(got, expected_standalone, "bits={bits} {codebook_str} bucket={bucket} grouped=None");
+            }
+
+            // 2. Missing _g4_live fails closed in both admission probe and live_kda_projected.
+            let no_g4_live: Vec<_> = entries.into_iter()
+                .filter(|e| !e["name"].as_str().unwrap().ends_with("_g4_live")).collect();
+            fixture.register_programs(&library, &no_g4_live)?;
+            let programs_no_live = library.programs()?.with_manifest_value(json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy]}},
+                "programs": no_g4_live,
+            }))?;
+            let grouped_no_live = GroupedTrellis::load(&programs_no_live, projection.program.policy(), &grouped_policy)?;
+            let (mut inel, mut miss) = (Vec::new(), Vec::new());
+            probe_grouped_trellis_live_buckets(&grouped_no_live, 64, &mut inel, &mut miss);
+            miss.sort();
+            miss.dedup();
+            assert!(inel.is_empty());
+            assert_eq!(miss.len(), 3, "{miss:?}");
+            // SAFETY: synthetic fake-DSO test; fails before launching because _g4_live is absent.
+            let err = unsafe {
+                live_kda_projected(&kda_core, projs(), Some(&grouped_no_live), core_weights, mk_batch(8),
+                    live_ptr, std::ptr::null_mut())
+            }.unwrap_err().to_string();
+            assert!(err.contains("grouped live trellis program unavailable"), "{err}");
+
+            for (w, (p, suh, svh)) in weights_vec.iter_mut().zip(orig_bufs) {
+                w.payload.buffer = p;
+                w.suh.buffer = suh;
+                w.svh.buffer = svh;
+            }
         }
         Ok(())
     }
