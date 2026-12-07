@@ -6,6 +6,8 @@ use crate::placement::{
     planner::{Allocation, ByteCurve, Component, Lifetime, Location, Refusal},
 };
 use cuteafd_core::memory_layout::Category;
+use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsSealList, BmsStaging, GqaBmsKvLayout,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::{
     minimax_m3::{KvLayout, Layout, Mode},
     programs::ProgramSpec,
@@ -657,8 +659,9 @@ impl MsaCache {
         Ok(cache)
     }
     pub fn kv_heads(self) -> u32 { self.kv_heads }
+    /// One page of each plane: 64 K and V rows (with a BMS page's block headers) and the index.
     pub fn page_planes(self) -> [(&'static str, u64); 3] {
-        let [k, v] = self.kv_layout.plane_bytes(self.kv_heads as usize).map(|bytes| bytes as u64 * 64);
+        let [k, v] = self.kv_layout.page_bytes(self.kv_heads as usize).map(|bytes| bytes as u64);
         [("keys", k), ("values", v), ("index", 8448)]
     }
     pub fn buffers(self) -> Result<Vec<(String, u64)>, Refusal> {
@@ -693,6 +696,76 @@ impl MsaCache {
             Category::Kv,
         )
     }
+}
+
+/// One rank's Design B BMS owners (RFC #402 C4, C6, C8): the open-page staging of every
+/// request slot and BMS layer, the seal list and the launch rows, plus each exact mark
+/// slot's open-page segment. Every MiniMax layer is a BMS layer of its rank; every owner
+/// is named and sized here once, for admission and allocation alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsaBms {
+    pub layout: GqaBmsKvLayout,
+    /// KV heads this rank stores.
+    pub kv_heads: u32,
+    /// BMS layers this rank stores.
+    pub layers: u32,
+    /// Request slots.
+    pub slots: u32,
+    /// Decode/verify rows of one step (at most one seal block).
+    pub decode_rows: u32,
+    /// The widest launch's rows (prefill unit or decode step).
+    pub launch_rows: u32,
+    /// Positional mark slots carrying an open-page segment (0: paged reuse, no marks).
+    pub marks: u32,
+}
+
+/// Bytes of one row's `i32` staging slot in a BMS writer's per-row table.
+pub const BMS_SLOT_BYTES: u64 = 4;
+
+impl MsaBms {
+    /// The BMS owners of a rank storing `layers` layers of `cache`'s geometry; `None` for
+    /// every K1 record. Refuses a decode step wider than one seal block.
+    pub fn new(cache: &MsaCache, layers: u32, decode_rows: u32, launch_rows: u32, marks: u32) -> Result<Option<Self>, Refusal> {
+        let Some(layout) = cache.kv_layout.bms() else { return Ok(None) };
+        let bms = Self { layout, kv_heads: cache.kv_heads, layers, slots: cache.requests,
+            decode_rows, launch_rows, marks };
+        bms.buffers()?;
+        Ok(Some(bms))
+    }
+    /// BF16 channels one token of one layer stages on this rank (`C`).
+    pub fn channels(self) -> usize { self.layout.channels(self.kv_heads as usize, 128, 128) }
+    pub fn staging(self) -> Result<BmsStaging, Refusal> {
+        BmsStaging::new(self.slots as usize, self.layers as usize, self.channels(), self.decode_rows as usize)
+            .map_err(bms_refusal)
+    }
+    pub fn seal_list(self) -> Result<BmsSealList, Refusal> {
+        BmsSealList::new(self.slots as usize, self.launch_rows as usize).map_err(bms_refusal)
+    }
+    pub fn launch(self) -> BmsLaunchRows { BmsLaunchRows { rows: self.launch_rows as usize, channels: self.channels() } }
+    pub fn segment(self) -> Result<BmsMarkSegment, Refusal> { Ok(self.staging()?.mark_segment()) }
+    /// `(name, bytes, owner)` of each device owner: `bms.open_pages`, `bms.seal_list`,
+    /// `bms.launch_rows` and, with exact marks, `bms.marks`.
+    pub fn buffers(self) -> Result<Vec<(&'static str, u64, &'static str)>, Refusal> {
+        let staging = self.staging()?.owner().map_err(bms_refusal)?;
+        let list = self.seal_list()?.owner().map_err(bms_refusal)?;
+        let rows = self.launch().owner().map_err(bms_refusal)?;
+        let mut out = vec![("bms.open_pages", staging.bytes, KV_BMS_STAGING_OWNER),
+            ("bms.seal_list", list.bytes, KV_BMS_SEAL_LIST_OWNER),
+            ("bms.launch_rows", rows.bytes, KV_BMS_LAUNCH_ROWS_OWNER)];
+        if self.marks > 0 {
+            let segment = self.segment()?.checked_bytes().ok_or(Refusal::Overflow("MiniMax BMS mark segment"))?;
+            let bytes = u64::try_from(segment).ok().and_then(|bytes| bytes.checked_mul(u64::from(self.marks)))
+                .ok_or(Refusal::Overflow("MiniMax BMS marks"))?;
+            out.push(("bms.marks", bytes, "kv bms mark segments"));
+        }
+        Ok(out)
+    }
+    /// A metadata owner's per-row staging-slot table (`metadata.bms_slots`).
+    pub fn slot_table_bytes(metadata: UnitMetadata) -> u64 { u64::from(metadata.metadata_rows()) * BMS_SLOT_BYTES }
+}
+
+fn bms_refusal(error: cuteafd_core::BmsError) -> Refusal {
+    Refusal::InvalidFact(format!("MiniMax BMS pages: {error}"))
 }
 
 #[cfg(test)]
@@ -1258,6 +1331,81 @@ mod tests {
         }
         assert!(MsaCache::new(0, 1, 1, 128).is_err());
         assert!(MsaCache::new(1, u32::MAX, 1, 128).is_err());
+    }
+
+    #[test]
+    fn bms_cache_charges_header_pages_and_exact_named_staging_owners() {
+        use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+            GqaPlaneIntKvLayout};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        for layout in GqaBmsKvLayout::ALL {
+            let cache = MsaCache::with_layout(60, 17, 16, 4096, KvLayout::Bms(layout)).unwrap();
+            // Pool slope: one 64-row page of each plane is the BMS page stride, headers included.
+            let [key, value] = BmsPageLayout::gqa_planes(layout, 4, 128, 64);
+            assert_eq!(cache.page_planes(), [("keys", key.stride() as u64), ("values", value.stride() as u64), ("index", 8448)]);
+            let buffers = cache.buffers().unwrap().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(buffers["layer.59.keys"], 17 * key.stride() as u64);
+            assert_eq!(buffers["layer.0.values"], 17 * value.stride() as u64);
+            for (kv_heads, layers, marks) in [(4, 60, 0), (4, 30, 3), (2, 60, 5)] {
+                let cache = MsaCache { kv_heads, ..cache };
+                let bms = MsaBms::new(&cache, layers, 64, 4096, marks).unwrap().unwrap();
+                let channels = if layout.key_means() { 2 } else { 1 } * kv_heads as usize * 128;
+                assert_eq!(bms.channels(), channels);
+                let staging = BmsStaging::new(16, layers as usize, channels, 64).unwrap();
+                let segment = BmsMarkSegment { channels, layers: layers as usize };
+                assert_eq!(bms.segment().unwrap(), segment);
+                let mut expected = vec![
+                    ("bms.open_pages", staging.owner().unwrap().bytes, cuteafd_core::KV_BMS_STAGING_OWNER),
+                    ("bms.seal_list", BmsSealList::new(16, 4096).unwrap().owner().unwrap().bytes, cuteafd_core::KV_BMS_SEAL_LIST_OWNER),
+                    ("bms.launch_rows", BmsLaunchRows { rows: 4096, channels }.owner().unwrap().bytes,
+                        cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER)];
+                assert_eq!(staging.owner().unwrap().bytes, 16 * layers as u64 * 64 * channels as u64 * 2);
+                if marks > 0 {
+                    expected.push(("bms.marks", u64::from(marks) * segment.checked_bytes().unwrap() as u64, "kv bms mark segments"));
+                }
+                assert_eq!(bms.buffers().unwrap(), expected);
+            }
+            // A decode step wider than one seal block has no BMS staging.
+            assert!(MsaBms::new(&cache, 60, 65, 4096, 0).is_err());
+        }
+        // Existing records: no BMS owner, pages of 64 records.
+        for kv in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Integer(GqaPlaneIntKvLayout::I8),
+            KvLayout::Integer(GqaPlaneIntKvLayout::I8I4), KvLayout::Integer(GqaPlaneIntKvLayout::I4)] {
+            let cache = MsaCache::with_layout(60, 17, 16, 4096, kv).unwrap();
+            assert!(MsaBms::new(&cache, 60, 128, 4096, 3).unwrap().is_none());
+            let [k, v] = kv.plane_bytes(4).map(|bytes| 64 * bytes as u64);
+            assert_eq!(cache.page_planes(), [("keys", k), ("values", v), ("index", 8448)]);
+        }
+        assert_eq!(MsaCache::new(60, 17, 16, 4096).unwrap().page_planes(), [("keys", 33792), ("values", 33792), ("index", 8448)]);
+        assert_eq!(MsaBms::slot_table_bytes(UnitMetadata::for_requests(4096, 4).unwrap()),
+            u64::from(UnitMetadata::for_requests(4096, 4).unwrap().metadata_rows()) * 4);
+    }
+
+    #[test]
+    fn exact_marks_carry_each_ranks_bms_segment_and_k1_marks_none() {
+        use cuteafd_core::{prefix::HostCacheGeometry, BmsMarkSegment, GqaBmsKvLayout};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        let cfg = cfg();
+        for layout in GqaBmsKvLayout::ALL {
+            let wide = if layout.key_means() { 2 } else { 1 };
+            let kv = KvLayout::Bms(layout);
+            let whole = super::super::admission::bms_mark_segments(&cfg, kv, false, 1);
+            assert_eq!(whole, [BmsMarkSegment { channels: wide * 512, layers: 60 }]);
+            let layers = super::super::admission::bms_mark_segments(&cfg, kv, false, 2);
+            assert_eq!(layers, [BmsMarkSegment { channels: wide * 512, layers: 30 }; 2]);
+            let heads = super::super::admission::bms_mark_segments(&cfg, kv, true, 2);
+            assert_eq!(heads, [BmsMarkSegment { channels: wide * 256, layers: 60 }; 2]);
+            for segments in [whole, layers, heads] {
+                let draft = HostCacheGeometry { unit_rows: 64, page_bytes: 1 << 20, mark_bytes: 4096, draft_bytes: 0,
+                    draft_page_bytes: 0 };
+                let geometry = segments.iter().try_fold(draft, |geometry, &segment| geometry.with_bms_marks(segment)).unwrap();
+                let grown: usize = segments.iter().map(|segment| segment.checked_bytes().unwrap()).sum();
+                assert_eq!(geometry.mark_bytes, 4096 + grown as u64, "the mark grows by exactly every rank's segment");
+            }
+        }
+        for kv in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Integer(cuteafd_core::GqaPlaneIntKvLayout::I4)] {
+            assert!(super::super::admission::bms_mark_segments(&cfg, kv, false, 2).is_empty());
+        }
     }
 }
 
