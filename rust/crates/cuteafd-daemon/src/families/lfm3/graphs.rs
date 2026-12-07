@@ -22,7 +22,7 @@ const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
     Scope::Local,
-    "graphs.rs:146 rank-local site; engine.rs:559 TP1 target, :670/:726 head, and :820/:852 TP2 operator/FFN run rank-local while peer exchanges stay outside",
+    "graphs.rs:340 rank-local site; engine.rs:560 TP1 whole decode step, :760 TP2 head and :950/:980 TP2 operator/FFN run rank-local while peer exchanges stay outside",
 )];
 
 fn spans() -> bool {
@@ -31,7 +31,7 @@ fn spans() -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {
-    Target,
+    DecodeStep,
     Operator(usize),
     Ffn(usize),
     Head,
@@ -49,9 +49,10 @@ pub struct Key {
 }
 
 impl Key {
-    /// TP1 whole-model target. Decode folds the last finish into `Head`.
-    pub(super) fn target(rows: usize, table_stride: usize, prev_ffn: bool) -> Self {
-        Self { part: Part::Target, rows, table_stride, prev_ffn }
+    /// TP1 whole decode step: every layer, the last FFN's finish, the
+    /// vocabulary head and its BF16-to-F32 widen. No head graph shares it.
+    pub(super) fn decode_step(rows: usize, table_stride: usize) -> Self {
+        Self { part: Part::DecodeStep, rows, table_stride, prev_ffn: false }
     }
     /// TP2 operator. Only full attention reads the page table, so other
     /// layers key stride zero and share graphs across strides.
@@ -81,19 +82,19 @@ impl Key {
 /// `table_stride` (`Engine::verify_and_head_with`). `full[layer]` marks
 /// full-attention layers; `world` is the rank count.
 pub(super) fn decode_step_keys(full: &[bool], world: usize, rows: usize, table_stride: usize) -> Vec<Key> {
-    let mut keys = if world == 1 {
-        vec![Key::target(rows, table_stride, true)]
-    } else {
-        full.iter()
-            .enumerate()
-            .flat_map(|(layer, &full)| {
-                [
-                    Key::operator(layer, rows, table_stride, full, layer > 0),
-                    Key::ffn(layer, rows),
-                ]
-            })
-            .collect()
-    };
+    if world == 1 {
+        return vec![Key::decode_step(rows, table_stride)];
+    }
+    let mut keys: Vec<_> = full
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &full)| {
+            [
+                Key::operator(layer, rows, table_stride, full, layer > 0),
+                Key::ffn(layer, rows),
+            ]
+        })
+        .collect();
     keys.push(Key::head(rows, true));
     keys
 }
@@ -133,7 +134,10 @@ impl Limits {
     fn validate(self, key: Key) -> Result<()> {
         ensure!(key.rows > 0, "LFM3 graph rows must be positive");
         match key.part {
-            Part::Target => ensure!(key.rows <= self.capacity, "LFM3 target graph exceeds capacity"),
+            Part::DecodeStep => ensure!(
+                key.rows <= self.capacity && key.rows <= self.head_rows && !key.prev_ffn,
+                "LFM3 decode step graph exceeds the target or head capacity"
+            ),
             Part::Operator(layer) | Part::Ffn(layer) => {
                 ensure!(
                     layer < self.layers && key.rows <= self.capacity,
@@ -506,23 +510,13 @@ mod tests {
             assert!(!capture_cycle(cycle));
         }
         let limits = Limits {
-            layers: 26,
+            layers: 24,
             capacity: 4096,
             head_rows: 64,
         };
         let keys = [
-            Key {
-                part: Part::Target,
-                rows: 4,
-                table_stride: 64,
-                prev_ffn: true,
-            },
-            Key {
-                part: Part::Target,
-                rows: 4,
-                table_stride: 64,
-                prev_ffn: false,
-            },
+            Key::decode_step(4, 64),
+            Key::decode_step(4, 128),
             Key {
                 part: Part::Operator(0),
                 rows: 16,
@@ -554,11 +548,18 @@ mod tests {
         assert_eq!(HashSet::<Key>::from_iter(keys).len(), keys.len());
         assert!(limits
             .validate(Key {
-                part: Part::Operator(26),
+                part: Part::Operator(24),
                 rows: 1,
                 table_stride: 0,
                 prev_ffn: true,
             })
+            .is_err());
+        // A whole decode step also widens its head: it never exceeds the head rows.
+        assert!(limits.validate(Key::decode_step(64, 0)).is_ok());
+        assert!(limits.validate(Key::decode_step(65, 64)).is_err());
+        assert!(limits.validate(Key::decode_step(0, 0)).is_err());
+        assert!(limits
+            .validate(Key { prev_ffn: true, ..Key::decode_step(4, 64) })
             .is_err());
         assert!(limits
             .validate(Key {
