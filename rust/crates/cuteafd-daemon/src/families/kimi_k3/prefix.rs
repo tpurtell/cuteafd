@@ -599,6 +599,7 @@ mod tests {
                 MlaKvLayout::I8RopeI8 => Some(512 + 64 + 16 + 8 + 8),
                 MlaKvLayout::I4 => Some(256 + 128 + 16 + 4 + 12),
                 MlaKvLayout::I4RopeI8 => Some(256 + 64 + 16 + 8 + 4 + 4),
+                MlaKvLayout::I4m | MlaKvLayout::I4mRopeI8 => unreachable!("Kimi refuses BMS pages"),
             };
             let sizes = record.map(|record| if indexer { vec![record, 128, 4] } else { vec![record] });
             let case = format!("{cache_format}/{indexer}/{ranks}/{attention:?}");

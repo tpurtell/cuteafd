@@ -1,0 +1,180 @@
+//! Design B block-mean subtraction (BMS) runtime rules shared by every family (RFC #402 C4-C8):
+//! when pages seal, how far a verify round may reach, the open-page staging owner and the
+//! open-page segment of a positional prefix mark. Byte layouts are [`super::BmsPageLayout`].
+//!
+//! A page is *open* until it holds [`KV_BMS_SEAL_ROWS`] committed tokens, then *sealed* once.
+//! A query at position `p` sees pages `< p / 64` sealed and page `p / 64` open, on every
+//! decode and verify route:
+//! - prefill seals per layer, by the end of the whole prefill call ([`prefill_seals`]);
+//! - decode and verify seal after the host commit that completes a page ([`committed_seals`]);
+//! - a verify round never crosses a page end ([`max_verify_drafts`]).
+use std::ops::Range;
+
+use super::format::MLA_LATENT_DIMS;
+use super::int_format::{KV_BMS_SEAL_ROWS, KV_INT_RECORD_ALIGN};
+use crate::memory_policy::ReserveComponent;
+
+/// BF16 bytes of one staged channel.
+const STAGED_BYTES: usize = 2;
+
+/// BF16 channels one MLA token stages per BMS layer: the 512-dim latent.
+pub const KV_BMS_MLA_CHANNELS: usize = MLA_LATENT_DIMS;
+
+/// The one admission owner of every open-page staging buffer.
+pub const KV_BMS_STAGING_OWNER: &str = "kv bms open pages";
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BmsError {
+    #[error("prefill unit {start}..{end} is not inside its call ending at {call_end}")]
+    UnitOutsideCall { start: usize, end: usize, call_end: usize },
+    #[error("prefill unit {start}..{end} ends inside a 64-token page before its call ends at {call_end}")]
+    UnalignedUnit { start: usize, end: usize, call_end: usize },
+    #[error("BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got {0})")]
+    DecodeRows(usize),
+    #[error("BMS open-page staging of {slots} slots x {layers} layers x {channels} channels overflows")]
+    Overflow { slots: usize, layers: usize, channels: usize },
+}
+
+/// Index of the 64-token page holding position `position`.
+pub const fn seal_page(position: usize) -> usize { position / KV_BMS_SEAL_ROWS }
+
+/// The pages one prefill unit seals in each BMS layer (RFC C4, R2): `before` its attention,
+/// every page below `(end - 1) / 64` that completes in this unit; `after` its attention, the
+/// final page when the call ends on a page boundary. `end` is the end of the request's whole
+/// prefill call (every unit and wave), never one unit's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefillSeals {
+    pub before: Range<usize>,
+    pub after: Option<usize>,
+}
+
+impl PrefillSeals {
+    pub fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_none() }
+}
+
+/// [`PrefillSeals`] of the unit `unit` of a prefill call ending at `end`. A unit that is not
+/// the call's last must end on a page boundary.
+pub fn prefill_seals(unit: Range<usize>, end: usize) -> Result<PrefillSeals, BmsError> {
+    let error = |call_end| BmsError::UnitOutsideCall { start: unit.start, end: unit.end, call_end };
+    if unit.is_empty() || unit.end > end { return Err(error(end)); }
+    if unit.end != end && unit.end % KV_BMS_SEAL_ROWS != 0 {
+        return Err(BmsError::UnalignedUnit { start: unit.start, end: unit.end, call_end: end });
+    }
+    // Pages completing in this unit: their last row is in it.
+    let completing = seal_page(unit.start)..unit.end / KV_BMS_SEAL_ROWS;
+    let last = seal_page(end - 1);
+    let before = completing.start.min(last)..completing.end.min(last);
+    let after = (unit.end == end && end % KV_BMS_SEAL_ROWS == 0).then_some(last);
+    Ok(PrefillSeals { before, after })
+}
+
+/// Pages a host commit (or rewind) completes when a request's committed length moves from
+/// `before` to `after`: each is sealed once, right after that commit. Verify rounds within
+/// [`max_verify_drafts`] complete at most one.
+pub fn committed_seals(before: usize, after: usize) -> Range<usize> {
+    let first = before / KV_BMS_SEAL_ROWS;
+    first..(after / KV_BMS_SEAL_ROWS).max(first)
+}
+
+/// Drafts a verify round whose first row is at `position` may verify (RFC C5): the window
+/// ends in the anchor's page, so every row sees the view plain decode sees at its position.
+pub const fn max_verify_drafts(position: usize) -> usize {
+    KV_BMS_SEAL_ROWS - 1 - position % KV_BMS_SEAL_ROWS
+}
+
+/// The earliest retained row a continuing writer changes (RFC C6): the open page is rewritten
+/// when it seals, so capture and fork copy it privately.
+pub const fn write_frontier(len: usize) -> usize { len - len % KV_BMS_SEAL_ROWS }
+
+/// One device's open-page staging (RFC C4): a preplanned BF16 buffer
+/// `[request slot][BMS layer][64][channels]` holding each open page's rows. The address is fixed
+/// at admission, so captured graphs read and write it in place; one named owner
+/// ([`KV_BMS_STAGING_OWNER`]) charges it, never `other_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsStaging {
+    pub slots: usize,
+    pub layers: usize,
+    /// BF16 channels per token per layer on this device (per rank when heads split).
+    pub channels: usize,
+}
+
+impl BmsStaging {
+    /// A staging buffer for `slots` request slots that verify at most `decode_rows` rows a step.
+    pub fn new(slots: usize, layers: usize, channels: usize, decode_rows: usize) -> Result<Self, BmsError> {
+        if decode_rows > KV_BMS_SEAL_ROWS { return Err(BmsError::DecodeRows(decode_rows)); }
+        let staging = Self { slots, layers, channels };
+        staging.bytes()?;
+        Ok(staging)
+    }
+
+    /// Bytes of one layer of one slot: 64 rows of `channels` BF16 values.
+    pub fn layer_bytes(self) -> Result<usize, BmsError> {
+        KV_BMS_SEAL_ROWS.checked_mul(self.channels).and_then(|n| n.checked_mul(STAGED_BYTES)).ok_or(self.overflow())
+    }
+
+    /// Bytes of one slot: every BMS layer's open page.
+    pub fn slot_bytes(self) -> Result<usize, BmsError> {
+        self.layer_bytes()?.checked_mul(self.layers).ok_or(self.overflow())
+    }
+
+    /// The whole buffer: `slots x layers x 64 x channels x 2` B.
+    pub fn bytes(self) -> Result<u64, BmsError> {
+        let bytes = self.slot_bytes()?.checked_mul(self.slots).ok_or(self.overflow())?;
+        u64::try_from(bytes).map_err(|_| self.overflow())
+    }
+
+    /// Offset of `slot`'s `layer` (`None` outside the buffer).
+    pub fn offset(self, slot: usize, layer: usize) -> Option<usize> {
+        if slot >= self.slots || layer >= self.layers { return None; }
+        slot.checked_mul(self.slot_bytes().ok()?)?.checked_add(layer.checked_mul(self.layer_bytes().ok()?)?)
+    }
+
+    /// The admission owner of this buffer.
+    pub fn owner(self) -> Result<ReserveComponent, BmsError> {
+        Ok(ReserveComponent { name: KV_BMS_STAGING_OWNER.into(), bytes: self.bytes()? })
+    }
+
+    /// The open-page segment a positional mark of one of its slots carries.
+    pub const fn mark_segment(self) -> BmsMarkSegment { BmsMarkSegment { layers: self.layers, channels: self.channels } }
+
+    const fn overflow(self) -> BmsError {
+        BmsError::Overflow { slots: self.slots, layers: self.layers, channels: self.channels }
+    }
+}
+
+/// The open-page segment of an exact family's positional mark (RFC C6, N1): one slot's staging
+/// rows, fixed width so mark slabs stay one size. A mark at `len` copies its slot's
+/// `[layer][64][channels]` rows whole and zero-fills rows `len % 64..64` of every layer, so the
+/// same prefix always yields the same bytes; a restore copies the segment back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsMarkSegment {
+    pub layers: usize,
+    pub channels: usize,
+}
+
+impl BmsMarkSegment {
+    /// Bytes of one row of one layer.
+    const fn row_bytes(self) -> usize { self.channels * STAGED_BYTES }
+
+    /// `64 x channels x 2 x layers` B.
+    pub const fn bytes(self) -> usize { KV_BMS_SEAL_ROWS * self.row_bytes() * self.layers }
+
+    /// A mark of `base` family bytes with this segment after it (16 B aligned): the segment's
+    /// offset and the mark's bytes.
+    pub fn extend(self, base: usize) -> Option<(usize, usize)> {
+        let offset = base.div_ceil(KV_INT_RECORD_ALIGN).checked_mul(KV_INT_RECORD_ALIGN)?;
+        Some((offset, offset.checked_add(self.bytes())?))
+    }
+
+    /// Byte ranges of the segment a mark at `len` zero-fills: rows past the open page's
+    /// committed rows, in every layer.
+    pub fn stale(self, len: usize) -> impl Iterator<Item = Range<usize>> {
+        let layer = KV_BMS_SEAL_ROWS * self.row_bytes();
+        let live = (len % KV_BMS_SEAL_ROWS) * self.row_bytes();
+        (0..self.layers).map(move |l| l * layer + live..(l + 1) * layer).filter(|range| !range.is_empty())
+    }
+}
+
+#[cfg(test)]
+#[path = "bms_tests.rs"]
+mod tests;

@@ -563,3 +563,95 @@ fn serving_rows_preserve_legacy_identity_and_use_k1_integer_records() {
     assert_eq!("i8:i4".parse::<GqaRowServingLayout>(), Ok(GqaRowServingLayout::I8I4));
     assert!("i8:i4".parse::<GqaRowKvLayout>().is_err());
 }
+
+/// RFC #402 §2 (its `bms_layout.py`): every BMS page is `64 R + 4 H`, 16 B aligned, no new padding.
+#[test]
+fn bms_pages_match_the_rfc_numbers() {
+    let i4 = KV_BMS_HEADER_CODE;
+    assert_eq!(i4, KvIntCode::I4);
+    // GQA i4m, D=128: (heads, record, page K1 -> BMS).
+    for (heads, record, k1, bms) in [(1, 144, 9_216, 9_792), (2, 288, 18_432, 19_584), (4, 560, 35_840, 38_080),
+        (8, 1_104, 70_656, 75_072)] {
+        let page = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I4m, heads, 128, 128, i4, 64);
+        assert_eq!((page.record, page.header, page.headers()), (record, record, 4), "{heads}");
+        assert_eq!((64 * page.record, page.stride()), (k1, bms), "{heads}");
+        assert_eq!(page.bytes_per_token() * 64, page.stride());
+        // Unpadded 1-head header is 138 B: the 16 B rule gives 144.
+        if heads == 1 { assert_eq!(GqaRowIntKvLayout::I4.record(1, 128, 128).unaligned_bytes, 138); }
+    }
+    // GQA i8:i4m, 8 heads: V-only means.
+    let page = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I8I4m, 8, 128, 128, i4, 64);
+    assert_eq!((page.record, page.header, 64 * page.record, page.stride()), (1_632, 560, 104_448, 106_688));
+    assert_eq!(GqaBmsKvLayout::I8I4m.token_planes().v_plane(8, 128).record_bytes, 560);
+    // MLA: the latent-mean header is the NoPE i4 record, 276 B padded to 288 B.
+    let header = MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::NoPe).record();
+    assert_eq!((header.unaligned_bytes, header.record_bytes), (276, 288));
+    for (rope, record, k1, bms) in [(MlaIntRope::Bf16, 416, 26_624, 27_776), (MlaIntRope::I8, 352, 22_528, 23_680),
+        (MlaIntRope::NoPe, 288, 18_432, 19_584)] {
+        let page = BmsPageLayout::mla(rope, i4, 64);
+        assert_eq!((page.record, page.header, 64 * page.record, page.stride()), (record, 288, k1, bms), "{rope:?}");
+    }
+    // Headers follow the page's records; token addressing is K1's.
+    let page = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I4m, 8, 128, 128, i4, 64);
+    assert_eq!((0..4).map(|b| page.header_offset(b)).collect::<Vec<_>>(), [70_656, 71_760, 72_864, 73_968]);
+    assert_eq!((page.row_header_offset(0), page.row_header_offset(15), page.row_header_offset(16), page.row_header_offset(63)),
+        (70_656, 70_656, 71_760, 73_968));
+    // The header codec is a parameter: a K1 i8 header is +12.1% for GQA 8 x 128.
+    let i8 = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I4m, 8, 128, 128, KvIntCode::I8, 64);
+    assert_eq!((i8.header, i8.stride()), (2_144, 79_232));
+    assert!((i8.stride() as f64 / 70_656.0 - 1.121).abs() < 1e-3);
+    // Larger pages scale headers with rows / 16.
+    let big = BmsPageLayout::mla(MlaIntRope::Bf16, i4, 128);
+    assert_eq!((big.headers(), big.stride()), (8, 128 * 416 + 8 * 288));
+}
+
+#[test]
+fn bms_plane_pages_carry_headers_on_mean_planes_only() {
+    for heads in [1, 2, 4, 8] {
+        for dim in [64, 128, 192, 256] {
+            let plane = KvIntCode::I4.plane(heads, dim).record_bytes;
+            let [k, v] = BmsPageLayout::gqa_planes(GqaBmsKvLayout::I4m, heads, dim, KV_BMS_HEADER_CODE, 64);
+            assert_eq!((k.record, k.header, v.record, v.header), (plane, plane, plane, plane));
+            let [k, v] = BmsPageLayout::gqa_planes(GqaBmsKvLayout::I8I4m, heads, dim, KV_BMS_HEADER_CODE, 64);
+            assert_eq!((k.record, k.header, k.stride()), (KvIntCode::I8.plane(heads, dim).record_bytes, 0, 64 * k.record));
+            assert_eq!((v.record, v.header), (plane, plane));
+            for page in [k, v] { assert_eq!(page.stride() % KV_INT_RECORD_ALIGN, 0); }
+        }
+    }
+}
+
+#[test]
+fn bms_page_addresses_are_int64() {
+    let page = BmsPageLayout::gqa_rows(GqaBmsKvLayout::I4m, 8, 128, 128, KV_BMS_HEADER_CODE, 64);
+    // The first page past 2^32 bytes: its addresses do not wrap at 32 bits.
+    let id = (1u64 << 32) / page.stride() as u64 + 1;
+    let base = page.page_address(id).unwrap();
+    assert!(base > i64::from(u32::MAX));
+    assert_eq!(base, id as i64 * 75_072);
+    assert_eq!(page.record_address(id, 63), Some(base + 63 * 1_104));
+    assert_eq!(page.header_address(id, 3), Some(base + 70_656 + 3 * 1_104));
+    assert_eq!(page.record_address(id, 64), None);
+    assert_eq!(page.header_address(id, 4), None);
+    // 2^40 pages of 75 KiB still fit i64; the largest ids fail closed instead of wrapping.
+    assert_eq!(page.page_address(1 << 40), Some((1i64 << 40) * 75_072));
+    assert_eq!(page.page_address(u64::MAX), None);
+    assert_eq!(page.page_address(i64::MAX as u64 / 75_072 + 1), None);
+    assert_eq!(page.pool_bytes(1 << 20), Some((1u64 << 20) * 75_072));
+    assert_eq!(page.pool_bytes(u64::MAX), None);
+}
+
+#[test]
+#[should_panic(expected = "whole 64-token seal blocks")]
+fn bms_pages_are_whole_seal_blocks() { let _ = BmsPageLayout::new(48, 1_104, 1_104); }
+
+#[test]
+fn bms_gqa_names_and_channels() {
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::label), ["i8:i4m", "i4m"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_tag), ["i8_i4m", "i4m"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(GqaBmsKvLayout::program_suffix), ["_kv_i8_i4m", "_kv_i4m"]);
+    assert_eq!(GqaBmsKvLayout::ALL.map(|l| l.channels(8, 128, 128)), [1_024, 2_048]);
+    // MiMo-shaped K 192 / V 128.
+    assert_eq!(GqaBmsKvLayout::I4m.channels(4, 192, 128), 1_280);
+    assert_eq!(GqaBmsKvLayout::I4m.token_rows(), GqaRowIntKvLayout::I4);
+    assert_eq!(GqaBmsKvLayout::I8I4m.token_rows(), GqaRowIntKvLayout::I8I4);
+}

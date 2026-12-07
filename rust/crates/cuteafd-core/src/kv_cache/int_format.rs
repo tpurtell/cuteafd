@@ -458,6 +458,158 @@ impl DraftIntKvLayout {
     pub const fn mla(self, rope: MlaIntRope) -> MlaIntKvLayout { MlaIntKvLayout::new(self.code(), rope) }
 }
 
+/// Version of the Design B block-mean-subtraction (BMS) page contract (RFC #402 C3). A page's
+/// bytes are its token records then its block headers, so any change to either (the header
+/// codec included) is a new version, and a retained page of another version never restores.
+pub const KV_BMS_PAGE_VERSION: u32 = 1;
+/// Tokens sharing one per-channel mean (one header record).
+pub const KV_BMS_BLOCK_ROWS: usize = 16;
+/// Tokens of one sealed page: the means are written once, when a page holds this many
+/// committed tokens, and a page's rows must be a multiple of it.
+pub const KV_BMS_SEAL_ROWS: usize = 64;
+/// The header codec this build stores: one K1 v1 `i4` record of the BMS components per block
+/// (RFC C3 R2). B0 measures the alternatives; every layout takes the code as a parameter.
+pub const KV_BMS_HEADER_CODE: KvIntCode = KvIntCode::I4;
+
+/// A BMS page: `rows` K1 token records of `record` bytes, then `rows / 16` block headers of
+/// `header` bytes (version [`KV_BMS_PAGE_VERSION`]). Every term is a multiple of
+/// [`KV_INT_RECORD_ALIGN`], so the stride is aligned with no new padding. Token addressing is
+/// unchanged (`in_page * record`); header `b` sits after the page's records. All page
+/// addressing is `i64`: the page id is widened before it is multiplied by the stride.
+/// `header` 0 is a component without means (the `i8` K plane of `i8:i4m`), a plain page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BmsPageLayout {
+    pub rows: usize,
+    pub record: usize,
+    pub header: usize,
+}
+
+impl BmsPageLayout {
+    pub const fn new(rows: usize, record: usize, header: usize) -> Self {
+        assert!(rows > 0 && rows % KV_BMS_SEAL_ROWS == 0, "BMS pages hold whole 64-token seal blocks");
+        assert!(record > 0 && record % KV_INT_RECORD_ALIGN == 0, "token records are 16 B aligned");
+        assert!(header % KV_INT_RECORD_ALIGN == 0, "header records are 16 B aligned");
+        Self { rows, record, header }
+    }
+
+    /// GQA row records of `layout` over `kv_heads` heads, `rows` per page, headers of `code`.
+    pub const fn gqa_rows(layout: GqaBmsKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize, code: KvIntCode,
+        rows: usize) -> Self {
+        let record = layout.token_rows().record_bytes(kv_heads, k_dim, v_dim);
+        Self::new(rows, record, layout.row_header_bytes(kv_heads, k_dim, v_dim, code))
+    }
+
+    /// GQA K and V plane pages of `layout`: each plane carries its own headers; the `i8` K plane
+    /// of `i8:i4m` has none.
+    pub const fn gqa_planes(layout: GqaBmsKvLayout, kv_heads: usize, head_dim: usize, code: KvIntCode,
+        rows: usize) -> [Self; 2] {
+        let token = layout.token_planes();
+        let header = code.plane(kv_heads, head_dim).record_bytes;
+        let k_header = match layout { GqaBmsKvLayout::I4m => header, GqaBmsKvLayout::I8I4m => 0 };
+        [Self::new(rows, token.k_plane(kv_heads, head_dim).record_bytes, k_header),
+            Self::new(rows, token.v_plane(kv_heads, head_dim).record_bytes, header)]
+    }
+
+    /// MLA `i4` latent records whose RoPE key is stored as `rope`, headers of `code` (a NoPE
+    /// record of the latent means alone).
+    pub const fn mla(rope: MlaIntRope, code: KvIntCode, rows: usize) -> Self {
+        Self::new(rows, MlaIntKvLayout::new(KvIntCode::I4, rope).record_bytes(),
+            MlaIntKvLayout::new(code, MlaIntRope::NoPe).record_bytes())
+    }
+
+    /// Header records of one page.
+    pub const fn headers(self) -> usize { self.rows / KV_BMS_BLOCK_ROWS }
+
+    /// Bytes from one page to the next: `rows * record + rows / 16 * header`.
+    pub const fn stride(self) -> usize { self.rows * self.record + self.headers() * self.header }
+
+    /// Pool bytes per token (`stride / rows`, exact because headers are 16 B aligned).
+    pub const fn bytes_per_token(self) -> usize { self.record + self.header / KV_BMS_BLOCK_ROWS }
+
+    /// Offset of header `block` in its page.
+    pub const fn header_offset(self, block: usize) -> usize {
+        assert!(block < self.headers(), "a page has rows / 16 headers");
+        self.rows * self.record + block * self.header
+    }
+
+    /// Offset of the header covering in-page row `row`.
+    pub const fn row_header_offset(self, row: usize) -> usize { self.header_offset(row / KV_BMS_BLOCK_ROWS) }
+
+    /// Byte address of page `page` in its pool: `i64(page) * i64(stride)`, checked.
+    pub fn page_address(self, page: u64) -> Option<i64> {
+        i64::try_from(page).ok()?.checked_mul(i64::try_from(self.stride()).ok()?)
+    }
+
+    /// Byte address of in-page row `row`'s token record of page `page`.
+    pub fn record_address(self, page: u64, row: usize) -> Option<i64> {
+        if row >= self.rows { return None; }
+        self.page_address(page)?.checked_add(i64::try_from(row * self.record).ok()?)
+    }
+
+    /// Byte address of header `block` of page `page`.
+    pub fn header_address(self, page: u64, block: usize) -> Option<i64> {
+        if block >= self.headers() { return None; }
+        self.page_address(page)?.checked_add(i64::try_from(self.header_offset(block)).ok()?)
+    }
+
+    /// Bytes of a pool of `pages` pages.
+    pub fn pool_bytes(self, pages: u64) -> Option<u64> { pages.checked_mul(self.stride() as u64) }
+}
+
+/// The GQA BMS choices (RFC C2/C7): means on every `i4` component. `i4m` keeps K and V as K1
+/// `i4` token records with means on both; `i8:i4m` keeps K1 `i8` keys and `i4` values with
+/// means on the values only. Token records are the unchanged K1 records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GqaBmsKvLayout {
+    I8I4m,
+    I4m,
+}
+
+impl GqaBmsKvLayout {
+    pub const ALL: [Self; 2] = [Self::I8I4m, Self::I4m];
+
+    /// The K1 row records the tokens are stored as.
+    pub const fn token_rows(self) -> GqaRowIntKvLayout {
+        match self { Self::I8I4m => GqaRowIntKvLayout::I8I4, Self::I4m => GqaRowIntKvLayout::I4 }
+    }
+
+    /// The K1 plane records the tokens are stored as.
+    pub const fn token_planes(self) -> GqaPlaneIntKvLayout {
+        match self { Self::I8I4m => GqaPlaneIntKvLayout::I8I4, Self::I4m => GqaPlaneIntKvLayout::I4 }
+    }
+
+    /// One row-page header: a K1 record of the BMS components in `code` (K and V for `i4m`,
+    /// the V plane for `i8:i4m`).
+    pub const fn row_header_bytes(self, kv_heads: usize, k_dim: usize, v_dim: usize, code: KvIntCode) -> usize {
+        match self {
+            Self::I4m => match code {
+                KvIntCode::I4 => GqaRowIntKvLayout::I4.record_bytes(kv_heads, k_dim, v_dim),
+                KvIntCode::I8 => GqaRowIntKvLayout::I8.record_bytes(kv_heads, k_dim, v_dim),
+            },
+            Self::I8I4m => code.plane(kv_heads, v_dim).record_bytes,
+        }
+    }
+
+    /// BF16 channels one token of one layer stages while its page is open (`C`).
+    pub const fn channels(self, kv_heads: usize, k_dim: usize, v_dim: usize) -> usize {
+        match self { Self::I4m => kv_heads * (k_dim + v_dim), Self::I8I4m => kv_heads * v_dim }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self { Self::I8I4m => "i8:i4m", Self::I4m => "i4m" }
+    }
+
+    /// Symbol-safe tag (the K2 rule: `:` becomes `_`).
+    pub const fn program_tag(self) -> &'static str {
+        match self { Self::I8I4m => "i8_i4m", Self::I4m => "i4m" }
+    }
+
+    /// Program-name suffix in the GQA integer convention (`_kv_i4m`, `_kv_i8_i4m`).
+    pub const fn program_suffix(self) -> &'static str {
+        match self { Self::I8I4m => "_kv_i8_i4m", Self::I4m => "_kv_i4m" }
+    }
+}
+
 #[cfg(test)]
 #[path = "int_format_tests.rs"]
 mod tests;

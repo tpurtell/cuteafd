@@ -102,6 +102,14 @@ impl HostCacheGeometry {
         low
     }
 
+    /// This geometry for an exact family whose positional marks also carry a BMS open-page
+    /// segment (RFC #402 C6): every mark slab grows to the fixed-width segment's mark size, so
+    /// host admission stays mark slabs times `mark_bytes`.
+    pub fn with_bms_marks(self, segment: crate::BmsMarkSegment) -> Option<Self> {
+        let (_, bytes) = segment.extend(usize::try_from(self.mark_bytes).ok()?)?;
+        Some(Self { mark_bytes: u64::try_from(bytes).ok()?, ..self })
+    }
+
     /// Explicit quotas bypass geometry and caps; automatic quotas hold whole chunks.
     pub fn resolve(self, explicit: Option<u64>, context: u64, concurrency: u64,
         host_total: u64, chunk: u64) -> Option<u64> {

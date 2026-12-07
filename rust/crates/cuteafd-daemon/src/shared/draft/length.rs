@@ -69,6 +69,14 @@ impl DraftLength {
         }
     }
 
+    /// Drafts a round may verify for a request whose anchor sits at `position`, after the
+    /// policy cut. Over BMS KV pages (`bms`) no verify window crosses a page end (RFC #402 C5:
+    /// at most `63 - position % 64`), so every verify row sees the pages plain decode sees at
+    /// its position; other caches are not clamped.
+    pub fn page_clamp(bms: bool, position: usize) -> usize {
+        if bms { cuteafd_core::max_verify_drafts(position) } else { usize::MAX }
+    }
+
     /// The card's draft mode.
     pub fn label(self, native: usize) -> String {
         match self.control() {
@@ -162,6 +170,16 @@ mod tests {
         settings.apply(&mut context);
         assert_eq!(context.draft_mode(), "no speculation");
         assert_eq!(cuteafd_bench::server::configuration(&context, &Default::default()).draft, "no speculation");
+    }
+
+    #[test]
+    fn bms_page_clamp_ends_every_window_in_its_page() {
+        for position in 0..256 {
+            assert_eq!(DraftLength::page_clamp(false, position), usize::MAX, "inert without BMS pages");
+            let drafts = DraftLength::page_clamp(true, position);
+            assert_eq!(drafts, 63 - position % 64);
+            assert_eq!((position + drafts) / 64, position / 64);
+        }
     }
 
     #[test] fn v41() { contract("serve-native", 7); }
