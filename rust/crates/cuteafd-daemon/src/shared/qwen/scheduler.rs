@@ -1248,10 +1248,10 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     },
                     |placement, chunk| {
                         offer()?;
-                        let before = placement.len();
                         let logits = engine.score_device(&mut [(placement, chunk)], cache.pool())?
                             .context("scoring needs every layer")?;
-                        seal_appended(engine, placement, before, cache.pool().page_rows())?;
+                        // The append committed every row of `chunk`.
+                        seal_appended(engine, placement, placement.len() - chunk.len(), cache.pool().page_rows())?;
                         Ok(logits)
                     });
                 if let Err(stall) = turn.check() {
@@ -1336,10 +1336,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                         .is_some_and(|step| step.decode);
                     let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
                     let logits = if decode {
-                        let logits = engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?;
-                        seal_appended(engine, &p.placement, start, cache.pool().page_rows())?;
-                        logits
+                        engine.score_device(&mut [(&mut p.placement, chunk)], cache.pool())?
                     } else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
+                    if decode { seal_appended(engine, &p.placement, start, cache.pool().page_rows())?; }
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
                         // The first token, while this prompt's logits are the workspace's.
