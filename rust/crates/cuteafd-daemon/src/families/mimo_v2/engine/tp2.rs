@@ -129,7 +129,7 @@ impl<'a> MimoEngine<'a> {
     }
 
     pub(super) fn tp2_post(&self, rank: usize, index: usize, lane: usize,
-        w: &Workspace<'_>, rows: usize, bucketed: bool) -> Result<()> {
+        w: &Workspace<'_>, rows: usize) -> Result<()> {
         let slot = if w.decode { slot(index, true, true) } else { unit_slot(index, true, lane) };
         self.wait(rank, slot)?;
         let received = self.recv(rank, slot);
@@ -139,13 +139,8 @@ impl<'a> MimoEngine<'a> {
             // both GPUs. The consumed normalized input is a disjoint output
             // staging buffer; delta remains the epilogue operand.
             unsafe {
-                let combine = &self.tp2.as_ref().context("MiMo TP2")?.combine;
-                if bucketed {
-                    combine.sum_live(rank0, rank1, w.x.buffer.ptr.cast(), self.graph_rows(rows),
-                        self.cfg.hidden, w.header_ptr(), self.stream_of(rank))?;
-                } else {
-                    combine.sum(rank0, rank1, w.x.buffer.ptr.cast(), rows, self.cfg.hidden, self.stream_of(rank))?;
-                }
+                self.tp2.as_ref().context("MiMo TP2")?.combine.sum(rank0, rank1,
+                    w.x.buffer.ptr.cast(), rows, self.cfg.hidden, self.stream_of(rank))?;
                 self.library.copy_d2d_async(w.delta.buffer, w.x.buffer, rows * self.cfg.hidden * 2,
                     self.stream_of(rank))
             }

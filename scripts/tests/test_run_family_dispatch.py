@@ -9234,13 +9234,14 @@ def test_v4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, gr
     ("on", None, None),
     ("on", "auto", None),
     ("on", "off", None),
+    ("on", "on", None),
     ("off", "auto", None),
     ("off", "off", None),
-    ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for mimo_v2"),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_unqualified_family_decode_graph_buckets_generalized_fail_closed(tmp_path, graphs, buckets, expect_err):
+def test_mimo_decode_graph_buckets_wired_not_qualified(tmp_path, graphs, buckets, expect_err):
+    """MiMo is wired but not qualified: explicit values reach serve, unset stays the serve default (auto)."""
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     keys = f"SPARK_COUNT=1\nRTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if buckets is not None:
@@ -9253,7 +9254,10 @@ def test_unqualified_family_decode_graph_buckets_generalized_fail_closed(tmp_pat
         return
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-mimo --snapshot" in line)
-    assert "--decode-graph-buckets" not in serve
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
 @pytest.mark.parametrize("config,model_name", [
