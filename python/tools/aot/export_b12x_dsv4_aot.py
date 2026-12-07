@@ -1284,33 +1284,35 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
     (``fp8_rows`` nonzero) or W8A16. ``o_w8`` takes one E4M3 output weight for
     every row count, with no BF16 operand; its prefill activation precision is
     selected by ``fp8_rows``. ``o`` retains the older ABI for BF16 consumers.
-    ``head_fp8`` takes the E4M3 head for up to 16 rows per launch."""
+    ``head_fp8`` takes the E4M3 head for up to 16 rows per launch. Thunks are
+    ``functools.partial`` objects, so ``live_programs.mimo`` twins an entry by
+    adding ``live_rows=True`` to the exact call."""
     from b12x.integration.cuteafd import mimo_attention as attn
     from b12x.integration.cuteafd import mimo_ffn as ffn
+    partial = functools.partial
 
     out = [
-        ("norm", "norm", {}, lambda: ffn.compile_mimo_norm_aot(g)),
-        ("norm_head_split", "norm", {"head_split": True}, lambda: ffn.compile_mimo_norm_aot(g, head_split=True)),
-        ("router_scores", "router_scores", {}, lambda: ffn.compile_mimo_router_scores_aot(g)),
-        ("expert_input_quant", "expert_input_quant", {}, lambda: ffn.compile_mimo_expert_input_quant_aot(g)),
-        ("head_fp8", "head_fp8", {}, lambda: attn.compile_mimo_head_fp8_aot(g)),
+        ("norm", "norm", {}, partial(ffn.compile_mimo_norm_aot, g)),
+        ("norm_head_split", "norm", {"head_split": True}, partial(ffn.compile_mimo_norm_aot, g, head_split=True)),
+        ("router_scores", "router_scores", {}, partial(ffn.compile_mimo_router_scores_aot, g)),
+        ("expert_input_quant", "expert_input_quant", {}, partial(ffn.compile_mimo_expert_input_quant_aot, g)),
+        ("head_fp8", "head_fp8", {}, partial(attn.compile_mimo_head_fp8_aot, g)),
     ]
     for mode, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
         f8 = mode == "decode"
         out += [
             (f"o_m{rows}", "o", {"max_rows": rows, "fp8": f8},
-             lambda r=rows, f=f8: attn.compile_mimo_o_aot(g, max_rows=r, fp8=f)),
+             partial(attn.compile_mimo_o_aot, g, max_rows=rows, fp8=f8)),
             (f"o_w8_m{rows}", "o", {"max_rows": rows, "fp8_only": mode},
-             lambda r=rows, m=mode: attn.compile_mimo_o_aot(g, max_rows=r, fp8_only=m)),
+             partial(attn.compile_mimo_o_aot, g, max_rows=rows, fp8_only=mode)),
             (f"ffn_m{rows}", "ffn", {"max_rows": rows, "inter": g.dense_inter, "fp8_only": mode},
-             lambda r=rows, m=mode: ffn.compile_mimo_ffn_aot(g, max_rows=r, fp8_only=m)),
+             partial(ffn.compile_mimo_ffn_aot, g, max_rows=rows, fp8_only=mode)),
         ]
         # Compact SWA reads codes directly and commits the record bytes unchanged.
         for kind in ("full", "swa"):
             out.append((f"{kind}_qkv_projection_m{rows}", "qkv_projection",
                         {"kind": kind, "max_rows": rows, "fp8_only": mode},
-                        lambda k=kind, r=rows, m=mode: attn.compile_mimo_qkv_projection_aot(
-                            g, kind=k, max_rows=r, fp8_only=m)))
+                        partial(attn.compile_mimo_qkv_projection_aot, g, kind=kind, max_rows=rows, fp8_only=mode)))
             formats = (("bf16", ""), ("int8", "_kvint8"))
             if kind == "swa":
                 formats += (("fp8", "_kvfp8"),)
@@ -1318,8 +1320,7 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
                 out += [
                     (f"{kind}_attention{tag}_{mode}_m{rows}", "attention",
                      {"kind": kind, "route": mode, "max_rows": rows, "kv": kv},
-                     lambda k=kind, m=mode, r=rows, c=kv: attn.compile_mimo_attention_aot(
-                         g, kind=k, route=m, max_rows=r, kv=c)),
+                     partial(attn.compile_mimo_attention_aot, g, kind=kind, route=mode, max_rows=rows, kv=kv)),
                 ]
     for kind in ("full", "swa"):
         formats = (("bf16", ""), ("int8", "_kvint8"))
@@ -1328,8 +1329,7 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
         for kv, tag in formats:
             out.append((f"{kind}_qkv_post{tag}", "qkv_post",
                         {"kind": kind, "max_rows": prefill_rows, "kv": kv},
-                        lambda k=kind, r=prefill_rows, c=kv: attn.compile_mimo_qkv_post_aot(
-                            g, kind=k, max_rows=r, kv=c)))
+                        partial(attn.compile_mimo_qkv_post_aot, g, kind=kind, max_rows=prefill_rows, kv=kv)))
     if p3c_k3_kv:
         out += mimo_k3_kv_programs(g, decode_rows, prefill_rows)
     return out
@@ -1347,12 +1347,12 @@ def mimo_k3_kv_programs(g, decode_rows, prefill_rows):
         for kv, tag in choices:
             out.append((f"{kind}_qkv_post{tag}", "qkv_post",
                         {"kind": kind, "max_rows": prefill_rows, "kv": kv},
-                        lambda k=kind, c=kv: a.compile_mimo_qkv_post_aot(g, kind=k, max_rows=prefill_rows, kv=c)))
+                        functools.partial(a.compile_mimo_qkv_post_aot, g, kind=kind, max_rows=prefill_rows, kv=kv)))
             for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
                 out.append((f"{kind}_attention{tag}_{route}_m{rows}", "attention",
                             {"kind": kind, "route": route, "max_rows": rows, "kv": kv},
-                            lambda k=kind, c=kv, m=route, r=rows: a.compile_mimo_attention_aot(
-                                g, kind=k, route=m, max_rows=r, kv=c)))
+                            functools.partial(a.compile_mimo_attention_aot, g, kind=kind, route=route,
+                                              max_rows=rows, kv=kv)))
     return out
 
 

@@ -1,49 +1,63 @@
-"""Zero-waste MiMo V2.6 Pro decode stages, for one GPU or a head split."""
+"""Zero-waste ``*_live`` decode programs for MiMo V2.6 Pro (#312, #300 W1).
 
-from dataclasses import replace
+The twins of the SM120 coordinator programs a bucketed MiMo Pro decode/verify
+segment launches (``cuteafd-daemon`` ``families/mimo_v2/engine/live.rs``),
+already in the worklist from ``export_b12x_dsv4_aot.mimo_programs`` for the
+``mimop`` (one GPU) and ``mimop2`` (one GPU of a head split) geometries:
+
+- every decode entry of ``norm``, ``router_scores``, ``expert_input_quant``,
+  ``qkv_projection``, ``qkv_post``, ``attention``, ``o`` and ``ffn``, including
+  the optional K3 cache formats;
+- never a prefill entry (``route`` or ``fp8_only`` prefill, the BF16 prefill
+  ``o``), the E4M3 head (MTP, draft taps, the vocabulary head and greedy
+  selection run outside capture at exact rows), or a V2 / V2.6 Flash geometry.
+
+A twin is the exact entry's own ``functools.partial`` with ``live_rows=True``
+(``qkv_post`` additionally compiled at the decode capacity: the exact entry is
+the prefill-capacity program decode shares). It keeps the exact program's
+operands plus a trailing ``live_rows_ptr`` and its scalars; the bucket ``rows``
+scalar still picks every route, ``*live_rows_ptr`` only bounds trip counts,
+row skips and masked stores. MiMo needs no shared projection twin: the TP2 sum
+(``cuteafd_rtx_tp2_sum_live_async``), router select and embedding gather are
+native ABI in ``libcuteafd_native.so``.
+"""
+
+from __future__ import annotations
+
 from functools import partial
-from pathlib import Path
-import sys
 
-from . import LiveExportContext
+from live_programs import LiveExportContext
+
+GEOMETRIES = ("mimop", "mimop2")
+LIVE_OPS = frozenset({"norm", "router_scores", "expert_input_quant", "qkv_projection", "qkv_post",
+                      "attention", "o", "ffn"})
+
+
+def decode_entry(family: str, suffix: str, op: str, params: dict) -> bool:
+    """Whether an exact MiMo Pro worklist entry has a live twin."""
+    return (family in GEOMETRIES and op in LIVE_OPS and not params.get("live_rows")
+            and not suffix.endswith("_live")
+            and params.get("route") != "prefill" and params.get("fp8_only") != "prefill"
+            and not (op == "o" and params.get("fp8") is False))
+
+
+def _twin_factory(name: str, factory, **overrides):
+    if not isinstance(factory, partial):
+        raise ValueError(f"{name}: exact factory is not a partial")
+    if "live_rows" in factory.keywords:
+        raise ValueError(f"{name}: exact factory already sets live_rows")
+    return partial(factory.func, *factory.args, **{**factory.keywords, **overrides, "live_rows": True})
 
 
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
-    if not {"mimop", "mimop2"}.intersection(ctx.geometries):
+    """Append the MiMo Pro ``*_live`` twins when the export carries a Pro geometry."""
+    if not set(GEOMETRIES).intersection(ctx.geometries):
         return
-    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
-    if tools_lib not in sys.path:
-        sys.path.insert(0, tools_lib)
-    import _pinned_sparkinfer  # noqa: F401
-    from b12x.integration.cuteafd import MIMO_V26_PRO, mimo_attention, mimo_ffn
-
-    g = MIMO_V26_PRO
-    geometries = {"mimop": g, "mimop2": replace(
-        g, name="mimo_v2_pro_tp2", heads=g.heads // 2, full_kv_heads=g.full_kv_heads // 2,
-        swa_kv_heads=g.swa_kv_heads // 2, dense_inter=g.dense_inter // 2)}
-    compilers = {
-        "norm": mimo_ffn.compile_mimo_norm_aot,
-        "router_scores": mimo_ffn.compile_mimo_router_scores_aot,
-        "expert_input_quant": mimo_ffn.compile_mimo_expert_input_quant_aot,
-        "ffn": mimo_ffn.compile_mimo_ffn_aot,
-        "attention": mimo_attention.compile_mimo_attention_aot,
-        "qkv_post": mimo_attention.compile_mimo_qkv_post_aot,
-        "qkv_projection": mimo_attention.compile_mimo_qkv_projection_aot,
-        "o": mimo_attention.compile_mimo_o_aot,
-    }
-    # Mirror the selected exact program inventory, including optional K3 formats.
-    # MTP, draft taps and the vocabulary head run outside capture at exact rows.
-    extra = []
-    for family, stem, op, params, _ in work:
-        if family not in geometries or op not in compilers:
+    present = {(family, suffix) for family, suffix, *_ in work}
+    for family, suffix, op, params, factory in tuple(work):
+        if not decode_entry(family, suffix, op, params) or (family, f"{suffix}_live") in present:
             continue
-        if params.get("route") == "prefill" or params.get("fp8_only") == "prefill":
-            continue
-        if op == "o" and params.get("fp8") is False:
-            continue
-        kwargs = dict(params, live_rows=True)
-        if op == "qkv_post":
-            kwargs["max_rows"] = ctx.decode_rows
-        extra.append((family, stem + "_live", op, kwargs,
-                      partial(compilers[op], geometries[family], **kwargs)))
-    work.extend(extra)
+        overrides = {"max_rows": ctx.decode_rows} if op == "qkv_post" else {}
+        present.add((family, f"{suffix}_live"))
+        work.append((family, f"{suffix}_live", op, {**params, **overrides, "live_rows": True},
+                     _twin_factory(f"{family}_{suffix}", factory, **overrides)))

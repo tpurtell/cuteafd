@@ -8,7 +8,8 @@ fn runtime_charge(manifest: Option<&serde_json::Value>, base: &str, ranks: usize
     formats: MimoKvFormats) -> Item {
     let families = program_families(base, ranks == 2);
     let charge = |formats: MimoKvFormats| runtime_item_filtered(manifest, &families, "*", ranks == 2, rank, total,
-        |name| formats.program_enabled(name));
+        // Exact-row module set: `*_live` twins load only under requested buckets.
+        |name| formats.preloads(name, false));
     let mut item = charge(formats);
     if ranks == 1 && base == "mimof" {
         // The measured Flash baseline predates the staged modules. Add only the
