@@ -122,7 +122,7 @@ pub fn prefill_seal_rows(page: usize, unit: &Range<usize>, end: usize) -> Option
 pub fn page_pieces(start: usize, end: usize) -> impl Iterator<Item = Range<usize>> {
     let mut first = start;
     std::iter::from_fn(move || (first < end).then(|| {
-        let last = end.min((seal_page(first) + 1) * KV_BMS_SEAL_ROWS);
+        let last = end.min(page_end(first));
         let piece = first..last;
         first = last;
         piece
