@@ -24,11 +24,11 @@ pub use format::{
 pub use program_record::{check_installed_programs, InstalledProgramErrors, MlaProgramRecordError};
 pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
 pub use bms::{
-    append_end as bms_append_end, mla_program_geometry as bms_mla_program_geometry,
+    mla_program_geometry as bms_mla_program_geometry,
     mla_program_name as bms_mla_program_name, mla_rope_fmt as bms_mla_rope_fmt, mla_scratch_slots as bms_mla_scratch_slots,
     mla_seal_source as bms_mla_seal_source, mla_staging_slot as bms_mla_staging_slot, committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages,
     prefill_unit_end, require_exported as require_bms_exported, seal_name as bms_seal_name, seal_page,
-    write_frontier as bms_write_frontier, BmsError, BmsKernelsNotExported, BmsLaunchRows, BmsMarkSegment, BmsSealList,
+    write_frontier as bms_write_frontier, BmsError, BmsEngineNotWired, BmsKernelsNotExported, BmsLaunchRows, BmsMarkSegment, BmsSealList,
     BmsStaging, PrefillSeals, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_ENTRY_BYTES,
     KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_STEM, KV_BMS_STAGING_OWNER, KV_BMS_WRITER_POINTERS,
     KV_BMS_MLA_OPEN_WRITE_POINTERS, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SCALARS, KV_BMS_MLA_SEAL_ENTRY_BYTES,

@@ -608,6 +608,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             };
             let inputs = admission::gather(&facts_req)
                 .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+            // Admission named any absent BMS program; the engine refuses BMS pages before startup.
+            crate::shared::bms_kernels::require_mla_engine("Hy4-flash", formats.dsa)?;
             let solve_req = hy4_place::request(
                 inputs.context,
                 worker_args.pool_tokens,

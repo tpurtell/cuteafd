@@ -845,8 +845,11 @@ impl<'a> CacheRank<'a> {
         let layers = (0..self.owned_mla_layers()).map(|layer| Ok(MlaSealLayer {
             staging: self.bms_staging(layer)?.ptr, bank: self.mla_banks(layer)?.0.ptr,
         })).collect::<Result<Vec<_>>>()?;
-        let sealer = MlaSealer::new(stream.device, stream.raw, program, bms.seal_list.buffer, layers, bms.staging,
-            self.geometry.slots, HCA_SOURCE_PAGE)?;
+        // SAFETY: the seal list, staging and banks are this cache's admitted allocations on
+        // `stream`'s device, sized by the owners the sealer is given, and the sealer lives in this
+        // cache, so it never outlives them.
+        let sealer = unsafe { MlaSealer::new(stream.device, stream.raw, program, bms.seal_list.buffer, layers, bms.staging,
+            self.geometry.slots, HCA_SOURCE_PAGE)? };
         self.sealer.set(sealer).map_err(|_| anyhow::anyhow!("ERNIE BMS seal bound twice"))
     }
 

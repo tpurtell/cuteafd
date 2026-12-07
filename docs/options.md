@@ -1670,10 +1670,11 @@ pre-pass then the shared MLA open-page writer (`<prefix>_mla_bms_open_write_<tag
 64 rows it can run to the request slots, and the seal list (`kv bms seal list`) is charged beside
 the staging. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
 `layers` on two RTX), and Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
-calls, and a call resuming mid-page runs that page's rows as its own first unit. Every one of
-these families still refuses a BMS launch when every program is exported, after naming any
-absent or mismatched one: its engine does not yet run the BMS readers, latent pre-pass and seals
-end to end, so it would serve unsealed pages. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
+calls, and a call resuming mid-page runs that page's rows as its own first unit. All of these
+families, GLM included, still refuse a BMS launch at engine startup when every program is
+exported, after naming any absent or mismatched one: GLM's engines do not launch the BMS writer
+and seals yet, and ERNIE's and Hy4's do not run the BMS latent pre-pass and attention readers,
+so either would serve pages nothing reads correctly. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity

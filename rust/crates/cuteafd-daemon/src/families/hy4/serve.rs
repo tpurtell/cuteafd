@@ -218,6 +218,7 @@ pub(super) fn validate_serve_kv_launch(
     );
     cuteafd_loader::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
         .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
+    crate::shared::bms_kernels::require_mla_engine("Hy4", kv_format)?;
     Ok((resolved_attention, attention_placement))
 }
 
