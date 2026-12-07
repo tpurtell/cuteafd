@@ -265,6 +265,7 @@ class Journal:
         self.sealed, self.chain, self.edge_unit = [], digest(dict(identity=self.key)), None
         self._committed = dict.fromkeys(self.planned, 0)
         self._files, self._open_chain, self._edge = {}, None, None
+        self._new_directories = set()
         self._events = None
         self._progress = dict(phase="audit", unit=None, groups_done=0, groups=0)
         self._beat = time.monotonic()
@@ -348,6 +349,7 @@ class Journal:
             path = self.output / name
             path.parent.mkdir(parents=True, exist_ok=True)
             self._files[name] = OutputFile(path, self._committed[name])
+            self._new_directories.update(parent for parent in path.parents if self.output in (parent, *parent.parents))
         return self._files[name]
 
     def packed(self, module, tensors):
@@ -398,7 +400,10 @@ class Journal:
             if file.length != file.committed:
                 segments[name] = file._commit()
                 self._committed[name] = file.committed
-        fsync_directory(self.output)
+        # A file created in this layer is durable only once its directory entries are.
+        for directory in sorted(self._new_directories | {self.output}):
+            fsync_directory(directory)
+        self._new_directories.clear()
         ordinal = len(self.sealed)
         atomic_json(self._layer_path(ordinal), dict(
             unit=unit, ordinal=ordinal, key=self.key, files=segments, chain=self._open_chain,

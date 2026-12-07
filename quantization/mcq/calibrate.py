@@ -519,6 +519,7 @@ class CausalPass:
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
                                 progress=lambda done: (journal.progress(groups_done=done),
+                                                       journal.event("group", unit=unit, done=done),
                                                        self._hook("group", unit=unit, done=done)))
             journal.progress(phase="replay")
             combined = reducer.finish()
