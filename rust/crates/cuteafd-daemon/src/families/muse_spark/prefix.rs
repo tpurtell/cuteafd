@@ -15,12 +15,19 @@
 //! The ring holds exactly the window plus one rollback step, so a mark is
 //! taken at the committed frontier (`capture_reach` 0).
 //!
+//! BMS full pages (RFC #402 C6): a page's stride holds its four block-mean
+//! headers after the records, so page segments, page bytes and tail copies
+//! cover them; the open page is rewritten when it seals, so the write frontier
+//! is the last sealed page boundary; a mark also carries each rank's open-page
+//! staging of its slot (`bms_kernels::copy_open_page`), and the identity names
+//! the BMS records, so BMS and K1 snapshots never cross-restore.
+//!
 //! Every copy runs on the prefix copy stream of its rank, fenced against that
 //! rank's engine stream.
 use super::engine::RankResources;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
@@ -51,7 +58,8 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 
 /// Bytes of one mark summed over the coordinator ranks (each keeps its KV heads).
 pub(crate) fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> Result<usize> {
-    mark_bytes_with_sliding_format(cfg, ranks, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
+    let default = cuteafd_loader::families::muse_spark::cache::DEFAULT_KV;
+    mark_bytes_with_formats(cfg, ranks, default, default)
 }
 
 pub(crate) fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,
@@ -60,18 +68,43 @@ pub(crate) fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,
     Ok(usize::try_from(MuseStateLayout::new(cfg, &cache, 1)?.mark_bytes())? * ranks)
 }
 
-pub(crate) fn mark_bytes_with_sliding_format(cfg: &MuseSparkConfig, ranks: usize,
-    format: cuteafd_core::GqaRowServingLayout) -> Result<usize> {
-    let cache = MuseCacheLayout::with_formats(cfg, ranks, format, format)?;
+/// Bytes of one mark over every rank: each rank's sliding windows, then its open-page segment
+/// when the full layers page BMS records.
+pub(crate) fn mark_bytes_with_formats(cfg: &MuseSparkConfig, ranks: usize, full: cuteafd_core::GqaRowServingLayout,
+    sliding: cuteafd_core::GqaRowServingLayout) -> Result<usize> {
+    let cache = MuseCacheLayout::with_formats(cfg, ranks, full, sliding)?;
     Ok(usize::try_from(MuseStateLayout::new(cfg, &cache, 1)?.mark_bytes())? * ranks)
+}
+
+/// One full layer's pool on one rank: its record and page bytes.
+#[derive(Debug, Clone, Copy)]
+struct FullPool {
+    rank: usize,
+    buffer: CuteafdDeviceBuffer,
+    record: usize,
+    /// The page stride: 64 records, plus a BMS page's four headers.
+    page: usize,
+}
+
+impl FullPool {
+    /// The byte ranges (offset into the pool, bytes) of a tail copy of `rows` rows of `page`:
+    /// its records, then a BMS page's header region (RFC #402 C4: copies carry the headers).
+    fn tail(self, page: u32, rows: usize) -> Vec<(usize, usize)> {
+        let base = page as usize * self.page;
+        let records = PAGE_ROWS as usize * self.record;
+        std::iter::once((base, rows * self.record))
+            .chain((self.page > records).then_some((base + records, self.page - records))).collect()
+    }
 }
 
 pub(crate) struct MusePrefix<'r, 'a> {
     library: &'a cuteafd_ffi::NativeLibrary,
     ranks: &'r [RankResources<'a>],
     states: Vec<MuseStateLayout>,
-    /// Per rank: the full layers' record pools and the record bytes.
-    full: Vec<(usize, CuteafdDeviceBuffer, usize)>,
+    /// Per rank and full layer: the record pool.
+    full: Vec<FullPool>,
+    /// BMS full pages: the write frontier is the last sealed page boundary.
+    bms: bool,
     arenas: Vec<Rc<Allocation<'a>>>,
     slots: usize,
     pages: usize,
@@ -96,12 +129,15 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
             && rank.kv.sliding_format == sliding_format), "Muse prefix KV formats differ");
         let cache = MuseCacheLayout::with_formats(cfg, ranks.len(), full_format, sliding_format)?;
         let state = MuseStateLayout::new(cfg, &cache, sequences)?;
-        let record = usize::try_from(cache.record_bytes)?;
+        let (record, page) = (usize::try_from(cache.record_bytes)?, usize::try_from(cache.page_bytes)?);
         let mut full = Vec::new();
         for (rank, resources) in ranks.iter().enumerate() {
+            ensure!(resources.kv.bms.is_some() == cache.open_page.is_some(), "Muse prefix BMS storage differs from its format");
             for (layer, kind) in cfg.attention.iter().enumerate() {
                 if *kind == MuseAttention::Full {
-                    if let super::device::LayerKv::Paged { cache } = resources.kv.layers[layer] { full.push((rank, cache, record)); }
+                    if let super::device::LayerKv::Paged { cache: buffer, .. } = resources.kv.layers[layer] {
+                        full.push(FullPool { rank, buffer, record, page });
+                    }
                 }
             }
         }
@@ -113,8 +149,8 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         } else { Vec::new() };
         let copies = crate::shared::prefix::PrefixCopies::new(library, ranks.iter().zip(streams).map(|(r, &stream)|
             Ok(vec![crate::shared::prefix::Reader { device: r.device.id, stream }])).collect::<Result<_>>()?)?;
-        Ok(Self { library, ranks, states: vec![state; ranks.len()], full, arenas, slots, pages, copies,
-            identity: cache.prefix_identity(cfg) })
+        Ok(Self { library, ranks, states: vec![state; ranks.len()], full, bms: cache.open_page.is_some(), arenas, slots,
+            pages, copies, identity: cache.prefix_identity(cfg) })
     }
 
     /// Mark copies of `placement` at `len` into or out of `slot`, on every rank.
@@ -135,12 +171,31 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         }
         // SAFETY: every view lies inside a live allocation of its rank; the cache drains
         // the copy streams before it hands any of that storage to someone else.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        self.move_open_pages(slot, placement, len, capture)
+    }
+
+    /// The open-page segment of a BMS mark on every rank: the slot's staged rows of every full
+    /// layer, zero-filled past `len % 64` on capture.
+    fn move_open_pages(&self, slot: MarkSlot, placement: &Placement, len: usize, capture: bool) -> Result<()> {
+        for (rank, state) in self.states.iter().enumerate() {
+            let (Some(segment), Some(bms)) = (state.open_page, self.ranks[rank].kv.bms.as_ref()) else { continue };
+            let bytes = segment.checked_bytes().context("Muse BMS mark segment bytes")?;
+            let at = bms.plan.staging.offset(placement.slot, 0).context("Muse BMS slot outside the staging")?;
+            let offset = state.open_page_offset(slot.0 as u64).context("Muse BMS mark segment offset")?;
+            let staged = view(bms.staging.buffer, at, bytes)?;
+            let marked = view(self.arenas[rank].buffer, usize::try_from(offset)?, bytes)?;
+            // SAFETY: both views lie inside live allocations of this rank (the staging slot and the
+            // mark slot's segment), kept until the cache drains the copy streams.
+            unsafe { crate::shared::bms_kernels::copy_open_page(&self.copies, self.library, rank, segment, staged,
+                marked, len, capture)? };
+        }
+        Ok(())
     }
 
     pub(crate) fn slots(&self) -> usize { if self.arenas.is_empty() { 0 } else { self.slots } }
 
-    pub(crate) fn page_bytes(&self) -> usize { self.full.iter().map(|(_, _, record)| PAGE_ROWS as usize * record).sum() }
+    pub(crate) fn page_bytes(&self) -> usize { self.full.iter().map(|pool| pool.page).sum() }
 
     /// Stable allocations the host snapshot tier may copy: every rank's record
     /// pool and mark arena.
@@ -161,6 +216,9 @@ impl PrefixFamily for MusePrefix<'_, '_> {
     }
 
     fn capture_reach(&self) -> usize { 0 }
+
+    /// A BMS open page is rewritten when it seals: capture and fork copy it privately.
+    fn write_frontier(&self, len: usize) -> usize { if self.bms { cuteafd_core::bms_write_frontier(len) } else { len } }
 
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
 
@@ -194,10 +252,12 @@ impl PrefixFamily for MusePrefix<'_, '_> {
     }
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
-        let page = PAGE_ROWS as usize;
-        let copies = self.full.iter().map(|&(rank, buffer, record)| Ok((rank,
-            view(buffer, copy.to as usize * page * record, copy.rows * record)?,
-            view(buffer, copy.from as usize * page * record, copy.rows * record)?))).collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::new();
+        for pool in &self.full {
+            for ((to, bytes), (from, _)) in pool.tail(copy.to, copy.rows).into_iter().zip(pool.tail(copy.from, copy.rows)) {
+                copies.push((pool.rank, view(pool.buffer, to, bytes)?, view(pool.buffer, from, bytes)?));
+            }
+        }
         // SAFETY: as `move_mark`.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
     }
@@ -205,10 +265,8 @@ impl PrefixFamily for MusePrefix<'_, '_> {
     fn drain(&self) -> Result<(), BoxError> { Ok(self.copies.drain()?) }
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
-        self.full.iter().map(|&(_, buffer, record)| {
-            let bytes = PAGE_ROWS as usize * record;
-            DeviceRange { addr: buffer.ptr as u64 + (page as usize * bytes) as u64, bytes }
-        }).collect()
+        self.full.iter().map(|pool| DeviceRange { addr: pool.buffer.ptr as u64 + (page as usize * pool.page) as u64,
+            bytes: pool.page }).collect()
     }
 
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
@@ -323,6 +381,35 @@ mod tests {
         Ok(())
     }
 
+    /// BMS pages (RFC #402 C6): a tail copy carries the page's header region with its rows (a
+    /// K1 page has none, so its copies are unchanged), page segments span the whole stride,
+    /// marks grow by exactly the open-page segment per rank, the write frontier is the last
+    /// sealed boundary, and a BMS identity never matches a K1 one.
+    #[test]
+    fn bms_pages_copy_headers_and_restore_only_bms_snapshots() -> anyhow::Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4, I4m, I8, I8I4, I8I4m};
+        let buffer = CuteafdDeviceBuffer { ptr: std::ptr::null_mut(), bytes: 0, device_id: 0, flags: 0 };
+        let k1 = FullPool { rank: 0, buffer, record: 1104, page: 64 * 1104 };
+        assert_eq!(k1.tail(3, 17), [(3 * 64 * 1104, 17 * 1104)]);
+        let bms = FullPool { rank: 0, buffer, record: 1104, page: 75_008 };
+        assert_eq!(bms.tail(3, 17), [(3 * 75_008, 17 * 1104), (3 * 75_008 + 64 * 1104, 4 * 1088)]);
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        for ranks in [1, 2] {
+            for (k1, bms) in [(I4, I4m), (I8I4, I8I4m)] {
+                let (plain, paged) = (MuseCacheLayout::with_formats(&cfg, ranks, k1, I8)?, MuseCacheLayout::with_formats(&cfg, ranks, bms, I8)?);
+                assert_ne!(plain.prefix_identity(&cfg), paged.prefix_identity(&cfg));
+                assert_eq!(paged.prefix_identity(&cfg).kv, cuteafd_core::KvRecords::gqa_serving_rows(bms, cfg.kv_heads, cfg.head_dim));
+                let segment = paged.open_page.context("BMS segment")?.checked_bytes().context("segment bytes")?;
+                assert_eq!(super::mark_bytes_with_formats(&cfg, ranks, bms, I8)? - super::mark_bytes_with_formats(&cfg, ranks, k1, I8)?,
+                    segment * ranks);
+            }
+        }
+        for (len, frontier) in [(0, 0), (63, 0), (64, 64), (100, 64), (128, 128)] {
+            assert_eq!(cuteafd_core::bms_write_frontier(len), frontier);
+        }
+        Ok(())
+    }
+
     /// The mark arena each rank allocates is the placement's "exact sliding
     /// marks" charge: `slots x (sliding layers x window x record / ranks)`.
     #[test]
@@ -336,9 +423,10 @@ mod tests {
                 for &format in formats {
                     let cache = MuseCacheLayout::with_formats(&cfg, ranks, format, format)?;
                     let state = MuseStateLayout::new(&cfg, &cache, 1)?;
-                    let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks, format);
+                    let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks,
+                        cuteafd_loader::families::muse_spark::cache::MuseKvFormats { full: format, sliding: format });
                     assert_eq!(state.mark_bytes() * ranks as u64, aggregate, "{ranks} ranks, {heads} heads, {format:?}");
-                    assert_eq!(super::mark_bytes_with_sliding_format(&cfg, ranks, format)? as u64, aggregate);
+                    assert_eq!(super::mark_bytes_with_formats(&cfg, ranks, format, format)? as u64, aggregate);
                 }
             }
         }
