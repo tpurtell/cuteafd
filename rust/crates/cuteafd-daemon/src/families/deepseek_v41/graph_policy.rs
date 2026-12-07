@@ -105,6 +105,17 @@ pub(crate) fn startup_capture_key(rows: u32, capacity: u32, resident: impl FnOnc
     (!resident(key)).then_some(key)
 }
 
+/// Startup capture of one prewarm width for a bucketed owner: `capture`
+/// receives only the key [`startup_capture_key`] resolves (the rung when
+/// buckets are active), and runs only when that key is not `resident`. Every
+/// bucketed site's `capture_startup` goes through here, so none can capture
+/// the exact width that no replay reaches.
+pub(crate) fn startup_capture<T: ?Sized>(owner: &mut T, rows: u32, capacity: u32,
+    resident: impl FnOnce(&T, u32) -> bool, capture: impl FnOnce(&mut T, u32) -> Result<()>) -> Result<()> {
+    let Some(key) = startup_capture_key(rows, capacity, |key| resident(owner, key)) else { return Ok(()) };
+    capture(owner, key)
+}
+
 fn graph_rows_for(active: bool, rows: u32, max_decode: u32, capacity: u32) -> u32 {
     if !active || rows == 0 || rows > max_decode { return rows; }
     let bucket = crate::shared::decode_graph::zero_waste_row_bucket(rows as usize, max_decode as usize) as u32;
@@ -453,6 +464,42 @@ mod tests {
             let snapshot = snapshots().into_iter().find(|row| row.device == device).unwrap();
             let counters = snapshot.cycles[&Cycle::Decode];
             assert_eq!((counters.misses, counters.eager_runs), (3, 1));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn startup_capture_records_the_rung_from_a_non_rung_width_and_skips_its_bucket() {
+        use crate::shared::decode_graph::{device::{Basis, Cycle, Preference, Site}, GraphBank};
+        std::thread::spawn(|| {
+            let mut bank = GraphBank::<u32, usize>::with_family("deepseek_v41");
+            bank.attach_device_for_test(-311_405, 64 << 20, Site { name: "v41.backbone.shared",
+                cycle: Cycle::Decode, preference: Preference::Capture, bootstrap: 10,
+                basis: Basis::Bytes, spans_devices: false }).unwrap();
+            let mut captured = Vec::new();
+            let warm = |bank: &mut GraphBank<u32, usize>, rows: u32, captured: &mut Vec<u32>| {
+                startup_capture(bank, rows, 64, |bank, key| bank.contains(&key), |bank, key| {
+                    let ticket = bank.cache_ticket(&key, false, None).expect("a new key captures");
+                    bank.cache_commit(key, key as usize, ticket, 3, 1, false);
+                    bank.cache_measured(10);
+                    captured.push(key);
+                    Ok(())
+                }).unwrap();
+            };
+            {
+                let _buckets = buckets_for_test(true);
+                // 3 is not a rung: its capture populates rung 4, never key 3.
+                warm(&mut bank, 3, &mut captured);
+                assert_eq!(captured, [4]);
+                assert!(bank.contains(&4) && !bank.contains(&3), "the exact width was captured");
+                // 2 shares bucket 4, and the rung width itself is resident: no capture.
+                warm(&mut bank, 2, &mut captured);
+                warm(&mut bank, 4, &mut captured);
+                assert_eq!(captured, [4], "a resident bucket was captured again");
+            }
+            // Exact-row mode captures the width itself.
+            let _exact = buckets_for_test(false);
+            warm(&mut bank, 3, &mut captured);
+            assert_eq!(captured, [4, 3]);
         }).join().unwrap();
     }
 

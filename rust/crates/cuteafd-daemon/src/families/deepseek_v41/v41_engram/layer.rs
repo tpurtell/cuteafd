@@ -382,14 +382,15 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         self.storage.stream.require_complete()?;
         for &row in rows {
             ensure!(row <= self.capacity, "Engram startup row exceeds capacity");
-            let Some(key) = crate::families::deepseek_v41::graph_policy::startup_capture_key(
-                row as u32, self.capacity as u32, |key| self.graphs.get(key as usize).is_some()) else { continue };
-            let key = key as usize;
-            // SAFETY: recording owned gate buffers does not execute kernels,
-            // gather table rows, or publish residuals or request state.
-            unsafe { self.capture_ready(key)?; }
-            crate::shared::decode_graph::device::observe_device(self.storage.stream.library,
-                self.storage.output.buffer.device_id)?;
+            let capacity = self.capacity as u32;
+            crate::families::deepseek_v41::graph_policy::startup_capture(self, row as u32, capacity,
+                |this, key| this.graphs.get(key as usize).is_some(), |this, key| {
+                    // SAFETY: recording owned gate buffers does not execute kernels,
+                    // gather table rows, or publish residuals or request state.
+                    unsafe { this.capture_ready(key as usize)?; }
+                    crate::shared::decode_graph::device::observe_device(this.storage.stream.library,
+                        this.storage.output.buffer.device_id)
+                })?;
         }
         Ok(())
     }

@@ -245,10 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn bucketed_startup_captures_key_through_startup_capture_key() {
+    fn bucketed_startup_captures_key_through_startup_capture() {
         // A startup width must capture the key serving replays (its bucket) and
         // skip a resident rung; capturing the exact width leaves a graph no
         // replay reaches, and the rung is then captured inside timed work.
+        // `graph_policy::startup_capture` hands its capture closure only the
+        // resolved key (its behaviour is tested in graph_policy); each site
+        // must capture through it and never pass the width itself.
         let mut warmed = 0;
         for (name, source) in BUCKETED {
             let code = production(source);
@@ -258,8 +261,15 @@ mod tests {
                 let end = ["\n    fn ", "\n    pub", "\n    unsafe fn", "\n    //", "\n}"].iter()
                     .filter_map(|item| body[1..].find(item)).min().map_or(body.len(), |end| end + 1);
                 let body = &body[..end];
-                assert!(body.contains("graph_policy::startup_capture_key("),
-                    "{name} startup capture does not key through startup_capture_key");
+                assert!(body.contains("graph_policy::startup_capture(self, row"),
+                    "{name} startup capture does not go through graph_policy::startup_capture");
+                assert!(!body.contains("startup_capture_key("), "{name} resolves its own startup key");
+                for exact in ["(rows", "(row ", "(row)", "(row,", "(row as"] {
+                    for capture in ["capture_ready", "capture_ready_kind", "cache_ticket(&", "enqueue"] {
+                        assert!(!body.contains(&format!("{capture}{exact}")),
+                            "{name} startup captures the exact width: {capture}{exact}");
+                    }
+                }
                 warmed += 1;
             }
         }

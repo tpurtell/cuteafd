@@ -390,11 +390,12 @@ impl IndexQueryWave<'_, '_> {
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
-        let Some(key) = super::graph_policy::startup_capture_key(rows, self.capacity,
-            |key| self.graphs.get_shape(self.weights.layer, self.weights, key).is_some()) else { return Ok(()) };
-        // SAFETY: capture records only owned addresses and the rebound weight
-        // owner, without executing or publishing a query/proposal snapshot.
-        unsafe { self.capture_ready(key) }
+        let capacity = self.capacity;
+        super::graph_policy::startup_capture(self, rows, capacity,
+            |this, key| this.graphs.get_shape(this.weights.layer, this.weights, key).is_some(),
+            // SAFETY: capture records only owned addresses and the rebound weight
+            // owner, without executing or publishing a query/proposal snapshot.
+            |this, key| unsafe { this.capture_ready(key) })
     }
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.hidden.buffer.device_id, rows), None) else {
