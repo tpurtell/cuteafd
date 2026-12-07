@@ -931,8 +931,8 @@ fn page_bytes(geometry: &MimoV2Config, kv: MimoKvFormats) -> usize {
 }
 
 /// The page pools of `layers`' full-attention layers, in order (the BMS layers).
-fn full_pools(layers: &[MimoLayer<'_>], kv: &[Rc<Allocation<'_>>]) -> Vec<*mut c_void> {
-    layers.iter().zip(kv).filter(|(layer, _)| layer.attention == MimoAttention::Full).map(|(_, pool)| pool.buffer.ptr).collect()
+fn full_pools(layers: &[MimoLayer<'_>], kv: &[Rc<Allocation<'_>>]) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
+    layers.iter().zip(kv).filter(|(layer, _)| layer.attention == MimoAttention::Full).map(|(_, pool)| pool.buffer).collect()
 }
 
 /// The staging-slot plane and its rows when a step has BMS tables (other records upload none).
@@ -3196,11 +3196,11 @@ impl<'a> MimoEngine<'a> {
                 ("cos_sin", bindings.cos_sin), ("kv_slots", bindings.kv_slots),
                 ("query", w.query.buffer.ptr), ("kv_cache", records)];
             // A BMS writer also stages the open page's rows and leaves the launch's rows for
-            // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]), then takes the
-            // staging slot stride after `rows`.
+            // prefill seals ([`crate::shared::bms_kernels::writer_pointers`]), then takes its
+            // staging and launch-row strides after `rows` (no launch rows in decode).
             let mut scalars = vec![rows];
             if let (Some(bms), Some(index)) = (&self.bms, self.bms_layer(rank, kv, layer)?) {
-                scalars.push(Scalar::I64(bms.staging_slot_stride()?));
+                scalars.extend(crate::shared::bms_kernels::writer_scalars(bms.staging_layout(), !decode)?);
                 let slots = w.bms_slots.as_ref().context("MiMo BMS workspace without staging slots")?.buffer.ptr;
                 let names = crate::shared::bms_kernels::writer_pointers(&pointers.iter().map(|(name, _)| *name).collect::<Vec<_>>());
                 let operands = pointers.iter().map(|(_, pointer)| *pointer).chain(bms.writer_operands(rank, index, slots)?);
@@ -4334,6 +4334,36 @@ mod bms_route_tests {
     use super::{attention_program, verify_tables, MimoPlacement, PAGE_ROWS};
     use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
     use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+
+    /// One launch-rows scratch serves every BMS layer: `attention_on` runs part 0 (the
+    /// `qkv_post` writer) before part 1's launch-row seals and attention, layer by layer on the
+    /// rank's stream, so a layer's seals precede the next layer's writer.
+    #[test]
+    fn bms_layer_seals_precede_the_next_layers_writer() -> anyhow::Result<()> {
+        use crate::shared::bms_seal::{assert_layer_seal_order, BmsPageSealer, LoggingSealer, PrefillSealer};
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sealer = LoggingSealer(log.clone());
+        let mut seals = PrefillSealer::default();
+        seals.member(2, &[5, 9, 11], 64, 0..130, 130, 0)?;
+        // `attention_on`'s part loop over three layers.
+        for layer in 0..3 {
+            for part in 0..super::ATTENTION_PARTS {
+                if part == 1 { seals.before_attention(&sealer as &dyn BmsPageSealer, layer)?; }
+                log.borrow_mut().push(if part == 0 { format!("write {layer}") } else { format!("part {part} {layer}") });
+                if part == 1 { seals.after_attention(&sealer, layer)?; }
+            }
+        }
+        assert_layer_seal_order(&log.borrow(), 3);
+        let source = include_str!("engine.rs");
+        let on = source.split_once("    fn attention_on(").unwrap().1.split_once("\n    }\n").unwrap().0;
+        let before = on.find("if let (1, Some((sealer, index))) = (part, sealed) { tables.seals.before_attention(sealer, index)?; }").unwrap();
+        let part = on.find("self.attention_part(rank, part, w, kv, layer, rows, cap, tables)?;").unwrap();
+        let after = on.find("tables.seals.after_attention(sealer, index)?;").unwrap();
+        assert!(on.contains("for part in 0..ATTENTION_PARTS {") && before < part && part < after);
+        let writer = source.split_once("    fn attention_part(").unwrap().1;
+        assert!(writer.find("if part == 0 {").unwrap() < writer.find("mimo_{k}_qkv_post{tag}").unwrap(), "part 0 is the writer");
+        Ok(())
+    }
 
     #[test]
     fn bms_verify_of_every_width_runs_the_decode_route_and_stages_every_row() {
