@@ -8,6 +8,20 @@ use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, Prefix
     ReuseRule, TailCopy};
 use cuteafd_hostcache::copy::DeviceRange;
 use std::rc::Rc;
+use crate::shared::bms_kernels::copy_open_page;
+
+/// One exact mark: the drafter's window (`draft` bytes) then, under BMS, every rank's open-page
+/// segment in rank order; paged snapshots (`exact` false) carry no segment.
+fn mark_bytes(draft: usize, banks: &[Rc<PageBank<'_>>], exact: bool) -> Result<usize> {
+    if !exact { return Ok(draft); }
+    banks.iter().filter_map(|bank| bank.bms.as_ref()).try_fold(draft, |bytes, bms| {
+        // The host geometry's layout (HostCacheGeometry::with_bms_marks); the segments
+        // follow the window unpadded, as mark_segments lists them.
+        let (offset, end) = bms.plan.segment()?.extend(bytes).ok_or_else(|| anyhow::anyhow!("MiniMax BMS mark overflow"))?;
+        ensure!(offset == bytes, "MiniMax BMS mark segment would need padding after {bytes} B");
+        Ok(end)
+    })
+}
 
 struct Inner<'a> {
     // Copy streams drain before the retained page planes or their readers retire.
@@ -19,6 +33,8 @@ struct Inner<'a> {
     layout: FamilyLayout,
     identity: cuteafd_core::PrefixIdentity,
     draft: Option<Rc<DraftPrefix<'a>>>,
+    /// BMS pages: the open page rewrites when it seals (RFC C6).
+    bms: bool,
 }
 
 pub(crate) struct DraftPrefix<'a> {
@@ -112,8 +128,12 @@ impl<'a> MiniMaxPrefix<'a> {
             && residual_scratch.buffer.device_id == first.stream.device.id
             && std::ptr::eq(residual_scratch.device.library, library),
             "MiniMax host-tail scratch differs from rank zero");
+        let bms = first.layout.kv_layout.bms().is_some();
+        ensure!(banks.iter().all(|bank| bank.bms.is_some() == bms
+            && bank.bms.as_ref().is_none_or(|owners| (owners.plan.marks as usize) == draft.as_ref().map_or(0, |draft| draft.slots))),
+            "MiniMax BMS mark segments differ from the exact marks");
         let layout = FamilyLayout { page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
-            page_bytes, mark_bytes: draft.as_ref().map_or(0,|draft| draft.marks.mark_bytes()),
+            page_bytes, mark_bytes: mark_bytes(draft.as_ref().map_or(0, |draft| draft.marks.mark_bytes()), &banks, draft.is_some())?,
             draft_bytes: 0, rule: if draft.is_some() { ReuseRule::EXACT } else { ReuseRule::paged(PAGE_ROWS) },
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
         let copies = PrefixCopies::new(library, banks.iter().map(|bank| bank.readers().iter()
@@ -128,7 +148,19 @@ impl<'a> MiniMaxPrefix<'a> {
         let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", first.layout.kv_layout.records(kv_heads))
             .with_draft(draft.as_ref().map(|draft| draft.drafter.draft_records()))
             .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
-        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft })))
+        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft, bms })))
+    }
+
+    /// Queue every BMS rank's open-page segment of `mark` (a capture or a restore of `slot`).
+    fn copy_open_pages(&self, mark: MarkSlot, slot: usize, len: usize, capture: bool) -> Result<()> {
+        for (rank, bank) in self.0.banks.iter().enumerate() {
+            let Some(bms) = &bank.bms else { continue };
+            // SAFETY: both views lie inside this rank's retained BMS owners, which outlive the
+            // copy streams' next drain.
+            unsafe { copy_open_page(&self.0.copies, bank.stream.device.library, rank, bms.plan.segment()?,
+                bms.slot(slot)?, bms.mark(mark.0 as usize)?, len, capture)? };
+        }
+        Ok(())
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
@@ -168,6 +200,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.0.layout }
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.0.bms { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.0.identity }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.units }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
@@ -209,6 +244,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
             let planes=draft.drafter.window_planes(placement.slot)?;
             // SAFETY: retained drafter owns the planes and both producer/copy streams.
             unsafe { draft.marks.capture(mark.0 as usize,&planes,0,len)?; }
+            self.copy_open_pages(mark, placement.slot, len, true)?;
         }
         Ok(())
     }
@@ -220,6 +256,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                     // SAFETY: initialized mark and retained canonical planes survive the copies.
                     let (origin,end)=unsafe { draft.marks.restore(mark.0 as usize,&planes,len)? };
                     if origin != 0 { return Err("MiniMax draft snapshot has a cold reconstructed origin".into()); }
+                    self.copy_open_pages(mark, placement.slot, len, false)?;
                     draft.frontiers.borrow_mut()[placement.slot]=end;
                     draft.skipped_ends.borrow_mut()[placement.slot]=0;
                 }
@@ -269,8 +306,10 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
                 range(bank.page(layer, plane, page).expect("validated MiniMax page"))))).collect()
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
-        self.0.draft.as_ref().map(|draft| vec![range(draft.marks.mark(mark.0 as usize)
-            .expect("admitted MiniMax draft mark"))]).unwrap_or_default()
+        self.0.draft.as_ref().map(|draft| std::iter::once(range(draft.marks.mark(mark.0 as usize)
+            .expect("admitted MiniMax draft mark"))).chain(self.0.banks.iter().filter_map(|bank| bank.bms.as_ref())
+            .map(|bms| range(bms.mark(mark.0 as usize).expect("admitted MiniMax BMS mark segment")))).collect())
+            .unwrap_or_default()
     }
     fn host_tail(&self) -> Vec<DeviceRange> {
         vec![range(view(self.0.scratch.buffer, 0, 1).expect("validated MiniMax scratch"))]

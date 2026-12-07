@@ -150,6 +150,17 @@ pub(crate) struct Request {
     pub key_cache: Buffer,
     pub value_cache: Buffer,
     pub index_cache: Buffer,
+    /// A BMS writer's staging operands (BMS layouts only).
+    pub bms: Option<BmsRequest>,
+}
+
+/// One layer's BMS writer operands: its open-page staging from request slot 0, each row's
+/// staging slot and the device's launch rows.
+#[derive(Clone, Copy)]
+pub(crate) struct BmsRequest {
+    pub staging: Buffer,
+    pub staging_slots: Buffer,
+    pub rows: Buffer,
 }
 
 /// One sequence's attention inside an otherwise batched rowwise forward.
@@ -208,11 +219,12 @@ impl Workspace<'_> {
     /// nonempty causal request. Newly appended slots are unique, belong to this
     /// layer and address the physical pool. Earlier rows are initialized. All
     /// operands, arena views and this workspace survive the stream's drain.
+    /// A BMS prefill segment seals its pages around the attention launch (`seal`).
     pub unsafe fn enqueue(&self, kernels: &Kernels<'_>, p: Projections, r: Request,
-        stream: &Stream<'_>) -> Result<Buffer> {
+        seal: Option<super::bms::LayerSeal<'_>>, stream: &Stream<'_>) -> Result<Buffer> {
         ensure!(self.prefill, "MiniMax prefill requires a prefill workspace");
         // SAFETY: the caller supplies the documented retained request operands.
-        unsafe { self.enqueue_impl(kernels, p, r, 1, false, stream) }
+        unsafe { self.enqueue_impl(kernels, p, r, 1, false, seal, stream) }
     }
 
     /// # Safety
@@ -222,8 +234,9 @@ impl Workspace<'_> {
         stream: &Stream<'_>) -> Result<Buffer> {
         ensure!(!self.prefill && decode.batch == decode.request.rows,
             "MiniMax native decode requires one row per request and a decode workspace");
-        // SAFETY: caller retains the batch metadata and all cache records.
-        unsafe { self.enqueue_impl(kernels, p, decode.request, decode.batch, true, stream) }
+        // SAFETY: caller retains the batch metadata and all cache records. Decode and verify
+        // seal after their host commit, never inside a layer.
+        unsafe { self.enqueue_impl(kernels, p, decode.request, decode.batch, true, None, stream) }
     }
 
     /// Diagnostic (`CUTEAFD_DIAG_SELECTION_DUMP`): after a decode enqueue,
@@ -258,17 +271,23 @@ impl Workspace<'_> {
             &positions, || Ok(rows))
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn enqueue_impl(&self, kernels: &Kernels<'_>, p: Projections, r: Request,
-        batch: usize, decode: bool, stream: &Stream<'_>) -> Result<Buffer> {
+        batch: usize, decode: bool, seal: Option<super::bms::LayerSeal<'_>>, stream: &Stream<'_>) -> Result<Buffer> {
         ensure!(r.kv_layout == kernels.kv.layout.kv_layout
             && r.kv_layout == kernels.attention.layout.kv_layout
             && r.kv_layout == kernels.decode_attention.layout.kv_layout,
             "MiniMax request cache, writer and reader physical record layouts differ");
+        ensure!(r.bms.is_some() == r.kv_layout.bms().is_some() && (seal.is_none() || r.bms.is_some()),
+            "MiniMax BMS staging operands differ from the request's record layout");
         ensure!(self.device.id == kernels.device.id && self.device.id == stream.device.id
             && std::ptr::eq(self.device.library, kernels.device.library)
             && std::ptr::eq(self.device.library, stream.device.library),
             "MiniMax attention owner device/library differs");
-        let attention = if decode { &kernels.decode_attention } else { &kernels.attention };
+        let attention = match super::bms::reader(decode) {
+            Mode::AttentionDecode => &kernels.decode_attention,
+            _ => &kernels.attention,
+        };
         ensure!(r.rows > 0 && r.rows <= attention.layout.rows as usize && batch > 0
             && batch <= attention.layout.extent as usize && (decode || r.rows <= r.context)
             && r.context > 0 && r.context <= r.positions_capacity && r.context.div_ceil(64) <= r.table_width
@@ -306,6 +325,8 @@ impl Workspace<'_> {
                     rows: r.rows, pool_pages: r.pool_pages,
                     key, value: p.value, slots: r.slots,
                     key_cache: r.key_cache, value_cache: r.value_cache,
+                    bms: r.bms.map(|bms| forward::BmsWriterBatch { staging: bms.staging,
+                        staging_slots: bms.staging_slots, rows: bms.rows }),
                 }, stream.raw)?;
                 kernels.index.index(producers::IndexProducerBatch {
                     rows: r.rows, positions_capacity: r.positions_capacity, pool_pages: r.pool_pages,
@@ -335,7 +356,10 @@ impl Workspace<'_> {
                         scratch: self.plane("index.scratch")?,
                     }, stream.raw)?;
                 }
-                attention.attention(self.attention_batch(r, batch)?, stream.raw)?;
+                // A BMS prefill segment seals completed pages before attention reads them, and
+                // the call's final page after (RFC #402 C4), on this stream.
+                super::bms::LayerSeal::around(seal, ||
+                    attention.attention(self.attention_batch(r, batch)?, stream.raw).map_err(Into::into))?;
             }
             Ok(output)
         });
@@ -555,7 +579,7 @@ mod tests {
             positions: buffer, slots: buffer, cos_sin: buffer,
             pages: buffer, causal_lengths: buffer, cache_lengths: buffer,
             query_offsets: buffer,
-            key_cache: buffer, value_cache: buffer, index_cache: buffer };
+            key_cache: buffer, value_cache: buffer, index_cache: buffer, bms: None };
         for context in [1, 63, 64, 65, 4095, 4096, 4097] {
             request.context = context;
             assert_eq!(decode_page_bound(request, 65)?, 65);
