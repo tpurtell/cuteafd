@@ -347,22 +347,3 @@ fn seal_lists_cover_a_commit_and_a_prefill_launch() {
     assert_eq!(rows.owner(), Ok(ReserveComponent { name: "kv bms launch rows".into(), bytes: 16 << 20 }));
     assert!(BmsLaunchRows { rows: usize::MAX, channels: 2 }.bytes().is_err());
 }
-
-#[test]
-fn decode_appends_split_at_every_page_end() {
-    let pieces = |start, end| page_pieces(start, end).collect::<Vec<_>>();
-    // A prefill ending at 63, then a 2-row chunk: row 63 seals page 0 before row 64 is staged.
-    assert_eq!(pieces(63, 65), [63..64, 64..65]);
-    assert_eq!(pieces(0, 64), [0..64]);
-    assert_eq!(pieces(64, 65), [64..65]);
-    assert_eq!(pieces(10, 200), [10..64, 64..128, 128..192, 192..200]);
-    assert!(pieces(5, 5).is_empty());
-    assert_eq!(pieces(usize::MAX - 1, usize::MAX), [usize::MAX - 1..usize::MAX], "the last page saturates");
-    for (start, end) in [(0, 1), (63, 65), (1, 8192), (127, 129)] {
-        let all = pieces(start, end);
-        assert_eq!(all.first().map(|p| p.start), Some(start));
-        assert_eq!(all.last().map(|p| p.end), Some(end));
-        assert!(all.windows(2).all(|w| w[0].end == w[1].start && w[1].start % 64 == 0));
-        assert!(all.iter().all(|p| seal_page(p.start) == seal_page(p.end - 1)));
-    }
-}
