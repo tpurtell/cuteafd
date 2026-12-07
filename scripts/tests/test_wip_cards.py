@@ -3352,7 +3352,7 @@ def _dry_run_with_launcher(entry, tmp_path, monkeypatch, run_sh):
 
 
 def test_dry_run_fails_on_a_layout_the_launcher_refuses(entry, tmp_path, monkeypatch, capsys):
-    refusal = 'sizing-only layout: Ergo MXFP4 Spark partial-reply execution is not launchable in this build'
+    refusal = 'sizing-only layout: Ergo serving without Spark expert ranks has no qualified launch path (not launchable in this build)'
     launcher = _dry_run_with_launcher(entry, tmp_path, monkeypatch, f"echo '{refusal}' >&2\nexit 2\n")
     with pytest.raises(ValueError, match='dry-run deployment preflight failed:\n  v41-min/base: '
                        'launcher deployment preflight refused: ' + re.escape(refusal)) as error:
