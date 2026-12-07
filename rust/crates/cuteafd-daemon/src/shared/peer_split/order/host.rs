@@ -8,7 +8,8 @@
 //! [`check_host`] replays the host's issue order: each queued op joins its
 //! GPU's stream; at a [`HostOp::Sync`] both streams run as far as they can with
 //! what is queued, and the sync must find its GPU's stream empty.
-use super::{check, Deadlock, Flag, Op, Publications, Schedule};
+use super::{check, send_into_ops, Deadlock, Flag, Op, Publications, Schedule};
+use std::collections::HashSet;
 
 /// One step of the host's issue order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub(crate) enum HostOp {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HostSchedule {
     pub ops: Vec<HostOp>,
+    /// As [`Schedule`]'s: publications into persistent operands (`send_into`).
+    persistent: HashSet<Flag>,
 }
 
 impl HostSchedule {
@@ -42,13 +45,22 @@ impl HostSchedule {
         self.ops.push(HostOp::Queue { gpu, op: Op::Wait(Flag { exchange, slot, target }), label: label.into() });
     }
 
+    /// [`Schedule::send_into`] in host issue order: the destination's
+    /// `consumer_ready` record, the source's wait on it, the persistent push.
+    pub fn send_into(&mut self, from: usize, exchange: &'static str, slot: usize, target: usize, label: impl Into<String>) {
+        let flag = Flag { exchange, slot, target };
+        self.ops.extend(send_into_ops(from, flag, label.into())
+            .map(|(gpu, op, label)| HostOp::Queue { gpu, op, label }));
+        self.persistent.insert(flag);
+    }
+
     pub fn sync(&mut self, gpu: usize, label: impl Into<String>) {
         self.ops.push(HostOp::Sync { gpu, label: label.into() });
     }
 
     /// The device streams alone (host syncs dropped), for [`super::check`].
     pub fn streams(&self) -> Schedule {
-        let mut out = Schedule::default();
+        let mut out = Schedule { persistent: self.persistent.clone(), ..Schedule::default() };
         for op in &self.ops {
             if let HostOp::Queue { gpu, op, label } = op {
                 out.streams[*gpu].push((*op, label.clone()));
@@ -103,7 +115,7 @@ impl Streams {
 
 /// Ok when every host sync completes and both streams then drain.
 pub(crate) fn check_host(schedule: &HostSchedule) -> Result<(), HostDeadlock> {
-    let mut streams = Streams::default();
+    let mut streams = Streams { publications: Publications::new(&schedule.persistent), ..Streams::default() };
     for op in &schedule.ops {
         match op {
             HostOp::Queue { gpu, op, label } => streams.queued[*gpu].push((*op, label.clone())),
@@ -151,6 +163,27 @@ mod tests {
             blocked: [Some("gpu0 waits x".into()), None] }));
         // Device flags alone would drain it.
         assert_eq!(check(&s.streams()), Ok(()));
+    }
+
+    #[test]
+    fn a_source_sync_after_send_into_needs_the_destination_tail() {
+        // The source stream now waits on everything queued on the destination,
+        // including a wait whose push the host queues only after the sync.
+        let build = |edge: bool| {
+            let mut s = HostSchedule::default();
+            s.wait(1, "x", 0, "gpu1 waits x");
+            if edge { s.send_into(0, "hop", 0, 1, "hop"); } else { s.push_to(0, "hop", 0, 1, "hop"); }
+            s.sync(0, "sync gpu0");
+            s.push(0, "x", 0, "gpu0 pushes x");
+            s.wait_for(1, "hop", 0, 1, "land");
+            s
+        };
+        assert_eq!(check_host(&build(false)), Ok(()));
+        assert_eq!(check_host(&build(true)), Err(HostDeadlock { sync: "sync gpu0".into(),
+            blocked: [Some("hop consumer_ready wait".into()), Some("gpu1 waits x".into())] }));
+        let mut unsynced = build(true);
+        unsynced.ops.retain(|op| !matches!(op, HostOp::Sync { .. }));
+        assert_eq!(check_host(&unsynced).unwrap_err().sync, "end of step");
     }
 
     #[test]
