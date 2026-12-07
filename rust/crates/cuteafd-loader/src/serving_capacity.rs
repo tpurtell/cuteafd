@@ -1510,6 +1510,18 @@ mod tests {
                 assert_ne!(kv.prefix_identity(&cfg, ranks, Some(1), None), old.prefix_identity(&cfg, ranks, Some(1), None));
                 let swa = MimoKvFormats { sliding: Bms(layout), ..kv };
                 assert!(mimo_cache_geometry(&cfg, 70, ranks, swa, 1).is_err(), "sliding rings never hold BMS pages");
+                // The split is per layer: BMS pages on the 10 full layers only, every ring in its own
+                // format, charged exactly as with that ring beside a K1 full record.
+                for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Fp8, MimoKvLayout::I8] {
+                    let ring = |full| mimo_cache_geometry(&cfg, 70, ranks, MimoKvFormats { full, sliding: sliding.into() }, 1).unwrap();
+                    let (bms, k1) = (ring(Bms(layout)), ring(cuteafd_core::MimoServingKvLayout::Integer(layout.token_rows())));
+                    for rank in 0..ranks {
+                        assert_eq!(bms.ranks[rank].active_state_per_sequence_bytes, k1.ranks[rank].active_state_per_sequence_bytes,
+                            "{sliding:?} rings");
+                        assert_eq!(bms.ranks[rank].persistent_unit_bytes, 10 * page.stride() as u64, "full layers only");
+                        assert_eq!(k1.ranks[rank].persistent_unit_bytes, 10 * 64 * page.record as u64);
+                    }
+                }
             }
         }
     }
