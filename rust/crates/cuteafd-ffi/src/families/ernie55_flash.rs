@@ -180,6 +180,26 @@ mod tests {
         assert!(check_moe_post(1, routed, shared, residual,
             b(10 * n + 2, 16), comb, out).is_err());
     }
+
+    #[test]
+    fn live_header_must_not_overlap_the_written_output() {
+        // Geometry only: no GPU call and no data reads.
+        let mut storage = vec![0u128; 8];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        let b = |offset, bytes| Buffer {
+            ptr: base.wrapping_add(offset).cast(), bytes, device_id: 0, flags: 0,
+        };
+        let out = b(16, 64);
+        assert!(live_header(b(0, 16), out, 64).is_ok());
+        assert!(live_header(b(80, 16), out, 64).is_ok());
+        // Past the written extent (out_bytes), even inside the allocation.
+        assert!(live_header(b(64, 16), out, 48).is_ok());
+        for offset in [16, 32, 64] {
+            assert!(live_header(b(offset, 16), out, 64).is_err(), "{offset}");
+        }
+        assert!(live_header(Buffer { device_id: 1, ..b(0, 16) }, out, 64).is_err());
+        assert!(live_header(b(0, 8), out, 64).is_err());
+    }
 }
 
 type SituLive = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void,
@@ -212,10 +232,17 @@ impl NativeLibrary {
     }
 }
 
-fn live_header(header: Buffer, out: Buffer) -> Result<*const u32> {
+/// The live kernels reread the 16-byte header while they write `out_bytes`
+/// of `out`, so the header must not share a byte with the written output.
+fn live_header(header: Buffer, out: Buffer, out_bytes: usize) -> Result<*const u32> {
     ensure!(header.device_id == out.device_id && header.bytes == 16
         && !header.ptr.is_null() && (header.ptr as usize).is_multiple_of(16),
         "ERNIE live-row header extent/device");
+    let (start, top) = (header.ptr as usize, header.ptr as usize + 16);
+    let out_start = out.ptr as usize;
+    let out_top = out_start.checked_add(out_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ERNIE live-row output extent"))?;
+    ensure!(top <= out_start || out_top <= start, "ERNIE live-row header overlaps the output");
     Ok(header.ptr.cast::<u32>().cast_const())
 }
 
@@ -229,7 +256,7 @@ impl ErnieTargetOpsLive<'_> {
             "ERNIE live SiTU geometry");
         let bytes = rows * width * 2;
         check(rows, out, bytes, &[(gate, bytes), (up, bytes)])?;
-        let live = live_header(header, out)?;
+        let live = live_header(header, out, bytes)?;
         // SAFETY: checked extents, caller retains operands and orders header upload.
         ensure!(unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, live, stream) } == 0,
             "ERNIE live SiTU launch");
@@ -241,7 +268,7 @@ impl ErnieTargetOpsLive<'_> {
         rows: usize, header: Buffer, stream: *mut c_void) -> Result<()> {
         ensure!(rows <= 4096, "ERNIE live latent rows");
         check(rows, out, rows * 2048 * 2, &[(sum, rows * 2048 * 4), (weight, 2048 * 2)])?;
-        let live = live_header(header, out)?;
+        let live = live_header(header, out, rows * 2048 * 2)?;
         ensure!(unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, live, stream) } == 0,
             "ERNIE live latent norm launch");
         Ok(())
@@ -252,7 +279,7 @@ impl ErnieTargetOpsLive<'_> {
         post: Buffer, comb: Buffer, out: Buffer, rows: usize, header: Buffer,
         stream: *mut c_void) -> Result<()> {
         check_moe_post(rows, routed, shared, residual, post, comb, out)?;
-        let live = live_header(header, out)?;
+        let live = live_header(header, out, rows * 4096 * 2 * 4)?;
         ensure!(unsafe { (self.moe_post)(routed.ptr, shared.ptr, residual.ptr, post.ptr,
             comb.ptr, out.ptr, rows as i32, live, stream) } == 0, "ERNIE live MoE post launch");
         Ok(())
