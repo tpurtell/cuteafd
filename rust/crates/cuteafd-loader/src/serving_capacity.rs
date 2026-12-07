@@ -1031,11 +1031,10 @@ pub fn mimo_cache_geometry(
         .count() as u64;
     let swa = layers as u64 - full;
     let swa_record = share.record_bytes(MimoAttention::Sliding, kv) as u64;
+    // A page holds 64 records, plus its block-mean headers when the records are BMS pages.
+    let full_page = kv.full.page_bytes(share.full_kv_heads, share.head_dim, share.v_head_dim, 64) as u64;
     let base = RankCacheGeometry {
-        persistent_unit_bytes: product(
-            "MiMo full KV pages",
-            &[64, full, share.record_bytes(MimoAttention::Full, kv) as u64],
-        )?,
+        persistent_unit_bytes: product("MiMo full KV pages", &[full, full_page])?,
         active_state_per_sequence_bytes: product("MiMo SWA rings", &[swa, MIMO_RING_ROWS, swa_record])?,
         retained_mark_bytes: product("MiMo SWA marks", &[swa, cfg.window as u64, swa_record])?,
         context_table_bytes_per_token: 0,
@@ -1089,6 +1088,11 @@ pub fn mimo_cache_geometry(
                 256,
             ],
         )?;
+    }
+    // BMS pages: every rank's mark also carries its open-page segment (RFC #402 C6), after the
+    // ring rows, before any drafter state.
+    if let Some(bms) = crate::families::mimo_v2::bms::MimoBmsRank::new(&share, kv, layers) {
+        for rank in &mut costs { rank.retained_mark_bytes = bms.mark_bytes(rank.retained_mark_bytes)?; }
     }
     Ok(FamilyCacheGeometry {
         logical_unit_rows: 64,
@@ -1480,6 +1484,33 @@ mod tests {
             assert_ne!(mixed.prefix_identity(&cfg, ranks, Some(1), None), old.prefix_identity(&cfg, ranks, Some(1), None));
             let invalid = MimoKvFormats { sliding: Integer(GqaRowIntKvLayout::I4), ..mixed };
             assert!(mimo_cache_geometry(&cfg, 70, ranks, invalid, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn mimo_bms_pages_add_headers_and_marks_carry_the_open_page_segment() {
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, MimoServingKvLayout::Bms};
+        let cfg = full_mimo(mimo_pro_config(), 10, 60);
+        let old = MimoKvFormats::default();
+        for ranks in [1, 2] {
+            let legacy = mimo_cache_geometry(&cfg, 70, ranks, old, 1).unwrap();
+            let heads = cfg.full_kv_heads / ranks;
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr] {
+                let kv = MimoKvFormats { full: Bms(layout), sliding: old.sliding };
+                let bms = mimo_cache_geometry(&cfg, 70, ranks, kv, 1).unwrap();
+                let page = BmsPageLayout::gqa_rows(layout, heads, 192, 128, 64);
+                let segment = 10 * 64 * 2 * layout.channels(heads, 192, 128) as u64;
+                for rank in 0..ranks {
+                    // Pool slope: the page stride (records + 4 headers) per BMS layer, per 64 rows.
+                    assert_eq!(bms.ranks[rank].persistent_unit_bytes, 10 * page.stride() as u64);
+                    assert_eq!(bms.ranks[rank].active_state_per_sequence_bytes, legacy.ranks[rank].active_state_per_sequence_bytes);
+                    // Ring rows are 16 B records: the segment follows them with no padding.
+                    assert_eq!(bms.ranks[rank].retained_mark_bytes, legacy.ranks[rank].retained_mark_bytes + segment);
+                }
+                assert_ne!(kv.prefix_identity(&cfg, ranks, Some(1), None), old.prefix_identity(&cfg, ranks, Some(1), None));
+                let swa = MimoKvFormats { sliding: Bms(layout), ..kv };
+                assert!(mimo_cache_geometry(&cfg, 70, ranks, swa, 1).is_err(), "sliding rings never hold BMS pages");
+            }
         }
     }
 

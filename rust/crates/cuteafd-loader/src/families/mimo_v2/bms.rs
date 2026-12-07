@@ -1,0 +1,117 @@
+//! MiMo's Design B BMS pages (RFC #402) on one rank: the page layout of its full-attention
+//! records, the open-page staging it charges and the segment its positional marks carry.
+//! Startup admission, the planner and the engine all size BMS storage here, so plan and
+//! runtime agree byte for byte. Sliding-window rings never hold BMS pages.
+use super::{MimoAttention, MimoKvFormats, MimoV2Config};
+use crate::serving_capacity::CacheGeometryError;
+use cuteafd_core::serving_capacity::MemoryReservation;
+use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+    KV_BMS_SEAL_ROWS};
+
+/// The BMS geometry of one rank's full-attention pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MimoBmsRank {
+    pub layout: GqaBmsKvLayout,
+    /// One page of this rank's KV heads.
+    pub page: BmsPageLayout,
+    /// BF16 channels one token stages per BMS layer on this rank.
+    pub channels: usize,
+    /// Full-attention (BMS) layers among the selected layers; every rank holds all of them.
+    pub layers: usize,
+}
+
+impl MimoBmsRank {
+    /// `share` is one rank's head-split config (the whole config on one rank); `None` unless the
+    /// full-attention records are BMS pages.
+    pub fn new(share: &MimoV2Config, kv: MimoKvFormats, layers: usize) -> Option<Self> {
+        let layout = kv.full.bms_layout()?;
+        let heads = share.full_kv_heads;
+        let (k_dim, v_dim) = (share.head_dim, share.v_head_dim);
+        Some(Self {
+            layout,
+            page: BmsPageLayout::gqa_rows(layout, heads, k_dim, v_dim, KV_BMS_SEAL_ROWS),
+            channels: layout.channels(heads, k_dim, v_dim),
+            layers: share.attention.iter().take(layers).filter(|&&a| a == MimoAttention::Full).count(),
+        })
+    }
+
+    /// Open-page staging of `slots` request slots (one per SWA ring) verifying at most
+    /// `decode_rows` rows a step.
+    pub fn staging(self, slots: usize, decode_rows: usize) -> Result<BmsStaging, CacheGeometryError> {
+        BmsStaging::new(slots, self.layers, self.channels, decode_rows).map_err(overflow)
+    }
+
+    /// The open-page segment of this rank's share of a positional mark.
+    pub const fn mark_segment(self) -> BmsMarkSegment { BmsMarkSegment { layers: self.layers, channels: self.channels } }
+
+    /// This rank's mark: `base` family bytes, then the 16 B aligned open-page segment.
+    pub fn mark_bytes(self, base: u64) -> Result<u64, CacheGeometryError> {
+        let base = usize::try_from(base).map_err(|_| CacheGeometryError::Overflow("MiMo BMS mark"))?;
+        let (_, bytes) = self.mark_segment().extend(base).ok_or(CacheGeometryError::Overflow("MiMo BMS mark"))?;
+        u64::try_from(bytes).map_err(|_| CacheGeometryError::Overflow("MiMo BMS mark"))
+    }
+
+    /// The rank's named BMS owners: open-page staging, the seal list and the launch rows of the
+    /// widest launch (`launch_rows`, at least the decode rows).
+    pub fn owners(self, slots: usize, decode_rows: usize, launch_rows: usize)
+        -> Result<Vec<MemoryReservation>, CacheGeometryError> {
+        let launch = BmsLaunchRows { rows: launch_rows, channels: self.channels };
+        [self.staging(slots, decode_rows)?.owner(), BmsSealList::new(slots, launch_rows).and_then(|list| list.owner()),
+            launch.owner()].into_iter()
+            .map(|owner| owner.map(|owner| MemoryReservation { name: owner.name, bytes: owner.bytes }).map_err(overflow))
+            .collect()
+    }
+}
+
+fn overflow(_: cuteafd_core::BmsError) -> CacheGeometryError { CacheGeometryError::Overflow("MiMo BMS staging") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::testing::{mimo_flash_config, mimo_pro_config};
+    use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
+
+    fn formats(full: MimoServingKvLayout) -> MimoKvFormats { MimoKvFormats { full, sliding: MimoKvLayout::I8.into() } }
+
+    #[test]
+    fn ranks_page_stage_and_charge_their_own_kv_heads() {
+        for config in [mimo_flash_config(), mimo_pro_config()] {
+            let cfg = MimoV2Config::from_hf(&config).unwrap();
+            assert!(MimoBmsRank::new(&cfg, MimoKvFormats::default(), cfg.layers).is_none(), "K1 and legacy records stay plain");
+            let full_layers = cfg.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr] {
+                for ranks in [1, 2] {
+                    let share = cfg.head_split(ranks).unwrap();
+                    let heads = share.full_kv_heads;
+                    let rank = MimoBmsRank::new(&share, formats(MimoServingKvLayout::Bms(layout)), cfg.layers).unwrap();
+                    assert_eq!(rank.page, BmsPageLayout::gqa_rows(layout, heads, 192, 128, 64));
+                    assert_eq!(rank.channels, if layout.key_means() { heads * 320 } else { heads * 128 });
+                    assert_eq!(rank.layers, full_layers);
+                    let owners = rank.owners(20, 64, 4096).unwrap();
+                    assert_eq!(owners.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+                        ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
+                    let channels = rank.channels as u64;
+                    assert_eq!(owners.iter().map(|o| o.bytes).collect::<Vec<_>>(),
+                        [20 * full_layers as u64 * 64 * channels * 2, (20 + 4096 / 64) * 16, 4096 * channels * 2]);
+                    // A mark grows by the whole fixed-width segment (aligned bases add no padding).
+                    assert_eq!(rank.mark_bytes(4096).unwrap(), 4096 + 64 * channels * 2 * full_layers as u64);
+                    assert_eq!(rank.mark_bytes(4100).unwrap(), 4112 + 64 * channels * 2 * full_layers as u64);
+                }
+            }
+        }
+        // RFC #402 section 2: MiMo 4 x (K192 / V128) `i4m` pages.
+        let cfg = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
+        if cfg.full_kv_heads == 4 {
+            let rank = MimoBmsRank::new(&cfg, formats(MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m)), cfg.layers).unwrap();
+            assert_eq!((rank.page.stride(), rank.page.bytes_per_token()), (47_744, 746));
+        }
+    }
+
+    #[test]
+    fn verify_rows_past_a_page_refuse_staging() {
+        let cfg = MimoV2Config::from_hf(&mimo_flash_config()).unwrap();
+        let rank = MimoBmsRank::new(&cfg, formats(MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m)), cfg.layers).unwrap();
+        assert!(rank.staging(4, 65).is_err());
+        assert!(rank.owners(4, 65, 4096).is_err());
+    }
+}
