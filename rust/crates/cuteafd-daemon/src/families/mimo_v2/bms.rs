@@ -114,8 +114,9 @@ pub(crate) struct MimoBms<'a> {
     pub launch_rows: usize,
     /// Model layer to BMS layer (full-attention layers in order).
     layers: Vec<Option<usize>>,
-    storage: Vec<RankStorage<'a>>,
+    /// Before the storage it seals, so it drops first (`RankSealer::new`'s contract).
     sealers: Vec<ProgramSealer<'a>>,
+    storage: Vec<RankStorage<'a>>,
 }
 
 impl<'a> MimoBms<'a> {
@@ -191,8 +192,15 @@ impl<'a> MimoBms<'a> {
                 Ok(vec![SealPlane { program: 0, staging: storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
                     cache: pool.ptr, pages, rows: storage.rows.buffer.ptr }])
             }).collect::<Result<Vec<_>>>()?;
-            sealers.push(ProgramSealer::new(vec![RankSealer::new(device, stream, vec![program], storage.list.buffer,
-                self.staging_slot_stride()?, layers)?]));
+            // SAFETY: the stream is the rank's engine stream on `device`; the seal list, staging and
+            // launch rows are this rank's `storage` (checked against admission in `allocate`) and
+            // the pools its full layers' pools, all on `device` and owned by the engine, whose
+            // `bms` (and these sealers within it) drops first; each plane spans every slot's
+            // staging, the widest launch's rows and its whole pool; the programs were bound on
+            // `device` after their geometry check.
+            let rank = unsafe { RankSealer::new(device, stream, vec![program], storage.list.buffer,
+                self.staging_slot_stride()?, layers)? };
+            sealers.push(ProgramSealer::new(vec![rank]));
         }
         self.sealers = sealers;
         Ok(())

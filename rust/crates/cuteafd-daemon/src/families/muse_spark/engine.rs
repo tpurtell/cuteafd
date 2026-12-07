@@ -42,6 +42,9 @@ pub(crate) struct RankResources<'a> {
     pub programs: RankPrograms<'a>,
     pub core: CorePrograms<'a>,
     pub layers: Vec<LayerWeights<'a>>,
+    /// This rank's BMS page seals over the exported seal programs (BMS full pages only),
+    /// before the storage they seal so they drop first (`RankSealer::new`'s contract).
+    pub bms_sealer: Option<ProgramSealer<'a>>,
     pub kv: RankKv<'a>,
     pub lane: Lane<'a>,
     /// Dedicated per-rank attention split-K scratch sized by `decode_rows`.
@@ -58,8 +61,6 @@ pub(crate) struct RankResources<'a> {
     /// softcapped logits trimmed to the vocabulary (`lane::head_planes_for_rows`).
     pub head: Option<(Allocation<'a>, Allocation<'a>)>,
     pub decode_rows: usize,
-    /// This rank's BMS page seal over the exported seal program (BMS full pages only).
-    pub bms_sealer: Option<ProgramSealer<'a>>,
     // Handle before its retained workspace: destruction must not outlive scratch.
     pub native_head: Option<DeviceOwner<'a, cuteafd_ffi::programs::VocabularyHead<'a>>>,
     _head_workspace: Option<Allocation<'a>>,
@@ -249,8 +250,13 @@ pub(crate) fn seal_planes(layers: &[super::device::LayerKv], page_stride: usize)
 fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealPrograms<'a>,
     kv: &RankKv<'a>) -> Result<ProgramSealer<'a>> {
     let bms = kv.bms.as_ref().context("Muse BMS seal without its open-page storage")?;
-    let rank = RankSealer::new(device, stream, vec![programs], bms.seal_list.buffer,
-        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_planes(&kv.layers, bms.plan.page.stride())?)?;
+    // SAFETY: the stream, seal list, staging, launch rows and pools are this rank's admitted
+    // allocations on `device` (`RankKv::allocate` checked each against admission), owned by the
+    // rank resources whose `bms_sealer` field drops before `kv`; each plane spans every slot's
+    // staging, the widest launch's rows and its pool's whole pages; the programs were bound on
+    // `device` after their geometry check.
+    let rank = unsafe { RankSealer::new(device, stream, vec![programs], bms.seal_list.buffer,
+        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_planes(&kv.layers, bms.plan.page.stride())?)? };
     Ok(ProgramSealer::new(vec![rank]))
 }
 

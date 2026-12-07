@@ -36,6 +36,9 @@ pub(crate) struct Rank<'a> {
 /// Mutable request/slot borrows are synchronous and never cross an await.
 pub(crate) struct Storage<'a> {
     pub(crate) probe_media: RefCell<BTreeMap<usize, cuteafd_engine::media::RequestMedia>>,
+    /// Every rank's BMS seal launches (BMS layouts only), before the banks they seal so they
+    /// drop first (`RankSealer::new`'s contract).
+    pub bms: Option<super::bms::Sealers<'a>>,
     pub ranks: Vec<Rank<'a>>,
     pub requests: RefCell<RequestState<'a>>,
     pub prefix: MiniMaxPrefix<'a>,
@@ -47,8 +50,6 @@ pub(crate) struct Storage<'a> {
     pub draft_prefix: Option<Rc<super::prefix::DraftPrefix<'a>>>,
     pub verify_logits: Option<crate::shared::memory::device::Allocation<'a>>,
     pub verify_taps: Option<crate::shared::memory::device::Allocation<'a>>,
-    /// Every rank's BMS seal launches (BMS layouts only).
-    pub bms: Option<super::bms::Sealers<'a>>,
     devices: Vec<i32>,
 }
 impl Drop for Storage<'_> {
