@@ -164,6 +164,7 @@ def _compact_attempt(attempt, value_key='aggregate_tok_s'):
         cpu_psi_avg10=health.get('cpu_psi_avg10'),
         effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
         graph_captures_delta=health.get('graph_captures_delta'),
+        decode_captures_delta=health.get('decode_captures_delta'),
         dirty=bool(health.get('dirty')),
         dirty_reasons=list(health.get('dirty_reasons') or []),
         prompt_sha256=attempt.get('prompt_sha256'),
@@ -284,6 +285,41 @@ def sweep_window_rows(sweep):
                 item['attempts'] = [_compact_attempt(a, 'tok_s') for a in attempts]
             rows.append(item)
     return rows
+
+
+def window_attempts(row, metric):
+    """A row's timed windows for one sweep metric in its headline (final) pass, as
+    (selected attempt index, value) per window; None without window records."""
+    items = [w for w in row.get('sweep_windows') or [] if w.get('metric') == metric]
+    if not items:
+        return None
+    last = max(w.get('pass', 1) for w in items)
+    item = [w for w in items if w.get('pass', 1) == last][-1]
+    return [(w.get('selected_attempt', 0), w.get('value')) for w in item.get('windows') or [item]]
+
+
+def matched_attempt_pair(baseline, candidate, metric):
+    """Pairs two arms' metric on matched retry attempts. A dirty-window retry resends
+    its window's prompts into a warm mapped-table (Engram) cache, so a window that one
+    arm retried and the other did not compares a warm attempt with a cold one. Returns
+    (baseline value, candidate value, windows): the rows' values when every window
+    selected the same attempt index in both arms (attempt 0 with 0, k with k), else the
+    medians of the windows that did; (None, None, windows) when none did. `windows`
+    lists each window's attempt indices and whether they matched; empty when neither
+    row has window records. Kit analyzers pairing windows themselves use the same rule."""
+    a, b = baseline.get(metric), candidate.get(metric)
+    wa, wb = window_attempts(baseline, metric), window_attempts(candidate, metric)
+    if wa is None and wb is None:
+        return a, b, []
+    wa, wb = wa or [(0, a)], wb or [(0, b)]
+    windows = [dict(window=i + 1, baseline_attempt=x[0], candidate_attempt=y[0], matched=x[0] == y[0])
+               for i, (x, y) in enumerate(zip(wa, wb))]
+    if len(wa) == len(wb) and all(w['matched'] for w in windows):
+        return a, b, windows
+    same = [(x[1], y[1]) for x, y in zip(wa, wb) if x[0] == y[0] and x[1] is not None and y[1] is not None]
+    if not same:
+        return None, None, windows
+    return statistics.median(x for x, _ in same), statistics.median(y for _, y in same), windows
 
 
 def sweep_retry_extra_requests(sweep):
@@ -3304,7 +3340,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
             for m in metrics:
                 decode = decode_metric(m)
                 deltas, percentages, unmatched, unverifiable, throttled_pairs = [], [], [], [], []
-                output_differs, contaminated_pairs = [], []
+                output_differs, contaminated_pairs, asymmetric, rematched = [], [], [], {}
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
@@ -3335,6 +3371,13 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         if ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated') \
                                 or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated'):
                             contaminated_pairs.append(repeat)
+                        # A warm retry never pairs with a cold first attempt.
+                        a, b, windows = matched_attempt_pair(pair[baseline], pair[candidate], m)
+                        if not all(w['matched'] for w in windows):
+                            rematched[repeat] = windows
+                        if a is None or b is None:
+                            asymmetric.append(repeat)
+                            continue
                         deltas.append(b - a)
                         if a:
                             percentages.append(100 * (b - a) / a)
@@ -3364,6 +3407,8 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                    **({'unverifiable_prompt_repeats': unverifiable} if unverifiable else {}),
                                    **({'output_differs_repeats': output_differs} if output_differs else {}),
                                    **({'contaminated_repeats': contaminated_pairs} if contaminated_pairs else {}),
+                                   **({'asymmetric_retry_repeats': asymmetric} if asymmetric else {}),
+                                   **({'retry_attempt_windows': {str(r): w for r, w in rematched.items()}} if rematched else {}),
                                    **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {}), **extra))
     return medians, paired
 
@@ -3485,6 +3530,15 @@ def write_summary(state, rows, arms):
             f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}" for p in unverifiable_decode)
             + '. Neither arm records a fixed prompt identity (builds that drew a random nonce per launch), '
             'so even two such rows need not have decoded the same text; their Ratio shows "unverifiable".\n\n')
+    asymmetric = [p for p in paired if p.get('retry_attempt_windows')]
+    if asymmetric:
+        text += ('Asymmetric dirty-window retries (one arm retried a window the other did not; a retry decodes '
+                 'into a warm cache): only windows with the same attempt index in both arms are paired, and a '
+                 'repeat with none is left out of Paired %: ' + ', '.join(
+                     f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(sorted(p['retry_attempt_windows']))}"
+                     + (f" (excluded r{'/r'.join(map(str, p['asymmetric_retry_repeats']))})" if p.get('asymmetric_retry_repeats') else '')
+                     for p in asymmetric) + ' (per-window attempt indices are in summary.json '
+                 '`paired_deltas[].retry_attempt_windows`).\n\n')
     output_diff = [p for p in paired if p.get('output_differs_repeats')]
     if output_diff:
         text += ('Output text differs across matched arms (decode speed and drafter acceptance are not like for like): '
@@ -4524,7 +4578,8 @@ def main():
                         'or "none" to disable); timed windows above this are marked dirty and retried')
     parser.add_argument('--window-captures-max', metavar='N|none',
                         help=f'per-window graph-capture delta threshold (integer >= 0, default {DEFAULT_WINDOW_CAPTURES_MAX}, '
-                        'or "none" to disable); timed windows above this are marked dirty and retried')
+                        'or "none" to disable; decode windows count decode/verify-cycle captures only); '
+                        'timed windows above this are marked dirty and retried')
     parser.add_argument('--dirty-window-retries', type=int, metavar='N',
                         help=f'bounded automatic re-measurements per dirty timed window (0..{MAX_DIRTY_WINDOW_RETRIES}, '
                         f'default {DEFAULT_DIRTY_WINDOW_RETRIES} for --levels/--prefill-lengths; 0 disables retries)')

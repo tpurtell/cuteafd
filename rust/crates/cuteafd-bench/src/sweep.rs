@@ -131,6 +131,10 @@ pub struct WindowHealth {
     /// Graph capture count delta over the timed window (`None` when unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_captures_delta: Option<u64>,
+    /// Decode window only: the captures judged against `captures_max`, those in
+    /// decode/verify cycles ([`decode_captures_delta`]); prefill captures are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_captures_delta: Option<u64>,
     /// True when any configured contamination threshold was exceeded.
     #[serde(default)]
     pub dirty: bool,
@@ -657,6 +661,33 @@ pub fn graph_captures_delta(graph: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// Captures outside prefill cycles over one timed window: every device's
+/// `by_cycle` captures except `prefill`. A decode window's prefill captures (an
+/// exact-row arm capturing each new prompt length) precede its first token and
+/// do not slow the decode it times. Without per-device cycle counters, the
+/// whole window delta ([`graph_captures_delta`]).
+pub fn decode_captures_delta(graph: Option<&Value>) -> Option<u64> {
+    let graph = graph?;
+    if graph.get("available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let devices = graph.get("devices").and_then(Value::as_array).filter(|devices| !devices.is_empty());
+    devices.and_then(|devices| devices.iter().try_fold(0u64, |sum, device| {
+        device.get("by_cycle")?.as_object()?.iter()
+            .filter(|(cycle, _)| cycle.as_str() != "prefill")
+            .try_fold(sum, |sum, (_, counters)| sum.checked_add(counters.get("captures").and_then(Value::as_u64).unwrap_or(0)))
+    })).or_else(|| graph_captures_delta(Some(graph)))
+}
+
+/// Which graph captures a timed window is judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureScope {
+    /// Every capture in the window (prefill windows, sustained refill).
+    All,
+    /// Decode/verify-cycle captures only ([`decode_captures_delta`]): closed decode waves.
+    Decode,
+}
+
 fn format_psi_threshold(threshold: f64) -> String {
     if (threshold * 10.0).fract().abs() < 1e-9 {
         format!("{threshold:.1}")
@@ -673,6 +704,7 @@ pub fn evaluate_window_health(
     fabric: Option<&Value>,
     graph: Option<&Value>,
     policy: &WindowPolicy,
+    scope: CaptureScope,
 ) -> WindowHealth {
     let (cpu_psi_total_delta_us, window_cpu_psi_pct) =
         compute_window_cpu_psi_pct(psi_before.total_us, psi_after.total_us, wall_s);
@@ -686,13 +718,15 @@ pub fn evaluate_window_health(
     let cpu_psi_avg10 = peak_local_avg10.or(fabric_avg10);
     let effective_cpu_psi_pct = window_cpu_psi_pct.or(fabric_window_pct).or(cpu_psi_avg10);
     let captures = graph_captures_delta(graph);
+    let decode_captures = (scope == CaptureScope::Decode).then(|| decode_captures_delta(graph)).flatten();
+    let judged = if scope == CaptureScope::Decode { decode_captures } else { captures };
     let mut dirty_reasons = Vec::new();
     if let (Some(psi), Some(max_psi)) = (effective_cpu_psi_pct, policy.cpu_psi_max_pct) {
         if psi > max_psi {
             dirty_reasons.push(format!("cpu_psi>{}%", format_psi_threshold(max_psi)));
         }
     }
-    if let (Some(delta), Some(max_captures)) = (captures, policy.captures_max) {
+    if let (Some(delta), Some(max_captures)) = (judged, policy.captures_max) {
         if delta > max_captures {
             dirty_reasons.push(format!("graph_captures>{max_captures}"));
         }
@@ -704,6 +738,7 @@ pub fn evaluate_window_health(
         cpu_psi_avg10,
         effective_cpu_psi_pct,
         graph_captures_delta: captures,
+        decode_captures_delta: decode_captures,
         dirty: !dirty_reasons.is_empty(),
         dirty_reasons,
     }
@@ -727,7 +762,7 @@ pub fn statistical_median(values: &[f64]) -> f64 {
 /// Deterministic contamination rank for selecting the least-contaminated attempt when all attempts are dirty.
 fn dirty_rank(health: &WindowHealth, policy: &WindowPolicy) -> (usize, u64, u64) {
     let reason_count = health.dirty_reasons.len();
-    let capture_excess = match (health.graph_captures_delta, policy.captures_max) {
+    let capture_excess = match (health.decode_captures_delta.or(health.graph_captures_delta), policy.captures_max) {
         (Some(delta), Some(max_c)) => delta.saturating_sub(max_c),
         _ => 0,
     };
@@ -948,7 +983,7 @@ fn sustained_point(client: &Client, c: usize, concurrency: &crate::sustained::Op
     let thermal = client.thermal_since(thermal_mark);
     let fabric = client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p));
     let graph = graph_interval(counters.graph.as_ref(), after.graph.as_ref());
-    let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+    let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::All);
     let contaminated = window_health.dirty;
     Ok(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
         per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
@@ -1092,15 +1127,15 @@ fn measure_with_policy(
             };
             let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
             let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
-            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::Decode);
             let dirty = window_health.dirty;
             if dirty && attempt < policy.dirty_retries {
                 eprintln!(
-                    "sweep pass {pass} {phase} C{c} w{}/{} attempt {} dirty ({}; psi={:?}, captures={:?}); retrying ({}/{})",
+                    "sweep pass {pass} {phase} C{c} w{}/{} attempt {} dirty ({}; psi={:?}, decode captures={:?}); retrying ({}/{})",
                     repeat_idx + 1, repeat_count, attempt,
                     window_health.dirty_reasons.join(", "),
                     window_health.effective_cpu_psi_pct,
-                    window_health.graph_captures_delta,
+                    window_health.decode_captures_delta,
                     attempt + 1, policy.dirty_retries,
                 );
             }
@@ -1259,7 +1294,7 @@ fn prefill_with_policy(
             let t = chat.timing;
             anyhow::ensure!(t.cached_tokens == 0, "{length}-token cold prefill reused {} cached tokens", t.cached_tokens);
             crate::prefill::validate(timed_text.tokens, t.prompt_tokens)?;
-            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy);
+            let window_health = evaluate_window_health(psi_before, psi_after, wall_s, fabric.as_ref(), graph.as_ref(), policy, CaptureScope::All);
             let dirty = window_health.dirty;
             if dirty && attempt < policy.dirty_retries {
                 eprintln!(
@@ -2064,7 +2099,7 @@ mod tests {
         let clean_graph = serde_json::json!({"available": true, "captures": 20, "zero_captures": false,
             "devices": [{"device": 0, "totals": {"captures": 20}}]});
         // Exactly 100_000 us / 2.0 s = 5.0% and captures == 20: strict `>` means clean.
-        let boundary = evaluate_window_health(before, after_boundary, 2.0, None, Some(&clean_graph), &policy);
+        let boundary = evaluate_window_health(before, after_boundary, 2.0, None, Some(&clean_graph), &policy, CaptureScope::All);
         assert_eq!(boundary.cpu_psi_total_delta_us, Some(100_000));
         assert!((boundary.window_cpu_psi_pct.unwrap() - 5.0).abs() < 1e-9);
         assert_eq!(boundary.cpu_psi_avg10, Some(2.50));
@@ -2075,7 +2110,7 @@ mod tests {
         let after_dirty = CpuPsiReading { total_us: Some(1_125_000), avg10: Some(3.0) };
         let dirty_graph = serde_json::json!({"available": true, "captures": 10,
             "devices": [{"device": 0, "totals": {"captures": 11}}, {"device": 1, "totals": {"captures": 10}}]});
-        let both = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &policy);
+        let both = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &policy, CaptureScope::All);
         assert!((both.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
         assert_eq!(both.graph_captures_delta, Some(21));
         assert!(both.dirty);
@@ -2083,7 +2118,7 @@ mod tests {
 
         // Disabled thresholds (`None`) never mark dirty, while raw metrics stay recorded.
         let disabled = WindowPolicy { cpu_psi_max_pct: None, captures_max: None, dirty_retries: 0, level_repeats: 1 };
-        let off = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &disabled);
+        let off = evaluate_window_health(before, after_dirty, 2.0, None, Some(&dirty_graph), &disabled, CaptureScope::All);
         assert!(!off.dirty && off.dirty_reasons.is_empty());
         assert!((off.window_cpu_psi_pct.unwrap() - 6.25).abs() < 1e-9);
         assert_eq!(off.graph_captures_delta, Some(21));
@@ -2092,7 +2127,7 @@ mod tests {
         // unavailable graph yields None rather than 0.
         let reset = CpuPsiReading { total_us: Some(500_000), avg10: Some(1.0) };
         let unavail_graph = serde_json::json!({"available": false, "reason": "no start sample"});
-        let unknown = evaluate_window_health(before, reset, 2.0, None, Some(&unavail_graph), &policy);
+        let unknown = evaluate_window_health(before, reset, 2.0, None, Some(&unavail_graph), &policy, CaptureScope::All);
         assert_eq!(unknown.cpu_psi_total_delta_us, None);
         assert_eq!(unknown.window_cpu_psi_pct, None);
         assert_eq!(unknown.effective_cpu_psi_pct, Some(1.25)); // falls back to avg10
@@ -2102,8 +2137,36 @@ mod tests {
         // Zero-tolerance captures threshold (`Some(0)`): 1 capture is dirty, 0 is clean.
         let strict_cap = WindowPolicy { captures_max: Some(0), ..WindowPolicy::default() };
         let one_cap = serde_json::json!({"available": true, "captures": 1, "devices": []});
-        let strict = evaluate_window_health(before, before, 1.0, None, Some(&one_cap), &strict_cap);
+        let strict = evaluate_window_health(before, before, 1.0, None, Some(&one_cap), &strict_cap, CaptureScope::All);
         assert!(strict.dirty && strict.dirty_reasons == vec!["graph_captures>0"]);
+    }
+
+    #[test]
+    fn decode_windows_judge_only_decode_and_verify_captures() {
+        // #383: an exact-row arm captures ~142 prefill graphs at each new prompt length;
+        // they precede the first token, so a decode window stays clean on them.
+        let idle = CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.1) };
+        let policy = WindowPolicy::default();
+        let graph = |prefill: u64, verify: u64| serde_json::json!({"available": true, "captures": prefill + verify,
+            "devices": [{"device": 0, "totals": {"captures": prefill + verify},
+                         "by_cycle": {"prefill": {"captures": prefill}, "verify": {"captures": verify, "hits": 9}}},
+                        {"device": 1, "totals": {"captures": 0}, "by_cycle": {"decode": {"hits": 4}}}]});
+        let prefill_only = graph(142, 0);
+        let decode = evaluate_window_health(idle, idle, 2.0, None, Some(&prefill_only), &policy, CaptureScope::Decode);
+        assert_eq!((decode.graph_captures_delta, decode.decode_captures_delta), (Some(142), Some(0)));
+        assert!(!decode.dirty, "{decode:?}");
+        // Prefill and sustained windows still judge every capture.
+        let all = evaluate_window_health(idle, idle, 2.0, None, Some(&prefill_only), &policy, CaptureScope::All);
+        assert_eq!(all.decode_captures_delta, None);
+        assert_eq!(all.dirty_reasons, vec!["graph_captures>20"]);
+        // Captures in verify cycles still dirty a decode window.
+        let verify = evaluate_window_health(idle, idle, 2.0, None, Some(&graph(142, 21)), &policy, CaptureScope::Decode);
+        assert_eq!(verify.decode_captures_delta, Some(21));
+        assert_eq!(verify.dirty_reasons, vec!["graph_captures>20"]);
+        // Without per-device cycle counters, the whole delta is judged.
+        let flat = serde_json::json!({"available": true, "captures": 30, "devices": [{"device": 0, "totals": {"captures": 30}}]});
+        assert_eq!(decode_captures_delta(Some(&flat)), Some(30));
+        assert_eq!(decode_captures_delta(Some(&serde_json::json!({"available": false}))), None);
     }
 
     #[test]

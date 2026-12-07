@@ -193,7 +193,11 @@ and arms for cleanup. Source worktrees are retained for inspection.
   structured `dirty_reasons` when its CPU PSI exceeds `--window-cpu-psi-max`
   (default `5.0`%, `none`/`off` disables) or its graph-capture delta exceeds
   `--window-captures-max` (default `20`, `0` requires zero captures, `none`/`off`
-  disables). Dirty windows automatically re-measure immediately (never sleeping
+  disables). A decode window counts only captures in decode/verify cycles
+  (`decode_captures_delta`, from each device's per-cycle counters; the whole delta
+  when a server has none): an exact-row arm capturing prefill graphs at each new
+  prompt length does so before the first token, which decode tok/s excludes.
+  Prefill and sustained windows count every capture. Dirty windows automatically re-measure immediately (never sleeping
   or waiting for quiet host windows) up to `--dirty-window-retries` additional
   times (default `2` for `--levels`/`--prefill-lengths`; `0` disables retries
   and leaves older smoke binaries usable when thresholds and repeats are default),
@@ -216,8 +220,16 @@ and arms for cleanup. Source worktrees are retained for inspection.
   deterministic timed windows per concurrency level per pass and aggregates by
   statistical median across clean windows (or all windows flagged `contaminated`
   if all `K` remained dirty), reporting clean/dirty counts, retries, and any
-  matched-arm output-text differences in `summary.md`. These are bench options,
-  not serving keys.
+  matched-arm output-text differences in `summary.md`. A retry resends its
+  window's prompts into the mapped-table (Engram) cache its first attempt
+  warmed, so Paired % pairs only matched attempt indices
+  (`matched_attempt_pair`): attempt 0 with attempt 0, k with k. Windows that one
+  arm retried and the other did not are left out (a level of K windows uses the
+  median of its matched ones), a repeat with no matched window is excluded as
+  `asymmetric_retry_repeats`, and `paired_deltas[].retry_attempt_windows` lists
+  each window's attempt index per arm. Arm medians and Ratio are unchanged.
+  Kit analyzers pairing windows themselves should use the same helper. These
+  are bench options, not serving keys.
 - `--prefill-idle-seconds N` waits after each ordinary prefill warm-up before
   the timed request (default 0). Each prefill point records `idle_seconds` in
   `sweep.json`; the wait is outside TTFT and the timed thermal window.

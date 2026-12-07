@@ -614,6 +614,59 @@ def test_summary_records_card_and_sweep_decode_prompt_identity(entry, tmp_path):
     assert row['decode_prompts'] == 'decode-fixed-v1'
 
 
+def _retry_row(arm, repeat, windows):
+    """A summary row whose sweep C1 point has one timed window per (selected attempt,
+    value) in `windows`, through the real sweep.json extraction."""
+    def attempts(selected, value):
+        return [{'attempt': k, 'aggregate_tok_s': value if k == selected else value * 0.9, 'prompt_sha256': 'h',
+                 'window_health': {'dirty': k < selected, 'dirty_reasons': ['cpu_psi>5.0%'] if k < selected else []}}
+                for k in range(selected + 1)]
+    values = [value for _, value in windows]
+    if len(windows) == 1:
+        selected, value = windows[0]
+        point = {'c': 1, 'phase': 'levels', 'aggregate_tok_s': value, 'prompt_sha256': 'h',
+                 'selected_attempt': selected, 'window_health': {'dirty': False}, 'attempts': attempts(selected, value)}
+    else:
+        point = {'c': 1, 'phase': 'levels', 'aggregate_tok_s': sorted(values)[len(values) // 2], 'prompt_sha256': 'h',
+                 'level_repeats': len(windows), 'window_health': {'dirty': False},
+                 'level_summary': {'total_windows': len(windows), 'clean_windows': len(windows)},
+                 'windows': [{'window': i + 1, 'aggregate_tok_s': value, 'selected_attempt': selected,
+                              'window_health': {'dirty': False}, 'attempts': attempts(selected, value)}
+                             for i, (selected, value) in enumerate(windows)]}
+    return dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, prompt_identity={'sweep C1': 'h'},
+                **{'sweep C1': point['aggregate_tok_s']}, sweep_windows=cards.sweep_window_rows({'points': [point]}))
+
+
+def test_summary_pairs_dirty_window_retries_on_matched_attempt_indices(tmp_path):
+    # #383: a retry decodes into the cache its first attempt warmed. Attempt k pairs only with attempt k.
+    rows = [_retry_row('base', 1, [(0, 100.0)]), _retry_row('cand', 1, [(0, 99.0)]),    # both clean first attempts
+            _retry_row('base', 2, [(1, 104.0)]), _retry_row('cand', 2, [(0, 99.0)]),    # warm retry vs cold first: excluded
+            _retry_row('base', 3, [(1, 103.0)]), _retry_row('cand', 3, [(1, 102.0)])]   # both retried once: k with k
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('sweep C1',))[1])
+    assert c1['pairs'] == 2 and c1['asymmetric_retry_repeats'] == [2]
+    assert c1['retry_attempt_windows'] == {'2': [dict(window=1, baseline_attempt=1, candidate_attempt=0, matched=False)]}
+    assert c1['median_delta'] == pytest.approx(-1.0)
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert ('Asymmetric dirty-window retries (one arm retried a window the other did not; a retry decodes into a warm '
+            'cache): only windows with the same attempt index in both arms are paired, and a repeat with none is left '
+            'out of Paired %: c sweep C1 cand/base r2 (excluded r2)') in text
+
+
+def test_matched_attempt_pair_keeps_only_symmetric_windows_of_a_level():
+    base = _retry_row('base', 1, [(0, 100.0), (1, 130.0), (0, 102.0)])
+    cand = _retry_row('cand', 1, [(0, 90.0), (0, 80.0), (0, 94.0)])
+    # Window 2 is a warm retry against a cold first attempt; windows 1 and 3 pair on attempt 0.
+    a, b, windows = cards.matched_attempt_pair(base, cand, 'sweep C1')
+    assert (a, b) == (101.0, 92.0)
+    assert [w['matched'] for w in windows] == [True, False, True]
+    # Every window on the same attempt index: the rows' own values.
+    assert cards.matched_attempt_pair(base, base, 'sweep C1')[:2] == (base['sweep C1'], base['sweep C1'])
+    # Rows without window records pair as before.
+    plain = dict(card='c', arm='x', repeat=1, status='pass', simulated=False, C1=5.0)
+    assert cards.matched_attempt_pair(plain, {**plain, 'C1': 6.0}, 'C1') == (5.0, 6.0, [])
+
+
 def test_summary_pairs_decode_metrics_only_on_matched_prompts(tmp_path):
     def row(arm, repeat, c1, identity):
         made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1, **{'8K': 1000.0 + repeat})
@@ -5969,7 +6022,9 @@ def test_matched_pair_preserves_equality_under_asymmetric_dirty_retry_and_reject
     assert row_a['status'] == 'pass' and row_b['status'] == 'pass'
     summary = json.loads((out_dir / 'summary.json').read_text())
     c4_pair = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C4')
-    assert c4_pair['pairs'] == 1 and 'output_differs_repeats' not in c4_pair
+    # The prompts still match, but a warm retry never pairs with the other arm's cold first attempt (#383).
+    assert c4_pair['pairs'] == 0 and c4_pair['asymmetric_retry_repeats'] == [1]
+    assert 'output_differs_repeats' not in c4_pair and 'unmatched_prompt_repeats' not in c4_pair
     assert summary['window_health_summary']['retries_used'] == 1
     assert summary['window_health_summary']['contaminated_bands'] == 0
     md = (out_dir / 'summary.md').read_text()
