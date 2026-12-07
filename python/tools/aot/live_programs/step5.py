@@ -26,7 +26,15 @@ import sys
 from functools import partial
 
 from live_programs import LiveExportContext
-from live_programs._shared import _bootstrap_pinned_sparkinfer, append_live_twins
+from live_programs._shared import append_live_twins
+
+
+def _bootstrap_pinned_sparkinfer() -> None:
+    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
+    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
+    if tools_lib not in sys.path:
+        sys.path.insert(0, tools_lib)
+    import _pinned_sparkinfer  # noqa: F401
 
 GEOMETRIES = {"step5": 64, "step52": 32}
 GROUPS = ("pointwise", "projections", "attention", "metadata", "native")
