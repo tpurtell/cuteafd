@@ -60,7 +60,7 @@ use cuteafd_core::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -2327,7 +2327,6 @@ pub(crate) mod tests {
     use crate::plan::checkpoint::CheckpointTensor;
     use crate::SafetensorsTensorMetadata;
     use cuteafd_core::{DType, PhysicalKvLayout as _};
-    use std::collections::BTreeSet;
     use serde_json::{json, Value};
 
     pub(super) fn shape() -> Shape {
