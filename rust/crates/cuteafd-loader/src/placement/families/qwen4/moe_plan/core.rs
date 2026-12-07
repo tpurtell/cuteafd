@@ -2,7 +2,8 @@
 //! sidecar (`core/core-receipt.json` bound to `PROGRAMS.json`). Physical module residency is
 //! measured separately.
 use anyhow::{ensure, Context, Result};
-use serde_json::Value;
+use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,14 +63,84 @@ pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_sparse_gqa_m64",
 ];
 
+const LIVE_CORE_SCHEMA: &str = "qwen4moe.union-core-receipt.v3";
+
+fn live_names(layout: GqaRowServingLayout, capacity: usize) -> BTreeSet<String> {
+    let suffix = layout.program_suffix();
+    ["hc_pre".to_owned(), "hc_post_pre".into(), "hc_post".into(), "ple_fp8".into(), "index_expand".into(),
+        format!("attn_post{suffix}"), format!("sparse_gqa{suffix}_m{capacity}"),
+        format!("gdn_m{capacity}"), format!("attn_projection_m{capacity}"),
+        format!("index_topk_m{capacity}"), format!("attn_o_m{capacity}")]
+        .into_iter().map(|op| format!("qwen4moe_{op}_live")).collect()
+}
+
+fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<String, &Value>) -> Result<()> {
+    let raw = row["record_json"].as_str().context("live core record digest preimage")?;
+    ensure!(row["record_sha256"] == format!("{:x}", Sha256::digest(raw.as_bytes()))
+        && serde_json::from_str::<Value>(raw)? == *record, "{name}: core record digest or manifest mismatch");
+    let object = record["object_sha256"].as_str().context("core object digest")?;
+    ensure!(object.len() == 64 && object.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && object.bytes().any(|c| c != b'0')
+        && record["entry"].as_str().is_some_and(|entry| entry.starts_with(&format!("_mlir_cuteafd_{name}__"))),
+        "{name}: invalid core object or entry identity");
+    let Some(base_name) = name.strip_suffix("_live") else { return Ok(()); };
+    let base = manifest.get(base_name).context("missing exact core twin")?;
+    let mut geometry = base["geometry"].as_object().context("exact core geometry")?.clone();
+    let mut params = base["params"].as_object().context("exact core params")?.clone();
+    let mut pointers = base["pointers"].as_array().context("exact core pointers")?.clone();
+    ensure!(geometry.insert("live_rows".into(), true.into()).is_none()
+        && params.insert("live_rows".into(), true.into()).is_none(), "{name}: relabeled live core base");
+    pointers.push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+    ensure!(record["geometry"] == Value::Object(geometry) && record["params"] == Value::Object(params)
+        && record["pointers"] == Value::Array(pointers) && record["scalars"] == base["scalars"]
+        && record["capacity_rows"] == base["capacity_rows"]
+        && record["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0)
+            <= base["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0),
+        "{name}: incompatible live core ABI, capacity, geometry or scratch");
+    Ok(())
+}
+
 pub struct CorePrograms {
     programs: BTreeMap<String, (u64, u64)>,
+    live: bool,
+    object_digests: BTreeMap<String, String>,
     receipt_sha256: String,
 }
 
 impl CorePrograms {
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        self.programs.keys().map(String::as_str)
+    /// Verified coordinator core objects loaded for one rank. Routed objects are independently bound.
+    pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
+        ensure!(!shape.live_core || shape.graphs && self.live,
+            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry v3 coordinator core");
+        let live = if shape.live_core {
+            let capacity = crate::families::qwen4::decode_capacity(shape.decode_rows);
+            let names = live_names(shape.kv_format, capacity);
+            for name in &names {
+                ensure!(self.programs.contains_key(name),
+                    "missing required coordinator program {name} for capacity {capacity}, KV {:?}", shape.kv_format);
+            }
+            names
+        } else { BTreeSet::new() };
+        Ok(self.programs.keys().map(String::as_str).filter(|name| {
+            if name.ends_with("_live") { return live.contains(*name); }
+            let op = name.trim_start_matches("qwen4moe_");
+            crate::families::qwen4::kv_record_operation(op).is_none_or(|layout| layout == shape.kv_format)
+        }).collect())
+    }
+
+    /// Match the names and object digests actually selected by the measured coordinator.
+    /// PROGRAMS.json is bound to both the core and routed receipts when the kit opens.
+    pub(super) fn has_measured_live_selection(&self, selected: &crate::placement::ProgramSet) -> bool {
+        const MEASURED_SELECTION: &str = "cbf41c0b9b9828c5cd6472ec5415281a0964bd4519a1f6249f7203a63acd48d4";
+        let mut digest = Sha256::new();
+        for name in &selected.names {
+            let Some(object) = self.object_digests.get(name) else { return false };
+            digest.update(name.as_bytes());
+            digest.update([0]);
+            digest.update(object.as_bytes());
+            digest.update(b"\n");
+        }
+        self.live && format!("{:x}", digest.finalize()) == MEASURED_SELECTION
     }
 
     pub fn receipt_sha256(&self) -> &str {
@@ -85,9 +156,11 @@ impl CorePrograms {
         kit: &Value,
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
+        let count = usize::try_from(core_meta.get("program_count").and_then(Value::as_u64).context("core program count")?)?;
+        let live = count == 74;
         ensure!(
             core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
-                && core_meta.get("program_count").and_then(Value::as_u64) == Some(EXPECTED_CORE_PROGRAMS as u64),
+                && (count == EXPECTED_CORE_PROGRAMS || live),
             "invalid coordinator core receipt metadata in kit.json"
         );
         let core_bytes =
@@ -99,14 +172,23 @@ impl CorePrograms {
         );
         let doc: Value = serde_json::from_slice(&core_bytes).context("parse core/core-receipt.json")?;
         ensure!(
-            doc["schema"] == CORE_RECEIPT_SCHEMA_V2
+            doc["schema"] == (if live { LIVE_CORE_SCHEMA } else { CORE_RECEIPT_SCHEMA_V2 })
                 && doc["role"] == "coordinator"
                 && doc["sm"] == 120
                 && doc["manifest_sha256"] == manifest_sha256
                 && doc["library_sha256"] == kit["library_sha256"]
-                && doc["expected_core_programs"] == EXPECTED_CORE_PROGRAMS,
+                && doc["expected_core_programs"] == count,
             "unqualified union core receipt metadata"
         );
+        if live {
+            let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+                "/../../../third_party/sparkinfer.lock.json")))?;
+            let revision = lock["revision"].as_str().filter(|s| !s.is_empty()).context("SparkInfer lock revision")?;
+            let tree = lock["source_tree_sha256"].as_str().filter(|s| !s.is_empty()).context("SparkInfer lock source tree")?;
+            ensure!(kit["sparkinfer_revision"].as_str() == Some(revision)
+                && kit["sparkinfer_source_tree_sha256"].as_str() == Some(tree),
+                "live coordinator kit differs from the compiled SparkInfer lock");
+        }
         if let Some(rev) = kit.get("sparkinfer_revision") {
             ensure!(
                 doc.get("sparkinfer_revision") == Some(rev)
@@ -126,15 +208,24 @@ impl CorePrograms {
             }
         }
         ensure!(
-            core_in_manifest.len() == EXPECTED_CORE_PROGRAMS,
-            "sibling PROGRAMS.json carries {} core qwen4moe templates, expected {EXPECTED_CORE_PROGRAMS}",
+            core_in_manifest.len() == count,
+            "sibling PROGRAMS.json carries {} core qwen4moe templates, expected {count}",
             core_in_manifest.len()
         );
 
-        let expected_names: BTreeSet<&str> = EXPECTED_CORE_NAMES.into_iter().collect();
+        let mut expected_names: BTreeSet<String> = EXPECTED_CORE_NAMES.into_iter().map(str::to_owned).collect();
+        if live {
+            for layout in GqaRowServingLayout::ALL.iter().copied() {
+                for rows in [64, 128] { expected_names.extend(live_names(layout, rows)); }
+            }
+        }
         let rows = doc["programs"].as_array().context("core receipt programs array")?;
-        ensure!(rows.len() == EXPECTED_CORE_PROGRAMS, "incomplete union core receipt");
+        ensure!(rows.len() == count, "incomplete union core receipt");
         let mut programs = BTreeMap::new();
+        if live {
+            ensure!(rows.iter().filter_map(|row| row["name"].as_str()).eq(expected_names.iter().map(String::as_str)),
+                "live core inventory names or ordering differ");
+        }
         for row in rows {
             let name = row["name"].as_str().context("core receipt program name")?;
             ensure!(expected_names.contains(name), "{name}: unexpected Qwen4 MoE core program");
@@ -142,8 +233,8 @@ impl CorePrograms {
             let manifest_entry = core_in_manifest
                 .get(name)
                 .with_context(|| format!("sibling PROGRAMS.json missing core program {name}"))?;
-            let cap = row["capacity_rows"].as_u64().context("core capacity_rows")?;
-            let scratch = row["scratch_bytes"].as_u64().context("core scratch_bytes")?;
+            if live { live_record(name, row, manifest_entry, &core_in_manifest)?; }
+            let cap = manifest_entry["capacity_rows"].as_u64().context("core capacity_rows")?;
             let scratch_map = manifest_entry["scratch_bytes_at_capacity"]
                 .as_object()
                 .context("manifest scratch_bytes_at_capacity")?;
@@ -155,19 +246,28 @@ impl CorePrograms {
                 scratch_map.get("scratch").map(|v| v.as_u64().context("scratch bytes")).transpose()?.unwrap_or(0);
             ensure!(
                 cap > 0
-                    && row["op"] == expected_op
+                    && (live || row["op"] == expected_op)
                     && manifest_entry["op"] == expected_op
-                    && manifest_entry["capacity_rows"] == cap
-                    && manifest_scratch == scratch
+                    && (live || row["capacity_rows"] == cap
+                    && row["scratch_bytes"] == manifest_scratch
                     && manifest_entry["pointers"] == row["pointers"]
                     && manifest_entry["scalars"] == row["scalars"]
-                    && manifest_entry["geometry"] == row["geometry"],
+                    && manifest_entry["geometry"] == row["geometry"]),
                 "{name}: core receipt differs from sibling PROGRAMS.json"
             );
-            ensure!(programs.insert(name.to_owned(), (cap, scratch)).is_none(), "{name}: duplicate core receipt entry");
+            ensure!(programs.insert(name.to_owned(), (cap, manifest_scratch)).is_none(), "{name}: duplicate core receipt entry");
         }
-        ensure!(programs.len() == EXPECTED_CORE_PROGRAMS, "incomplete union core inventory");
-        Ok(Self { programs, receipt_sha256: receipt_sha })
+        ensure!(programs.len() == count, "incomplete union core inventory");
+        let mut object_digests = BTreeMap::new();
+        if live {
+            for entry in manifest_programs.iter().filter(|entry| entry["family"] == "qwen4moe") {
+                let name = entry["name"].as_str().context("coordinator program name")?;
+                let object = entry["object_sha256"].as_str().context("coordinator object digest")?;
+                ensure!(object_digests.insert(name.to_owned(), object.to_owned()).is_none(),
+                    "{name}: duplicate coordinator object");
+            }
+        }
+        Ok(Self { programs, live, object_digests, receipt_sha256: receipt_sha })
     }
 
     /// The existing executor owns one general scratch and one independent index-top-k scratch per workspace.
@@ -236,5 +336,53 @@ impl CorePrograms {
         }
         let index = if full { read(&format!("index_topk_m{program_rows}"))? } else { 0 };
         Ok((general, index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a sealed SM120 live coordinator role"]
+    fn sealed_live_coordinator_requires_both_source_ids() -> Result<()> {
+        let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let root = super::super::ProgramKit::beside(&manifest).context("sealed coordinator kit")?.root;
+        let bytes = fs::read(manifest)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let manifest = serde_json::from_slice(&bytes)?;
+        let kit: Value = serde_json::from_slice(&fs::read(root.join("kit.json"))?)?;
+        for field in ["sparkinfer_revision", "sparkinfer_source_tree_sha256"] {
+            for value in [None, Some(Value::Null), Some(json!("")), Some(json!(42))] {
+                let mut broken = kit.clone();
+                if let Some(value) = value {
+                    broken[field] = value;
+                } else {
+                    broken.as_object_mut().unwrap().remove(field);
+                }
+                let err = CorePrograms::open_union(&root, &manifest, &digest, &broken)
+                    .err().context("accepted missing or malformed source identity")?;
+                assert!(err.to_string().contains("compiled SparkInfer lock"), "{field}: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a sealed SM120 live coordinator role"]
+    fn sealed_live_coordinator_rejects_missing_selected_program() -> Result<()> {
+        let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let (_, mut core) = super::super::ProgramKit::beside(&manifest).context("sealed coordinator kit")?.open(false)?;
+        let mut shape = super::super::tests::shape();
+        shape.live_core = true;
+        shape.decode_rows = 64;
+        let missing = "qwen4moe_sparse_gqa_kv_fp8_m64_live";
+        assert!(core.selected_names(&shape)?.contains(missing));
+        core.programs.remove(missing).context("selected live program in sealed role")?;
+        let err = core.selected_names(&shape).unwrap_err().to_string();
+        assert!(err.contains(missing) && err.contains("capacity 64"), "{err}");
+        shape.decode_rows = 128;
+        assert!(core.selected_names(&shape)?.contains("qwen4moe_sparse_gqa_kv_fp8_m128_live"));
+        Ok(())
     }
 }

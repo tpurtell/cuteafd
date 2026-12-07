@@ -18,16 +18,17 @@ impl Opened {
         let devices = [args.device, peer].map(|id| Device { library: &self.library, id });
         let _entry = devices[0].enter()?;
         for rank in 0..2 { devices[rank].run(|| self.library.cuda_enable_peer(devices[1-rank].id))?; }
-        let selected = |name: &str| super::programs::selected(self.cfg.architecture, name, args.kv_format);
+        let live = args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On;
+        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format, live);
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {
             programs.push(device.run(|| self.library.programs()?.with_manifest(&args.manifest)?
-                .with_attention_plan(plan, |name| selected(name)))?);
+                .with_attention_plan(plan, selected))?);
         }
         for program in &programs {
             program.capacities().require_context("qwen4", args.max_context)?;
-            super::programs::validate_all(&self.cfg, program, args.max_context, args.kv_format)?;
+            super::programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, selected)?;
             for name in required_fp8_programs(args, decode_rows) { program.spec(&name)?; }
         }
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library,
@@ -44,7 +45,7 @@ impl Opened {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
         let sms = [devices[0].run(|| self.library.sm_count())?, devices[1].run(|| self.library.sm_count())?];
         let manifests = qwen4::dual_program_manifests(&manifest,
-            [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan, args.kv_format)?;
+            [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan, args.kv_format, live)?;
         let catalog = self.experts.as_ref().context("Qwen TP2 needs the selected expert catalog")?;
         let rows = args.prefill_wave_rows().max(decode_rows);
         let sparks = args.peers.as_ref().map_or(0, |peers| peers.split(',').count());
@@ -180,6 +181,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(&self.library, self.cfg.clone(), model, ple, &owners,
             &engine_ranks, context, args.prefill_rows, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
+        engine.configure_buckets(args.decode_graph_buckets)?;
         engine.prefill_shape = args.prefill_shape()?;
         engine.attention_plan = plan;
         engine.spark_bf16 = self.spark_bf16();

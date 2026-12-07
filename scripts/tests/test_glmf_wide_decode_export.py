@@ -1452,6 +1452,72 @@ def test_expanded_channel_siblings_keep_explicit_contract_and_row128_fallback(ex
     assert 'layer.kda_channel && !self.precise_attention(layer)' in engine
 
 
+def test_qwen4_live_exports_match_exact_layer_abis(exporter, monkeypatch):
+    from live_programs import append_live_programs
+
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "QWEN38_FLASH_NEXT", GEOMETRY, raising=False)
+    ctx = types.SimpleNamespace(geometries=("qwen4",), decode_rows=64, prefill_rows=4096,
+                                args=types.SimpleNamespace(context_split_only=False), max_context=262144,
+                                geometry_context=lambda family, maximum: maximum)
+    base = {stem: thunk for stem, _, _, thunk in exporter.qwen4_programs(GEOMETRY, 64, 4096, 262144)}
+    work = []
+    append_live_programs(work, ("qwen4",), ctx)
+    assert len(work) == len({item[1] for item in work}) == 28
+    for family, stem, op, params, thunk in work:
+        assert family == "qwen4" and stem.endswith("_live")
+        assert op in {"hc_pre", "hc_post_pre", "hc_post", "ple", "attn_post", "gdn", "index_topk",
+                      "attn_projection", "attn_o", "index_expand", "sparse_gqa"}
+        module, fn, args, kw = thunk()
+        exact_module, exact_fn, exact_args, exact_kw = base[stem.removesuffix("_live")]()
+        assert (module, fn, args) == (exact_module, exact_fn, exact_args)
+        assert params["live_rows"] and kw.pop("live_rows") is True
+        if op == "sparse_gqa" and "kv_format" not in exact_kw:
+            assert kw.pop("kv_format") == "bf16"
+        assert kw == exact_kw
+        if op == "ple":
+            assert kw.get("fixed_decode", False) == stem.endswith("_decode_live")
+            assert kw["fp8"] == stem.startswith("ple_fp8")
+    ctx.args.context_split_only = True
+    untouched = []
+    append_live_programs(untouched, ("qwen4",), ctx)
+    assert untouched == []
+
+
+def test_qwen4moe_live_exports_use_native_core_templates(exporter, monkeypatch):
+    import json
+    from live_programs import append_live_programs
+
+    core = json.loads((ROOT / "rust/crates/cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json").read_text())
+    native = types.ModuleType("b12x.integration.cuteafd.qwen4moe_core")
+    native.program_inventory = lambda: {p["name"]: (p["capacity_rows"], None) for p in core}
+    native.compile_qwen4moe_core = lambda name, *, live_rows: (name, live_rows)
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    ctx = types.SimpleNamespace(geometries=("qwen4moe",), args=types.SimpleNamespace(context_split_only=False),
+                                props=types.SimpleNamespace(major=12, minor=0))
+    work = []
+    append_live_programs(work, ("qwen4moe",), ctx)
+    names = {stem for _, stem, _, _, _ in work}
+    expected = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
+    formats = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
+    expected.update(f"attn_post{tag}" for tag in formats)
+    for cap in (64, 128):
+        expected.update(f"{op}_m{cap}" for op in ("gdn", "attn_o", "attn_projection", "index_topk"))
+        expected.update(f"sparse_gqa{tag}_m{cap}" for tag in formats)
+    assert names == {f"{base}_live" for base in expected}
+    for ns, stem, op, params, thunk in work:
+        assert ns == "qwen4moe" and stem == op and params["live_rows"]
+        original = stem.removesuffix("_live")
+        assert thunk() == (f"qwen4moe_{original}", True)
+    ctx.props.minor = 1
+    with pytest.raises(ValueError, match="SM120"):
+        append_live_programs([], ("qwen4moe",), ctx)
+    ctx.geometries = ("qwen4moe_fp8",)
+    spark = []
+    append_live_programs(spark, ("qwen4moe",), ctx)
+    assert spark == []
+
+
 def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
     import live_programs
     import live_programs.glmf as glmf_live

@@ -10,10 +10,26 @@ pub use rope::{ImageSpan, RopeError, RopePositions};
 pub use config::{Qwen4Attention, Qwen4Config};
 pub use ngram::{NgramHasher, NgramHistory};
 
+/// The PLE KV projection uses the skinny arithmetic route through 24 live rows.
+pub const PLE_SKINNY_ROWS: usize = 24;
+
+/// The Qwen capture ladder includes the native PLE projection boundary.
+pub fn decode_graph_buckets(capacity: usize) -> &'static [usize] {
+    const ROWS: [usize; 10] = [1, 4, 8, 16, PLE_SKINNY_ROWS, 32, 48, 64, 96, 128];
+    &ROWS[..ROWS.partition_point(|&rows| rows <= capacity)]
+}
+
+pub fn decode_graph_bucket(rows: usize, capacity: usize) -> usize {
+    assert!(rows > 0 && rows <= capacity, "invalid Qwen decode extent {rows}/{capacity}");
+    let buckets = decode_graph_buckets(capacity);
+    buckets.get(buckets.partition_point(|&bucket| bucket < rows)).copied().unwrap_or(capacity)
+}
+
 /// Exact exported writer/reader names identify their physical record layout.
 /// No suffix aliasing: other Qwen programs, and unknown names, are not records.
 pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
-    kv_record_operation(name.strip_prefix("qwen4_")?)
+    let op = name.strip_prefix("qwen4_")?;
+    kv_record_operation(op.strip_suffix("_live").unwrap_or(op))
 }
 
 /// Record writer/reader ABI for a previously family-qualified operation.
@@ -40,8 +56,8 @@ pub fn flash_ple_program(fp8: bool, decode: bool) -> &'static str {
 
 /// Only the selected record ABI is loaded; all non-record Qwen names retain
 /// their existing startup/validation policy (including fail-closed new names).
-pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
-    name.starts_with("qwen4_") && kv_record_program(name).is_none_or(|candidate| candidate == layout)
+pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout, live: bool) -> bool {
+    name.starts_with("qwen4_") && (live || !name.ends_with("_live")) && kv_record_program(name).is_none_or(|candidate| candidate == layout)
 }
 
 /// Check paged-record ABI and the decode/prefill routes actually required by this launch.
@@ -70,10 +86,10 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
 
 /// Header inventory must match runtime load_matching. Leave the other family
 /// namespaces alone for callers that share the image's manifest.
-pub fn select_record_manifest(manifest: &mut serde_json::Value, layout: cuteafd_core::GqaRowServingLayout) {
+pub fn select_record_manifest(manifest: &mut serde_json::Value, layout: cuteafd_core::GqaRowServingLayout, live: bool) {
     if let Some(entries) = manifest["programs"].as_array_mut() {
-        entries.retain(|entry| entry["name"].as_str().and_then(kv_record_program)
-            .is_none_or(|candidate| candidate == layout));
+        entries.retain(|entry| entry["name"].as_str().is_none_or(|name|
+            !name.starts_with("qwen4_") || selected_program(name, layout, live)));
     }
 }
 
@@ -164,6 +180,10 @@ pub struct StepTableBytes {
     pub ids: usize, pub ple_ids: usize,
 }
 
+pub const fn index_metadata_minimum(decode: bool) -> usize {
+    if decode { std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>() } else { 0 }
+}
+
 impl StepTableBytes {
     pub fn new(rows: usize, decode: bool, pages: usize, pool_pages: usize, ple_rows: usize) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -172,7 +192,7 @@ impl StepTableBytes {
         Ok(Self { positions: mul(rows, 8)?, rope_positions: mul(rows, 12)?,
             block_rope_positions: mul(rows, 12)?, kv_slots: mul(rows, 8)?,
             slots: mul(rows, 4)?, seq_first: mul(rows, 4)?, pool_slots: mul(rows, 8)?,
-            cache_lengths: mul(rows, 4)?, page_table: mul(mul(table_rows, pages)?, 4)?,
+            cache_lengths: mul(rows, 4)?.max(index_metadata_minimum(decode)), page_table: mul(mul(table_rows, pages)?, 4)?,
             pool_table: mul(mul(table_rows, pool_pages)?, 4)?, ids: mul(rows, 4)?,
             ple_ids: mul(mul(rows, ple_rows)?, 8)? })
     }
@@ -347,5 +367,30 @@ mod native_record_tests {
         }
         validate_integer_target_records(None, Layout::Fp8, 128)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod live_record_tests {
+    use super::*;
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+
+    #[test]
+    fn live_record_selection_keeps_the_exact_kv_layout() {
+        for &layout in GqaRowServingLayout::ALL {
+            for op in [format!("attn_post{}", layout.program_suffix()),
+                format!("sparse_gqa{}_m64", layout.program_suffix()),
+                format!("sparse_gqa{}_m128", layout.program_suffix())] {
+                let exact = format!("qwen4_{op}");
+                let live = format!("{exact}_live");
+                assert_eq!(kv_record_program(&exact), Some(layout));
+                assert_eq!(kv_record_program(&live), Some(layout));
+                for &candidate in GqaRowServingLayout::ALL {
+                    assert_eq!(selected_program(&live, candidate, true), candidate == layout);
+                    assert!(!selected_program(&live, candidate, false));
+                    assert_eq!(selected_program(&exact, candidate, false), candidate == layout);
+                }
+            }
+        }
     }
 }

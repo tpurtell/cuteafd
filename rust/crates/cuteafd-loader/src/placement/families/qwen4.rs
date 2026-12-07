@@ -751,12 +751,12 @@ pub fn dual_ple_demands(cfg: &crate::families::qwen4::Qwen4Config, layers: usize
 /// Match each owner's loaded program recipe, including its attention reduction plan.
 pub fn dual_program_manifests(manifest: &serde_json::Value, sms: [u32; 2],
     plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
-    layout: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<[serde_json::Value; 2]> {
-    let selected = |name: &str| crate::families::qwen4::selected_program(name, layout);
+    layout: cuteafd_core::GqaRowServingLayout, live: bool) -> anyhow::Result<[serde_json::Value; 2]> {
+    let selected = |name: &str| crate::families::qwen4::selected_program(name, layout, live);
     let mut manifests = [manifest.clone(), manifest.clone()];
     for (owner, manifest) in manifests.iter_mut().enumerate() {
         cuteafd_core::coordinator_programs::select_card_plans(manifest, sms[owner])?;
-        crate::families::qwen4::select_record_manifest(manifest, layout);
+        crate::families::qwen4::select_record_manifest(manifest, layout, live);
         for entry in manifest["programs"].as_array_mut().into_iter().flatten() {
             if entry["name"].as_str().is_some_and(selected) {
                 if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(&entry["geometry"], plan)? {
@@ -1728,6 +1728,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a sealed FlashNext role with 66 exact and 28 live exports"]
+    fn sealed_flash_coordinator_prices_only_the_selected_modules() -> anyhow::Result<()> {
+        use crate::families::qwen4::{select_record_manifest, selected_program};
+        use crate::placement::ProgramSet;
+        use cuteafd_core::{coordinator_programs::AttentionReductionPlan, GqaRowServingLayout, PhysicalKvLayout};
+        let manifest = std::env::var("CUTEAFD_QWEN4_FLASH_TEST_MANIFEST")?;
+        let full: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        let role = ProgramSet::from_manifest(&full, &["qwen4"]);
+        assert_eq!(role.names.len(), 94);
+        assert_eq!(role.names.iter().filter(|n| n.ends_with("_live")).count(), 28);
+        let plan = AttentionReductionPlan::new(64, Some(3), None)?;
+        for &layout in GqaRowServingLayout::ALL {
+            for live in [false, true] {
+                let loaded: Vec<_> = role.names.iter().filter(|n| selected_program(n, layout, live)).collect();
+                let count = match (live, layout) {
+                    (false, _) => 50,
+                    (true, GqaRowServingLayout::Fp8 | GqaRowServingLayout::Bf16) => 75,
+                    (true, _) => 72,
+                };
+                assert_eq!(loaded.len(), count);
+                for format in ["fp8", "bf16"] {
+                    for phase in ["", "_decode"] {
+                        let base = format!("qwen4_ple_{format}{phase}");
+                        assert!(loaded.contains(&&base));
+                        assert_eq!(loaded.contains(&&format!("{base}_live")), live);
+                    }
+                }
+                let mut single = full.clone();
+                select_record_manifest(&mut single, layout, live);
+                let dual = dual_program_manifests(&full, [188, 188], plan, layout, live)?;
+                for owner in [&single, &dual[0], &dual[1]] {
+                    let charged = ProgramSet::from_manifest(owner, &["qwen4"]);
+                    assert_eq!(charged.names.iter().collect::<Vec<_>>(), loaded);
+                    assert_eq!(charged.module_bytes(), if live { 42 << 20 } else { 40 << 20 });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mixed_record_manifest_retains_exact_selected_names_on_both_owners() {
         use crate::families::qwen4::{kv_record_program, select_record_manifest, selected_program};
         use cuteafd_core::GqaRowServingLayout::*;
@@ -1760,11 +1801,11 @@ mod tests {
                 format!("qwen4_attn_post{suffix}"),format!("qwen4_sparse_gqa{suffix}_m64"),
                 format!("qwen4_sparse_gqa{suffix}_m128"),format!("qwen4_sparse_gqa{suffix}_m4096")];
             let mut single = full.clone();
-            select_record_manifest(&mut single, layout);
+            select_record_manifest(&mut single, layout, false);
             assert_eq!(names(&single), expected_names);
-            assert_eq!(names(&full).into_iter().filter(|name| selected_program(name, layout)).collect::<Vec<_>>(),
+            assert_eq!(names(&full).into_iter().filter(|name| selected_program(name, layout, false)).collect::<Vec<_>>(),
                 expected_names.iter().filter(|name| name.starts_with("qwen4_")).cloned().collect::<Vec<_>>());
-            let owners = dual_program_manifests(&full, [170,188], plan, layout).unwrap();
+            let owners = dual_program_manifests(&full, [170,188], plan, layout, false).unwrap();
             for (rank, owner) in owners.iter().enumerate() {
                 assert_eq!(names(owner), expected_names);
                 assert_eq!(crate::serving_capacity::qwen_graphs::qwen_step_scratch(owner, true, false, layout).0,
@@ -1772,7 +1813,7 @@ mod tests {
             }
         }
         assert!(kv_record_program("qwen4_sparse_gqa_kv_i4_m256").is_none());
-        assert!(selected_program("qwen4_new_program", Fp8)); // geometry validation fails closed
+        assert!(selected_program("qwen4_new_program", Fp8, false)); // geometry validation fails closed
     }
 
     #[test]
@@ -1784,7 +1825,7 @@ mod tests {
             ]}]});
         let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
         for sms in [[170, 188], [188, 170]] {
-            let owners = dual_program_manifests(&manifest, sms, plan, GqaRowServingLayout::Fp8).unwrap();
+            let owners = dual_program_manifests(&manifest, sms, plan, GqaRowServingLayout::Fp8, false).unwrap();
             for rank in 0..2 {
                 assert_eq!(crate::serving_capacity::qwen_graphs::qwen_step_scratch(
                     &owners[rank], true, false, GqaRowServingLayout::Fp8).0,
@@ -1796,7 +1837,7 @@ mod tests {
         malformed["programs"].as_array_mut().unwrap().push(serde_json::json!({
             "name": "qwen4_sparse_gqa_kv_i4_m64", "card_plans": null
         }));
-        assert!(dual_program_manifests(&malformed, [170, 188], plan, GqaRowServingLayout::Fp8)
+        assert!(dual_program_manifests(&malformed, [170, 188], plan, GqaRowServingLayout::Fp8, false)
             .unwrap_err().to_string().contains("qwen4_sparse_gqa_kv_i4_m64"));
         assert!(dual_peer_diagnostics(false).is_empty());
         let demands = dual_peer_diagnostics(true);

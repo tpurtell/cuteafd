@@ -95,6 +95,7 @@ pub(super) fn build_shape(
         mtp_on_sparks: false,
         vision: vision != MediaMode::Off,
         graphs: opts.decode_graphs,
+        live_core: opts.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On,
         prefill_rows,
         prefill_waves,
         decode_rows: DECODE_ROWS,

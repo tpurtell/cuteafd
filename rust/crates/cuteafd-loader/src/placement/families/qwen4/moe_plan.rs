@@ -60,7 +60,7 @@ use cuteafd_core::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -111,6 +111,9 @@ pub struct Shape {
     pub mtp_on_sparks: bool,
     pub vision: bool,
     pub graphs: bool,
+    /// Load and charge the sealed live coordinator programs for explicit bucketed decode.
+    #[serde(default)]
+    pub live_core: bool,
     pub prefill_rows: usize,
     /// In-flight prefill waves (`1` locally, `1..=4` with Spark experts; `3 x 2752` default).
     #[serde(default = "default_prefill_waves")]
@@ -143,6 +146,11 @@ pub struct Shape {
 }
 
 impl Shape {
+    pub fn graph_owner_source(&self, rank: usize) -> String {
+        let prefix = if self.live_core { "qwen4moe.graphs.live" } else { "qwen4moe.graphs" };
+        graph_reserve::source(&format!("{prefix}.rtx{rank}"))
+    }
+
     /// Total live slot rows across all in-flight prefill waves (`prefill_rows * prefill_waves`).
     pub fn prefill_span_rows(&self) -> usize {
         self.prefill_rows * self.prefill_waves.max(1)
@@ -267,6 +275,8 @@ impl ProgramKit {
             let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
             share_lib.is_file().then_some(share_lib)
         });
+        ensure!(kit["core"]["program_count"] != 74 || discovered_lib.is_some(),
+            "live Qwen4 MoE coordinator kit requires the sealed native library");
         let expert = ExpertPrograms::open_union(
             &self.root,
             &manifest_value,
@@ -641,6 +651,23 @@ impl Model {
         &self.model.geometry
     }
 
+    /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
+    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
+        if shape.rtx != 1 || shape.sparks != 0 || shape.mtp || shape.vision || !shape.graphs
+            || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
+            || !shape.separate_prefill_slot || shape.prefill_rows != 128 || shape.prefill_waves != 1
+            || shape.sequences != 8 || shape.context_pin != Some(8192) || shape.pool_pin != Some(32_768)
+            || self.headers.view.as_ref().is_some_and(|v| v.mode() != crate::plan::checkpoint::CoreView::Original)
+        {
+            return Ok(false);
+        }
+        let selected = self.selected_programs(shape, expert, core, 0)?;
+        if !core.has_measured_live_selection(&selected) { return Ok(false); }
+        let config = fs::read(self.headers.snapshot.join("config.json")).context("live census checkpoint config")?;
+        Ok(format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+            && serde_json::from_slice::<serde_json::Value>(&config)? == self.headers.config)
+    }
+
     pub fn max_context(&self) -> u64 {
         self.max_context
     }
@@ -655,9 +682,7 @@ impl Model {
         rank: usize) -> Result<crate::placement::ProgramSet> {
         ensure!(rank < shape.rtx, "Qwen4 MoE rank {rank} outside {} RTX ranks", shape.rtx);
         let layers = self.geometry().layers;
-        let mut names: BTreeSet<&str> = core.names().filter(|name| name.strip_prefix("qwen4moe_")
-            .is_some_and(|op| crate::families::qwen4::kv_record_operation(op)
-                .is_none_or(|layout| layout == shape.kv_format))).collect();
+        let mut names = core.selected_names(shape)?;
         // The widest legal prefix: every target layer shares one routed geometry per rank.
         let prefix = match (shape.sparks, shape.onboard) {
             (0, _) | (_, None) => layers,
@@ -874,6 +899,7 @@ impl<'a> QwenMoe<'a> {
         blas_head: BlasHead,
     ) -> Result<Self> {
         let s = shape;
+        core.selected_names(s)?;
         ensure!(
             (1..=2).contains(&s.rtx)
                 && s.sparks <= 8
@@ -938,7 +964,11 @@ impl<'a> QwenMoe<'a> {
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
-            graph_census: GraphReserveSource::Default,
+            graph_census: if s.live_core && model.measured_live_owner(s, expert, core)? {
+                GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
+            } else if s.live_core {
+                GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
+            } else { GraphReserveSource::Default },
             context, pool, counts, profiles })
     }
 
@@ -965,6 +995,8 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
         );
         ensure!(s.graphs, "Qwen4 MoE golden graph-census trial mode requires decode graphs enabled");
+        ensure!(!s.live_core || (s.rtx == 1 && s.sparks == 0),
+            "Qwen4 MoE live graph-census trial requires one local RTX coordinator and no Sparks");
         ensure!(
             (1..=2).contains(&s.rtx),
             "Qwen4 MoE golden graph-census trial mode requires 1 or 2 RTX coordinators (got {})",
@@ -1349,7 +1381,7 @@ impl<'a> QwenMoe<'a> {
                             location,
                             bytes: resolved.bytes,
                             lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-                            source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
+                            source: s.graph_owner_source(rank),
                             assumed: false,
                         }),
                     });
@@ -1935,7 +1967,7 @@ impl<'a> QwenMoe<'a> {
         let graph_reserves = (0..s.rtx).map(|rank| if s.graphs {
             let resolved = self.resolve_graph_reserve(key, rank, dual_cut)
                 .map_err(|error| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {error}"))?;
-            let expected_source = graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}"));
+            let expected_source = s.graph_owner_source(rank);
             let expected_loc = Location::coordinator(rank as u8);
             let expected_life = Lifetime { first: Phase::Warmup, last: Phase::Growth };
             let owners: Vec<_> = solved.facts.allowances.iter().filter(|owner|
@@ -2295,9 +2327,10 @@ pub(crate) mod tests {
     use crate::plan::checkpoint::CheckpointTensor;
     use crate::SafetensorsTensorMetadata;
     use cuteafd_core::{DType, PhysicalKvLayout as _};
+    use std::collections::BTreeSet;
     use serde_json::{json, Value};
 
-    fn shape() -> Shape {
+    pub(super) fn shape() -> Shape {
         Shape {
             rtx: 1,
             sparks: 5,
@@ -2306,6 +2339,7 @@ pub(crate) mod tests {
             mtp_on_sparks: false,
             vision: true,
             graphs: true,
+            live_core: false,
             prefill_rows: 64,
             prefill_waves: 1,
             decode_rows: DECODE_ROWS,
@@ -2992,7 +3026,7 @@ pub(crate) mod tests {
             for pool_pin in [Some(32_768), None] {
                 let s = Shape {
                     rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                    vision: false, graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
+                    vision: false, graphs: false, live_core: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
                     separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
                     retained_marks: 1, pool_pin, resident_weight_limit: None,
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
@@ -3078,11 +3112,105 @@ pub(crate) mod tests {
     fn text(rtx: usize, sparks: usize, onboard: Option<usize>, mtp: bool, prefill_rows: usize, prefill_waves: usize,
         kv_format: GqaRowServingLayout) -> Shape {
         Shape {
-            rtx, sparks, onboard, mtp, mtp_on_sparks: false, vision: false, graphs: false, prefill_rows, prefill_waves,
+            rtx, sparks, onboard, mtp, mtp_on_sparks: false, vision: false, graphs: false, live_core: false, prefill_rows, prefill_waves,
             decode_rows: DECODE_ROWS, separate_prefill_slot: true, context_pin: Some(32_768), sequences: 4,
             retained_marks: 4, pool_pin: None, resident_weight_limit: None, host_cache_bytes: Some(0),
             mount_mode: MountMode::PushGroup, media_cache_bytes: None, kv_format,
         }
+    }
+
+
+    #[test]
+    fn exact_coordinator_receipt_refuses_live_selection() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        s.graphs = true;
+        let exact = model.selected_programs(&s, &expert, &core, 0)?;
+        assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
+        s.live_core = true;
+        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("74-entry"));
+        Ok(())
+    }
+
+    /// Run against the packaged role and published checkpoint after the CPU-only native build.
+    #[test]
+    #[ignore = "requires a sealed SM120 live coordinator role and Qwen4-35B-A3B-FP8 checkpoint"]
+    fn sealed_live_coordinator_rank_code_and_admission() -> Result<()> {
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?);
+        let (expert, core) = ProgramKit::beside(&manifest).context("sealed coordinator kit")?.open(false)?;
+        let model = Model::open(&snapshot)?;
+        for rtx in [1, 2] {
+            for &layout in GqaRowServingLayout::ALL {
+                let mut s = text(rtx, 0, Some(40), false, 128, 1, layout);
+                s.context_pin = Some(8192);
+                s.pool_pin = Some(32_768);
+                s.sequences = 8;
+                let mut code = Vec::new();
+                for rank in 0..rtx {
+                    s.live_core = false;
+                    s.graphs = true;
+                    let exact = model.selected_programs(&s, &expert, &core, rank)?;
+                    s.live_core = true;
+                    let live = model.selected_programs(&s, &expert, &core, rank)?;
+                    assert_eq!(live.names.iter().filter(|n| !n.ends_with("_live")).collect::<Vec<_>>(),
+                        exact.names.iter().collect::<Vec<_>>());
+                    assert_eq!(live.names.iter().filter(|n| n.ends_with("_live")).count(), 11);
+                    assert!(live.names.contains(&format!("qwen4moe_sparse_gqa{}_m64_live", layout.program_suffix())));
+                    assert!(live.names.iter().all(|n| !n.ends_with("_m128_live")));
+                    eprintln!("rtx={rtx} rank={rank} layout={layout:?} exact={} live={} exact_code={} live_code={}",
+                        exact.names.len(), live.names.len(), exact.module_bytes(), live.module_bytes());
+                    if rtx == 1 && layout == GqaRowServingLayout::Fp8 {
+                        eprintln!("qwen4moe_live_census_programs={}", serde_json::to_string(&live.names)?);
+                    }
+                    code.push(live.module_bytes());
+                }
+                let budgets = sampled_budgets(&s);
+                let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
+                let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
+                if rtx == 1 && layout == GqaRowServingLayout::Fp8 {
+                    let admitted = recipe.admit()?;
+                    for plan in [&admitted, &forecast.forecast()?] {
+                        let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
+                        assert_eq!(owners.len(), 1);
+                        assert_eq!((&owners[0].source, owners[0].bytes), (&s.graph_owner_source(0), 122 << 20));
+                        assert_eq!(owners[0].lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth });
+                    }
+                    let reserves = recipe.execution(&admitted)?.graph_reserves;
+                    assert_eq!(reserves.len(), 1);
+                    assert_eq!((reserves[0].base_bytes, reserves[0].growth_headroom), (114 << 20, Some(8 << 20)));
+                    for other in [
+                        Shape { sparks: 1, ..s.clone() }, Shape { mtp: true, ..s.clone() },
+                        Shape { vision: true, ..s.clone() }, Shape { sequences: 9, ..s.clone() },
+                        Shape { context_pin: Some(16384), ..s.clone() }, Shape { pool_pin: None, ..s.clone() },
+                        Shape { prefill_rows: 256, ..s.clone() }, Shape { decode_rows: 128, ..s.clone() },
+                    ] {
+                        assert!(!model.measured_live_owner(&other, &expert, &core)?);
+                    }
+                    let cap = 1 << 30;
+                    let trial = recipe.with_golden_graph_census_trial_cap(cap)?;
+                    let solved = trial.admit()?;
+                    let owners: Vec<_> = solved.facts.allowances.iter()
+                        .filter(|a| graph_reserve::is_source(&a.source)).collect();
+                    assert_eq!(owners.len(), 1);
+                    assert_eq!((&owners[0].source, owners[0].bytes), (&s.graph_owner_source(0), cap));
+                    assert_eq!(owners[0].source, graph_reserve::source("qwen4moe.graphs.live.rtx0"));
+                    let exec = trial.execution(&solved)?;
+                    assert_eq!((exec.graph_reserves[0].source, exec.graph_reserves[0].bytes),
+                        ("golden graph-census trial cap", cap));
+                } else {
+                    assert!(format!("{:#}", recipe.admit().unwrap_err()).contains("uncalibrated"));
+                    assert!(format!("{:#}", forecast.forecast().unwrap_err()).contains("uncalibrated"));
+                    if rtx == 2 {
+                        assert!(recipe.with_golden_graph_census_trial_cap(1 << 30).err().unwrap()
+                            .to_string().contains("one local RTX coordinator"));
+                    }
+                }
+                s.graphs = false;
+                assert!(core.selected_names(&s).unwrap_err().to_string().contains("requires decode graphs"));
+            }
+        }
+        Ok(())
     }
 
     /// Each coordinator rank's own pending selected code in these fixtures.

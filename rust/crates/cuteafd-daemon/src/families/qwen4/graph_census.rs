@@ -13,7 +13,7 @@
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowServingLayout;
-use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Attention, Qwen4Config};
+use cuteafd_loader::families::qwen4::{config::{Qwen4Architecture, Qwen4Attention}, decode_graph_bucket, Qwen4Config};
 use cuteafd_loader::placement::families::qwen4::moe_plan::{MountMode, DECODE_ROWS};
 use cuteafd_loader::placement::Onboard;
 use cuteafd_loader::plan::checkpoint::CoreView;
@@ -41,12 +41,29 @@ pub(crate) const MIN_CENSUS_TOKENS: usize = 2140;
 pub(crate) const MIN_CENSUS_MAX_ROWS: usize = 4;
 pub(crate) const MAX_CENSUS_ROWS: usize = 16;
 
+/// A provisional share of the admitted diagnostic cap, before the live class has a physical sample.
+pub(super) struct LiveTrialTicket {
+    pub(super) cap_bytes: u64,
+    pub(super) bytes: std::num::NonZeroU64,
+}
+
+impl LiveTrialTicket {
+    fn new(cap_bytes: u64, planned_captures: u64, isolated: bool) -> Result<Self> {
+        ensure!(isolated && cap_bytes <= QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
+            "live trial tickets require isolated captures and a cap at or below 4 GiB");
+        let bytes = cap_bytes.checked_div(planned_captures).and_then(std::num::NonZeroU64::new)
+            .context("live trial cap must provide a positive ticket for every planned capture")?;
+        Ok(Self { cap_bytes, bytes })
+    }
+}
+
 /// Validated golden-only `qwen4_moe` graph-census trial request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoeGraphCensusRequest {
     pub rtx: usize,
     pub sparks: usize,
     pub trial_cap_bytes: u64,
+    pub live_core: bool,
     pub jsonl_path: PathBuf,
     pub jsonl_paths: Vec<PathBuf>,
     pub max_rows: usize,
@@ -299,9 +316,12 @@ pub(crate) fn validate_moe_graph_census_args(
         );
     }
 
+    ensure!(!startup.shape.live_core || (startup.shape.rtx == 1 && startup.shape.sparks == 0 && args.graph_census_isolate_captures),
+        "Qwen4 MoE live graph census requires isolated capture measurements");
     Ok(MoeGraphCensusRequest {
         rtx: startup.shape.rtx,
         sparks: startup.shape.sparks,
+        live_core: startup.shape.live_core,
         trial_cap_bytes,
         jsonl_path,
         jsonl_paths,
@@ -370,19 +390,6 @@ pub(crate) struct GraphCensusPlan {
     pub cases: Vec<GraphCensusCase>,
 }
 
-/// Key tuple mirroring `engine::GraphKey` for exact per-case capture/hit accounting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PlannedSegmentKey {
-    segment: usize,
-    rows: usize,
-    spec: bool,
-    head: bool,
-    long: bool,
-    page_width: usize,
-    page_stride: usize,
-    pool_stride: usize,
-}
-
 /// Build the deterministic ordered graph-census schedule for `qwen4_moe`.
 /// Covers `rows 1..=4` short (`< 2051`) and long (`> 2051`), QSA table stride
 /// geometry variants fitting the admitted `(pool, max_context)` without inflating
@@ -410,7 +417,7 @@ pub(crate) fn build_plan(
         owners.len(),
         cfg.layers
     );
-    let total_segments_per_rank = qwen_graph_segments(owners)
+    let mut total_segments_per_rank = qwen_graph_segments(owners)
         .context("Qwen4 MoE graph census requires valid contiguous whole-layer owners")?;
     let ranks = total_segments_per_rank.len();
     ensure!(
@@ -444,13 +451,14 @@ pub(crate) fn build_plan(
             && LONG_PREFILL_TOKENS + 1 > dense_context,
         "Qwen4 MoE census prefill bounds disagree with dense_context={dense_context}"
     );
+    let segments = cfg.layers + usize::from(!request.live_core);
+    if request.live_core {
+        ensure!(ranks == 1 && request.sparks == 0, "live census requires a single all-local rank");
+        total_segments_per_rank[0] -= 1; // The live head executes eagerly.
+    }
     let total_segments: u64 = total_segments_per_rank.iter().sum();
-    ensure!(
-        total_segments == (cfg.layers + 1) as u64,
-        "Qwen4 MoE graph census segment total ({total_segments}) differs from layers + 1 ({})",
-        cfg.layers + 1
-    );
-    let mut seen: Vec<BTreeSet<PlannedSegmentKey>> = vec![BTreeSet::new(); ranks];
+    ensure!(total_segments == segments as u64, "Qwen4 MoE census segment count mismatch");
+    let mut seen = vec![BTreeSet::new(); ranks];
     let mut cases = Vec::new();
 
     let mut push_case = |group: GraphCensusPhaseGroup,
@@ -485,26 +493,17 @@ pub(crate) fn build_plan(
             .min(pool_pages);
 
         let mut new_captures_per_rank = vec![0u64; ranks];
-        for segment in 0..=cfg.layers {
-            let owner = if segment < cfg.layers { owners[segment] } else { 0 };
-            let attn = cfg.attention.get(segment).copied();
-            let full = attn == Some(Qwen4Attention::Full);
-            let key = PlannedSegmentKey {
-                segment,
-                rows,
-                spec: attn.is_some() && spec,
-                head: attn.is_none(),
-                long: full && expected_long,
-                page_width: if full { page_stride } else { 0 },
-                page_stride: if full { page_stride } else { 0 },
-                pool_stride: if full && expected_long { pool_stride } else { 0 },
-            };
+        let bucket = request.live_core.then(|| decode_graph_bucket(rows, DECODE_ROWS));
+        for segment in 0..segments {
+            let owner = owners.get(segment).copied().unwrap_or(0);
+            let key = super::engine::GraphKey::for_segment(segment, cfg.attention.get(segment).copied(),
+                rows, bucket, spec, expected_long, [page_stride, page_stride, pool_stride]);
             if seen[owner].insert(key) {
                 new_captures_per_rank[owner] += 1;
             }
         }
         let new_captures: u64 = new_captures_per_rank.iter().sum();
-        if new_captures == 0 {
+        if new_captures == 0 && !request.live_core {
             return Ok(false);
         }
         let capture_pass_hits_per_rank: Vec<u64> = total_segments_per_rank
@@ -515,7 +514,8 @@ pub(crate) fn build_plan(
         let ctx_tag = if expected_long { "long" } else { "short" };
         let kind_tag = if spec { "verify" } else { "decode" };
         let effective_pool_stride = if expected_long { pool_stride } else { 0 };
-        let label = format!("{ctx_tag}_{kind_tag}_r{rows}_ps{page_stride}_pl{effective_pool_stride}");
+        let bucket_tag = bucket.map(|n| format!("_b{n}")).unwrap_or_default();
+        let label = format!("{ctx_tag}_{kind_tag}_r{rows}{bucket_tag}_ps{page_stride}_pl{effective_pool_stride}");
         cases.push(GraphCensusCase {
             group,
             label,
@@ -655,6 +655,20 @@ pub(crate) fn build_plan(
     })
 }
 
+/// Identities verified during the pre-weight sample and selected-module admission.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct CensusOwner {
+    pub live_core: bool,
+    pub source_commit: &'static str,
+    pub coordinator: cuteafd_loader::placement::families::qwen4::moe_plan::RoleIdentity,
+    pub core_receipt_sha256: String,
+    pub checkpoint_config_sha256: String,
+    pub selected_programs: Vec<String>,
+    pub pending_code_bytes: u64,
+    pub graph_owner_source: String,
+    pub bucket_ladder: &'static [usize],
+}
+
 /// Summary emitted per rank on completion of a golden-only `qwen4_moe` graph census.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct GraphCensusSummary {
@@ -669,6 +683,8 @@ pub(crate) struct GraphCensusSummary {
     pub owned_full_layers: usize,
     pub owned_segments: u64,
     pub layer_owners: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_owner: Option<CensusOwner>,
     pub trial_cap_bytes: u64,
     pub admitted_reserve_bytes: u64,
     pub pool_tokens: usize,
@@ -1006,6 +1022,8 @@ pub(crate) fn run(
                 || (request.sparks > 0 && remote_expert_layers > 0 && (1..=4).contains(&prefill_waves)))
             && request.jsonl_paths.len() == ranks
             && owners.len() == engine.cfg.layers
+            && engine.bucketed == request.live_core
+            && (!request.live_core || (ranks == 1 && !has_sparks && engine.census_owners.first().is_some_and(|owner| owner.live_core)))
             && engine.weights.layers.len() == engine.cfg.layers
             && engine.weights.mtp.is_none()
             && engine.kv_format == GqaRowServingLayout::Fp8,
@@ -1024,7 +1042,10 @@ pub(crate) fn run(
     )?;
 
     engine.prepare_serving_workspaces()?;
-    let reserves = engine.configure_graph_cache()?;
+    let trial = request.live_core.then(|| LiveTrialTicket::new(
+        request.trial_cap_bytes, plan.total_expected_captures, request.isolate_captures,
+    )).transpose()?;
+    let reserves = engine.configure_graph_cache_with_trial(trial)?;
     let expected_reserves = vec![request.trial_cap_bytes; ranks];
     ensure!(
         reserves == expected_reserves,
@@ -1049,7 +1070,7 @@ pub(crate) fn run(
                 ObserverConfig {
                     session_id: session_id.clone(),
                     family: "qwen4_moe".into(),
-                    site: "qwen4_moe.segment".into(),
+                    site: super::graph_spanning::segment(engine.cfg.architecture, engine.bucketed).name.into(),
                     rank,
                     device: device_id,
                     device_uuid,
@@ -1261,6 +1282,7 @@ pub(crate) fn run(
                 .count();
             summaries.push(GraphCensusSummary {
                 status: "ok",
+                program_owner: engine.census_owners.get(rank).cloned(),
                 shape,
                 rank,
                 owners_count: ranks,
@@ -1450,6 +1472,13 @@ mod tests {
         assert_eq!(req.max_rows, 4);
         assert!(req.verify_rows.is_empty());
         assert!(req.isolate_captures);
+
+        assert!(!req.live_core);
+        let mut live = valid.clone();
+        live.engine.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::On;
+        assert!(validate_moe_graph_census_args(&live, &cfg)?.live_core);
+        live.graph_census_isolate_captures = false;
+        assert!(validate_moe_graph_census_args(&live, &cfg).is_err());
 
         // Valid strict 2-RTX Dual0Spark whole-layer local (`--attention-placement layers` and `auto`).
         let dual_jsonl = dir.path().join("dual.jsonl");
@@ -1662,6 +1691,53 @@ mod tests {
     }
 
     #[test]
+    fn live_trial_tickets_use_budget_until_the_live_class_has_a_sample() -> Result<()> {
+        use crate::shared::decode_graph::{device, GraphBank};
+        use super::super::graph_spanning;
+
+        let cap = QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
+        let request = MoeGraphCensusRequest { rtx: 1, sparks: 0, jsonl_paths: vec![PathBuf::new()], trial_cap_bytes: cap, live_core: true,
+            max_rows: 4, verify_rows: vec![], isolate_captures: true, jsonl_path: PathBuf::new() };
+        let plan = build_plan(&moe_cfg(), &vec![0; moe_cfg().layers], 512, 128, 8192, 8, 2881, &request)?;
+        let keys = plan.total_expected_captures;
+        assert_eq!(keys, 140);
+        let trial = LiveTrialTicket::new(cap, keys, true)?;
+        for (bytes, count, isolated) in [(0, keys, true), (keys - 1, keys, true), (cap + 1, keys, true),
+            (cap, 0, true), (cap, keys, false)] {
+            assert!(LiveTrialTicket::new(bytes, count, isolated).is_err());
+        }
+
+        // Exercise the actual miss and settlement path. These injected unit-test samples
+        // exercise accounting only and carry no physical calibration.
+        let dev = -313_693;
+        let site = |live, bootstrap| {
+            let mut site = graph_spanning::segment(Qwen4Architecture::Moe, live);
+            site.bootstrap = bootstrap;
+            site
+        };
+        let mut exact: GraphBank<u32, u32> = GraphBank::with_family("qwen4_moe");
+        let mut live: GraphBank<u32, u32> = GraphBank::with_family("qwen4_moe");
+        exact.attach_device_for_test(dev, cap, site(false, 1024))?;
+        live.attach_device_for_test(dev, cap, site(true, trial.bytes.get()))?;
+        let pending = || device::snapshots().into_iter().find(|s| s.device == dev).unwrap().pending_capture;
+        let before = exact.cache_ticket(&0, false, None).context("exact control ticket")?;
+        exact.cache_commit(0, 0, before, 1, 1, false);
+        exact.cache_measured(8192);
+
+        let cold = live.cache_ticket(&0, false, None).context("first live capture refused")?;
+        assert_eq!(pending(), cap / keys, "exact samples must not seed the live class");
+        live.cache_commit(0, 0, cold, 1, 1, false);
+        live.cache_measured(4096);
+        let measured = live.cache_ticket(&1, false, None).context("second live capture refused")?;
+        assert_eq!(pending(), 4096, "positive live sample must replace the provisional ticket");
+        drop(measured);
+        let control = exact.cache_ticket(&1, false, None).context("second exact capture refused")?;
+        assert_eq!(pending(), 8192, "live measurements must not alter the exact class");
+        drop(control);
+        Ok(())
+    }
+
+    #[test]
     fn ordered_census_plan_covers_w1_short_long_qsa_strides_and_optional_extensions() -> Result<()> {
         let cfg = moe_cfg();
         let owners = vec![0usize; cfg.layers];
@@ -1669,6 +1745,7 @@ mod tests {
         let req = MoeGraphCensusRequest {
             rtx: 1,
             sparks: 0,
+            live_core: false,
             trial_cap_bytes: 4 << 30,
             jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
             jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
@@ -1729,6 +1806,21 @@ mod tests {
         assert_eq!((verify_cases[0].expected_new_captures, verify_cases[0].expected_capture_pass_hits), (40, 1));
         assert_eq!((verify_cases[2].expected_new_captures, verify_cases[2].expected_capture_pass_hits), (10, 31));
 
+        // Bucketed decode captures 40 layer segments. The eager head has no capture.
+        // Distinct real counts 2, 3 and 4 exercise the same newly captured bucket.
+        let live_req = MoeGraphCensusRequest { live_core: true, ..ext_req };
+        let live = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &live_req)?;
+        assert_eq!(live.total_segments, 40);
+        assert_eq!(live.total_expected_captures, 240);
+        assert_eq!(live.cases[1].expected_new_captures, 40);
+        assert!(live.cases[1].label.contains("_r2_b4_"));
+        for case in &live.cases[2..4] {
+            assert_eq!((case.expected_new_captures, case.expected_capture_pass_hits), (0, 40));
+        }
+        assert!(live.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 40));
+        let verify_cases: Vec<_> = live.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::VerifyTargetOnly).collect();
+        assert_eq!(verify_cases.iter().map(|c| c.expected_new_captures).collect::<Vec<_>>(), [40, 0, 10, 0]);
+
         // Insufficient pool for requested max_rows=16 long cases (needs 16*9=144 > 128 units) fails closed!
         let over_pool = MoeGraphCensusRequest { max_rows: 16, ..req.clone() };
         assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &over_pool).is_err());
@@ -1744,6 +1836,7 @@ mod tests {
         let req = MoeGraphCensusRequest {
             rtx: 2,
             sparks: 0,
+            live_core: false,
             trial_cap_bytes: 4 << 30,
             jsonl_path: PathBuf::from("/tmp/dual.jsonl"),
             jsonl_paths: vec![
@@ -1945,6 +2038,7 @@ mod tests {
                 owned_full_layers: if owners_count == 1 { 10 } else { 5 },
                 owned_segments: if owners_count == 1 { 41 } else if rank == 0 { 21 } else { 20 },
                 layer_owners,
+                program_owner: None,
                 trial_cap_bytes: 4 << 30,
                 admitted_reserve_bytes: 4 << 30,
                 pool_tokens: 32768,

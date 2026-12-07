@@ -374,16 +374,26 @@ def test_qwen_graph_stats_are_collected_on_request_not_every_update():
     assert "state.profile.stats_diagnostics" in http
 
 
-def test_qwen_verify_histogram_uses_existing_timer_and_exact_rows():
+def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
     serve = (ROOT / "rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs").read_text()
     family = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/serve.rs").read_text()
     timer = serve[serve.index("    let elapsed = timer.elapsed().as_secs_f64();"):]
     assert timer.index("lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec)") < timer.index("policy.observe_timed(&outcomes,")
     assert '"verify": verify.snapshot()' in serve
     assert serve.count("&cache, media, preparer, &lane.stats,\n") == 2
-    assert "fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {\n        rows\n    }" in family
+    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    assert "self.engine.last_verify_rows(rows)" in family
+    assert "self.last_verify_bucket.set(tables.positions.len())" in engine
+    reporting = engine.split("fn last_verify_rows(", 1)[1].split("\n    }", 1)[0]
+    assert "let last = self.last_verify_bucket.get()" in reporting
+    assert "if self.bucketed && last > 0 { last } else { rows }" in reporting
     assert "fn verify_explore_bucket(" not in family
     assert '"by_real_rows"' in serve and '"by_bucket"' in serve
+
+    engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
+    verify = engine.split("    fn verify_step(", 1)[1].split("\n    fn ", 1)[0]
+    assert verify.index("self.last_verify_bucket.set(rows)") < verify.index("?")
+    assert verify.index("tables.pad_decode(") < verify.index("self.last_verify_bucket.set(tables.positions.len())")
 
 
 def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():
@@ -418,14 +428,16 @@ def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
     assert "let step = engine.verify_device(&mut rows, spec, cache.pool())" in round_
     assert "Self::region(&w.select, rows * 4, rows * 4)" in engine
     assert engine.count("decode_graph::begin_capture(") == 1
-    replay = engine[engine.index("    fn replay(&self, key: GraphKey"):engine.index("    fn miss_graph(")]
+    replay_start = engine.index("\n    fn replay(&self, key: GraphKey")
+    replay = engine[replay_start:engine.index("\n    fn miss_graph(", replay_start)]
     assert "if !self.graph_capture.get() || !self.graph_warmed.get() {" in replay
     assert "cache_ticket(&key, false, None)" in replay
     assert "self.miss_graph(key);" in replay
     assert "let Some(mut ticket) = ticket else {" in replay
     assert 'crate::shared::decode_graph::note_eager(self.cfg.family_id(), &variant' in engine
     assert "segment()?;\n            return self.ple_consumed(&key);" in replay
-    graphed = engine[engine.index("    fn decode_graphed("):engine.index("    fn replay(")]
+    graphed_start = engine.index("\n    fn decode_graphed(")
+    graphed = engine[graphed_start:engine.index("\n    fn replay_layer(", graphed_start)]
     assert "real_row_moe" not in graphed
     assert "clear_tail" not in graphed
     assert "self.moe_front(w, index, &layers[index], t, rows)?;" in graphed
@@ -447,7 +459,7 @@ def test_qwen_lazy_init_seeds_observer_without_startup_prewarm():
     engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4/engine.rs").read_text()
 
     def check(source):
-        start = source.index("    pub fn warm_decode_graphs(")
+        start = source.index("\n    pub fn warm_decode_graphs(")
         end = source.index("    /// Compare exact-row graphed", start)
         warm = source[start:end]
         assert warm.count("self.drain_state()?;") == 1
@@ -455,16 +467,18 @@ def test_qwen_lazy_init_seeds_observer_without_startup_prewarm():
         assert warm.index("self.drain_state()?;") < warm.index("observe_device(self.library, bank.device.id)?;")
         assert "self.step(" not in warm
         assert "Ok(0)" in warm
-        assert "warm_decode_graphs(" not in source[:start] + source[end:]
+        assert not re.search(r"(?:\.|::)\s*warm_decode_graphs\s*\(", source[:start] + source[end:])
 
     check(engine)
     drain = "        self.drain_state()?;\n"
-    warm_start = engine.index("    pub fn warm_decode_graphs(")
+    warm_start = engine.index("\n    pub fn warm_decode_graphs(")
     drain_at = engine.index(drain, warm_start)
     with pytest.raises(AssertionError):
         check(engine[:drain_at] + engine[drain_at + len(drain):])
     with pytest.raises(AssertionError):
         check(engine + "\nfn serving_step() { self.warm_decode_graphs(1, false); }\n")
+    with pytest.raises(AssertionError):
+        check(engine + "\nfn serving_step() { Qwen4Engine::warm_decode_graphs(engine, 1, false); }\n")
 
 
 @pytest.mark.parametrize("family", ["qwen4", "mimo_v2", "glm5_flash", "glm5", "mistral_large4"])

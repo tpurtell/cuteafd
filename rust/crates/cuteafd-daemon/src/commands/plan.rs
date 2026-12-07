@@ -764,6 +764,11 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         args.draft_length = get("DRAFT_LENGTH").filter(|v| *v != "auto")
             .map(|v| v.parse().context("DRAFT_LENGTH")).transpose()?;
     }
+    if !args.explicit_settings.contains("decode_graph_buckets") {
+        if let Some(value) = get("DECODE_GRAPH_BUCKETS") {
+            args.decode_graph_buckets = clap::ValueEnum::from_str(value, false).map_err(anyhow::Error::msg)?;
+        }
+    }
     if !args.explicit_settings.contains("decode_graphs") {
         if let Some(value) = get("DECODE_GRAPHS") {
             anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "DECODE_GRAPHS must be on or off");

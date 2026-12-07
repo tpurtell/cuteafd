@@ -622,10 +622,11 @@ mod tests {
 
     #[test]
     fn host_tables_match_full_destination_extents() -> anyhow::Result<()> {
-        for rows in [1usize, 64, 512, 2048, 2752, 4096] {
+        for rows in [1usize, 2, 3, 4, 64, 512, 2048, 2752, 4096] {
             for decode in [false, true] {
                 let tables = super::StepTableBytes::new(rows, decode, 32768, 8192, 9)?;
                 assert_eq!(tables.positions, rows * 8);
+                assert_eq!(tables.cache_lengths, if decode { (rows * 4).max(size_of::<cuteafd_ffi::DecodeStepHeader>()) } else { rows * 4 });
                 assert_eq!(tables.rope_positions, rows * 12);
                 assert_eq!(tables.page_table, if decode { rows } else { 1 } * 32768 * 4);
                 assert_eq!(tables.pool_table, if decode { rows } else { 1 } * 8192 * 4);
@@ -1103,7 +1104,7 @@ mod tests {
             args.attention_plan_rows = attention_rows;
             let reduction = super::super::attention_plan(&args, mtp)?;
             let manifests = qwen4::dual_program_manifests(&manifest,
-                capacities.map(|bytes| cuteafd_loader::placement::ArchContext::for_device("sm_120", bytes).sms), reduction, args.kv_format)?;
+                capacities.map(|bytes| cuteafd_loader::placement::ArchContext::for_device("sm_120", bytes).sms), reduction, args.kv_format, args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On)?;
             args.fp8_decode = fp8_projections;
             args.mtp_fp8_head = fp8_head;
             args.token_io.embed_placement = if host { crate::shared::token_io::EmbedPlacement::Host }

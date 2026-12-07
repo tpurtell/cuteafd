@@ -77,7 +77,7 @@ fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
         format!("attention placement {}", report.attention_placement)];
     shape.select_card_plans(report, options, &mut notes);
     if let Some(manifest) = &mut shape.manifest {
-        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv);
+        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv, options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On);
     }
     let mtp = shape.native_layers > 0;
     let routed = model.spec().moe_layers();
@@ -600,7 +600,7 @@ fn apply(input: &super::super::PlanInput, options: &LayoutOptions, devices: &mut
         mtp.then_some(options.native_mtp_layers), options.qwen_attention_plan_rows)?;
     let sms = [0, 1].map(|rank| options.physical_sms.unwrap_or_else(||
         crate::placement::ArchContext::for_device("sm_120", options.rtx_bytes[rank]).sms));
-    let selected_manifests = manifest.map(|m| qwen4::dual_program_manifests(m, sms, plan, options.qwen_kv)).transpose()?;
+    let selected_manifests = manifest.map(|m| qwen4::dual_program_manifests(m, sms, plan, options.qwen_kv, options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On)).transpose()?;
     let owner_manifests = [0, 1].map(|rank| selected_manifests.as_ref().map(|m| &m[rank]));
     let manifest = owner_manifests[0];
     let resident = checkpoint_resident_bytes(checkpoint, &cfg, cfg.layers, mtp, selected)?;

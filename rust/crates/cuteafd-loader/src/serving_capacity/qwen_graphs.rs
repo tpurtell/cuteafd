@@ -27,6 +27,19 @@ pub const QWEN_GRAPH_BYTES_PER_GRAPH: u64 = 152_684;
 /// values do not alias.
 pub const QWEN4_MOE_GRAPH_BYTES_PER_GRAPH: u64 = 149_797;
 
+/// #313 isolated Single0Spark live census (jobs 6956/6958, SM120, original FP8 checkpoint).
+/// The 240 extended live executables used 33,554,432 B. Their measured class replaces
+/// this initial per-executable charge after a positive physical sample.
+pub const QWEN4_MOE_LIVE_BYTES_PER_GRAPH: u64 = 139_811;
+
+/// W1Full (140 keys), maximum complete-step growth and largest isolated capture across
+/// W1 and extended (240 keys). The shared decimal 100 MB slack yields 114 MiB soft,
+/// 8 MiB growth headroom and 122 MiB hard.
+const MOE_LIVE_SINGLE_WORKING_SET: crate::placement::graph_reserve::WorkingSet =
+    crate::placement::graph_reserve::WorkingSet {
+        w1: 18_874_368, step_growth: 8_388_608, capture_growth: 4_194_304,
+    };
+
 /// The resolved capture shape: how many devices own layers, and whether Sparks
 /// are attached. Routed experts run outside `qwen4.segment` replay, so 0-Spark
 /// and Spark layouts share the same rank-local segment topology per owner count.
@@ -308,6 +321,15 @@ pub fn qwen4_moe_resolve_reserve_for_cut(
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
+pub(crate) fn qwen4_moe_live_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
+    -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
+    if key != QwenGraphShapeKey::Single0Spark || rank != 0 {
+        return Err(GraphCensusError::Uncalibrated { key, rank });
+    }
+    crate::placement::graph_reserve::current_working_set(rank, MOE_LIVE_SINGLE_WORKING_SET)
+        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+}
+
 /// Cut-unaware fail-closed working-set resolver for `qwen4_moe` (uses the
 /// cut-safe upper bound for `Dual0Spark` and `DualSparks`).
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
@@ -403,6 +425,21 @@ pub fn qwen_graph_segments(owners: &[usize]) -> Option<Vec<u64>> {
 #[cfg(test)]
 mod owner_graph_tests {
     use super::*;
+
+    #[test]
+    fn moe_live_census_resolves_only_the_measured_single_rank() -> anyhow::Result<()> {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            let resolved = qwen4_moe_live_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0)?;
+            assert_eq!((resolved.base_bytes, resolved.growth_headroom, resolved.bytes),
+                (114 << 20, Some(8 << 20), 122 << 20));
+            assert_eq!(QWEN4_MOE_LIVE_BYTES_PER_GRAPH, 33_554_432u64.div_ceil(240));
+            for (key, rank) in [(QwenGraphShapeKey::Single0Spark, 1), (QwenGraphShapeKey::Dual0Spark, 0),
+                (QwenGraphShapeKey::SingleSparks, 0), (QwenGraphShapeKey::DualSparks, 0)] {
+                assert!(matches!(qwen4_moe_live_resolve_reserve(key, rank), Err(GraphCensusError::Uncalibrated { .. })));
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn qwen_owner_segments_match_cutover_and_exit() {
@@ -855,7 +892,8 @@ fn workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, slot_ro
     let blocks = (cfg.index_budget / 4) as u64;
     let topk = cfg.topk as u64;
     let mut activation = vec![slot.streams[0], slot.streams[1], slot.inject, slot.x, slot.delta, slot.shared,
-        a(t * h * 2), a(t * 8), a(t * 12), a(t * 12), a(t * 8), a(t * 4), a(t * 4), a(t * 8), a(t * 4),
+        a(t * h * 2), a(t * 8), a(t * 12), a(t * 12), a(t * 8), a(t * 4), a(t * 4), a(t * 8),
+        a((t * 4).max(crate::families::qwen4::index_metadata_minimum(decode) as u64)),
         a(t * ple_rows * 8),
         a(t * heads * hd * 2), a(t * heads * hd * 2), a(t * cfg.index_heads as u64 * 128 * 2), a(t * heads * hd * 2),
         a(t * blocks * 4), a(t * 2112 * 4), a(t * 4)];

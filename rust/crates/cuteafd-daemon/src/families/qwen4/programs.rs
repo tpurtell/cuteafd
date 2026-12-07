@@ -38,17 +38,19 @@ fixed_programs! {
 
 pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
     if arch == Qwen4Architecture::FlashNext {
-        return cuteafd_loader::families::qwen4::selected_program(name, layout);
+        return cuteafd_loader::families::qwen4::selected_program(name, layout, true);
     }
     name.strip_prefix(prefix(arch)).is_some_and(|op| {
+        let op = op.strip_suffix("_live").unwrap_or(op);
         // Rank-bound routed experts are owned and validated by the expert runtime.
         !moe::is_routed_receipt(op)
             && kv_record_operation(op).is_none_or(|record| record == layout)
     })
 }
 
-pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
-    let names = programs.names().filter(|name| selected(cfg.architecture, name, layout));
+pub(super) fn validate_selected(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout,
+    selected: impl Fn(&str) -> bool) -> Result<()> {
+    let names = programs.names().filter(|name| selected(name));
     validate_inventory(cfg, context, layout, names, |name| programs.spec(name))
 }
 
@@ -59,7 +61,19 @@ fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd
     } else {
         for name in moe::required(layout) { spec(&name)?; }
     }
-    for name in selected_names { validate(cfg, context, spec(name)?)?; }
+    for name in selected_names {
+        if let Some(base) = name.strip_suffix("_live") {
+            let exact = spec(base)?;
+            let live = spec(name)?;
+            ensure!(live.geometry["live_rows"] == true && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
+                && live.pointers[..live.pointers.len() - 1] == exact.pointers
+                && live.scalar_kinds == exact.scalar_kinds && live.capacity_rows == exact.capacity_rows,
+                "{name}: live ABI differs from {base} plus live_rows_ptr");
+            ensure!(live.scratch.iter().all(|(key, bytes)| exact.scratch.get(key).is_some_and(|cap| bytes <= cap)),
+                "{name}: live scratch exceeds the admitted {base} workspace");
+        }
+        validate(cfg, context, spec(name)?)?;
+    }
     Ok(())
 }
 
@@ -90,7 +104,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
 }
 
 pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
-    if ple { cap.min(24) } else { cap }
+    if ple { cap.min(cuteafd_loader::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
 }
 
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
@@ -194,9 +208,10 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
 }
 
 fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()> {
-    let expected = expected(cfg, &spec.name)?;
+    let base = spec.name.strip_suffix("_live").unwrap_or(&spec.name);
+    let expected = expected(cfg, base)?;
     if cfg.architecture == Qwen4Architecture::Moe {
-        moe::validate_abi(spec.name.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
+        moe::validate_abi(base.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
     }
     for (key, value) in expected.as_object().expect("geometry object") {
         let actual = spec.geometry.get(key);
@@ -206,7 +221,7 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
         ensure!(equal, "{}: geometry.{key} must be {value}, got {actual:?}", spec.name);
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
-        if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
+        if base.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
             || spec.name.contains("_attn_post") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
@@ -223,6 +238,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dual_attention_plan_narrows_both_sparse_twins_before_validation() -> Result<()> {
+        use cuteafd_core::{coordinator_programs::AttentionReductionPlan, GqaRowServingLayout};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let export: Value = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_flash_live_decode.json"))?;
+        let rows = export["sparse_programs"].as_array().unwrap();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, rows)?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"programs": rows}))?)?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let plan = AttentionReductionPlan::new(64, Some(3), None)?;
+        assert_eq!(plan.rows(), 4);
+        let layout = GqaRowServingLayout::Bf16;
+        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, layout, true);
+        let programs = library.programs()?.with_manifest(&path)?.with_attention_plan(plan, selected)?;
+        validate_selected(&cfg, &programs, 1_048_576, layout, selected)?;
+        for (cap, bytes) in [(64, 50_530_304), (128, 101_058_560)] {
+            for suffix in ["", "_live"] {
+                assert_eq!(programs.spec(&format!("qwen4_sparse_gqa_m{cap}{suffix}"))?.scratch["scratch"], bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packed_inventory_uses_startup_names_and_fails_closed_on_new_programs() -> Result<()> {
         use crate::shared::prefill_packing::ProgramRows::*;
         let names = ["qwen4_shared", "qwen4_ple_fp8", "qwen4_gdn_w8_m64", "qwen4_mtp_feedback",
@@ -235,6 +277,32 @@ mod tests {
         assert_eq!(ple_packed_cap(64, true), 24);
         assert_eq!(ple_packed_cap(16, true), 16);
         assert_eq!(ple_packed_cap(64, false), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn live_program_preserves_base_operands_and_scratch_contract() -> Result<()> {
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let name = "qwen4_hc_pre";
+        let exact = ProgramSpec { name: name.into(), pointers: vec!["residual".into(), "scratch".into()],
+            scalar_kinds: vec![b'i'], scratch: [("scratch".into(), 128)].into_iter().collect(),
+            capacity_rows: 4096, geometry: expected(&cfg, name)? };
+        let mut live = exact.clone();
+        live.name.push_str("_live");
+        live.geometry["live_rows"] = json!(true);
+        live.pointers.push("live_rows_ptr".into());
+        let check = |live: &ProgramSpec| {
+            validate_inventory(&cfg, 1024, cuteafd_core::GqaRowServingLayout::Fp8,
+                [live.name.as_str()], |n| if n == name { Ok(&exact) } else { Ok(live) })
+        };
+        check(&live)?;
+        live.scratch.insert("scratch".into(), 129);
+        assert!(check(&live).is_err());
+        live.scratch.insert("scratch".into(), 128);
+        live.pointers.swap(0, 1);
+        assert!(check(&live).is_err());
+        live.pointers.clear();
+        assert!(check(&live).is_err());
         Ok(())
     }
 

@@ -67,7 +67,8 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("sparse_gqa", Some(rows)) if record.is_some() => ("query kv_cache positions page_table indices out scratch", 4, rows),
         _ => bail!("{}: no supported Qwen4 MoE nonexpert program", spec.name),
     };
-    ensure!(pointers.split_ascii_whitespace().eq(spec.pointers.iter().map(String::as_str)),
+    let live_ptr = spec.name.ends_with("_live").then_some("live_rows_ptr");
+    ensure!(pointers.split_ascii_whitespace().chain(live_ptr).eq(spec.pointers.iter().map(String::as_str)),
         "{}: native pointer order differs from the coordinator", spec.name);
     ensure!(spec.scalar_kinds.len() == nscalar && spec.scalar_kinds.iter().all(|&kind| kind == b'i'),
         "{}: expected {nscalar} int32 launch scalars", spec.name);
@@ -134,6 +135,24 @@ mod tests {
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
         assert_eq!(union.len(), 46);
+        Ok(())
+    }
+
+    #[test]
+    fn moe_live_variant_validates_the_canonical_base_and_selected_record() -> Result<()> {
+        let cfg = config()?;
+        let mut specs = exported()?;
+        let base = "qwen4moe_sparse_gqa_kv_fp8_m128";
+        let name = format!("{base}_live");
+        let mut live = specs[base].clone();
+        live.name = name.clone();
+        live.geometry["live_rows"] = true.into();
+        live.pointers.push("live_rows_ptr".into());
+        specs.insert(name.clone(), live);
+        bind(&cfg, GqaRowServingLayout::Fp8, &specs)?;
+        assert!(!selected(Qwen4Architecture::Moe, &name, GqaRowServingLayout::Bf16));
+        specs.get_mut(&name).unwrap().pointers.swap(0, 1);
+        assert!(bind(&cfg, GqaRowServingLayout::Fp8, &specs).is_err());
         Ok(())
     }
 
