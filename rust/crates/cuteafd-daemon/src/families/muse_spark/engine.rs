@@ -235,11 +235,12 @@ fn bind_bms_seal<'a>(programs: &'a Programs<'a>, ranks: usize,
 
 /// The seal planes of every BMS layer of a rank, in BMS layer order: one K|V row plane each
 /// (the seal programs write a row page's records and both header planes) over its staging
-/// layer, its pool and the packed launch rows every layer reuses.
-pub(crate) fn seal_planes(layers: &[super::device::LayerKv]) -> Vec<Vec<SealPlane>> {
+/// layer, its pool of `page_stride`-byte pages and the packed launch rows every layer reuses.
+pub(crate) fn seal_planes(layers: &[super::device::LayerKv], page_stride: usize) -> Result<Vec<Vec<SealPlane>>> {
     layers.iter().filter_map(|layer| match layer {
-        super::device::LayerKv::Paged { cache, bms: Some(bms) } =>
-            Some(vec![SealPlane { program: 0, staging: bms.staging.ptr, cache: cache.ptr, rows: bms.rows.ptr }]),
+        super::device::LayerKv::Paged { cache, bms: Some(bms) } => Some(i64::try_from(cache.bytes / page_stride)
+            .map(|pages| vec![SealPlane { program: 0, staging: bms.staging.ptr, cache: cache.ptr, pages, rows: bms.rows.ptr }])
+            .map_err(Into::into)),
         _ => None,
     }).collect()
 }
@@ -249,7 +250,7 @@ fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealProgra
     kv: &RankKv<'a>) -> Result<ProgramSealer<'a>> {
     let bms = kv.bms.as_ref().context("Muse BMS seal without its open-page storage")?;
     let rank = RankSealer::new(device, stream, vec![programs], bms.seal_list.buffer,
-        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_planes(&kv.layers))?;
+        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_planes(&kv.layers, bms.plan.page.stride())?)?;
     Ok(ProgramSealer::new(vec![rank]))
 }
 
@@ -422,19 +423,19 @@ mod bms_tests {
         let buffer = |at: usize| Buffer { ptr: at as *mut c_void, bytes: 64, device_id: 0, flags: 0 };
         let layers = [super::super::device::LayerKv::Ring { ring: buffer(1) },
             super::super::device::LayerKv::Paged { cache: buffer(10), bms: Some(super::super::device::BmsLayer {
-                index: 0, staging: buffer(20), rows: buffer(30), staging_slot_stride: 0 }) },
+                index: 0, staging: buffer(20), rows: buffer(30), layout: plan.staging }) },
             super::super::device::LayerKv::Paged { cache: buffer(11), bms: Some(super::super::device::BmsLayer {
-                index: 1, staging: buffer(21), rows: buffer(30), staging_slot_stride: 0 }) }];
-        let planes = seal_planes(&layers);
+                index: 1, staging: buffer(21), rows: buffer(30), layout: plan.staging }) }];
+        let planes = seal_planes(&layers, 16)?;
         assert_eq!(planes.len(), 2);
         for (layer, (planes, (pool, staging))) in planes.iter().zip([(10, 20), (11, 21)]).enumerate() {
             assert_eq!(planes.len(), 1, "layer {layer}");
             let plane = planes[0];
-            assert_eq!((plane.program, plane.staging as usize, plane.cache as usize, plane.rows as usize),
-                (0, staging, pool, 30), "every layer reuses the packed launch rows");
+            assert_eq!((plane.program, plane.staging as usize, plane.cache as usize, plane.pages, plane.rows as usize),
+                (0, staging, pool, 4, 30), "every layer reuses the packed launch rows");
         }
         let k1 = [super::super::device::LayerKv::Paged { cache: buffer(10), bms: None }];
-        assert!(seal_planes(&k1).is_empty());
+        assert!(seal_planes(&k1, 16)?.is_empty());
         Ok(())
     }
 }

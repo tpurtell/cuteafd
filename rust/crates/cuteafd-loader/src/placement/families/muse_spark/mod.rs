@@ -44,9 +44,9 @@ pub fn program_set(manifest: &serde_json::Value, gpus: usize,
 }
 
 /// Stems of the BMS page seal programs, from staging and from launch rows
-/// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_from_kv{suffix}`: the daemon's
-/// `shared::bms_kernels::SEAL_STEM`, `SEAL_FROM_KV_STEM`).
-pub const BMS_SEAL_STEMS: [&str; 2] = ["bms_seal_from_kv", "bms_seal"];
+/// (`{prefix}_bms_seal{suffix}`, `{prefix}_bms_seal_from{suffix}`: the daemon's
+/// `shared::bms_kernels::SEAL_STEM`, `SEAL_FROM_STEM`).
+pub const BMS_SEAL_STEMS: [&str; 2] = ["bms_seal_from", "bms_seal"];
 
 /// Whether `name` is a BMS seal program the selected full format launches: a seal of another
 /// suffix (or any seal under a non-BMS format) is never loaded.

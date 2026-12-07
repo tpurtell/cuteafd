@@ -730,6 +730,7 @@ impl<'a> PageBank<'a> {
                     .context("MiniMax BMS staging layer outside its owner")?;
                 let staging = bms.staging();
                 Ok(attention::BmsRequest { staging_slot_stride: crate::shared::bms_kernels::staging_slot_stride(plan)?,
+                    launch_rows_stride: crate::shared::bms_kernels::launch_rows_stride(plan, !decode)?,
                     staging: view(staging, offset, staging.bytes - offset)?,
                     staging_slots: if decode { metadata.plane(BMS_SLOTS)? } else { plane(BMS_SLOTS, row * 4, prepared.rows * 4)? },
                     rows: bms.launch_rows() })

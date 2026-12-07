@@ -134,7 +134,8 @@ pub const KV_BMS_LAUNCH_ROWS_OWNER: &str = "kv bms launch rows";
 
 /// One device's launch rows (RFC C4): the BF16 BMS channels of every row of one launch, which
 /// a BMS writer leaves for the prefill seals that read a page from the launch itself
-/// ([`prefill_seal_rows`]; the `seal_from_kv` export), packed `[rows, C]` like a staged row.
+/// ([`prefill_seal_rows`]; the `bms_seal_from` export), packed `[rows, C]` like a staged row
+/// (`[K | V]`, or `[V]` for `i8:i4m`), `C` BF16 elements apart.
 /// Every BMS layer of a launch reuses it (a layer's seals run before the next layer writes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BmsLaunchRows {
