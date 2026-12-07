@@ -491,6 +491,15 @@ fn metadata_upload_components(capacity: RequestCapacity, prefill: bool, prefix: 
             Lifetime::TARGET, Category::Staging, "metadata ordered H2D staging", maximum)).collect()
 }
 
+/// A BMS writer's per-row staging-slot table of one metadata owner and its ordered upload.
+fn bms_slot_components(metadata: UnitMetadata, prefix: &str, gpu: usize, maximum: u64) -> Vec<Component> {
+    let bytes = MsaBms::slot_table_bytes(metadata);
+    [buffer(format!("{prefix}.metadata.bms_slots"), Location::coordinator(gpu as u8), bytes, Lifetime::TARGET,
+        Category::Workspace, "BMS writer staging slots", maximum),
+        buffer(format!("{prefix}.metadata.bms_slots.upload"), Location::PINNED, bytes, Lifetime::TARGET,
+            Category::Staging, "metadata ordered H2D staging", maximum)].into_iter().flatten().collect()
+}
+
 fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64)
     -> Option<Component> {
     (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
@@ -518,6 +527,17 @@ impl MiniMaxInputs {
     }
 
     pub fn heads(&self) -> bool { self.gpus == 2 && self.attention == AttentionPlacement::Heads }
+
+    /// A BMS layout plans only with its seal program in the manifest, like its writers and
+    /// readers (`MsaPrograms`, `ForwardPrograms`).
+    fn require_seal_export(&self, bms: MsaBms, context: u32) -> Result<(), Refusal> {
+        let export = cuteafd_ffi::minimax_m3::bms_seal_export(self.heads(), bms.layout);
+        let exported = self.manifest["programs"].as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == export.as_str()));
+        if exported { return Ok(()); }
+        Err(Refusal::MissingExport { export, geometry: "MiniMax BMS page seal".into(), context: u64::from(context),
+            detail: "absent from PROGRAMS.json".into() })
+    }
 
     pub fn split(&self) -> bool { self.gpus == 2 && self.attention == AttentionPlacement::Layers }
 
@@ -749,6 +769,23 @@ impl MiniMaxInputs {
             out.extend(buffer(format!("{}.{name}", Owner::Cache { gpu }.id()), location, bytes, Lifetime::TARGET,
                 Category::Kv, "MSA page tables", maximum));
         }
+        // Design B BMS pages: this rank's open-page staging, seal list and launch rows
+        // (and its exact marks' open-page segments), each a named KV owner.
+        let rank_layers = if self.heads() { cfg.layers }
+            else { self.owners.iter().filter(|&&owner| usize::from(owner) == gpu).count() };
+        let marks = self.drafter.as_ref().map_or(0, |draft| draft.native.marks);
+        let bms = MsaBms::new(&cache, u32::try_from(rank_layers).map_err(|_| Refusal::Overflow("MiniMax layers"))?,
+            decode_rows, capacity.execution_rows(), u32::try_from(marks).map_err(|_| Refusal::Overflow("MiniMax marks"))?)?;
+        if let Some(bms) = bms {
+            self.require_seal_export(bms, context)?;
+            let id = Owner::Cache { gpu }.id();
+            for (name, bytes, owner) in bms.buffers()? {
+                out.extend(buffer(format!("{id}.{name}"), location, bytes, Lifetime::TARGET, Category::Kv, owner, maximum));
+            }
+            let list = bms.seal_list()?.bytes().map_err(|error| invalid(error))?;
+            out.extend(buffer(format!("{id}.bms.seal_list.upload"), Location::PINNED, list, Lifetime::TARGET,
+                Category::Staging, "BMS seal list ordered H2D staging", maximum));
+        }
         // Compact decode tables have their own retained full-table upload,
         // separate from prefix restores into individual page-table slots.
         out.extend(buffer(format!("{}.upload", Owner::DecodeTable { gpu }.id()), Location::PINNED,
@@ -784,6 +821,7 @@ impl MiniMaxInputs {
         }
         out.extend(capacity.decode.components(&format!("{decode}.metadata"), gpu as u8, maximum)?);
         out.extend(metadata_upload_components(capacity, false, &decode, maximum));
+        if bms.is_some() { out.extend(bms_slot_components(capacity.decode, &decode, gpu, maximum)); }
         out.extend(msa.workspace_components(&format!("{decode}.attention"), gpu as u8, false, Lifetime::TARGET, maximum)?);
         out.extend(producers.workspace_components(&format!("{decode}.attention"), gpu as u8, Lifetime::TARGET, maximum)?);
         out.extend(target.dense_input(decode_rows).map_err(refusal)?.components(&format!("{decode}.dense"), gpu as u8, Lifetime::TARGET, maximum)?);
@@ -806,6 +844,7 @@ impl MiniMaxInputs {
             }
             out.extend(capacity.prefill.components(&format!("{prefix}.metadata"), gpu as u8, maximum)?);
             out.extend(metadata_upload_components(capacity, true, &prefix, maximum));
+            if bms.is_some() { out.extend(bms_slot_components(capacity.prefill, &prefix, gpu, maximum)); }
             out.extend(target.dense_input(rows).map_err(refusal)?.components(&format!("{prefix}.dense"), gpu as u8, Lifetime::TARGET, maximum)?);
             out.extend(target.dense_workspace(rows).map_err(refusal)?.components(&format!("{prefix}.dense"), gpu as u8, Lifetime::TARGET, maximum)?);
             // MSA prefill scratch and producers are per slot: units overlap in flight.
