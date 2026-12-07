@@ -295,7 +295,7 @@ pub(super) fn native_plan_of(input: &super::PlanInput, selected: &str,
     let mut memory = memory;
     append_spark_devices(&mut memory, layout, &residents)?;
     if selected_world > 0 {
-        let executions = super::layout::spark_executions(input, family.id(), layout)?;
+        let executions = super::layout::spark_executions(input, family.id(), layout, selected_world)?;
         let geometry = input.expert_catalog()?.routed_experts().geometry()?;
         for device in memory.devices.iter_mut().filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Spark) {
             let rank = device.index as usize;

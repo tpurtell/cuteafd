@@ -90,13 +90,26 @@ impl SparkBackend {
         }
     }
 
+    /// V4.1 native MXFP4 has a role-specific wide decode cover. Other worlds
+    /// and NVFP4 still use their existing ladder, not an uncompiled m128.
+    pub fn exports_for_world(self, world: usize, nvfp4: bool, decode_rows: u32) -> anyhow::Result<Vec<u32>> {
+        if self != Self::V41 { return Ok(self.exports()); }
+        if !nvfp4 && matches!(world, 4 | 6 | 8) {
+            anyhow::ensure!(decode_rows <= cuteafd_core::V41_SPARK_DECODE_ROWS as u32,
+                "V4.1 native MXFP4 Spark TP{world} DECODE_ROWS={decode_rows} exceeds the invariant decode recipe ({}); use a smaller decode extent",
+                cuteafd_core::V41_SPARK_DECODE_ROWS);
+            return Ok(self.exports());
+        }
+        Ok(cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec())
+    }
+
     /// Compiled exports this backend can load for live capacities up to 4096.
     pub fn exports(self) -> Vec<u32> {
         match self {
             Self::Exl3(policy) => policy.capacities(4096).expect("4096 is a valid EXL3 extent"),
             Self::Fp8 => FP8_EXPORTS.to_vec(),
             Self::Native => NATIVE_EXPORTS.to_vec(),
-            Self::V41 => cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec(),
+            Self::V41 => cuteafd_core::mxfp4_layouts::native_export_capacities("v41", "spark").capacities,
             Self::Exlr8 | Self::Pmul1xF16K1p5 => vec![cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32, 4096],
         }
     }

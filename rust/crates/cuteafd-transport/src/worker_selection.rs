@@ -2633,13 +2633,12 @@ mod tests {
     }
 
     #[test]
-    fn v41_tp3_tp6_native_reports_follow_installed_decode_contract() -> Result<()> {
+    fn v41_spark_native_reports_follow_installed_decode_contract() -> Result<()> {
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress, SparkRings, V41_VERIFY_ROWS};
         let geometry = ExpertGeometry::DEEPSEEK_V41;
         let verify = V41_VERIFY_ROWS as u32;
-        for tp in [3u8, 6] {
-            let exports = cuteafd_core::mxfp4_layouts::native_export_capacities("v41",
-                if tp == 3 { "spark_tp3" } else { "spark_tp6" });
+        for (tp, role) in [(3u8, "spark_tp3"), (4, "spark"), (6, "spark_tp6"), (8, "spark_tp8")] {
+            let exports = cuteafd_core::mxfp4_layouts::native_export_capacities("v41", role);
             let identity = WorkerIdentity {
                 geometry: [geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
                 world: u32::from(tp), ..identity()
@@ -2653,9 +2652,9 @@ mod tests {
             let loaded = WorkerSelection::new(identity.clone(), &[13])?.with_model(model)?;
             let variants = |grouped| [1, grouped, 4096].into_iter().map(|capacity|
                 InstalledExpertVariant::from_queries(capacity, |_| Ok(16))).collect::<Result<Vec<_>>>();
-            // TP3 groups decode at V41_VERIFY_ROWS; TP6 at its m128 decode cover.
+            // TP3 groups decode at V41_VERIFY_ROWS; wide native roles at m128.
             let grouped = *exports.decode.last().unwrap() as usize;
-            assert_eq!(grouped, if tp == 6 { cuteafd_core::V41_SPARK_TP6_DECODE_ROWS } else { V41_VERIFY_ROWS });
+            assert_eq!(grouped, if tp == 3 { V41_VERIFY_ROWS } else { cuteafd_core::V41_SPARK_DECODE_ROWS });
             let selector = ExpertGroupingSelector::Native { exports };
             let reports = (0..usize::from(tp)).map(|rank| InstalledExpertGrouping::new(
                 loaded.clone(), rank, 2752, selector.clone(), variants(grouped)?))

@@ -667,7 +667,7 @@ mod tests {
             for world in 2..=8 {
                 let artifacts = native_spark_artifacts(geometry.hidden as usize,
                     geometry.intermediate as usize, world)?;
-                let exports = cuteafd_core::mxfp4_layouts::native_export_capacities(geometry.family().unwrap(), "spark");
+                let exports = cuteafd_core::mxfp4_layouts::native_export_capacities(geometry.family().unwrap(), &artifacts[0].name);
                 let decode = *exports.decode.last().unwrap();
                 for compiled in exports.capacities {
                     let live = compiled.min(decode);
@@ -679,7 +679,7 @@ mod tests {
                     assert_eq!(total.scratch, singles.iter().map(|owner| owner.scratch).sum::<u64>());
                     assert_eq!(total.io, singles[0].io);
                     assert_eq!(total.pinned_staging, singles[0].pinned_staging);
-                    // Each artifact owns its package's grouped decode (spark_tp6 covers m128).
+                    // Each artifact owns its package's grouped decode (wide V4.1 roles cover m128).
                     let expected = artifacts.iter().map(|a| {
                         let grouped = cuteafd_core::mxfp4_layouts::native_export_capacities(
                             geometry.family().unwrap(), &a.name).grouped_decode(compiled).unwrap();

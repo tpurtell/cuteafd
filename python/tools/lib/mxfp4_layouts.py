@@ -8,9 +8,17 @@ from functools import lru_cache
 from pathlib import Path
 
 LAYOUTS_PATH = Path(__file__).resolve().parents[3] / "scripts/build/mxfp4-layouts.json"
-# Largest capacity bound to the decode slice/FC1 recipe: the Spark TP6 decode cover
-# (Rust V41_SPARK_TP6_DECODE_ROWS; scripts/tests/test_v41_capacity_contract.py ties them).
-DECODE_RECIPE_ROWS = 128
+@lru_cache(maxsize=1)
+def _v41_capacity_contract():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("native_v41_capacities", Path(__file__).with_name("v41_capacities.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The decode slice/FC1 bound follows the authoritative Rust capacity contract.
+DECODE_RECIPE_ROWS = _v41_capacity_contract().SPARK_DECODE_ROWS
 
 
 def layouts() -> dict:
@@ -172,7 +180,7 @@ def native_scratch_bytes(hidden: int, width: int, experts: int, topk: int,
                          capacity: int, sm: int, role: str, coded: bool) -> int:
     """Exact standard export census, excluding the owner's shared I/O planes."""
     stored_width(hidden, width)
-    if experts <= 0 or topk <= 0 or capacity not in (1, 16, 64, 80, 256, 1024, 4096):
+    if experts <= 0 or topk <= 0 or capacity not in (1, 16, 64, 80, DECODE_RECIPE_ROWS, 256, 1024, 4096):
         raise ValueError("invalid native scratch geometry")
     if native_prefill(hidden, width, sm, capacity, experts, topk):
         end = native_prefill_scratch(capacity, hidden, width, experts, topk)[1]
@@ -204,16 +212,13 @@ def assert_native_scratch_variant(variant: dict, hidden: int, width: int, expert
 
 
 def native_export_capacities(family: str, role: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("native_v41_capacities", Path(__file__).with_name("v41_capacities.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _v41_capacity_contract()
     DECODE_CAPACITIES = module.DECODE_CAPACITIES
     decode = (DECODE_CAPACITIES if family == "v41" and role not in ("coordinator", "dspark_tp2")
               else tuple(layouts()["decode_capacities"]))
     draft = (40,) if family == "v41" and role in ("coordinator", "dspark_tp2") else ()
-    spark_tp6 = (module.SPARK_TP6_DECODE_ROWS,) if family == "v41" and role == "spark_tp6" else ()
-    decode = tuple(sorted((*decode, *draft, *spark_tp6)))
+    spark_cover = (module.SPARK_DECODE_ROWS,) if family == "v41" and role in module.SPARK_WIDE_ROLES else ()
+    decode = tuple(sorted((*decode, *draft, *spark_cover)))
     return (*decode, *layouts()["prefill_capacities"]), decode
 
 

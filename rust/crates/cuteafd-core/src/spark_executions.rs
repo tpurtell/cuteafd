@@ -609,7 +609,7 @@ mod expert_capacity_tests {
                     "variants":recipe.capacities.iter().map(|n| serde_json::json!({"capacity_rows":n})).collect::<Vec<_>>()});
                 assert_eq!(ExpertExportCapacities::from_manifest(&value).unwrap(), recipe);
                 let expected = match (family, role) {
-                    ("v41", "spark_tp6") => crate::V41_SPARK_TP6_DECODE_ROWS as u32,
+                    ("v41", "spark" | "spark_tp6" | "spark_tp8") => crate::V41_SPARK_DECODE_ROWS as u32,
                     ("v41", "coordinator" | "dspark_tp2") => 80,
                     ("v41", _) => crate::V41_VERIFY_ROWS as u32,
                     _ => 80,

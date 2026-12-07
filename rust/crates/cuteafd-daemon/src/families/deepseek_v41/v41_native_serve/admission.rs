@@ -3,14 +3,14 @@ pub(crate) use crate::shared::memory::budget::LocalLayers;
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader::placement::*;
 
-fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool)
+fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
     use cuteafd_loader::plan::spark_executions::{admit_family_lanes, SparkBackend};
     let ingress = if bf16 { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     // The shared ladder: the unit's covering export, `waves` units buffered,
     // one decode execution per resolved lane at `decode` rows.
-    let executions = admit_family_lanes("deepseek_v41", &SparkBackend::for_catalog(catalog)?.exports(),
+    let executions = admit_family_lanes("deepseek_v41", &SparkBackend::for_catalog(catalog)?.exports_for_world(world, catalog.nvfp4().is_some(), decode)?,
         (decode != cuteafd_core::V41_VERIFY_ROWS as u32).then_some(decode),
         u64::from(capacity), u64::from(waves), lanes)?;
     // Each decode lane's link at the decode width and the one prefill link at
@@ -74,7 +74,7 @@ pub(crate) fn spark_admission(view: &cuteafd_loader::plan::checkpoint::Checkpoin
     let working = SparkWorkingSet { spark_layers: (local_layers..geometry.layers as usize).collect(),
         rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
-        spark_model(catalog, capacity, u8::try_from(slots)?, lanes, decode_rows, catalog.nvfp4().is_some())?, None)
+        spark_model(catalog, capacity, u8::try_from(slots)?, lanes, decode_rows, catalog.nvfp4().is_some(), ranks)?, None)
 }
 
 #[cfg(test)]
@@ -93,12 +93,20 @@ mod spark_tests {
                 let options = cuteafd_loader::plan::layout::LayoutOptions { prefill_unit_rows: Some(u64::from(live)),
                     prefill_waves: u64::from(waves), ..Default::default() };
                 for lanes in [1u8, 2] {
-                    for decode in [64u32, 128, 256] {
+                    for (world, decode) in (2..=8).flat_map(|world| [64u32, 128, 256].into_iter().map(move |decode| (world, decode))) {
                         let options = cuteafd_loader::plan::layout::LayoutOptions {
                             decode_lanes: lanes, decode_rows: decode, ..options.clone()
                         };
-                        assert_eq!(spark_model(&catalog, live, waves, lanes, decode, false)?.executions,
-                            cuteafd_loader::plan::layout::planned_spark_executions("deepseek_v41", backend, None, &options)?);
+                        let served = spark_model(&catalog, live, waves, lanes, decode, false, world);
+                        let planned = cuteafd_loader::plan::layout::planned_spark_executions_for_world(
+                            "deepseek_v41", backend, None, &options, world, false);
+                        if matches!(world, 4 | 6 | 8) && decode > cuteafd_core::V41_SPARK_DECODE_ROWS as u32 {
+                            assert!(served.is_err() && planned.is_err());
+                        } else {
+                            let served = served?.executions;
+                            assert_eq!(served, planned?);
+                            assert_eq!(served.decode[0].compiled_capacity, if decode == 128 && !matches!(world, 4 | 6 | 8) { 256 } else { decode });
+                        }
                     }
                 }
             }
@@ -113,9 +121,9 @@ mod spark_tests {
         let root = tempfile::tempdir()?;
         cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
         let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-        let model = spark_model(&catalog, cuteafd_core::V41_VERIFY_ROWS as u32, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false)?;
+        let model = spark_model(&catalog, cuteafd_core::V41_VERIFY_ROWS as u32, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false, 4)?;
         model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
-        assert!(spark_model(&catalog, 16, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false).is_err(),
+        assert!(spark_model(&catalog, 16, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false, 4).is_err(),
             "16-row endpoints cannot admit the 64-row decode owners");
         Ok(())
     }
@@ -127,7 +135,7 @@ mod spark_tests {
         let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
         for (live, compiled) in [(256, 256), (2048, 4096), (4096, 4096)] {
             for bf16 in [false, true] {
-                let model = spark_model(&catalog, live, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, bf16)?;
+                let model = spark_model(&catalog, live, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, bf16, 4)?;
                 assert_eq!((model.capacity(), model.compiled_capacity()), (live, compiled));
                 // Two decode lanes, one prefill owner holding the two units in flight.
                 assert_eq!(model.executions.decode, [cuteafd_core::DecodeExecution {
@@ -139,7 +147,7 @@ mod spark_tests {
                 assert_eq!(model.endpoints.iter().map(|e| (e.capacity, e.ingress)).collect::<Vec<_>>(),
                     [((cuteafd_core::V41_VERIFY_ROWS as u32).min(live), ingress), ((cuteafd_core::V41_VERIFY_ROWS as u32).min(live), ingress), (live, ingress)]);
                 // One lane: one decode execution and its link, then the same prefill link.
-                let one = spark_model(&catalog, live, 2, 1, cuteafd_core::V41_VERIFY_ROWS as u32, bf16)?;
+                let one = spark_model(&catalog, live, 2, 1, cuteafd_core::V41_VERIFY_ROWS as u32, bf16, 4)?;
                 assert_eq!(one.executions.decode, model.executions.decode[..1]);
                 assert_eq!(one.executions.prefill, model.executions.prefill);
                 assert_eq!(one.endpoints, [model.endpoints[0], model.endpoints[2]]);

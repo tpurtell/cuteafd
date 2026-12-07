@@ -75,6 +75,23 @@ _capacity_spec.loader.exec_module(_capacity_module)
 EXPECTED_CAPACITIES = _capacity_module.TARGET_CAPACITIES
 
 
+def validate_native_wide_decode(path: Path, payload: dict) -> None:
+    role = payload.get("role")
+    if payload.get("family", "v41") != "v41" or role not in _capacity_module.SPARK_WIDE_ROLES:
+        return
+    expected = _capacity_module.spark_target_capacities(role)
+    capacities = {v.get("capacity_rows") for v in payload.get("variants", []) if isinstance(v, dict) and type(v.get("capacity_rows")) is int}
+    decode = [*_capacity_module.DECODE_CAPACITIES, _capacity_module.SPARK_DECODE_ROWS]
+    if not set(expected) <= capacities or payload.get("decode_capacities") != decode:
+        fail(f"{path}: missing V4.1 {role} wide decode contract {decode}; have {sorted(capacities)}")
+    stem = f"v41_{role}_m{_capacity_module.SPARK_DECODE_ROWS}"
+    hashes = payload.get("artifact_sha256") or {}
+    for name in (f"{stem}.o", f"{stem}.h"):
+        artifact = path.parent / name
+        if not artifact.is_file() or sha256_file(artifact) != hashes.get(name):
+            fail(f"{path}: {name} missing or not attested by artifact_sha256")
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -212,7 +229,10 @@ def validate_role_export(role: str, manifest_path: Path, export_dir: Path, *, nv
     if not isinstance(variants, list) or not variants:
         fail(f"{manifest_path}: variants must be a non-empty list")
     capacities = sorted({variant.get("capacity_rows") for variant in variants if isinstance(variant, dict)})
-    missing = [capacity for capacity in EXPECTED_CAPACITIES if capacity not in capacities]
+    expected_capacities = (EXPECTED_CAPACITIES if nvfp4 else _capacity_module.spark_target_capacities(f"spark_{role}"))
+    missing = [capacity for capacity in expected_capacities if capacity not in capacities]
+    if not nvfp4:
+        validate_native_wide_decode(manifest_path, payload)
     if missing:
         fail(f"{manifest_path}: variants do not cover capacities {missing}; have {capacities}")
 
@@ -319,6 +339,7 @@ def main() -> int:
     native_packages = {}
     for path in sorted(args.native_build_dir.glob("*/v41_experts.json")):
         package = json.loads(path.read_text())
+        validate_native_wide_decode(path, package)
         if "decode_capacities" in package:
             key = f"{package.get('family', 'v41')}:{package['role']}"
             if key in native_packages:

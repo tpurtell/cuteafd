@@ -480,29 +480,31 @@ mod reduction_tests {
     /// with each state's recipe from the exporter's shared `mxfp4-layouts.json` table
     /// (`native_slice_width` over the CMake default width 192, `native_fc1_k_splits`).
     #[test]
-    fn v41_spark_tp6_decode_rows_to_128_share_one_expert_recipe() {
+    fn v41_spark_wide_decode_rows_to_128_share_one_expert_recipe() {
         use cuteafd_core::mxfp4_layouts::{native_export_capacities, native_fc1_k_splits, native_slice_width};
-        // Served `--decode-rows 128`; TP6 rank width 2304 / 6.
-        let (decode_rows, hidden, width, sm) = (128u32, 5120usize, 384usize, 121u32);
-        let exports = native_export_capacities("v41", "spark_tp6");
-        let compiled = cuteafd_core::covering_export(
-            &cuteafd_loader::plan::spark_executions::SparkBackend::V41.exports(), decode_rows).unwrap();
-        let grouped = exports.grouped_decode(compiled).unwrap();
-        let mut states = vec![compiled];
-        if compiled > 1 { states.push(1); }
-        if compiled > grouped { states.push(grouped); }
-        let recipe = |capacity| (native_slice_width(hidden, width, sm, capacity, 192),
-            native_fc1_k_splits(hidden, width, sm, capacity));
-        let variants: Vec<_> = states.iter().map(|&capacity| (capacity as usize, recipe(capacity))).collect();
-        let plan = ExpertReductionPlan::new(&variants, *exports.decode.last().unwrap() as usize).unwrap();
-        let canonical = recipe(1);
-        let crossed: Vec<_> = (1..=decode_rows as usize).filter_map(|rows| {
-            let index = plan.execution_index(rows, rows, states.iter().map(|&c| c as usize)).unwrap();
-            (variants[index].1 != canonical).then_some((rows, states[index], variants[index].1))
-        }).collect();
-        assert!(crossed.is_empty(), "states {states:?} (compiled m{compiled}, grouped m{grouped}): canonical \
-            (slice, fc1_k_splits) {canonical:?}; first rows on another recipe {:?}; {} of {decode_rows} widths differ",
-            crossed.first(), crossed.len());
+        // Served `--decode-rows 128` on each wide native Spark role.
+        for (role, world, width) in [("spark", 4, 576), ("spark_tp6", 6, 384), ("spark_tp8", 8, 288)] {
+            let (decode_rows, hidden, sm) = (cuteafd_core::V41_SPARK_DECODE_ROWS as u32, 5120usize, 121u32);
+            let exports = native_export_capacities("v41", role);
+            let compiled = cuteafd_core::covering_export(
+                &cuteafd_loader::plan::spark_executions::SparkBackend::V41.exports_for_world(world, false, decode_rows).unwrap(), decode_rows).unwrap();
+            let grouped = exports.grouped_decode(compiled).unwrap();
+            let mut states = vec![compiled];
+            if compiled > 1 { states.push(1); }
+            if compiled > grouped { states.push(grouped); }
+            let recipe = |capacity| (native_slice_width(hidden, width, sm, capacity, 192),
+                native_fc1_k_splits(hidden, width, sm, capacity));
+            let variants: Vec<_> = states.iter().map(|&capacity| (capacity as usize, recipe(capacity))).collect();
+            let plan = ExpertReductionPlan::new(&variants, *exports.decode.last().unwrap() as usize).unwrap();
+            let canonical = recipe(1);
+            let crossed: Vec<_> = (1..=decode_rows as usize).filter_map(|rows| {
+                let index = plan.execution_index(rows, rows, states.iter().map(|&c| c as usize)).unwrap();
+                (variants[index].1 != canonical).then_some((rows, states[index], variants[index].1))
+            }).collect();
+            assert!(crossed.is_empty(), "states {states:?} (compiled m{compiled}, grouped m{grouped}): canonical \
+                (slice, fc1_k_splits) {canonical:?}; first rows on another recipe {:?}; {} of {decode_rows} widths differ",
+                crossed.first(), crossed.len());
+        }
     }
 
     #[test]

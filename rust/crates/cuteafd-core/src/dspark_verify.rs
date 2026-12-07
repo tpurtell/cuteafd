@@ -6,12 +6,11 @@ pub const MAX_DSPARK_PROPOSALS: usize = 7;
 pub const V41_VERIFY_ROWS: usize = 64;
 /// Compiled target decode covers; Python/CMake exports read V41_VERIFY_ROWS.
 pub const V41_DECODE_CAPACITIES: [usize; 3] = [1, 16, V41_VERIFY_ROWS];
-/// Spark TP6 routed-expert decode cover beyond V41_VERIFY_ROWS: one lane at the served
-/// `--decode-rows 128` puts up to 128 rows on a Spark step. Exporting m128 on the decode
-/// recipe (slice 128, FC1 K split 2) keeps rows 65..128 off m256 (slice 192, unsplit), so
-/// a row's FP32 reduction order no longer depends on how many rows share its step.
-/// Python/CMake exports read this literal.
-pub const V41_SPARK_TP6_DECODE_ROWS: usize = 128;
+/// Spark TP4/TP6/TP8 native MXFP4 routed-expert decode cover. The m128
+/// variant uses the same slice width and FC1 split recipe as m1/m64,
+/// avoiding a prefill reduction order for decode rows 65..128.
+/// Python and CMake read this literal; coordinator/drafter covers are separate.
+pub const V41_SPARK_DECODE_ROWS: usize = 128;
 /// Legacy drafter cover for 16 request sequences flattened at width five.
 /// This is not a target verifier capacity, even when a lane has fewer requests.
 pub const V41_DRAFT_LEGACY_ROWS: usize = 80;

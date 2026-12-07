@@ -562,10 +562,11 @@ pub(crate) fn charge_spark_io(device: &mut DeviceLayout, working: &crate::placem
 /// The planner's typed Spark owners for `family` on this checkpoint: the
 /// shared admission over the installed backend's export ladder at the resolved
 /// prefill shape (the same call serve and golden make).
-pub(crate) fn spark_executions(input: &super::PlanInput, family: &str, options: &LayoutOptions)
+pub(crate) fn spark_executions(input: &super::PlanInput, family: &str, options: &LayoutOptions, world: usize)
     -> anyhow::Result<cuteafd_core::SparkExecutions> {
-    let backend = super::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?;
-    planned_spark_executions(family, backend, None, options)
+    let catalog = input.expert_catalog()?;
+    let backend = super::spark_executions::SparkBackend::for_catalog(catalog)?;
+    planned_spark_executions_for_world(family, backend, None, options, world, catalog.nvfp4().is_some())
 }
 
 /// The planner's admission for a known backend, at the layout's resolved
@@ -573,6 +574,13 @@ pub(crate) fn spark_executions(input: &super::PlanInput, family: &str, options: 
 /// the same inputs; parity tests compare the two per family.
 pub fn planned_spark_executions(family: &str, backend: super::spark_executions::SparkBackend,
     decode_rows: Option<u32>, options: &LayoutOptions) -> anyhow::Result<cuteafd_core::SparkExecutions> {
+    planned_spark_executions_for_world(family, backend, decode_rows, options, 4, false)
+}
+
+/// V4.1 uses a world-specific native export ladder. For other families the
+/// world and NVFP4 selector are immaterial.
+pub fn planned_spark_executions_for_world(family: &str, backend: super::spark_executions::SparkBackend,
+    decode_rows: Option<u32>, options: &LayoutOptions, world: usize, nvfp4: bool) -> anyhow::Result<cuteafd_core::SparkExecutions> {
     let unit = options.prefill_unit_rows.unwrap_or(options.spark_capacity_rows);
     let decode_rows = decode_rows
         .or_else(|| {
@@ -586,7 +594,7 @@ pub fn planned_spark_executions(family: &str, backend: super::spark_executions::
             u64::from(decode_rows.unwrap_or(options.decode_rows)));
     }
     let decode_rows = decode_rows.map(|rows| backend.decode_handoff_rows(rows));
-    super::spark_executions::admit_family_lanes(family, &backend.exports(), decode_rows, unit, options.prefill_waves,
+    super::spark_executions::admit_family_lanes(family, &backend.exports_for_world(world, nvfp4, decode_rows.unwrap_or(options.decode_rows))?, decode_rows, unit, options.prefill_waves,
         options.decode_lanes)
 }
 
@@ -1333,7 +1341,7 @@ pub(crate) fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::F
             notes.push(format!("{}: {error}", what(device)));
         }
         let family = report.family.as_deref().unwrap_or_default();
-        let charged = spark_executions(input, family, options).and_then(|executions|
+        let charged = spark_executions(input, family, options, working.spark_ranks).and_then(|executions|
             spark_slots::charge_installed_executions(device, input, working, family, &executions, options));
         if let Err(error) = charged {
             report.placement_supported = false;

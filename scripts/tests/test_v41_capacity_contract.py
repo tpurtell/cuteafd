@@ -51,7 +51,7 @@ def test_native_manifest_decode_contract_matches_shared_planner_recipe():
             )
             assert actual == list(decode)
             expected = (80 if family != "v41" or role in ("coordinator", "dspark_tp2")
-                        else 128 if role == "spark_tp6" else 64)
+                        else 128 if role in ("spark", "spark_tp6", "spark_tp8") else 64)
             assert decode[-1] == expected
     # V4.1 hidden 5120 inherits m80's tile/split recipe at m64 (not measured/tuned).
     # Follow-up: screen E384/top6 on kakapo/maxq.
@@ -81,14 +81,15 @@ def test_nvfp4_wave_capacity_metadata_is_format_specific():
     assert "if nvfp4 { device.library.nvfp4_expert_exports(3)? }" in rank
 
 
-def test_decode_recipe_bound_is_the_spark_tp6_decode_cover():
-    """mxfp4_layouts' decode-recipe bound is the Rust V41_SPARK_TP6_DECODE_ROWS literal."""
+def test_decode_recipe_bound_is_the_wide_spark_decode_cover():
+    """mxfp4_layouts' decode-recipe bound is the Rust V41_SPARK_DECODE_ROWS literal."""
     source = (ROOT / "rust/crates/cuteafd-core/src/dspark_verify.rs").read_text()
-    rows = int(re.search(r"pub const V41_SPARK_TP6_DECODE_ROWS: usize = (\d+);", source)[1])
+    rows = int(re.search(r"pub const V41_SPARK_DECODE_ROWS: usize = (\d+);", source)[1])
     spec = importlib.util.spec_from_file_location("decode_recipe_bound", ROOT / "python/tools/lib/mxfp4_layouts.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.DECODE_RECIPE_ROWS == rows == 128
-    assert module.native_export_capacities("v41", "spark_tp6")[1] == (1, 16, 64, rows)
-    assert module.native_slice_width(5120, 384, 121, rows, 192) == module.native_slice_width(5120, 384, 121, 1, 192) == 128
-    assert module.native_fc1_k_splits(5120, 384, 121, rows) == module.native_fc1_k_splits(5120, 384, 121, 1) == 2
+    for width, role, split in [(576, "spark", 1), (384, "spark_tp6", 2), (288, "spark_tp8", 1)]:
+        assert module.native_export_capacities("v41", role)[1] == (1, 16, 64, rows)
+        assert module.native_slice_width(5120, width, 121, rows, 192) == module.native_slice_width(5120, width, 121, 1, 192) == 128
+        assert module.native_fc1_k_splits(5120, width, 121, rows) == module.native_fc1_k_splits(5120, width, 121, 1) == split

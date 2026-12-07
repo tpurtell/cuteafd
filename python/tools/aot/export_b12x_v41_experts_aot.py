@@ -12,7 +12,7 @@ import hashlib
 from pathlib import Path
 
 import _pinned_sparkinfer
-from v41_capacities import TARGET_CAPACITIES, DRAFT_CAPACITIES
+from v41_capacities import spark_target_capacities, DRAFT_CAPACITIES
 
 
 def export_input_quantizer(output_dir: Path, manifest: dict) -> None:
@@ -86,7 +86,7 @@ def main() -> None:
     parser.add_argument("--input-format", choices=("bf16", "fp8_k32"))
     parser.add_argument("--compact-live-rows", type=int, help="Experimental Spark live-row compact cutoff")
     args = parser.parse_args()
-    rows = tuple(int(value) for value in args.rows.split(",")) if args.rows else (DRAFT_CAPACITIES if args.role == "coordinator" else TARGET_CAPACITIES)
+    rows = tuple(int(value) for value in args.rows.split(",")) if args.rows else (DRAFT_CAPACITIES if args.role == "coordinator" else spark_target_capacities(args.role))
     if (
         not rows
         or len(set(rows)) != len(rows)
