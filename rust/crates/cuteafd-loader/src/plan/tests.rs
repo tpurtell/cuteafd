@@ -3057,7 +3057,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     three_inst["quantization_config"]["codebook"] = json!("3inst");
     let report = plan(snapshot(three_inst, &tensors).path(), &quant_options(4)).unwrap();
     let reason = &rejected(&report, Component::RoutedExpert)[0];
-    assert!(reason.contains("quantization_config.codebook=\"3inst\": this build runs the MCG or MUL1 codebook"), "{reason}");
+    assert!(reason.contains("quantization_config.codebook=\"3inst\": this build runs the MCG, MUL1 or FITQ codebook"), "{reason}");
 
     let mut mul1 = config.clone();
     mul1["quantization_config"]["codebook"] = json!("mul1");
