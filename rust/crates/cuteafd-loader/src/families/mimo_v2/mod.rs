@@ -14,3 +14,4 @@ pub use qkv::{checkpoint_tp, FusedQkvLayout, QkvSegment};
 pub use workspace::{MimoAttentionWorkspace, MimoExpertInput, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
 pub mod draft_config;
 pub mod admission;
+pub mod bms;

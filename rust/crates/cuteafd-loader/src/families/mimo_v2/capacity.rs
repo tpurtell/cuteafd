@@ -102,6 +102,22 @@ fn reserve(costs: &mut Vec<MemoryReservation>, name: &str, bytes: u64) {
     }
 }
 
+/// One rank's BMS owners (RFC #402 C8), allocated with its KV pages: open-page staging for
+/// every request slot (one per ring), the seal list and the rows of its widest launch (a
+/// prefill unit, or a verify step). None unless the full-attention records are BMS pages.
+fn bms_owners(cfg: &MimoV2Config, layers: usize, ranks: usize, options: &MimoCapacityOptions,
+    runtime: &MimoRankRuntime) -> Result<Vec<MemoryReservation>, CacheGeometryError> {
+    let share = cfg.head_split(ranks).map_err(|_| CacheGeometryError::Unsupported {
+        family: "mimo_v2", what: "KV heads cannot be partitioned over selected ranks" })?;
+    let Some(bms) = super::bms::MimoBmsRank::new(&share, options.kv_cache, layers) else { return Ok(Vec::new()) };
+    let decode_rows = super::decode_graph::MIMO_DECODE_ROWS;
+    let launch_rows = runtime.workspaces.iter().map(|(_, workspace)| workspace.rows).max().unwrap_or(0);
+    let launch_rows = usize::try_from(launch_rows).map_err(|_| CacheGeometryError::Overflow("MiMo BMS launch rows"))?
+        .max(decode_rows);
+    let slots = usize::try_from(options.rings).map_err(|_| CacheGeometryError::Overflow("MiMo BMS slots"))?;
+    bms.owners(slots, decode_rows, launch_rows)
+}
+
 /// This builder intentionally does not invent missing runtime reservations.
 /// The engine obtains native/module/draft/transport costs before it calls this
 /// function, then hands the resulting profile to the shared capacity resolver.
@@ -259,6 +275,7 @@ pub fn mimo_capacity_profiles(
                 what: error.to_string() })?;
         reserve(&mut costs, "state.active_rings.tail", tail);
         reserve(&mut costs, "state.fixed", storage.fixed_state_bytes);
+        costs.extend(bms_owners(cfg, resident_options.layers, resident_options.coordinator_ranks, options, runtime)?);
         post_target_kv.push(DeviceCosts {
             device: runtime.device,
             reservations: costs.clone(),
@@ -521,6 +538,68 @@ mod tests {
                         || cost.name.starts_with("decode.")
                         || cost.name.starts_with("loading.")
                         || cost.name == "native.modules"));
+            }
+        }
+    }
+
+    /// `options` with full-attention records `full` everywhere (capacity and workspaces).
+    fn with_full(mut options: MimoCapacityOptions, full: cuteafd_core::MimoServingKvLayout) -> MimoCapacityOptions {
+        options.kv_cache.full = full;
+        for rank in &mut options.ranks {
+            for (_, workspace) in &mut rank.workspaces { workspace.kv_cache = options.kv_cache; }
+        }
+        options
+    }
+
+    #[test]
+    fn bms_pages_charge_named_owners_and_leave_every_k1_charge_unchanged() {
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, MimoServingKvLayout::{Bms, Integer}};
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), Some(1));
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
+        let names = |device: &DeviceCosts| device.reservations.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        let charged = |device: &DeviceCosts, name: &str| device.reservations.iter().find(|r| r.name == name).map(|r| r.bytes);
+        for ranks in [1, 2] {
+            // Default records: no BMS owner and no staging-slot plane, the pool as before.
+            let legacy = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks), &options(ranks)).unwrap();
+            for device in &legacy.steady.devices {
+                assert!(names(device).iter().all(|name| !name.starts_with("kv bms") && !name.ends_with(".bms_slots")));
+                assert_eq!(device.pool_unit_bytes, 64 * 1440 / ranks as u64 + 65 * 4);
+            }
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr] {
+                let k1 = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks),
+                    &with_full(options(ranks), Integer(layout.token_rows()))).unwrap();
+                let bms = mimo_capacity_profiles(&checkpoint, &cfg, weights(ranks),
+                    &with_full(options(ranks), Bms(layout))).unwrap();
+                let heads = cfg.full_kv_heads / ranks;
+                let page = BmsPageLayout::gqa_rows(layout, heads, 192, 128, 64);
+                let channels = layout.channels(heads, 192, 128) as u64;
+                for (k1, bms) in k1.steady.devices.iter().zip(&bms.steady.devices) {
+                    // Pool slope: one BMS layer's page stride (records + headers) per 64 rows.
+                    assert_eq!(bms.pool_unit_bytes, page.stride() as u64 + 65 * 4);
+                    assert_eq!(k1.pool_unit_bytes, 64 * page.record as u64 + 65 * 4);
+                    // Named owners, exact: 20 slots x 1 BMS layer x 64 rows, the seal list of
+                    // 20 slots + 4096 / 64 launch pages, the widest launch's rows.
+                    assert_eq!(charged(bms, "kv bms open pages"), Some(20 * 64 * channels * 2));
+                    assert_eq!(charged(bms, "kv bms seal list"), Some((20 + 64) * 16));
+                    assert_eq!(charged(bms, "kv bms launch rows"), Some(4096 * channels * 2));
+                    assert_eq!(charged(bms, "prefill.bms_slots"), Some(4096 * 4));
+                    assert_eq!(charged(bms, "decode.bms_slots"), Some(256));
+                    // Marks grow by exactly the open-page segment; every other K1 charge is unchanged.
+                    let marks = |device| charged(device, "prefix.exact_mark_arena").unwrap();
+                    assert_eq!(marks(bms) - marks(k1), 42 * 64 * channels * 2);
+                    let added = ["kv bms open pages", "kv bms seal list", "kv bms launch rows", "prefill.bms_slots",
+                        "decode.bms_slots"];
+                    let kept = |device: &DeviceCosts| device.reservations.iter()
+                        .filter(|r| !added.contains(&r.name.as_str()) && !r.name.starts_with("prefix.exact_mark_arena"))
+                        .cloned().collect::<Vec<_>>();
+                    assert_eq!(kept(bms), kept(k1));
+                    assert!(names(bms).iter().all(|name| !name.contains("other")));
+                }
+                for (k1, bms) in k1.post_target_kv.iter().zip(&bms.post_target_kv) {
+                    assert_eq!(names(bms).len(), names(k1).len() + 3, "BMS owners live with the KV pages");
+                }
             }
         }
     }
