@@ -60,8 +60,8 @@ impl Step5KvFormats {
             "csa_attention_kv_i8" => csa && self.full == GqaPlaneServingLayout::I8,
             "csa_attention_kv_i8_i4" => csa && self.full == GqaPlaneServingLayout::I8I4,
             "csa_attention_kv_i4" => csa && self.full == GqaPlaneServingLayout::I4,
-            "csa_attention_kv_i8_i4m" | "bms_seal_kv_i8_i4m" => csa && self.full == GqaPlaneServingLayout::I8I4m,
-            "csa_attention_kv_i4m" | "bms_seal_kv_i4m" => csa && self.full == GqaPlaneServingLayout::I4m,
+            "csa_attention_kv_i8_i4m" | "bms_seal_kv_i8_i4m" | "bms_seal_from_kv_i8_i4m" => csa && self.full == GqaPlaneServingLayout::I8I4m,
+            "csa_attention_kv_i4m" | "bms_seal_kv_i4m" | "bms_seal_from_kv_i4m" => csa && self.full == GqaPlaneServingLayout::I4m,
             _ => false,
         }
     }

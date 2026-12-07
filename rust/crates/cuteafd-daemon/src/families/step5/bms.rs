@@ -5,7 +5,7 @@
 //!
 //! The family side of the shared BMS runtime:
 //! - programs: the K1 plane writers its open-page records use, the BMS selected reader and the
-//!   seal ([`programs`]); a launch refuses before any allocation while the manifest lacks one
+//!   two seals, from staging and from the launch rows ([`programs`]); a launch refuses before any allocation while the manifest lacks one
 //!   ([`require_programs`]);
 //! - writes: the compact K1 producer writes open-page records exactly as for `i4` / `i8:i4`;
 //!   the stage also zeroes a page's headers when it writes the page's row 0
@@ -15,8 +15,8 @@
 //!   shared scheduler seals after the host commit through [`crate::shared::bms_seal`];
 //! - prefix: the write frontier is the last sealed page boundary, and a mark carries the
 //!   open-page segment ([`cuteafd_core::BmsMarkSegment`]).
-use crate::shared::bms_kernels::{bind_seal, require_exported, seal_name, ProgramSealer, RankSealer, SealGeometry,
-    SealPlane};
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, staging_slot_stride, BmsKernelsNotExported,
+    ProgramSealer, RankSealer, SealGeometry, SealPlane};
 use crate::shared::bms_seal::PrefillSealer;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, BmsKernelsNotExported, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
@@ -37,7 +37,7 @@ pub(super) fn programs(formats: Step5KvFormats) -> Vec<String> {
         if !names.contains(&writer) { names.push(writer); }
     }
     names.push(format!("{CSA_PREFIX}_csa_attention{}", bms.program_suffix()));
-    names.push(seal_name(CSA_PREFIX, bms.program_suffix()));
+    names.extend(seal_names(CSA_PREFIX, bms.program_suffix()));
     names
 }
 
@@ -55,14 +55,13 @@ pub(super) fn plane_channels(bms: GqaBmsKvLayout, groups: usize) -> Vec<(bool, u
     if bms.key_means() { vec![(true, 0), (false, plane)] } else { vec![(false, 0)] }
 }
 
-/// The seal export's geometry for one rank: every BMS plane of `i4m` and `i8:i4m` is a 192-dim
-/// `i4` plane of the rank's KV heads, so one export seals all of them.
+/// The seal exports' geometry for one rank: every BMS plane of `i4m` and `i8:i4m` is a 192-dim
+/// `i4` plane of the rank's KV heads, so one pair of exports seals all of them.
 pub(super) fn seal_geometry(cache: &Step5CacheLayout, groups: usize, storage: Step5BmsRank) -> Result<SealGeometry> {
     let bms = cache.full_format.bms_layout().context("Step-5 BMS seal without BMS CSA pages")?;
     let [key, value] = cuteafd_core::BmsPageLayout::gqa_planes(bms, groups, HEAD_DIM, KV_BMS_SEAL_ROWS);
     ensure!(!bms.key_means() || key == value, "Step-5 BMS K and V plane pages differ");
-    Ok(SealGeometry { kv_cache: cache.full_format.label(), page: value,
-        row_bytes: storage.staging.channels * 2, slot_bytes: storage.staging.slot_bytes()? })
+    Ok(SealGeometry { kv_format: cache.full_format.label(), page: value, channels: storage.staging.channels })
 }
 
 /// The units of a prefill call of `rows` rows from position `start`, relative to the call: the
@@ -199,30 +198,33 @@ pub(super) unsafe fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Progra
     ensure!(caches.len() == stages.len(), "Step-5 BMS sealer rank inventory");
     let first = caches.first().context("Step-5 BMS sealer without ranks")?.borrow();
     let Some(bms) = first.layout().full_format.bms_layout() else { return Ok(None) };
-    let name = seal_name(CSA_PREFIX, bms.program_suffix());
+    let suffix = bms.program_suffix();
     drop(first);
     let mut ranks = Vec::with_capacity(caches.len());
     for (owner, stage) in caches.iter().zip(stages) {
         let cache = owner.borrow();
         let device = cache.stream.device;
         let mut planes = vec![Vec::new(); layers];
-        let (programs, list) = match cache.bms() {
+        let (programs, list, slot_stride) = match cache.bms() {
             Some(storage) => {
                 let state = &cache.layout().ranks[cache.rank()];
                 let groups = state.regions[0].query_heads / 16;
                 let geometry = seal_geometry(cache.layout(), groups, storage.plan)?;
-                let program = device.run(|| bind_seal(programs, &name, geometry))?;
+                let program = device.run(|| bind_seals(programs, CSA_PREFIX, suffix, geometry))?;
+                let stride = geometry.page.stride();
                 for (at, region) in state.regions.iter().enumerate() {
                     let (key, value) = cache.csa_planes(region.layer)?;
                     let layer = planes.get_mut(region.layer).context("Step-5 BMS layer outside the model")?;
                     for (is_key, channel) in plane_channels(bms, groups) {
+                        let pool = if is_key { key } else { value };
+                        ensure!(pool.bytes % stride == 0, "Step-5 CSA pool of {} B is not whole {stride} B pages", pool.bytes);
                         layer.push(SealPlane { program: 0,
-                            rows: storage.launch_rows.buffer.ptr.wrapping_byte_add(channel * 2),
                             staging: storage.staging_layer(0, at)?.ptr.wrapping_byte_add(channel * 2),
-                            pool: if is_key { key.ptr } else { value.ptr } });
+                            cache: pool.ptr, pages: i64::try_from(pool.bytes / stride)?,
+                            rows: storage.launch_rows.buffer.ptr.wrapping_byte_add(channel * 2) });
                     }
                 }
-                (vec![program], storage.seal_list.buffer)
+                (vec![program], storage.seal_list.buffer, staging_slot_stride(storage.plan.staging)?)
             }
             // A rank without CSA layers seals nothing; it still takes the ordered list upload.
             None => continue,
@@ -231,9 +233,10 @@ pub(super) unsafe fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Progra
         // are this rank's admitted allocations on `device`, owned by `cache` and `stage`, which
         // outlive the sealer (this function's contract). Each plane's views start at its
         // channel inside a `[K | V]` row of `storage.staging.channels` BF16 channels, so the
-        // geometry's rows (`row_bytes` apart), every slot's staging (`slot_bytes` apart) and
-        // every pool page stay inside their buffers; `program` was bound on `device` above.
-        ranks.push(unsafe { RankSealer::new(device, stage.stream.raw, programs, list, planes) }?);
+        // geometry's launch rows (`channels` apart), every slot's staging (`slot_stride` apart)
+        // and the pool's `pages` pages stay inside their buffers; `program` was bound on
+        // `device` above.
+        ranks.push(unsafe { RankSealer::new(device, stage.stream.raw, programs, list, slot_stride, planes) }?);
     }
     Ok(Some(ProgramSealer::new(ranks)))
 }
@@ -250,9 +253,10 @@ mod tests {
     #[test]
     fn bms_formats_need_their_writers_reader_and_seal_and_refuse_without_them() {
         assert_eq!(programs(formats(GqaPlaneServingLayout::I4m)), ["step5_pack_int_kv_plane_i4",
-            "step5_csa_attention_kv_i4m", "step5_bms_seal_kv_i4m"]);
+            "step5_csa_attention_kv_i4m", "step5_bms_seal_kv_i4m", "step5_bms_seal_from_kv_i4m"]);
         assert_eq!(programs(formats(GqaPlaneServingLayout::I8I4m)), ["step5_pack_int_kv_plane_i8",
-            "step5_pack_int_kv_plane_i4", "step5_csa_attention_kv_i8_i4m", "step5_bms_seal_kv_i8_i4m"]);
+            "step5_pack_int_kv_plane_i4", "step5_csa_attention_kv_i8_i4m", "step5_bms_seal_kv_i8_i4m",
+            "step5_bms_seal_from_kv_i8_i4m"]);
         // Every existing format needs nothing new and is never refused here.
         for full in [GqaPlaneServingLayout::Bf16, GqaPlaneServingLayout::Fp8, GqaPlaneServingLayout::I8,
             GqaPlaneServingLayout::I8I4, GqaPlaneServingLayout::I4] {
@@ -262,7 +266,7 @@ mod tests {
         // Today's manifests export the K1 writers only: i4m refuses, naming what is absent.
         let k1 = |name: &str| name.starts_with("step5_pack_int_kv_plane_");
         let error = require_programs(formats(GqaPlaneServingLayout::I4m), k1).unwrap_err();
-        assert_eq!(error.missing, "step5_csa_attention_kv_i4m, step5_bms_seal_kv_i4m");
+        assert_eq!(error.missing, "step5_csa_attention_kv_i4m, step5_bms_seal_kv_i4m, step5_bms_seal_from_kv_i4m");
         let message = error.to_string();
         assert!(message.contains("step5 GQA_KV_CACHE=i4m needs BMS kernels this build does not export"), "{message}");
         assert!(message.contains("PROGRAMS.json"), "{message}");
@@ -417,9 +421,9 @@ mod tests {
             let storage = layout.bms_rank(0, 4, 16, 64).unwrap().unwrap();
             assert_eq!(storage.staging.channels, channels);
             let geometry = seal_geometry(&layout, 4, storage).unwrap();
-            assert_eq!((geometry.page.rows, geometry.page.header, geometry.row_bytes), (64, 400, channels * 2));
-            assert_eq!(geometry.slot_bytes, storage.staging.layers * 64 * channels * 2);
-            assert_eq!(geometry.kv_cache, full.label());
+            assert_eq!((geometry.page.rows, geometry.page.header, geometry.channels), (64, 400, channels));
+            assert_eq!(staging_slot_stride(storage.staging).unwrap(), (storage.staging.layers * 64 * channels) as i64);
+            assert_eq!(geometry.kv_format, full.label());
         }
     }
 }

@@ -1691,8 +1691,9 @@ carries the open-page segment of its rank's CSA layers. SWA and native-MTP rings
 their own records and refuse BMS values, and `i4mr`/`i8:i4mr` are refused because 192-dim
 heads are not whole 128-point RHT blocks. A BMS launch prefills every request alone (no
 packed prefill). Step-5 serves these values once its build exports
-`step5_csa_attention_kv_i4m` / `step5_csa_attention_kv_i8_i4m` and `step5_bms_seal_kv_i4m` /
-`step5_bms_seal_kv_i8_i4m`; until then a launch naming one fails closed before any
+`step5_csa_attention_kv_i4m` / `step5_csa_attention_kv_i8_i4m` and both seals of its value,
+`step5_bms_seal_kv_i4m` and `step5_bms_seal_from_kv_i4m` / `step5_bms_seal_kv_i8_i4m` and
+`step5_bms_seal_from_kv_i8_i4m`; until then a launch naming one fails closed before any
 allocation, naming the programs `PROGRAMS.json` lacks. Ergo stores no 4-bit KV at all
 (full and SWA layers take `bf16`, `fp8`, `i8`), so it refuses every BMS value.
 
