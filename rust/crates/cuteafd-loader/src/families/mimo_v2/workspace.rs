@@ -121,8 +121,9 @@ macro_rules! workspace_buffers {
         }
 
         impl MimoWorkspaceLayout {
+            /// Every allocated buffer; a zero-byte entry is a plane this shape does not have.
             pub fn device_buffers(&self) -> impl Iterator<Item = (&'static str, u64)> {
-                [$( (stringify!($field), self.$field), )+].into_iter()
+                [$( (stringify!($field), self.$field), )+].into_iter().filter(|&(_, bytes)| bytes > 0)
             }
 
             pub fn device_bytes(&self) -> Result<u64, CacheGeometryError> {
@@ -145,7 +146,7 @@ workspace_buffers! {
     h, x, query, attn, delta, kv_step, kv_wide, step_inputs, slots,
     step_slots, ring_slots, seq_first, page_table, scratch, logits,
     router_logits, route_ids, route_weights, wire, zero_plane,
-    ids, select, head_workspace,
+    ids, select, head_workspace, bms_slots,
 }
 
 fn bytes(label: &'static str, dims: &[u64]) -> Result<u64, CacheGeometryError> {
@@ -160,7 +161,7 @@ impl MimoWorkspaceLayout {
     /// own pinned source; the base extent must cover diagnostic whole-buffer use.
     pub fn ordered_host_bytes(&self, waves: u64) -> Result<u64, CacheGeometryError> {
         if waves == 0 { return Err(CacheGeometryError::Overflow("MiMo ordered slot count")); }
-        [self.step_inputs, self.slots, self.ring_slots, self.seq_first, self.page_table, self.ids]
+        [self.step_inputs, self.slots, self.ring_slots, self.seq_first, self.page_table, self.ids, self.bms_slots]
             .into_iter().try_fold(0u64, |sum, bytes| {
                 bytes.checked_div(waves)?.checked_mul(waves - 1)?.checked_add(bytes)?.checked_add(sum)
             }).ok_or(CacheGeometryError::Overflow("MiMo ordered host tables"))
@@ -271,6 +272,12 @@ impl MimoWorkspaceLayout {
             } else {
                 256
             },
+            // BMS pages: each row's open-page staging slot (`i32`, -1 unstaged), beside the KV slots.
+            bms_slots: if options.kv_cache.full.bms_layout().is_some() {
+                bytes("MiMo BMS staging slots", &[live, 4])?
+            } else {
+                0
+            },
         };
         layout.device_bytes()?;
         Ok(layout)
@@ -313,6 +320,25 @@ mod tests {
         assert!(!mixed.shares_prefill_kv_wide());
         assert!(MimoWorkspaceLayout::new(&cfg, legacy).unwrap().kv_wide > 256);
         assert_eq!(MimoWorkspaceLayout::new(&cfg, mixed).unwrap().kv_wide, 256);
+    }
+
+    #[test]
+    fn bms_pages_add_only_a_staging_slot_plane_to_k1_workspaces() {
+        use cuteafd_core::{GqaBmsKvLayout, MimoServingKvLayout::{Bms, Integer}};
+        let cfg = MimoV2Config::from_hf(&mimo_pro_config()).unwrap();
+        for (decode, rows, waves) in [(false, 4096, 1), (false, 2048, 3), (true, 64, 1)] {
+            let shape = MimoWorkspaceOptions { decode, rows, waves, ..options() };
+            assert_eq!(MimoWorkspaceLayout::new(&cfg, shape).unwrap().device_buffers().count(), 23, "no plane for other records");
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m, GqaBmsKvLayout::I8I4mr] {
+                let with = |full| MimoWorkspaceOptions { kv_cache: MimoKvFormats { full, ..shape.kv_cache }, ..shape };
+                let k1 = MimoWorkspaceLayout::new(&cfg, with(Integer(layout.token_rows()))).unwrap();
+                let bms = MimoWorkspaceLayout::new(&cfg, with(Bms(layout))).unwrap();
+                assert_eq!(bms.bms_slots, (rows * waves * 4).max(256));
+                assert_eq!(MimoWorkspaceLayout { bms_slots: 0, ..bms.clone() }, k1);
+                assert_eq!(bms.ordered_host_bytes(waves).unwrap() - k1.ordered_host_bytes(waves).unwrap(),
+                    bms.bms_slots / waves * (waves - 1) + bms.bms_slots);
+            }
+        }
     }
 
     #[test]
