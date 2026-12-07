@@ -28,7 +28,7 @@ const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
     Scope::Declared,
-    "engine.rs:652 TP1 whole decode step is rank-local; engine.rs:663 TP2 run_pair records run_phases(Some(rank)): push/wait per reduction :715 and the DIRECT head gather :729 inside each rank's step",
+    "engine.rs:692 TP1 whole decode step is rank-local; engine.rs:706 TP2 run_pair records run_phases(Some(rank)): push/wait per reduction :758 and the DIRECT head gather :772 inside each rank's step",
 )];
 
 /// TP2 graphs capture peer pushes and waits: the rank count is the dependency.
@@ -744,6 +744,8 @@ mod tests {
         banks: [RefCell<GraphBank<Key, Exec>>; 2],
         refused: RefCell<HashSet<Key>>,
         log: RefCell<Vec<String>>,
+        /// The live-rows scope each recording and launch ran under.
+        scoped: RefCell<Vec<(String, Option<usize>)>>,
         made: Cell<usize>,
         dropped: Rc<Cell<usize>>,
     }
@@ -768,13 +770,18 @@ mod tests {
                 banks: [bank()?, bank()?],
                 refused: RefCell::default(),
                 log: RefCell::default(),
+                scoped: RefCell::default(),
                 made: Cell::new(0),
                 dropped: Rc::default(),
             })
         }
 
         fn step(&self, key: Key, capture: bool, fault: Fault) -> Result<Pair> {
-            let log = |entry: String| self.log.borrow_mut().push(entry);
+            let log = |entry: String| {
+                let live = crate::families::lfm3::live_rows::live_count();
+                self.scoped.borrow_mut().push((entry.clone(), live));
+                self.log.borrow_mut().push(entry);
+            };
             pair_step(
                 [&self.banks[0], &self.banks[1]],
                 &self.refused,
@@ -809,7 +816,13 @@ mod tests {
         }
 
         fn take_log(&self) -> Vec<String> {
+            self.scoped.borrow_mut().clear();
             std::mem::take(&mut *self.log.borrow_mut())
+        }
+
+        fn take_scoped(&self) -> Vec<(String, Option<usize>)> {
+            self.log.borrow_mut().clear();
+            std::mem::take(&mut *self.scoped.borrow_mut())
         }
     }
 
@@ -870,6 +883,98 @@ mod tests {
             assert_eq!(pairs.step(next, true, Fault::None)?, Pair::Launched);
             assert_eq!(pairs.resident(next), [true, true]);
         }
+        Ok(())
+    }
+
+    /// #322 live rows ON with #358 TP2 pairs. A whole step keys by its
+    /// zero-waste bucket, never by its live count: every live count of a
+    /// bucket replays the one pair both ranks captured for it, and both ranks
+    /// record and launch under the live scope the engine sets before either
+    /// branch. A one-rank capture or commit failure of a bucket still rolls
+    /// the pair back, launches neither rank and never recaptures.
+    #[test]
+    fn live_rows_pairs_replay_per_bucket_under_one_scope_and_roll_back() -> Result<()> {
+        use crate::families::lfm3::live_rows::{self, step_rows};
+        let both = |step: &str, live: usize| {
+            [0, 1].map(|rank| (format!("{step}{rank}"), Some(live))).to_vec()
+        };
+        let launched = |live| both("launch", live);
+        let pairs = Pairs::new()?;
+        // Startup prewarm runs each bucket at its full width (live == bucket).
+        for bucket in [4, 8] {
+            let _live = live_rows::scope(Some(bucket));
+            let key = Key::decode_step(bucket, 64, 0);
+            assert_eq!(pairs.step(key, true, Fault::None)?, Pair::Launched);
+            let mut expected = both("record", bucket);
+            expected.extend(both("commit", bucket));
+            expected.extend(launched(bucket));
+            assert_eq!(pairs.take_scoped(), expected);
+        }
+        // Serving: live 2..=8 pads to the 4 and 8 rungs and replays those pairs.
+        for live in 2..=8 {
+            let bucket = step_rows(live, 64, true);
+            assert!(bucket == 4 || bucket == 8, "live={live}");
+            let _live = live_rows::scope(Some(live));
+            assert_eq!(pairs.step(Key::decode_step(bucket, 64, 0), false, Fault::None)?, Pair::Launched);
+            assert_eq!(pairs.take_scoped(), launched(live), "live={live}: both ranks replay bucket {bucket}");
+        }
+        for bank in &pairs.banks {
+            assert_eq!(bank.borrow().len(), 2, "one pair per bucket, never per live count");
+        }
+        // A one-rank failure on the 16 rung (live 9..=16), either rank.
+        for (fault, slot) in [(Fault::Capture(1), 0), (Fault::Commit(0), 1)] {
+            let key = Key::decode_step(16, 64, slot);
+            {
+                let _live = live_rows::scope(Some(16));
+                assert_eq!(pairs.step(key, true, fault)?, Pair::Eager, "{fault:?}");
+                let scoped = pairs.take_scoped();
+                assert!(!scoped.is_empty() && scoped.iter().all(|(_, live)| *live == Some(16)), "{fault:?}");
+                assert!(scoped.iter().all(|(entry, _)| !entry.starts_with("launch")), "{fault:?}: {scoped:?}");
+            }
+            assert_eq!(pairs.resident(key), [false, false], "{fault:?}");
+            for live in 9..=16 {
+                assert_eq!(step_rows(live, 64, true), 16);
+                let _live = live_rows::scope(Some(live));
+                for capture in [true, false] {
+                    assert_eq!(pairs.step(key, capture, Fault::None)?, Pair::Eager, "{fault:?} live={live}");
+                }
+                assert!(pairs.take_log().is_empty(), "{fault:?}: the refused bucket recaptured at live={live}");
+            }
+        }
+        assert_eq!(pairs.dropped.get(), pairs.made.get() - 4, "only the 4 and 8 pairs survive");
+        for bank in &pairs.banks {
+            let bank = bank.borrow();
+            assert_eq!(bank.len(), 2);
+            assert_eq!(bank.device_snapshot_for_test().expect("attached").pending_capture, 0);
+        }
+        // Unaffected buckets still replay; the scope ends with the step.
+        {
+            let _live = live_rows::scope(Some(3));
+            assert_eq!(pairs.step(Key::decode_step(4, 64, 0), false, Fault::None)?, Pair::Launched);
+            assert_eq!(pairs.take_scoped(), launched(3));
+        }
+        assert_eq!(live_rows::live_count(), None);
+
+        // The engine binds that order: one header upload per rank and the live
+        // scope precede the TP1/TP2 split, and only TP1 widens after its
+        // executable at the live count (TP2 gathers and widens its bucket in-graph).
+        let engine = include_str!("engine.rs");
+        let step = &engine[engine.find("fn verify_and_head_with").unwrap()..];
+        let step = &step[..step.find("\n    fn run_phases").unwrap()];
+        let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("verify_and_head_with lacks {needle}"));
+        let header = at(".then(|| cuteafd_ffi::DecodeStepHeader::new(live_tokens, rows, false))");
+        let upload = at("r.work.upload_header(&r.stream, header)?;");
+        let scope = at("let _live = live_rows::scope(live);");
+        let split = at("let Some(x) = self.exchange.as_ref() else {");
+        let tp1 = at("bank.run(0, &lead.stream, key, prewarm, coverage, body)");
+        let widen = at("self.live_widen(lead, live, rows, out)?;");
+        let tp2 = at("bank.run_pair(&self.ranks, key, prewarm, coverage,");
+        assert!(at("let Some(((bank, cycle), rows))") < header);
+        assert!(header < upload && upload < scope && scope < split, "header, upload and scope precede both branches");
+        assert!(split < tp1 && tp1 < widen && widen < tp2, "the TP1 live widen follows its executable");
+        assert_eq!(step.matches("upload_header").count(), 1);
+        assert_eq!(step.matches("live_rows::scope").count(), 1);
+        assert_eq!(step.matches("live_widen").count(), 1);
         Ok(())
     }
 

@@ -596,7 +596,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Execute forward and terminal vocabulary head together inside one graph cycle.
-    /// A full TP1 decode step is one executable: target, last finish, head and widen.
+    /// A full TP1 decode step is one executable: target, last finish, head and widen
+    /// (a bucketed step widens after it, at its live count); TP2 replays a pair.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_head(
         &self,
