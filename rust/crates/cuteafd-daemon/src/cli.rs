@@ -1870,8 +1870,9 @@ pub(crate) struct NativeServeArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`):
     /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
-    /// `deepseek_v41` captures buckets on `on` (failing closed when `*_live` symbols or route
-    /// thresholds are missing) and stays on exact-row graphs on `auto` until it qualifies.
+    /// `deepseek_v41` is qualified: `on` captures buckets (failing closed when `*_live` symbols
+    /// or route thresholds are missing) and `auto` does the same but keeps exact-row graphs
+    /// when anything is missing.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed backbone expert routes by phase (disable with =false).

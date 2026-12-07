@@ -9111,7 +9111,9 @@ def test_glm_flash_decode_graph_buckets_dispatch_and_fail_closed(tmp_path, graph
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_v41_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+def test_v41_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # V4.1 is qualified (#383): unset reaches serve-native as its auto default (buckets on
+    # when every live symbol is present); explicit values are forwarded, `on` failing closed there.
     keys = (
         "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nRTX_GPUS=1\nRTX_EXPERT_LAYERS=0\n"
         f"DECODE_GRAPHS={graphs}\n"
