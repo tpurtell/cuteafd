@@ -13,7 +13,9 @@
 //! captured, so decode graphs and their census are unchanged, and only on steps that complete a
 //! page. A family without BMS pages has no sealer and nothing here runs.
 use anyhow::{Context, Result};
-use cuteafd_core::{committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_unit_end,
+    KV_BMS_SEAL_ROWS};
+use super::prefill_pipeline::{sequence_units, Unit};
 use std::ops::Range;
 
 /// One 64-token page of one request to seal: the pool page holding it, its first row in that
@@ -86,6 +88,22 @@ pub(crate) fn append_pieces(rows: Range<usize>, bms: bool) -> impl Iterator<Item
         at = end;
         piece
     }))
+}
+
+/// [`sequence_units`] of a prefill call of `span` rows resuming at position `start` (rows stay
+/// relative to the call). On BMS pages (`bms`) a call resuming inside a page (an exact restore,
+/// a later chunk or turn) finishes that page in its own first unit
+/// ([`cuteafd_core::prefill_unit_end`]: no later row may overwrite its staged rows before it
+/// seals), and the page-aligned rest is cut as usual. Without BMS pages, or from a page
+/// boundary, exactly [`sequence_units`].
+pub(crate) fn call_units(bms: bool, start: usize, span: usize, unit_rows: usize, waves: usize, layers: usize)
+    -> Result<Vec<Unit>> {
+    if !bms || start % KV_BMS_SEAL_ROWS == 0 { return sequence_units(span, unit_rows, waves, layers); }
+    let lead = prefill_unit_end(start, start + span, unit_rows)? - start;
+    let rest = if lead < span { sequence_units(span - lead, unit_rows, waves, layers)? } else { Vec::new() };
+    Ok(std::iter::once(0..lead).chain(rest.into_iter().map(|unit| unit.rows.start + lead..unit.rows.end + lead))
+        .enumerate().map(|(index, rows)| Unit { index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers,
+            slot: index % waves, barrier: false }).collect())
 }
 
 /// One prefill launch's seals: each member's unit of its call, merged for one launch per
@@ -195,6 +213,34 @@ mod tests {
             (SealSite::PrefillAfter { layer: 0 }, staged(127..128))]);
         // Short prompts launch nothing.
         assert!(prefill(40, &[40], 4).is_empty());
+    }
+
+    /// A BMS call resuming mid-page finishes its page in its own unit; every unit then passes
+    /// the prefill rule, and a call from a page boundary (or without BMS) plans as before.
+    #[test]
+    fn resumed_calls_finish_their_page_first() {
+        let rows = |units: Vec<Unit>| units.into_iter().map(|unit| (unit.rows, unit.slot)).collect::<Vec<_>>();
+        for start in [0, 64, 4096] {
+            assert_eq!(call_units(true, start, 5000, 2048, 2, 4).unwrap(), sequence_units(5000, 2048, 2, 4).unwrap());
+        }
+        assert_eq!(call_units(false, 100, 5000, 2048, 2, 4).unwrap(), sequence_units(5000, 2048, 2, 4).unwrap());
+        // A restore at 100: rows 100..128 first, then 2048-row units from the page boundary.
+        assert_eq!(rows(call_units(true, 100, 5000, 2048, 2, 4).unwrap()),
+            [(0..28, 0), (28..2076, 1), (2076..4124, 0), (4124..5000, 1)]);
+        // A call inside one page is one unit.
+        assert_eq!(rows(call_units(true, 100, 20, 2048, 3, 4).unwrap()), [(0..20, 0)]);
+        for start in [1, 63, 100, 4095] {
+            for span in [1, 27, 28, 29, 300, 8192] {
+                let units = call_units(true, start, span, 2048, 3, 43).unwrap();
+                assert_eq!(units.last().unwrap().rows.end, span);
+                for (index, unit) in units.iter().enumerate() {
+                    assert_eq!((unit.index, unit.slot, unit.layers.clone()), (index, index % 3, 0..43));
+                    assert!(index == 0 || unit.rows.start == units[index - 1].rows.end);
+                    prefill_seals(start + unit.rows.start..start + unit.rows.end, start + span)
+                        .unwrap_or_else(|error| panic!("{start}+{span} unit {:?}: {error}", unit.rows));
+                }
+            }
+        }
     }
 
     #[test]

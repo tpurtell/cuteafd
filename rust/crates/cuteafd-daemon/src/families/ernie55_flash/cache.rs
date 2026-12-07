@@ -31,6 +31,19 @@ pub(crate) struct Span<'a> {
     pub pages: &'a [u32],
 }
 
+/// One member of a batch as BMS pages see it (RFC #402 C4): its rows `start..start + rows` at
+/// `first_row` of the launch, of a call ending at `end` (a prefill call; a decode or verify
+/// window ends with its rows), on pool `units`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BmsMember {
+    pub slot: usize,
+    pub start: usize,
+    pub rows: usize,
+    pub end: usize,
+    pub first_row: usize,
+    pub units: Vec<u32>,
+}
+
 /// E2 metadata for one ordered prefill unit (or ordinary decode batch).
 /// All input spans use distinct state slots. Positions are absolute; compressed
 /// page ownership is the shared prefix allocation, never a ring index.
@@ -45,6 +58,10 @@ pub(crate) struct HcaBatch {
     pub swa_read_slots: Vec<[i32; WINDOW]>,
     /// (temporary record, committed ring record), applied after all reads.
     pub swa_commit: Vec<(i32, i32)>,
+    /// Members for BMS pages: their staging rows and, in prefill, their page seals.
+    pub members: Vec<BmsMember>,
+    /// A prefill unit (seals complete pages around attention); decode and verify seal at commit.
+    pub prefill: bool,
 }
 
 impl HcaBatch {
@@ -52,8 +69,9 @@ impl HcaBatch {
     /// The initial frontier is fixed at call entry, independent of how many
     /// older units have completed; the shared schedule enforces causal layer
     /// order. Singleton unit offsets are relative to the submitted span.
+    /// `ends`: each sequence's prefill call end (its whole call, every unit).
     pub fn for_unit(unit: &crate::shared::prefill_pipeline::Unit, placements: &[Placement],
-        initial: &[usize], state_slots: usize, table_stride: usize,
+        initial: &[usize], ends: &[usize], state_slots: usize, table_stride: usize,
         pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Self> {
         let span = |seq: usize, start: usize, rows: usize| -> Result<Span<'_>> {
             let p = placements.get(seq).context("ERNIE prefill sequence")?;
@@ -62,10 +80,10 @@ impl HcaBatch {
             Self::check_pages(&p.units, start, rows, pool)?;
             Ok(Span { slot: p.slot, start, rows, pages: &p.units })
         };
-        let spans = if unit.segments.is_empty() {
+        let (spans, sequences) = if unit.segments.is_empty() {
             let start = initial.get(unit.sequence).context("ERNIE prefill initial frontier")?
                 .checked_add(unit.rows.start).context("ERNIE prefill source position")?;
-            vec![span(unit.sequence, start, unit.rows.len())?]
+            (vec![span(unit.sequence, start, unit.rows.len())?], vec![unit.sequence])
         } else {
             let mut spans = Vec::new();
             let mut offset = 0;
@@ -76,9 +94,41 @@ impl HcaBatch {
                 offset = segment.rows.end;
             }
             ensure!(offset == unit.rows.len(), "ERNIE packed unit extent");
-            spans
+            (spans, unit.segments.iter().map(|segment| segment.sequence).collect())
         };
-        Self::new(&spans, state_slots, table_stride)
+        let mut batch = Self::new(&spans, state_slots, table_stride)?;
+        for (member, sequence) in batch.members.iter_mut().zip(sequences) {
+            member.end = *ends.get(sequence).context("ERNIE prefill call end")?;
+            ensure!(member.end >= member.start + member.rows, "ERNIE prefill unit past its call");
+        }
+        batch.prefill = true;
+        Ok(batch)
+    }
+
+    /// Each row's open-page staging slot: every written row is staged, in its request slot or,
+    /// for a page a prefill unit seals from its own rows, in a scratch slot after the
+    /// `request_slots` ([`crate::shared::bms_kernels::mla_staging_slots`]).
+    pub fn staging_slots(&self, request_slots: usize) -> Result<Vec<i32>> {
+        crate::shared::bms_kernels::mla_staging_slots(request_slots, self.members.iter().map(|m|
+            (m.slot, m.start..m.start + m.rows, self.prefill.then_some((m.end, m.first_row)))))
+    }
+
+    /// Whether this launch seals BMS pages around attention, which a captured graph cannot
+    /// replay: such a unit runs eagerly (decode and verify seal at commit, outside graphs).
+    pub fn seals_pages(&self) -> bool {
+        self.prefill && self.members.iter().any(|m| cuteafd_core::prefill_seals(m.start..m.start + m.rows, m.end)
+            .map_or(true, |seals| !seals.is_empty()))
+    }
+
+    /// The page seals this launch runs around each MLA layer's attention (none outside prefill).
+    pub fn prefill_seals(&self) -> Result<crate::shared::bms_seal::PrefillSealer> {
+        let mut seals = crate::shared::bms_seal::PrefillSealer::default();
+        if self.prefill {
+            for m in &self.members {
+                seals.member(i32::try_from(m.slot)?, &m.units, HCA_SOURCE_PAGE, m.start..m.start + m.rows, m.end, m.first_row)?;
+            }
+        }
+        Ok(seals)
     }
 
     /// Shared Qwen scheduler's ordinary append/verify input after prefix COW.
@@ -109,7 +159,9 @@ impl HcaBatch {
             table_stride: self.table_stride,
             compressor: self.compressor[rows.clone()].iter().map(|r| [r[0], r[1], r[2]-rows.start as i32, r[3]-rows.start as i32, r[4]]).collect(),
             swa_write_slots: self.swa_write_slots[rows.clone()].to_vec(),
-            swa_read_slots: self.swa_read_slots[rows.clone()].to_vec(), swa_commit: self.swa_commit[rows].to_vec() })
+            swa_read_slots: self.swa_read_slots[rows.clone()].to_vec(), swa_commit: self.swa_commit[rows.clone()].to_vec(),
+            members: self.members[members].iter().map(|m| BmsMember { first_row: m.first_row - rows.start, ..m.clone() }).collect(),
+            prefill: self.prefill })
     }
 
     fn check_pages(units: &[u32], start: usize, rows: usize,
@@ -135,7 +187,7 @@ impl HcaBatch {
             positions: Vec::new(), sequence_ids: Vec::new(),
             compressed_pages: vec![-1; spans.len() * table_stride], table_stride,
             compressor: Vec::new(), swa_write_slots: Vec::new(), swa_read_slots: Vec::new(),
-            swa_commit: Vec::new(),
+            swa_commit: Vec::new(), members: Vec::with_capacity(spans.len()), prefill: false,
         };
         let mut seen = vec![false; state_slots];
         let ring_records = state_slots * WINDOW;
@@ -150,6 +202,8 @@ impl HcaBatch {
                 "ERNIE HCA span has insufficient page table");
             let first = batch.positions.len();
             let last = first + span.rows;
+            batch.members.push(BmsMember { slot: span.slot, start: span.start, rows: span.rows, end,
+                first_row: first, units: span.pages.to_vec() });
             for (dst, &page) in batch.compressed_pages[seq * table_stride..].iter_mut().zip(&span.pages[..live_pages]) {
                 *dst = i32::try_from(page)?;
             }
@@ -218,12 +272,15 @@ pub(crate) struct MlaBatch {
     pub sequence_ids: Vec<i32>,
     pub pages: Vec<i32>,
     pub slots: Vec<i32>,
+    /// Each row's BMS staging slot (`-1`: a padded row; uploaded only for BMS pages).
+    pub staging: Vec<i32>,
     pub table_stride: usize,
     pub width: usize,
 }
 
 impl MlaBatch {
-    pub fn from_hca(batch: &HcaBatch, pool_pages: usize, context: usize) -> Result<Self> {
+    /// `request_slots`: the state slots, after which a BMS launch's scratch staging slots follow.
+    pub fn from_hca(batch: &HcaBatch, pool_pages: usize, context: usize, request_slots: usize) -> Result<Self> {
         ensure!(!batch.positions.is_empty() && batch.positions.len() == batch.sequence_ids.len(), "ERNIE MLA ordinary rows");
         let mut slots = Vec::with_capacity(batch.positions.len());
         let mut width = 1;
@@ -238,8 +295,10 @@ impl MlaBatch {
             let prefix = (pos + 1).saturating_sub(WINDOW);
             if prefix > 2048 { width = width.max(prefix); }
         }
+        let mut staging = batch.staging_slots(request_slots)?;
+        staging.resize(slots.len(), -1);
         Ok(Self { positions: batch.positions.clone(), sequence_ids: batch.sequence_ids.clone(),
-            pages: batch.compressed_pages.clone(), slots, table_stride: batch.table_stride, width })
+            pages: batch.compressed_pages.clone(), slots, staging, table_stride: batch.table_stride, width })
     }
 
     /// A padded row is a duplicate read of a visible ordinary record. It
@@ -252,6 +311,7 @@ impl MlaBatch {
         self.positions.resize(rows, pos);
         self.sequence_ids.resize(rows, seq);
         self.slots.resize(rows, -1);
+        self.staging.resize(rows, -1);
         Ok(())
     }
 }
@@ -581,9 +641,64 @@ mod tests {
                 UnitSegment { sequence: 1, rows: 2..4, tokens: 10..12, prompt_end: true,
                     snapshot: true, head: true },
             ] };
-        let batch = HcaBatch::for_unit(&unit, &placements, &[128, 10], 2, 2, &pool)?;
+        let batch = HcaBatch::for_unit(&unit, &placements, &[128, 10], &[130, 12], 2, 2, &pool)?;
         assert_eq!(batch.positions, [128,129,10,11]);
         assert_eq!(batch.sequence_ids, [0,0,1,1]);
+        Ok(())
+    }
+
+    /// RFC #402 C4 on ERNIE's 256-row pool pages: each prefill unit seals the pages it
+    /// completes before attention (from the scratch slots its own rows staged in) and the call's
+    /// final page after it (from the request slot), stages every row, and decode never seals in
+    /// the forward.
+    #[test]
+    fn bms_prefill_seals_and_staging_follow_the_whole_call() -> Result<()> {
+        use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite, FROM_STAGING};
+        use crate::shared::prefill_pipeline::Unit;
+        let request_slots = 4;
+        for (prompt, unit_rows) in [(64usize, 64usize), (65, 128), (128, 128), (8192, 2048)] {
+            let mut pool = cuteafd_engine::prefix::RefPagePool::new(64, HCA_SOURCE_PAGE);
+            let units = pool.alloc(prompt.div_ceil(HCA_SOURCE_PAGE))?;
+            let placements = [Placement { units: units.clone(), slot: 3, len: 0, state_len: 0, pending: false }];
+            let sealer = RecordingSealer::default();
+            for (index, start) in (0..prompt).step_by(unit_rows).enumerate() {
+                let rows = start..(start + unit_rows).min(prompt);
+                let unit = Unit { index, sequence: 0, rows: rows.clone(), layers: 0..43, slot: 0, barrier: false, segments: vec![] };
+                let batch = HcaBatch::for_unit(&unit, &placements, &[0], &[prompt], 4, units.len(), &pool)?;
+                let seals = batch.prefill_seals()?;
+                assert_eq!(batch.seals_pages(), !seals.is_empty());
+                seals.before_attention(&sealer, 5)?;
+                seals.after_attention(&sealer, 5)?;
+                // The call's last page stages in the request slot, every other page in the
+                // scratch slot of its first launch row.
+                let expected = rows.clone().map(|row| if row / 64 == (prompt - 1) / 64 { 3 }
+                    else { (request_slots + (row - start) / 64) as i32 }).collect::<Vec<_>>();
+                assert_eq!(batch.staging_slots(request_slots)?, expected, "prompt {prompt} unit {index}");
+            }
+            let page = |p: usize, start| BmsSeal { slot: 3, unit: units[p / 4], row: (p % 4 * 64) as u32, start };
+            let launched = |pages: std::ops::Range<usize>, start: usize| pages.map(|p|
+                page(p, (p * 64 - start) as i32)).collect::<Vec<_>>();
+            let expected = match prompt {
+                64 => vec![(SealSite::PrefillAfter { layer: 5 }, vec![page(0, FROM_STAGING)])],
+                65 => vec![(SealSite::PrefillBefore { layer: 5 }, launched(0..1, 0))],
+                128 => vec![(SealSite::PrefillBefore { layer: 5 }, launched(0..1, 0)),
+                    (SealSite::PrefillAfter { layer: 5 }, vec![page(1, FROM_STAGING)])],
+                _ => (0..4).map(|u| (SealSite::PrefillBefore { layer: 5 }, launched(u * 32..(u * 32 + 32).min(127), u * 2048)))
+                    .chain([(SealSite::PrefillAfter { layer: 5 }, vec![page(127, FROM_STAGING)])]).collect(),
+            };
+            assert_eq!(sealer.launches.into_inner(), expected, "prompt {prompt}");
+        }
+        // Decode and verify stage every row (the clamp keeps a window in one page) and seal at commit.
+        let mut pool = cuteafd_engine::prefix::RefPagePool::new(4, HCA_SOURCE_PAGE);
+        let mut placement = Placement { units: pool.alloc(1)?, slot: 2, len: 60, state_len: 60, pending: false };
+        let window = 1 + cuteafd_core::max_verify_drafts(60);
+        let tokens = vec![7; window];
+        let batch = HcaBatch::for_decode(&[(&mut placement, &tokens)], &pool, 4, 1)?;
+        assert_eq!((window, batch.staging_slots(4)?), (4, vec![2; 4]));
+        assert!(!batch.seals_pages() && batch.prefill_seals()?.is_empty());
+        let mut mla = MlaBatch::from_hca(&batch, 4, 4096, 4)?;
+        mla.pad_to(8)?;
+        assert_eq!(mla.staging, [2, 2, 2, 2, -1, -1, -1, -1]);
         Ok(())
     }
 
@@ -608,7 +723,7 @@ use crate::shared::prefix::{PrefixCopies, Reader};
 use crate::families::hy4_common::weights::slice_buf;
 use cuteafd_engine::prefix::{BoxError, MarkSlot, PrefixFamily, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ernie55_flash::kv::{hca_page_bytes, HCA_RECORD_BYTES, INDEXER_KEY_BYTES};
+use cuteafd_loader::families::ernie55_flash::kv::{hca_page_bytes, mla_tail_segments, mla_token_bytes, HCA_RECORD_BYTES, INDEXER_KEY_BYTES};
 use std::{cell::RefCell, rc::Rc};
 use cuteafd_loader::plan::checkpoint::CoreView;
 use super::draft_context::DraftContext;
@@ -631,6 +746,18 @@ pub(crate) struct CacheRank<'a> {
     pending_score: Allocation<'a>,
     marks: Option<Allocation<'a>>,
     draft_marks: Option<Allocation<'a>>,
+    /// BMS pages' open-page staging and seal list (RFC #402 C4), each its own named owner.
+    bms: Option<BmsOwners<'a>>,
+    /// The rank's seal launches over those owners ([`Self::bind_bms`]).
+    sealer: std::cell::OnceCell<crate::shared::bms_kernels::MlaSealer<'a>>,
+}
+
+/// One rank's BMS owners: the open-page staging (request slots, then a launch's scratch slots)
+/// and the seal list.
+struct BmsOwners<'a> {
+    staging: cuteafd_core::BmsStaging,
+    buffer: Allocation<'a>,
+    seal_list: Allocation<'a>,
 }
 
 impl<'a> CacheRank<'a> {
@@ -658,17 +785,24 @@ impl<'a> CacheRank<'a> {
         let draft_marks = if draft_size > 0 {
             Some(Allocation::new(device, draft_size, Tag::prefix("ernie55_flash/dspark-marks"))?)
         } else { None };
+        let bms = match (geometry.bms_staging(stage_rows)?, geometry.bms_seal_list(stage_rows)?) {
+            (Some(staging), Some(list)) => Some(BmsOwners { staging,
+                buffer: allocate(staging.bytes()?, cuteafd_core::KV_BMS_STAGING_OWNER)?,
+                seal_list: allocate(list.mla_bytes()?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)? }),
+            _ => None,
+        };
         let copies = PrefixCopies::new(device.library, vec![readers.iter()
             .map(|s| Reader { device: s.device.id, stream: s.raw }).collect()])?;
         copies.ordered(0, |stream| {
-            for a in [&mla, &index, &compressed, &swa, &pending_kv, &pending_score].into_iter().chain(marks.iter()).chain(draft_marks.iter()) {
+            for a in [&mla, &index, &compressed, &swa, &pending_kv, &pending_score].into_iter().chain(marks.iter())
+                .chain(draft_marks.iter()).chain(bms.iter().map(|bms| &bms.buffer)) {
                 // SAFETY: newly allocated owned device storage, ordered before reader use.
                 unsafe { device.library.cuda_zero_bytes_async(a.buffer, a.buffer.bytes, stream)? };
             }
             Ok(())
         })?;
         Ok(Self { copies, _readers: readers, geometry, stage_rows, mla, index, compressed,
-            swa, pending_kv, pending_score, marks, draft_marks })
+            swa, pending_kv, pending_score, marks, draft_marks, bms, sealer: Default::default() })
     }
 
     pub fn state_slots(&self) -> usize { self.geometry.slots }
@@ -681,19 +815,57 @@ impl<'a> CacheRank<'a> {
 
     pub fn mla_format(&self) -> cuteafd_core::MlaKvLayout { self.geometry.kv.formats.mla }
 
+    pub fn owned_mla_layers(&self) -> usize { self.geometry.kv.owned_mla_layers }
+
+    /// `owned_layer`'s open-page staging `[slot][64][512]` BF16 (its slots `staging_stride`
+    /// elements apart), on a BMS launch.
+    pub fn bms_staging(&self, owned_layer: usize) -> Result<Buffer> {
+        let bms = self.bms.as_ref().context("ERNIE BMS staging on a non-BMS cache")?;
+        let offset = bms.staging.offset(0, owned_layer).context("ERNIE BMS staging layer")?;
+        slice_buf(bms.buffer.buffer, offset, bms.buffer.buffer.bytes - offset)
+    }
+
+    /// BF16 elements between two slots of one layer's staging.
+    pub fn bms_staging_stride(&self) -> Result<i64> {
+        let bms = self.bms.as_ref().context("ERNIE BMS staging on a non-BMS cache")?;
+        Ok(i64::try_from(bms.staging.slot_bytes()? / 2)?)
+    }
+
+    /// Bind this rank's BMS seal (sparkinfer `MlaBmsSeal`, its record checked like every KV
+    /// program) over its owned MLA layers, on `stream`; nothing without BMS pages. ERNIE BMS
+    /// launches never split context (`Forward` refuses it), so a bank's pages are pool pages.
+    pub fn bind_bms(&self, programs: &cuteafd_ffi::programs::Programs<'a>, stream: &Stream<'a>) -> Result<()> {
+        use crate::shared::bms_kernels::{bind_mla, MlaSealLayer, MlaSealer, MLA_SEAL_POINTERS};
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let format = self.mla_format();
+        ensure!(self.context_rank().is_none(), "ERNIE BMS records have no ContextSplit seal");
+        let [_, seal] = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(format)
+            .context("ERNIE BMS owners on a non-BMS record")?;
+        let program = bind_mla(programs, &seal, MLA_SEAL_POINTERS, format)?;
+        let layers = (0..self.owned_mla_layers()).map(|layer| Ok(MlaSealLayer {
+            staging: self.bms_staging(layer)?.ptr, bank: self.mla_banks(layer)?.0.ptr,
+        })).collect::<Result<Vec<_>>>()?;
+        let sealer = MlaSealer::new(stream.device, stream.raw, program, bms.seal_list.buffer, layers, bms.staging,
+            self.geometry.slots, HCA_SOURCE_PAGE)?;
+        self.sealer.set(sealer).map_err(|_| anyhow::anyhow!("ERNIE BMS seal bound twice"))
+    }
+
+    /// This rank's BMS seal (`None` without BMS pages).
+    pub fn bms_sealer(&self) -> Option<&crate::shared::bms_kernels::MlaSealer<'a>> { self.sealer.get() }
+
     /// Native contiguous per-token records; identical physical page numbering
     /// in both banks and in ordinary prefix snapshots/tail copies.
     pub fn mla_banks(&self, owned_layer: usize) -> Result<(Buffer, Buffer)> {
         ensure!(owned_layer < self.geometry.kv.owned_mla_layers, "ERNIE owned MLA layer");
         let tokens = self.geometry.mla_pages() * HCA_SOURCE_PAGE;
-        let mla = tokens * self.geometry.kv.formats.mla.record_bytes();
+        let mla = tokens * mla_token_bytes(self.geometry.kv.formats.mla);
         let index = tokens * INDEXER_KEY_BYTES;
         Ok((slice_buf(self.mla.buffer, owned_layer * mla, mla)?,
             slice_buf(self.index.buffer, owned_layer * index, index)?))
     }
 
     pub fn mla_batch(&self, batch: &HcaBatch, context: usize) -> Result<MlaBatch> {
-        MlaBatch::from_hca(batch, self.geometry.pages, context)
+        MlaBatch::from_hca(batch, self.geometry.pages, context, self.geometry.slots)
     }
 
     pub fn check_stage_rows(&self, rows: usize) -> Result<()> {
@@ -783,7 +955,10 @@ impl<'a> CacheRank<'a> {
         })
     }
 
-    fn state_copy(&self, slot: usize, mark_slot: usize, capture: bool) -> Result<()> {
+    /// Capture (`capture`) or restore the live state of `slot` at frontier `len`: the HCA SWA
+    /// rings and pending planes, then on BMS pages the slot's open-page staging (RFC #402 C6),
+    /// whose rows past `len % 64` a capture zero-fills so one prefix is always the same bytes.
+    fn state_copy(&self, slot: usize, mark_slot: usize, capture: bool, len: usize) -> Result<()> {
         let mark = self.mark(mark_slot)?;
         let mut offset = 0;
         let mut copies = Vec::new();
@@ -792,9 +967,31 @@ impl<'a> CacheRank<'a> {
             copies.push(if capture { (0, saved, live) } else { (0, live, saved) });
             offset += live.bytes;
         }
+        let mut stale = Vec::new();
+        if let Some(bms) = &self.bms {
+            let at = self.geometry.bms_mark_offset().context("ERNIE BMS mark segment")?;
+            let segment = bms.staging.mark_segment();
+            let live = slice_buf(bms.buffer.buffer, bms.staging.offset(slot, 0).context("ERNIE BMS staging slot")?,
+                segment.bytes())?;
+            let saved = slice_buf(mark, at, segment.bytes())?;
+            copies.push(if capture { (0, saved, live) } else { (0, live, saved) });
+            if capture {
+                stale = segment.stale(len).map(|range| slice_buf(saved, range.start, range.len())).collect::<Result<_>>()?;
+            }
+            offset = at + segment.bytes();
+        }
         ensure!(offset == mark.bytes, "ERNIE mark extent");
         // SAFETY: active and mark arenas are distinct, retained and reader-fenced.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        if stale.is_empty() { return Ok(()); }
+        let device = self._readers[0].device;
+        self.copies.ordered(0, |stream| {
+            for view in &stale {
+                // SAFETY: this rank's mark arena, ordered after the copy above on the same queue.
+                unsafe { device.library.cuda_zero_bytes_async(*view, view.bytes, stream)? };
+            }
+            Ok(())
+        })
     }
 
     /// Segments of one physical logical page, ordered identically for host
@@ -805,7 +1002,7 @@ impl<'a> CacheRank<'a> {
         if let Some(local_page) = self.local_mla_page(page) {
             for layer in 0..self.geometry.kv.owned_mla_layers {
                 let (mla, index) = self.mla_banks(layer)?;
-                for (bank, bytes) in [(mla, HCA_SOURCE_PAGE * self.geometry.kv.formats.mla.record_bytes()),
+                for (bank, bytes) in [(mla, HCA_SOURCE_PAGE * mla_token_bytes(self.geometry.kv.formats.mla)),
                     (index, HCA_SOURCE_PAGE * INDEXER_KEY_BYTES)] {
                     views.push(slice_buf(bank, local_page * bytes, bytes)?);
                 }
@@ -832,8 +1029,10 @@ impl<'a> CacheRank<'a> {
         let mla_segments = if owns_mla { 2 * self.geometry.kv.owned_mla_layers } else { 0 };
         let mut copies = Vec::new();
         for (index, (src, dst)) in self.page_views(from)?.into_iter().zip(self.page_views(to)?).enumerate() {
-            let segments = if index < mla_segments {
-                vec![(0, rows * (src.bytes / HCA_SOURCE_PAGE))]
+            let segments = if index < mla_segments && index % 2 == 0 {
+                mla_tail_segments(self.geometry.kv.formats.mla, rows)
+            } else if index < mla_segments {
+                vec![(0, rows * INDEXER_KEY_BYTES)]
             } else {
                 TargetCacheGeometry::hca_tail_segments(rows).into_iter().collect()
             };
@@ -1038,6 +1237,10 @@ impl PrefixFamily for TargetPrefix<'_> {
         }
     }
     fn layout(&self) -> FamilyLayout { self.layout }
+    /// BMS pages rewrite the open page when it seals (RFC #402 C6), so capture and fork copy it.
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.ranks[0].mla_format().is_bms() { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
     fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] { &p.units }
     fn bind(&self, p: &mut Placement) -> std::result::Result<(), BoxError> {
         self.validate(p, p.len)?;
@@ -1066,7 +1269,7 @@ impl PrefixFamily for TargetPrefix<'_> {
         self.spark_publication()?;
         self.validate(p, len)?;
         if p.pending || len != p.len || len != p.state_len || !self.draft_committed(p.slot, len) { return Err("ERNIE mark is not a committed frontier".into()); }
-        for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, true)?; }
+        for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, true, len)?; }
         self.transfer_draft(p.slot, mark, len, true)?;
         self.spark_publication()?;
         Ok(())
@@ -1075,7 +1278,7 @@ impl PrefixFamily for TargetPrefix<'_> {
         self.spark_publication()?;
         self.validate(p, len)?;
         let mark = mark.context("ERNIE exact prefix requires SWA and pending state")?;
-        for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, false)?; }
+        for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, false, len)?; }
         self.transfer_draft(p.slot, mark, len, false)?;
         self.spark_publication()?;
         p.len = len;
@@ -1138,7 +1341,7 @@ fn ordinary_mla_metadata_uses_prefix_pages_and_valid_padding() -> Result<()> {
         Span { slot: 2, start: 2175, rows: 3, pages: &pages },
         Span { slot: 0, start: 127, rows: 2, pages: &[3] },
     ], 4, 10)?;
-    let mut mla = MlaBatch::from_hca(&batch, 32, 4096)?;
+    let mut mla = MlaBatch::from_hca(&batch, 32, 4096, 4)?;
     assert_eq!(mla.positions, [2175,2176,2177,127,128]);
     assert_eq!(mla.sequence_ids, [0,0,0,1,1]);
     assert_eq!(mla.width, 2050);
@@ -1158,7 +1361,7 @@ fn ordinary_decode_metadata_from_shared_prefix_pool() -> Result<()> {
     let mut b = Placement { units: pool.alloc(2)?, slot: 1, len: 255, state_len: 255, pending: false };
     let slots = [a.units[8] as i32 * 256 + 128, b.units[0] as i32 * 256 + 255, b.units[1] as i32 * 256];
     let batch = HcaBatch::for_decode(&[(&mut a, &[11]), (&mut b, &[12,13])], &pool, 8, 16)?;
-    let mla = MlaBatch::from_hca(&batch, 32, 4096)?;
+    let mla = MlaBatch::from_hca(&batch, 32, 4096, 4)?;
     assert_eq!(mla.positions, [2176,255,256]);
     assert_eq!(mla.slots, slots);
     assert_eq!(mla.width, 2049);

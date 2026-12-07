@@ -87,6 +87,7 @@ impl<'a> RankWeights<'a> {
         ordinary_slots: usize,
         state_slots: usize,
         context_mla: Option<cuteafd_core::MlaKvLayout>,
+        bms: bool,
     ) -> Result<WorkspaceAdmission> {
         ensure!(
             (1..=self.rows).contains(&head_rows),
@@ -115,6 +116,7 @@ impl<'a> RankWeights<'a> {
             ordinary_slots,
             state_slots,
             context_mla,
+            bms,
         )
     }
 }
@@ -186,6 +188,9 @@ pub(crate) struct RankExecutor<'w, 'a> {
 }
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
+    /// This rank's BMS page seal (`None` without BMS pages).
+    pub(super) fn sealer(&self) -> Option<&crate::shared::bms_kernels::MlaSealer<'a>> { self.cache.bms_sealer() }
+
     pub fn new(
         weights: &'w RankWeights<'a>,
         programs: &Programs<'a>,
@@ -205,7 +210,8 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         } = weights;
         let (device, rank, ranks, rows) = (*device, *rank, *ranks, *rows);
         let context_mla = geometry.kv.context_rank.map(|_| geometry.kv.formats.mla);
-        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots, geometry.slots, context_mla)?;
+        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots, geometry.slots, context_mla,
+            geometry.kv.formats.mla.is_bms())?;
         ensure!(
             admitted == required,
             "ERNIE local workspace admission differs from native geometry: admitted {admitted:?}, required {required:?}"
@@ -265,6 +271,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
         let head = device.own(|| TargetHead::new(device, ranks, head_rows, diagnostics))?;
         let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);
+        cache.bind_bms(programs, &stream)?;
         let linear_thresholds = projections.decode_route_thresholds(head_rows)?;
         let buckets = super::graphs::validate_target_buckets(
             head_rows,
@@ -651,7 +658,8 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     ) -> Result<()> {
         // Refuse missing layer owners before publishing any work.
         self.check_local_experts(experts)?;
-        if self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len()) {
+        if self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len())
+            && !(self.cache.mla_format().is_bms() && input.batch.seals_pages()) {
             return unsafe { self.execute_local_unit_graphed(input, experts, consume) };
         }
         let mut active = self.begin(input)?;
@@ -698,7 +706,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         };
         let actual_rows = input.tokens.len();
         let bucket_rows = self.graphs.bucket_rows(actual_rows);
-        let step = PreparedStep::new(input, bucket_rows, self.cache.page_count(), self.section.context())?;
+        let step = PreparedStep::new(input, bucket_rows, &self.cache, self.section.context())?;
         self.upload_step_metadata(&step)?;
         self.embed_tokens(0, &step.tokens, self.slot(0)?.buffer("residual")?)?;
         let mut prev_ffn: Option<(usize, bool)> = None;
@@ -1269,6 +1277,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         // SAFETY: method's initialized cache and expert ownership contract.
         let logits = if submission.owner.remote.is_none() && submission.owner.ranks[0].graphs.active()
             && contiguous_head_rows(&input.heads, input.tokens.len())
+            && !(submission.owner.ranks[0].cache.mla_format().is_bms() && input.batch.seals_pages())
         {
             unsafe { submission.owner.execute_resident_graphed(0, input, false)? }
         } else {
@@ -1380,12 +1389,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             bucket_rows == self.ranks[1].graphs.bucket_rows(actual_rows),
             "ERNIE pair bucket mismatch"
         );
-        let step = PreparedStep::new(
-            input,
-            bucket_rows,
-            self.ranks[0].cache.page_count(),
-            self.ranks[0].section.context(),
-        )?;
+        let step = PreparedStep::new(input, bucket_rows, &self.ranks[0].cache, self.ranks[0].section.context())?;
         if !deferred {
             for rank in &self.ranks {
                 rank.draft_begin(0, actual_rows, false)?;
@@ -2002,7 +2006,7 @@ impl PreparedStep {
     pub fn new(
         input: &UnitInput,
         bucket_rows: usize,
-        pages: usize,
+        cache: &super::cache::CacheRank<'_>,
         context: usize,
     ) -> Result<Self> {
         let actual_rows = input.tokens.len();
@@ -2011,7 +2015,7 @@ impl PreparedStep {
         tokens.resize(bucket_rows, last);
         let mut batch = input.batch.clone();
         batch.pad_to(bucket_rows)?;
-        let mut mla = super::cache::MlaBatch::from_hca(&input.batch, pages, context)?;
+        let mut mla = cache.mla_batch(&input.batch, context)?;
         mla.pad_to(bucket_rows)?;
         Ok(Self {
             actual_rows,

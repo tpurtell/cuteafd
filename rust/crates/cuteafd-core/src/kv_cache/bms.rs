@@ -191,6 +191,138 @@ pub const fn max_verify_drafts(position: usize) -> usize {
     KV_BMS_SEAL_ROWS - 1 - position % KV_BMS_SEAL_ROWS
 }
 
+/// The end of an eager append (a scoring replay or a decode-shaped cold replay) of the rows
+/// from `position` up to `end` on BMS pages: at most `position`'s page end, like a verify
+/// window ([`max_verify_drafts`]). Its writers stage every row into one open page, and the
+/// page it completes seals after its commit.
+pub fn append_end(position: usize, end: usize) -> usize {
+    end.min((seal_page(position) + 1) * KV_BMS_SEAL_ROWS)
+}
+
+/// Stem of a family's BMS seal program (`{prefix}_bms_seal{suffix}`, [`seal_name`]).
+pub const KV_BMS_SEAL_STEM: &str = "bms_seal";
+
+/// The seal program's operands: the launch's BF16 BMS rows at this plane's first channel
+/// (read by seals with a launch row), this layer's open-page staging at the plane's first
+/// channel of slot 0, the plane's page pool, and the `i32 [n][4]` seal list. Its one scalar is
+/// `n`; strides and geometry are the export's.
+pub const KV_BMS_SEAL_POINTERS: &[&str] = &["rows", "staging", "kv_cache", "seals"];
+
+/// Operands a BMS record writer takes after its K1 program's: this layer's open-page staging,
+/// each row's staging slot (`-1`: not staged; [`prefill_stages`]) and the launch's BF16 BMS
+/// rows it leaves for prefill seals.
+pub const KV_BMS_WRITER_POINTERS: &[&str] = &["bms_staging", "bms_staging_slots", "bms_rows"];
+
+/// The seal program of a family prefix and BMS program suffix.
+pub fn seal_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{KV_BMS_SEAL_STEM}{suffix}") }
+
+/// A BMS layout this build cannot serve: the family's manifest lacks its kernels. `key` is the
+/// launch key that chose it (`GQA_KV_CACHE`, `MLA_KV_CACHE`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{family} {key}={choice} needs BMS kernels this build does not export (absent from PROGRAMS.json: {missing}); \
+    pick another {key} value or a build whose kernels include the {choice} programs")]
+pub struct BmsKernelsNotExported {
+    pub family: &'static str,
+    pub key: &'static str,
+    pub choice: &'static str,
+    pub missing: String,
+}
+
+/// Fail closed unless the manifest exports every program in `names`.
+pub fn require_exported(family: &'static str, key: &'static str, choice: &'static str, names: &[String],
+    exported: impl Fn(&str) -> bool) -> Result<(), BmsKernelsNotExported> {
+    let missing: Vec<&str> = names.iter().map(String::as_str).filter(|name| !exported(name)).collect();
+    if missing.is_empty() { return Ok(()); }
+    Err(BmsKernelsNotExported { family, key, choice, missing: missing.join(", ") })
+}
+
+/// MLA BMS pages (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): an MLA family writes BMS
+/// records with its own `{prefix}_mla_bms_open_write_{tag}` and seals with
+/// `{prefix}_mla_bms_seal_{tag}` ([`mla_program_name`]), not with the GQA operands above.
+/// Every row a writer writes is staged ([`mla_staging_slot`]): a page sealed inside a prefill
+/// launch is staged in one of the launch's scratch slots ([`mla_scratch_slots`]) after the
+/// request slots, so a seal reads staging only.
+pub const KV_BMS_MLA_OPEN_WRITE_STEM: &str = "mla_bms_open_write";
+
+/// Stem of an MLA family's seal program.
+pub const KV_BMS_MLA_SEAL_STEM: &str = "mla_bms_seal";
+
+/// The open-page writer's operands: the launch's normalized BF16 latent `[rows, 512]` and RoPE
+/// key `[rows, 64]`, the layer's bank, its staging (`[slots, 64, 512]`, slot 0), each row's
+/// physical record slot (`i64`, 64-row page x 64 + row) and staging slot (`i32`).
+pub const KV_BMS_MLA_OPEN_WRITE_POINTERS: &[&str] = &["latent", "rope", "cache", "staging", "physical_slots", "staging_slots"];
+
+/// The seal's operands: the layer's staging, its bank and `count` pairs of a staging slot
+/// (`source_slots`) and the 64-row page it seals (`page_ids`).
+pub const KV_BMS_MLA_SEAL_POINTERS: &[&str] = &["staging", "cache", "source_slots", "page_ids"];
+
+/// Scalars of both MLA programs: BF16 elements between staging slots (`int64`), then the rows
+/// or seals of the launch (`int32`).
+pub const KV_BMS_MLA_SCALARS: &[u8] = b"li";
+
+/// Bytes of one MLA seal entry: its `i32` source slot and page id.
+pub const KV_BMS_MLA_SEAL_ENTRY_BYTES: usize = 8;
+
+/// An MLA family's BMS program `{prefix}_{stem}_{tag}` for `layout`.
+pub fn mla_program_name(prefix: &str, stem: &str, layout: super::MlaKvLayout) -> String {
+    format!("{prefix}_{stem}_{}", layout.program_tag())
+}
+
+/// The RoPE key an MLA BMS export stores (`rope_fmt`); `None` for a layout without BMS pages.
+pub const fn mla_rope_fmt(layout: super::MlaKvLayout) -> Option<&'static str> {
+    match layout {
+        super::MlaKvLayout::I4m => Some("bf16"),
+        super::MlaKvLayout::I4mRopeI8 => Some("i8"),
+        _ => None,
+    }
+}
+
+/// The geometry an MLA BMS writer or seal export records for `layout`: 64-row pages, their
+/// stride, the RoPE key's format.
+pub fn mla_program_geometry(layout: super::MlaKvLayout) -> Option<serde_json::Value> {
+    let page = layout.bms_page(super::MLA_ROPE_DIMS, KV_BMS_SEAL_ROWS)?;
+    Some(serde_json::json!({"page_rows": KV_BMS_SEAL_ROWS, "page_stride_bytes": page.stride(),
+        "rope_fmt": mla_rope_fmt(layout)?}))
+}
+
+/// Scratch staging slots an MLA launch of at most `launch_rows` rows adds after the request
+/// slots: one per page it may seal from its own rows.
+pub const fn mla_scratch_slots(launch_rows: usize) -> usize { launch_rows / KV_BMS_SEAL_ROWS }
+
+/// The staging slot an MLA writer stages the row at `position` in: the request's `slot` for a
+/// decode or verify row and for the prefill rows [`prefill_stages`] keeps, else the scratch slot
+/// (after `request_slots`) of the page's first launch row `page_row` (`unit`'s member starting
+/// at launch row `first_row`).
+pub fn mla_staging_slot(slot: usize, request_slots: usize, position: usize, prefill: Option<(&Range<usize>, usize, usize)>)
+    -> usize {
+    match prefill {
+        Some((unit, end, first_row)) if !prefill_stages(position, unit, end) => {
+            request_slots + (first_row + seal_page(position) * KV_BMS_SEAL_ROWS - unit.start) / KV_BMS_SEAL_ROWS
+        }
+        _ => slot,
+    }
+}
+
+/// The staging slot an MLA seal reads: the request's `slot` for a page read from staging
+/// (`start < 0`), else the scratch slot of the page's first launch row `start`.
+pub fn mla_seal_source(slot: usize, request_slots: usize, start: i32) -> Option<usize> {
+    if start < 0 { return Some(slot); }
+    Some(request_slots + usize::try_from(start).ok()? / KV_BMS_SEAL_ROWS)
+}
+
+impl BmsSealList {
+    /// Bytes of this list for an MLA seal ([`KV_BMS_MLA_SEAL_ENTRY_BYTES`] per entry).
+    pub fn mla_bytes(self) -> Result<u64, BmsError> {
+        self.entries.checked_mul(KV_BMS_MLA_SEAL_ENTRY_BYTES).and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(BmsError::Overflow { slots: self.entries, layers: 1, channels: 2 })
+    }
+
+    /// The admission owner of an MLA seal list.
+    pub fn mla_owner(self) -> Result<ReserveComponent, BmsError> {
+        Ok(ReserveComponent { name: KV_BMS_SEAL_LIST_OWNER.into(), bytes: self.mla_bytes()? })
+    }
+}
+
 /// The earliest retained row a continuing writer changes (RFC C6): the open page is rewritten
 /// when it seals, so capture and fork copy it privately.
 pub const fn write_frontier(len: usize) -> usize { len - len % KV_BMS_SEAL_ROWS }

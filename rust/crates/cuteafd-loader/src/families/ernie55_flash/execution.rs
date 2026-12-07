@@ -4,7 +4,7 @@ mod section_scratch;
 use section_scratch::SectionScratch;
 
 use super::{kv, Ernie55FlashConfig, KvAdmission, KvFormats};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use crate::serving_capacity::WeightArenaLayout;
 
 /// One prefix page spans all coordinator ranks. MLA records partition by
@@ -42,8 +42,49 @@ impl TargetCacheGeometry {
     pub fn page_bytes_for(self, page: usize) -> u64 { self.kv.page_bytes(page) }
 
     /// Both complete pending planes are preserved: E2's circular state has
-    /// 256 rows, not the 128 source rows in one compression group.
-    pub fn mark_bytes(self) -> u64 { self.kv.swa_ring_bytes() + self.kv.pending_bytes() }
+    /// 256 rows, not the 128 source rows in one compression group. BMS pages
+    /// add the open-page segment of every owned MLA layer after them.
+    pub fn mark_bytes(self) -> u64 { Self::kv_mark_bytes(&self.kv) }
+
+    fn kv_mark_bytes(kv: &KvAdmission) -> u64 {
+        let base = kv.swa_ring_bytes() + kv.pending_bytes();
+        match kv.bms_mark_segment() {
+            Some(segment) => segment.extend(base as usize).expect("ERNIE BMS mark segment fits").1 as u64,
+            None => base,
+        }
+    }
+
+    /// Offset of the BMS open-page segment in a mark (`None` without BMS pages).
+    pub fn bms_mark_offset(self) -> Option<usize> {
+        let base = (self.kv.swa_ring_bytes() + self.kv.pending_bytes()) as usize;
+        Some(self.kv.bms_mark_segment()?.extend(base)?.0)
+    }
+
+    /// The open-page staging of this rank (RFC #402 C4): its state slots, then one scratch slot
+    /// per 64-row page a launch of at most `rows` rows seals from its own rows
+    /// ([`cuteafd_core::bms_mla_scratch_slots`]). ERNIE verifies at most 64 rows a step
+    /// ([`super::fit::FitRequest`] refuses more), so no window spans two pages.
+    pub fn bms_staging(self, rows: usize) -> Result<Option<cuteafd_core::BmsStaging>> {
+        let slots = self.slots.checked_add(cuteafd_core::bms_mla_scratch_slots(rows)).context("ERNIE BMS staging slots")?;
+        Ok(self.kv.bms_staging(slots, cuteafd_core::KV_BMS_SEAL_ROWS)?)
+    }
+
+    /// The seal list of a BMS launch of at most `rows` rows on this rank (RFC #402 C4), its own
+    /// named owner; `None` without BMS pages.
+    pub fn bms_seal_list(self, rows: usize) -> Result<Option<cuteafd_core::BmsSealList>> {
+        if self.kv.bms_mark_segment().is_none() { return Ok(None); }
+        Ok(Some(cuteafd_core::BmsSealList::new(self.slots, rows)?))
+    }
+
+    /// Bytes of [`Self::bms_seal_list`] (0 without BMS pages).
+    pub fn bms_seal_list_bytes(self, rows: usize) -> Result<u64> {
+        Ok(match self.bms_seal_list(rows)? { Some(list) => list.mla_bytes()?, None => 0 })
+    }
+
+    /// Bytes of [`Self::bms_staging`] (0 without BMS pages).
+    pub fn bms_staging_bytes(self, rows: usize) -> Result<u64> {
+        Ok(match self.bms_staging(rows)? { Some(staging) => staging.bytes()?, None => 0 })
+    }
 
     /// Shared absolute end (u64), valid length and physical write cursor (u32 each).
     pub const DRAFT_CURSOR_BYTES: usize = cuteafd_core::DsparkRingKvLayout::CURSOR_BYTES;
@@ -67,7 +108,7 @@ impl TargetCacheGeometry {
 
     fn rank_mark_bytes(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
         let kv = KvAdmission::new(cfg, rank, ranks, draft, formats);
-        kv.swa_ring_bytes() + kv.pending_bytes() + formats.draft.mark_bytes(kv.dspark_stages)
+        Self::kv_mark_bytes(&kv) + formats.draft.mark_bytes(kv.dspark_stages)
             .expect("validated ERNIE stage count") as u64
     }
 
@@ -76,7 +117,6 @@ impl TargetCacheGeometry {
     /// each rank. The draft cursor travels with its own three ring images,
     /// not the target mark or an independently paged draft context.
     pub fn host_geometry_for_ranks(ranks: &[Self]) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
-        use anyhow::Context;
         let first = ranks.first().context("ERNIE host geometry needs a coordinator")?;
         ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|r|
             r.pages == first.pages && r.slots == first.slots && r.marks == first.marks
@@ -303,14 +343,15 @@ pub struct WorkspaceAdmission {
 
 impl WorkspaceAdmission {
     pub fn new(rows: usize, head_rows: usize, rank: usize, ranks: usize, context: usize,
-        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>) -> Result<Self> {
+        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>,
+        bms: bool) -> Result<Self> {
         ensure!((1..=rows).contains(&head_rows), "ERNIE selected head capacity");
         ensure!((1..=crate::serving_capacity::prefill_waves::MAX_WAVES as usize).contains(&ordinary_slots),
             "ERNIE ordinary prefill slot count");
         Ok(Self {
             ordinary_slots,
             ordinary: ordinary_unit_layout(rows, ranks)?.bytes(),
-            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla.map(|format| (format, head_rows)))?.backing.bytes(),
+            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla.map(|format| (format, head_rows)), bms)?.backing.bytes(),
             projection,
             phases: target_phase_bytes(context),
             head: target_head_layout(head_rows, rank, ranks)?.bytes(),
@@ -321,7 +362,7 @@ impl WorkspaceAdmission {
 
 #[test]
 fn admitted_waves_only_replicate_ordinary_slot_storage() -> Result<()> {
-    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64, None);
+    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64, None, false);
     let mut baseline = workspace(1)?;
     let max = crate::serving_capacity::prefill_waves::MAX_WAVES as usize;
     for waves in 1..=max {
@@ -493,11 +534,14 @@ pub struct SectionLayout {
 
 impl SectionLayout {
     pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize, state_slots: usize) -> Result<Self> {
-        Self::for_placement(rows, context, kv_a_stride, ranks, state_slots, None)
+        Self::for_placement(rows, context, kv_a_stride, ranks, state_slots, None, false)
     }
 
+    /// `bms`: the MLA records are BMS pages (`i4m`, `i4m:i8`), whose pre-pass leaves each row's
+    /// BF16 latent and RoPE key for the open-page writer, which takes each row's `i64` physical
+    /// slot and staging slot ([`BMS_H2D_PLANES`]).
     pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
-        state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>) -> Result<Self> {
+        state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>, bms: bool) -> Result<Self> {
         ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=64).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
@@ -558,6 +602,10 @@ impl SectionLayout {
                 ("peer_lse", decode*64*4), ("tile_bounds", decode*128*4),
             ]);
         }
+        if bms {
+            backing_planes.extend([("bms_latent", bf(512)), ("bms_rope", bf(64)), ("bms_slots", rows * 8),
+                ("staging_slots", fp(1))]);
+        }
         let backing = layout("ernie55_flash.section", backing_planes)?;
         Ok(Self { backing, mla, hca, ffn })
     }
@@ -576,18 +624,28 @@ pub const SECTION_H2D_PLANES: &[&str] = &[
     "swa_write_slots", "swa_read_slots",
 ];
 
+/// The H2D staging destinations a BMS launch adds: each row's physical and staging slot.
+pub const BMS_H2D_PLANES: &[&str] = &["bms_slots", "staging_slots"];
+
+/// The H2D staging destinations of a section.
+pub fn section_h2d_planes(bms: bool) -> impl Iterator<Item = &'static str> {
+    SECTION_H2D_PLANES.iter().chain(if bms { BMS_H2D_PLANES } else { &[] }).copied()
+}
+
+/// The pinned staging of every ordered H2D destination a rank reserves: the token staging of
+/// its ordinary slots, the section's planes and, on BMS pages, its seal list.
 pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
-    ranks: usize, ordinary_slots: usize, state_slots: usize) -> Result<u64> {
-    use anyhow::Context;
+    ranks: usize, ordinary_slots: usize, state_slots: usize, bms: bool) -> Result<u64> {
     let ordinary = ordinary_unit_layout(rows, ranks)?;
     let token_bytes = ordinary.view("tokens").context("ERNIE token staging view")?.bytes()
         .checked_mul(ordinary_slots).context("ERNIE ordinary token staging overflow")?;
-    let section = SectionLayout::new(rows, context, mla_stride, ranks, state_slots)?;
-    let bytes = SECTION_H2D_PLANES.iter().try_fold(token_bytes, |sum, name| {
+    let section = SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, None, bms)?;
+    let bytes = section_h2d_planes(bms).try_fold(token_bytes, |sum, name| {
         let bytes = section.backing.view(name).with_context(|| format!("ERNIE {name} staging view"))?.bytes();
         sum.checked_add(bytes).context("ERNIE ordered H2D staging overflow")
     })?;
-    Ok(u64::try_from(bytes)?)
+    let seals = if bms { cuteafd_core::BmsSealList::new(state_slots, rows)?.mla_bytes()? } else { 0 };
+    u64::try_from(bytes)?.checked_add(seals).context("ERNIE ordered H2D staging overflow")
 }
 
 #[test]
@@ -595,12 +653,12 @@ fn state_slots_size_only_section_page_table_and_staging() -> Result<()> {
     let rows = 128;
     let context = 32768;
     let base = SectionLayout::new(rows, context, 576, 2, 64)?;
-    let old_pinned = ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, 64)?;
+    let old_pinned = ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, 64, false)?;
     for slots in [1,4,16,17,32,64] {
         let section = SectionLayout::new(rows, context, 576, 2, slots)?;
         let delta = (64-slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4;
         assert_eq!(base.backing.bytes() - section.backing.bytes(), delta);
-        assert_eq!(old_pinned - ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, slots)?, delta as u64);
+        assert_eq!(old_pinned - ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, slots, false)?, delta as u64);
         assert_eq!(section.backing.view("pages").unwrap().bytes(), slots * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4);
         for name in SECTION_H2D_PLANES.iter().copied().filter(|&name| name != "pages") {
             assert_eq!(base.backing.view(name), section.backing.view(name));
@@ -616,7 +674,7 @@ fn ordered_h2d_pinned_inventory_uses_only_reserved_destinations() -> Result<()> 
         for rows in [64, 128, 4096] {
             let context = 32768;
             let state_slots = 64;
-            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots, state_slots);
+            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots, state_slots, false);
             let token_bytes = rows as u64 * 4;
             // Three scalar row fields, 5 compressor words, 1 SWA slot,
             // 128 SWA read slots and one fixed covering page table.
@@ -716,7 +774,7 @@ fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
 #[test]
 fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
     let (rows, decode, context) = (4096, 32, 65537usize);
-    let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((cuteafd_core::MlaKvLayout::Fp8, decode)))?;
+    let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((cuteafd_core::MlaKvLayout::Fp8, decode)), false)?;
     let required = |name: &str| layout.backing.view(name).unwrap().bytes();
     let stage_tokens = context.div_ceil(kv::HCA_SOURCE_PAGE) * kv::HCA_SOURCE_PAGE;
     assert_eq!(required("staged_mla"), stage_tokens * 656);
@@ -727,5 +785,69 @@ fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
     let latent = layout.mla_operand("latent").unwrap();
     let uv = layout.mla_operand("uv").unwrap();
     assert!(latent.end <= uv.start || uv.end <= latent.start, "single-group prefill UV reads latent while writing its output");
+    Ok(())
+}
+
+#[test]
+fn bms_pages_size_the_banks_staging_and_marks_and_leave_other_records_unchanged() -> Result<()> {
+    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+    let cfg = Ernie55FlashConfig::from_hf(&super::tests::published())?;
+    let formats = |mla| KvFormats { mla, ..KvFormats::DEFAULT };
+    let swa_pending = 37 * (128 * 584 + 2 * 256 * 512 * 4);
+    // Inert: every existing record keeps its bank bytes, marks, sections, H2D staging and tails.
+    for &mla in MlaKvLayout::ALL {
+        let geometry = TargetCacheGeometry::new(&cfg, 0, 1, 8, 16, 2, false, formats(mla))?;
+        assert_eq!(kv::mla_token_bytes(mla), mla.record_bytes());
+        assert_eq!(geometry.kv.mla_bytes(256), 6 * 256 * mla.record_bytes() as u64);
+        assert_eq!((geometry.mark_bytes(), geometry.bms_mark_offset()), (swa_pending, None));
+        assert_eq!((geometry.bms_staging(2048)?, geometry.bms_staging_bytes(2048)?), (None, 0));
+        assert_eq!(geometry.bms_seal_list(2048)?, None);
+        assert_eq!(kv::mla_tail_segments(mla, 100), [(0, 100 * mla.record_bytes())]);
+    }
+    assert_eq!(SectionLayout::for_placement(128, 4096, 640, 1, 16, None, false)?.backing,
+        SectionLayout::new(128, 4096, 640, 1, 16)?.backing);
+    // BMS pages: 64 records then four 272 B headers per 64 tokens.
+    for (mla, record, stride) in [(MlaKvLayout::I4m, 416, 27_712), (MlaKvLayout::I4mRopeI8, 352, 23_616)] {
+        assert_eq!(kv::mla_token_bytes(mla), stride / 64);
+        for (ranks, layers) in [(1, 6), (2, 3)] {
+            let geometry = TargetCacheGeometry::new(&cfg, 0, ranks, 8, 16, 2, false, formats(mla))?;
+            assert_eq!(geometry.kv.owned_mla_layers, layers);
+            // A 256-token pool page holds four BMS pages per owned layer.
+            assert_eq!(geometry.kv.mla_bytes(256), (layers * 4 * stride) as u64);
+            assert_eq!(geometry.kv.page_bytes(0) - geometry.kv.hca_bytes(256), (layers * 256 * (stride / 64 + 132)) as u64);
+            // The staging owner: 16 request and 2048 / 64 scratch slots x owned layers x 64 rows
+            // x 512 BF16, and each mark's segment.
+            let staging = geometry.bms_staging(2048)?.unwrap();
+            assert_eq!(staging.slots, 16 + 32);
+            assert_eq!(geometry.bms_staging_bytes(2048)?, ((16 + 32) * layers * 64 * 1024) as u64);
+            assert_eq!(staging.owner()?.name, cuteafd_core::KV_BMS_STAGING_OWNER);
+            assert_eq!(geometry.bms_mark_offset(), Some(swa_pending as usize));
+            assert_eq!(geometry.mark_bytes(), swa_pending + (layers * 64 * 1024) as u64);
+            assert_eq!(geometry.snapshot_bytes(), 2 * geometry.mark_bytes());
+        }
+        let host = TargetCacheGeometry::host_geometry(&cfg, 2, false, formats(mla))?;
+        assert_eq!(host.mark_bytes, 2 * (swa_pending + 3 * 64 * 1024));
+        // COW tails: whole pages, then the partial page's records and its four headers.
+        let header = 64 * record;
+        assert_eq!(kv::mla_tail_segments(mla, 64), [(0, stride)]);
+        assert_eq!(kv::mla_tail_segments(mla, 65), [(0, stride), (stride, record), (stride + header, 4 * 272)]);
+        assert_eq!(kv::mla_tail_segments(mla, 37), [(0, 37 * record), (header, 4 * 272)]);
+        assert_eq!(kv::mla_tail_segments(mla, 255), [(0, 3 * stride), (3 * stride, 63 * record), (3 * stride + header, 4 * 272)]);
+        // A BMS section adds each row's BF16 latent and RoPE key, i64 physical slot and staging
+        // slot; its H2D staging adds the two slot planes and the seal list (16 slots + 128 / 64
+        // pages of 8 B entries).
+        let plain = SectionLayout::new(128, 4096, 640, 1, 16)?;
+        let bms = SectionLayout::for_placement(128, 4096, 640, 1, 16, None, true)?;
+        assert_eq!(bms.backing.view("staging_slots").unwrap().bytes(), 128 * 4);
+        assert_eq!(bms.backing.view("bms_slots").unwrap().bytes(), 128 * 8);
+        assert_eq!(bms.backing.bytes() - plain.backing.bytes(), 128 * (1024 + 128 + 8 + 4));
+        assert_eq!(ordered_h2d_pinned_bytes(128, 4096, 640, 1, 1, 16, true)? - ordered_h2d_pinned_bytes(128, 4096, 640, 1, 1, 16, false)?,
+            (128 * 12 + (16 + 2) * 8) as u64);
+        // The seal list: its own owner, sized by the unit width and state slots.
+        let geometry = TargetCacheGeometry::new(&cfg, 0, 1, 8, 16, 2, false, formats(mla))?;
+        let list = geometry.bms_seal_list(2048)?.unwrap();
+        assert_eq!(list.mla_owner()?, cuteafd_core::memory_policy::ReserveComponent {
+            name: cuteafd_core::KV_BMS_SEAL_LIST_OWNER.into(), bytes: (16 + 32) * 8 });
+    }
     Ok(())
 }
