@@ -6,7 +6,8 @@ use cuteafd_core::memory_layout::Tag;
 use cuteafd_engine::prefix::RefPagePool;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::{families::minimax_m3::{MiniMaxM3Config,
-    execution::{MsaCache, MsaRope, UnitMetadata}}, placement::families::minimax_m3::{Owner, RequestCapacity}};
+    execution::{MsaBms, MsaCache, MsaRope, UnitMetadata}}, placement::families::minimax_m3::{Owner, RequestCapacity}};
+use crate::shared::bms_seal::PrefillSealer;
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, rc::Rc};
 
 /// One cold sequence, with all pages reserved before the first producer launch.
@@ -109,7 +110,7 @@ impl<'a> Cache<'a> {
             cache_lengths: metadata.plane("cache_lengths")?, query_offsets: metadata.plane("query_offsets")?,
             key_cache: self.plane(&format!("layer.{layer}.keys"))?,
             value_cache: self.plane(&format!("layer.{layer}.values"))?,
-            index_cache: self.plane(&format!("layer.{layer}.index"))? })
+            index_cache: self.plane(&format!("layer.{layer}.index"))?, bms: None })
     }
 }
 
@@ -242,9 +243,17 @@ pub(crate) struct RequestState<'a> {
 }
 
 impl<'a> RequestState<'a> {
+    #[cfg(test)]
     pub fn new(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
         admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
         streams: Vec<RequestStreams<'a>>) -> Result<Self> {
+        Self::with_marks(cfg, capacity, admitted, streams, 0)
+    }
+
+    /// Request storage whose BMS banks also hold `marks` exact marks' open-page segments.
+    pub fn with_marks(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
+        admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+        streams: Vec<RequestStreams<'a>>, marks: u32) -> Result<Self> {
         use cuteafd_loader::placement::{FfnMode, LayerMode};
         let capacity = checked_capacity(capacity)?;
         let solved = &admitted.solved;
@@ -335,10 +344,12 @@ impl<'a> RequestState<'a> {
             } else { MsaCache::with_layout(u32::try_from(range.len())?, pages, capacity.requests, context, admitted.kv_layout)? };
             let all = std::iter::once(Rc::clone(&readers.decode))
                 .chain(readers.prefill.iter().cloned()).collect();
-            let bank = Rc::new(PageBank::new(all, cfg, capacity, layout, rope, range)?);
+            let bms = MsaBms::new(&layout, layout.layers, capacity.decode.rows, capacity.execution_rows(), marks)?;
+            if let Some(bms) = bms { bms_owners_admitted(admitted, rank, bms)?; }
+            let bank = Rc::new(PageBank::with_bms(all, cfg, capacity, layout, rope, range, bms)?);
             let step_header = Rc::new(StepHeader::new(Rc::clone(&readers.decode))?);
-            let decode = Metadata::new_decode(readers.decode, capacity)?;
-            let prefill = readers.prefill.into_iter().map(|stream| Metadata::new_prefill(stream, capacity))
+            let decode = Metadata::with_bms(readers.decode, capacity, false, bms.is_some())?;
+            let prefill = readers.prefill.into_iter().map(|stream| Metadata::with_bms(stream, capacity, true, bms.is_some()))
                 .collect::<Result<Vec<_>>>()?;
             ranks.push(RequestRank { decode, prefill, bank, step_header });
         }
@@ -387,6 +398,47 @@ pub(crate) struct PageBank<'a> {
     pub model_layers: usize,
     planes: BTreeMap<String, Rc<Allocation<'a>>>,
     cos_sin: Rc<Allocation<'a>>,
+    /// Design B BMS owners of this rank (BMS layouts only).
+    pub bms: Option<BankBms<'a>>,
+}
+
+/// One rank's BMS owners ([`MsaBms`]): open-page staging, seal list, launch rows and the
+/// exact marks' open-page segments.
+pub(crate) struct BankBms<'a> {
+    pub plan: MsaBms,
+    owners: BTreeMap<&'static str, Rc<Allocation<'a>>>,
+}
+
+impl BankBms<'_> {
+    fn owner(&self, name: &str) -> Buffer { self.owners[name].buffer }
+    pub fn staging(&self) -> Buffer { self.owner("bms.open_pages") }
+    pub fn seal_list(&self) -> Buffer { self.owner("bms.seal_list") }
+    pub fn launch_rows(&self) -> Buffer { self.owner("bms.launch_rows") }
+    /// Mark `mark`'s open-page segment (exact marks only).
+    pub fn mark(&self, mark: usize) -> Result<Buffer> {
+        let marks = self.owners.get("bms.marks").context("MiniMax BMS bank holds no mark segments")?;
+        let bytes = self.plan.segment()?.checked_bytes().context("MiniMax BMS mark segment bytes")?;
+        ensure!(mark < self.plan.marks as usize, "MiniMax BMS mark outside admission");
+        view(marks.buffer, mark * bytes, bytes)
+    }
+    /// Request `slot`'s open pages of every layer (its mark segment's live source).
+    pub fn slot(&self, slot: usize) -> Result<Buffer> {
+        let staging = self.plan.staging()?;
+        view(self.staging(), staging.offset(slot, 0).context("MiniMax BMS slot outside admission")?, staging.slot_bytes()?)
+    }
+}
+
+/// Every BMS owner of rank `gpu` matches its admitted allocation exactly.
+fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+    gpu: usize, bms: MsaBms) -> Result<()> {
+    for (name, bytes, _) in bms.buffers()? {
+        let id = format!("{}.{name}", Owner::Cache { gpu }.id());
+        let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+        ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
+            && charged[0].location == cuteafd_loader::placement::planner::Location::coordinator(gpu as u8),
+            "MiniMax BMS owner differs from admission: {id}");
+    }
+    Ok(())
 }
 
 impl Drop for PageBank<'_> {
@@ -398,8 +450,19 @@ impl Drop for PageBank<'_> {
 impl<'a> PageBank<'a> {
     /// Every stream touching pages must be retained before Ready. Cache/rope
     /// extents are passed from admission, never selected by the runtime.
+    #[cfg(test)]
     pub fn new(readers: Vec<Rc<Stream<'a>>>, cfg: &MiniMaxM3Config,
         capacity: RequestCapacity, layout: MsaCache, rope: MsaRope, layers: Range<usize>) -> Result<Self> {
+        let bms = MsaBms::new(&layout, layout.layers, capacity.decode.rows, capacity.execution_rows(), 0)?;
+        Self::with_bms(readers, cfg, capacity, layout, rope, layers, bms)
+    }
+    /// A bank with the BMS owners `bms` plans for this rank (exactly `layout`'s BMS pages).
+    pub fn with_bms(readers: Vec<Rc<Stream<'a>>>, cfg: &MiniMaxM3Config, capacity: RequestCapacity,
+        layout: MsaCache, rope: MsaRope, layers: Range<usize>, bms: Option<MsaBms>) -> Result<Self> {
+        ensure!(bms.map(|bms| bms.layout) == layout.kv_layout.bms() && bms.is_none_or(|bms| bms.layers == layout.layers
+            && bms.kv_heads == layout.kv_heads() && bms.slots == layout.requests
+            && bms.decode_rows == capacity.decode.rows && bms.launch_rows == capacity.execution_rows()),
+            "MiniMax BMS owners differ from the bank's pages");
         let globals = checked_capacity(capacity)?.cache(rope.positions)?;
         ensure!(layout.requests == globals.requests && layout.table_width == globals.table_width,
             "MiniMax cache globals differ from admitted request capacity");
@@ -430,9 +493,16 @@ impl<'a> PageBank<'a> {
         }
         let cos_sin = Rc::new(Allocation::new(device, usize::try_from(rope.buffers()[0].1)?,
             Tag::workspace("minimax/rope"))?);
-        let bank = Self { stream, readers, layout, rope, layers, model_layers: cfg.layers, planes, cos_sin };
+        let bms = bms.map(|plan| -> Result<_> {
+            let owners = plan.buffers()?.into_iter().map(|(name, bytes, _)| Ok((name,
+                Rc::new(Allocation::new(device, usize::try_from(bytes)?, Tag::kv("minimax/bms"))?))))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(BankBms { plan, owners })
+        }).transpose()?;
+        let bank = Self { stream, readers, layout, rope, layers, model_layers: cfg.layers, planes, cos_sin, bms };
         device.run(|| {
-            for allocation in bank.planes.values() {
+            // Open pages start with all-zero headers and staging (RFC C4).
+            for allocation in bank.planes.values().chain(bank.bms.iter().flat_map(|bms| bms.owners.values())) {
                 // SAFETY: new admitted backing and retained stream; no request
                 // can read pages before initialization has completed.
                 unsafe { device.library.cuda_zero_bytes_async(allocation.buffer,
@@ -453,7 +523,8 @@ impl<'a> PageBank<'a> {
     pub fn readers(&self) -> &[Rc<Stream<'a>>] { &self.readers }
     pub fn rotary(&self) -> Rc<Allocation<'a>> { Rc::clone(&self.cos_sin) }
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
-        self.planes.values().cloned().chain([Rc::clone(&self.cos_sin)]).collect()
+        self.planes.values().cloned().chain([Rc::clone(&self.cos_sin)])
+            .chain(self.bms.iter().flat_map(|bms| bms.owners.values().cloned())).collect()
     }
     pub fn plane(&self, name: &str) -> Result<Buffer> {
         self.planes.get(name).map(|owner| owner.buffer)
@@ -537,7 +608,7 @@ impl<'a> PageBank<'a> {
     }
     pub fn prepare_decode(&self, metadata: &mut Metadata<'a>, placements: &[&Placement]) -> Result<()> {
         let appends = placements.iter().enumerate().map(|(first_row, &placement)|
-            Append { first_row, placement, rows: 1 }).collect::<Vec<_>>();
+            Append { first_row, placement, rows: 1, end: placement.len + 1 }).collect::<Vec<_>>();
         self.prepare_metadata(metadata, &appends, true)
     }
     fn prepare_metadata(&self, metadata: &mut Metadata<'a>, appends: &[Append<'_>], decode: bool) -> Result<()> {
@@ -548,7 +619,9 @@ impl<'a> PageBank<'a> {
             && (decode || appends.len() <= self.layout.requests as usize)
             && (!decode || Rc::ptr_eq(&metadata.stream, &self.stream)),
             "MiniMax metadata request count or decode stream differs from admission");
+        ensure!(metadata.bms == self.bms.is_some(), "MiniMax metadata and bank BMS staging differ");
         let mut planes = metadata.layout.buffers().into_iter()
+            .chain(metadata.bms.then(|| (BMS_SLOTS, MsaBms::slot_table_bytes(metadata.layout))))
             .filter(|(name, _)| metadata.uploads.contains(name))
             .map(|(name, bytes)| Ok((name, vec![0; usize::try_from(bytes)?])))
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -566,6 +639,7 @@ impl<'a> PageBank<'a> {
             ensure!(next <= metadata.capacity && (decode || request_slots.insert(append.placement.slot)),
                 "MiniMax metadata capacity or duplicate request slot");
             let end = append.placement.len.checked_add(append.rows).context("MiniMax append frontier overflow")?;
+            ensure!(append.end >= end, "MiniMax append ends after its prefill call");
             self.validate(append.placement, end)?;
             let row = if decode { index } else { metadata.layout.segment_row(cursor)? as usize };
             ensure!(row.checked_add(append.rows).is_some_and(|end| end <= metadata.layout.metadata_rows() as usize),
@@ -579,6 +653,15 @@ impl<'a> PageBank<'a> {
                 put(&mut planes, "slots", (row + local) * 8, &(slot as i64).to_le_bytes())?;
                 put(&mut planes, "causal_lengths", (row + local) * 4, &((position + 1) as i32).to_le_bytes())?;
             }
+            let unit = append.placement.len..end;
+            let seals = if self.bms.is_some() {
+                let slots = super::bms::staging_slots(append.placement.slot, unit.clone(), append.end, decode)?;
+                for (local, slot) in slots.into_iter().enumerate() {
+                    put(&mut planes, BMS_SLOTS, (row + local) * 4, &slot.to_le_bytes())?;
+                }
+                (!decode).then(|| super::bms::segment_seals(append.placement.slot, &append.placement.units,
+                    unit, append.end)).transpose()?
+            } else { None };
             let block = metadata.layout.segment_offset(index as u32)? as usize;
             let length = if decode { index * 4 } else { block };
             put(&mut planes, "cache_lengths", length, &(end as i32).to_le_bytes())?;
@@ -592,7 +675,7 @@ impl<'a> PageBank<'a> {
                 }
             }
             segments.push(PreparedSegment { first_row: append.first_row, metadata_row: row,
-                slot: append.placement.slot, rows: append.rows, end });
+                slot: append.placement.slot, rows: append.rows, end, seals });
             cursor = u32::try_from(row + append.rows)?;
         }
         metadata.stream.drain()?;
@@ -641,7 +724,21 @@ impl<'a> PageBank<'a> {
             key_cache: self.plane(&format!("layer.{layer}.keys"))?,
             value_cache: self.plane(&format!("layer.{layer}.values"))?,
             index_cache: self.plane(&format!("layer.{layer}.index"))?,
+            bms: self.bms.as_ref().map(|bms| -> Result<_> {
+                let offset = bms.plan.staging()?.offset(0, layer - self.layers.start)
+                    .context("MiniMax BMS staging layer outside its owner")?;
+                let staging = bms.staging();
+                Ok(attention::BmsRequest {
+                    staging: view(staging, offset, staging.bytes - offset)?,
+                    staging_slots: if decode { metadata.plane(BMS_SLOTS)? } else { plane(BMS_SLOTS, row * 4, prepared.rows * 4)? },
+                    rows: bms.launch_rows() })
+            }).transpose()?,
         })
+    }
+    /// Each prepared prefill segment's BMS page seals, in segment order (empty without BMS).
+    pub fn prefill_seals<'m>(&self, metadata: &'m Metadata<'_>) -> Result<Vec<&'m PrefillSealer>> {
+        ensure!(!metadata.decode, "MiniMax decode seals after its host commit, never in a layer");
+        metadata.segments.iter().filter_map(|segment| segment.seals.as_ref().map(Ok)).collect()
     }
     pub fn segments(&self, metadata: &Metadata<'a>, layer: usize) -> Result<Vec<attention::Segment>> {
         ensure!(!metadata.decode && !metadata.segments.is_empty(), "MiniMax segments are not prepared");
@@ -665,6 +762,13 @@ impl<'a> PageBank<'a> {
         }
         self.cos_sin.inventory(inventory,
             &format!("{}.cos_sin", Owner::Rope { gpu: gpu.into() }.inventory_name().unwrap()))?;
+        if let Some(bms) = &self.bms {
+            let cache = Owner::Cache { gpu: gpu.into() }.inventory_name().unwrap();
+            for (name, allocation) in &bms.owners { allocation.inventory(inventory, &format!("{cache}.{name}"))?; }
+            // The seal list's ordered upload exists once its sealer reserved it on this stream.
+            upload_inventory(inventory, &format!("{cache}.bms.seal_list.upload"), self.stream.device.library,
+                bms.seal_list(), self.stream.raw)?;
+        }
         upload_inventory(inventory,
             &format!("{}.upload", Owner::DecodeTable { gpu: gpu.into() }.inventory_name().unwrap()),
             self.stream.device.library, self.plane("decode_table")?, self.stream.raw)
@@ -682,6 +786,9 @@ pub(crate) struct Append<'p> {
     pub first_row: usize,
     pub placement: &'p Placement,
     pub rows: usize,
+    /// The end of the request's prefill call this append is a unit of (BMS seals and
+    /// staging follow the call, never one unit).
+    pub end: usize,
 }
 
 struct PreparedSegment {
@@ -690,6 +797,8 @@ struct PreparedSegment {
     slot: usize,
     rows: usize,
     end: usize,
+    /// A BMS prefill segment's page seals.
+    seals: Option<PrefillSealer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,36 +814,51 @@ pub(crate) struct Metadata<'a> {
     segments: Vec<PreparedSegment>,
     bank_table: Option<usize>,
     decode: bool,
+    /// Holds the BMS writers' per-row staging-slot table ([`BMS_SLOTS`]).
+    bms: bool,
     planes: BTreeMap<String, Allocation<'a>>,
 }
+
+/// A BMS metadata owner's per-row `i32` staging-slot plane.
+const BMS_SLOTS: &str = "bms_slots";
+
 impl Drop for Metadata<'_> {
     fn drop(&mut self) { self.stream.drain_or_abort("MiniMax request metadata retirement"); }
 }
 impl<'a> Metadata<'a> {
     /// Cold golden uses synchronous uploads, with no retained ordered staging.
     pub fn new(stream: Rc<Stream<'a>>, layout: UnitMetadata) -> Result<Self> {
-        Self::for_mode(stream, layout, MetadataMode::Cold, Vec::new())
+        Self::for_mode(stream, layout, MetadataMode::Cold, Vec::new(), false)
     }
+    #[cfg(test)]
     pub fn new_prefill(stream: Rc<Stream<'a>>, capacity: RequestCapacity) -> Result<Self> {
-        let capacity = checked_capacity(capacity)?;
-        Self::for_mode(stream, capacity.metadata(true), MetadataMode::Prefill, capacity.metadata_uploads(true))
+        Self::with_bms(stream, capacity, true, false)
     }
+    #[cfg(test)]
     pub fn new_decode(stream: Rc<Stream<'a>>, capacity: RequestCapacity) -> Result<Self> {
+        Self::with_bms(stream, capacity, false, false)
+    }
+    /// Prefill or decode metadata; `bms` adds the writers' staging-slot table and its upload.
+    pub fn with_bms(stream: Rc<Stream<'a>>, capacity: RequestCapacity, prefill: bool, bms: bool) -> Result<Self> {
         let capacity = checked_capacity(capacity)?;
-        Self::for_mode(stream, capacity.metadata(false), MetadataMode::Decode, capacity.metadata_uploads(false))
+        let layout = capacity.metadata(prefill);
+        let mut uploads = capacity.metadata_uploads(prefill);
+        if bms { uploads.push((BMS_SLOTS, MsaBms::slot_table_bytes(layout))); }
+        Self::for_mode(stream, layout, if prefill { MetadataMode::Prefill } else { MetadataMode::Decode }, uploads, bms)
     }
     fn for_mode(stream: Rc<Stream<'a>>, layout: UnitMetadata, mode: MetadataMode,
-        uploads: Vec<(&'static str, u64)>) -> Result<Self> {
+        uploads: Vec<(&'static str, u64)>, bms: bool) -> Result<Self> {
         ensure!(UnitMetadata::for_requests(layout.rows, layout.requests)? == layout
             && (mode != MetadataMode::Cold || layout.requests == 1),
             "MiniMax metadata differs from admission");
-        let planes = layout.buffers().into_iter().map(|(name, bytes)| {
+        let planes = layout.buffers().into_iter()
+            .chain(bms.then(|| (BMS_SLOTS, MsaBms::slot_table_bytes(layout)))).map(|(name, bytes)| {
             Ok((name.into(), Allocation::new(stream.device, usize::try_from(bytes)?,
                 Tag::workspace("minimax/metadata"))?))
         }).collect::<Result<BTreeMap<_, _>>>()?;
         let metadata = Self { stream, layout, mode, capacity: layout.rows as usize, span: None,
             uploads: uploads.iter().map(|&(name, _)| name).collect(),
-            segments: Vec::new(), bank_table: None, decode: false, planes };
+            segments: Vec::new(), bank_table: None, decode: false, bms, planes };
         metadata.stream.device.run(|| {
             let library = metadata.stream.device.library;
             if mode == MetadataMode::Decode {
@@ -849,9 +973,9 @@ mod tests {
                     .is_some(), owner.uploads.contains(name.as_str()), "{name} {:?}", owner.mode);
             }
         }
-        let requests = [Append { first_row: 0, placement: &placements[0], rows: 3 },
-            Append { first_row: 3, placement: &placements[1], rows: 5 },
-            Append { first_row: 8, placement: &placements[2], rows: 1 }];
+        let requests = [Append { first_row: 0, placement: &placements[0], rows: 3, end: 66 },
+            Append { first_row: 3, placement: &placements[1], rows: 5, end: 133 },
+            Append { first_row: 8, placement: &placements[2], rows: 1, end: 2 }];
         bank.prepare_segments(&mut metadata, &requests)?;
         let segments = bank.segments(&metadata, 1)?;
         assert_eq!(segments.iter().map(|s| (s.first_row, s.request.rows, s.request.context))
@@ -920,7 +1044,7 @@ mod tests {
         let alias = Placement { media_spans: Vec::new(), slot: 1, ..placements[0].clone() };
         assert!(bank.prepare_decode(&mut metadata, &[&placements[0], &alias]).is_err());
         assert!(bank.prepare_segments(&mut metadata,
-            &[Append { first_row: 1, placement: &placements[0], rows: 1 }]).is_err());
+            &[Append { first_row: 1, placement: &placements[0], rows: 1, end: 64 }]).is_err());
         assert!(bank.segments(&metadata, 2).is_err());
         drop(metadata); drop(bank); drop(stream);
         assert_eq!(device.run(|| library.cuda_physical_memory_info())?.0, 32 << 20);
@@ -1113,7 +1237,7 @@ mod tests {
                     rank.bank.prepare_decode(&mut rank.decode, &[&placement])?;
                     assert_eq!(rank.bank.decode_request(&rank.decode, rank.bank.layers.start)?.batch, 1);
                     for metadata in &mut rank.prefill {
-                        rank.bank.prepare_segments(metadata, &[Append { first_row: 0, placement: &placement, rows: 1 }])?;
+                        rank.bank.prepare_segments(metadata, &[Append { first_row: 0, placement: &placement, rows: 1, end: placement.len + 1 }])?;
                         assert_eq!(rank.bank.segments(metadata, rank.bank.layers.start)?.len(), 1);
                     }
                 }

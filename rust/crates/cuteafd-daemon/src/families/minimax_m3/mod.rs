@@ -6,6 +6,7 @@ pub(crate) mod attention;
 pub(crate) mod layer;
 mod experts;
 pub(crate) mod cache;
+mod bms;
 pub(crate) mod prefix;
 pub(crate) mod prefill;
 pub(crate) mod head;
@@ -27,10 +28,11 @@ pub(crate) fn encoding(snapshot: &std::path::Path) -> anyhow::Result<cuteafd_api
     )))
 }
 
+/// `GQA_KV_CACHE`: every MiniMax record, BMS pages included; a BMS value is refused later,
+/// where the program manifest is read, unless its kernels are exported.
 fn parse_target_kv(value: &str) -> Result<cuteafd_ffi::minimax_m3::KvLayout, String> {
     let gqa = value.parse::<cuteafd_core::GqaKvFormat>().map_err(|e| e.to_string())?;
-    cuteafd_core::require_p3d_kv_serving("minimax_m3", &cuteafd_core::KvFormatSet {
-        gqa: Some(gqa), ..Default::default()
-    }, None).map_err(|e| e.to_string())?;
-    cuteafd_ffi::minimax_m3::KvLayout::resolve(gqa).map_err(|e| e.to_string())
+    let layout = cuteafd_ffi::minimax_m3::KvLayout::resolve(gqa).map_err(|e| e.to_string())?;
+    layout.require_serving().map_err(|e| e.to_string())?;
+    Ok(layout)
 }

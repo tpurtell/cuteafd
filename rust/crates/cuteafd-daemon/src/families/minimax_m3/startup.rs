@@ -152,6 +152,9 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
     else { options.sequences };
     let capacity = RequestCapacity::with_queries(options.sequences, options.prefill.rows, queries)?;
     let context = if options.context_tokens == 0 { cfg.max_position as u64 } else { options.context_tokens };
+    // A BMS layout fails closed here, before any program loads or allocation, unless the
+    // manifest exports its writer, readers and seal.
+    super::bms::require_kernels(options.kv_layout, heads, capacity.decode.rows, |name| programs.contains(name))?;
     let mut names = targets.iter().map(|target| program_names(cfg, target, &manifest, capacity, u32::try_from(context)?, heads, options.kv_layout))
         .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     // The exact NVFP4 wire quantizer is loaded wherever the manifest carries
