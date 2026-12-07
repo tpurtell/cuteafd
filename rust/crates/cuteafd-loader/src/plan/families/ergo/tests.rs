@@ -1080,6 +1080,34 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
 }
 
 #[test]
+fn compact_core_views_admit_the_embedding_mount_window_without_native_layouts() {
+    use crate::families::ergo::weight_layout;
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
+    let (mc_dir, _) = mc_snapshot();
+    let (mx_dir, _) = mxfp4_snapshot();
+    let mut checkpoints = [CoreView::K8Compact, CoreView::K6Compact, CoreView::Original]
+        .into_iter()
+        .map(|view| PlanInput::open_view(&CheckpointView::select(mc_dir.path(), view).unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    checkpoints.push(PlanInput::open(mx_dir.path()).unwrap());
+    for input in &checkpoints {
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        // Rank 0 streams the device-home FP32 embedding through 32 MiB mount windows
+        // even when a compact core view leaves it no native layout to cover them.
+        let embedding = MountLoad::read(ReadBatch::new(
+            cfg.vocab_size, cfg.hidden * 4, cfg.hidden * 4, STEP_BYTES).unwrap());
+        assert_eq!(embedding.pinned_source, STEP_BYTES as u64);
+        assert!(weight_layout::native_mount_load(std::iter::empty()).unwrap().validate(embedding).is_err());
+        for gpus in [1, 2] {
+            let target = weight_layout::target_mount_load(cp, gpus).unwrap();
+            weight_layout::rank_mount_load(std::iter::empty(), target).unwrap().validate(embedding).unwrap();
+        }
+    }
+}
+
+#[test]
 fn automatic_context_resolves_to_the_position_limit_and_the_planned_pool_bounds_it() {
     use crate::placement::families::ergo::{requested_context, serving_context};
     use crate::placement::planner::Pin;

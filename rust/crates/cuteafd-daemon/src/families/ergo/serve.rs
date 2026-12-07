@@ -507,6 +507,7 @@ pub(super) fn with_runtime<T>(
             .map_err(anyhow::Error::msg)?,
     )?;
     let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+    let target_mount = weight_layout::target_mount_load(checkpoint, gpus)?;
     let global = GlobalLayout::new(&cfg, &core)?;
     ensure!(
         global.stored_head_outputs(cfg.vocab_size) == cfg.vocab_size,
@@ -696,6 +697,7 @@ pub(super) fn with_runtime<T>(
         local: local_package,
         fixed: vec![],
         decode_graphs: graphs,
+        target_mount,
     }
     .prepare()?;
     let admitted = prepared.admit(fit::production_request(
@@ -769,12 +771,13 @@ pub(super) fn with_runtime<T>(
             ArenaTag::weights("ergo/target"),
         )?;
         let dense = DenseLoad::mount(&library);
-        dense.admit_mount(weight_layout::native_mount_load(
+        dense.admit_mount(weight_layout::rank_mount_load(
             layouts.iter().flat_map(|l| l.native.values()).chain(
                 (i + 1 == gpus)
                     .then_some(admitted.global.head_native.as_ref())
                     .flatten(),
             ),
+            target_mount,
         )?)?;
         let stream = Stream::new(device)?;
         let weights = RankWeights::load(

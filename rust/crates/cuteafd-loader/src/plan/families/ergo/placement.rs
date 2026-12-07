@@ -359,6 +359,7 @@ pub(super) fn layout(
         local,
         fixed,
         decode_graphs: opts.decode_graphs,
+        target_mount: model.target_mount[gpus - 1],
     };
     let prepared = match facts.prepare() {
         Ok(prepared) => prepared,

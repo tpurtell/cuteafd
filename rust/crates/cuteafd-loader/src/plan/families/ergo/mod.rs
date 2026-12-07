@@ -54,6 +54,8 @@ pub(super) struct Model {
     /// EXL3 codebook for per-expert checkpoints (`Some(Mul1)`), or `None` for MXFP4.
     expert_codebook: Option<Exl3Codebook>,
     core: CoreInventory,
+    /// Header-bounded dense mount staging for 1 and 2 RTX ranks.
+    target_mount: [crate::shared::dense_read::MountLoad; 2],
 }
 
 pub(crate) fn is_exl3_routed_expert_tensor(name: &str) -> bool {
@@ -239,6 +241,10 @@ impl Model {
             expert_formats: formats.into_iter().collect(),
             expert_codebook,
             core,
+            target_mount: [
+                crate::families::ergo::weight_layout::target_mount_load(checkpoint, 1)?,
+                crate::families::ergo::weight_layout::target_mount_load(checkpoint, 2)?,
+            ],
         })
     }
 

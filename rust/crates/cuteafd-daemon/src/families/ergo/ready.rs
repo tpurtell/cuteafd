@@ -346,6 +346,7 @@ mod tests {
             local: fit::LocalPackage::Installed(134_283_968),
             fixed: Vec::new(),
             decode_graphs: true,
+            target_mount: weight_layout::target_mount_load(cp, 2)?,
         }
         .prepare()?;
         let admitted = prepared.admit(fit::production_request(

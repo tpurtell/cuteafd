@@ -235,6 +235,53 @@ impl LayerLayout {
     }
 }
 
+/// Routed expert sources (EXL3 per-expert members, MXFP4 stacked planes) load
+/// through Spark or RTX expert owners, never the coordinator dense mount reader.
+fn routed_expert_source(name: &str) -> bool {
+    name.strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(_, leaf)| {
+            leaf.starts_with("feed_forward.experts.")
+                || matches!(
+                    leaf,
+                    "feed_forward.up_proj"
+                        | "feed_forward.up_proj_scale"
+                        | "feed_forward.down_proj"
+                        | "feed_forward.down_proj_scale"
+                )
+        })
+}
+
+/// Header-bounded reused staging of the shared windowed mount reader for every
+/// non-expert source a coordinator rank reads: the embedding, norms, router and
+/// EXL3 compact trellis members, which no native layout covers (a compact core
+/// view has no native layouts at all). Planner and serve-ergo both merge it into
+/// [`rank_mount_load`].
+pub fn target_mount_load(
+    checkpoint: &crate::plan::checkpoint::Checkpoint,
+    gpus: usize,
+) -> Result<crate::shared::dense_read::MountLoad> {
+    crate::shared::dense_read::MountLoad::from_headers(
+        checkpoint
+            .tensors
+            .iter()
+            .map(|t| &t.meta)
+            .filter(|h| !routed_expert_source(&h.name)),
+        gpus,
+    )
+}
+
+/// One coordinator rank's admitted dense mount receipt: its native layouts'
+/// windows merged with the header-bounded target sources.
+pub fn rank_mount_load<'a>(
+    layouts: impl IntoIterator<Item = &'a NativeLayout>,
+    target: crate::shared::dense_read::MountLoad,
+) -> Result<crate::shared::dense_read::MountLoad> {
+    let mut mount = native_mount_load(layouts)?;
+    mount.merge(target);
+    Ok(mount)
+}
+
 pub fn native_mount_load<'a>(
     layouts: impl IntoIterator<Item = &'a NativeLayout>,
 ) -> Result<crate::shared::dense_read::MountLoad> {

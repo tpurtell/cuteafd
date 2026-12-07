@@ -405,11 +405,14 @@ fn validate_operands_on_device(
     }
     let mut ranges = Vec::with_capacity(ops.len());
     for (idx, op) in ops.iter().enumerate() {
+        // A Spark weight arena backed by the borrowed GB10 display carveout is
+        // ordinary device memory on its device; only the owner's free path reads the bit.
+        let flags = op.buf.flags & !crate::DEVICE_BUFFER_FLAG_CARVEOUT;
         ensure!(
             op.buf.device_id == device
-                && (op.buf.flags == 0 || ((op.mapped_read && matches!(op.access, OperandAccess::Read)
+                && (flags == 0 || ((op.mapped_read && matches!(op.access, OperandAccess::Read)
                     || op.mapped_write && matches!(op.access, OperandAccess::Write))
-                    && op.buf.flags == crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST))
+                    && flags == crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST))
                 && !op.buf.ptr.is_null()
                 && (op.buf.ptr as usize).is_multiple_of(op.align)
                 && op.buf.bytes >= op.bytes
@@ -2246,6 +2249,12 @@ mod tests {
         let mut flagged = a;
         flagged.flags = 1;
         assert!(validate_operands("flags", &[OperandCheck::read(flagged, 4096, 16)]).is_err());
+        // Carveout-backed Spark weight arenas (spark-attic) are device storage,
+        // but never relax another flag.
+        let carveout = Buffer { flags: crate::DEVICE_BUFFER_FLAG_CARVEOUT, ..a };
+        assert!(validate_operands("carveout", &[OperandCheck::read(carveout, 4096, 16), OperandCheck::write(b, 4096, 16)]).is_ok());
+        let carveout_fallback = Buffer { flags: crate::DEVICE_BUFFER_FLAG_CARVEOUT | 1, ..a };
+        assert!(validate_operands("carveout+fallback", &[OperandCheck::read(carveout_fallback, 4096, 16)]).is_err());
         // Mapping is a role-specific address-space contract, never a blanket
         // exemption to the normal device flags or alias checks.
         let mapped = Buffer { flags: crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST, ..a };

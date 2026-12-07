@@ -295,6 +295,8 @@ pub struct ProductionInput<'a> {
     pub local: LocalPackage,
     pub fixed: Vec<Demand>,
     pub decode_graphs: bool,
+    /// [`crate::families::ergo::weight_layout::target_mount_load`] for these RTX ranks.
+    pub target_mount: crate::shared::dense_read::MountLoad,
 }
 
 pub struct PreparedErgo<'a> {
@@ -638,6 +640,7 @@ impl<'a> ProductionInput<'a> {
             local,
             fixed,
             decode_graphs,
+            target_mount,
         } = self;
         let coordinator = budgets
             .iter()
@@ -838,11 +841,12 @@ impl<'a> ProductionInput<'a> {
                     maximum_pages,
                 ));
             }
-            let mount = crate::families::ergo::weight_layout::native_mount_load(
+            let mount = crate::families::ergo::weight_layout::rank_mount_load(
                 layouts
                     .iter()
                     .flat_map(|ranks| ranks[gpu].native.values())
                     .chain((gpu + 1 == gpus).then_some(global.head_native.as_ref()).flatten()),
+                target_mount,
             )
             .map_err(anyhow_refusal)?;
             for owner in mount.allocations(&format!("ergo.native.load.{gpu}")) {
@@ -1969,6 +1973,7 @@ mod tests {
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: true,
+                target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
             }
             .prepare()
             .unwrap();
@@ -2261,6 +2266,7 @@ mod tests {
                 local,
                 fixed: Vec::new(),
                 decode_graphs: true,
+                target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, 2).unwrap(),
             }
             .prepare()
             .unwrap();
