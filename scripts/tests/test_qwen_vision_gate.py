@@ -725,3 +725,254 @@ def test_moe_native_pack_actual_header_contract():
     visual["unexpected"] = ShapeOnly([1], 2)
     with pytest.raises(ValueError, match="tensor set"):
         gate.pack_spec(cfg, visual)
+
+
+def test_qwen_qualify_vision_ctypes_abi_matches_c_headers():
+    """Parse native C headers directly so ctypes ABI drift fails immediately on CPU CI."""
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_abi_contract_gate")
+
+    def strip_comments(text):
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        return re.sub(r"//[^\n]*", "", text)
+
+    vision_h = strip_comments((ROOT / "native/shared/include/cuteafd_vision.h").read_text())
+    backings_h = strip_comments((ROOT / "native/shared/include/cuteafd_media_backings.h").read_text())
+    kinds_h = strip_comments((ROOT / "native/shared/include/cuteafd_memory_kind.h").read_text())
+
+    def c_type_to_ctypes(param):
+        # Drop optional trailing parameter name (leaving type + pointer stars).
+        cleaned = " ".join(param.strip().split())
+        cleaned = re.sub(r"\s*(\*+)\s*", r"\1 ", cleaned).strip()
+        match = re.match(r"^((?:const\s+)?[A-Za-z_][A-Za-z0-9_]*\**)(?:\s+[A-Za-z_][A-Za-z0-9_]*)?$", cleaned)
+        assert match, f"could not parse C parameter: {param!r}"
+        ctype = match.group(1)
+        mapping = {
+            "const cuteafd_vision_spec*": ctypes.POINTER(gate.Spec),
+            "cuteafd_vision_ledger*": ctypes.POINTER(gate.Ledger),
+            "const cuteafd_media_tags*": ctypes.POINTER(gate.MediaTags),
+            "void**": ctypes.POINTER(ctypes.c_void_p),
+            "void*": ctypes.c_void_p,
+            "const void*": ctypes.c_void_p,
+            "const uint8_t*": ctypes.c_void_p,
+            "const float*": ctypes.c_void_p,
+            "uint16_t*": ctypes.c_void_p,
+            "int32_t": ctypes.c_int32,
+            "uint64_t": ctypes.c_uint64,
+            "cuteafd_vision_observer": gate.OBSERVER,
+        }
+        assert ctype in mapping, f"unmapped C parameter type: {ctype!r}"
+        return mapping[ctype]
+
+    # 1. Verify cuteafd_media_tags struct fields and memory kind constants.
+    tags_match = re.search(r"typedef\s+struct\s+cuteafd_media_tags\s*\{([^}]+)\}\s*cuteafd_media_tags\s*;", backings_h)
+    assert tags_match, "missing cuteafd_media_tags in cuteafd_media_backings.h"
+    header_fields = []
+    field_types = {"uint32_t": ctypes.c_uint32, "const char*": ctypes.c_char_p}
+    for stmt in tags_match.group(1).split(";"):
+        stmt = " ".join(stmt.strip().split())
+        if not stmt:
+            continue
+        stmt = re.sub(r"\s*(\*+)\s*", r"\1 ", stmt).strip()
+        m = re.match(r"^((?:const\s+)?[A-Za-z_][A-Za-z0-9_]*\*?)\s+([A-Za-z_][A-Za-z0-9_]*)$", stmt)
+        assert m, f"could not parse cuteafd_media_tags field: {stmt!r}"
+        header_fields.append((m.group(2), field_types[m.group(1)]))
+    assert gate.MediaTags._fields_ == header_fields
+    assert ctypes.sizeof(gate.MediaTags) == 32
+    weights_kind = int(re.search(r"CUTEAFD_MEMORY_KIND_WEIGHTS\s*=\s*(\d+)", kinds_h).group(1))
+    workspace_kind = int(re.search(r"CUTEAFD_MEMORY_KIND_WORKSPACE\s*=\s*(\d+)", kinds_h).group(1))
+    tags = gate.default_media_tags()
+    assert tags.weight_kind == weights_kind and tags.weight_owner
+    assert tags.workspace_kind == workspace_kind and tags.workspace_owner
+
+    # 2. Verify cuteafd_vision_observer callback signature.
+    obs_match = re.search(r"typedef\s+int32_t\s*\(\*cuteafd_vision_observer\)\s*\(([^)]+)\)\s*;", vision_h)
+    assert obs_match, "missing cuteafd_vision_observer typedef"
+    obs_params = [c_type_to_ctypes(p) for p in obs_match.group(1).split(",")]
+    assert gate.OBSERVER._restype_ is ctypes.c_int32
+    assert list(gate.OBSERVER._argtypes_) == obs_params
+
+    # 3. Verify every cuteafd_vision_* function bound by bind_vision_library matches cuteafd_vision.h.
+    class StubFn:
+        argtypes = None
+        restype = None
+
+    class StubLib:
+        def __init__(self):
+            self.symbols = {}
+        def __getattr__(self, name):
+            return self.symbols.setdefault(name, StubFn())
+
+    stub = gate.bind_vision_library(StubLib())
+    expected_symbols = (
+        "cuteafd_vision_required",
+        "cuteafd_vision_create",
+        "cuteafd_vision_upload",
+        "cuteafd_vision_encode",
+        "cuteafd_vision_get_ledger",
+        "cuteafd_vision_destroy",
+    )
+    assert set(stub.symbols) == set(expected_symbols)
+    for name in expected_symbols:
+        decl = re.search(rf"int32_t\s+{name}\s*\(([^)]+)\)\s*;", vision_h)
+        assert decl, f"missing {name} declaration in cuteafd_vision.h"
+        expected_args = [c_type_to_ctypes(p) for p in decl.group(1).split(",")]
+        assert stub.symbols[name].argtypes == expected_args, name
+        assert stub.symbols[name].restype is ctypes.c_int32, name
+
+    # 4. Verify cudart bindings and call-site arity in qualify-vision.py AST.
+    cudart_stub = gate.bind_cudart(StubLib())
+    assert cudart_stub.symbols["cudaMemcpy"].argtypes == [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    assert cudart_stub.symbols["cudaMemcpy"].restype is ctypes.c_int
+    assert cudart_stub.symbols["cudaMemGetInfo"].argtypes == [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+    assert cudart_stub.symbols["cudaMemGetInfo"].restype is ctypes.c_int
+
+    tree = ast.parse((ROOT / "python/tools/qualify/qwen4/qualify-vision.py").read_text())
+    create_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "cuteafd_vision_create"
+    ]
+    assert len(create_calls) == 1
+    assert len(create_calls[0].args) == len(stub.symbols["cuteafd_vision_create"].argtypes) == 5
+
+
+def test_qwen_flashnext_calibration_keeps_strict_09995_bar():
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_flashnext_policy_gate")
+    assert gate.FLASHNEXT_CALIBRATION_POLICY == "qwen-bf16-relative-intermediates-final-mean-0.9995-v1"
+    assert gate.MOE_CALIBRATION_POLICY != gate.FLASHNEXT_CALIBRATION_POLICY
+    high_floor = dict(relative_l2=0.025, mean_cosine=0.99955, worst_cosine=0.991, **{"pass": True})
+    below_bar = dict(relative_l2=0.025, mean_cosine=0.99946, worst_cosine=0.991, **{"pass": False})
+    assert not gate.calibrated_metrics(below_bar, high_floor, final_output=True)["pass"]
+    low_floor = dict(relative_l2=0.035, mean_cosine=0.99908, worst_cosine=0.86, **{"pass": False})
+    above_low_floor = dict(relative_l2=0.033, mean_cosine=0.99938, worst_cosine=0.97, **{"pass": False})
+    assert not gate.calibrated_metrics(above_low_floor, low_floor, final_output=True)["pass"]
+
+
+def test_qwen_moe_segment_replay_gate_enforces_strict_kernel_bar():
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_moe_seg_gate")
+    good = dict(relative_l2=0.0092, mean_cosine=0.999955, worst_cosine=0.9996, **{"pass": True})
+    assert gate.moe_segment_metrics(good)["pass"]
+    for bad in (
+        dict(good, relative_l2=0.0151),
+        dict(good, mean_cosine=0.99989),
+        dict(good, worst_cosine=0.9989),
+        dict(good, relative_l2=float("nan")),
+        dict(good, mean_cosine=float("inf")),
+    ):
+        assert not gate.moe_segment_metrics(bad)["pass"]
+
+
+def test_qwen_moe_panel_gate_outlier_parity_and_fail_closed():
+    import copy
+    gate = module("python/tools/qualify/qwen4/qualify-vision.py", "qwen_moe_panel_gate")
+
+    def mk(rel, cos, wcos):
+        return dict(relative_l2=rel, mean_cosine=cos, worst_cosine=wcos,
+                    **{"pass": rel <= 0.03 and cos >= 0.9995 and wcos >= 0.99})
+
+    def make_panel():
+        # Realistic 11-fixture MoE panel with col-514 BF16-outlier cases (255, real-vision00).
+        rows = {
+            "255":           (mk(0.0332, 0.999385, 0.9742), mk(0.0395, 0.999092, 0.9636), mk(0.0350, 0.999321, 0.9739), mk(0.0347, 0.999145, 0.9739), mk(0.0360, 0.999303, 0.9692)),
+            "256":           (mk(0.0292, 0.999497, 0.9853), mk(0.0284, 0.999546, 0.9893), mk(0.0304, 0.999499, 0.9814), mk(0.0327, 0.999397, 0.9814), mk(0.0354, 0.999191, 0.9352)),
+            "1024":          (mk(0.0305, 0.999548, 0.9911), mk(0.0324, 0.999492, 0.9874), mk(0.0316, 0.999523, 0.9888), mk(0.0336, 0.999448, 0.9896), mk(0.0366, 0.999373, 0.9720)),
+            "real-vision00": (mk(0.0345, 0.998861, 0.8159), mk(0.0335, 0.999081, 0.8572), mk(0.0328, 0.998969, 0.8216), mk(0.0234, 0.999671, 0.9922), mk(0.0249, 0.999653, 0.9830)),
+            "real-vision01": (mk(0.0193, 0.999755, 0.9859), mk(0.0210, 0.999734, 0.9949), mk(0.0201, 0.999749, 0.9890), mk(0.0203, 0.999758, 0.9971), mk(0.0219, 0.999737, 0.9958)),
+            "real-vision02": (mk(0.0235, 0.999697, 0.9920), mk(0.0261, 0.999643, 0.9878), mk(0.0241, 0.999676, 0.9911), mk(0.0205, 0.999735, 0.9978), mk(0.0226, 0.999721, 0.9956)),
+            "real-vision03": (mk(0.0255, 0.999613, 0.9885), mk(0.0227, 0.999678, 0.9891), mk(0.0236, 0.999664, 0.9894), mk(0.0208, 0.999729, 0.9949), mk(0.0233, 0.999646, 0.9872)),
+            "real-vision04": (mk(0.0293, 0.999663, 0.9847), mk(0.0350, 0.999627, 0.9850), mk(0.0502, 0.999377, 0.9472), mk(0.0510, 0.999411, 0.9674), mk(0.0629, 0.999157, 0.9299)),
+            "real-vision05": (mk(0.0255, 0.999731, 0.9852), mk(0.0233, 0.999747, 0.9930), mk(0.0250, 0.999687, 0.9859), mk(0.0287, 0.999676, 0.9791), mk(0.0267, 0.999688, 0.9808)),
+            "real-vision06": (mk(0.0249, 0.999584, 0.9802), mk(0.0256, 0.999593, 0.9819), mk(0.0259, 0.999608, 0.9836), mk(0.0182, 0.999744, 0.9969), mk(0.0220, 0.999711, 0.9958)),
+            "real-vision07": (mk(0.0233, 0.999667, 0.9915), mk(0.0226, 0.999701, 0.9901), mk(0.0230, 0.999692, 0.9878), mk(0.0199, 0.999661, 0.9875), mk(0.0213, 0.999619, 0.9816)),
+        }
+        g2, ydef, ymath, vs, segs = {}, {}, {}, {}, {}
+        for case, (nat, fdef, fmath, vdef, vmath) in rows.items():
+            g2[case] = {"30": gate.moe_final_fixture_metrics(nat, fdef, fmath, vdef, vmath)}
+            ydef[case] = {"30": fdef}
+            ymath[case] = {"30": fmath}
+            vs[case] = {"bf16_def": vdef, "bf16_math": vmath}
+            segs[case] = {k: gate.moe_segment_metrics(mk(0.004, 0.99998, 0.9998)) for k in gate.MOE_SEGMENT_KEYS}
+        return g2, ydef, ymath, vs, segs
+
+    g2, ydef, ymath, vs, segs = make_panel()
+    verdict = gate.moe_panel_gate(g2, ydef, ymath, vs, segs)
+    assert verdict["pass"] is True
+    assert all(verdict["checks"].values())
+
+    # 1. Single segment kernel regression fails immediately (even if caller spoofs pass=True).
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    p[4]["real-vision06"]["8->12"] = dict(mk(0.020, 0.99995, 0.9998), **{"pass": True})
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["segment_replay_pass"]
+
+    # 2. Single fixture Stage 30 safety or direct vs_bf16 miss fails.
+    for mutate in (
+        lambda p: p[0]["256"]["30"].update(mean_cosine=0.9984),
+        lambda p: p[0]["256"]["30"].update(relative_l2=0.041),
+        lambda p: p[0]["256"]["30"].update(worst_cosine=0.74),
+        lambda p: p[3]["256"]["bf16_def"].update(mean_cosine=0.9989),
+        lambda p: p[3]["256"]["bf16_math"].update(mean_cosine=0.9989),
+    ):
+        p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+        mutate(p)
+        res = gate.moe_panel_gate(*p)
+        assert not res["pass"] and not res["checks"]["per_fixture_pass"]
+
+    # 3. Panel mean cosine dropping below 0.9995 fails.
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    for case in p[0]:
+        p[0][case]["30"]["mean_cosine"] = 0.99945
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_mean_cosine_pass"]
+
+    # 4. Panel mean_rel_l2, max_rel_l2, min_cos, min_wcos regressions fail.
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    for case in p[0]:
+        p[0][case]["30"]["relative_l2"] = 0.036
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_mean_rel_l2_pass"]
+
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    p[0]["real-vision04"]["30"]["relative_l2"] = 0.039
+    for case in p[1]:
+        p[1][case]["30"]["relative_l2"] = 0.025
+        p[2][case]["30"]["relative_l2"] = 0.025
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_max_rel_l2_pass"]
+
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    p[0]["real-vision00"]["30"]["mean_cosine"] = 0.99855
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_min_cosine_pass"]
+
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    p[0]["real-vision00"]["30"]["worst_cosine"] = 0.76
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_min_worst_cosine_pass"]
+
+    # 5. Broken zero/random/NaN BF16 yardstick fails closed.
+    for mutate in (
+        lambda p: p[1]["255"]["30"].update(mean_cosine=0.50),
+        lambda p: p[2]["255"]["30"].update(mean_cosine=0.997),
+        lambda p: p[1]["255"]["30"].update(relative_l2=0.20),
+        lambda p: p[2]["255"]["30"].update(worst_cosine=0.50),
+        lambda p: p[1]["255"]["30"].update(mean_cosine=float("nan")),
+        lambda p: [p[1][c]["30"].update(mean_cosine=0.9985) for c in p[1]],
+    ):
+        p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+        mutate(p)
+        res = gate.moe_panel_gate(*p)
+        assert not res["pass"] and not res["checks"]["yardstick_valid"]
+
+    # 6. NaN in native metrics (at a non-first fixture) fails closed.
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    p[0]["real-vision03"]["30"]["mean_cosine"] = float("nan")
+    res = gate.moe_panel_gate(*p)
+    assert not res["pass"] and not res["checks"]["panel_min_cosine_pass"]
+
+    # 7. Empty panel or missing segment key fails closed.
+    assert not gate.moe_panel_gate({}, {}, {}, {}, {})["pass"]
+    p = copy.deepcopy((g2, ydef, ymath, vs, segs))
+    del p[4]["255"]["27->30"]
+    assert not gate.moe_panel_gate(*p)["pass"]
