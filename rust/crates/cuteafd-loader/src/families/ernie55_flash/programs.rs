@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::programs::ProgramSpec;
-use super::{execution::SELECTOR_SCRATCH, kv::mla_program_names};
+use super::{execution::SELECTOR_SCRATCH, kv::{mla_bms_programs, mla_program_names}};
 use std::collections::BTreeSet;
 
 /// The native core table and the native expert modules must match the engine's
@@ -146,29 +146,46 @@ pub fn draft_contracts(tp: usize) -> Result<Vec<Contract>> {
     }).collect())
 }
 
+#[derive(Debug, Clone)]
 pub struct MlaContract {
     pub name: String,
     pub pointers: &'static [&'static str],
     pub geometry: serde_json::Value,
 }
 
+/// The record writer's operands.
+const RANK_PACK_POINTERS: &[&str] = &["q_a", "kv_a", "q_weight", "kv_weight", "positions", "slots", "phase", "q_c", "cache"];
+/// A BMS record's pre-pass: the rank pack's normalization and RoPE, leaving the launch's BF16
+/// latent `[rows, 512]` and RoPE key `[rows, 64]` for the open-page writer instead of a record.
+const BMS_LATENT_POINTERS: &[&str] = &["q_a", "kv_a", "q_weight", "kv_weight", "positions", "phase", "q_c", "latent", "rope"];
+
+/// `geometry` with a BMS record's page fields ([`cuteafd_core::bms_mla_program_geometry`]).
+fn with_page(format: MlaKvLayout, mut geometry: serde_json::Value) -> serde_json::Value {
+    if let Some(serde_json::Value::Object(page)) = cuteafd_core::bms_mla_program_geometry(format) {
+        geometry.as_object_mut().expect("contract geometry is an object").extend(page);
+    }
+    geometry
+}
+
 pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
     let [rank_pack, attention] = mla_program_names(format, stride);
     let record = format.kernel_kv_cache(true);
     let bytes = format.record_bytes();
-    vec![
-        MlaContract {
-            name: rank_pack,
-            pointers: &["q_a", "kv_a", "q_weight", "kv_weight", "positions", "slots", "phase", "q_c", "cache"],
-            geometry: serde_json::json!({"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":bytes,
-                "kv_cache":record,"kv_a_stride":stride}),
+    let mut contracts = vec![
+        if format.is_bms() {
+            MlaContract { name: rank_pack, pointers: BMS_LATENT_POINTERS,
+                geometry: serde_json::json!({"q_rank":1024,"kv_rank":512,"eps":1e-06,"kv_a_stride":stride}) }
+        } else {
+            MlaContract { name: rank_pack, pointers: RANK_PACK_POINTERS,
+                geometry: serde_json::json!({"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":bytes,
+                    "kv_cache":record,"kv_a_stride":stride}) }
         },
         MlaContract {
             name: attention,
             pointers: &["query","cache","selected","lengths","sink","latent","lse","scratch"],
-            geometry: serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
+            geometry: with_page(format, serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
                 "record_bytes":bytes,"kv_cache":record,"max_splits":8,"split_chunk":288,
-                "partial_fmt":"bf16","runtime_sm_count":true}),
+                "partial_fmt":"bf16","runtime_sm_count":true})),
         },
         MlaContract {
             name: "ernie55_mla_phase".into(),
@@ -227,7 +244,14 @@ pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
             pointers: &["latent", "w_uv", "out"],
             geometry: serde_json::json!({"heads":64,"latent":512,"value":256}),
         },
-    ]
+    ];
+    if let (Some([open_write, seal]), Some(page)) = (mla_bms_programs(format), cuteafd_core::bms_mla_program_geometry(format)) {
+        contracts.extend([
+            MlaContract { name: open_write, pointers: cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS, geometry: page.clone() },
+            MlaContract { name: seal, pointers: cuteafd_core::KV_BMS_MLA_SEAL_POINTERS, geometry: page },
+        ]);
+    }
+    contracts
 }
 
 pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
@@ -246,8 +270,8 @@ pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
         op("combine", &["o0", "l0", "o1", "l1", "sink", "out"], json!({"heads":64,"has_sink":true})),
         op(&format!("partial_{}", format.program_tag()),
             &["query","cache","selected","lengths","latent","lse","scratch"],
-            json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false, "runtime_sm_count":true, "max_rows":64,
-                "partial_fmt":"bf16", "kv_cache":format.kernel_kv_cache(true), "max_splits":8, "split_chunk":288})),
+            with_page(format, json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false, "runtime_sm_count":true, "max_rows":64,
+                "partial_fmt":"bf16", "kv_cache":format.kernel_kv_cache(true), "max_splits":8, "split_chunk":288}))),
     ]
 }
 
@@ -256,14 +280,18 @@ impl MlaContract {
         let selector = self.name == "ernie55_index_select";
         let attention = self.name.starts_with("ernie55_mla_attention_") || self.name.starts_with("ernie55_context_partial_");
         let phase = self.name == "ernie55_mla_phase";
+        let bms_open_write = self.name.starts_with("ernie55_mla_bms_open_write_");
+        let bms_seal = self.name.starts_with("ernie55_mla_bms_seal_");
         let scalars: &[u8] = match self.name.as_str() {
+            _ if bms_open_write || bms_seal => cuteafd_core::KV_BMS_MLA_SCALARS,
             "ernie55_context_score" => b"iiiii",
             "ernie55_context_fold" => b"iiii",
             "ernie55_context_scatter" | "ernie55_context_gather" => b"ii",
             "ernie55_index_select" => b"iii",
             _ => b"i",
         };
-        let capacity = if phase { context } else if self.name.starts_with("ernie55_context_")
+        // A seal launch is page-indexed: no row capacity.
+        let capacity = if phase { context } else if bms_seal { 0 } else if self.name.starts_with("ernie55_context_")
             && !matches!(self.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather") { rows.min(64) } else { rows };
         ensure!(
             spec.name == self.name
@@ -369,6 +397,37 @@ fn add_draft(manifest: &serde_json::Value, names: &mut BTreeSet<String>,
     Ok(())
 }
 
+/// The record programs a launch of `format` loads on ranks of KV-A `strides`, with ContextSplit
+/// attention or not.
+pub fn record_program_names(format: MlaKvLayout, strides: impl IntoIterator<Item = usize>, context: bool) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = strides.into_iter().flat_map(|stride| mla_contracts(format, stride))
+        .map(|contract| contract.name).collect();
+    if context { names.extend(context_contracts(format).into_iter().map(|contract| contract.name)); }
+    names
+}
+
+/// A BMS launch (`i4m`, `i4m:i8`) is refused, naming the absent programs, until its kernels are
+/// exported: the writer, the attention reader, the seal and the ContextSplit partial for its record.
+fn require_bms_kernels(manifest: &serde_json::Value, cfg: &super::Ernie55FlashConfig, checkpoint: &crate::plan::Checkpoint,
+    request: &super::fit::FitRequest) -> Result<()> {
+    let format = request.formats.mla;
+    if !format.is_bms() { return Ok(()); }
+    let ranks = request.gpu_bytes.len();
+    let strides = (0..ranks).map(|rank| super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?
+        .mla_stride()).collect::<Result<Vec<_>>>()?;
+    let context = request.attention == crate::placement::AttentionPlacement::Context;
+    Ok(missing_bms_kernels(manifest, format, &strides, context)?)
+}
+
+/// [`require_bms_kernels`] over the manifest's listed names.
+fn missing_bms_kernels(manifest: &serde_json::Value, format: MlaKvLayout, strides: &[usize], context: bool)
+    -> Result<(), cuteafd_core::BmsKernelsNotExported> {
+    let listed: BTreeSet<&str> = manifest["programs"].as_array().map_or(&[][..], Vec::as_slice).iter()
+        .filter_map(|entry| entry["name"].as_str()).collect();
+    let names: Vec<String> = record_program_names(format, strides.iter().copied(), context).into_iter().collect();
+    cuteafd_core::require_bms_exported("ernie55_flash", "MLA_KV_CACHE", format.label(), &names, |name| listed.contains(name))
+}
+
 /// Header-only rank selection reused by offline placement and native startup.
 pub struct ActivePrograms {
     pub manifest: std::sync::Arc<serde_json::Value>,
@@ -386,6 +445,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
     let draft = if request.drafter { Some(input.expert_catalog()?.exl3()
         .context("ERNIE dSpark requires EXL3 expert inventory")?) } else { None };
     let mut selected = Vec::with_capacity(ranks);
+    require_bms_kernels(&manifest, cfg, checkpoint, request)?;
     for rank in 0..ranks {
         let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?;
         let mut names = BTreeSet::new();
@@ -413,6 +473,81 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manifest listing `names`, each exported with the contract's ABI and geometry.
+    fn manifest(contracts: &[MlaContract]) -> serde_json::Value {
+        serde_json::json!({"programs": contracts.iter().map(|c| serde_json::json!({"name": c.name})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn bms_records_are_refused_until_their_kernels_are_exported() {
+        use cuteafd_core::PhysicalKvLayout;
+        // Today's PROGRAMS.json: every existing record's programs, no BMS program.
+        let installed: Vec<MlaContract> = MlaKvLayout::ALL.iter().flat_map(|&format| [576, 640].into_iter()
+            .flat_map(move |stride| mla_contracts(format, stride).into_iter().chain(context_contracts(format)))).collect();
+        let today = manifest(&installed);
+        for format in MlaKvLayout::ALL.iter().copied() {
+            assert_eq!(missing_bms_kernels(&today, format, &[576, 640], true), Ok(()), "{format:?}");
+        }
+        for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let tag = format.program_tag();
+            let error = missing_bms_kernels(&today, format, &[640], false).unwrap_err();
+            assert_eq!(error.missing, [format!("ernie55_mla_attention_{tag}"), "ernie55_mla_bms_latent_s640".into(),
+                format!("ernie55_mla_bms_open_write_{tag}"), format!("ernie55_mla_bms_seal_{tag}")].join(", "));
+            let text = error.to_string();
+            assert!(text.contains(&format!("ernie55_flash MLA_KV_CACHE={} needs BMS kernels this build does not export",
+                format.label())) && text.contains("PROGRAMS.json"), "{text}");
+            // ContextSplit also names its partial; exporting them all clears the refusal.
+            let error = missing_bms_kernels(&today, format, &[576], true).unwrap_err();
+            assert_eq!(error.missing.split(", ").count(), 5);
+            assert!(error.missing.contains(&format!("ernie55_context_partial_{tag}")), "{}", error.missing);
+            let exported: Vec<MlaContract> = installed.iter().cloned().chain(mla_contracts(format, 576))
+                .chain(mla_contracts(format, 640)).chain(context_contracts(format)).collect();
+            assert_eq!(missing_bms_kernels(&manifest(&exported), format, &[576, 640], true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn bms_contracts_extend_the_writer_and_add_the_seal_only_for_bms_records() {
+        use cuteafd_core::PhysicalKvLayout;
+        for &format in MlaKvLayout::ALL {
+            for stride in [576, 640] {
+                let contracts = mla_contracts(format, stride);
+                // Existing records keep their eight programs, ABIs and geometry.
+                assert_eq!(contracts.len(), 8);
+                assert_eq!(contracts[0].pointers, RANK_PACK_POINTERS);
+                assert!(contracts.iter().all(|c| c.geometry.get("page_stride_bytes").is_none() && !c.name.contains("bms")));
+            }
+        }
+        for (format, stride, rope) in [(MlaKvLayout::I4m, 27_712, "bf16"), (MlaKvLayout::I4mRopeI8, 23_616, "i8")] {
+            let tag = format.program_tag();
+            let contracts = mla_contracts(format, 640);
+            // The pre-pass replaces the K1 rank pack; the open-page writer and the seal follow.
+            assert_eq!(contracts.len(), 10);
+            assert_eq!((contracts[0].name.as_str(), contracts[0].pointers), ("ernie55_mla_bms_latent_s640", BMS_LATENT_POINTERS));
+            let [open_write, seal] = [&contracts[8], &contracts[9]];
+            assert_eq!((open_write.name.as_str(), open_write.pointers),
+                (format!("ernie55_mla_bms_open_write_{tag}").as_str(), cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS));
+            assert_eq!((seal.name.as_str(), seal.pointers),
+                (format!("ernie55_mla_bms_seal_{tag}").as_str(), cuteafd_core::KV_BMS_MLA_SEAL_POINTERS));
+            for contract in [&contracts[1], open_write, seal] {
+                assert_eq!((contract.geometry["page_rows"].as_u64(), contract.geometry["page_stride_bytes"].as_u64()),
+                    (Some(64), Some(stride)), "{}", contract.name);
+                assert_eq!(contract.geometry["rope_fmt"], rope);
+                format.require_program_record(&contract.name, &contract.geometry).unwrap();
+            }
+            // The sparkinfer exports pass their contracts with (staging stride, count) scalars
+            // and their exact operands; the GQA seal's operands or one scalar do not.
+            for contract in [open_write, seal] {
+                let spec = |pointers: &[&str], scalars: &[u8]| ProgramSpec { name: contract.name.clone(),
+                    pointers: pointers.iter().map(|&p| p.into()).collect(), scalar_kinds: scalars.to_vec(),
+                    scratch: Default::default(), capacity_rows: 4096, geometry: contract.geometry.clone() };
+                contract.validate(&spec(contract.pointers, b"li"), 4096, 65536).unwrap();
+                assert!(contract.validate(&spec(contract.pointers, b"i"), 4096, 65536).is_err());
+                assert!(contract.validate(&spec(cuteafd_core::KV_BMS_SEAL_POINTERS, b"li"), 4096, 65536).is_err());
+            }
+        }
+    }
 
     #[test]
     fn mhc_post_pre_contract_matches_abi_and_belongs_to_target_and_draft_ranks() {

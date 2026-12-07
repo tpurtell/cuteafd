@@ -288,6 +288,12 @@ impl KvFormatSet {
         self.mla.map_or(Ok(default), MlaKvLayout::resolve)
     }
 
+    /// [`Self::mla`] for a family whose BMS rollout is wired (`i4m`, `i4m:i8` resolve): its
+    /// launch then needs the BMS kernels in the installed programs.
+    pub fn mla_with_bms(&self, default: MlaKvLayout) -> Result<MlaKvLayout, KvFormatError> {
+        self.mla.map_or(Ok(default), MlaKvLayout::resolve_with_bms)
+    }
+
     pub fn gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
         self.gqa.map_or(Ok(default), GqaPlaneKvLayout::resolve)
     }
@@ -722,15 +728,28 @@ impl MlaKvLayout {
     /// A Kimi target launch value [`Self::kimi`] accepts (a clap `value_parser`).
     pub fn parse_kimi(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.kimi("kimi_k3") }
 
-    /// [`Self::k2_int_with`] for Hy4's target and DFly2 records.
-    pub fn hy4(self) -> Result<Self, KvFormatError> { self.k2_int_with("hy4", HY4_K2_MLA_KV_SERVING) }
+    /// [`Self::k2_int_with`] for Hy4's target and DFly2 records, BMS pages included (#421: a
+    /// BMS launch needs its BMS programs, which the installed-program check requires).
+    pub fn hy4(self) -> Result<Self, KvFormatError> {
+        if self.is_bms() { return Ok(self); }
+        self.k2_int_with("hy4", HY4_K2_MLA_KV_SERVING)
+    }
 
     /// A launch value [`Self::hy4`] accepts (a clap `value_parser`).
-    pub fn parse_hy4(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.hy4() }
+    pub fn parse_hy4(value: &str) -> Result<Self, KvFormatError> {
+        Self::resolve_with_bms(value.parse::<MlaKvFormat>()?)?.hy4()
+    }
 
-    /// [`Self::k2_int_with`] for Hy4-flash records (DSA layers and the SWA-512 ring).
+    /// [`Self::k2_int_with`] for Hy4-flash records (DSA layers and the SWA-512 ring), BMS pages
+    /// included on the DSA layers (#421; the SWA ring never stores them).
     pub fn hy4_flash(self) -> Result<Self, KvFormatError> {
+        if self.is_bms() { return Ok(self); }
         self.k2_int_with("hy4_flash", HY4_FLASH_K2_MLA_KV_SERVING)
+    }
+
+    /// A launch value [`Self::hy4_flash`] accepts (a clap `value_parser`).
+    pub fn parse_hy4_flash(value: &str) -> Result<Self, KvFormatError> {
+        Self::resolve_with_bms(value.parse::<MlaKvFormat>()?)?.hy4_flash()
     }
 }
 
@@ -2021,14 +2040,19 @@ mod tests {
             assert!(refused(set.mla(MlaKvLayout::Fp8).map(|_| ())), "{value}");
             assert!(refused(value.parse::<MlaKvLayout>().map(|_| ())), "{value}");
             assert!(refused(MlaKvLayout::parse_kimi(value).map(|_| ())), "{value}");
-            assert!(refused(MlaKvLayout::parse_hy4(value).map(|_| ())), "{value}");
+            // ERNIE and Hy4 (#418, #421) resolve them; their installed-program checks refuse a
+            // launch until the BMS kernels are exported.
+            assert_eq!(set.mla_with_bms(MlaKvLayout::Fp8), MlaKvLayout::resolve_with_bms(value.parse().unwrap()));
+            assert_eq!(MlaKvLayout::parse_hy4(value), MlaKvLayout::resolve_with_bms(value.parse().unwrap()));
+            assert_eq!(MlaKvLayout::parse_hy4_flash(value), MlaKvLayout::resolve_with_bms(value.parse().unwrap()));
         }
         // A layout that reached a family some other way (a deserialized plan) is refused too.
         for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
-            for result in [layout.glm_with("glm5", true), layout.k2_int_with("kimi_k3", true), layout.hy4(),
-                layout.hy4_flash(), layout.kimi("kimi_k3"), layout.glm("glm5")] {
+            for result in [layout.glm_with("glm5", true), layout.k2_int_with("kimi_k3", true),
+                layout.kimi("kimi_k3"), layout.glm("glm5")] {
                 assert!(refused(result.map(|_| ())), "{layout:?}");
             }
+            assert_eq!((layout.hy4(), layout.hy4_flash()), (Ok(layout), Ok(layout)));
             assert!(matches!(layout.float(), Err(KvFormatError::Unsupported { .. })));
         }
         assert!(matches!(MlaKvLayout::I4m.glm_flash(), Err(KvFormatError::NeedsBmsRollout { .. })));

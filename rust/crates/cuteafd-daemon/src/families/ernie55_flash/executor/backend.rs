@@ -4,7 +4,8 @@ use super::{PairExecutor, startup};
 use crate::shared::{
     decode_graph::device::{Cycle, EventCycles},
     prefill_packing::{self, Limits, MemberOutcome},
-    prefill_pipeline::{Unit, UnitSegment, sequence_units},
+    bms_seal::call_units,
+    prefill_pipeline::{Unit, UnitSegment},
     prefix::{CudaCopyEngine, PrefixArgs, Toggle},
     probe::{self, ProbeRef, ScoreLogits},
     qwen::scheduler::{self, Backend},
@@ -82,6 +83,8 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
+    /// The MLA records are BMS pages: commits seal through every rank ([`Backend::bms_sealer`]).
+    bms: bool,
 }
 impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
@@ -103,7 +106,9 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn admitted_fit(&self) -> &Fit { self.fit }
     fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
         let library = target.ranks()[0].stream.device.library;
+        let bms = target.ranks()[0].cache.mla_format().is_bms();
         Self {
+            bms,
             target: RefCell::new(target),
             fit,
             preweight: owners.preweight,
@@ -115,25 +120,30 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
             graph_cycles: RefCell::new(None),
         }
     }
-    fn units(&self, span: usize, scoring: bool) -> Result<Vec<Unit>> {
+    /// A prefill unit's width: the selected-row plane when `scoring`, which is narrower than
+    /// ordinary prefill staging, and never past the admitted dSpark taps (fit::draft_tap_rows).
+    fn unit_width(&self, scoring: bool) -> usize {
+        let pair = self.target.borrow();
+        let limits = pair.ranks()[0].batch_limits();
+        let width = if scoring { limits.head_rows } else { limits.rows };
+        self.limits().taps.map_or(width, |taps| width.min(taps))
+    }
+
+    /// The units of a prefill call of `span` rows from `start`. A BMS call resuming mid-page
+    /// first finishes that page (RFC #402 C4, [`crate::shared::bms_seal::call_units`]).
+    fn units(&self, start: usize, span: usize, scoring: bool) -> Result<Vec<Unit>> {
         let pair = self.target.borrow();
         let rank = &pair.ranks()[0];
         let limits = rank.batch_limits();
-        // The selected-row plane is narrower than ordinary prefill staging.
-        let width = if scoring {
-            limits.head_rows
-        } else {
-            limits.rows
-        };
-        // dSpark taps are admitted for the whole intake unit (fit::draft_tap_rows).
-        let width = self.limits().taps.map_or(width, |taps| width.min(taps));
+        let width = self.unit_width(scoring);
         // The admitted waves, with or without the drafter: every ordinary slot holds a unit.
         let waves = rank.ordinary.len();
         if scoring && !width.is_multiple_of(64) {
             // Decode/head capacity may be as small as one row and need not
-            // have the physical alignment of a prefill staging unit.
+            // have the physical alignment of a prefill staging unit. BMS pages
+            // never get here (`streamed_prefill_scoring`).
             ensure!(
-                span > 0 && width > 0,
+                span > 0 && width > 0 && !self.bms,
                 "ERNIE scoring requires nonempty units"
             );
             return Ok((0..span)
@@ -150,7 +160,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
                 })
                 .collect());
         }
-        sequence_units(span, width, waves, limits.layers)
+        call_units(self.bms, start, span, width, waves, limits.layers)
     }
 
     fn run_graphed<T>(
@@ -401,7 +411,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         rows: usize,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        let units = self.units(tokens.len(), false)?;
+        let units = self.units(p.len, tokens.len(), false)?;
         // SAFETY: scheduler owns admitted pages and passes its post-COW pool.
         unsafe {
             self.target
@@ -409,8 +419,9 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                 .prefill_direct(p, tokens, rows, &units, pool)
         }
     }
+    /// BMS pages need 64-aligned scoring units: a narrower unit would end mid-page.
     fn streamed_prefill_scoring(&self) -> bool {
-        true
+        !self.bms || self.unit_width(true).is_multiple_of(64)
     }
     fn prefill_scoring(
         &self,
@@ -426,7 +437,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                 .prefill_device(p, tokens, rows, pool)?
                 .map(ScoreLogits::Device));
         }
-        let units = self.units(tokens.len(), true)?;
+        let units = self.units(p.len, tokens.len(), true)?;
         let library = self.library();
         let mut offset = 0;
         // SAFETY: scheduler owns the admitted placement. Each head is consumed on its rank stream.
@@ -454,8 +465,9 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         ensure!(offset == rows, "ERNIE scoring coverage differs");
         Ok(Some(ScoreLogits::Recorded))
     }
+    /// BMS pages never pack: a packed member resuming mid-page would straddle its page.
     fn packed_limits(&self) -> Option<Limits> {
-        Some(self.limits())
+        (!self.bms).then(|| self.limits())
     }
     fn prefill_packed(
         &self,
@@ -624,6 +636,20 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
     fn cancel(&self, _: &Placement) -> Result<()> {
         self.target.borrow_mut().cancel()
+    }
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms.then_some(self as &dyn crate::shared::bms_seal::BmsPageSealer)
+    }
+}
+
+/// A commit's seals run on every rank, each over the layers and pages it holds.
+impl crate::shared::bms_seal::BmsPageSealer for TargetBackend<'_, '_, '_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        let target = self.target.borrow();
+        for rank in target.ranks() {
+            rank.sealer().context("ERNIE BMS commit seal without a bound sealer")?.seal(site, seals)?;
+        }
+        Ok(())
     }
 }
 

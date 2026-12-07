@@ -277,10 +277,12 @@ impl<'p> PrefillSubmission<'p> {
                 });
             }
         }
+        let ends: Vec<usize> = self.initial.iter().zip(&self.sources).map(|(start, source)| start + source.len()).collect();
         let batch = HcaBatch::for_unit(
             unit,
             &self.placements,
             &self.initial,
+            &ends,
             self.limits.slots,
             self.limits.table_stride(),
             self.pool,

@@ -106,7 +106,34 @@ impl<'a> MlaNative<'a> {
     /// Views are the named native ABI operands with valid visible records,
     /// initialized positions, and retained nonaliasing workspaces on this stream.
     pub unsafe fn rank_pack(&self, b: [Buffer; 9], rows: usize, stream: &Stream<'_>) -> Result<()> {
+        ensure!(!self.format.is_bms(), "ERNIE BMS records take the BMS writer");
         unsafe { self.row_launch(&self.rank_pack, b, rows, stream) }
+    }
+
+    /// The BMS pre-pass (`ernie55_mla_bms_latent*`): the rank pack's normalization and RoPE,
+    /// leaving each row's BF16 latent `[rows, 512]` and RoPE key `[rows, 64]`
+    /// ([`cuteafd_loader::families::ernie55_flash::programs::BMS_LATENT_POINTERS`]).
+    ///
+    /// # Safety
+    /// As [`Self::rank_pack`], with `latent` and `rope` in place of the slots and records.
+    pub unsafe fn bms_latent(&self, b: [Buffer; 9], rows: usize, stream: &Stream<'_>) -> Result<()> {
+        ensure!(self.format.is_bms(), "ERNIE BMS pre-pass on a non-BMS record");
+        unsafe { self.row_launch(&self.rank_pack, b, rows, stream) }
+    }
+
+    /// The open-page writer (sparkinfer `MlaBmsOpenWrite`,
+    /// [`cuteafd_core::KV_BMS_MLA_OPEN_WRITE_POINTERS`]): the pre-pass's latent and RoPE rows,
+    /// one layer's bank and staging, each row's `i64` physical slot and staging slot;
+    /// `staging_stride` BF16 elements per staging slot.
+    ///
+    /// # Safety
+    /// The operands are this rank's admitted views on `stream`, the pre-pass and slot uploads
+    /// ordered before this launch.
+    pub unsafe fn bms_open_write(&self, b: [Buffer; 6], rows: usize, staging_stride: i64, stream: &Stream<'_>) -> Result<()> {
+        let [open_write, _] = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(self.format)
+            .context("ERNIE BMS writer on a non-BMS record")?;
+        ensure!((1..=self.rows).contains(&rows), "ERNIE BMS writer rows");
+        unsafe { self.launch(&open_write, b, &[Scalar::I64(staging_stride), Scalar::I32(i32::try_from(rows)?)], stream) }
     }
 
     /// # Safety
@@ -307,8 +334,9 @@ impl<'a> AttentionUnit<'a> {
         decode_rows: usize,
     ) -> Result<Self> {
         let (rows, context) = (native.rows, native.context);
+        let bms = native.format.is_bms();
         let layout = cuteafd_loader::families::ernie55_flash::execution::SectionLayout::for_placement(
-            rows, context, native.stride, ranks, state_slots, native.context_split.then_some((native.format, decode_rows)),
+            rows, context, native.stride, ranks, state_slots, native.context_split.then_some((native.format, decode_rows)), bms,
         )?;
         ensure!(layout.backing.bytes() == admitted, "ERNIE section workspace admission");
         let arena = stream.device.run(|| {
@@ -330,7 +358,7 @@ impl<'a> AttentionUnit<'a> {
                 let slots: Vec<i32> = (0..i32::try_from(rows)?).collect();
                 out.stream.device.library.copy_h2d(out.buffer("pack_slots")?, word_bytes(&slots))?;
             }
-            for name in cuteafd_loader::families::ernie55_flash::execution::SECTION_H2D_PLANES.iter().copied()
+            for name in cuteafd_loader::families::ernie55_flash::execution::section_h2d_planes(bms)
                 .chain(native.context_split.then_some("gather_pages")) {
                 // SAFETY: stable owned arena view on its exclusive stage stream.
                 unsafe {
@@ -434,7 +462,7 @@ impl<'a> AttentionUnit<'a> {
                 ("slots", &batch.slots),
                 ("sequence_ids", &batch.sequence_ids),
                 ("pages", &batch.pages),
-            ] {
+            ].into_iter().chain(self.bms().then_some(("staging_slots", &batch.staging))) {
                 // SAFETY: reserved staging, stream ordered exclusive workspace,
                 // copied into retained pinned storage before returning.
                 unsafe {
@@ -445,9 +473,18 @@ impl<'a> AttentionUnit<'a> {
                     )?;
                 }
             }
+            if self.bms() {
+                // The open-page writer takes each row's physical slot as `i64`.
+                let slots: Vec<u8> = batch.slots.iter().flat_map(|&slot| i64::from(slot).to_ne_bytes()).collect();
+                // SAFETY: as above.
+                unsafe { self.stream.device.library.copy_h2d_reserved(self.buffer("bms_slots")?, &slots, self.stream.raw)? };
+            }
             Ok(())
         })
     }
+
+    /// Whether this section carries BMS operands.
+    pub fn bms(&self) -> bool { self.layout.backing.view("staging_slots").is_some() }
 }
 
 impl Drop for AttentionUnit<'_> {

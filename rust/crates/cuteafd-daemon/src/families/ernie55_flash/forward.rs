@@ -11,7 +11,7 @@ use crate::shared::{
     memory::device::{Device, Stream},
     peer_split::PeerExchange,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps};
 
 pub(super) fn view(buffer: Buffer, offset: usize) -> Result<Buffer> {
@@ -243,6 +243,8 @@ impl<'w, 'a> Forward<'w, 'a> {
         let a = format!("model.layers.{layer}.self_attn");
         let i = format!("{a}.core_attention.indexer");
         let b = |name| unit.buffer(name);
+        let bms = self.mla.format().is_bms();
+        ensure!(!bms || cache.context_rank().is_none(), "ERNIE BMS records have no ContextSplit writer yet");
         let (slots, kv, index) = if cache.context_rank().is_some() {
             (b("pack_slots")?, b("packed_mla")?, b("packed_index")?)
         } else {
@@ -258,10 +260,18 @@ impl<'w, 'a> Forward<'w, 'a> {
         self.device.run(|| unsafe {
             self.weights.project(&format!("{a}.q_a_proj"), rows, x, b("q_a")?, scratch, stream)?;
             self.mla_kv_a(layer, rows, x, b("kv_a")?, scratch, stream)?;
-            self.mla.rank_pack([
-                b("q_a")?, b("kv_a")?, t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?,
-                b("positions")?, slots, phase, b("q_c")?, kv,
-            ], rows, stream)?;
+            let (q_w, kv_w) = (t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?);
+            if bms {
+                // BMS pages (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and the
+                // open-page writer stores the records and stages every row.
+                self.mla.bms_latent([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, phase, b("q_c")?,
+                    b("bms_latent")?, b("bms_rope")?], rows, stream)?;
+                self.mla.bms_open_write([b("bms_latent")?, b("bms_rope")?, kv, cache.bms_staging(owned_layer)?,
+                    b("bms_slots")?, b("staging_slots")?], rows, cache.bms_staging_stride()?, stream)?;
+            } else {
+                self.mla.rank_pack([b("q_a")?, b("kv_a")?, q_w, kv_w, b("positions")?, slots, phase, b("q_c")?, kv],
+                    rows, stream)?;
+            }
             self.weights.project(&format!("{a}.q_b_proj"), rows, b("q_c")?, b("q_b")?, scratch, stream)?;
             self.mla.row_launch("ernie55_mla_q_absorb", [
                 b("q_b")?, t("kv_b_proj.uk")?, b("positions")?, phase, b("query")?,
@@ -997,9 +1007,20 @@ pub(super) unsafe fn attention_with_commits(
         let mla = r.cache.mla_batch(batch, r.section.context())?;
         r.section.upload(&mla)?;
         let delta = r.b("delta")?;
+        // BMS pages: a prefill unit seals the pages it completes around this layer's attention.
+        let seals = if r.cache.mla_format().is_bms() { batch.prefill_seals()? } else { Default::default() };
         unsafe {
-            r.forward.mla_attention(layer, ordinal, rows, mla.width, mla.table_stride,
-                r.b("normalized")?, delta, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
+            if seals.is_empty() {
+                r.forward.mla_attention(layer, ordinal, rows, mla.width, mla.table_stride,
+                    r.b("normalized")?, delta, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
+            } else {
+                let sealer = r.cache.bms_sealer().context("ERNIE BMS prefill seal without a bound sealer")?;
+                r.forward.mla_pre_select(layer, ordinal, rows, r.b("normalized")?, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
+                seals.before_attention(sealer, ordinal)?;
+                r.forward.mla_select(ordinal, rows, mla.width, mla.table_stride, r.cache, r.section)?;
+                r.forward.mla_post_select(layer, ordinal, rows, delta, r.cache, r.section, r.scratch)?;
+                seals.after_attention(sealer, ordinal)?;
+            }
         }
         if ranks.len() == 2 {
             let (peer, _, [_, slot]) = exchange.unwrap();

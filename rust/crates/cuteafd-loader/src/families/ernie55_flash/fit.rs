@@ -636,6 +636,9 @@ impl FitRequest {
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
+        ensure!(!self.formats.mla.is_bms() || self.attention != crate::placement::AttentionPlacement::Context,
+            "ERNIE MLA_KV_CACHE={} has no ContextSplit page writer: use ATTENTION_PLACEMENT=layers on two RTX",
+            self.formats.mla.label());
         let limits = serving_prefill_limits(self.drafter, sparks);
         ensure!(self.stage_rows >= self.decode_rows as usize && self.stage_rows.is_multiple_of(64),
             "ERNIE eager serving requires page-aligned intake units covering the decode rows");
@@ -867,15 +870,17 @@ pub struct TargetRank {
 }
 
 impl TargetRank {
-    fn physical_backings(self, rows: usize) -> Vec<GranularityBacking> {
+    fn physical_backings(self, rows: usize) -> Result<Vec<GranularityBacking>> {
         let k = self.cache.kv;
         let slots = self.cache.slots as u64;
         let w = self.workspace;
-        vec![
+        Ok(vec![
             backing("target weight arena", [self.static_weights as u64]),
             backing("HCA SWA rings and unit staging", [slots * k.swa_ring_bytes() + self.cache.swa_stage_bytes(rows)]),
             backing("HCA compressor pending planes", [slots * k.pending_bytes() / 2; 2]),
             backing("exact prefix marks", [self.cache.snapshot_bytes()]),
+            backing(cuteafd_core::KV_BMS_STAGING_OWNER, [self.cache.bms_staging_bytes(rows)?]),
+            backing(cuteafd_core::KV_BMS_SEAL_LIST_OWNER, [self.cache.bms_seal_list_bytes(rows)?]),
             backing("dSpark prefix marks", [self.cache.marks as u64 * self.cache.draft_mark_bytes()]),
             backing("target section workspace", [w.attention as u64]),
             backing("target phase tables", [w.phases as u64 / 2; 2]),
@@ -883,7 +888,7 @@ impl TargetRank {
             backing("target vocabulary projection", [w.vocabulary_workspace as u64]),
             backing("target projection scratch", [w.projection as u64]),
             backing("target ordinary units", std::iter::repeat_n(w.ordinary as u64, w.ordinary_slots)),
-        ]
+        ])
     }
 }
 
@@ -1152,9 +1157,10 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let context = request.program_context()?;
         let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
             gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots,
-            (request.attention == crate::placement::AttentionPlacement::Context).then_some(request.formats.mla))?;
+            (request.attention == crate::placement::AttentionPlacement::Context).then_some(request.formats.mla),
+            request.formats.mla.is_bms())?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
-            w.mla_stride, gpus, work.ordinary_slots, request.state_slots)? +
+            w.mla_stride, gpus, work.ordinary_slots, request.state_slots, request.formats.mla.is_bms())? +
             if request.attention == crate::placement::AttentionPlacement::Context { (context.div_ceil(256)*4) as u64 } else { 0 });
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
@@ -1171,6 +1177,11 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             Item::new(Category::Kv, "HCA compressor pending planes", "f32", request.state_slots as u64 * kv[gpu].pending_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA SWA unit staging", "584 B records", target_cache.swa_stage_bytes(request.stage_rows), Basis::Formula),
             Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
+            Item::new(Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER,
+                "64 BF16 latent rows per owned MLA layer, state slot and launch page",
+                target_cache.bms_staging_bytes(request.stage_rows)?, Basis::Formula),
+            Item::new(Category::Kv, cuteafd_core::KV_BMS_SEAL_LIST_OWNER, "source slot and page per seal",
+                target_cache.bms_seal_list_bytes(request.stage_rows)?, Basis::Formula),
             Item::new(Category::Drafter, "dSpark context rings", request.formats.draft.label(), request.state_slots as u64 * kv[gpu].dspark_ring_bytes(), Basis::Formula),
             Item::new(Category::Workspace, "target section workspace", "serialized MLA/HCA/FFN + metadata", work.attention as u64, Basis::Exact),
             Item::new(Category::Workspace, "target phase tables", "plain MLA + target YaRN", work.phases as u64, Basis::Exact),
@@ -1222,7 +1233,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
                 items.push(Item::new(owner.category, &owner.id, "", owner.bytes, Basis::Exact));
             }
         }
-        let mut backings = target_ranks[gpu].physical_backings(request.stage_rows);
+        let mut backings = target_ranks[gpu].physical_backings(request.stage_rows)?;
         if let Some(deferred) = deferred_ranks.get(gpu) {
             backings.push(backing("deferred HCA verify", [deferred.bytes() as u64]));
         }
