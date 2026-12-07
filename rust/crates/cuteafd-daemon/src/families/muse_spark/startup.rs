@@ -37,7 +37,7 @@ pub(crate) fn preflight_with_formats(manifest: &Path, gpus: usize,
 
 /// A BMS full format serves only when the manifest exports every BMS program a rank binds
 /// (`programs::bms_programs`): otherwise the launch fails closed here, before any module load
-/// or allocation, with [`crate::shared::bms_kernels::BmsKernelsNotExported`]. Other formats
+/// or allocation, with [`cuteafd_core::BmsKernelsNotExported`]. Other formats
 /// pass untouched.
 pub(crate) fn require_bms_programs(gpus: usize, full: cuteafd_core::GqaRowServingLayout,
     exported: impl Fn(&str) -> bool) -> Result<()> {
@@ -198,7 +198,7 @@ mod tests {
     /// them all passes the gate, and the existing formats never consult it.
     #[test]
     fn bms_values_refuse_until_the_manifest_exports_their_kernels() -> Result<()> {
-        use crate::shared::bms_kernels::BmsKernelsNotExported;
+        use cuteafd_core::BmsKernelsNotExported;
         use cuteafd_core::GqaRowServingLayout as Layout;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("PROGRAMS.json");

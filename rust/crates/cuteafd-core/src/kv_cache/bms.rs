@@ -193,22 +193,40 @@ pub const fn max_verify_drafts(position: usize) -> usize {
     KV_BMS_SEAL_ROWS - 1 - position % KV_BMS_SEAL_ROWS
 }
 
-/// Stem of a family's BMS seal program (`{prefix}_bms_seal{suffix}`, [`seal_name`]).
+/// Stem of a GQA family's staging seal program (`{prefix}_bms_seal{suffix}`, [`seal_name`]).
+/// Names, operands and geometry follow sparkinfer `8326bdd8`
+/// (`b12x/integration/cuteafd/gqa_bms_seal.py`, RFC #402 Appendix C).
 pub const KV_BMS_SEAL_STEM: &str = "bms_seal";
 
-/// The seal program's operands: the launch's BF16 BMS rows at this plane's first channel
-/// (read by seals with a launch row), this layer's open-page staging at the plane's first
-/// channel of slot 0, the plane's page pool, and the `i32 [n][4]` seal list. Its one scalar is
-/// `n`; strides and geometry are the export's.
-pub const KV_BMS_SEAL_POINTERS: &[&str] = &["rows", "staging", "kv_cache", "seals"];
+/// The staging seal's operands (`compile_gqa_bms_seal_aot`'s): this layer's open-page staging
+/// at the plane's first channel of slot 0 (`[slots, 64, C]`, BF16), the plane's page pool, and
+/// the `i32` request slots and pool pages of the pages to seal. Scalars: `staging_slot_stride`
+/// (BF16 elements between request slots, `i64`), `num_pages` (the pool's pages, `i64`) and
+/// `count` (`i32`).
+pub const KV_BMS_SEAL_POINTERS: &[&str] = &["staging", "kv_cache", "source_slots", "page_ids"];
+
+/// Stem of the launch-row seal program (`{prefix}_bms_seal_from{suffix}`, [`seal_from_name`]).
+pub const KV_BMS_SEAL_FROM_STEM: &str = "bms_seal_from";
+
+/// The launch-row seal's operands (`compile_gqa_bms_seal_from_launch_rows_aot`'s): the packed
+/// launch rows at the plane's first channel (`[rows, C]` BF16), the plane's page pool, each
+/// page's first launch row and its pool page (`i32`). Scalars: `num_pages` (`i64`) and `count`
+/// (`i32`).
+pub const KV_BMS_SEAL_FROM_POINTERS: &[&str] = &["launch_rows", "kv_cache", "token_starts", "page_ids"];
 
 /// Operands a BMS record writer takes after its K1 program's: this layer's open-page staging,
-/// each row's staging slot (`-1`: not staged; [`prefill_stages`]) and the launch's BF16 BMS
-/// rows it leaves for prefill seals.
-pub const KV_BMS_WRITER_POINTERS: &[&str] = &["bms_staging", "bms_staging_slots", "bms_rows"];
+/// each row's staging slot (`-1`: not staged; [`prefill_stages`]) and the packed launch rows
+/// ([`BmsLaunchRows`]) it leaves for launch-row seals.
+pub const KV_BMS_WRITER_POINTERS: &[&str] = &["staging", "staging_slots", "launch_rows"];
 
-/// The seal program of a family prefix and BMS program suffix.
+/// The staging seal program of a family prefix and BMS program suffix.
 pub fn seal_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{KV_BMS_SEAL_STEM}{suffix}") }
+
+/// The launch-row seal program of a family prefix and BMS program suffix.
+pub fn seal_from_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{KV_BMS_SEAL_FROM_STEM}{suffix}") }
+
+/// Both seal programs of a family prefix and BMS program suffix: staging, then launch rows.
+pub fn seal_names(prefix: &str, suffix: &str) -> [String; 2] { [seal_name(prefix, suffix), seal_from_name(prefix, suffix)] }
 
 /// A BMS layout this build cannot serve: the family's manifest lacks its kernels. `key` is the
 /// launch key that chose it (`GQA_KV_CACHE`, `MLA_KV_CACHE`).

@@ -347,3 +347,54 @@ fn seal_lists_cover_a_commit_and_a_prefill_launch() {
     assert_eq!(rows.owner(), Ok(ReserveComponent { name: "kv bms launch rows".into(), bytes: 16 << 20 }));
     assert!(BmsLaunchRows { rows: usize::MAX, channels: 2 }.bytes().is_err());
 }
+
+/// MLA BMS (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): every written row is staged, a page a
+/// prefill launch seals from its own rows in that launch's scratch slot, and the seal reads
+/// back the slot the writer staged in.
+#[test]
+fn mla_writers_stage_every_row_and_seals_read_their_slot() {
+    use crate::{MlaKvLayout, PhysicalKvLayout};
+    let request_slots = 16;
+    for (start, end) in [(0, 8192), (100, 300), (100, 120), (0, 65), (0, 64), (64, 640)] {
+        let mut from = start;
+        let mut unit_ends = vec![prefill_unit_end(start, end, 2048).unwrap()];
+        while *unit_ends.last().unwrap() < end { unit_ends.push(prefill_unit_end(*unit_ends.last().unwrap(), end, 2048).unwrap()); }
+        for to in unit_ends {
+            let unit = from..to;
+            // A one-member launch: the member's rows from launch row 0.
+            let slots: Vec<usize> = unit.clone().map(|p| mla_staging_slot(3, request_slots, p, Some((&unit, end, 0)))).collect();
+            assert!(slots.iter().all(|&slot| slot == 3 || (request_slots..request_slots + mla_scratch_slots(2048)).contains(&slot)));
+            let seals = prefill_seals(unit.clone(), end).unwrap();
+            for page in seals.before.clone().chain(seals.after) {
+                let start_row = prefill_seal_rows(page, &unit, end).map_or(-1, |row| row as i32);
+                let source = mla_seal_source(3, request_slots, start_row).unwrap();
+                // Every row of the page the unit wrote went to the slot its seal reads.
+                for p in (page * 64).max(unit.start)..((page + 1) * 64).min(unit.end) {
+                    assert_eq!(slots[p - unit.start], source, "{unit:?} page {page} row {p}");
+                }
+            }
+            // One page per scratch slot.
+            let mut scratch: Vec<(usize, usize)> = unit.clone().zip(&slots).filter(|(_, &s)| s != 3).map(|(p, &s)| (s, p / 64)).collect();
+            scratch.dedup();
+            let mut by_slot: Vec<usize> = scratch.iter().map(|&(s, _)| s).collect();
+            by_slot.dedup();
+            assert_eq!(by_slot.len(), scratch.len(), "{unit:?}");
+            from = to;
+        }
+    }
+    // Decode and verify rows stage in the request slot.
+    assert_eq!(mla_staging_slot(5, 16, 63, None), 5);
+    assert_eq!(mla_scratch_slots(4096), 64);
+    // The exports' page records: 27,712 / 23,616 B strides, BF16 or I8 RoPE.
+    assert_eq!(mla_program_geometry(MlaKvLayout::I4m).unwrap(),
+        serde_json::json!({"page_rows": 64, "page_stride_bytes": 27_712, "rope_fmt": "bf16"}));
+    assert_eq!(mla_program_geometry(MlaKvLayout::I4mRopeI8).unwrap()["rope_fmt"], "i8");
+    for layout in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+        let geometry = mla_program_geometry(layout).unwrap();
+        layout.require_program_record("ernie55_mla_bms_seal", &geometry).unwrap();
+        assert!(MlaKvLayout::I4m.require_program_record("x", &mla_program_geometry(MlaKvLayout::I4mRopeI8).unwrap()).is_err());
+    }
+    for &layout in MlaKvLayout::ALL { assert_eq!(mla_program_geometry(layout), None); }
+    assert_eq!(mla_program_name("hy4", KV_BMS_MLA_SEAL_STEM, MlaKvLayout::I4mRopeI8), "hy4_mla_bms_seal_i4m_i8");
+    assert_eq!(BmsSealList::new(16, 4096).unwrap().mla_owner().unwrap().bytes, 80 * 8);
+}

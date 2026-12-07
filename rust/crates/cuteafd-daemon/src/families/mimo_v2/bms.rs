@@ -6,14 +6,14 @@
 //! Only full-attention layers hold BMS pages; sliding rings and drafters never do. Every
 //! request slot is its SWA ring (`MimoPlacement::ring`), which also indexes the staging.
 use super::engine::{MimoPlacement, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, BmsKernelsNotExported, ProgramSealer,
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, ProgramSealer,
     RankSealer, SealGeometry, SealPlane};
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use crate::shared::prefill_pipeline::{sequence_units, Unit};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsSealList, BmsStaging, GqaBmsKvLayout,
+use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsSealList, BmsStaging, GqaBmsKvLayout,
     KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader::families::mimo_v2::bms::MimoBmsRank;

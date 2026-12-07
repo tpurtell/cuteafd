@@ -24,48 +24,34 @@
 //!
 //! A family serves a BMS layout only when its manifest exports every one of them
 //! ([`require_exported`]); otherwise the launch fails closed before any allocation.
+//!
+//! The names, operands and refusal live in `cuteafd_core` beside the page rules, so a family's
+//! planner refuses the same launch its runtime would.
 use super::bms_seal::{BmsPageSealer, BmsSeal, SealSite, FROM_STAGING};
 use crate::shared::memory::device::Device;
 use crate::shared::prefix::PrefixCopies;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsMarkSegment, BmsPageLayout, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{BmsEngineNotWired, BmsMarkSegment, BmsPageLayout, BmsStaging, MlaKvLayout, KV_BMS_PAGE_VERSION,
+    KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::cell::RefCell;
 use std::ffi::c_void;
 
-/// Stem of the staging seal program (`{prefix}_bms_seal{suffix}`).
-pub(crate) const SEAL_STEM: &str = "bms_seal";
-
-/// The staging seal's operands (`compile_gqa_bms_seal_aot`'s): this layer's open-page staging
-/// at the plane's first channel of slot 0 (`[slots, 64, C]`, BF16), the plane's page pool, and
-/// the `i32` request slots and pool pages of the pages to seal. Scalars: `staging_slot_stride`
-/// (BF16 elements between request slots, `i64`), `num_pages` (the pool's pages, `i64`) and
-/// `count` (`i32`).
-pub(crate) const SEAL_POINTERS: &[&str] = &["staging", "kv_cache", "source_slots", "page_ids"];
-
-/// Stem of the launch-row seal program (`{prefix}_bms_seal_from{suffix}`).
-pub(crate) const SEAL_FROM_STEM: &str = "bms_seal_from";
-
-/// The launch-row seal's operands: the packed launch rows at the plane's first channel
-/// (`[rows, C]` BF16), the plane's page pool, each page's first launch row and its pool page
-/// (`i32`). Scalars: `num_pages` (`i64`) and `count` (`i32`).
-pub(crate) const SEAL_FROM_POINTERS: &[&str] = &["launch_rows", "kv_cache", "token_starts", "page_ids"];
-
-/// Operands a BMS record writer takes after its K1 program's: this layer's open-page staging,
-/// each row's staging slot (`-1`: not staged; [`cuteafd_core::prefill_stages`]) and the packed
-/// launch rows it leaves for launch-row seals.
-pub(crate) const WRITER_POINTERS: &[&str] = &["staging", "staging_slots", "launch_rows"];
+pub(crate) use cuteafd_core::{bms_seal_name as seal_name, bms_seal_names as seal_names, require_bms_exported as require_exported, KV_BMS_SEAL_FROM_POINTERS as SEAL_FROM_POINTERS,
+    KV_BMS_SEAL_POINTERS as SEAL_POINTERS, KV_BMS_WRITER_POINTERS as WRITER_POINTERS};
+pub(crate) use cuteafd_core::{KV_BMS_MLA_OPEN_WRITE_POINTERS as MLA_OPEN_WRITE_POINTERS,
+    KV_BMS_MLA_SEAL_POINTERS as MLA_SEAL_POINTERS, KV_BMS_MLA_SCALARS as MLA_SCALARS};
 
 /// The scalars a BMS record writer takes after its K1 program's: `staging_slot_stride`
 /// ([`staging_slot_stride`]) and `launch_rows_stride`, `channels` BF16 elements between
 /// launch rows in prefill and 0 in decode and verify (no launch rows written).
-pub(crate) fn writer_scalars(staging: cuteafd_core::BmsStaging, prefill: bool) -> Result<[Scalar; 2]> {
+pub(crate) fn writer_scalars(staging: BmsStaging, prefill: bool) -> Result<[Scalar; 2]> {
     Ok([Scalar::I64(staging_slot_stride(staging)?), Scalar::I64(launch_rows_stride(staging, prefill)?)])
 }
 
 /// The writer's `launch_rows_stride`: one staged row's channels in prefill, 0 otherwise.
-pub(crate) fn launch_rows_stride(staging: cuteafd_core::BmsStaging, prefill: bool) -> Result<i64> {
+pub(crate) fn launch_rows_stride(staging: BmsStaging, prefill: bool) -> Result<i64> {
     let stride = if prefill { i64::try_from(staging.channels)? } else { 0 };
     ensure!(stride % 8 == 0, "BMS launch rows stride {stride} is not a multiple of 8 BF16");
     Ok(stride)
@@ -74,41 +60,10 @@ pub(crate) fn launch_rows_stride(staging: cuteafd_core::BmsStaging, prefill: boo
 /// The `staging_slot_stride` scalar a BMS record writer takes after its K1 program's, and the
 /// staging seal takes: BF16 elements between request slots of one layer's staging (a multiple
 /// of 8).
-pub(crate) fn staging_slot_stride(staging: cuteafd_core::BmsStaging) -> Result<i64> {
+pub(crate) fn staging_slot_stride(staging: BmsStaging) -> Result<i64> {
     let elements = staging.slot_bytes()? / 2;
     ensure!(elements % 8 == 0, "BMS staging slot stride {elements} is not a multiple of 8 BF16");
     Ok(i64::try_from(elements)?)
-}
-
-/// A BMS layout this build cannot serve: the family's manifest lacks its kernels.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{family} {key}={choice} needs BMS kernels this build does not export (absent from PROGRAMS.json: {missing}); \
-    pick another {key} value or a build whose kernels include the {choice} programs")]
-pub(crate) struct BmsKernelsNotExported {
-    pub family: &'static str,
-    /// The launch key naming the BMS value (`GQA_KV_CACHE`, `MLA_KV_CACHE`).
-    pub key: &'static str,
-    pub choice: &'static str,
-    pub missing: String,
-}
-
-/// Fail closed unless the manifest exports every program in `names` (`key`=`choice` names the launch value).
-pub(crate) fn require_exported(family: &'static str, key: &'static str, choice: &'static str, names: &[String],
-    exported: impl Fn(&str) -> bool) -> Result<(), BmsKernelsNotExported> {
-    let missing: Vec<&str> = names.iter().map(String::as_str).filter(|name| !exported(name)).collect();
-    if missing.is_empty() { return Ok(()); }
-    Err(BmsKernelsNotExported { family, key, choice, missing: missing.join(", ") })
-}
-
-/// The staging seal program of a family prefix and BMS program suffix.
-pub(crate) fn seal_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{SEAL_STEM}{suffix}") }
-
-/// The launch-row seal program of a family prefix and BMS program suffix.
-pub(crate) fn seal_from_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{SEAL_FROM_STEM}{suffix}") }
-
-/// Both seal programs of a family prefix and BMS program suffix.
-pub(crate) fn seal_names(prefix: &str, suffix: &str) -> [String; 2] {
-    [seal_name(prefix, suffix), seal_from_name(prefix, suffix)]
 }
 
 /// A BMS writer's operands: its K1 program's, then [`WRITER_POINTERS`].
@@ -481,6 +436,19 @@ pub(crate) unsafe fn copy_open_page(copies: &PrefixCopies<'_>, library: &cuteafd
 mod tests {
     use super::*;
     use cuteafd_core::GqaBmsKvLayout;
+
+    /// ERNIE, Hy4 and Hy4-flash refuse BMS pages whatever the manifest exports, naming the gap;
+    /// every other record passes.
+    #[test]
+    fn mla_engines_refuse_bms_pages_until_they_serve_them() {
+        use cuteafd_core::PhysicalKvLayout;
+        for &record in MlaKvLayout::ALL { assert_eq!(require_mla_engine("Hy4", record), Ok(())); }
+        for (family, record) in [("ernie55_flash", MlaKvLayout::I4m), ("Hy4", MlaKvLayout::I4mRopeI8), ("Hy4-flash", MlaKvLayout::I4m)] {
+            let error = require_mla_engine(family, record).unwrap_err().to_string();
+            assert_eq!(error, format!("{family} MLA_KV_CACHE={}: this build exports the BMS programs, but {MLA_ENGINE_GAP}; \
+                pick another MLA_KV_CACHE value", record.label()));
+        }
+    }
 
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {

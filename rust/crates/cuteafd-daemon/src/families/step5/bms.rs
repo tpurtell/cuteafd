@@ -15,8 +15,8 @@
 //!   shared scheduler seals after the host commit through [`crate::shared::bms_seal`];
 //! - prefix: the write frontier is the last sealed page boundary, and a mark carries the
 //!   open-page segment ([`cuteafd_core::BmsMarkSegment`]).
-use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, staging_slot_stride, BmsKernelsNotExported,
-    ProgramSealer, RankSealer, SealGeometry, SealPlane};
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, staging_slot_stride, ProgramSealer,
+    RankSealer, SealGeometry, SealPlane};
 use crate::shared::bms_seal::PrefillSealer;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, BmsKernelsNotExported, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};

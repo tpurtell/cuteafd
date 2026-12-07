@@ -8,11 +8,11 @@
 //! seals around each layer's attention per segment ([`LayerSeal`]); decode and verify seal
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
 use super::cache::{PageBank, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seals, require_exported, BmsKernelsNotExported, ProgramSealer, RankSealer,
+use crate::shared::bms_kernels::{bind_seals, require_exported, ProgramSealer, RankSealer,
     SealGeometry, SealPlane};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_stages, prefill_unit_end, BmsPageLayout, GqaBmsKvLayout};
+use cuteafd_core::{prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsPageLayout, GqaBmsKvLayout};
 use cuteafd_ffi::{minimax_m3::{bms_seal_exports, bms_seal_prefix, forward::Kind, KvLayout, Mode, KV_HEAD_DIM},
     programs::Programs};
 use std::ops::Range;
