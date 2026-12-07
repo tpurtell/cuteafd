@@ -432,6 +432,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// Node count each successful topology capture reports (default 1).
+    pub fn configure_capture_nodes(&self, library: &NativeLibrary, nodes: usize) -> Result<()> {
+        // SAFETY: the CPU-only fixture export only updates its local reported count.
+        unsafe { library.lib.get::<unsafe extern "C" fn(usize)>(b"fixture_configure_capture_nodes")?(nodes); }
+        Ok(())
+    }
+
     pub fn configure_pack(&self, library: &NativeLibrary, pack: i32, drain: i32) -> Result<()> {
         // SAFETY: this export belongs to the CPU-only fixture loaded above.
         unsafe {
