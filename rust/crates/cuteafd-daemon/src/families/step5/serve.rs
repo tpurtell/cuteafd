@@ -458,7 +458,8 @@ fn with_backend<T>(args: &ServeArgs,
     let ownership = admission.ownership;
     let caches_ref: Vec<_> = caches.iter().collect();
     let stages_ref: Vec<_> = stages.iter().collect();
-    let bms_sealer = super::bms::program_sealer(&programs, &caches_ref, &stages_ref, 92)?;
+    // SAFETY: `caches` and `stages` are declared before `bms_sealer`, so they drop after it.
+    let bms_sealer = unsafe { super::bms::program_sealer(&programs, &caches_ref, &stages_ref, 92) }?;
     // Required namespace pushes plan all selected expert payloads before membership.
     use crate::shared::experts::rtx::{dense, push::{CoordinatorPush, PushPolicy}};
     let native_start = std::time::Instant::now();

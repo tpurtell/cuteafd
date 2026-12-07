@@ -45,7 +45,7 @@ pub(super) fn programs(formats: Step5KvFormats) -> Vec<String> {
 pub(super) fn require_programs(formats: Step5KvFormats, exported: impl Fn(&str) -> bool)
     -> Result<(), BmsKernelsNotExported> {
     let Some(bms) = formats.bms() else { return Ok(()) };
-    require_exported("step5", bms.label(), &programs(formats), exported)
+    require_exported("step5", "GQA_KV_CACHE", bms.label(), &programs(formats), exported)
 }
 
 /// The BMS planes of a rank's CSA layer in staging-row order, `(key plane, first staged
@@ -189,7 +189,11 @@ pub(super) fn unit_seals(members: &[Member<'_>]) -> Result<PrefillSealer> {
 /// The sealer over every rank's BMS planes. Layers are indexed by model layer (a rank's
 /// non-CSA layers and the CSA layers another rank owns have no planes), so a prefill seal of a
 /// layer launches only on the rank that holds it.
-pub(super) fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Programs<'a>,
+///
+/// # Safety
+/// `caches` and `stages` outlive the returned sealer: it launches on their streams over their
+/// seal lists, launch rows, staging and CSA pools ([`RankSealer::new`]).
+pub(super) unsafe fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Programs<'a>,
     caches: &[&std::cell::RefCell<super::cache::CacheRank<'a>>], stages: &[&super::transaction::Staging<'a>],
     layers: usize) -> Result<Option<ProgramSealer<'a>>> {
     ensure!(caches.len() == stages.len(), "Step-5 BMS sealer rank inventory");
@@ -223,7 +227,13 @@ pub(super) fn program_sealer<'a>(programs: &cuteafd_ffi::programs::Programs<'a>,
             // A rank without CSA layers seals nothing; it still takes the ordered list upload.
             None => continue,
         };
-        ranks.push(RankSealer::new(device, stage.stream.raw, programs, list, planes)?);
+        // SAFETY: the stage stream, the seal list, the launch rows, the staging and the CSA pools
+        // are this rank's admitted allocations on `device`, owned by `cache` and `stage`, which
+        // outlive the sealer (this function's contract). Each plane's views start at its
+        // channel inside a `[K | V]` row of `storage.staging.channels` BF16 channels, so the
+        // geometry's rows (`row_bytes` apart), every slot's staging (`slot_bytes` apart) and
+        // every pool page stay inside their buffers; `program` was bound on `device` above.
+        ranks.push(unsafe { RankSealer::new(device, stage.stream.raw, programs, list, planes) }?);
     }
     Ok(Some(ProgramSealer::new(ranks)))
 }
