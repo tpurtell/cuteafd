@@ -24,8 +24,8 @@ pub(crate) enum HostOp {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HostSchedule {
     pub ops: Vec<HostOp>,
-    /// As [`Schedule`]'s: publications into persistent operands (`send_into`).
-    persistent: HashSet<Flag>,
+    /// As [`Schedule`]'s: declared persistent operands (destination GPU, target).
+    persistent: HashSet<(usize, usize)>,
 }
 
 impl HostSchedule {
@@ -48,10 +48,13 @@ impl HostSchedule {
     /// [`Schedule::send_into`] in host issue order: the destination's
     /// `consumer_ready` record, the source's wait on it, the persistent push.
     pub fn send_into(&mut self, from: usize, exchange: &'static str, slot: usize, target: usize, label: impl Into<String>) {
-        let flag = Flag { exchange, slot, target };
-        self.ops.extend(send_into_ops(from, flag, label.into())
+        self.ops.extend(send_into_ops(from, Flag { exchange, slot, target }, label.into())
             .map(|(gpu, op, label)| HostOp::Queue { gpu, op, label }));
-        self.persistent.insert(flag);
+    }
+
+    /// [`Schedule::persistent_operand`].
+    pub fn persistent_operand(&mut self, gpu: usize, target: usize) {
+        self.persistent.insert((gpu, target));
     }
 
     pub fn sync(&mut self, gpu: usize, label: impl Into<String>) {
@@ -171,6 +174,7 @@ mod tests {
         // including a wait whose push the host queues only after the sync.
         let build = |edge: bool| {
             let mut s = HostSchedule::default();
+            if edge { s.persistent_operand(1, 1); }
             s.wait(1, "x", 0, "gpu1 waits x");
             if edge { s.send_into(0, "hop", 0, 1, "hop"); } else { s.push_to(0, "hop", 0, 1, "hop"); }
             s.sync(0, "sync gpu0");

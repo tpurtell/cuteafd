@@ -23,9 +23,11 @@
 //! (`HopLink::send_into` with a destination) adds one more
 //! cross-stream edge: the destination records `consumer_ready` at its stream
 //! tail and the source waits on it before overwriting the operand.
-//! [`Schedule::send_into`] records that edge, so the proof both sees the extra
+//! [`Schedule::send_into`] records that edge, so the proof sees the extra
 //! dependency (the source now blocks on everything already queued on the
-//! destination) and refuses a persistent-operand push that lacks it.
+//! destination). Persistent operands are declared separately
+//! ([`Schedule::persistent_operand`]): every push into one, however recorded,
+//! must follow its own edge, and an edge to an undeclared operand is refused.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -56,11 +58,11 @@ pub(crate) const CONSUMER_READY: &str = "consumer_ready";
 pub(crate) struct Schedule {
     pub streams: [Vec<(Op, String)>; 2],
     requests: Vec<[usize; 2]>,
-    /// Publications straight into a persistent destination operand
-    /// (`send_into`). Each push of one is legal only after a `consumer_ready`
-    /// wait whose record follows, in destination stream order, the land of
-    /// every earlier push into that operand.
-    persistent: HashSet<Flag>,
+    /// Persistent destination operands as (destination GPU, `Flag::target`).
+    /// Every push into one is legal only after a `consumer_ready` wait whose
+    /// record follows, in destination stream order, the land of every
+    /// earlier push into that operand.
+    persistent: HashSet<(usize, usize)>,
 }
 
 impl Schedule {
@@ -83,15 +85,19 @@ impl Schedule {
         self.streams[gpu].push((Op::Wait(Flag { exchange, slot, target }), label.into()));
     }
 
+    /// Declares `target` on GPU `gpu` a persistent consumer operand (a
+    /// `send_into` destination), independent of how pushes into it are recorded.
+    pub fn persistent_operand(&mut self, gpu: usize, target: usize) {
+        self.persistent.insert((gpu, target));
+    }
+
     /// `HopLink::send_into` with a persistent destination: `consumer_ready` is
     /// recorded at the destination's tail, the source waits on it, then pushes
     /// into the operand. The destination lands it with [`Schedule::wait_for`].
     pub fn send_into(&mut self, from: usize, exchange: &'static str, slot: usize, target: usize, label: impl Into<String>) {
-        let flag = Flag { exchange, slot, target };
-        for (gpu, op, label) in send_into_ops(from, flag, label.into()) {
+        for (gpu, op, label) in send_into_ops(from, Flag { exchange, slot, target }, label.into()) {
             self.streams[gpu].push((op, label));
         }
-        self.persistent.insert(flag);
     }
 }
 
@@ -126,8 +132,8 @@ impl fmt::Display for Deadlock {
 struct Publications {
     fifo: [HashMap<(&'static str, usize), VecDeque<usize>>; 2],
     outstanding: [HashSet<Flag>; 2],
-    /// The schedule's persistent-operand publications ([`Schedule::send_into`]).
-    persistent: HashSet<Flag>,
+    /// The schedule's declared persistent operands ([`Schedule::persistent_operand`]).
+    persistent: HashSet<(usize, usize)>,
     /// Per source GPU: persistent pushes run but not yet landed.
     unlanded: [HashSet<Flag>; 2],
     /// Per destination GPU and operand (`Flag::target`): lands of persistent
@@ -143,7 +149,7 @@ struct Publications {
 }
 
 impl Publications {
-    fn new(persistent: &HashSet<Flag>) -> Self {
+    fn new(persistent: &HashSet<(usize, usize)>) -> Self {
         Self { persistent: persistent.clone(), ..Self::default() }
     }
 
@@ -153,6 +159,9 @@ impl Publications {
             // Streams run in order, so the land count seen here is exactly the
             // lands queued before this record on the destination stream.
             Op::Push(flag) if flag.exchange == CONSUMER_READY => {
+                if !self.persistent.contains(&(gpu, flag.target)) {
+                    return Err(format!("consumer_ready for undeclared operand {}", flag.target));
+                }
                 let landed = self.landed[gpu].get(&flag.target).copied().unwrap_or(0);
                 self.ready[gpu].entry(flag.target).or_default().push_back(landed);
             }
@@ -162,7 +171,7 @@ impl Publications {
                 self.ready_waited[gpu].insert(flag.target, landed);
             }
             Op::Push(flag) => {
-                if self.persistent.contains(&flag) {
+                if self.persistent.contains(&(1 - gpu, flag.target)) {
                     let landed = self.ready_waited[gpu].remove(&flag.target)
                         .ok_or("persistent destination push without a consumer_ready wait")?;
                     let earlier = self.pushed_into[gpu].entry(flag.target).or_default();
@@ -193,11 +202,14 @@ impl Publications {
         Ok(true)
     }
 
-    /// An unconsumed publication or `consumer_ready` record once both streams drained.
+    /// An unconsumed publication, unwaited `consumer_ready` record or waited
+    /// readiness no push spent, once both streams drained.
     fn leftover(&self, gpu: usize) -> Option<String> {
         self.outstanding[gpu].iter().next().map(|flag| format!("unconsumed publication: {flag:?}"))
             .or_else(|| self.ready[gpu].iter().find(|(_, records)| !records.is_empty())
                 .map(|(target, _)| format!("unwaited consumer_ready: target {target}")))
+            .or_else(|| self.ready_waited[gpu].keys().next()
+                .map(|target| format!("unspent consumer_ready wait: target {target}")))
     }
 }
 
@@ -648,6 +660,7 @@ mod tests {
     /// the destination's persistent residual (Qwen3.5 `dual.rs`, #340 stage A).
     fn persistent_decode(steps: usize, owners: &[usize], requests: bool) -> Schedule {
         let mut s = Schedule::default();
+        for gpu in 0..2 { s.persistent_operand(gpu, residual(gpu)); }
         for step in 0..steps {
             let mut at = 0;
             let mut hops = 0;
@@ -676,7 +689,7 @@ mod tests {
                     let edges = s.streams.iter().flatten()
                         .filter(|(op, _)| matches!(op, Op::Wait(flag) if flag.exchange == CONSUMER_READY)).count();
                     let pushes = s.streams.iter().flatten()
-                        .filter(|(op, _)| matches!(op, Op::Push(flag) if s.persistent.contains(flag))).count();
+                        .filter(|(op, _)| matches!(op, Op::Push(flag) if flag.exchange == "hop")).count();
                     assert!(edges > 0 && edges == pushes);
                 }
                 assert_eq!(check_submission_faults(&persistent_decode(steps, owners, true)), Ok(()));
@@ -712,13 +725,14 @@ mod tests {
         // can overwrite the operand before its readers ran.
         let target = residual(1);
         let mut edge = Schedule::default();
+        edge.persistent_operand(1, target);
         edge.send_into(0, "hop", 0, target, "first");
         edge.send_into(0, "hop", 1, target, "second");
         edge.wait_for(1, "hop", 0, target, "land first");
         edge.wait_for(1, "hop", 1, target, "land second");
         let error = check(&edge).unwrap_err();
         assert!(error.blocked[0].as_ref().unwrap().contains("before the destination landed its previous push"), "{error}");
-        // Plain pushes on distinct slots carry no such check.
+        // Plain pushes into an undeclared buffer carry no such check.
         let mut plain = Schedule::default();
         plain.push_to(0, "hop", 0, target, "first");
         plain.push_to(0, "hop", 1, target, "second");
@@ -727,6 +741,7 @@ mod tests {
         assert_eq!(check(&plain), Ok(()));
         // Landing the first before the second send is legal.
         let mut ordered = Schedule::default();
+        ordered.persistent_operand(1, target);
         ordered.send_into(0, "hop", 0, target, "first");
         ordered.wait_for(1, "hop", 0, target, "land first");
         ordered.send_into(0, "hop", 1, target, "second");
@@ -746,6 +761,7 @@ mod tests {
         plain.wait_for(1, "hop", 0, target, "land");
         assert_eq!(check(&plain), Ok(()));
         let mut edge = Schedule::default();
+        edge.persistent_operand(1, target);
         edge.wait(1, MAIN, 0, "gpu1 waits x");
         edge.send_into(0, "hop", 0, target, "hop");
         edge.push(0, MAIN, 0, "gpu0 pushes x");
@@ -754,6 +770,7 @@ mod tests {
             [Some("hop consumer_ready wait".into()), Some("gpu1 waits x".into())]);
         // Queuing x before the hop is the executor-owned order.
         let mut fixed = Schedule::default();
+        fixed.persistent_operand(1, target);
         fixed.wait(1, MAIN, 0, "gpu1 waits x");
         fixed.push(0, MAIN, 0, "gpu0 pushes x");
         fixed.send_into(0, "hop", 0, target, "hop");
@@ -764,7 +781,57 @@ mod tests {
     #[test]
     fn unwaited_consumer_ready_record_is_rejected() {
         let mut s = Schedule::default();
+        s.persistent_operand(1, residual(1));
         s.streams[1].push((Op::Push(Flag { exchange: CONSUMER_READY, slot: 0, target: residual(1) }), "orphan record".into()));
         assert!(check(&s).unwrap_err().blocked[1].as_ref().unwrap().contains("unwaited consumer_ready"));
+    }
+
+    #[test]
+    fn unspent_consumer_ready_wait_is_rejected() {
+        // The edge without its push (and land) drains both streams, but the
+        // handoff is incomplete. Terminal abort still discards it.
+        let mut s = Schedule::default();
+        s.persistent_operand(1, residual(1));
+        s.send_into(0, "hop", 0, residual(1), "dropped");
+        s.wait_for(1, "hop", 0, residual(1), "dropped land");
+        let mut dropped = s.clone();
+        dropped.streams[0].pop();
+        dropped.streams[1].pop();
+        let error = check(&dropped).unwrap_err();
+        assert!(error.blocked[0].as_ref().unwrap().contains("unspent consumer_ready wait"), "{error}");
+        assert_eq!(check_terminal(&dropped, true), Ok(()));
+        assert_eq!(check(&s), Ok(()));
+    }
+
+    #[test]
+    fn plain_push_into_a_declared_persistent_operand_needs_the_edge() {
+        // Persistence belongs to the operand: a recorder that models the
+        // direct write with push_to is still held to the consumer_ready rule.
+        let target = residual(1);
+        let mut plain = Schedule::default();
+        plain.persistent_operand(1, target);
+        plain.push_to(0, "hop", 0, target, "direct write");
+        plain.wait_for(1, "hop", 0, target, "land");
+        let error = check(&plain).unwrap_err();
+        assert!(error.blocked[0].as_ref().unwrap().contains("without a consumer_ready wait"), "{error}");
+        // Two plain writes before the first land are refused too.
+        let mut twice = Schedule::default();
+        twice.persistent_operand(1, target);
+        twice.push_to(0, "hop", 0, target, "first");
+        twice.push_to(0, "hop", 1, target, "second");
+        twice.wait_for(1, "hop", 0, target, "land first");
+        twice.wait_for(1, "hop", 1, target, "land second");
+        assert!(check(&twice).is_err());
+        // The same pushes into another GPU's operand of that id are not persistent.
+        let mut other = Schedule::default();
+        other.persistent_operand(0, target);
+        other.push_to(0, "hop", 0, target, "direct write");
+        other.wait_for(1, "hop", 0, target, "land");
+        assert_eq!(check(&other), Ok(()));
+        // An edge to an undeclared operand is refused.
+        let mut undeclared = Schedule::default();
+        undeclared.send_into(0, "hop", 0, target, "hop");
+        undeclared.wait_for(1, "hop", 0, target, "land");
+        assert!(check(&undeclared).unwrap_err().blocked[1].as_ref().unwrap().contains("undeclared operand"));
     }
 }
