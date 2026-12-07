@@ -397,6 +397,14 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
             device: binding.launches.device(), cycle: binding.site.cycle })
     }
 
+    /// Counts one eager run of work the owner keeps outside every graph by
+    /// design (no lookup, no miss), so the device's eager runs include it.
+    pub fn cache_eager(&mut self) {
+        if let Some(binding) = &self.device {
+            binding.cache.lock().unwrap_or_else(|p| p.into_inner()).eager_by_design(binding.site, binding.bank);
+        }
+    }
+
     /// A capture reservation independent of the bank borrow. Dropping it on any
     /// failed path cancels the ticket, without synchronizing a peer segment.
     pub fn cache_ticket(&mut self, key: &K, pinned: bool, estimate: Option<super::device::Estimate>) -> Option<CaptureTicket> {
@@ -721,6 +729,27 @@ mod device_tests {
         }
         let row = super::super::device::snapshots().into_iter().find(|row| row.device == -164_420).unwrap();
         assert_eq!((row.reserve, row.charged, row.hard_stopped), (0, 0, true));
+        Ok(())
+    }
+    /// Work an owner keeps outside every graph by design is counted as an
+    /// eager run of the bank's site and current cycle, with no miss and no
+    /// record; an unattached bank counts nothing.
+    #[test]
+    fn by_design_eager_runs_count_without_a_miss() -> anyhow::Result<()> {
+        let mut bank: GraphBank<u32, u32> = GraphBank::new();
+        bank.cache_eager();
+        bank.attach_device_for_test(-164_421, 64 << 20, site())?;
+        bank.cache_eager();
+        bank.cache_cycle(Cycle::Verify);
+        bank.cache_eager();
+        bank.cache_eager();
+        let row = super::super::device::snapshots().into_iter().find(|row| row.device == -164_421).unwrap();
+        for (cycle, runs) in [(Cycle::Decode, 1), (Cycle::Verify, 2)] {
+            let counters = row.cycles[&cycle];
+            assert_eq!((counters.eager_runs, counters.eager_other, counters.misses), (runs, runs, 0), "{cycle:?}");
+            let site = row.update_sites["bank-test"][&cycle];
+            assert_eq!((site.eager_runs, site.eager_other, site.misses), (runs, runs, 0), "{cycle:?}");
+        }
         Ok(())
     }
     #[test]

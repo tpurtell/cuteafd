@@ -2827,6 +2827,16 @@ impl DeviceCache {
         for _ in 0..cycles { self.begin_lane(lane); self.complete_lane(lane); }
     }
 
+    /// One eager run of work its owner never looks up: no record, no miss.
+    pub(super) fn eager_by_design(&mut self, site: Site, bank: u64) {
+        let counters = self.counters.entry(site.cycle).or_default();
+        counters.eager_runs += 1;
+        counters.eager_other += 1;
+        let counters = self.site_counters(site.name, site.cycle, bank);
+        counters.eager_runs += 1;
+        counters.eager_other += 1;
+    }
+
     pub fn miss(&mut self, identity: Identity, site: Site, node_estimate: Option<Estimate>, pinned: bool) -> Miss {
         self.refresh_cycles();
         let now = self.started.elapsed().as_millis() as u64;
