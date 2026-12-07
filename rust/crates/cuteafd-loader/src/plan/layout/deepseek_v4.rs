@@ -362,7 +362,10 @@ fn v4_inputs(report: &PlanReport, input: &super::super::PlanInput, options: &Lay
             .with_resident_weights(crate::placement::ResidentWeights(options.drafter_bytes)));
     }
     let inputs = v4::V4Inputs { target_pool: options.target_pool_tokens,
-        decode_graphs: options.decode_graphs,
+        decode_graphs: options.decode_graphs, decode_graph_buckets: options.decode_graph_buckets,
+        bucket_census_programs: v4::bucket_census_programs(catalog,
+            report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default(),
+            (0..devices.len()).map(|rank| options.coordinator_sms(rank))),
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(crate::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), serving_context: crate::placement::planner::Context::resolve(shape.context_tokens, (options.context_tokens > 0).then_some(options.context_tokens)), cfg: cfg.clone(),
         weights,

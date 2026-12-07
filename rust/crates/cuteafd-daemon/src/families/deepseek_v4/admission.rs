@@ -8,6 +8,7 @@ use cuteafd_loader::families::deepseek_v4::DeepseekV4Config;
 use cuteafd_loader::placement::{families::deepseek_v4 as v4, planner::Pin, Baseline, Onboard};
 
 pub(crate) struct Inputs<'a> {
+    pub sms: Vec<u32>,
     pub cfg: &'a DeepseekV4Config,
     pub catalog: &'a cuteafd_loader::OfficialV41Catalog,
     pub manifest: &'a serde_json::Value,
@@ -85,6 +86,22 @@ mod spark_tests {
     }
 
     #[test]
+    fn exact_fallback_cannot_attach_a_bank_to_a_reduced_bucket_reserve() {
+        let mut cache = super::GraphCache {
+            reserves: vec![788 << 20, 740 << 20], bootstraps: vec![2 << 20; 2],
+            exact_fallback: Some(vec![1_454_204_160; 2]),
+        };
+        assert_eq!(cache.attach_reserves(true).unwrap(), cache.reserves);
+        let error = cache.attach_reserves(false).unwrap_err().to_string();
+        for bytes in cache.reserves.iter().chain(cache.exact_fallback.iter().flatten()) {
+            assert!(error.contains(&bytes.to_string()), "{error}");
+        }
+        assert!(error.contains("DECODE_GRAPH_BUCKETS=off"));
+        cache.exact_fallback = None;
+        assert_eq!(cache.attach_reserves(false).unwrap(), cache.reserves);
+    }
+
+    #[test]
     fn v4_spark_endpoints_match_the_decode_and_prefill_links() -> anyhow::Result<()> {
         use cuteafd_loader::plan::spark_executions::SparkBackend;
         for (decode_rows, compiled) in [(16, 16), (64, 80), (80, 80)] {
@@ -139,6 +156,22 @@ pub(crate) fn host_config(prefix: Option<&crate::shared::prefix::PrefixArgs>,
 pub(crate) struct GraphCache {
     pub reserves: Vec<u64>,
     pub bootstraps: Vec<u64>,
+    pub exact_fallback: Option<Vec<u64>>,
+}
+
+impl GraphCache {
+    /// Validate the native probe before attaching any bank, using the same
+    /// policies the chosen placement priced (including explicit GPU totals).
+    pub fn attach_reserves(&self, bucketed: bool) -> Result<&[u64]> {
+        if !bucketed {
+            if let Some(exact) = &self.exact_fallback {
+                tracing::warn!(admitted_bytes = ?self.reserves, exact_bytes = ?exact,
+                    "V4 auto fallback requires larger graph reserves");
+                anyhow::bail!("V4 exact-row fallback needs {exact:?} bytes, admission charged {:?}; restart with DECODE_GRAPH_BUCKETS=off to admit exact rows", self.reserves);
+            }
+        }
+        Ok(&self.reserves)
+    }
 }
 
 /// One admission: what was placed, what it charged, and the decisions
@@ -165,8 +198,16 @@ pub(crate) fn admit(inputs: &v4::V4Inputs) -> Result<Admission> {
     tracing::info!(solve_us = admitted.solve_us, admissions = 1,
         "V4 admission prepare + solve/execution (excludes checkpoint inventory)");
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
+    for (rank, policy) in admitted.graph_policies.iter().enumerate() {
+        tracing::info!(rank, reserve = policy.bytes, source = policy.source,
+            base = policy.base_bytes, base_source = policy.base_source,
+            extra = policy.extra_bytes, extra_source = policy.extra_source,
+            cap = ?policy.cap_bytes, cap_source = policy.cap_source,
+            charged = policy.bytes, "V4 GPU_GRAPH_RESERVE startup policy");
+    }
     Ok(Admission { placement: admitted.placement, host_prefix: prefix, expert_usage,
-        graphs: GraphCache { reserves: admitted.graph_reserves, bootstraps: admitted.graph_bootstraps },
+        graphs: GraphCache { reserves: admitted.graph_policies.iter().map(|policy| policy.bytes).collect(),
+            exact_fallback: admitted.exact_graph_fallback, bootstraps: admitted.graph_bootstraps },
         decisions: admitted.solved.decisions.clone(), solved: admitted.solved })
 }
 
@@ -278,7 +319,8 @@ pub(crate) fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inp
     } else { (Vec::new(), [0; 2]) };
     let spark_ranks = if args.skip_routed_experts { 0 } else { args.peers.split(',').filter(|p| !p.is_empty()).count() };
     Ok(v4::V4Inputs { target_pool: None,
-        decode_graphs: args.decode_graphs,
+        decode_graphs: args.decode_graphs, decode_graph_buckets: args.decode_graph_buckets.into(),
+        bucket_census_programs: v4::bucket_census_programs(inputs.catalog, args.attention_precision, inputs.sms.iter().copied()),
         expert_usage: args.expert_usage_enabled()?,
         resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), serving_context: cuteafd_loader::placement::planner::Context::resolve(inputs.max_context as u64, (args.max_context > 0).then_some(args.max_context as u64)), cfg: cache_cfg, weights, cache_stages: inputs.cache_stages,
         gpus: baselines, spark_ranks,

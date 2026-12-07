@@ -9,6 +9,8 @@
 //! staging step, never the sum of every step.
 use super::{context_buffers, fixed_demands, steps_requests, V4Inputs};
 use crate::placement::planner::*;
+use crate::placement::graph_reserve::Resolved as GraphPolicy;
+use crate::serving_capacity::decode_graph_buckets::BucketsMode;
 use crate::placement::{
     hop_buffer_bytes, plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExpertHome,
     ExpertRange, FfnMode, GraphRank, HopSpec, HopStorage, LayerAssignment, LayerMode, MovableId,
@@ -117,7 +119,7 @@ pub struct PreparedV4<'a> {
     prefix: super::HostPrefix,
     /// Per-rank graph reserve (`GPU_GRAPH_RESERVE` resolved) and the estimate a
     /// device uses until its first measured capture.
-    graph_reserves: Vec<u64>,
+    graphs: GraphPolicies,
     graph_bootstraps: Vec<u64>,
     prepare_time: std::time::Duration,
 }
@@ -128,11 +130,52 @@ pub struct AdmittedV4 {
     pub placement: Placement,
     pub reserves: Vec<u64>,
     /// The graph arena per rank, charged once before KV sizing.
-    pub graph_reserves: Vec<u64>,
+    pub graph_policies: Vec<GraphPolicy>,
+    pub exact_graph_fallback: Option<Vec<u64>>,
     pub graph_bootstraps: Vec<u64>,
     /// Prepare plus solve/execution work, excluding checkpoint inventory and
     /// any caller delay between preparing and admitting the request.
     pub solve_us: u64,
+}
+
+// #317 round 2, three sealed v4-pro-exl3-max pairs. Ready and both C1/C16
+// sweeps held 392/368 MiB on the two ranks, with 16 TP2 layers onboard.
+// Expert graphs stay exact-row, so a different onboarding choice gets its
+// original reserve even when the backbone segments use buckets.
+#[derive(Debug)]
+struct GraphPolicies {
+    exact: Vec<GraphPolicy>,
+    bucketed: Option<Vec<GraphPolicy>>,
+}
+
+impl GraphPolicies {
+    fn for_inputs(inputs: &V4Inputs, attention: AttentionPlacement) -> Result<Self, Refusal> {
+        if inputs.decode_graph_buckets == BucketsMode::On && (!inputs.decode_graphs || inputs.decode_rows > 64) {
+            return Err(invalid("DECODE_GRAPH_BUCKETS=on requires decode graphs and at most 64 V4 decode rows"));
+        }
+        let exact = crate::serving_capacity::v4_graphs::v4_reserve_policies(
+            inputs.gpus.len(), inputs.spark_ranks > 0, inputs.decode_graphs).map_err(invalid)?;
+        let measured = inputs.decode_graphs && inputs.decode_graph_buckets != BucketsMode::Off
+            && inputs.bucket_census_programs && (inputs.cfg.dim, inputs.cfg.n_layers, inputs.cfg.n_heads) == (7168, 61, 128)
+            && inputs.gpus.len() == 2 && inputs.spark_ranks == 6 && attention == AttentionPlacement::Context
+            && (inputs.prefill_rows, inputs.prefill_waves) == (2752, 3)
+            && inputs.decode_rows == 64 && inputs.sequences == 16 && inputs.max_context == 1_048_576
+            && inputs.draft_half.len() == 3 && inputs.experts_half.len() == 61
+            && !inputs.exchange_f32 && inputs.spark_reply_format == cuteafd_core::SparkReplyFormat::Bf16;
+        let bucketed = if measured {
+            Some([392, 368].into_iter().enumerate().map(|(rank, mib)|
+                crate::placement::graph_reserve::current(rank, false, mib << 20, 2 << 20))
+                .collect::<Result<Vec<_>, _>>().map_err(invalid)?)
+        } else { None };
+        Ok(Self { exact, bucketed })
+    }
+
+    fn for_onboard(&self, count: usize) -> &[GraphPolicy] {
+        if count == 16 {
+            if let Some(policies) = &self.bucketed { return policies; }
+        }
+        &self.exact
+    }
 }
 
 fn modes(inputs: &V4Inputs) -> Result<(Vec<LayerMode>, AttentionPlacement), Refusal> {
@@ -312,9 +355,7 @@ pub fn prepare(inputs: &V4Inputs) -> Result<PreparedV4<'_>, Refusal> {
     // The graph arena is charged once, before KV sizing; the cache captures
     // lazily inside it and runs eagerly when it is full.
     let sparks = inputs.spark_ranks > 0;
-    let graph_reserves = crate::serving_capacity::v4_graphs::v4_reserves(
-        inputs.gpus.len(), sparks, inputs.decode_graphs)
-        .map_err(invalid)?;
+    let graphs = GraphPolicies::for_inputs(inputs, attention)?;
     let graph_bootstraps = crate::serving_capacity::v4_graphs::v4_bootstraps(inputs.gpus.len(), sparks)
         .map_err(invalid)?;
     let context = context_floor(inputs);
@@ -384,7 +425,7 @@ pub fn prepare(inputs: &V4Inputs) -> Result<PreparedV4<'_>, Refusal> {
         counts,
         tp2,
         prefix,
-        graph_reserves,
+        graphs,
         graph_bootstraps,
         prepare_time: started.elapsed(),
     })
@@ -427,6 +468,24 @@ impl Owners {
             maximum,
             components: Vec::new(),
         }
+    }
+
+    fn graphs(&mut self, policies: &[GraphPolicy], activation: Activation) -> Result<(), Refusal> {
+        for (rank, policy) in policies.iter().enumerate() {
+            let id = format!("v4.graphs.{rank}");
+            let mut component = crate::placement::planner::serving::startup_graph_component(
+                &id, Location::coordinator(rank as u8),
+                GraphRank { executables: 0, bytes: policy.bytes, margin: 0, basis: Basis::Exact, node_charge: None },
+                self.maximum)?;
+            if let ComponentKind::Allowance(owner) = &mut component.kind {
+                owner.source = crate::placement::graph_reserve::source(&id);
+                // This owner is the configured budget, not a per-capture estimate.
+                owner.assumed = false;
+            }
+            component.activation = activation.clone();
+            self.components.push(component);
+        }
+        Ok(())
     }
 
     /// A steady owner with a pool-independent extent.
@@ -844,11 +903,14 @@ impl<'a> PreparedV4<'a> {
         let solved = solve_prepared(request, self.budgets.clone(), &self, &self.pool)?;
         let placement = self.execution(&solved)?;
         let reserves = self.reserves.clone();
-        let graph_reserves = self.graph_reserves.clone();
+        let graph_policies = self.graphs.for_onboard(placement.onboard_layers).to_vec();
+        let exact_graph_fallback = graph_policies.iter().zip(&self.graphs.exact)
+            .any(|(policy, exact)| policy.bytes < exact.bytes)
+            .then(|| self.graphs.exact.iter().map(|policy| policy.bytes).collect());
         let graph_bootstraps = self.graph_bootstraps.clone();
         let solve_us = self.prepare_time.saturating_add(started.elapsed()).as_micros()
             .try_into().unwrap_or(u64::MAX);
-        Ok(AdmittedV4 { solved, placement, reserves, graph_reserves, graph_bootstraps, solve_us })
+        Ok(AdmittedV4 { solved, placement, reserves, graph_policies, exact_graph_fallback, graph_bootstraps, solve_us })
     }
 }
 
@@ -1012,23 +1074,6 @@ impl Recipe for PreparedV4<'_> {
                 }),
             });
         }
-        // The graph arena, one owner per coordinator rank: executable residency
-        // plus the disposable graph pool. It is charged once here, before the
-        // pool sizes KV, and the bounded cache captures inside it. The source
-        // survives GPU_RESERVE (its bytes are admitted, not a policy margin).
-        for (rank, &reserve) in self.graph_reserves.iter().enumerate() {
-            let id = format!("v4.graphs.{rank}");
-            let mut component = crate::placement::planner::serving::startup_graph_component(
-                &id, Location::coordinator(rank as u8),
-                GraphRank { executables: 0, bytes: reserve, margin: 0, basis: Basis::Exact, node_charge: None },
-                self.maximum_pages)?;
-            if let ComponentKind::Allowance(owner) = &mut component.kind {
-                owner.source = crate::placement::graph_reserve::source(&id);
-                // This owner is the configured budget, not a per-capture estimate.
-                owner.assumed = false;
-            }
-            owners.components.push(component);
-        }
         // Context staging, exchange and workspace exist only under a split.
         if self.attention == AttentionPlacement::Context {
             for demand in self.context_buffers().demands().map_err(invalid)? {
@@ -1114,9 +1159,15 @@ impl Recipe for PreparedV4<'_> {
                 rank_sets: vec![(0..inputs.spark_ranks as u8).collect()],
             });
         }
+        if self.graphs.bucketed.is_none() {
+            owners.graphs(&self.graphs.exact, Activation::always())?;
+        }
         if let Some(variable) = onboard_variable {
             for (option, &count) in self.counts.iter().enumerate() {
                 let activation = Activation::choice(variable, option);
+                if self.graphs.bucketed.is_some() {
+                    owners.graphs(self.graphs.for_onboard(count), activation.clone())?;
+                }
                 if self.tp2 {
                     for gpu in 0..2 {
                         owners.owner(

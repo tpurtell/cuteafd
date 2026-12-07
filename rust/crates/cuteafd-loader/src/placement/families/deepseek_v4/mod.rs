@@ -33,6 +33,9 @@ const fn gib(hundredths: u64) -> u64 { hundredths * (1 << 30) / 100 }
 pub struct V4Inputs {
     pub target_pool: Option<u64>,
     pub decode_graphs: bool,
+    pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+    /// Selected checkpoint, device and attention records match the #317 max card.
+    pub bucket_census_programs: bool,
     pub expert_usage: bool,
     pub resident_weight_limit: Option<ResidentWeights>,
     pub spark_reply_format: cuteafd_core::SparkReplyFormat,
@@ -285,6 +288,14 @@ pub fn fixed_demands(inputs: &V4Inputs) -> Result<(Vec<Demand>, Vec<u64>), Place
     Ok((demands, reserves))
 }
 
+/// #317 measured MCG K2 experts and BF16 sparse MLA on two 188-SM RTX GPUs.
+pub fn bucket_census_programs(catalog: &crate::OfficialV41Catalog, precision: cuteafd_core::attention::AttentionPrecision,
+    sms: impl Iterator<Item = u32>) -> bool {
+    sms.eq([188, 188]) && precision == cuteafd_core::attention::AttentionPrecision::Bf16
+        && catalog.exl3().is_some_and(|manifest| manifest.codebook() == crate::formats::exl3_storage::Exl3Codebook::Mcg
+            && !manifest.projections.is_empty() && manifest.projections.values().all(|projection| projection.bits == 2))
+}
+
 /// The code-inventory package key of a V4 catalog: EXL3 packages load their own modules (the
 /// coordinator holds dSpark and any RTX layers in them), native MXFP4 does not.
 pub fn code_experts(catalog: &crate::OfficialV41Catalog) -> &'static str {
@@ -345,7 +356,7 @@ mod default_tests {
             cfg.n_heads = heads;
             cfg.index_topk = topk;
             for gpus in [1, 2] {
-                let mut input = V4Inputs { target_pool: None, decode_graphs: true,
+                let mut input = V4Inputs { target_pool: None, decode_graphs: true, decode_graph_buckets: Default::default(), bucket_census_programs: false,
                     expert_usage: false, resident_weight_limit: None,
                     spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, serving_context: crate::placement::planner::Context::pinned(262_144),
                     cfg: cfg.clone(), weights: test_weights(gpus),
@@ -416,7 +427,7 @@ mod default_tests {
     }
 
     fn plan_inputs(cfg: &DeepseekV4Config) -> V4Inputs {
-        V4Inputs { target_pool: None, decode_graphs: true,
+        V4Inputs { target_pool: None, decode_graphs: true, decode_graph_buckets: Default::default(), bucket_census_programs: false,
             expert_usage: false, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16,
             serving_context: crate::placement::planner::Context::pinned(262_144), cfg: cfg.clone(),
             weights: test_weights(2),
@@ -533,8 +544,9 @@ mod default_tests {
         let mut input = plan_inputs(&context_cfg());
         input.attention = Some(AttentionPlacement::Heads);
         let admitted = prepare(&input).unwrap().admit(production_request(&input)).unwrap();
-        assert_eq!(admitted.graph_reserves.len(), 2);
-        for (rank, &reserve) in admitted.graph_reserves.iter().enumerate() {
+        assert_eq!(admitted.graph_policies.len(), 2);
+        for (rank, policy) in admitted.graph_policies.iter().enumerate() {
+            let reserve = policy.bytes;
             assert!(reserve > 0, "rtx{rank} admits a graph arena");
             let items = admitted.solved.items_at(Location::coordinator(rank as u8), Phase::Growth).unwrap();
             let owners = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(||

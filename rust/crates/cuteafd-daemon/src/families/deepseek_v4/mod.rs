@@ -576,7 +576,7 @@ pub(crate) fn with_engine<T>(
             }
         } else { None };
         let exchange_f32 = engine::ExchangePolicy::from_env()? == engine::ExchangePolicy::F32;
-        let inputs = admission::Inputs { cfg: &loaded.cfg, catalog: &loaded.catalog, manifest: &loaded.manifest,
+        let inputs = admission::Inputs { sms: inventory.gpus.iter().map(|gpu| gpu.sms).collect(), cfg: &loaded.cfg, catalog: &loaded.catalog, manifest: &loaded.manifest,
             family: loaded.family, gpus, pending_code, weights_resident: false, cache_stages,
             prefill_rows, decode_rows, max_context, prefix,
             expert_workspace, tp2_workspace, exchange_f32, physical,
@@ -852,16 +852,8 @@ pub(crate) fn with_engine<T>(
         // The prewarm shape is the resolved layout (coordinator GPUs x Sparks
         // attached), the same key admission selected, not whether experts are
         // remote: onboarding captures graphs either way.
-        engine.configure_decode_buckets(args.decode_graph_buckets, args.decode_graphs)?;
-        engine.configure_graph_cache(&graphs.reserves, &graphs.bootstraps, !peers.is_empty())?;
-        for (rank, policy) in cuteafd_loader::serving_capacity::v4_graphs::v4_reserve_policies(
-                graphs.reserves.len(), !peers.is_empty(), args.decode_graphs).map_err(anyhow::Error::msg)?.iter().enumerate() {
-            tracing::info!(rank, reserve = policy.bytes, source = policy.source,
-                base = policy.base_bytes, base_source = policy.base_source,
-                extra = policy.extra_bytes, extra_source = policy.extra_source,
-                cap = ?policy.cap_bytes, cap_source = policy.cap_source,
-                charged = policy.bytes, "V4 GPU_GRAPH_RESERVE startup policy");
-        }
+        let bucketed = engine.configure_decode_buckets(args.decode_graph_buckets, args.decode_graphs)?;
+        engine.configure_graph_cache(graphs.attach_reserves(bucketed)?, &graphs.bootstraps, !peers.is_empty())?;
         engine.warm_local_graphs()?;
         engine.check_routes(&mut transports, &runtime)?;
         // The traced verify geometries, after the route check settles the

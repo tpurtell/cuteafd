@@ -158,7 +158,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
     let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
-    let inputs = admission::Inputs { cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
+    let inputs = admission::Inputs { sms: vec![case.physical_sms.unwrap_or(188); case.rtx], cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: false, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: tp1_available.then_some(expert_workspace),
@@ -642,6 +642,33 @@ fn planner_equals_runtime_deepseek_v4() {
     let flash = Shared::open(&flash).unwrap();
     eprintln!("live V4 equality: opening Pro checkpoint {} after {:?}", pro.display(), sweep_started.elapsed());
     let pro = Shared::open(&pro).unwrap();
+    {
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
+        let manifest = inputs.join("pro-2-1048576/PROGRAMS.json");
+        let case = Case { snapshot: &pro.input.checkpoint().snapshot, manifest: &manifest, rtx: 2, sparks: 6,
+            context: 1_048_576, budget, physical_sms: Some(188), onboard: Some(OnboardSetting::Layers(16)),
+            dspark: true, tp2_draft: true, exchange_f32: false, peer_budget: None, attention: None };
+        for (mode, expected) in [(BucketsMode::Off, [1_454_204_160; 2]),
+            (BucketsMode::Auto, [788 << 20, 740 << 20]), (BucketsMode::On, [788 << 20, 740 << 20])] {
+            let mut options = plan_options(&case, true);
+            let layout = options.layout.as_mut().unwrap();
+            layout.concurrency = 16;
+            layout.decode_graph_buckets = mode;
+            let report = pro.input.plan(&options).unwrap();
+            let placement = report.solver_placement.as_ref().expect("qualified Pro max card must admit");
+            assert_eq!(placement.onboard_layers, 16);
+            let devices = report.memory_layout.as_ref().unwrap().devices.iter()
+                .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx);
+            let devices: Vec<_> = devices.collect();
+            assert_eq!(devices.len(), expected.len());
+            for (device, bytes) in devices.into_iter().zip(expected) {
+                let owners: Vec<_> = device.items.iter().filter(|item| item.group.starts_with("graph reserve")).collect();
+                assert_eq!(owners.len(), 1);
+                assert_eq!(owners[0].bytes, bytes, "{mode:?} {}", device.name());
+            }
+            eprintln!("V4 Pro #317 {mode:?}: reserves {expected:?}, pool {} tokens", placement.pool_tokens);
+        }
+    }
     eprintln!("live V4 equality: checkpoints ready after {:?}", sweep_started.elapsed());
     let mut failures = Vec::new();
     for sms in [188, 170] {
@@ -972,7 +999,7 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
     let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
-    let inputs = admission::Inputs { cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
+    let inputs = admission::Inputs { sms: vec![case.physical_sms.unwrap_or(188); case.rtx], cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: true, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: Some(expert_workspace),
