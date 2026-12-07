@@ -748,3 +748,303 @@ def test_pmul_only_scope_stages_generated_native_table(tmp_path, role):
                build_dir=str(build), output_dir=str(output))
     subprocess.run(["bash", "-ec", block], env=env, check=True, timeout=10)
     assert (output / "PROGRAMS.json").read_bytes() == table
+
+
+def _make_stateful_seed_bins(tmp_path, seed_root, state_dir, trace):
+    """Fake ssh + docker where $spark_container tracks Running state across
+    start/stop: docker inspect works when stopped, docker exec fails closed
+    when stopped (matching real Docker after wip_distribute_sealed_expert's
+    EXIT trap stops the seed container)."""
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    running_file = tmp_path / "seed-running"
+    running_file.write_text("false\n")
+
+    ssh = bins / "ssh"
+    ssh.write_text("""#!/usr/bin/env python3
+import subprocess, sys
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == '-o':
+        i += 2
+    elif args[i].startswith('-'):
+        i += 1
+    else:
+        break
+# Skip destination host.
+remote = args[i + 1:]
+if len(remote) == 1:
+    sys.exit(subprocess.run(['bash', '-c', remote[0]]).returncode)
+sys.exit(subprocess.run(remote).returncode)
+""")
+    ssh.chmod(0o755)
+
+    docker = bins / "docker"
+    docker.write_text(f"""#!/usr/bin/env python3
+import hashlib, os, pathlib, subprocess, sys
+
+SEED_ROOT = pathlib.Path({str(seed_root)!r})
+STATE_DIR = pathlib.Path({str(state_dir)!r})
+RUNNING_FILE = pathlib.Path({str(running_file)!r})
+TRACE = pathlib.Path({str(trace)!r})
+SPARK_CTR = 'spark-owned'
+COORD_CTR = 'coord-owned'
+
+
+def log(msg):
+    with TRACE.open('a') as f:
+        f.write(msg + '\\n')
+
+
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    fmt = args[3] if len(args) > 3 else ''
+    print('[]' if 'Layers' in fmt else 'sha256:fixture')
+    sys.exit(0)
+
+if args[:1] == ['inspect']:
+    fmt = args[2]
+    ctr = args[3]
+    assert ctr == SPARK_CTR, args
+    if 'State.Running' in fmt:
+        print(RUNNING_FILE.read_text().strip())
+    elif 'Mounts' in fmt:
+        print(str(SEED_ROOT))
+    else:
+        sys.exit(f'unexpected docker inspect: {{args}}')
+    sys.exit(0)
+
+if args[:1] == ['start']:
+    assert args[1] == SPARK_CTR, args
+    RUNNING_FILE.write_text('true\\n')
+    log('seed:start')
+    sys.exit(0)
+
+if args[:1] == ['stop']:
+    ctr = args[-1]
+    assert ctr == SPARK_CTR, args
+    RUNNING_FILE.write_text('false\\n')
+    log('seed:stop')
+    sys.exit(0)
+
+if args[:1] == ['exec']:
+    env = dict(os.environ)
+    i = 1
+    while i < len(args):
+        if args[i] == '-i':
+            i += 1
+        elif args[i] == '-e':
+            k, _, v = args[i + 1].partition('=')
+            env[k] = v
+            i += 2
+        else:
+            break
+    ctr = args[i]
+    cmd = args[i + 1:]
+    if ctr == SPARK_CTR:
+        if RUNNING_FILE.read_text().strip() != 'true':
+            sys.stderr.write(f'Error response from daemon: container {{ctr}} is not running\\n')
+            sys.exit(1)
+        if cmd[:2] == ['bash', '-s']:
+            script = sys.stdin.read().replace('/wip/slots', str(SEED_ROOT / 'slots'))
+            sys.exit(subprocess.run(['bash', '-s', *cmd[2:]], input=script, text=True).returncode)
+        mapped = [arg.replace('/wip/', str(SEED_ROOT) + '/') for arg in cmd]
+        sys.exit(subprocess.run(mapped).returncode)
+
+    assert ctr == COORD_CTR, args
+    joined = ' '.join(cmd)
+    if '/build-wip-artifacts.sh' in joined:
+        phase = cmd[-1]
+        log(f'coord:build:{{phase}}')
+        if phase == 'native':
+            out = STATE_DIR / 'output/coordinator'
+            out.mkdir(parents=True, exist_ok=True)
+            primary = out / 'PROGRAMS.json'
+            primary.write_text('{{"schema":1,"programs":[{{"name":"kimi_pmul1x_k1p5_coord"}}]}}')
+            digest = hashlib.sha256(primary.read_bytes()).hexdigest()
+            (out / 'ARTIFACT_SHA256SUMS').write_text(f'{{digest}}  PROGRAMS.json\\n')
+        sys.exit(0)
+    if 'package-pmul-programs.py' in joined:
+        log(f"coord:package-pmul:{{env.get('CUTEAFD_PMUL_SPARK_PROGRAMS', '')}}:seed_running={{RUNNING_FILE.read_text().strip()}}")
+        src = env.get('CUTEAFD_PMUL_SPARK_PROGRAMS', '')
+        assert src.startswith('/wip/'), f'bad CUTEAFD_PMUL_SPARK_PROGRAMS={{src!r}}'
+        host_src = STATE_DIR / src.removeprefix('/wip/')
+        (STATE_DIR / 'output/coordinator/PROGRAMS.spark.json').write_bytes(host_src.read_bytes())
+        sys.exit(0)
+    if '/finalize-wip-slot.sh' in joined:
+        log('coord:finalize')
+        subprocess.run(['sha256sum', '-c', 'ARTIFACT_SHA256SUMS'],
+                       cwd=STATE_DIR / 'output/coordinator', check=True, stdout=subprocess.DEVNULL)
+        sys.exit(0)
+    sys.exit(f'unexpected coord exec: {{args}}')
+
+sys.exit(f'unexpected docker invocation: {{args}}')
+""")
+    docker.chmod(0o755)
+    return bins, running_file
+
+
+@pytest.mark.parametrize("mode", ["fresh", "reused-match", "reused-mismatch"])
+def test_pmul_both_role_reads_worker_union_after_distribution_stops_seed_container(tmp_path, mode):
+    """Regression for #396/#7142: in --role both, wip_distribute_sealed_expert's
+    EXIT trap stops $spark_container on the seed before wip_read_worker_union runs
+    (both in coordinator-reuse validation and in build_coordinator native). Reading
+    the worker union from the seed's /wip bind mount works with the seed stopped."""
+    text = (ROOT / "wip.sh").read_text()
+    mount_fn = text[text.index("wip_spark_mount() {"):text.index("\nwip_claim_spark() {")]
+    coord_block = text[text.index("# Native/AOT outputs are cached by input key"):text.index("\nbuild_expert() (")]
+    readiness_fn = text[text.index("wip_check_expert_readiness() {"):text.index("\n# wip_distribute_locks:")]
+    dist_and_flow = text[text.index("wip_distribute_locks() {"):text.index("\nwip_build_selected_roles\n")]
+
+    state_dir = tmp_path / "state"
+    seed_root = tmp_path / "seed-wip"
+    state_dir.mkdir()
+    seed_root.mkdir()
+    trace = tmp_path / "trace"
+    bins, running_file = _make_stateful_seed_bins(tmp_path, seed_root, state_dir, trace)
+
+    worker_payload = b'{"schema":1,"programs":[{"name":"kimi_pmul1x_k1p5_spark"}]}\n'
+    worker_fixture = tmp_path / "worker-fixture.json"
+    worker_fixture.write_bytes(worker_payload)
+    installed_payload = worker_payload if mode == "reused-match" else b'{"schema":1,"programs":[{"name":"kimi_pmul1x_k1p5_old"}]}\n'
+    if mode != "fresh":
+        installed = state_dir / "slots/s1/coordinator/workspace/.cuteafd-wip/PROGRAMS.spark.json"
+        installed.parent.mkdir(parents=True)
+        installed.write_bytes(installed_payload)
+
+    reused_coord = 0 if mode == "fresh" else 1
+    script = f"""set -euo pipefail
+repo_root={str(ROOT)!r}
+state_dir={str(state_dir)!r}
+staging_dir={str(tmp_path / 'staging')!r}
+slot=s1
+role=both
+from_slot=""
+seed_host=fixture
+coordinator_container=coord-owned
+spark_container=spark-owned
+COORDINATOR_DOCKER_DEV=coord-img
+wip_spark_leg=1
+wip_pair_from_slot=1
+wip_reused_coordinator={reused_coord}
+wip_reused_expert=0
+wip_pmul_union=""
+wip_pmul_rtx=""
+wip_pmul_spark=""
+wip_generation=gen-pmul
+wip_coordinator_key=key-coord
+wip_program_family=kimi_pmul
+audio_aot=OFF
+bf16_families=""
+wip_exlr8_env=()
+wip_live_row_env=()
+wip_target_hosts=()
+release_die() {{ echo "DIE: $*" >&2; exit 2; }}
+cuteafd_compiler_cache_warn() {{ :; }}
+sync_local_source() {{ :; }}
+wip_retain_counterpart() {{ :; }}
+wip_build_resource_acquire() {{ docker start "$spark_container"; }}
+build_expert() {{
+  mkdir -p {str(seed_root / 'slots/s1/spark-expert/workspace/.cuteafd-wip')!r}
+  printf 'fp-expert\\n' > {str(seed_root / 'slots/s1/spark-expert/FINGERPRINT')!r}
+  printf 'FAMILY=kimi\\n' > {str(seed_root / 'slots/s1/spark-expert/workspace/cuteafd.config')!r}
+  cp {str(worker_fixture)!r} {str(seed_root / 'slots/s1/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json')!r}
+}}
+wip_build_resource_release() {{ docker stop -t 10 "$spark_container"; }}
+distribute_expert_slot() {{ echo distribute >> {str(trace)!r}; }}
+{mount_fn}
+{coord_block}
+wip_exec() {{ "$@"; }}
+native_store_sync() {{ :; }}
+native_store_has() {{ return 1; }}
+{readiness_fn}
+{dist_and_flow}
+wip_build_selected_roles
+"""
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"},
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert running_file.read_text().strip() == "false"
+    assert (state_dir / "pmul-worker.json").read_bytes() == worker_payload
+    assert not (state_dir / "pmul-worker.json.tmp").exists()
+
+    events = trace.read_text().splitlines()
+    # Distribution restarted the stopped seed container and its EXIT trap stopped it again.
+    assert events.count("seed:start") == 2
+    assert events.count("seed:stop") == 2
+    last_stop = len(events) - 1 - events[::-1].index("seed:stop")
+
+    if mode == "reused-match":
+        assert not any(e.startswith("coord:") for e in events)
+    else:
+        pkg_idx = events.index("coord:package-pmul:/wip/pmul-worker.json:seed_running=false")
+        assert last_stop < pkg_idx
+        assert "coord:finalize" in events[pkg_idx:]
+        assert (state_dir / "output/coordinator/PROGRAMS.spark.json").read_bytes() == worker_payload
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "supplied-match", "supplied-mismatch"])
+def test_wip_read_worker_union_fail_closed_and_supplied_comparison(tmp_path, case):
+    text = (ROOT / "wip.sh").read_text()
+    mount_fn = text[text.index("wip_spark_mount() {"):text.index("\nwip_claim_spark() {")]
+    read_fn = text[text.index("wip_read_worker_union() {"):text.index("\nwip_build_selected_roles() {")]
+
+    state_dir = tmp_path / "state"
+    seed_root = tmp_path / "seed-wip"
+    state_dir.mkdir()
+    seed_root.mkdir()
+    trace = tmp_path / "trace"
+    bins, running_file = _make_stateful_seed_bins(tmp_path, seed_root, state_dir, trace)
+    assert running_file.read_text().strip() == "false"
+
+    worker_file = seed_root / "slots/s1/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json"
+    worker_payload = b'{"schema":1,"programs":[{"name":"kimi_pmul1x_k1p5_spark"}]}\n'
+    if case != "missing":
+        worker_file.parent.mkdir(parents=True)
+        worker_file.write_bytes(b"" if case == "empty" else worker_payload)
+
+    wip_pmul_union = ""
+    if case.startswith("supplied-"):
+        supplied = state_dir / "pmul-inputs/supplied.json"
+        supplied.parent.mkdir(parents=True)
+        supplied.write_bytes(worker_payload if case == "supplied-match" else b'{"schema":1,"programs":[]}\n')
+        wip_pmul_union = "/wip/pmul-inputs/supplied.json"
+
+    script = f"""set -euo pipefail
+state_dir={str(state_dir)!r}
+slot=s1
+seed_host=fixture
+spark_container=spark-owned
+wip_pmul_union={wip_pmul_union!r}
+release_die() {{ echo "DIE: $*" >&2; exit 2; }}
+{mount_fn}
+{read_fn}
+wip_read_worker_union
+printf 'UNION=%s\\n' "$wip_pmul_union"
+"""
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"},
+    )
+    assert running_file.read_text().strip() == "false"
+    assert not (state_dir / "pmul-worker.json.tmp").exists()
+    if case in ("missing", "empty"):
+        assert res.returncode == 2
+        assert "could not read PMUL union from sealed worker" in res.stderr
+        assert not (state_dir / "pmul-worker.json").exists()
+    elif case == "supplied-mismatch":
+        assert res.returncode == 2
+        assert "supplied PMUL export differs from sealed worker" in res.stderr
+    else:
+        assert res.returncode == 0, res.stderr
+        assert "UNION=/wip/pmul-worker.json" in res.stdout
+        assert (state_dir / "pmul-worker.json").read_bytes() == worker_payload

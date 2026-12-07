@@ -2036,12 +2036,21 @@ wip_distribute_sealed_expert() (
   esac
 )
 
+# Read the sealed worker's PROGRAMS.json directly from the seed's /wip bind
+# mount: wip_build_resource_release and wip_distribute_sealed_expert stop
+# $spark_container after seeding/distribution, so docker exec is unavailable
+# when build_coordinator native or coordinator-reuse validation runs.
 wip_read_worker_union() {
-  local slot_union="/wip/slots/$slot/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json"
-  local copied="$state_dir/pmul-worker.json"
-  timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" \
-    "docker exec '$spark_container' cat '$slot_union'" >"$copied" ||
+  local seed_root slot_union copied="$state_dir/pmul-worker.json"
+  seed_root="$(wip_spark_mount "$seed_host")"
+  slot_union="$seed_root/slots/$slot/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json"
+  rm -f "$copied" "$copied.tmp"
+  if ! timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" \
+    "test -s $(printf '%q' "$slot_union") && cat $(printf '%q' "$slot_union")" >"$copied.tmp" || [[ ! -s "$copied.tmp" ]]; then
+    rm -f "$copied.tmp"
     release_die "could not read PMUL union from sealed worker $seed_host:$slot_union"
+  fi
+  mv -f "$copied.tmp" "$copied"
   if [[ -n "$wip_pmul_union" && "$wip_pmul_union" != /wip/pmul-worker.json ]]; then
     cmp -s "$copied" "$state_dir/${wip_pmul_union#/wip/}" || release_die "supplied PMUL export differs from sealed worker"
   fi
