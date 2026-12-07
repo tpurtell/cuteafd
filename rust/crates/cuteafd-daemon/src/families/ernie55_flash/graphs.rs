@@ -628,9 +628,10 @@ impl<'a> TargetGraphs<'a> {
     /// dispatch and local landing, or the TP1 head. Unless the section is
     /// [`Section::live`] under live buckets, this is the padded ladder's
     /// single bucket graph with both parts captured at bucket rows, exactly
-    /// as before live rows. A live section runs its frontend through
-    /// `live_section` (live twins in a bucket graph); its `tail` has no live
-    /// counterpart and runs eagerly after it at the actual rows.
+    /// as before live rows; that includes [`Section::Tail`] and its TP1 head
+    /// in every mode. A live section runs its frontend through `live_section`
+    /// (live twins in a bucket graph); its `tail` has no live counterpart and
+    /// runs eagerly after it at the actual rows.
     ///
     /// # Safety
     /// As [`Self::run`], for the section and its tail.
@@ -987,7 +988,8 @@ mod tests {
         let actual = 5;
         const STEPS: usize = 8;
         // (key, ends with a tail): the max card's HCA and MLA layers, a TP1
-        // local MLA layer, the terminal tail and a draft section.
+        // local MLA layer, the terminal tail with its TP1 head (as
+        // `finish_tail_tp1`) and a draft section.
         let step: [(Key, bool); 8] = [
             (Key::new(0, 8, Section::HcaProduce, false), false),
             (Key::new(0, 8, Section::HcaFinish, false), false),
@@ -995,7 +997,7 @@ mod tests {
             (Key::new(7, 8, Section::MlaPre, true), false),
             (Key::new(7, 8, Section::MlaPost, false), false),
             (Key::new(14, 8, Section::MlaPostLocal, false), true),
-            (Key::new(0, 8, Section::Tail, true), false),
+            (Key::new(0, 8, Section::Tail, true), true),
             (Key::new(0, 4, Section::DraftOne, false), false),
         ];
         type Row = (Section, char, usize);
@@ -1066,6 +1068,12 @@ mod tests {
         assert_eq!(live.iter().map(|step| step.matches('G').count()).sum::<usize>(),
             off.iter().map(|step| step.matches('G').count()).sum::<usize>(), "the same captures");
         assert!(live_rows[STEPS - 2..].iter().all(|step| step[..] == [live_tail]), "{live_rows:?}");
+        // The TP1 head (Tail's tail) is captured at bucket rows in both modes.
+        let head = |rows: &[Vec<Row>]| -> Vec<Row> {
+            rows.iter().flatten().copied().filter(|&(section, op, _)| section == Section::Tail && op == 'J').collect()
+        };
+        assert!(!head(&live_rows).is_empty() && head(&live_rows) == head(&off_rows)
+            && head(&live_rows).iter().all(|&(_, _, n)| n == 8), "{live_rows:?}");
         // The device counts each of those eager runs, and nothing else differs.
         assert_eq!((off_eager, live_eager), (0, STEPS as u64));
         Ok(())
