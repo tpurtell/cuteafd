@@ -1885,6 +1885,25 @@ impl<'a> RankRuntime<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_expert_usage_local(
+        &self,
+        usage: Option<&ExpertUsage<'a>>,
+        count_expert_usage: bool,
+        skip_routed: bool,
+        is_dense: bool,
+        layer: usize,
+        phase: UsagePhase,
+        rows: usize,
+    ) -> Result<()> {
+        if !count_expert_usage || skip_routed || is_dense {
+            return Ok(());
+        }
+        let usage = usage.context("Hy4 expert usage owner missing")?;
+        let tally = usage.routes(self.device.id, layer, phase)?;
+        // SAFETY: canonical router wrote route_ids on this stream; engine drains before dropping counters.
+        unsafe { tally.record(self.shared.route_ids.buffer.ptr, rows, None, u32::MAX, true, self.stream.raw) }
+    }
 }
 
 /// Per-member gathered ContextSplit prefill plan staged in `begin_batch`.
@@ -4826,6 +4845,9 @@ impl<'a> Hy4Engine<'a> {
         let decode_attention = batch.decode_attention;
         let routed_scale = self.cfg.routed_scaling_factor as f32;
         let skip_routed = self.skip_routed_experts;
+        let usage = self.expert_usage.as_ref();
+        let count_usage = self.count_expert_usage;
+        let usage_phase = batch.usage_phase;
         let prev_ffn = batch.prev_ffn_deferred.take();
         let prev_use_a = batch.use_a;
         let use_a = if prev_ffn.is_some() {
@@ -4876,6 +4898,8 @@ impl<'a> Hy4Engine<'a> {
                                     r.dense_ffn(&p, 1, wave_slot, rows)?;
                                 } else {
                                     r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale)?;
+                                    r.local_exl3(layer, 1, rows, skip_routed)?;
+                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
                                 }
                                 Ok(())
                             })
@@ -4910,14 +4934,13 @@ impl<'a> Hy4Engine<'a> {
                                     r.dense_ffn(&p, 1, wave_slot, rows)?;
                                 } else {
                                     r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale)?;
+                                    r.local_exl3(layer, 1, rows, skip_routed)?;
+                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
                                 }
                                 Ok(())
                             })
                         },
                     )?;
-                }
-                if !is_dense {
-                    r.device.run(|| r.local_exl3(layer, 1, batch.rows, skip_routed))?;
                 }
                 batch.use_a = !use_a;
                 batch.prev_ffn_deferred = Some(DeferredFfn {
@@ -4953,7 +4976,8 @@ impl<'a> Hy4Engine<'a> {
                                 r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention)?;
                                 r.attn_out(&p, layer, false, 1, local_heads, rows)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
-                                r.moe_router(&p, wave_slot, rows, routed_scale)
+                                r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)
                             })
                         },
                     )?;
@@ -4992,7 +5016,8 @@ impl<'a> Hy4Engine<'a> {
                                 r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
                                 r.attn_out(&p, layer, true, 1, local_heads, rows)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
-                                r.moe_router(&p, wave_slot, rows, routed_scale)
+                                r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)
                             })
                         },
                     )?;
@@ -5216,6 +5241,10 @@ impl<'a> Hy4Engine<'a> {
         let deferred = batch.post_attn_deferred;
         let reduce_attn = batch.reduce_attn_pending;
         let use_a = batch.use_a;
+        let usage = self.expert_usage.as_ref();
+        let count_usage = self.count_expert_usage;
+        let skip_routed = self.skip_routed_experts;
+        let usage_phase = batch.usage_phase;
         let attn_recv = if reduce_attn {
             let ex = self.peer_exchange()?;
             [ex.recv(0, PEER_SLOT_ATTN)?, ex.recv(1, PEER_SLOT_ATTN)?]
@@ -5247,6 +5276,9 @@ impl<'a> Hy4Engine<'a> {
                                 // fuse its shared FFN into `SparkRouter` (matching GLM 5.3) so it
                                 // overlaps rank 0's router + Spark RTT in one graph executable.
                                 r.shared_ffn(&p, gpus, wave_slot, rows)?;
+                            }
+                            if rank == 0 {
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
                             }
                             Ok(())
                         })
@@ -5399,6 +5431,11 @@ impl<'a> Hy4Engine<'a> {
         let deferred = batch.post_attn_deferred;
         let reduce_attn = batch.reduce_attn_pending;
         let use_a = batch.use_a;
+        let routed_scale = self.cfg.routed_scaling_factor as f32;
+        let skip_routed = self.skip_routed_experts;
+        let usage = self.expert_usage.as_ref();
+        let count_usage = self.count_expert_usage;
+        let usage_phase = batch.usage_phase;
         let attn_recv = if reduce_attn {
             let ex = self.peer_exchange()?;
             [ex.recv(0, PEER_SLOT_ATTN)?, ex.recv(1, PEER_SLOT_ATTN)?]
@@ -5450,9 +5487,43 @@ impl<'a> Hy4Engine<'a> {
             return self.finish_ffn_combine_and_post(layer, batch, true);
         }
 
+        if batch.graphed {
+            for (rank, r) in self.ranks.iter().enumerate() {
+                let recv_ptr = attn_recv[rank];
+                r.graphs.run(
+                    GraphKey::new(layer, rows, GraphSection::FfnFrontend),
+                    &r.stream,
+                    || {
+                        r.device.run(|| {
+                            if reduce_attn {
+                                r.reduce_f32_to_bf16_local(
+                                    rank, rows, H, Some(&o_stem), r.shared.delta_f32.buffer, recv_ptr, r.shared.delta.buffer,
+                                )?;
+                            }
+                            if deferred {
+                                r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
+                            }
+                            r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale)?;
+                            r.local_exl3(layer, gpus, rows, skip_routed)?;
+                            if rank == 0 {
+                                r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                            }
+                            Ok(())
+                        })
+                    },
+                )?;
+            }
+            if deferred {
+                batch.post_attn_deferred = false;
+                batch.use_a = !batch.use_a;
+            }
+            batch.reduce_attn_pending = false;
+            return self.finish_ffn_combine_and_post(layer, batch, true);
+        }
+
         self.run_moe_frontend(layer, batch, true)?;
         for r in &self.ranks {
-            r.device.run(|| r.local_exl3(layer, gpus, rows, self.skip_routed_experts))?;
+            r.device.run(|| r.local_exl3(layer, gpus, rows, skip_routed))?;
         }
         self.finish_ffn_combine_and_post(layer, batch, true)
     }
@@ -5819,7 +5890,9 @@ impl<'a> Hy4Engine<'a> {
                         .and_then(Option::as_mut)
                         .context("Hy4 FFN without active unit")?;
                     self.engine.run_layer_local_ffn(layer, batch)?;
-                    self.engine.record_expert_usage(layer, batch)?;
+                    if !batch.graphed {
+                        self.engine.record_expert_usage(layer, batch)?;
+                    }
                     Ok(())
                 }
                 fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Option<WaveTicket>> {
@@ -5894,7 +5967,9 @@ impl<'a> Hy4Engine<'a> {
                     // ffn_gate/up/act, native projection scratch and wave.shared_out/shared_f32 only.
                     // Queue it now so Spark work overlaps it, before land/reduce and TP2 FFN exchange.
                     self.engine.run_spark_shared_ffn(layer, batch)?;
-                    self.engine.record_expert_usage(layer, batch)?;
+                    if !batch.graphed {
+                        self.engine.record_expert_usage(layer, batch)?;
+                    }
                     if self.kind == ExpertV2SourceKind::Decode && self.single_unit {
                         self.engine.prefetch_l2(layer)?;
                     }
