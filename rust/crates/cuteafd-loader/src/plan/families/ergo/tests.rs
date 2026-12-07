@@ -1024,6 +1024,8 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
         let options = deployment(rtx, ranks);
         let spec = DeploymentSpec::from_report(&report, &options).unwrap();
         assert!(spec.wip_launchable && !spec.executable);
+        // Workers load Ergo programs from PROGRAMS.json, never package directories.
+        assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
         let counted =
             plan::plan_spark_count_with(&raw_input, &opts, ranks, None, |o| mxfp4_input.plan(o)).unwrap();
         assert!(counted.wip_launchable() && counted.spark_ranks == ranks, "{:?}", counted.hints);
@@ -1057,6 +1059,7 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
         let options = deployment(2, 6);
         let spec = DeploymentSpec::from_report(&report, &options).unwrap();
         assert!(spec.wip_launchable && !spec.executable);
+        assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
     }
 
     // Spark ranges: only native worlds launch, and each column has a launchable minimum.
