@@ -25,8 +25,8 @@ pub use program_record::{check_installed_programs, InstalledProgramErrors, MlaPr
 pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
 pub use bms::{
     committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages, prefill_unit_end, seal_page,
-    write_frontier as bms_write_frontier, BmsError, BmsMarkSegment, BmsSealList, BmsStaging, PrefillSeals,
-    KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_ENTRY_BYTES, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER,
+    write_frontier as bms_write_frontier, BmsError, BmsLaunchRows, BmsMarkSegment, BmsSealList, BmsStaging, PrefillSeals,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_ENTRY_BYTES, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER,
 };
 pub use bms_header::{bms_block_mean, BmsHeaderPlane, GqaBmsHeader, SealKvI4};
 pub use int_format::{

@@ -109,6 +109,34 @@ pub fn prefill_seal_rows(page: usize, unit: &Range<usize>, end: usize) -> Option
     (!prefill_stages(first, unit, end) && first >= unit.start).then(|| first - unit.start)
 }
 
+/// The one admission owner of every launch's BF16 BMS rows.
+pub const KV_BMS_LAUNCH_ROWS_OWNER: &str = "kv bms launch rows";
+
+/// One device's launch rows (RFC C4): the BF16 BMS channels of every row of one launch, which
+/// a BMS writer leaves for the prefill seals that read a page from the launch itself
+/// ([`prefill_seal_rows`]). Rows are laid out like staging rows, `channels x 2` B apart;
+/// every BMS layer of a launch reuses it (a layer's seals run before the next layer writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsLaunchRows {
+    /// The widest launch's rows.
+    pub rows: usize,
+    /// BF16 channels per row on this device (per rank when heads split).
+    pub channels: usize,
+}
+
+impl BmsLaunchRows {
+    pub fn bytes(self) -> Result<u64, BmsError> {
+        self.rows.checked_mul(self.channels).and_then(|n| n.checked_mul(STAGED_BYTES))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(BmsError::Overflow { slots: self.rows, layers: 1, channels: self.channels })
+    }
+
+    /// The admission owner of these rows.
+    pub fn owner(self) -> Result<ReserveComponent, BmsError> {
+        Ok(ReserveComponent { name: KV_BMS_LAUNCH_ROWS_OWNER.into(), bytes: self.bytes()? })
+    }
+}
+
 /// The one admission owner of every device seal list.
 pub const KV_BMS_SEAL_LIST_OWNER: &str = "kv bms seal list";
 
