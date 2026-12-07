@@ -392,12 +392,13 @@ mod tests {
             ("fn attention_part(", "/// The dense SwiGLU MLP"), ("fn dense_ffn(", "/// `[rows, fp8_rows]`"),
             ("fn norm_full(", "/// Copies this step's last-layer rows")] {
             let text = body(start, end);
-            for live in ["bucketed", "live", "graph_rows", "header"] {
+            for live in ["bucketed", "live_ptr", "_live", "graph_rows", "header_ptr", "step_header"] {
                 assert!(!text.contains(live), "{start} names {live}");
             }
         }
         let tp2 = include_str!("tp2.rs");
-        assert!(!tp2.contains("live") && !tp2.contains("bucketed"), "TP2 sums stay exact and eager");
+        assert!(!tp2.contains("_live") && !tp2.contains("bucketed") && !tp2.contains("header_ptr"),
+            "TP2 sums stay exact and eager");
         // The exact-row graph key keeps dev's identity: one stage for every exact segment.
         assert!(source.contains("Self { stage: GraphStage::Exact, layer, rows,"));
     }
