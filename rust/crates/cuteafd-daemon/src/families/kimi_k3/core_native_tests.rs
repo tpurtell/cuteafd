@@ -70,7 +70,7 @@ fn k6_checkpoint_load_forward_matches_dequant() -> Result<()> {
         let mut cases=0;
         for (stem,module) in &modules {
             ensure!(module.bits==6 && module.input_features==128 && module.output_features==256,"fixture geometry");
-            let book=match module.codebook {Exl3Codebook::Mcg=>"mcg",Exl3Codebook::Mul1=>"mul1"};
+            let book=module.codebook.marker();
             let x=&oracle[&format!("{stem}.input_bf16")];
             let weight=&oracle[&format!("{stem}.dequant")];
             let forward=&oracle[&format!("{stem}.forward_f32")];

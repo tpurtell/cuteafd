@@ -558,6 +558,10 @@ impl GlmModel {
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
         let exl3 = if self.id == "glm5" { 4..=5 } else { 3..=4 };
+        // Fail closed: never run FITQ expert tiles through the MCG/MUL1 routed-expert programs.
+        require(!matches!(operand.exl3_routed(), Some((_, crate::formats::exl3_storage::Exl3Codebook::Fitq))), || format!(
+            "{} {stem}: EXL3 FITQ routed experts are not supported (the w4a16 routed-expert kernels \
+             have no FITQ decode; FITQ runs only on the dense trellis_linear core)", self.id))?;
         require(operand.is_fp8_block(128, &[ScaleEncoding::F32, ScaleEncoding::Bf16])
             || operand.exl3_routed().is_some_and(|(bits, _)| exl3.contains(&bits))
             || self.id == "glm5" && matches!(operand.encoding, crate::plan::format::Encoding::Exlr8 { bits: 2..=4 })
@@ -630,8 +634,8 @@ impl FamilyModel for GlmModel {
                 // Both MCG and MUL1 dense cores are supported; admission (`CoreCharges::from_package`)
                 // and runtime (`Projection::load_geometry_bits`) select exports strictly by codebook.
                 let (bits, codebook) = operand.exl3_routed().unwrap();
-                require(matches!(codebook, crate::formats::exl3_storage::Exl3Codebook::Mcg
-                    | crate::formats::exl3_storage::Exl3Codebook::Mul1), || format!(
+                // FITQ dense cores run on GLM Flash only (the fitq_t4/t6/plain8 trellis_linear programs).
+                require(codebook != crate::formats::exl3_storage::Exl3Codebook::Fitq || self.id == "glm5_flash", || format!(
                     "{} {stem}: unsupported dense core codebook {}", self.id, codebook.marker()))?;
                 let widths = if self.id == "glm5_flash" { crate::families::glm5_flash::core::NATIVE_CORE_WIDTHS }
                     else { crate::families::glm5::core::NATIVE_CORE_WIDTHS };

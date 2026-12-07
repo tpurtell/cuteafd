@@ -175,7 +175,7 @@ def validate(manifest, root=None, view=None):
         _require(isinstance(core, list) and bool(core) and all(_text(t) for t in core)
                  and core == sorted(set(core)), "core_tensors must be sorted, nonempty and unique")
         if name == "original":
-            _require(not any(t.rsplit(".", 1)[-1] in ("trellis", "suh", "svh", "mcg", "mul1", "su", "sv") for t in core),
+            _require(not any(t.rsplit(".", 1)[-1] in ("trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv") for t in core),
                      "original core contains a quantized tensor")
         hashes = variant["metadata_sha256"]
         _fields(hashes, (index, config, quantize))

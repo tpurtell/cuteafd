@@ -465,10 +465,7 @@ pub fn projection_key(layout: &CoreWeightLayout) -> ProjectionKey {
             TrellisSide::Output => 1,
             TrellisSide::Input => 2,
         },
-        match layout.codebook {
-            crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-            crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-        },
+        layout.codebook.marker(),
         layout.bits,
     )
 }

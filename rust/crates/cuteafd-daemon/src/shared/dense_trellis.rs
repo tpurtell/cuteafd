@@ -3,7 +3,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader::{LoadedTensor, placement::Demand, formats::{
-    dense_trellis::{LoadedDenseTrellis, TrellisSide}, exl3_storage::exl3_module,
+    dense_trellis::{LoadedDenseTrellis, TrellisSide}, exl3_storage::{exl3_module, Exl3Codebook},
     trellis_core::ProjectionScratchLayout}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
     dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy,
@@ -33,8 +33,7 @@ impl CoreWeightLayout {
     pub(crate) fn check(&self, loaded: &LoadedDenseTrellis) -> Result<()> {
         let shard = &loaded.shard;
         ensure!(loaded.codebook == self.codebook && shard.side == self.side && shard.shape == self.shape
-            && shard.payload.len() == self.shape[0].checked_mul(self.shape[1]).and_then(|n|n.checked_mul(self.bits))
-                .context("native trellis payload extent overflow")? / 8
+            && shard.payload.len() == self.shared_layout().payload_bytes()?
             && shard.suh.len() == self.shape[1] * 2 && shard.svh.len() == self.shape[0] * 2,
             "native K6 packed shard differs from admitted operands");
         Ok(())
@@ -42,7 +41,7 @@ impl CoreWeightLayout {
 
     pub(crate) fn read(&self, mut read: impl FnMut(&str) -> Result<LoadedTensor>) -> Result<LoadedDenseTrellis> {
         let mut tensors = BTreeMap::new();
-        for suffix in ["trellis", "suh", "svh", self.codebook.marker()] {
+        for suffix in self.members() {
             let tensor = read(&format!("{}.{}", self.stem, suffix))?;
             tensors.insert(suffix, tensor);
         }
@@ -58,6 +57,13 @@ impl CoreWeightLayout {
         })?;
         self.check(&loaded)?;
         Ok(loaded)
+    }
+
+    /// The checkpoint members of this projection, by suffix.
+    fn members(&self) -> Vec<&'static str> {
+        let mut members = vec!["trellis", "suh", "svh", self.codebook.marker()];
+        if self.codebook == Exl3Codebook::Fitq { members.push("fitq_srow"); }
+        members
     }
 
     pub(crate) fn shared_layout(&self) -> cuteafd_loader::formats::trellis_core::CoreWeightLayout {
@@ -104,14 +110,14 @@ impl CoreWeightLayout {
             Ok(&checkpoint.tensors[at].meta)
         };
         let stem = &self.stem;
-        let suffixes = ["trellis", "suh", "svh", self.codebook.marker()];
+        let suffixes = self.members();
         let metadata = suffixes.iter().map(|&s| Ok((s, metadata(&format!("{stem}.{s}"))?.clone())))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let module = exl3_module(stem, &suffixes, |s| metadata.get(s))?;
         ensure!(module.codebook == self.codebook && module.bits == self.bits, "{stem}: trellis codebook/bits differ from admission");
         // The marker is four bytes: checked on the host while planning.
         let marker = crate::shared::checkpoint_read::read_tensor(checkpoint, &format!("{stem}.{}", self.codebook.marker()))?;
-        ensure!(marker.bytes.as_slice() == self.codebook.multiplier().to_le_bytes(),
+        ensure!(marker.bytes.as_slice() == self.codebook.marker_value(self.bits).to_le_bytes(),
             "{stem}: unsupported {} marker payload", self.codebook.marker());
         let (n, k) = (module.output_features, module.input_features);
         let [local_n, local_k] = self.shape;
@@ -123,7 +129,8 @@ impl CoreWeightLayout {
             TrellisSide::Input => local_n == n && local_k * self.ranks == k }
             && local_n % 128 == 0 && local_k % 128 == 0, "{stem}: K6 shard geometry");
         let tile_bytes = 32 * module.bits;
-        let payload = allocate(&format!("{stem}.trellis"), local_n * local_k * module.bits / 8)?;
+        let tile_payload = local_n * local_k * module.bits / 8;
+        let payload = allocate(&format!("{stem}.trellis"), self.shared_layout().payload_bytes()?)?;
         let k16 = local_k / 16;
         let default = [n0..n0 + local_n];
         let bands = output_rows.unwrap_or(&default);
@@ -157,6 +164,23 @@ impl CoreWeightLayout {
             dense.operand(Operand { device: device.id, buffer: allocation.buffer, lands, bytes })?;
             Ok(allocation)
         };
+        if self.codebook == Exl3Codebook::Fitq {
+            // The FITQ row scales follow the tiles in the payload owner, in the shard's output order.
+            let name = format!("{stem}.fitq_srow");
+            let row_scale = crate::shared::checkpoint_read::read_tensor(checkpoint, &name)?;
+            cuteafd_loader::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
+            let mut lands = Vec::new();
+            let mut bytes = 0;
+            for span in bands {
+                let rect = Rect::tensor(checkpoint, &name, None, Some(span.start*2..span.end*2))?;
+                let size = rect.bytes();
+                lands.push((rect, bytes));
+                bytes += size;
+            }
+            ensure!(tile_payload + bytes == payload.buffer.bytes, "{stem}: FITQ row scale extent");
+            let tail = Buffer { ptr: payload.buffer.ptr.wrapping_byte_add(tile_payload), bytes, ..payload.buffer };
+            dense.operand(Operand { device: device.id, buffer: tail, lands, bytes })?;
+        }
         let suh = vector("suh", &[k0..k0 + local_k])?;
         let svh = vector("svh", bands)?;
         ensure!(payload.buffer.bytes + suh.buffer.bytes + svh.buffer.bytes == self.bytes,
@@ -640,8 +664,7 @@ impl<'a> Projection<'a> {
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
             cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
-        let book=match weights.codebook {cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mcg=>"mcg",
-            cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1=>"mul1"};
+        let book=weights.codebook.native_name(weights.bits);
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side && book==policy.codebook
             && weights.bits==policy.bits,
             "trellis projection and resident weight geometry/width/codebook differ");
@@ -806,10 +829,7 @@ pub(crate) fn head_launch<T>(capacity: usize, bound: *mut c_void, rows: usize, s
 
 
 pub(crate) fn codebook(weights: &CoreWeights<'_>) -> &'static str {
-    match weights.codebook {
-        cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-        cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-    }
+    weights.codebook.native_name(weights.bits)
 }
 
 #[cfg(test)]
@@ -825,12 +845,14 @@ mod upload_tests {
         fixture.configure_memory(&library,1,1<<30)?;
         fixture.immediate_copies(&library)?;
         let device = Device { library: &library,id:1 };
-        for bits in [4,6,8] {
+        // A FITQ payload plane also carries its 256 F16 row scales after the tiles.
+        for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (bits, Exl3Codebook::Fitq)]) {
+            let payload_bytes = 256*128*bits/8 + codebook.row_scale_bytes(256);
             let layout = CoreWeightLayout { stem: format!("model.k{bits}"), side: TrellisSide::Output,
-                rank:0,ranks:1,shape:[256,128],bytes:256*128*bits/8+2*(256+128),bits,codebook:Exl3Codebook::Mcg };
+                rank:0,ranks:1,shape:[256,128],bytes:payload_bytes+2*(256+128),bits,codebook };
             let requests = layout.shared_layout().arena_tensors(&layout.stem)?;
             let loaded = || LoadedDenseTrellis { codebook: layout.codebook, shard: NativeTrellisShard {
-                shape:layout.shape,side:layout.side,payload:(0..256*128*bits/8).map(|i| (i as u8).wrapping_mul(37)).collect(),
+                shape:layout.shape,side:layout.side,payload:(0..payload_bytes).map(|i| (i as u8).wrapping_mul(37)).collect(),
                 suh:(0..256).map(|i| (i as u8).wrapping_add(7)).collect(),
                 svh:(0..512).map(|i| (i as u8).wrapping_mul(17)).collect() } };
             let baseline = layout.upload(device,loaded())?;

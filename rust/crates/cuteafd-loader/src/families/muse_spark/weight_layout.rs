@@ -186,8 +186,7 @@ pub enum ProjectionOutput { Bf16, F32 }
 
 pub fn projection_key(layout: &CoreWeightLayout) -> ProjectionKey {
     (layout.shape[1], layout.shape[0], match layout.side { TrellisSide::Output => 1, TrellisSide::Input => 2 },
-        match layout.codebook { crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-            crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1" }, layout.bits)
+        layout.codebook.marker(), layout.bits)
 }
 
 /// One concrete native owner, including the caller's reduction output contract.

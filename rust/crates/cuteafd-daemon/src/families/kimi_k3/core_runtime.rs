@@ -415,8 +415,7 @@ fn projection_key(shape:[usize;2],side:cuteafd_loader::formats::dense_trellis::T
     book:cuteafd_loader::formats::exl3_storage::Exl3Codebook,bits:usize)->(usize,usize,usize,String,usize) {
     (shape[1],shape[0],match side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
         cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2},
-        match book {cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mcg=>"mcg",
-            cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1=>"mul1"}.into(),bits)
+        book.marker().into(),bits)
 }
 
 #[cfg(test)]

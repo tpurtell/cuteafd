@@ -35,18 +35,45 @@ pub const EXL3_MUL1_MULTIPLIER: u64 = 0x83dc_d12d;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Exl3Codebook { Mcg, Mul1 }
+pub enum Exl3Codebook { Mcg, Mul1, Fitq }
 impl Exl3Codebook {
-    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1" } }
+    /// Every codebook marker suffix; a module carries at most one.
+    pub const MARKERS: [&'static str; 3] = ["mcg", "mul1", "fitq"];
+    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1", Self::Fitq => "fitq" } }
     pub fn from_marker(marker: &str) -> Option<Self> {
         match marker {
             "mcg" => Some(Self::Mcg),
             "mul1" => Some(Self::Mul1),
+            "fitq" => Some(Self::Fitq),
             _ => None,
         }
     }
-    pub fn multiplier(self) -> u32 { match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32 } }
-    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1" } }
+    /// The marker multiplier. FITQ has none (its marker holds the bit width,
+    /// see [`Self::marker_value`]); zero never equals a FITQ marker payload.
+    pub fn multiplier(self) -> u32 {
+        match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::Fitq => 0 }
+    }
+    /// The four marker bytes a `bits`-wide module of this codebook stores.
+    pub fn marker_value(self, bits: usize) -> u32 {
+        match self { Self::Fitq => bits as u32, _ => self.multiplier() }
+    }
+    /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
+    /// code follows from the width; an undefined width yields the bare marker,
+    /// which no exported program carries.
+    pub fn native_name(self, bits: usize) -> &'static str {
+        match (self, bits) {
+            (Self::Fitq, 4) => "fitq_t4",
+            (Self::Fitq, 6) => "fitq_t6",
+            (Self::Fitq, 8) => "fitq_plain8",
+            _ => self.marker(),
+        }
+    }
+    /// Bytes of the per-output FITQ row scale (`fitq_srow`, F16) that follow
+    /// the native tile payload of `outputs` output features; zero otherwise.
+    pub fn row_scale_bytes(self, outputs: usize) -> usize {
+        match self { Self::Fitq => 2 * outputs, _ => 0 }
+    }
+    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::Fitq => "-fitq" } }
     pub fn package_name(self, family: &str, tiers: &[usize]) -> String {
         let tag: String = tiers.iter().map(|b| b.to_string()).collect();
         format!("exl3-{family}-k{tag}{}", self.package_suffix())
@@ -55,6 +82,7 @@ impl Exl3Codebook {
         let actual = match manifest.get("codebook") {
             None => Self::Mcg,
             Some(Value::String(s)) if s == "mul1" => Self::Mul1,
+            Some(Value::String(s)) if s == "fitq" => Self::Fitq,
             Some(other) => anyhow::bail!("invalid EXL3 AOT manifest codebook {other}"),
         };
         anyhow::ensure!(
@@ -73,6 +101,12 @@ impl Exl3Codebook {
         exl3_roots: &[std::path::PathBuf],
     ) -> String {
         let stem = self.package_name(family, tiers);
+        if self == Self::Fitq {
+            return format!(
+                "EXL3 FITQ routed experts are not supported ({stem}/{layout} missing: the w4a16 \
+                 routed-expert kernels have no FITQ decode; refusing fallback to MCG or MUL1)"
+            );
+        }
         if self == Self::Mul1 {
             let mcg_stem = Self::Mcg.package_name(family, tiers);
             let mcg_installed = exl3_roots.iter().any(|root| root.join(&mcg_stem).exists());
@@ -93,7 +127,7 @@ impl Exl3Codebook {
 }
 
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
-pub const EXL3_SUFFIXES: [&str; 7] = ["trellis", "suh", "svh", "mcg", "mul1", "su", "sv"];
+pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv"];
 
 /// Strictly classify the uniform routed-expert EXL3 codebook across `checkpoint`.
 ///
@@ -138,6 +172,8 @@ pub fn classify_routed_exl3_codebook(
         }
         match suffix {
             "3inst" => anyhow::bail!("{name}: unsupported {family} routed EXL3 3INST codebook marker"),
+            "fitq" | "fitq_srow" => anyhow::bail!(
+                "{name}: unsupported {family} routed EXL3 FITQ codebook (the w4a16 routed-expert kernels have no FITQ decode)"),
             "su" | "sv" => anyhow::bail!("{name}: unsupported {family} packed EXL3 sign bitfield"),
             "trellis" | "mcg" | "mul1" | "suh" | "svh" => {
                 let entry = stems.entry(stem.to_owned()).or_default();
@@ -221,6 +257,7 @@ pub struct Exl3StoredTensor {
 }
 
 /// One EXL3 module as stored: marker-selected codebook, unpacked rotations.
+/// A FITQ module also stores `fitq_srow`, its per-output rotated-basis scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Module {
     pub codebook: Exl3Codebook,
@@ -276,13 +313,14 @@ pub fn exl3_module<'a>(
         tensor: name(suffix),
         variant: variant.to_owned(),
     };
-    let codebook = match (member("mcg").is_some(), member("mul1").is_some()) {
-        (true, false) => Exl3Codebook::Mcg,
-        (false, true) => Exl3Codebook::Mul1,
-        (true, true) => return Err(malformed("mul1", "multiple EXL3 codebook markers".into())),
-        (false, false) => Exl3Codebook::Mcg, // Missing marker gets a named 3INST error below.
+    let mut markers = Exl3Codebook::MARKERS.into_iter().filter(|m| member(m).is_some());
+    let codebook = match (markers.next(), markers.next()) {
+        (Some(marker), None) => Exl3Codebook::from_marker(marker).expect("listed marker"),
+        (Some(_), Some(second)) => return Err(malformed(second, "multiple EXL3 codebook markers".into())),
+        (None, _) => Exl3Codebook::Mcg, // Missing marker gets a named 3INST error below.
     };
     let marker = codebook.marker();
+    let fitq = codebook == Exl3Codebook::Fitq;
     if let Some(suffix) = ["su", "sv"].into_iter().find(|s| member(s).is_some()) {
         return Err(unsupported(suffix, "packed EXL3 sign bitfield (su/sv, written by exllamav3 before suh/svh)"));
     }
@@ -306,16 +344,23 @@ pub fn exl3_module<'a>(
         return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{bits} (expected {expected})",
             trellis.byte_length)));
     }
+    if fitq && !matches!(bits, 4 | 6 | 8) {
+        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (FITQ defines t4, t6 and plain8)")));
+    }
     let mut tensors = BTreeMap::new();
     tensors.insert("trellis".to_owned(), Exl3StoredTensor { dtype: DType::I16, shape: trellis.shape.clone() });
-    for (suffix, dtype, shape, bytes) in [
+    let mut expected = vec![
         ("suh", DType::F16, vec![k], 2 * k as u64),
         ("svh", DType::F16, vec![n], 2 * n as u64),
         (marker, DType::I32, vec![], 4),
-    ] {
+    ];
+    if fitq { expected.push(("fitq_srow", DType::F16, vec![n], 2 * n as u64)); }
+    for (suffix, dtype, shape, bytes) in expected {
         let Some(tensor) = member(suffix) else {
             return Err(if suffix == marker {
-                unsupported("trellis", "EXL3 3INST codebook (no .mcg or .mul1 marker)")
+                unsupported("trellis", "EXL3 3INST codebook (no .mcg, .mul1 or .fitq marker)")
+            } else if suffix == "fitq_srow" {
+                malformed(suffix, "missing FITQ row scale (a .fitq trellis needs fitq_srow)".into())
             } else {
                 malformed(suffix, "missing EXL3 companion (a trellis needs suh, svh and a codebook marker)".into())
             });
@@ -330,7 +375,7 @@ pub fn exl3_module<'a>(
         }
         tensors.insert(suffix.to_owned(), Exl3StoredTensor { dtype, shape: tensor.shape.clone() });
     }
-    if let Some(extra) = suffixes.iter().find(|s| !["trellis", "suh", "svh", marker].contains(s)) {
+    if let Some(extra) = suffixes.iter().find(|s| !(["trellis", "suh", "svh", marker].contains(s) || (fitq && **s == "fitq_srow"))) {
         return Err(if *extra == "bias" {
             unsupported("bias", "EXL3 projection bias")
         } else {
@@ -665,7 +710,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
     for (key, value) in object {
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
-            "codebook" => matches!(value.as_str(), Some("mcg" | "mul1")),
+            "codebook" => matches!(value.as_str(), Some("mcg" | "mul1" | "fitq")),
             // Whether the quantizer folded output scales into svh; the
             // kernels apply svh per channel either way.
             "out_scales" => matches!(value.as_str(), Some("auto" | "never")),
@@ -681,7 +726,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
         };
         if !ok {
             let reason = match key.as_str() {
-                "codebook" => "this build runs the MCG or MUL1 codebook",
+                "codebook" => "this build runs the MCG, MUL1 or FITQ codebook",
                 "tensor_storage" => "an inline storage map belongs in quantize_config.json",
                 _ => "unsupported EXL3 storage contract",
             };
@@ -814,6 +859,64 @@ mod tests {
         }
     }
 
+    /// One MC-FITQ projection: the EXL3 members, a `.fitq` marker and `fitq_srow`.
+    fn fitq_projection(stem: &str, n: usize, k: usize, bits: usize) -> Vec<SafetensorsTensorMetadata> {
+        let mut headers = projection(stem, n, k, bits, &[]);
+        headers[3].name = format!("{stem}.fitq");
+        headers.push(header(&format!("{stem}.fitq_srow"), DType::F16, &[n]));
+        headers
+    }
+
+    #[test]
+    fn fitq_modules_carry_their_row_scale_and_fail_closed() {
+        for (bits, code) in [(4, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")] {
+            let map = derive_storage_map(&fitq_projection("core.q_proj", 256, 512, bits)).unwrap();
+            let module = &map["core.q_proj"];
+            assert_eq!((module.codebook, module.bits), (Exl3Codebook::Fitq, bits));
+            assert_eq!(module.tensors.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["fitq", "fitq_srow", "suh", "svh", "trellis"]);
+            assert_eq!(module.tensors["fitq_srow"], Exl3StoredTensor { dtype: DType::F16, shape: vec![256] });
+            assert_eq!(module.codebook.native_name(bits), code);
+            assert_eq!(module.codebook.marker_value(bits), bits as u32);
+            assert_eq!(module.codebook.row_scale_bytes(256), 512);
+        }
+        // MCG and MUL1 keep their names, marker payloads and extents.
+        for (codebook, name) in [(Exl3Codebook::Mcg, "mcg"), (Exl3Codebook::Mul1, "mul1")] {
+            for bits in 1..=8 {
+                assert_eq!(codebook.native_name(bits), name);
+                assert_eq!(codebook.marker_value(bits), codebook.multiplier());
+            }
+            assert_eq!(codebook.row_scale_bytes(4096), 0);
+        }
+        assert_eq!(Exl3Codebook::Fitq.native_name(5), "fitq");
+        assert_eq!(Exl3Codebook::Fitq.package_name("glm", &[3, 4]), "exl3-glm-k34-fitq");
+        assert!(Exl3Codebook::Fitq.missing_package_detail("glm", &[3, 4], "rtx-tp2", &[]).contains("no FITQ decode"));
+        assert!(Exl3Codebook::Fitq.check_aot_manifest(&serde_json::json!({"codebook": "mul1"})).is_err());
+        assert!(Exl3Codebook::Mul1.check_aot_manifest(&serde_json::json!({"codebook": "fitq"})).is_err());
+
+        let missing_scale: Vec<_> = fitq_projection("p", 256, 512, 6).into_iter().take(4).collect();
+        let mut both = fitq_projection("p", 256, 512, 6);
+        both.push(header("p.mul1", DType::I32, &[]));
+        let undefined_width = fitq_projection("p", 256, 512, 5);
+        let mut wrong_scale = fitq_projection("p", 256, 512, 6);
+        wrong_scale[4] = header("p.fitq_srow", DType::F16, &[512]);
+        let mut stray_scale = projection("p", 256, 512, 6, &[]);
+        stray_scale.push(header("p.fitq_srow", DType::F16, &[256]));
+        for (headers, tensor, text) in [
+            (missing_scale, "p.fitq_srow", "missing FITQ row scale"),
+            (both, "p.fitq", "multiple EXL3 codebook markers"),
+            (undefined_width, "p.fitq", "FITQ codebook at K5"),
+            (wrong_scale, "p.fitq_srow", "expected f16 [256]"),
+            (stray_scale, "p.fitq_srow", "unexpected member"),
+        ] {
+            let error = derive_storage_map(&headers).unwrap_err();
+            let (Exl3StorageError::Malformed { tensor: named, .. } | Exl3StorageError::Unsupported { tensor: named, .. }) =
+                &error else { panic!("{error}") };
+            assert_eq!(named, tensor, "{error}");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+
     fn gptqmodel_entry(stem: &str, bits: usize, k: usize, n: usize, mcg: Value) -> Value {
         serde_json::json!({"quant_format": "exl3", "bits_per_weight": bits, "mcg_multiplier": 3417055213u64,
             "stored_tensors": {
@@ -934,7 +1037,7 @@ mod tests {
         assert_eq!(Exl3Codebook::Mcg.package_name("glm", &[4, 5]), "exl3-glm-k45");
         assert_eq!(Exl3Codebook::Mul1.package_name("glm", &[4, 5]), "exl3-glm-k45-mul1");
         for (key, value, text) in [
-            ("codebook", serde_json::json!("3inst"), "MCG or MUL1 codebook"),
+            ("codebook", serde_json::json!("3inst"), "MCG, MUL1 or FITQ codebook"),
             ("out_scales", serde_json::json!("always"), "storage contract"),
             ("bits", serde_json::json!(12), "1..=8"),
             ("quant_method", serde_json::json!("gptq"), "not an EXL3"),

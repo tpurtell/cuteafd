@@ -1022,10 +1022,7 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
             if world == 2 && p.split != CoreSplit::Whole {
                 if side == 1 { n /= 2; } else { k /= 2; }
             }
-            let book = match p.codebook {
-                crate::formats::exl3_storage::Exl3Codebook::Mcg => "mcg",
-                crate::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
-            };
+            let book = p.codebook.marker();
             policies.insert((k, n, side, book), serde_json::json!({"input_features":k,
                 "output_features":n,"sharded_side":side,"codebook":book}));
         }

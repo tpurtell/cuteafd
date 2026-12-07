@@ -54,8 +54,7 @@ impl<'a> ProgramsForRank<'a> {
         for (name,core) in &weights.layout.core {
             let side=match core.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
                 cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
-            let book=match core.codebook {cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mcg=>"mcg",
-                cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1=>"mul1"};
+            let book=core.codebook.marker();
             let projection=Projection::load_geometry_bits(programs,core.shape[1],core.shape[0],side,
                 core.bits,book,rows,TrellisDType::Bf16)?;
             let need=ProjectionLayout::new(&projection.program,rows)?;
