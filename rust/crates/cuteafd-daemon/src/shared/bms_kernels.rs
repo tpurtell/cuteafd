@@ -4,19 +4,20 @@
 //!
 //! Every family names its BMS programs with its own prefix and the layout's suffix
 //! (`_kv_i4m`, `_kv_i8_i4m`, `_kv_i4mr`, `_kv_i8_i4mr`), like its K1 programs. Names, operands
-//! and geometry follow the shared GQA sealers of sparkinfer `8f3cfc55`
-//! (`b12x/integration/cuteafd/gqa_bms_seal.py`, the Qwen4 `attn_post` BMS writer) and the seal
-//! contract locked for every GQA family (option a):
+//! and geometry follow the shared GQA sealers and the Qwen4 `attn_post` BMS writer of
+//! sparkinfer `8326bdd8` (`b12x/integration/cuteafd/gqa_bms_seal.py`, RFC #402 Appendix C):
 //! - its record writers and attention readers take the K1 programs' operands; a writer then
-//!   [`WRITER_POINTERS`] (`staging`, `staging_slots`, and the packed launch rows it leaves for
-//!   prefill seals) and, after its K1 scalars, `staging_slot_stride` (`i64`,
-//!   [`staging_slot_stride`]);
+//!   [`WRITER_POINTERS`] (`staging`, `staging_slots`, `launch_rows`) and, after its K1
+//!   scalars, [`writer_scalars`] (`staging_slot_stride`, `launch_rows_stride`: `C` in prefill,
+//!   0 in decode, where it writes no launch rows);
 //! - `{prefix}_bms_seal{suffix}` ([`SEAL_POINTERS`], `compile_gqa_bms_seal_aot`): one plane of
-//!   one layer from open-page staging, for decode and verify commits and the partial leading
-//!   or trailing page of a prefill call (`staging_slots[row] >= 0`);
-//! - `{prefix}_bms_seal_from_kv{suffix}` ([`SEAL_FROM_KV_POINTERS`]): the complete interior
-//!   pages of a prefill unit (`staging_slots[row] == -1`), from the packed launch rows
-//!   ([`cuteafd_core::BmsLaunchRows`], `[rows, C]` BF16, one scratch reused by every layer).
+//!   one layer from persistent open-page staging, for decode and verify commits, the page a
+//!   mid-page prefill resumes and the call's open tail page;
+//! - `{prefix}_bms_seal_from{suffix}` ([`SEAL_FROM_POINTERS`],
+//!   `compile_gqa_bms_seal_from_launch_rows_aot`): the complete interior pages of a prefill unit,
+//!   from the packed launch rows ([`cuteafd_core::BmsLaunchRows`], `[rows, C]` BF16). One
+//!   launch-rows scratch serves every layer, so a layer's seals are enqueued before the next
+//!   layer's writer (the families seal around each layer's attention on its stream).
 //!
 //! [`BmsSeal::start`] picks the source per page ([`FROM_STAGING`] or a launch row), so the
 //! choice stays in `cuteafd_core::prefill_seal_rows`.
@@ -39,21 +40,36 @@ pub(crate) const SEAL_STEM: &str = "bms_seal";
 /// The staging seal's operands (`compile_gqa_bms_seal_aot`'s): this layer's open-page staging
 /// at the plane's first channel of slot 0 (`[slots, 64, C]`, BF16), the plane's page pool, and
 /// the `i32` request slots and pool pages of the pages to seal. Scalars: `staging_slot_stride`
-/// (BF16 elements between request slots, `i64`) and `count` (`i32`).
+/// (BF16 elements between request slots, `i64`), `num_pages` (the pool's pages, `i64`) and
+/// `count` (`i32`).
 pub(crate) const SEAL_POINTERS: &[&str] = &["staging", "kv_cache", "source_slots", "page_ids"];
 
-/// Stem of the launch-row seal program (`{prefix}_bms_seal_from_kv{suffix}`).
-pub(crate) const SEAL_FROM_KV_STEM: &str = "bms_seal_from_kv";
+/// Stem of the launch-row seal program (`{prefix}_bms_seal_from{suffix}`).
+pub(crate) const SEAL_FROM_STEM: &str = "bms_seal_from";
 
 /// The launch-row seal's operands: the packed launch rows at the plane's first channel
 /// (`[rows, C]` BF16), the plane's page pool, each page's first launch row and its pool page
-/// (`i32`). Scalar: `count` (`i32`).
-pub(crate) const SEAL_FROM_KV_POINTERS: &[&str] = &["bms_rows", "kv_cache", "token_starts", "page_ids"];
+/// (`i32`). Scalars: `num_pages` (`i64`) and `count` (`i32`).
+pub(crate) const SEAL_FROM_POINTERS: &[&str] = &["launch_rows", "kv_cache", "token_starts", "page_ids"];
 
 /// Operands a BMS record writer takes after its K1 program's: this layer's open-page staging,
 /// each row's staging slot (`-1`: not staged; [`cuteafd_core::prefill_stages`]) and the packed
 /// launch rows it leaves for launch-row seals.
-pub(crate) const WRITER_POINTERS: &[&str] = &["staging", "staging_slots", "bms_rows"];
+pub(crate) const WRITER_POINTERS: &[&str] = &["staging", "staging_slots", "launch_rows"];
+
+/// The scalars a BMS record writer takes after its K1 program's: `staging_slot_stride`
+/// ([`staging_slot_stride`]) and `launch_rows_stride`, `channels` BF16 elements between
+/// launch rows in prefill and 0 in decode and verify (no launch rows written).
+pub(crate) fn writer_scalars(staging: cuteafd_core::BmsStaging, prefill: bool) -> Result<[Scalar; 2]> {
+    Ok([Scalar::I64(staging_slot_stride(staging)?), Scalar::I64(launch_rows_stride(staging, prefill)?)])
+}
+
+/// The writer's `launch_rows_stride`: one staged row's channels in prefill, 0 otherwise.
+pub(crate) fn launch_rows_stride(staging: cuteafd_core::BmsStaging, prefill: bool) -> Result<i64> {
+    let stride = if prefill { i64::try_from(staging.channels)? } else { 0 };
+    ensure!(stride % 8 == 0, "BMS launch rows stride {stride} is not a multiple of 8 BF16");
+    Ok(stride)
+}
 
 /// The `staging_slot_stride` scalar a BMS record writer takes after its K1 program's, and the
 /// staging seal takes: BF16 elements between request slots of one layer's staging (a multiple
@@ -88,11 +104,11 @@ pub(crate) fn require_exported(family: &'static str, key: &'static str, choice: 
 pub(crate) fn seal_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{SEAL_STEM}{suffix}") }
 
 /// The launch-row seal program of a family prefix and BMS program suffix.
-pub(crate) fn seal_from_kv_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{SEAL_FROM_KV_STEM}{suffix}") }
+pub(crate) fn seal_from_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{SEAL_FROM_STEM}{suffix}") }
 
 /// Both seal programs of a family prefix and BMS program suffix.
 pub(crate) fn seal_names(prefix: &str, suffix: &str) -> [String; 2] {
-    [seal_name(prefix, suffix), seal_from_kv_name(prefix, suffix)]
+    [seal_name(prefix, suffix), seal_from_name(prefix, suffix)]
 }
 
 /// A BMS writer's operands: its K1 program's, then [`WRITER_POINTERS`].
@@ -128,18 +144,18 @@ impl SealGeometry {
 /// One plane geometry's two bound seal programs.
 pub(crate) struct SealPrograms<'a> {
     pub staging: BoundProgram<'a>,
-    pub from_kv: BoundProgram<'a>,
+    pub from_rows: BoundProgram<'a>,
 }
 
 /// Bind both seal programs of `prefix` and `suffix` after checking their geometry.
 pub(crate) fn bind_seals<'a>(programs: &Programs<'a>, prefix: &str, suffix: &str, geometry: SealGeometry)
     -> Result<SealPrograms<'a>> {
-    let [staging, from_kv] = seal_names(prefix, suffix);
-    for name in [&staging, &from_kv] {
+    let [staging, from_rows] = seal_names(prefix, suffix);
+    for name in [&staging, &from_rows] {
         ensure!(geometry.matches(&programs.spec(name)?.geometry), "{name}: BMS seal geometry differs from {geometry:?}");
     }
     Ok(SealPrograms { staging: programs.bound(&staging, SEAL_POINTERS)?,
-        from_kv: programs.bound(&from_kv, SEAL_FROM_KV_POINTERS)? })
+        from_rows: programs.bound(&from_rows, SEAL_FROM_POINTERS)? })
 }
 
 /// One launch's seal lists as the programs read them, `entries` long each: the staging seals'
@@ -174,6 +190,8 @@ pub(crate) struct SealPlane {
     /// This layer's staging at the plane's first channel of slot 0.
     pub staging: *mut c_void,
     pub cache: *mut c_void,
+    /// The pool's pages (the seals skip a page id outside it).
+    pub pages: i64,
     /// The packed launch rows at the plane's first channel.
     pub rows: *mut c_void,
 }
@@ -251,11 +269,12 @@ impl BmsPageSealer for ProgramSealer<'_> {
                     unsafe {
                         if staged > 0 {
                             programs.staging.launch(&[plane.staging, plane.cache, rank.array(0), rank.array(1)],
-                                &[Scalar::I64(rank.staging_slot_stride), Scalar::I32(i32::try_from(staged)?)], rank.stream)?;
+                                &[Scalar::I64(rank.staging_slot_stride), Scalar::I64(plane.pages), Scalar::I32(i32::try_from(staged)?)],
+                                rank.stream)?;
                         }
                         if launched > 0 {
-                            programs.from_kv.launch(&[plane.rows, plane.cache, rank.array(2), rank.array(3)],
-                                &[Scalar::I32(i32::try_from(launched)?)], rank.stream)?;
+                            programs.from_rows.launch(&[plane.rows, plane.cache, rank.array(2), rank.array(3)],
+                                &[Scalar::I64(plane.pages), Scalar::I32(i32::try_from(launched)?)], rank.stream)?;
                         }
                     }
                 }
@@ -452,10 +471,13 @@ mod tests {
 
     #[test]
     fn writers_append_staging_operands_and_seal_lists_split_by_source() {
-        assert_eq!(writer_pointers(&["k", "v", "slots"]), ["k", "v", "slots", "staging", "staging_slots", "bms_rows"]);
-        assert_eq!(seal_names("minimax", "_kv_i8_i4m"), ["minimax_bms_seal_kv_i8_i4m", "minimax_bms_seal_from_kv_kv_i8_i4m"]);
+        assert_eq!(writer_pointers(&["k", "v", "slots"]), ["k", "v", "slots", "staging", "staging_slots", "launch_rows"]);
+        assert_eq!(seal_names("minimax", "_kv_i8_i4m"), ["minimax_bms_seal_kv_i8_i4m", "minimax_bms_seal_from_kv_i8_i4m"]);
         let staging = cuteafd_core::BmsStaging::new(4, 3, 2048, 64).unwrap();
         assert_eq!(staging_slot_stride(staging).unwrap(), 3 * 64 * 2048);
+        assert_eq!(writer_scalars(staging, true).unwrap(), [Scalar::I64(3 * 64 * 2048), Scalar::I64(2048)]);
+        assert_eq!(writer_scalars(staging, false).unwrap(), [Scalar::I64(3 * 64 * 2048), Scalar::I64(0)],
+            "decode writes no launch rows");
         let seals = [BmsSeal { slot: 3, unit: 7, row: 0, start: FROM_STAGING }, BmsSeal { slot: 0, unit: 1, row: 0, start: 128 },
             BmsSeal { slot: 5, unit: 9, row: 0, start: FROM_STAGING }];
         let (list, staged, launched) = encode(&seals, 4).unwrap();

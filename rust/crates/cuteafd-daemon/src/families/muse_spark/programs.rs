@@ -287,9 +287,9 @@ mod tests {
             for (bms, k1, suffix) in [(I4m, I4, "_kv_i4m"), (I8I4m, I8I4, "_kv_i8_i4m")] {
                 assert_eq!(bms_programs(ranks, bms).unwrap(), [format!("{head}_qk_norm_nope_full{suffix}"),
                     format!("{head}_attention_full_prefill{suffix}"), format!("{head}_attention_full_decode{suffix}"),
-                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from_kv{suffix}")]);
+                    format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from{suffix}")]);
                 assert_eq!(bms_seal_names(ranks, bms).unwrap(),
-                    Some([format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from_kv{suffix}")]));
+                    Some([format!("{head}_bms_seal{suffix}"), format!("{head}_bms_seal_from{suffix}")]));
                 let (bms_set, k1_set) = (required_with_formats(ranks, bms, I8).unwrap(), required_with_formats(ranks, k1, I8).unwrap());
                 assert_eq!(bms_set.len(), k1_set.len());
                 for ((name, pointers), (k1_name, k1_pointers)) in bms_set.iter().zip(&k1_set) {

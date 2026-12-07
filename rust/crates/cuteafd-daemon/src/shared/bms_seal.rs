@@ -146,6 +146,38 @@ impl PrefillSealer {
     }
 }
 
+/// A sealer that logs each launch as `seal {layer}` (prefill) or `seal commit` into a log the
+/// test's writer and attention stand-ins share, for the per-layer ordering tests.
+#[cfg(test)]
+pub(crate) struct LoggingSealer(pub std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+#[cfg(test)]
+impl BmsPageSealer for LoggingSealer {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        let rows = if seals.iter().any(|seal| seal.start != FROM_STAGING) { " launch-rows" } else { "" };
+        self.0.borrow_mut().push(match site {
+            SealSite::Commit => "seal commit".into(),
+            SealSite::PrefillBefore { layer } | SealSite::PrefillAfter { layer } => format!("seal {layer}{rows}"),
+        });
+        Ok(())
+    }
+}
+
+/// One launch-rows scratch serves every layer: each layer's seals that read it come after that
+/// layer's `write {layer}` and before the next layer's `write`.
+#[cfg(test)]
+pub(crate) fn assert_layer_seal_order(log: &[String], layers: usize) {
+    let at = |event: String| log.iter().position(|entry| *entry == event).unwrap_or_else(|| panic!("{event} in {log:?}"));
+    for layer in 0..layers {
+        let write = at(format!("write {layer}"));
+        let next = (layer + 1 < layers).then(|| at(format!("write {}", layer + 1))).unwrap_or(log.len());
+        let seals = log.iter().enumerate().filter(|(_, entry)| entry.starts_with(&format!("seal {layer} launch-rows")))
+            .map(|(index, _)| index).collect::<Vec<_>>();
+        assert!(!seals.is_empty(), "layer {layer} seals from its launch rows: {log:?}");
+        assert!(seals.iter().all(|&seal| write < seal && seal < next), "layer {layer}: {log:?}");
+    }
+}
+
 /// A sealer that records every launch, for tests of the trigger and of the shared scheduler.
 #[cfg(test)]
 #[derive(Default)]

@@ -70,8 +70,8 @@ pub(crate) struct BmsLayer {
     pub staging: Buffer,
     /// The launch's packed BF16 BMS rows, which the prefill seals read a whole page from.
     pub rows: Buffer,
-    /// BF16 elements between request slots of the staging (the writer's scalar).
-    pub staging_slot_stride: i64,
+    /// The staging's geometry (the writer's strides, [`crate::shared::bms_kernels::writer_scalars`]).
+    pub layout: cuteafd_core::BmsStaging,
 }
 
 /// The attention route a step's rows read through: a prefill unit's `prefill` program, every
@@ -337,7 +337,7 @@ impl RankDevice<'_, '_> {
             writer.extend([bms.staging, step.staging_slots.context("Muse BMS step without staging slots")?, bms.rows]);
         }
         let mut scalars = vec![rows_i32(rows)?];
-        scalars.extend(bms.map(|bms| Scalar::I64(bms.staging_slot_stride)));
+        if let Some(bms) = bms { scalars.extend(crate::shared::bms_kernels::writer_scalars(bms.layout, step.prefill)?); }
         // SAFETY: as `project`; record writes precede the attention on this stream.
         unsafe { self.programs.launch(qk, &writer, &scalars, self.stream)?; }
         let seals = match (bms, &step.seals) {
@@ -816,6 +816,32 @@ impl RankDevice<'_, '_> {
 mod tests {
     use super::*;
     use cuteafd_loader::families::muse_spark::lane::LanePlanes;
+
+    /// One launch-rows scratch serves every full layer: each layer's writer launch precedes its
+    /// seals (`attention_prefix`), and [`sealed_attention`] enqueues the launch-row seals before
+    /// its attention returns, so they precede the next layer's writer. A 130-row call from 0:
+    /// pages 0 and 1 seal from launch rows, the open tail stays staged.
+    #[test]
+    fn bms_layer_seals_precede_the_next_layers_writer() -> Result<()> {
+        use crate::shared::bms_seal::{assert_layer_seal_order, LoggingSealer};
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sealer = LoggingSealer(log.clone());
+        let mut seals = PrefillSealer::default();
+        seals.member(0, &[7, 8, 9], 64, 0..130, 130, 0)?;
+        for layer in 0..3 {
+            log.borrow_mut().push(format!("write {layer}"));
+            sealed_attention(Some((&seals, &sealer as &dyn BmsPageSealer, layer)), || {
+                log.borrow_mut().push(format!("attend {layer}"));
+                Ok(())
+            })?;
+        }
+        assert_layer_seal_order(&log.borrow(), 3);
+        let source = include_str!("device.rs");
+        let prefix = source.split_once("    fn attention_prefix(").unwrap().1.split_once("\n    }\n").unwrap().0;
+        let writer = prefix.find("self.programs.launch(qk, &writer, &scalars, self.stream)").unwrap();
+        assert!(writer < prefix.find("sealed_attention(seals, ").unwrap(), "the writer precedes its layer's seals");
+        Ok(())
+    }
 
     /// Every plane a launch passes is at least its program operand's extent at
     /// the step's rows (rank heads under TP2): `[rows, ...]` operands by row bytes.

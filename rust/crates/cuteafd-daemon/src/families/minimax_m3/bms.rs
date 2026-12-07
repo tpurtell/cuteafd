@@ -3,7 +3,7 @@
 //!
 //! Every MiniMax layer is a BMS layer of the rank storing it. The writer (`minimax_kv_pack`,
 //! `minimax_kv_pack_h2`) stages a request's open page; the seal programs
-//! (`minimax[_h2]_bms_seal{suffix}` from staging, `minimax[_h2]_bms_seal_from_kv{suffix}` from a
+//! (`minimax[_h2]_bms_seal{suffix}` from staging, `minimax[_h2]_bms_seal_from{suffix}` from a
 //! launch's rows) write a completed page's records and headers. Prefill
 //! seals around each layer's attention per segment ([`LayerSeal`]); decode and verify seal
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
@@ -150,8 +150,9 @@ impl<'a> Sealers<'a> {
                 sealed_planes(plan.layout).into_iter().enumerate().map(|(plane, pool)| {
                     let offset = staging.offset(0, local * plan.planes() + plane)
                         .context("MiniMax BMS staging plane outside its owner")?;
+                    let cache = bank.plane(&format!("layer.{layer}.{pool}"))?;
                     Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(offset),
-                        cache: bank.plane(&format!("layer.{layer}.{pool}"))?.ptr,
+                        cache: cache.ptr, pages: i64::try_from(cache.bytes / value.stride())?,
                         rows: bms.launch_rows().ptr.wrapping_byte_add(plane * plane_rows) })
                 }).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
@@ -181,6 +182,30 @@ mod tests {
     use crate::shared::bms_seal::{RecordingSealer, FROM_STAGING};
     use cuteafd_core::GqaBmsKvLayout::*;
 
+    /// One launch-rows scratch serves every layer: each layer's `kv` writer precedes its seals
+    /// in `enqueue_impl`, and [`LayerSeal::around`] enqueues the launch-row seals before its
+    /// attention returns, so they precede the next layer's writer.
+    #[test]
+    fn layer_seals_precede_the_next_layers_writer() -> Result<()> {
+        use crate::shared::bms_seal::{assert_layer_seal_order, LoggingSealer};
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sealer = LoggingSealer(log.clone());
+        let mut seals = PrefillSealer::default();
+        seals.member(1, &[3, 4, 5], 64, 0..130, 130, 0)?;
+        for layer in 0..3 {
+            log.borrow_mut().push(format!("write {layer}"));
+            LayerSeal::around(Some(LayerSeal { sealer: &sealer, seals: &seals, layer }), || {
+                log.borrow_mut().push(format!("attend {layer}"));
+                Ok(())
+            })?;
+        }
+        assert_layer_seal_order(&log.borrow(), 3);
+        let source = include_str!("attention.rs");
+        let writer = source.find("kernels.kv.kv(forward::KvBatch {").unwrap();
+        assert!(writer < source.find("super::bms::LayerSeal::around(seal, ||").unwrap(), "the writer precedes its layer's seals");
+        Ok(())
+    }
+
     #[test]
     fn every_bms_value_refuses_until_its_programs_are_exported() {
         for layout in GqaBmsKvLayout::ALL {
@@ -200,10 +225,10 @@ mod tests {
             }
         }
         assert_eq!(program_names(I4m, false, 64), ["minimax_kv_pack_kv_i4m", "minimax_attention_decode_kv_i4m",
-            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_kv_i4m"]);
+            "minimax_attention_extend_kv_i4m", "minimax_bms_seal_kv_i4m", "minimax_bms_seal_from_kv_i4m"]);
         assert_eq!(program_names(I8I4mr, true, 64), ["minimax_kv_pack_h2_kv_i8_i4mr",
             "minimax_attention_decode_h32_kv_i8_i4mr", "minimax_attention_extend_h32_kv_i8_i4mr",
-            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_kv_i8_i4mr"]);
+            "minimax_h2_bms_seal_kv_i8_i4mr", "minimax_h2_bms_seal_from_kv_i8_i4mr"]);
         for heads in [false, true] {
             assert_eq!(program_names(I4m, heads, 64)[3..], bms_seal_exports(heads, I4m));
             let [staging, rows] = crate::shared::bms_kernels::seal_names(bms_seal_prefix(heads), I4m.program_suffix());
@@ -228,10 +253,10 @@ mod tests {
 
     #[test]
     fn family_operand_lists_match_the_shared_bms_kernel_contract() {
-        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_FROM_KV_POINTERS, WRITER_POINTERS};
+        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_FROM_POINTERS, WRITER_POINTERS};
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_WRITER_POINTERS, WRITER_POINTERS);
         assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_POINTERS, SEAL_POINTERS);
-        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_FROM_KV_POINTERS, SEAL_FROM_KV_POINTERS);
+        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_FROM_POINTERS, SEAL_FROM_POINTERS);
         for kind in [Kind::KvPack, Kind::KvPackHeads] {
             let base = kind.pointer_names(KvLayout::Fp8);
             assert_eq!(base, ["k", "v", "slots", "key_cache", "value_cache"], "K1 writers keep their operands");
