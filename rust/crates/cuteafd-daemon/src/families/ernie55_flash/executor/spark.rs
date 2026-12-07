@@ -387,17 +387,15 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         let attn = rank.rank_view(0, false)?;
                         let ffn = rank.rank_view(0, true)?;
                         unsafe {
-                            rank.run_target_section(
+                            rank.run_section_then(
                                 Key::new(layer, bucket_rows, Section::MlaPostLocal, false),
-                                actual_rows, |section_rows| {
-                                    attn.mla_post(layer, owned_layer, section_rows, attn.b("delta")?)?;
-                                    attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
-                                    finish_local_front(&ffn, layer, dense, section_rows)
+                                actual_rows, |rows| {
+                                    attn.mla_post(layer, owned_layer, rows, attn.b("delta")?)?;
+                                    attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                    finish_local_front(&ffn, layer, dense, rows)
                                 },
+                                |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                             )?;
-                            if !dense {
-                                finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
-                            }
                         }
                     } else {
                         let attn = rank.rank_view(0, false)?;
@@ -447,19 +445,17 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
                             unsafe {
-                                rank.run_target_section(
+                                rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaLocal, prev.is_some()),
-                                    actual_rows, |section_rows| {
-                                        ffn.finish_deferred_ffn_before_attn(prev, layer, section_rows, &attn)?;
-                                        attn.hca_pre_commit(layer, hca_index, compress, section_rows, step.table_stride)?;
-                                        finish_hca_post_attn(&attn, layer, section_rows)?;
-                                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
-                                        finish_local_front(&ffn, layer, dense, section_rows)
+                                    actual_rows, |rows| {
+                                        ffn.finish_deferred_ffn_before_attn(prev, layer, rows, &attn)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, rows, step.table_stride)?;
+                                        finish_hca_post_attn(&attn, layer, rows)?;
+                                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                        finish_local_front(&ffn, layer, dense, rows)
                                     },
+                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
-                                if !dense {
-                                    finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
-                                }
                             }
                         } else {
                             let attn = rank.rank_view(0, false)?;
@@ -517,17 +513,15 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
                             unsafe {
-                                rank.run_target_section(
+                                rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaPostLocal, false),
-                                    actual_rows, |section_rows| {
-                                        finish_hca_post_attn(&attn, layer, section_rows)?;
-                                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
-                                        finish_local_front(&ffn, layer, dense, section_rows)
+                                    actual_rows, |rows| {
+                                        finish_hca_post_attn(&attn, layer, rows)?;
+                                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                        finish_local_front(&ffn, layer, dense, rows)
                                     },
+                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
-                                if !dense {
-                                    finish_local_routed(local.as_mut().context("ERNIE missing local experts")?, &ffn, layer, actual_rows, &rank.stream)?;
-                                }
                             }
                         } else {
                             let attn = rank.rank_view(0, false)?;
@@ -767,13 +761,20 @@ unsafe fn finish_hca_post_attn(attn: &OrdinaryRank<'_, '_, '_>, layer: usize, ro
     }
 }
 
+/// The resident tail of a local section: dispatch and landing of routed
+/// layers (dev captured it with the section; live runs it at actual rows).
 unsafe fn finish_local_routed(
-    local: &mut Exl3Tp2<'_>,
+    local: Option<&mut Exl3Tp2<'_>>,
     ffn: &OrdinaryRank<'_, '_, '_>,
     layer: usize,
+    dense: bool,
     rows: usize,
     stream: &Stream<'_>,
 ) -> Result<()> {
+    if dense {
+        return Ok(());
+    }
+    let local = local.context("ERNIE local routed owner missing")?;
     unsafe {
         super::super::experts::enqueue_resident(local, layer, rows, ffn.route_views()?, stream)?;
         ffn.land_local(layer, rows)
@@ -789,7 +790,7 @@ unsafe fn finish_local_front(
     if dense {
         unsafe { ffn.dense_ffn_after_pre(layer, rows) }
     } else {
-        unsafe { ffn.route_after_pre_bucket(layer, rows).map(|_| ()) }
+        unsafe { ffn.route_after_pre(layer, rows).map(|_| ()) }
     }
 }
 

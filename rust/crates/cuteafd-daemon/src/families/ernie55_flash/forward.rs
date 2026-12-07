@@ -749,24 +749,6 @@ impl OrdinaryRank<'_, '_, '_> {
         Ok(views)
     }
 
-    /// The bucket-shaped graph retains the router's per-row arithmetic and
-    /// operand surfaces. Its dynamic slot plane, not a captured live-row
-    /// scalar or repeated phase position, suppresses padded expert work.
-    /// # Safety
-    /// Same as `route_after_pre`; the bucket's HCA metadata is uploaded.
-    pub(super) unsafe fn route_after_pre_bucket(&self, layer: usize, bucket_rows: usize) -> Result<RouteViews> {
-        let route = unsafe { self.route_after_pre(layer, bucket_rows)? };
-        // A one-row bucket cannot have inactive rows. For all wider buckets
-        // this decision is static for the graph and reused unchanged.
-        if bucket_rows > 1 && !self.graphs.live_active() {
-            let stream = self.section.stream();
-            let slots = self.section.buffer("swa_write_slots")?;
-            unsafe { stream.device.run(|| self.forward.target_block().rowwise.mask_inactive_routes(
-                slots, route.ids, route.weights, bucket_rows, stream.raw))?; }
-        }
-        Ok(route)
-    }
-
     /// Pure rank-local dense FFN compute consuming an already-populated
     /// `normalized` buffer (`gate + up + situ + down`), leaving post-mix
     /// deferred into the next sublayer's `mhc_post_pre` or terminal `Tail`.
@@ -1246,7 +1228,6 @@ pub(super) unsafe fn ordinary_pair_shared_ffn(layer: usize, rows: usize,
 /// until both consumers have finished (the shared stage chain orders reuse).
 pub(crate) struct F32Meet<'a> {
     adds: [cuteafd_ffi::F32Add<'a>; 2],
-    devices: [Device<'a>; 2],
 }
 impl<'a> F32Meet<'a> {
     pub fn new(devices: [Device<'a>; 2]) -> Result<Self> {
@@ -1255,7 +1236,6 @@ impl<'a> F32Meet<'a> {
                 devices[0].run(|| devices[0].library.f32_add())?,
                 devices[1].run(|| devices[1].library.f32_add())?,
             ],
-            devices,
         })
     }
     /// # Safety
@@ -1273,37 +1253,6 @@ impl<'a> F32Meet<'a> {
             self.publish(exchange, slot, count, local)?;
             for rank in 0..2 {
                 self.land(exchange, rank, slot, count, local[rank], out[rank])?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Eager meet between rank-local bucket graphs. Transfer and sum only
-    /// live rows, but initialize the ignored output tail on each consumer's
-    /// stream before its bucket-shaped graph reads this plane.
-    ///
-    /// # Safety
-    /// As `sum`; both output views retain the entire bucket.
-    pub unsafe fn sum_live(
-        &self, exchange: &PeerExchange<'_>, slot: usize, actual_rows: usize,
-        bucket_rows: usize, width: usize, local: [Buffer; 2], out: [Buffer; 2],
-    ) -> Result<()> {
-        let (live_count, bucket_count) = live_meet_counts(actual_rows, bucket_rows, width)?;
-        let live_bytes = live_count.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ERNIE live meet byte extent"))?;
-        for rank in 0..2 {
-            Self::bytes(exchange, rank, bucket_count, &[local[rank], out[rank]])?;
-            ensure!(self.devices[rank].id == exchange.device(rank), "ERNIE live meet device owner");
-        }
-        unsafe { self.sum(exchange, slot, live_count, local, out)?; }
-        if live_count != bucket_count {
-            let tail_bytes = (bucket_count - live_count) * 4;
-            for rank in 0..2 {
-                // SAFETY: rank-ordered add precedes the tail clear on the same
-                // exchange/consumer stream; the disjoint tail is retained.
-                exchange.on(rank, || unsafe {
-                    self.devices[rank].library.cuda_zero_bytes_async(
-                        view(out[rank], live_bytes)?, tail_bytes, exchange.stream(rank))
-                })?;
             }
         }
         Ok(())
@@ -1362,13 +1311,6 @@ impl<'a> F32Meet<'a> {
             self.adds[rank].launch(a, b, out, count, exchange.stream(rank))
         })
     }
-}
-
-fn live_meet_counts(actual_rows: usize, bucket_rows: usize, width: usize) -> Result<(usize, usize)> {
-    ensure!((1..=bucket_rows).contains(&actual_rows) && width > 0, "ERNIE live meet row extent");
-    let bucket = bucket_rows.checked_mul(width).filter(|n| n.checked_mul(4).is_some())
-        .ok_or_else(|| anyhow::anyhow!("ERNIE live meet extent overflow"))?;
-    Ok((actual_rows * width, bucket))
 }
 
 /// TP2 vocabulary exchange uses the shared event-ordered head handoff; only
@@ -1493,63 +1435,6 @@ impl<'a> OrdinaryUnit<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn bucketed_live_meet_validates_wire_prefix_and_tail_geometry() {
-        use super::live_meet_counts;
-        for (actual, bucket) in [(1, 1), (2, 4), (7, 8), (9, 16), (17, 32), (33, 64)] {
-            for width in [2048, 4096, 16 * 512] {
-                let (live, total) = live_meet_counts(actual, bucket, width).unwrap();
-                assert_eq!(live * 4, actual * width * 4);
-                assert_eq!((total - live) * 4, (bucket - actual) * width * 4);
-            }
-        }
-        for (actual, bucket, width) in [(0, 4, 4096), (5, 4, 4096), (1, 1, 0), (1, usize::MAX, 4096)] {
-            assert!(live_meet_counts(actual, bucket, width).is_err());
-        }
-    }
-
-    #[test]
-    fn bucketed_route_meet_and_head_keep_live_extents_outside_graph_keys() {
-        let forward = include_str!("forward.rs").split("#[cfg(test)]").next().unwrap();
-        let mask = forward.split("unsafe fn route_after_pre_bucket(").nth(1).unwrap()
-            .split("unsafe fn dense_ffn_after_pre(").next().unwrap();
-        assert!(mask.contains("route_after_pre(layer, bucket_rows)") && mask.contains("if bucket_rows > 1"));
-        assert!(mask.contains("buffer(\"swa_write_slots\")") && mask.contains("mask_inactive_routes("));
-        let meet = forward.split("unsafe fn sum_live(").nth(1).unwrap().split("fn bytes(").next().unwrap();
-        assert!(meet.find("self.sum(exchange, slot, live_count").unwrap()
-            < meet.find("cuda_zero_bytes_async(").unwrap());
-        for executor in [include_str!("executor.rs"), include_str!("executor/spark.rs")] {
-            let executor = executor.split("#[cfg(test)]").next().unwrap();
-            assert!(executor.contains("finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows, actual_rows)")
-                || executor.contains("finish_tail_tp1(tail_ffn, final_residual, bucket_rows, actual_rows)"));
-        }
-        let resident = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(!resident.contains("route_after_pre(layer, bucket_rows)"));
-        assert_eq!(resident.matches("route_after_pre_bucket(layer, section_rows)").count(), 4);
-        let spark = include_str!("executor/spark.rs").split("#[cfg(test)]").next().unwrap();
-        // Remote and resident dispatch consume only actual rows. The
-        // captured frontend masks inactive route slots before eager dispatch.
-        assert_eq!(spark.matches("route_after_pre(layer, section_rows)").count(), 3);
-        let local = spark.split("unsafe fn finish_local_routed(").nth(1).unwrap()
-            .split("unsafe fn finish_local_front(").next().unwrap();
-        assert!(local.contains("enqueue_resident(local, layer, rows, ffn.route_views()?"));
-        assert!(spark.contains("finish_local_routed(local.as_mut().context("));
-        assert!(!resident.contains("enqueue_resident(experts, layer, bucket_rows"));
-        assert!(resident.contains("enqueue_resident(experts, layer, actual_rows, ffn.route_views()?"));
-        let remote = spark.split("unsafe fn send_and_land_spark(").nth(1).unwrap();
-        assert!(remote.contains("RouteStaging::new(actual_rows,") && remote.contains("exchange.send(\n            actual_rows,"));
-        let tail = include_str!("executor.rs").split("unsafe fn finish_tail_tp1(").nth(1).unwrap()
-            .split("pub fn cache(").next().unwrap();
-        assert!(tail.contains("Section::Tail") && tail.contains("prepare_head_rows(residual, section_rows)"));
-        assert!(tail.find("})?;").unwrap() < tail.find("head_project(&self.head, actual_rows").unwrap());
-        assert!(tail.contains("head_finish(actual_rows"));
-        let executor = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
-        assert_eq!(executor.matches("self.meet.sum_live(").count(), 6);
-        for call in executor.split("self.meet.sum_live(").skip(1) {
-            assert!(call.split(")?;").next().unwrap().contains("actual_rows, self.ranks[0].eager_rows(actual_rows, bucket_rows),"));
-        }
-    }
-
     #[test]
     fn ernie55_fuses_consecutive_local_mhc_post_pre_and_preserves_entry_and_tail_fallbacks() {
         let block = include_str!("block.rs").split("#[cfg(test)]").next().unwrap();
