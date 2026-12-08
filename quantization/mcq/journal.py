@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import tempfile
 import threading
@@ -25,6 +26,9 @@ import xxhash
 
 SCHEMA = "mcq-journal-v1"
 SEGMENT_BYTES = 256 << 20
+IO_ALIGNMENT = 4096          # direct I/O offsets, lengths and buffers
+STAGE_BYTES = 64 << 20       # smallest record staging buffer
+STAGE_DEPTH = 3              # staging buffers per record stream: read-ahead or write-behind depth
 STALL_SECONDS = {"experts": 600, "core": 1200}
 STOP_SECONDS = 1800
 _DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64", "bfloat16", "float16", "float32", "float64")
@@ -128,24 +132,110 @@ class OutputFile:
         os.close(self._fd)
 
 
+def _aligned(nbytes):
+    return -(-nbytes // IO_ALIGNMENT) * IO_ALIGNMENT
+
+
+def _open_direct(path, flags):
+    """Open for direct I/O where the filesystem allows it (page cache untouched), else buffered.
+    Returns ``(fd, direct)``."""
+    direct = getattr(os, "O_DIRECT", 0)
+    if direct:
+        try:
+            return os.open(path, flags | direct, 0o600), True
+        except OSError:
+            pass
+    return os.open(path, flags, 0o600), False
+
+
+class _Buffer:
+    """One page-aligned host staging buffer, pinned when CUDA copies use it. ``event`` is the
+    device copy that still reads or writes it; the buffer is reused only after it completes."""
+
+    def __init__(self, pin):
+        self.pin, self.capacity, self.tensor, self.event = pin, 0, None, None
+
+    def reserve(self, nbytes):
+        import torch
+        if self.event is not None:
+            self.event.synchronize()
+            self.event = None
+        if nbytes > self.capacity:
+            self.tensor = None
+            # The pinned allocator rounds blocks up to a power of two and returns them page aligned.
+            capacity = max(1 << (_aligned(nbytes) - 1).bit_length(), STAGE_BYTES)
+            raw = torch.empty(capacity, dtype=torch.uint8, pin_memory=self.pin)
+            if raw.data_ptr() % IO_ALIGNMENT:
+                raw = torch.empty(capacity + IO_ALIGNMENT, dtype=torch.uint8, pin_memory=self.pin)
+            shift = -raw.data_ptr() % IO_ALIGNMENT
+            self.tensor, self.capacity = raw[shift:shift + capacity], capacity
+        return self.tensor
+
+    def view(self, start, stop):
+        return memoryview(self.tensor[start:stop].numpy()).cast("B")
+
+
+class _Pool:
+    """A bounded set of staging buffers: the read-ahead or write-behind depth of one stream."""
+
+    def __init__(self, count, pin):
+        self._free = queue.SimpleQueue()
+        for _ in range(count):
+            self._free.put(_Buffer(pin))
+
+    def get(self):
+        return self._free.get()
+
+    def put(self, buffer):
+        self._free.put(buffer)
+
+
+def _full_read(fd, view, offset):
+    """Read up to ``len(view)`` bytes; fewer only at the end of the file. An unaligned count is the
+    end of the file (a direct read cannot continue from it)."""
+    done = 0
+    while done < len(view):
+        got = os.preadv(fd, [view[done:]], offset + done)
+        if got <= 0:
+            break
+        done += got
+        if done % IO_ALIGNMENT:
+            break
+    return done
+
+
+def _tensor_view(buffer, start, size, dtype, shape):
+    """The tensor at ``buffer[start:start+size]``, without a copy when its alignment allows."""
+    import torch
+    dtype = getattr(torch, dtype)
+    if not size:
+        return torch.empty(shape, dtype=dtype)
+    raw = buffer.tensor[start:start + size]
+    if start % torch.empty((), dtype=dtype).element_size():
+        raw = raw.clone()
+    return raw.view(dtype).reshape(shape)
+
+
 class RecordStore:
     """Ordered tensor records in bounded sequential segment files.
 
     Durable stores (the activation edge) fsync each segment and keep an XXH3 per
     record; scratch stores (a layer's own intermediate activations) do neither.
-    Neither drops its pages from the page cache: a layer reads its input edge and
-    scratch stores several times, and a cached re-read on GB10 is 4-5x faster than
-    one from disk (the cache is reclaimable, and a store's files are deleted when
-    its layer commits).
+
+    Segments use direct I/O where the filesystem allows it, with every tensor at an aligned offset:
+    the store never fills the page cache, so it needs no cache drop, and a read streams at the
+    device's rate. Writes are staged through pinned buffers and written behind by one thread;
+    reads are read ahead by one thread per ``records`` stream. Bytes and order are those appended.
     """
 
     def __init__(self, directory, *, durable, segment_bytes=SEGMENT_BYTES):
         self.directory, self.durable, self.segment_bytes = Path(directory), durable, segment_bytes
         self.directory.mkdir(parents=True, exist_ok=True)
         self.index = []
-        self._fd = self._segment = None
+        self._segment = None
         self._offset = 0
         self._complete = False
+        self._writer = None
 
     @classmethod
     def load(cls, directory, *, verify=False):
@@ -159,48 +249,58 @@ class RecordStore:
 
     _verify = False
 
-    def _roll(self):
-        if self._fd is not None:
-            if self.durable:
-                os.fsync(self._fd)
-            os.close(self._fd)
-        self._segment = 0 if self._segment is None else self._segment + 1
-        self._fd = os.open(self.directory / f"segment-{self._segment:05d}.bin",
-                           os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        self._offset = 0
+    def _path(self, segment):
+        return self.directory / f"segment-{segment:05d}.bin"
 
     def append(self, record):
-        """Write one record (name -> tensor); records keep their order."""
+        """Queue one record (name -> tensor) for writing; records keep their order. The tensors'
+        bytes are captured when this returns (device tensors by a copy ordered on the current stream)."""
+        import torch
         if self._complete:
             raise ValueError("record store is already complete")
-        size = sum(value.numel() * value.element_size() for value in record.values())
-        if self._fd is None or (self._offset and self._offset + size > self.segment_bytes):
-            self._roll()
-        entry, state = dict(segment=self._segment, tensors={}), xxhash.xxh3_128()
+        layout, size = [], 0
         for key, value in record.items():
             dtype = str(value.dtype).removeprefix("torch.")
             if dtype not in _DTYPES:
                 raise ValueError(f"unsupported record dtype: {dtype}")
-            view = tensor_bytes(value)
-            done = 0
-            while done < len(view):
-                done += os.pwrite(self._fd, view[done:], self._offset + done)
-            if self.durable:
-                state.update(view)
-            entry["tensors"][key] = [self._offset, len(view), dtype, list(value.shape)]
-            self._offset += len(view)
-        if self.durable:
-            entry["xxh3_128"] = state.hexdigest()
+            nbytes = value.numel() * value.element_size()
+            layout.append((key, value, size, nbytes, dtype))
+            size += _aligned(nbytes)
+        if self._segment is None or (self._offset and self._offset + size > self.segment_bytes):
+            self._segment = 0 if self._segment is None else self._segment + 1
+            self._offset = 0
+        if self._writer is None:
+            self._writer = _Writer(self, pin=any(value.device.type == "cuda" for value in record.values()))
+        buffer = self._writer.buffer()
+        staging = buffer.reserve(size)
+        entry, spans, device = dict(segment=self._segment, tensors={}), [], None
+        for key, value, start, nbytes, dtype in layout:
+            entry["tensors"][key] = [self._offset + start, nbytes, dtype, list(value.shape)]
+            spans.append((start, start + nbytes))
+            if nbytes:
+                target = staging[start:start + nbytes].view(value.dtype).view(value.shape)
+                target.copy_(value.detach(), non_blocking=value.device.type == "cuda")
+                if value.device.type == "cuda":
+                    device = value.device
+            if _aligned(nbytes) != nbytes:
+                staging[start + nbytes:start + _aligned(nbytes)].zero_()
+        if device is not None:
+            buffer.event = torch.cuda.Event()
+            buffer.event.record(torch.cuda.current_stream(device))
         self.index.append(entry)
+        self._writer.put((entry, self._segment, self._offset, size, buffer, spans))
+        self._offset += size
         return len(self.index) - 1
+
+    def drain(self):
+        """Wait for every queued write; raise the first write error."""
+        if self._writer is not None:
+            writer, self._writer = self._writer, None
+            writer.close()
 
     def complete(self):
         """Finish writing. A durable store is on disk, with its index, when this returns."""
-        if self._fd is not None:
-            if self.durable:
-                os.fsync(self._fd)
-            os.close(self._fd)
-            self._fd = None
+        self.drain()
         if self.durable:
             atomic_json(self.directory / "index.json", self.index)
         self._complete = True
@@ -214,45 +314,193 @@ class RecordStore:
         import torch
         if not self._complete:
             raise ValueError("record store is still being written")
-        fd = segment = None
+        device = torch.device(device)
+        reader = _Reader(self, keys, start, pin=device.type == "cuda")
         try:
-            for ordinal in range(start, len(self.index)):
-                entry = self.index[ordinal]
-                if entry["segment"] != segment:
-                    if fd is not None:
-                        os.close(fd)
-                    segment = entry["segment"]
-                    fd = os.open(self.directory / f"segment-{segment:05d}.bin", os.O_RDONLY)
-                values, state = {}, xxhash.xxh3_128()
-                # The record's XXH3 covers every tensor, so a checked read of selected
-                # keys still reads and hashes the others; it only does not return them.
-                checked = self._verify
+            for ordinal, buffer, base, entry in reader:
+                values = {}
                 for key, (offset, size, dtype, shape) in entry["tensors"].items():
-                    wanted = not keys or key in keys
-                    if not wanted and not checked:
+                    if keys and key not in keys:
                         continue
-                    raw = bytearray(size)
-                    view, done = memoryview(raw), 0
-                    while done < size:
-                        got = os.preadv(fd, [view[done:]], offset + done)
-                        if got <= 0:
-                            raise JournalCorrupt(f"truncated activation record {ordinal} in {self.directory}")
-                        done += got
-                    if checked:
-                        state.update(view)
-                    if not wanted:
-                        continue
-                    tensor = (torch.frombuffer(raw, dtype=getattr(torch, dtype)) if size
-                              else torch.empty(0, dtype=getattr(torch, dtype))).reshape(shape)
-                    values[key] = tensor.to(device)
-                if checked and state.hexdigest() != entry["xxh3_128"]:
-                    raise JournalCorrupt(f"activation record {ordinal} differs from its journal: {self.directory}")
+                    host = _tensor_view(buffer, offset - base, size, dtype, shape)
+                    if device.type == "cuda":
+                        value = torch.empty(host.shape, dtype=host.dtype, device=device)
+                        value.copy_(host, non_blocking=True)
+                    else:
+                        value = host.clone()
+                    values[key] = value
+                if device.type == "cuda":
+                    buffer.event = torch.cuda.Event()
+                    buffer.event.record(torch.cuda.current_stream(device))
+                reader.release(buffer)
                 if keys and len(values) != len(keys):
                     raise KeyError(f"record {ordinal} lacks {set(keys) - values.keys()}")
                 yield ordinal, values
         finally:
+            reader.close()
+
+
+class _Writer:
+    """Write-behind for one record store: waits for each record's staging copy, hashes it when the
+    store is durable, writes it at its planned offset and fsyncs each finished durable segment."""
+
+    def __init__(self, store, *, pin):
+        self.store, self._pool = store, _Pool(STAGE_DEPTH, pin)
+        self._queue = queue.Queue(STAGE_DEPTH)
+        self._error = None
+        self._fd = self._segment = None
+        self._thread = threading.Thread(target=self._run, name="mcq-record-writer", daemon=True)
+        self._thread.start()
+
+    def buffer(self):
+        self._check()
+        return self._pool.get()
+
+    def put(self, job):
+        self._check()
+        self._queue.put(job)
+
+    def _check(self):
+        if self._error is not None:
+            raise self._error
+
+    def _finish_segment(self):
+        if self._fd is not None:
+            if self.store.durable:
+                os.fsync(self._fd)
+            os.close(self._fd)
+            self._fd = None
+
+    def _run(self):
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            entry, segment, offset, size, buffer, spans = job
+            try:
+                if self._error is None:
+                    if buffer.event is not None:
+                        buffer.event.synchronize()
+                        buffer.event = None
+                    if segment != self._segment:
+                        self._finish_segment()
+                        # A segment is created by its first record; a later writer of the same
+                        # store (after a drain) continues it.
+                        flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if offset == 0 else 0)
+                        self._fd, self._direct = _open_direct(self.store._path(segment), flags)
+                        self._segment = segment
+                    if self.store.durable:
+                        state = xxhash.xxh3_128()
+                        for begin, end in spans:
+                            state.update(buffer.view(begin, end))
+                        entry["xxh3_128"] = state.hexdigest()
+                    # Unaligned tails (buffered fallback only) are written exactly; padding is not.
+                    length = size if self._direct else max((end for _, end in spans), default=0)
+                    view, done = buffer.view(0, length), 0
+                    while done < length:
+                        done += os.pwrite(self._fd, view[done:], offset + done)
+            except BaseException as error:   # noqa: BLE001 - surfaced on the next append or complete
+                self._error = error
+            finally:
+                self._pool.put(buffer)
+
+    def close(self):
+        self._queue.put(None)
+        self._thread.join()
+        try:
+            if self._error is None:
+                self._finish_segment()
+        finally:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+        self._check()
+
+
+class _Reader:
+    """Read-ahead for one ``records`` stream: whole records of the wanted tensors, in order, into
+    staging buffers; with ``verify`` every tensor of the record is read and checked."""
+
+    def __init__(self, store, keys, start, *, pin):
+        self.store, self.keys, self.start = store, keys, start
+        self._pool = _Pool(STAGE_DEPTH, pin)
+        self._queue = queue.Queue(STAGE_DEPTH)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="mcq-record-reader", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        fd = segment = None
+        try:
+            index, keys, checked = self.store.index, self.keys, self.store._verify
+            for ordinal in range(self.start, len(index)):
+                entry = index[ordinal]
+                # The record's XXH3 covers every tensor in written (offset) order, so a checked read
+                # of selected keys still reads and hashes the others; it only does not return them.
+                # (A committed index has its tensor names sorted, not in written order.)
+                spans = sorted((offset, offset + size) for key, (offset, size, _, _) in entry["tensors"].items()
+                               if checked or not keys or key in keys)
+                buffer = None
+                while buffer is None:
+                    if self._stop.is_set():
+                        return
+                    try:
+                        buffer = self._pool._free.get(timeout=0.1)
+                    except queue.Empty:
+                        pass
+                if entry["segment"] != segment:
+                    if fd is not None:
+                        os.close(fd)
+                    segment = entry["segment"]
+                    fd, _ = _open_direct(self.store._path(segment), os.O_RDONLY)
+                low = min((begin for begin, _ in spans), default=0)
+                base = low - low % IO_ALIGNMENT
+                end = max((stop for _, stop in spans), default=base)
+                need = _aligned(end - base)
+                buffer.reserve(need)
+                got = _full_read(fd, buffer.view(0, need), base) if need else 0
+                if got < end - base:
+                    raise JournalCorrupt(f"truncated activation record {ordinal} in {self.store.directory}")
+                if checked:
+                    state = xxhash.xxh3_128()
+                    for begin, stop in spans:
+                        state.update(buffer.view(begin - base, stop - base))
+                    if state.hexdigest() != entry["xxh3_128"]:
+                        raise JournalCorrupt(f"activation record {ordinal} differs from its journal: "
+                                             f"{self.store.directory}")
+                if not self._offer((ordinal, buffer, base, entry)):
+                    return
+            self._offer(None)
+        except BaseException as error:   # noqa: BLE001 - raised in the consuming thread
+            self._offer(error)
+        finally:
             if fd is not None:
                 os.close(fd)
+
+    def _offer(self, item):
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def __iter__(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    def release(self, buffer):
+        self._pool.put(buffer)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
 
 
 class Journal:
@@ -270,6 +518,7 @@ class Journal:
         self.sealed, self.chain, self.edge_unit = [], digest(dict(identity=self.key)), None
         self._committed = dict.fromkeys(self.planned, 0)
         self._files, self._open_chain, self._edge = {}, None, None
+        self._writers = []      # record stores of the open unit, drained before their files go
         self._new_directories = set()
         self._events = None
         self._progress = dict(phase="audit", unit=None, groups_done=0, groups=0)
@@ -381,13 +630,16 @@ class Journal:
         directory = self.root / "edge" / self._edge_name(unit)
         shutil.rmtree(directory, ignore_errors=True)
         self._edge = (unit, RecordStore(directory, durable=True))
+        self._writers.append(self._edge[1])
         return self._edge[1]
 
     def scratch(self, unit, name):
         """A layer-local record store, lost with the open layer."""
         directory = self.root / "scratch" / self._edge_name(unit) / name
         shutil.rmtree(directory, ignore_errors=True)
-        return RecordStore(directory, durable=False)
+        store = RecordStore(directory, durable=False)
+        self._writers.append(store)
+        return store
 
     # Commit.
     def seal(self, unit, evidence=None):
@@ -421,6 +673,7 @@ class Journal:
         atomic_json(self.root / "frontier.json", dict(
             key=self.key, units=self.sealed, chain=self.chain, edge=self.edge_unit, files=self._committed))
         # Committed: the older boundary and this layer's scratch are no longer needed.
+        self._drain_writers()
         if edge is not None and previous is not None:
             shutil.rmtree(self.root / "edge" / self._edge_name(previous), ignore_errors=True)
         shutil.rmtree(self.root / "scratch", ignore_errors=True)
@@ -435,7 +688,16 @@ class Journal:
         """Planned file -> committed length."""
         return dict(self._committed)
 
+    def _drain_writers(self):
+        writers, self._writers = self._writers, []
+        for store in writers:
+            try:
+                store.drain()
+            except Exception:   # noqa: BLE001 - its unit is open, so it is replayed whole
+                pass
+
     def close(self):
+        self._drain_writers()
         for file in self._files.values():
             file.close()
         self._files.clear()
