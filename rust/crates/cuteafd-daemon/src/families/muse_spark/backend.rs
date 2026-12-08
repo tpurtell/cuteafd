@@ -214,7 +214,7 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
     }
 
     /// Whether the full layers page BMS records (every rank seals).
-    fn bms(&self) -> bool { self.sealer.is_some() }
+    pub(crate) fn bms(&self) -> bool { self.sealer.is_some() }
 
     pub(crate) fn configure_graphs(&mut self, enabled: bool, onboard_layers: usize) -> Result<()> {
         if enabled {
