@@ -264,7 +264,7 @@ fn capture_real_fresh_kimi_layer()->Result<()> {
     let peers=serde_json::from_str::<Vec<std::net::SocketAddr>>(&std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_PEERS")?)?;
     ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&peers.len()),"capture requires real expert ranks");
     let onboard=std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_ONBOARD").unwrap_or_else(|_|"auto".into())
-        .parse::<OnboardSetting>()?;
+        .parse::<OnboardSetting>().map_err(anyhow::Error::msg)?;
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
         .map_err(|_|anyhow::anyhow!("capture needs isolated process"))?;
     super::super::startup::preflight(&checkpoint,&manifest,&native)?;
