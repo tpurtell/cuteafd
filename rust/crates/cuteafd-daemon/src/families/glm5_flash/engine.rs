@@ -3192,9 +3192,11 @@ impl<'a> GlmfEngine<'a> {
             }
         }
         // BMS pages: the slot's open-page staging (every MLA layer's 64 rows) rides with its KDA
-        // state, last: zeroed and copied with it and carried by every prefix mark (review I2).
-        if let Some(staging) = self.bms.as_ref().filter(|_| rank == 0).and_then(|bms| bms.slot_staging(slot).ok()) {
-            out.push(staging);
+        // state, last: zeroed and copied with it and carried by every prefix mark (review I2). A
+        // state slot always has its staging (both are sized by the same admitted slots), so a
+        // missing view is a broken invariant, never a mark without its open page.
+        if let Some(bms) = self.bms.as_ref().filter(|_| rank == 0) {
+            out.push(bms.slot_staging(slot).expect("every admitted KDA state slot has BMS staging"));
         }
         out
     }
