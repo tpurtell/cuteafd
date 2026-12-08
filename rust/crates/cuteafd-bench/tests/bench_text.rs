@@ -70,6 +70,12 @@ async fn runs_allow_console_text_and_clear_it_on_finish_and_cancel() {
         assert!(wait_until(Duration::from_secs(300), || !hub.text_enabled()), "text stayed on after cancel");
         let report = status(&id);
         assert_eq!(report["status"], "cancelled", "{report:#}");
+        // The server lock lifts after the text is cleared; a new run is Busy until it does.
+        let idle = wait_until(Duration::from_secs(300), || {
+            let server: Value = agent.get(&format!("{base}/v1/bench/status")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
+            server["active"].is_null()
+        });
+        assert!(idle, "the cancelled run stayed active");
         // A run that finishes clears it the same way.
         // Its first request is held too, so the run is provably still in flight
         // when text is checked, then released to finish.
