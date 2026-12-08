@@ -752,7 +752,7 @@ mod tests {
         let check_landed = |row: u64| {
             for (table, delta) in tables.iter().zip([0, 10]) {
                 let id = row + delta;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     let (pins, lookups) = table.cache().acquire(&[id], RowClass::Decode);
                     match lookups[0] {
@@ -952,7 +952,7 @@ mod tests {
 
         let handle = ahead.start(1, 0, Box::new(SeqSource(128)), UnitPlan { ends: vec![64, 128], depth: 1, calls: vec![0, 1] });
         handle.running();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while stats.snapshot().lookahead_rows < 128 {
             assert!(std::time::Instant::now() < deadline, "Spark look-ahead did not land running call");
             std::thread::sleep(std::time::Duration::from_millis(2));

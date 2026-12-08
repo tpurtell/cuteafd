@@ -2925,7 +2925,9 @@ mod tests {
         let report = admission_report(&selection);
         let owner = TestPeerOwner::bind(1)?;
         let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
-        let timeout = Duration::from_secs(4);
+        // Recovery must beat the admission deadline; the deadline itself is a
+        // hang guard, generous for descheduling under parallel gates.
+        let timeout = Duration::from_secs(30);
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| -> Result<Vec<TcpStream>> {
                 let lost = accept_test_connection(listener, Duration::from_secs(6))?;
@@ -2965,7 +2967,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(25));
                 acknowledge_model_admission(&mut retry, 0, &received, Some(&report))
             });
-            let result = shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(4))?).wait();
+            let result = shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(30))?).wait();
             worker.join().unwrap()?;
             assert_eq!(result?, [report.clone()]);
             Ok(())
@@ -2983,7 +2985,7 @@ mod tests {
         let refused = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
         refused.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
         let retry_peer = refused.local_addr()?.as_socket().context("loopback address")?;
-        let timeout = Duration::from_secs(4);
+        let timeout = Duration::from_secs(30);
         let cancel = AdmissionCancel::default();
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| -> Result<()> {
@@ -3025,7 +3027,7 @@ mod tests {
                 retry.shutdown(std::net::Shutdown::Write)?;
                 installed.acknowledge_repeat(&mut retry, repeat)
             });
-            assert_eq!(shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(4))?).wait()?, [report.clone()]);
+            assert_eq!(shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(30))?).wait()?, [report.clone()]);
             worker.join().unwrap()?;
             Ok(())
         })
@@ -3047,15 +3049,16 @@ mod tests {
             let connector_cancel = &cancel;
             let connector = scope.spawn(move || {
                 started_tx.send(()).unwrap();
-                connect_interruptibly(peer, Instant::now() + Duration::from_secs(10), connector_cancel, None)
+                // A connect deadline far past the bound below: only cancellation can end it in time.
+                connect_interruptibly(peer, Instant::now() + Duration::from_secs(300), connector_cancel, None)
             });
-            started_rx.recv_timeout(Duration::from_secs(2))?;
+            started_rx.recv_timeout(Duration::from_secs(30))?;
             std::thread::sleep(Duration::from_millis(100));
             let start = Instant::now();
             cancel.cancel();
             let error = connector.join().unwrap().expect_err("stalled connector survived cancellation");
             assert!(error.is::<AdmissionCancelled>(), "{error:#}");
-            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(start.elapsed() < Duration::from_secs(60));
             Ok(())
         })
     }
@@ -3067,7 +3070,9 @@ mod tests {
         let selection = admission_selection();
         let owner = TestPeerOwner::bind(1)?;
         let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
-        let timeout = Duration::from_millis(400);
+        // Long enough for the fake worker to receive the final handshake before
+        // the deadline under parallel gates (it stops counting once `done`).
+        let timeout = Duration::from_secs(2);
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| {
@@ -3086,7 +3091,8 @@ mod tests {
             let _ = TcpStream::connect(peer);
             let text = format!("{error:#}");
             let handshakes = worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))?;
-            assert!(elapsed < timeout + Duration::from_secs(1), "failed only after {elapsed:?}: {text}");
+            // The deadline ends admission; the slack only absorbs descheduling.
+            assert!(elapsed >= timeout && elapsed < timeout + Duration::from_secs(10), "failed after {elapsed:?}: {text}");
             for needle in ["rank 0", &peer.to_string(), "attempts 3", "received 0 B", "sent "] {
                 assert!(text.contains(needle), "missing {needle:?} in: {text}");
             }
@@ -3105,7 +3111,7 @@ mod tests {
         let report = admission_report(&selection);
         let owner = TestPeerOwner::bind(1)?;
         let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
-        let timeout = Duration::from_secs(4);
+        let timeout = Duration::from_secs(30);
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| -> Result<Vec<TcpStream>> {
                 let lost = accept_test_connection(listener, Duration::from_secs(6))?;

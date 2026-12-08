@@ -322,7 +322,7 @@ async fn dropping_turn_stream_closes_http_body() {
     let upstream = Upstream::new(UpstreamConfig::new(url,Flavor::OpenaiChat,"test")).unwrap();
     let stream = upstream.start(turn()).await.unwrap();
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(3),async { while !dropped.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30),async { while !dropped.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     task.abort();
 }
 

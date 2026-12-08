@@ -39,7 +39,7 @@ async fn discovery_then_shutdown_mid_run_is_recorded_as_interrupted() {
         let started: Value = agent.post(&format!("{base}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key")
             .send_json(json!({"profile": "share"})).unwrap().into_json().unwrap();
         let id = started["id"].as_str().unwrap().to_string();
-        first_arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_arrived.recv_timeout(Duration::from_secs(60)).unwrap();
         stopper.stopping("SIGTERM");
         let _ = release_first.send(());
         let refused = agent.post(&format!("{base}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key")

@@ -138,7 +138,7 @@ mod tests {
         let ahead = EngramLookahead::new(tables.clone(), 1)?;
         let units = || UnitPlan::new(vec![128, 256, 300], 3);
         let handle = ahead.start(history.fork()?, tokens.clone(), units());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         // Pieces of 64 tokens (one reactor batch of 24-row tokens): 0-64, 64-128, 128-192, 192-256, 256-300.
         while tables.iter().any(|t| t.weights().stats().snapshot().lookahead_pieces < 5) {
             assert!(std::time::Instant::now() < deadline, "look-ahead did not finish");

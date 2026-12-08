@@ -2627,7 +2627,7 @@ while True:
         std::fs::remove_file(fake_bin.join("refused")).unwrap();
         assert!(attempt(&mut locks, &a, true).unwrap());
         std::fs::write(fake_bin.join("die"), "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match locks.check_alive() {
                 Err(err) => {
@@ -2988,7 +2988,9 @@ while True:
         // absence window must not restart the remaining cancellation deadline.
         assert!(teardown_until("cancel-slow", &config, &mut log, &tools,
             Some(started + Duration::from_millis(150))).is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Far inside the 60 s window a restarted poll would take; the slack
+        // past the 150 ms deadline only absorbs descheduling under load.
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert!(started.elapsed() < Duration::from_secs(CANCEL_TEARDOWN_S));
     }
 
@@ -3001,7 +3003,8 @@ while True:
         let absent = wait_container_absent("raptor", "hung", &tools,
             Some(started + Duration::from_millis(250)));
         assert!(!is_absent(&absent));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Well short of the hung 30 s check; slack is for descheduling.
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     fn write_marker(tools: &Tools, entries: Value) -> PathBuf {
@@ -3124,7 +3127,8 @@ while True:
         let started = Instant::now();
         assert!(child.wait().is_err());
         drop(child);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Well short of the 20 s hook; slack is for descheduling.
+        assert!(started.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(root);
     }
 

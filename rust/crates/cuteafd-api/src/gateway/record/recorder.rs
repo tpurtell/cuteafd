@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(),0,"live websocket must keep tape open");
         socket.close(None).await.unwrap();
         drop(socket);
-        tokio::time::timeout(std::time::Duration::from_secs(3),async {
+        tokio::time::timeout(std::time::Duration::from_secs(30),async {
             while std::fs::read_dir(directory.path()).unwrap().count() == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
         }).await.unwrap();
         let path = std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
@@ -298,14 +298,14 @@ mod tests {
         socket.send(tokio_tungstenite::tungstenite::Message::Text(request.clone())).await.unwrap();
         let mut received=Vec::new();
         loop {
-            let message=tokio::time::timeout(std::time::Duration::from_secs(3),socket.next()).await.unwrap().unwrap().unwrap();
+            let message=tokio::time::timeout(std::time::Duration::from_secs(30),socket.next()).await.unwrap().unwrap().unwrap();
             let text=message.to_text().unwrap().to_string();let terminal=serde_json::from_str::<Value>(&text).unwrap()["type"] == "response.completed";
             received.push(text);if terminal { break; }
         }
         socket.close(None).await.unwrap();drop(socket);
         // Scripted retains whole requests, including the connection's Tape.
         backend.seen.lock().unwrap().clear();
-        tokio::time::timeout(std::time::Duration::from_secs(3),async {
+        tokio::time::timeout(std::time::Duration::from_secs(30),async {
             while std::fs::read_dir(directory.path()).unwrap().count()==0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
         }).await.unwrap();
         let path=std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();

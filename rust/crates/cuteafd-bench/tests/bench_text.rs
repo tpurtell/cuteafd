@@ -61,7 +61,7 @@ async fn runs_allow_console_text_and_clear_it_on_finish_and_cancel() {
         // A run that is cancelled: text is allowed while it holds the server
         // and cleared once the cancel lands.
         let id = start();
-        first_arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_arrived.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(hub.text_enabled(), "a run must allow console text");
         agent.post(&format!("{base}/v1/bench/runs/{id}/cancel")).set("Authorization", "Bearer integration-test-key").call().unwrap();
         let _ = release_first.send(());

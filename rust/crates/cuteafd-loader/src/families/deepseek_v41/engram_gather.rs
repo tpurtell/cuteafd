@@ -353,7 +353,7 @@ mod lifecycle_tests {
         impl Wake for ThreadWake { fn wake(self: Arc<Self>) { self.0.unpark(); } }
         let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
         let mut future = std::pin::pin!(future);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(&waker)) { return value; }
             assert!(Instant::now() < deadline, "fixture wait timed out");

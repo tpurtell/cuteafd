@@ -657,7 +657,7 @@ mod wait_tests {
         let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
         let mut cx = TaskContext::from_waker(&waker);
         let mut future = std::pin::pin!(future);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Poll::Ready(result) = future.as_mut().poll(&mut cx) { return result; }
             assert!(Instant::now() < deadline, "engram fixture completion timed out");

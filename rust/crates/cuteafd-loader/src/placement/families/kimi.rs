@@ -1801,9 +1801,9 @@ mod tests {
         recipe.pool = crate::placement::prepare_pool(crate::placement::PoolFacts::new(recipe.context, Some(recipe.context), PAGE_ROWS)).unwrap();
         let request = request(recipe.context, Some(recipe.context), crate::placement::Onboard::Auto,
             recipe.prefill, Operation::Serving, ResidentWeights(u64::MAX), SparkReplyFormats::default());
-        let started = std::time::Instant::now();
-        let admitted = recipe.admit(request, budgets(&[(102 << 30, 102 << 30); 2], 2 << 30, &[0; 2], &[]).unwrap()).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        // A search-cost guard: thread CPU time, so descheduling under parallel gates is not charged.
+        let admitted = crate::plan::testing::within_cpu_limit(std::time::Duration::from_millis(100), "kimi max admission",
+            || recipe.admit(request, budgets(&[(102 << 30, 102 << 30); 2], 2 << 30, &[0; 2], &[]).unwrap())).unwrap();
         let totals = admitted.placement.items.iter().map(|items| items.iter().map(|i| i.bytes).sum::<u64>()).collect::<Vec<_>>();
         let best_move_gap = (96_382_880_182u64 + per_layer).abs_diff(100_432_126_894 - per_layer);
         assert!(totals[0].abs_diff(totals[1]) <= best_move_gap, "{totals:?}");

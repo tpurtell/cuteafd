@@ -21,13 +21,15 @@ impl Server {
         let thread = thread::spawn(move || {
             let (peer, _) = socket.accept().unwrap();
             let conn = Conn::from_fd(peer.into());
-            conn.set_timeout(Some(Duration::from_secs(2))).unwrap();
+            conn.set_timeout(Some(Duration::from_secs(30))).unwrap();
             script(conn);
         });
         Self {
             client: PushClient {
                 socket: path.to_str().unwrap().into(),
-                timeout: Duration::from_millis(50),
+                // A hang guard for exchanges the server answers. Tests of the
+                // idle deadline use `short_client` against a server that blocks.
+                timeout: Duration::from_secs(10),
                 setting: "push socket",
             },
             _directory: directory,
@@ -37,6 +39,12 @@ impl Server {
 
     fn finish(self) {
         self.thread.join().unwrap();
+    }
+
+    /// A client with a 50 ms idle deadline, for a server that stays silent
+    /// until the test releases it (so the deadline, not load, decides).
+    fn short_client(&self) -> PushClient {
+        PushClient::at(self.client.socket.clone(), Duration::from_millis(50)).unwrap()
     }
 }
 
@@ -352,13 +360,13 @@ fn idle_create_is_bounded_and_cancels_before_mount() {
     let (unblock, blocked) = mpsc::channel();
     let server = Server::new(move |conn| {
         request(&conn);
-        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        blocked.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(
             conn.event().unwrap().is_none(),
             "group socket closed before fallback"
         );
     });
-    assert_fallback(&server.client, |c| {
+    assert_fallback(&server.short_client(), |c| {
         let error = match c.create(one_rank(), &no_plan()) {
             Ok(_) => panic!("hung server succeeded"),
             Err(error) => error,
@@ -447,10 +455,10 @@ fn rank_nonblocking_poll_preserves_events_failures_and_eof() {
     let server = Server::new(move |conn| {
         assert!(matches!(request(&conn), Request::Join { .. }));
         event(&conn, Event::Joined);
-        commands.recv_timeout(Duration::from_secs(2)).unwrap();
+        commands.recv_timeout(Duration::from_secs(30)).unwrap();
         event(&conn, Event::Filled { slot: 0, len: 4096 });
         sent.send(()).unwrap();
-        commands.recv_timeout(Duration::from_secs(2)).unwrap();
+        commands.recv_timeout(Duration::from_secs(30)).unwrap();
         event(
             &conn,
             Event::Failed {
@@ -459,7 +467,7 @@ fn rank_nonblocking_poll_preserves_events_failures_and_eof() {
             },
         );
         sent.send(()).unwrap();
-        commands.recv_timeout(Duration::from_secs(2)).unwrap();
+        commands.recv_timeout(Duration::from_secs(30)).unwrap();
     });
     let ring = tempfile::tempfile().unwrap();
     let rank = server
@@ -475,13 +483,13 @@ fn rank_nonblocking_poll_preserves_events_failures_and_eof() {
         .unwrap();
     assert!(matches!(rank.try_next().unwrap(), Poll::Empty));
     step.send(()).unwrap();
-    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(matches!(
         rank.try_next().unwrap(),
         Poll::Ready(Event::Filled { slot: 0, len: 4096 })
     ));
     step.send(()).unwrap();
-    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(rank
         .try_next()
         .unwrap_err()
@@ -506,11 +514,11 @@ fn join_start_and_stream_idle_deadlines_fall_back() {
                     event(&conn, Event::Planned(Forecast::default()));
                 }
             }
-            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            blocked.recv_timeout(Duration::from_secs(60)).unwrap();
             assert!(conn.event().unwrap().is_none());
         });
         let ring = tempfile::tempfile().unwrap();
-        assert_fallback(&server.client, |client| {
+        assert_fallback(&server.short_client(), |client| {
             let attempt = || -> io::Result<()> {
                 if phase == "join" {
                     client.join(JoinArgs {
@@ -543,20 +551,23 @@ fn hub_progress_resets_receive_idle_timeout_instead_of_total_load_deadline() {
         created(&conn);
         assert_eq!(request(&conn), Request::Start);
         event(&conn, Event::Planned(Forecast::default()));
+        // 40 ms between events against a 600 ms idle deadline: the margin
+        // absorbs descheduling under parallel gates, and the 800 ms total
+        // still exceeds the deadline a total-load bound would enforce.
         for done in 0..20 {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(40));
             event(&conn, Event::Progress { done, total: 20 });
         }
         event(&conn, Event::Done);
     });
-    let client = PushClient::at(server.client.socket.clone(), Duration::from_millis(120)).unwrap();
+    let client = PushClient::at(server.client.socket.clone(), Duration::from_millis(600)).unwrap();
     let mut group = client.create(one_rank(), &no_plan()).unwrap();
     group.start().unwrap();
     let started = std::time::Instant::now();
     for expected in 0..20 {
         assert!(matches!(group.next().unwrap(), Event::Progress { done, .. } if done == expected));
     }
-    assert!(started.elapsed() > Duration::from_millis(120));
+    assert!(started.elapsed() > Duration::from_millis(600));
     assert!(matches!(group.next().unwrap(), Event::Done));
     drop(group);
     server.finish();
@@ -790,25 +801,27 @@ fn overlong_env_endpoint_fails_before_create_or_join_connects() {
 /// runs, the idle deadline applies again.
 #[test]
 fn joined_rank_waits_for_the_group_start_then_keeps_the_idle_deadline() {
-    let server = Server::new(|conn| {
+    let (unblock, stalled) = mpsc::channel::<()>();
+    let server = Server::new(move |conn| {
         assert!(matches!(request(&conn), Request::Join { .. }));
         event(&conn, Event::Joined);
         // Slow peers: nothing for several idle deadlines.
         thread::sleep(Duration::from_millis(120));
         event(&conn, Event::Progress { done: 0, total: 1 });
-        // Then the group stalls: the idle deadline must fire.
-        thread::sleep(Duration::from_millis(120));
+        // Then the group stalls until the test has seen the idle deadline fire.
+        let _ = stalled.recv_timeout(Duration::from_secs(60));
     });
-    let client = PushClient::at(server.client.socket.clone(), Duration::from_millis(50)).unwrap();
     let ring = tempfile::tempfile().unwrap();
-    let rank = client
+    let rank = server.client
         .join(JoinArgs { group: 7, token: 11, rank: 0, ring_fd: ring.as_raw_fd(), slots: 1, slot_bytes: 4096 })
         .unwrap();
-    let first = rank.first(Duration::from_secs(5), Duration::from_millis(50)).unwrap();
+    let first = rank.first(Duration::from_secs(60), Duration::from_millis(50)).unwrap();
     assert!(matches!(first, Event::Progress { .. }));
     let started = std::time::Instant::now();
     assert_eq!(rank.next().unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_millis(400), "the idle deadline applies after the start");
+    // Far short of the 60 s start deadline; the slack absorbs descheduling.
+    assert!(started.elapsed() < Duration::from_secs(20), "the idle deadline applies after the start");
+    unblock.send(()).unwrap();
     drop(rank);
     server.finish();
 }

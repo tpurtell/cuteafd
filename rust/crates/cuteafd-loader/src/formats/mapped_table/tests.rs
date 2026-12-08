@@ -1301,7 +1301,7 @@ fn split_cancel_and_shutdown_recycle_prepared_and_queued_jobs() -> TestResult {
     let owner = std::thread::spawn(move || { drop(worker); done.send(()).unwrap(); });
     // Observe shutdown deterministically without an unbounded gate. Once set,
     // even the prepared job must drain/drop rather than reach its finisher.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !stopping.load(Ordering::Acquire) && Instant::now() < deadline { std::thread::yield_now(); }
     assert!(stopping.load(Ordering::Acquire));
     release.send(())?;

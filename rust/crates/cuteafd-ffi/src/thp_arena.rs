@@ -1874,7 +1874,7 @@ Committed_AS:    10000000 kB\n"
     }
 
     fn wait_for_flag(flag: &std::sync::atomic::AtomicBool, label: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !flag.load(Ordering::Acquire) {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1889,7 +1889,7 @@ Committed_AS:    10000000 kB\n"
         handle: &std::thread::ScopedJoinHandle<'_, T>,
         label: &str,
     ) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !flag.load(Ordering::Acquire) {
             if handle.is_finished() && !flag.load(Ordering::Acquire) {
                 panic!("worker thread exited before setting `{label}`");

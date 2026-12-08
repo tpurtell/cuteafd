@@ -214,11 +214,13 @@ mod tests {
 
     #[test]
     fn spin_window_returns_when_ready_and_gives_up_after_the_window() {
-        // Ready after 1 ms of polling: caught inside the window, no sleep.
-        let started = Instant::now();
-        let ready = spin_window(|| Ok::<_, ()>(started.elapsed() >= Duration::from_millis(1))).unwrap();
+        // Ready on the third poll: caught while spinning and returned at that
+        // poll. Counting polls (not wall time) keeps descheduling under load
+        // from pushing the readiness past the window.
+        let mut polls = 0;
+        let ready = spin_window(|| { polls += 1; Ok::<_, ()>(polls >= 3) }).unwrap();
         assert!(ready, "a sub-window wait completes while spinning");
-        assert!(started.elapsed() < BLOCK_SPIN);
+        assert_eq!(polls, 3, "returns at the first ready poll");
         // Never ready: spins the whole window, then hands back to the caller.
         let started = Instant::now();
         assert!(!spin_window(|| Ok::<_, ()>(false)).unwrap());
