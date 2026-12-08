@@ -726,6 +726,7 @@ class BmsQualPlan:
     g9_use_chunk1_ref: bool = True
     g11_prompt_count: int = 4
     cuteafd_bin: str | None = None
+    g10_dump_root: str = ""
     fidelity_baseline_json: str | None = None
     fidelity_candidate_json_map: dict[str, str] = field(default_factory=dict)
     strict_like_for_like: bool = False
@@ -1629,8 +1630,9 @@ def _build_g8_refusal_checks(
                 f"BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got 128)",
                 f"DECODE_ROWS of at most {KV_BMS_SEAL_ROWS}",
                 "does not support DECODE_ROWS > 64",
-                # Step-5 caps decode/verify rows at 64 for every KV format, before any BMS check.
-                *(["unsupported --decode-rows=128 for step5 (supported up to 64)"] if spec.family == "step5" else []),
+                # The shared plan refusal (cuteafd-loader plan::Error) of a family whose decode
+                # exports stop at 64 rows, for every KV format before any BMS check (Step-5, Hy4-flash).
+                f"unsupported --decode-rows=128 for {spec.canonical_family} (supported up to {KV_BMS_SEAL_ROWS})",
             ],
             live_launch=live_fail_closed,
         )
@@ -2047,10 +2049,13 @@ def build_bms_qual_plan(
 
     g10_arms: list[ArmSpec] = []
     g10_golden_checks: list[GoldenBoundarySpec] = []
+    # Fidelity-scored arms let the server write probe rows under the run's output directory.
+    g10_dump_dir = str(g10_dump_root(session_id, env=env))
+    g10_dump_pair = ("PROBE_DUMP_ROOT", g10_dump_dir)
     if "g10-fidelity-memory" in stages:
         g10_seed = derive_pair_seeds(nonce_seed, "g10", 1)[0]
         pair_seeds["g10-fidelity-memory"] = [g10_seed]
-        base_pairs = [*_kv_launch_pairs(spec, baseline_format), ("SPECULATOR", "off")]
+        base_pairs = [*_kv_launch_pairs(spec, baseline_format), ("SPECULATOR", "off"), g10_dump_pair]
         b_cmd, b_stop, b_env, b_fb = _make_launch_and_stop(
             repo_root=repo_root,
             config_path=effective_config_path,
@@ -2130,6 +2135,7 @@ def build_bms_qual_plan(
                 *_kv_launch_pairs(spec, bms_fmt),
                 ("SPECULATOR", "off"),
                 ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+                g10_dump_pair,
             ]
             c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
                 repo_root=repo_root,
@@ -2351,6 +2357,7 @@ def build_bms_qual_plan(
         g9_use_chunk1_ref=use_chunk1_ref,
         g11_prompt_count=args.g11_prompts,
         cuteafd_bin=args.cuteafd_bin,
+        g10_dump_root=g10_dump_dir,
         fidelity_baseline_json=fidelity_baseline_json,
         fidelity_candidate_json_map=fidelity_candidate_json_map,
         strict_like_for_like=bool(args.strict_like_for_like),
@@ -4126,6 +4133,11 @@ def _format_stage_exception(stage: str, exc: BaseException, *, interrupted: bool
     }
 
 
+def remove_tree_command(path: str) -> list[str]:
+    """A teardown command removing one harness-owned scratch directory (absent is fine)."""
+    return [sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", path]
+
+
 class TeardownTracker:
     """Tracks every started deployment and guarantees LIFO cleanup in `finally:` while accumulating events."""
 
@@ -4929,6 +4941,23 @@ def run_g9_prefix_host_stage(
     }
 
 
+def _cuteafd_paths() -> Any:
+    """scripts/lib/cuteafd_paths.py: the swarm's cache and build roots."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
+    try:
+        import cuteafd_paths  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    return cuteafd_paths
+
+
+def g10_dump_root(session_id: str, *, env: Mapping[str, str] | None = None) -> Path:
+    """Where G10 fidelity arms' servers write probe rows (`PROBE_DUMP_ROOT`, `--dump-dir`): this
+    session's scratch under the cache root, on the coordinator's local disk. Teardown removes it."""
+    environ = dict(os.environ if env is None else env)
+    return _cuteafd_paths().cache_root(start=REPO_ROOT, env=environ) / "bms-qual" / session_id
+
+
 def resolve_cuteafd_bin(plan: BmsQualPlan, *, which: Callable[[str], str | None] = shutil.which) -> str:
     """The cuteafd that runs G10 `bench fidelity run`: --cuteafd-bin as given, else cuteafd on
     PATH, else the sealed WIP slot's own binary (the runner that slot's build shipped)."""
@@ -4940,13 +4969,8 @@ def resolve_cuteafd_bin(plan: BmsQualPlan, *, which: Callable[[str], str | None]
     config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
     root = config.get("WIP_ROOT", "").strip()
     if not root:
-        sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
-        try:
-            import cuteafd_paths  # noqa: PLC0415
-        finally:
-            sys.path.pop(0)
         instance = config.get("WIP_INSTANCE", "").strip()
-        root = str(cuteafd_paths.builds_root(REPO_ROOT) / ("wip" + (f"-{instance}" if instance else "")))
+        root = str(_cuteafd_paths().builds_root(REPO_ROOT) / ("wip" + (f"-{instance}" if instance else "")))
     binary = Path(root) / "slots" / plan.wip_slot / "coordinator" / "workspace" / ".cuteafd-wip" / "cuteafd"
     if not binary.is_file():
         raise FileNotFoundError(
@@ -4998,6 +5022,8 @@ def _invoke_fidelity_for_arm(
         arm.arm_id,
         "--out",
         str(fid_out),
+        "--dump-dir",
+        str(Path(plan.g10_dump_root) / arm.arm_id),
     ]
     if plan.topology.api_key_file:
         cmd += ["--api-key-file", plan.topology.api_key_file]
@@ -5060,6 +5086,11 @@ def run_g10_fidelity_memory_stage(
     try:
         for arm in plan.g10_arms:
             try:
+                if any(part == f"PROBE_DUMP_ROOT={plan.g10_dump_root}" for part in arm.launch_command):
+                    # The launcher mounts an existing directory; teardown removes it after the
+                    # arm's server stops (registered first, so it runs after the stop).
+                    Path(plan.g10_dump_root).mkdir(parents=True, exist_ok=True)
+                    tracker.register_stop(f"cleanup:{arm.arm_id}:probe-rows", remove_tree_command(plan.g10_dump_root))
                 ready_s = _launch_arm(
                     arm,
                     tracker,

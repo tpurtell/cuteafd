@@ -1214,6 +1214,9 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                 # Ensure raw API key secret NEVER appears in subprocess argv!
                 assert secret_key not in joined
                 assert "--api-key-file" in cmd_list
+                # Probe rows go under the run's output directory, where the server may write them.
+                dump_dir = Path(cmd_list[cmd_list.index("--dump-dir") + 1])
+                assert dump_dir.parent == tmp_path / "cache/bms-qual/e2e-sess" and dump_dir.parent.is_dir()
                 out_idx = cmd_list.index("--out") + 1
                 out_path = Path(cmd_list[out_idx])
                 is_cand = "bms" in cmd_list[cmd_list.index("--arm") + 1]
@@ -1272,13 +1275,19 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                 str(out_dir),
             ]
         )
-        plan = mod.build_bms_qual_plan(args, session_id="e2e-sess", env={}, repo_root=ROOT)
+        plan = mod.build_bms_qual_plan(args, session_id="e2e-sess", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "cache")}, repo_root=ROOT)
         api_key = mod.read_api_key(args.api_key_file, plan.topology.api_key_file)
         assert api_key == secret_key
         results = mod.run_qualification(plan, api_key=api_key, repo_root=ROOT, run_subprocess=fake_run)
 
         assert results["overall_verdict"] == "PASS"
         assert results["teardown_ok"] is True
+        # G10 probe rows live in the session's cache scratch; teardown removes it after each server stops.
+        g10_events = results["stages"]["g10-fidelity-memory"]["teardown_events"]
+        g10_teardown = [e["label"] for e in g10_events]
+        cleanup = next(e for e in g10_events if e["label"] == "cleanup:g10-baseline-i8:probe-rows")
+        assert cleanup["command"] == mod.remove_tree_command(str(tmp_path / "cache/bms-qual/e2e-sess"))
+        assert g10_teardown.index("stop:g10-baseline-i8") < g10_teardown.index("cleanup:g10-baseline-i8:probe-rows")
         assert results["interrupted"] is False
         assert results["stages"]["g8-invariance"]["verdict"] == "PASS"
         assert results["stages"]["g8-invariance"]["spec_decode_parity"] == "PASS"
@@ -2244,7 +2253,7 @@ def test_i6_g10_golden_requires_distinct_n1_vs_batch_and_exact_prompt_tokens(tmp
                 str(out_dir),
             ]
         )
-        plan = mod.build_bms_qual_plan(args, session_id="g10-i6", env={}, repo_root=ROOT)
+        plan = mod.build_bms_qual_plan(args, session_id="g10-i6", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "cache")}, repo_root=ROOT)
         results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
         g10 = results["stages"]["g10-fidelity-memory"]
         assert g10["verdict"] == "FAIL"
@@ -2418,7 +2427,7 @@ def test_i7_per_format_fidelity_binding_and_metadata_validation(tmp_path: Path):
                 str(tmp_path / "g10-i7-ok"),
             ]
         )
-        plan_ok = mod.build_bms_qual_plan(args_ok, session_id="i7-ok", env={}, repo_root=ROOT)
+        plan_ok = mod.build_bms_qual_plan(args_ok, session_id="i7-ok", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "cache")}, repo_root=ROOT)
         res_ok = mod.run_qualification(plan_ok, repo_root=ROOT, run_subprocess=fake_run)
         assert res_ok["stages"]["g10-fidelity-memory"]["verdict"] == "PASS"
         assert len(res_ok["stages"]["g10-fidelity-memory"]["comparisons"]) == 2
@@ -2454,7 +2463,7 @@ def test_i7_per_format_fidelity_binding_and_metadata_validation(tmp_path: Path):
                 str(tmp_path / "g10-i7-bad"),
             ]
         )
-        plan_bad = mod.build_bms_qual_plan(args_bad, session_id="i7-bad", env={}, repo_root=ROOT)
+        plan_bad = mod.build_bms_qual_plan(args_bad, session_id="i7-bad", env={"CUTEAFD_CACHE_ROOT": str(tmp_path / "cache")}, repo_root=ROOT)
         res_bad = mod.run_qualification(plan_bad, repo_root=ROOT, run_subprocess=fake_run)
         assert res_bad["stages"]["g10-fidelity-memory"]["verdict"] == "FAIL"
         assert "kv_format mismatch" in res_bad["stages"]["g10-fidelity-memory"]["error"]["message"]
@@ -3038,3 +3047,30 @@ def test_g9_eviction_fillers_above_the_cap_are_refused(tmp_path: Path):
     ])
     with pytest.raises(ValueError, match="--g9-eviction-fillers must be <= 4096"):
         mod.build_bms_qual_plan(args, session_id="cap", env={}, repo_root=ROOT)
+
+
+def test_g10_fidelity_arms_mount_the_probe_dump_root_and_decode_rows_refusals_match_hy4f():
+    mod = load_module(launch_report=None)
+    # Hy4-flash refuses every format past 64 decode rows (its decode exports stop there).
+    hy4f = ("Error: unsupported --decode-rows=128 for hy4_flash (supported up to 64): "
+            "Hy4-flash split-K decode exports cover at most 64 rows (hy4f / hy4f2 MLA)")
+    for family, message in (("hy4_flash", hy4f), ("step5", "unsupported --decode-rows=128 for step5 (supported up to 64): x")):
+        checks = mod._build_g8_refusal_checks(
+            repo_root=ROOT, config_path="/c.config", wip_slot="slot", spec=mod.resolve_family_spec(family),
+            primary_bms=mod.resolve_family_spec(family).supported_bms[0], nonce_seed="s", live_fail_closed=False,
+        )
+        patterns = next(c for c in checks if c.case_id == "refuse_decode_rows_gt_64").expected_error_patterns
+        assert mod.evaluate_fail_closed_output(2, message, patterns)["passed"] is True, family
+    # Another family's cap message is not this family's refusal.
+    assert mod.evaluate_fail_closed_output(2, hy4f.replace("hy4_flash", "glm5"), patterns)["passed"] is False
+    assert mod.g10_dump_root("sess", env={"CUTEAFD_CACHE_ROOT": "/nvme/caches"}) == Path("/nvme/caches/bms-qual/sess")
+
+
+def test_remove_tree_command_removes_the_scratch_and_tolerates_absence(tmp_path: Path):
+    mod = load_module(launch_report=None)
+    scratch = tmp_path / "bms-qual" / "sess"
+    (scratch / "g10-baseline-i8").mkdir(parents=True)
+    (scratch / "g10-baseline-i8" / "rows.bin").write_bytes(b"x")
+    for _ in range(2):
+        assert subprocess.run(mod.remove_tree_command(str(scratch)), check=False).returncode == 0
+    assert not scratch.exists() and (tmp_path / "bms-qual").is_dir()
