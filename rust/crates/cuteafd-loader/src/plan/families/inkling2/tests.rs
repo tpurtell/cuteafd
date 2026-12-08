@@ -372,6 +372,24 @@ fn installed_local_native_owners_use_shared_workspace_requests_once() -> anyhow:
     assert!(backings[0].is_empty());
     assert_eq!(backings[1].len(), 2, "one homogeneous group per physical rank");
     assert_eq!(backings[4].len(), 4, "mixed formats retain two independently retired backends per rank");
+    // Resolve each prefix independently like the old local-package path.
+    // Include intermediate candidates to cover a truncated homogeneous group.
+    let tensors = catalog.fp8().unwrap();
+    for (count, backings) in backings.iter().enumerate().skip(1) {
+        let layers = (0..count).collect::<Vec<_>>();
+        let expected = tensors.homogeneous_layers(&layers)?;
+        assert_eq!(backings.len(), 2 * expected.len());
+        for ((view, layers), pair) in expected.into_iter().zip(backings.chunks_exact(2)) {
+            for (rank, backing) in pair.iter().enumerate() {
+                assert_eq!(backing.gpu, rank);
+                assert_eq!(backing.layers, layers);
+                let regions = crate::serving_capacity::fp8_expert_regions(&view.for_coordinator(),
+                    &layers, 2, rank, crate::formats::fp8_experts::Slicing::Blocks(128))?;
+                let id = crate::serving_capacity::expert_weight_arena_id("fp8", rank as i32, &regions)?;
+                assert_eq!(backing.arena, crate::serving_capacity::WeightArenaLayout::new(id, regions)?);
+            }
+        }
+    }
     for gpu in 0..2 {
         let workspace = backings[4].iter().filter(|backing| backing.gpu == gpu)
             .flat_map(|backing| &backing.workspace).map(|(_, bytes)| bytes).sum::<u64>();
@@ -414,11 +432,12 @@ fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::R
             assert_eq!(charges.len(), layers.len()+1);
             assert!(charges.last().unwrap().iter().all(|charge| *charge == SparkCharge { experts:0,owners:0,runtime:0 }));
             let executions = shared::spark_executions(shape, kind == Fixture::Exl3)?;
+            for count in [0, 1, layers.len() - 1] {
             for rank in 0..world {
-                let working = SparkWorkingSet { rtx_layers:vec![], spark_layers:layers.clone(),
+                let working = SparkWorkingSet { rtx_layers:layers[..count].to_vec(), spark_layers:layers[count..].to_vec(),
                     spark_ranks:world,prefill_lanes:shared::LANES };
                 let expected = if let Some(tensors) = catalog.fp8() {
-                    let regions = tensors.homogeneous_layers(&layers)?.into_iter().map(|(view,layers)| {
+                    let regions = tensors.homogeneous_layers(&working.spark_layers)?.into_iter().map(|(view,layers)| {
                         let format = if view.dynamic_nvfp4() {"nvfp4a4"} else {"mxfp8"};
                         let recipe = crate::plan::experts::spark_recipe(&format!("inkling2:{format}"),cfg.intermediate,world)?;
                         crate::serving_capacity::fp8_expert_regions(&view,&layers,world,rank,recipe.slicing)
@@ -427,7 +446,7 @@ fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::R
                 } else {
                     SparkAssignment::resident_from_catalog(&catalog,&working,rank,SparkResidentLayout::Exl3{world,rank})?.resident_bytes
                 };
-                assert_eq!(charges[0][rank].experts,expected);
+                assert_eq!(charges[count][rank].experts,expected);
                 let owners = executions.workspace_bytes(|extent| crate::plan::layout::spark_slots::catalog_owner_bytes(
                     &catalog,"inkling2",&working,rank,extent))?.unwrap().total().unwrap();
                 let rings = crate::plan::layout::spark_ring_geometry(shared::LANES as usize);
@@ -436,8 +455,9 @@ fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::R
                 let endpoint = cuteafd_core::SparkEndpoint { ring_depth:None,capacity:shape.rows as u32,
                     ingress,partial_reply_bytes:None };
                 let io = working.rank_endpoints_io(rank,cuteafd_core::ExpertGeometry::INKLING2,&[endpoint],rings)?;
-                assert_eq!(charges[0][rank].owners, owners+io.intake+io.host_exchange+io.row_indices
+                assert_eq!(charges[count][rank].owners, owners+io.intake+io.host_exchange+io.row_indices
                     +io.mapped_rings+io.endpoint_staging);
+            }
             }
         }
     }

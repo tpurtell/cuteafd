@@ -169,15 +169,40 @@ pub fn local_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&Path
             }).collect::<anyhow::Result<Vec<_>>>()).collect::<anyhow::Result<Vec<_>>>()?
         } else { Vec::new() };
         let mut native_requests = std::collections::BTreeMap::<String, (usize, usize)>::new();
+        // Keep each validated homogeneous group and its accumulated planes.
+        // An ascending prefix can only extend the final group or append one;
+        // all preceding layers already passed the same full header validation.
+        struct NativeGroup {
+            view: crate::formats::fp8_experts::Fp8ExpertTensors,
+            layers: Vec<usize>,
+            regions: Vec<Vec<(String, usize)>>,
+            resolved: usize,
+        }
+        let mut native_groups = Vec::<NativeGroup>::new();
         let mut backings = vec![Vec::new()];
         for count in 1..=layers.len() {
             let selected = &layers[..count];
             let mut owners = Vec::new();
             if let Some(tensors) = catalog.fp8() {
-                for (view, group_layers) in tensors.homogeneous_layers(selected)? {
+                let layer = layers[count - 1];
+                let format = tensors.layer_format(layer)?;
+                // Preserve homogeneous_layers' format, activation and
+                // contiguity predicates, and validate the newly added layer.
+                if let Some(group) = native_groups.last_mut().filter(|group|
+                    group.view.format() == format
+                    && group.view.activation(group.layers[0]) == tensors.activation(layer)
+                    && group.layers.last().is_some_and(|last| last.checked_add(1) == Some(layer))) {
+                    group.view.validate_layer(layer)?;
+                    group.layers.push(layer);
+                } else {
+                    native_groups.push(NativeGroup { view: tensors.for_layer(layer)?, layers: vec![layer],
+                        regions: vec![Vec::new(); gpus], resolved: 0 });
+                }
+                for group in &mut native_groups {
+                    let view = &group.view;
                     let key = format!("{:?}", view.format());
                     let (scratch, output) = if let Some(&requests) = native_requests.get(&key) { requests } else {
-                        let requests = crate::placement::rtx_onboard::fp8_workspace_requests(&view,
+                        let requests = crate::placement::rtx_onboard::fp8_workspace_requests(view,
                             manifest, rows, gpus, "inkling2")?;
                         let scratch = *requests.first().context("native package scratch absent")?;
                         let (scratch, output, _) = crate::serving_capacity::fp8moe_tp2_workspace(usize::try_from(scratch)?,
@@ -186,14 +211,19 @@ pub fn local_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&Path
                         (scratch, output)
                     };
                     for gpu in 0..gpus {
-                        let regions = crate::serving_capacity::fp8_expert_regions(&view.for_coordinator(),
-                            &group_layers, gpus, gpu, crate::formats::fp8_experts::Slicing::Blocks(128))?;
-                        let id = crate::serving_capacity::expert_weight_arena_id("fp8", gpu as i32, &regions)?;
+                        if group.resolved < group.layers.len() {
+                            group.regions[gpu].extend(crate::serving_capacity::fp8_expert_regions(
+                                &view.for_coordinator(), &group.layers[group.resolved..], gpus, gpu,
+                                crate::formats::fp8_experts::Slicing::Blocks(128))?);
+                        }
+                        let regions = &group.regions[gpu];
+                        let id = crate::serving_capacity::expert_weight_arena_id("fp8", gpu as i32, regions)?;
                         owners.push(crate::placement::families::inkling2::LocalBacking { gpu,
-                            layers: group_layers.clone(), arena: crate::serving_capacity::WeightArenaLayout::new(id, regions)?,
+                            layers: group.layers.clone(), arena: crate::serving_capacity::WeightArenaLayout::new(id, regions.clone())?,
                             workspace: vec![("scratch".into(), scratch as u64), ("output".into(), output as u64)],
                             tp2_rows: tp2_rows(view.format() == crate::formats::fp8_experts::ExpertFormat::Mxfp8, 2)? });
                     }
+                    group.resolved = group.layers.len();
                 }
             } else {
                 let requests = exl3_requests.as_ref().context("Inkling EXL3 workspace absent")?;
@@ -235,27 +265,69 @@ pub fn spark_charges_for_rows(catalog: &crate::OfficialV41Catalog, experts: &[La
         slot_bytes: rings.slot_bytes, alignment: rings.alignment };
     let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime residual")?;
     let geometry = cuteafd_core::ExpertGeometry::INKLING2;
+    let mut suffix_groups = (0..ranks).map(|_| None).collect::<Vec<_>>();
+    // Lazily validate the complete native suffix in its original count-zero
+    // order. A later suffix only drops entire groups or truncates its first
+    // group. Cache plane resolution by rank/layer/slicing because a truncated
+    // group may select its package recipe from a different first layer.
+    use crate::formats::fp8_experts::{Fp8ExpertTensors, Slicing};
+    type Regions = Vec<(String, usize)>;
+    let mut validated_groups = None::<Vec<(Fp8ExpertTensors, Vec<usize>)>>;
+    let mut rank_regions = (0..ranks).map(|_| std::collections::BTreeMap::<usize, Vec<(Slicing, Regions)>>::new())
+        .collect::<Vec<_>>();
     (0..=routed.len()).map(|count| {
         let working = SparkWorkingSet { rtx_layers: routed[..count].to_vec(), spark_layers: routed[count..].to_vec(),
             spark_ranks: ranks, prefill_lanes: shared::LANES };
         (0..ranks).map(|rank| {
             if count == routed.len() { return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 }); }
             let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
-            let owners = executions.workspace_bytes(|extent|
-                crate::plan::layout::spark_slots::catalog_owner_bytes(catalog, "inkling2", &working, rank, extent))?
-                .and_then(|bytes| bytes.total()).context("Inkling 2 Spark owner sum overflow")?;
+            if count == 0 && catalog.fp8().is_some()
+                && catalog.exlr8_codec() != Some(crate::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+                suffix_groups[rank] = Some(crate::plan::layout::spark_slots::native_catalog_suffix_groups(
+                    catalog, "inkling2", &working, rank)?);
+            }
+            let owners = executions.workspace_bytes(|extent| {
+                if let Some(groups) = &suffix_groups[rank] {
+                    groups.owner_bytes("inkling2", count, extent)
+                } else {
+                    crate::plan::layout::spark_slots::catalog_owner_bytes(catalog, "inkling2", &working, rank, extent)
+                }
+            })?.and_then(|bytes| bytes.total()).context("Inkling 2 Spark owner sum overflow")?;
             let owners = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings, io.endpoint_staging, owners]
                 .into_iter().try_fold(0u64, |sum, bytes| sum.checked_add(bytes)).context("Inkling 2 Spark owners")?;
             let resident = if let Some(tensors) = catalog.fp8() {
                 // The shared native worker packs all homogeneous groups in
                 // one physical arena, in group/projection order.
-                let regions = tensors.homogeneous_layers(&working.spark_layers)?.into_iter()
-                    .map(|(view, layers)| -> anyhow::Result<Vec<(String, usize)>> {
-                        let format = if view.dynamic_nvfp4() { "nvfp4a4" } else { "mxfp8" };
-                        let recipe = crate::plan::experts::spark_recipe(&format!("inkling2:{format}"),
-                            catalog.routed_experts().intermediate, ranks)?;
-                        crate::serving_capacity::fp8_expert_regions(&view, &layers, ranks, rank, recipe.slicing)
-                    }).collect::<anyhow::Result<Vec<_>>>()?.into_iter().flatten();
+                if validated_groups.is_none() {
+                    validated_groups = Some(tensors.homogeneous_layers(&working.spark_layers)?);
+                }
+                let first = working.spark_layers[0];
+                let mut regions = Vec::new();
+                for (view, layers) in validated_groups.as_ref().unwrap() {
+                    let kept = &layers[layers.partition_point(|&layer| layer < first)..];
+                    let Some(&head) = kept.first() else { continue; };
+                    let truncated;
+                    let view = if head == layers[0] { view } else {
+                        // The group head's metadata determines the native
+                        // recipe; do not assume a different head has the
+                        // same dynamic-amax flag.
+                        truncated = tensors.for_layer_metadata(head)?;
+                        &truncated
+                    };
+                    let format = if view.dynamic_nvfp4() { "nvfp4a4" } else { "mxfp8" };
+                    let recipe = crate::plan::experts::spark_recipe(&format!("inkling2:{format}"),
+                        catalog.routed_experts().intermediate, ranks)?;
+                    for &layer in kept {
+                        let entries = rank_regions[rank].entry(layer).or_default();
+                        if let Some((_, cached)) = entries.iter().find(|(slicing, _)| *slicing == recipe.slicing) {
+                            regions.extend(cached.iter().cloned());
+                        } else {
+                            let fresh = crate::serving_capacity::fp8_expert_regions(view, &[layer], ranks, rank, recipe.slicing)?;
+                            regions.extend(fresh.iter().cloned());
+                            entries.push((recipe.slicing, fresh));
+                        }
+                    }
+                }
                 crate::serving_capacity::WeightArenaLayout::new("inkling2/spark-residency", regions)?.bytes() as u64
             } else {
                 let regions = working.spark_layers.iter().map(|&layer|
