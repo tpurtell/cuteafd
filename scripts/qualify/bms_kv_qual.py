@@ -4133,9 +4133,25 @@ def _format_stage_exception(stage: str, exc: BaseException, *, interrupted: bool
     }
 
 
-def remove_tree_command(path: str) -> list[str]:
-    """A teardown command removing one harness-owned scratch directory (absent is fine)."""
-    return [sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", path]
+# Removes one session scratch directory directly under a `bms-qual` root. Exits non-zero (a failed
+# teardown event, so teardown_ok is false) for any other path or when the directory survives.
+_REMOVE_SESSION_SCRATCH = """
+import shutil, sys
+from pathlib import Path
+path, root = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+if root.name != "bms-qual" or path.parent != root:
+    sys.exit(f"refusing to remove {path}: not a session directory directly under a bms-qual root ({root})")
+if path.exists():
+    shutil.rmtree(path)
+if path.exists():
+    sys.exit(f"{path} still exists after removal")
+"""
+
+
+def remove_tree_command(path: str, root: str) -> list[str]:
+    """A teardown command removing session scratch `path`, which must sit directly under the
+    `bms-qual` dump root `root`; absent is fine, anything left behind fails teardown."""
+    return [sys.executable, "-c", _REMOVE_SESSION_SCRATCH, path, root]
 
 
 class TeardownTracker:
@@ -5090,7 +5106,10 @@ def run_g10_fidelity_memory_stage(
                     # The launcher mounts an existing directory; teardown removes it after the
                     # arm's server stops (registered first, so it runs after the stop).
                     Path(plan.g10_dump_root).mkdir(parents=True, exist_ok=True)
-                    tracker.register_stop(f"cleanup:{arm.arm_id}:probe-rows", remove_tree_command(plan.g10_dump_root))
+                    tracker.register_stop(
+                        f"cleanup:{arm.arm_id}:probe-rows",
+                        remove_tree_command(plan.g10_dump_root, str(Path(plan.g10_dump_root).parent)),
+                    )
                 ready_s = _launch_arm(
                     arm,
                     tracker,
