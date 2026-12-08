@@ -222,9 +222,12 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
         return []
     seals = _require_gqa_bms_seal()
     bms_decode_rows = min(decode_rows, 64)
-    routes = [("decode", bms_decode_rows)]
-    if prefill_rows != bms_decode_rows:
-        routes.append(("prefill", prefill_rows))
+    if prefill_rows <= bms_decode_rows:
+        raise ValueError(
+            f"qwen4 BMS sparse_gqa requires prefill_rows ({prefill_rows}) > min(decode_rows, 64) "
+            f"({bms_decode_rows}) so decode and prefill route symbols cannot collide"
+        )
+    routes = (("decode", bms_decode_rows), ("prefill", prefill_rows))
     work = []
     for fmt in QWEN_BMS_FORMATS:
         tag = fmt.replace(":", "_")

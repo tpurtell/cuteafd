@@ -349,10 +349,11 @@ def test_qwen4_and_dense_qwen_bms_pages_export_only_on_a_pin_with_their_kernels(
     assert not any(row[0] in ("qwen4", "qwen35", "qwen38") for row in m.programs(("minimax",), 64, 4096))
 
 
-def test_qwen4_bms_dedupes_sparse_gqa_when_prefill_rows_matches_decode_cap(modules, monkeypatch):
-    """I1 (#1337): when min(decode_rows, 64) == prefill_rows, qwen4_bms_programs emits one
-    sparse_gqa_kv_{tag}_m{rows} (route='decode') with zero duplicate artifact names, matching
-    qwen_dense_bms_programs; distinct rows (e.g. decode=64, prefill=32) keep both routes."""
+def test_qwen4_bms_refuses_non_distinct_or_inverted_prefill_decode_capacities(modules, monkeypatch):
+    """I1 (#1337/#1341): qwen4_bms_programs emits route-specific decode/prefill sparse_gqa symbols
+    keyed only by `m{rows}`, so prefill_rows <= min(decode_rows, 64) must fail closed rather than
+    colliding or silently dropping the prefill-route reader; valid prefill_rows > min(decode_rows, 64)
+    keeps both distinct route symbols."""
     m, exporter, c, _ = modules
     bms_supported = ("bf16", "fp8", "i8", "i8:i4", "i4", "i4m", "i8:i4m")
     for g in (c.QWEN38_FLASH_NEXT, c.QWEN35_9B, c.QWEN38_27B):
@@ -367,31 +368,23 @@ def test_qwen4_bms_dedupes_sparse_gqa_when_prefill_rows_matches_decode_cap(modul
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", seal_mod)
     monkeypatch.setattr(c, "gqa_bms_seal", seal_mod, raising=False)
 
-    # Equal cases: (64, 64), (128, 64) [clamped decode=64 == prefill=64], and (32, 32).
-    for decode_rows, prefill_rows, expected_rows in ((64, 64, 64), (128, 64, 64), (32, 32, 32)):
+    # Equal or inverted capacities must fail closed so decode/prefill route symbols never collide or drop.
+    for decode_rows, prefill_rows in ((64, 64), (128, 64), (32, 32), (64, 32)):
+        with pytest.raises(ValueError, match="prefill_rows"):
+            m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, decode_rows, prefill_rows)
+
+    # Valid distinct capacities (prefill_rows > min(decode_rows, 64)) emit all 10 unique stems.
+    for decode_rows, prefill_rows, expected_decode in ((64, 128, 64), (128, 4096, 64), (32, 64, 32)):
         q4_bms = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, decode_rows, prefill_rows)
         stems = [exporter.program_stem(*row[:3]) for row in q4_bms]
-        assert len(stems) == len(set(stems)) == 8, (decode_rows, prefill_rows, stems)
+        assert len(stems) == len(set(stems)) == 10, (decode_rows, prefill_rows, stems)
         by_stem = {exporter.program_stem(*row[:3]): row for row in q4_bms}
         for fmt in ("i4m", "i8:i4m"):
             tag = fmt.replace(":", "_")
-            reader = by_stem[f"qwen4_sparse_gqa_kv_{tag}_m{expected_rows}"]
-            assert reader[3] == {"max_rows": expected_rows, "kv_format": fmt, "route": "decode"}
-            assert reader[-1]() == ("qwen4", expected_rows, fmt, "decode")
-        # Dense helper stays aligned (8 unique stems when equal).
-        dense_bms = m.qwen_dense_bms_programs("qwen35", c.QWEN35_9B, c.qwen_dense, decode_rows, prefill_rows)
-        dense_stems = [exporter.program_stem(*row[:3]) for row in dense_bms]
-        assert len(dense_stems) == len(set(dense_stems)) == 8
-
-    # Distinct prefill_rows=32 with decode_rows=64 keeps both unique stems: m64 (decode) and m32 (prefill).
-    q4_split = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, 64, 32)
-    split_stems = [exporter.program_stem(*row[:3]) for row in q4_split]
-    assert len(split_stems) == len(set(split_stems)) == 10
-    split_by_stem = {exporter.program_stem(*row[:3]): row for row in q4_split}
-    for fmt in ("i4m", "i8:i4m"):
-        tag = fmt.replace(":", "_")
-        assert split_by_stem[f"qwen4_sparse_gqa_kv_{tag}_m64"][3] == {"max_rows": 64, "kv_format": fmt, "route": "decode"}
-        assert split_by_stem[f"qwen4_sparse_gqa_kv_{tag}_m32"][3] == {"max_rows": 32, "kv_format": fmt, "route": "prefill"}
+            assert by_stem[f"qwen4_sparse_gqa_kv_{tag}_m{expected_decode}"][3] == {
+                "max_rows": expected_decode, "kv_format": fmt, "route": "decode"}
+            assert by_stem[f"qwen4_sparse_gqa_kv_{tag}_m{prefill_rows}"][3] == {
+                "max_rows": prefill_rows, "kv_format": fmt, "route": "prefill"}
 
 
 @pytest.mark.parametrize("family_attr", (("qwen4", "QWEN38_FLASH_NEXT"), ("qwen35", "QWEN35_9B"), ("qwen38", "QWEN38_27B")))
