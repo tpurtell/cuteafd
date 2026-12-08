@@ -25,9 +25,25 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize, buckets:
     crate::serving_capacity::glm_graphs::glm_working_set(family, ranks, rank, buckets)
 }
 
+/// [`glm_default`] scaled for explicit `decode_rows` (`<= 64` exact measured `m64`,
+/// `> 64` proportional wide upper bound without claiming the smaller `m64` bucket plateau).
+pub fn glm_default_for_rows(
+    family: GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    decode_rows: u32,
+    buckets: bool,
+) -> WorkingSet {
+    crate::serving_capacity::glm_graphs::glm_working_set_for_rows(family, ranks, rank, decode_rows, buckets)
+}
+
 /// Widest GLM 5.3 / Mistral Large 4 decode-row cap whose zero-waste bucket ladder
-/// (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) is supported
-/// (matches `_m64` and `_m128` decode programs).
+/// (`[1, 4, 8, 16, 32, 48, 64]`) is physically qualified for `DECODE_GRAPH_BUCKETS=auto` (#315).
+pub const GLM_BUCKET_QUALIFIED_MAX_ROWS: u32 = crate::placement::families::glm5::DECODE_ROWS as u32;
+
+/// Widest GLM 5.3 / Mistral Large 4 decode-row cap whose zero-waste bucket ladder
+/// (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) is supported under
+/// explicit `DECODE_GRAPH_BUCKETS=on` (matches `_m64` and `_m128` decode programs).
 pub const GLM_BUCKET_MAX_ROWS: u32 = crate::placement::families::glm5::WIDE_DECODE_ROWS as u32;
 
 /// Planner-visible eligibility facts for GLM 5.3 / Mistral Large 4 zero-waste
@@ -59,12 +75,14 @@ impl GlmBucketEligibility {
 /// planned from the requested mode with the engine's eligibility rules (pinned
 /// by the daemon's agreement test):
 /// - `off` keeps exact rows;
-/// - `auto` buckets when decode graphs are on, `decode_rows` is in
-///   `1..=GLM_BUCKET_MAX_ROWS`, attention is rank-local (not `Layers`), the
-///   checkpoint is not EXLR8 native, and no dense FFN uses static W8A8 per-tensor
-///   dispatch; otherwise it keeps exact rows;
-/// - `on` fails closed on any of those ineligibility conditions, matching engine
-///   startup instead of planning a launch that never starts.
+/// - `auto` buckets when decode graphs are on, `decode_rows` is within the
+///   physically qualified band (`1..=GLM_BUCKET_QUALIFIED_MAX_ROWS`, i.e., `<= 64`),
+///   attention is rank-local (not `Layers`), the checkpoint is not EXLR8 native,
+///   and no dense FFN uses static W8A8 per-tensor dispatch; otherwise it keeps
+///   exact rows (including unmeasured wide `65..=128` launches);
+/// - `on` allows explicit opt-in up to `GLM_BUCKET_MAX_ROWS` (`128`) and fails
+///   closed on any ineligibility condition, matching engine startup instead of
+///   planning a launch that never starts.
 pub fn glm_buckets(
     mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
     eligibility: GlmBucketEligibility,
@@ -72,6 +90,8 @@ pub fn glm_buckets(
     use crate::placement::AttentionPlacement;
     use crate::serving_capacity::decode_graph_buckets::BucketsMode;
     let fits = eligibility.decode_rows > 0 && eligibility.decode_rows <= GLM_BUCKET_MAX_ROWS;
+    let auto_qualified =
+        eligibility.decode_rows > 0 && eligibility.decode_rows <= GLM_BUCKET_QUALIFIED_MAX_ROWS;
     let rank_local = eligibility.attention != AttentionPlacement::Layers;
     let eligible = eligibility.decode_graphs
         && fits
@@ -80,7 +100,7 @@ pub fn glm_buckets(
         && !eligibility.static_w8a8_mlp;
     match mode {
         BucketsMode::Off => Ok(false),
-        BucketsMode::Auto => Ok(eligible),
+        BucketsMode::Auto => Ok(eligible && auto_qualified),
         BucketsMode::On if !eligibility.decode_graphs => {
             Err("glm5: DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on".into())
         }
@@ -122,7 +142,33 @@ pub fn glm_resolve(
     decode_graphs: bool,
     buckets: bool,
 ) -> Result<Resolved, Error> {
-    let measured = glm_default(family, ranks, rank, buckets);
+    glm_resolve_for_rows(
+        text,
+        extra_text,
+        cap_text,
+        family,
+        ranks,
+        rank,
+        GLM_BUCKET_QUALIFIED_MAX_ROWS,
+        decode_graphs,
+        buckets,
+    )
+}
+
+/// [`glm_resolve`] with explicit `decode_rows` scaling for wide decode modes (`> 64`).
+#[allow(clippy::too_many_arguments)]
+pub fn glm_resolve_for_rows(
+    text: Option<&str>,
+    extra_text: Option<&str>,
+    cap_text: Option<&str>,
+    family: GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    decode_rows: u32,
+    decode_graphs: bool,
+    buckets: bool,
+) -> Result<Resolved, Error> {
+    let measured = glm_default_for_rows(family, ranks, rank, decode_rows, buckets);
     if decode_graphs {
         resolve_working_set(text, extra_text, cap_text, rank, measured)
     } else {
@@ -144,13 +190,28 @@ pub fn glm_current(
     decode_graphs: bool,
     buckets: bool,
 ) -> Result<Resolved, Error> {
+    glm_current_for_rows(family, ranks, rank, GLM_BUCKET_QUALIFIED_MAX_ROWS, decode_graphs, buckets)
+}
+
+/// [`glm_current`] with explicit `decode_rows` scaling for wide decode modes (`> 64`).
+pub fn glm_current_for_rows(
+    family: GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    decode_rows: u32,
+    decode_graphs: bool,
+    buckets: bool,
+) -> Result<Resolved, Error> {
     if !decode_graphs {
-        return glm_resolve(None, None, None, family, ranks, rank, false, buckets);
+        return glm_resolve_for_rows(None, None, None, family, ranks, rank, decode_rows, false, buckets);
     }
     let text = read("GPU_GRAPH_RESERVE")?;
     let extra = read("GPU_GRAPH_RESERVE_EXTRA")?;
     let cap = read("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
-    glm_resolve(text.as_deref(), extra.as_deref(), cap.as_deref(), family, ranks, rank, true, buckets)
+    glm_resolve_for_rows(
+        text.as_deref(), extra.as_deref(), cap.as_deref(),
+        family, ranks, rank, decode_rows, true, buckets,
+    )
 }
 /// Per-device V4.1 measured C1 working set under shipping settings (rank-local
 /// prewarm intact), scaled by the number of decode lanes sharing the device.
@@ -978,9 +1039,11 @@ mod tests {
                                     && attention != AttentionPlacement::Layers
                                     && !exlr8_native
                                     && !static_w8a8_mlp;
+                                let auto_expected =
+                                    eligible && decode_rows <= GLM_BUCKET_QUALIFIED_MAX_ROWS;
                                 match (mode, glm_buckets(mode, eligibility)) {
                                     (BucketsMode::Off, Ok(active)) => assert!(!active),
-                                    (BucketsMode::Auto, Ok(active)) => assert_eq!(active, eligible),
+                                    (BucketsMode::Auto, Ok(active)) => assert_eq!(active, auto_expected),
                                     (BucketsMode::On, Ok(active)) => {
                                         assert!(eligible && active, "{eligibility:?}");
                                     }
@@ -999,6 +1062,8 @@ mod tests {
         // Check each individual refusal message on `BucketsMode::On`.
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(false, 64))
             .unwrap_err().contains("requires DECODE_GRAPHS=on"));
+        // Wide m128 stays exact-row under Auto until qualified, while On opts in explicitly.
+        assert!(!glm_buckets(BucketsMode::Auto, GlmBucketEligibility::rank_local(true, 128)).unwrap());
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(true, 128)).unwrap());
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(true, 129))
             .unwrap_err().contains("DECODE_ROWS"));

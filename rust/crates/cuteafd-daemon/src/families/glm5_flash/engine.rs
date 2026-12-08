@@ -2021,15 +2021,34 @@ impl<'a> GlmfEngine<'a> {
     pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
         BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
+    /// Whether `DECODE_GRAPH_BUCKETS=auto` is physically qualified for `(ranks, decode_rows)`.
+    /// Single-GPU wide decode (`<= 128`) and 2xRTX `m64` (`<= 64`) are qualified; newly widened
+    /// 2xRTX `m128` stays exact-row under `auto` until measured while `on` opts in explicitly.
+    pub(crate) const fn buckets_qualified_for(ranks: usize, decode_rows: usize) -> bool {
+        ranks <= 1 || decode_rows <= DECODE_ROWS
+    }
+
     /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
     /// extended with `[96, 128]` for wide decode) after peer, core, native, and attention placement
     /// are attached. Returns whether bucketed decode graphs are active.
     pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
         self.decode_graph_buckets = mode;
+        let effective = match mode {
+            DecodeGraphBuckets::Auto if !Self::buckets_qualified_for(self.ranks(), self.decode_rows) => {
+                tracing::info!(
+                    family = "glm5_flash",
+                    ranks = self.ranks(),
+                    decode_rows = self.decode_rows,
+                    "decode graph buckets: auto keeps exact-row graphs for wide 2xRTX decode until measured"
+                );
+                DecodeGraphBuckets::Off
+            }
+            other => other,
+        };
         let buckets = zero_waste_row_buckets(self.decode_rows);
         let active = resolve_decode_graph_buckets(
             "glm5_flash",
-            mode,
+            effective,
             self.use_graphs,
             buckets,
             || self.live_decode_requirements(),
@@ -6704,5 +6723,13 @@ mod decode_extent_tests {
         assert_eq!(request.rows[63].row_id, 127);
         assert_eq!(request.rows[63].route_offset, 63 * 8);
         Ok(())
+    }
+
+    #[test]
+    fn buckets_qualified_for_gates_wide_two_gpu_auto() {
+        assert!(GlmfEngine::buckets_qualified_for(1, 64));
+        assert!(GlmfEngine::buckets_qualified_for(1, 128));
+        assert!(GlmfEngine::buckets_qualified_for(2, 64));
+        assert!(!GlmfEngine::buckets_qualified_for(2, 128));
     }
 }

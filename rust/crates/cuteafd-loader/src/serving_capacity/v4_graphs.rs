@@ -136,10 +136,23 @@ pub fn v4_layout(gpus: usize, sparks: bool) -> Result<V4GraphLayout, String> {
     V4GraphLayout::of(gpus, sparks)
 }
 
+/// Baseline decode capacity covered by the checked-in `v4_prewarm.json` trace cards.
+pub const DECODE_ROWS: usize = 64;
+
 /// Whether this shape's numbers come from its own trace card. Startup warns
 /// when they do not.
 pub fn v4_traced(gpus: usize, sparks: bool) -> Result<bool, String> {
     Ok(layout_entry(v4_layout(gpus, sparks)?).traced)
+}
+
+/// Whether this shape and `decode_rows` are covered by a measured trace card.
+/// Checked-in V4 traces cover `decode_rows <= 64`; wider modes (`128`) scale the
+/// reserve conservatively and warn that their reserve is provisional.
+pub fn v4_traced_for_rows(gpus: usize, sparks: bool, decode_rows: usize) -> Result<bool, String> {
+    if decode_rows > DECODE_ROWS {
+        return Ok(false);
+    }
+    v4_traced(gpus, sparks)
 }
 
 /// Per-rank graph reserve: the prewarm arena plus its tail, further widened by
@@ -147,12 +160,38 @@ pub fn v4_traced(gpus: usize, sparks: bool) -> Result<bool, String> {
 /// on every coordinator device, and `gpuN=` selectors override individual ranks.
 /// `decode_graphs = false` charges nothing (`graph_reserve::disabled(rank)`).
 pub fn v4_reserves(gpus: usize, sparks: bool, decode_graphs: bool) -> Result<Vec<u64>, String> {
-    Ok(v4_reserve_policies(gpus, sparks, decode_graphs)?.into_iter().map(|reserve| reserve.bytes).collect())
+    v4_reserves_for_rows(gpus, sparks, decode_graphs, DECODE_ROWS)
+}
+
+/// [`v4_reserves`] with explicit `decode_rows` scaling for wide decode (`> 64`).
+pub fn v4_reserves_for_rows(
+    gpus: usize,
+    sparks: bool,
+    decode_graphs: bool,
+    decode_rows: usize,
+) -> Result<Vec<u64>, String> {
+    Ok(v4_reserve_policies_for_rows(gpus, sparks, decode_graphs, decode_rows)?
+        .into_iter()
+        .map(|reserve| reserve.bytes)
+        .collect())
 }
 
 /// The same reserves with where each number came from, for startup logs.
 pub fn v4_reserve_policies(gpus: usize, sparks: bool, decode_graphs: bool)
     -> Result<Vec<crate::placement::graph_reserve::Resolved>, String> {
+    v4_reserve_policies_for_rows(gpus, sparks, decode_graphs, DECODE_ROWS)
+}
+
+/// [`v4_reserve_policies`] scaled for `decode_rows`: `<= 64` uses the exact
+/// `m64` trace card; `> 64` scales the base (or provisional extra when base is 0)
+/// proportionally by `decode_rows / 64` rounded to 2 MiB chunks so wide exact-row
+/// decode never silently reuses `m64` residency.
+pub fn v4_reserve_policies_for_rows(
+    gpus: usize,
+    sparks: bool,
+    decode_graphs: bool,
+    decode_rows: usize,
+) -> Result<Vec<crate::placement::graph_reserve::Resolved>, String> {
     let layout = v4_layout(gpus, sparks)?;
     if !decode_graphs {
         return Ok((0..layout.ranks()).map(crate::placement::graph_reserve::disabled).collect());
@@ -162,8 +201,24 @@ pub fn v4_reserve_policies(gpus: usize, sparks: bool, decode_graphs: bool)
     if base.len() != layout.ranks() || extra.len() != layout.ranks() {
         return Err(format!("V4 prewarm list {} ranks disagree", layout.key()));
     }
-    (0..layout.ranks()).map(|rank| crate::placement::graph_reserve::current(
-        rank, false, base[rank], extra[rank]).map_err(|error| error.to_string())).collect()
+    const CHUNK: u64 = 2 << 20;
+    let wide = decode_rows > DECODE_ROWS;
+    let scale = |bytes: u64| -> u64 {
+        if !wide || bytes == 0 {
+            return bytes;
+        }
+        ((u128::from(bytes) * u128::from(decode_rows as u64)).div_ceil(u128::from(DECODE_ROWS as u64)) as u64)
+            .next_multiple_of(CHUNK)
+    };
+    (0..layout.ranks()).map(|rank| {
+        let (rank_base, rank_extra) = if base[rank] > 0 {
+            (scale(base[rank]), extra[rank])
+        } else {
+            (0, scale(extra[rank]))
+        };
+        crate::placement::graph_reserve::current(rank, false, rank_base, rank_extra)
+            .map_err(|error| error.to_string())
+    }).collect()
 }
 
 /// Per-rank bootstrap estimate, for a device with no measured capture yet.
@@ -360,6 +415,22 @@ mod tests {
         }
         assert!(v4_traced(3, true).is_err());
         assert!(v4_traced(0, false).is_err());
+    }
+
+    #[test]
+    fn wide_decode_scales_reserves_and_marks_untraced() {
+        for (gpus, sparks) in [(1, true), (1, false), (2, true), (2, false)] {
+            assert_eq!(v4_traced_for_rows(gpus, sparks, 64).unwrap(), v4_traced(gpus, sparks).unwrap());
+            assert!(!v4_traced_for_rows(gpus, sparks, 128).unwrap(), "{gpus}x{sparks} m128 must be provisional");
+            let base = v4_reserves(gpus, sparks, true).unwrap();
+            assert_eq!(v4_reserves_for_rows(gpus, sparks, true, 64).unwrap(), base);
+            let wide = v4_reserves_for_rows(gpus, sparks, true, 128).unwrap();
+            assert_eq!(wide.len(), gpus);
+            for rank in 0..gpus {
+                assert!(wide[rank] > base[rank], "{gpus}x{sparks} rank {rank}: {wide:?} vs {base:?}");
+            }
+            assert_eq!(v4_reserves_for_rows(gpus, sparks, false, 128).unwrap(), vec![0; gpus]);
+        }
     }
 
     const fn gib(hundredths: u64) -> u64 { hundredths * (1 << 30) / 100 }

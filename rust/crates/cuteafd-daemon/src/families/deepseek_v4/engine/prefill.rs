@@ -128,7 +128,7 @@ impl UnitHooks<'_, '_, '_, '_, '_> {
         }
         // Every close but the unit's last fuses the next layer's attention mHC pre into the
         // lane; that layer's attention (on both ranks) then skips its own.
-        let close = chained_close(layer, &unit.layers, e.prefill_rows);
+        let close = chained_close(layer, &unit.layers, super::StepPhase::Prefill);
         e.post_layer(self.w, &self.w.slots[unit.slot], unit.slot, ranks, None, rows, layer, close)?;
         if let Some(w1) = self.w1 {
             e.peer_post(layer, &w1.slots[unit.slot], unit.slot, w1, rows, close)?;
@@ -208,11 +208,11 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
         }
         if let Some(w1) = self.w1 {
             e.attention_split(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot],
-                unit.slot, self.w, rows, e.prefill_rows, pre)?;
+                unit.slot, self.w, rows, super::StepPhase::Prefill, pre)?;
             // Never pre-run the next layer on rank 1: its same-layer predecessor must publish first.
-            e.peer_front(layer, tables, &w1.slots[unit.slot], unit.slot, w1, rows, e.prefill_rows, pre)
+            e.peer_front(layer, tables, &w1.slots[unit.slot], unit.slot, w1, rows, super::StepPhase::Prefill, pre)
         } else {
-            e.attention(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot], self.w, rows, e.prefill_rows, pre)
+            e.attention(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot], self.w, rows, super::StepPhase::Prefill, pre)
         }
     }
 
@@ -221,10 +221,10 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
         let slot = &self.w.slots[unit.slot];
         let ranks = if e.skip_routed {
             e.shared_ffn(layer, self.w, slot, Scalar::I32(unit.rows.len() as i32),
-                e.prefill_rows, &e.weights.layers[layer])?;
+                super::StepPhase::Prefill, &e.weights.layers[layer])?;
             SKIPPED_EXPERTS
         } else {
-            e.local_experts(layer, unit.rows.len(), self.w, slot, e.prefill_rows, unit.slot)?;
+            e.local_experts(layer, unit.rows.len(), self.w, slot, super::StepPhase::Prefill, unit.slot)?;
             LOCAL_EXPERTS
         };
         // The local output is hook-local and consumed before the next unit runs.
@@ -239,7 +239,7 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
                 m.tables.main_slots[0] as usize / (e.shape.ring_pages * metadata::SOURCE_PAGE_TOKENS))).collect());
         let wave = e.wave_send(layer, unit.rows.len(), self.w, (self.placement.len + unit.rows.start) as u64, members, transport)?;
         e.shared_ffn(layer, self.w, &self.w.slots[unit.slot], Scalar::I32(unit.rows.len() as i32),
-            e.prefill_rows, &e.weights.layers[layer])?;
+            super::StepPhase::Prefill, &e.weights.layers[layer])?;
         Ok(wave)
     }
 
@@ -284,10 +284,10 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
         let e = self.engine;
         if let Some(members) = self.packed {
             for member in members {
-                e.write_draft_kv(self.w, &member.views[0], member.segment.rows, e.prefill_rows)?;
+                e.write_draft_kv(self.w, &member.views[0], member.segment.rows, super::StepPhase::Prefill)?;
             }
         } else if retains_draft_rows(&unit.rows, self.tokens.len()) {
-            e.write_draft_kv(self.w, &self.w.slots[unit.slot], unit.rows.len(), e.prefill_rows)?;
+            e.write_draft_kv(self.w, &self.w.slots[unit.slot], unit.rows.len(), super::StepPhase::Prefill)?;
         }
         if self.w1.is_some() {
             // Rank 0 must join the peer's last reader before reusing this slot's entry residual.

@@ -1467,7 +1467,7 @@ mod program_selection_tests {
                                 for ratio in ["4", "128"] {
                                     for program in ["prefill", "continuation"] {
                                         if template.contains("{}") {
-                                            assert!(line.contains("self.kernel_rows(cap)") || line.contains("self.prefill_kernel_rows"),
+                                            assert!(line.contains("self.kernel_rows(phase)") || line.contains("self.prefill_kernel_rows"),
                                                 "unrecognized positional dispatch capacity: {line}");
                                         }
                                         let suffix = template.replace("{cap}", cap).replace("{}", cap).replace("{mode}", mode)

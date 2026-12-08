@@ -1701,8 +1701,8 @@ pub(crate) fn attach_reserve(
         eligibility,
         requested,
         active,
-        |buckets| cuteafd_loader::placement::graph_reserve::glm_current(
-            family, ranks, rank, eligibility.decode_graphs, buckets,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_current_for_rows(
+            family, ranks, rank, eligibility.decode_rows, eligibility.decode_graphs, buckets,
         ),
     )
 }
@@ -1726,8 +1726,9 @@ fn attach_reserve_with_overrides(
         eligibility,
         requested,
         active,
-        |buckets| cuteafd_loader::placement::graph_reserve::glm_resolve(
-            override_text, extra_text, cap_text, family, ranks, rank, eligibility.decode_graphs, buckets,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_resolve_for_rows(
+            override_text, extra_text, cap_text, family, ranks, rank,
+            eligibility.decode_rows, eligibility.decode_graphs, buckets,
         ),
     )
 }

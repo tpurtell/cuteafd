@@ -294,10 +294,10 @@ impl<'a> Engine<'a> {
                 self.context_units.borrow_mut()[0][rank] = context.clone();
             }
             self.attention_front(0, layer, &self.weights.layers[layer], &member.tables,
-                &member.views[0], w, rows, self.prefill_rows, pre)?;
+                &member.views[0], w, rows, super::StepPhase::Prefill, pre)?;
             if let Some(w1) = w1 {
                 self.attention_front(1, layer, &self.peer()?.layers[layer], &member.tables,
-                    &member.views[1], w1, rows, self.prefill_rows, pre)?;
+                    &member.views[1], w1, rows, super::StepPhase::Prefill, pre)?;
                 self.attention_sum(0, layer, 0, w, rows)?;
                 self.attention_sum(1, layer, 0, w1, rows)?;
             }
@@ -333,7 +333,7 @@ impl<'a> Engine<'a> {
                     total * self.cfg.dim * 2, self.stream_of(rank)) }
             })?;
             let weights = if rank == 0 { &self.weights.layers[layer] } else { &self.peer()?.layers[layer] };
-            self.attention_back(rank, layer, false, weights, lane, work, rows, self.prefill_rows, work.delta.buffer.ptr)?;
+            self.attention_back(rank, layer, super::StepPhase::Prefill, weights, lane, work, rows, work.delta.buffer.ptr)?;
             if rank == 1 {
                 self.run_on(1, weights.ffn_split, &format!("shared_ffn_m{}", self.prefill_kernel_rows), &[
                     ("x", work.y.buffer.ptr), ("w13", weights.ptr("w13")?), ("w13_scale", weights.ptr("w13_scale")?),

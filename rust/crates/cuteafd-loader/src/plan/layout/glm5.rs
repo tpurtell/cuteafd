@@ -1706,8 +1706,8 @@ mod tests {
                 assert!(r_refused.hints.iter().any(|h| h.what.contains("requires DECODE_GRAPHS=on")),
                     "{label}: {:?}", r_refused.hints);
 
-                // Valid `options.decode_rows` up to `WIDE_DECODE_ROWS` (128) keep the admitted
-                // bucketed reserves, while `decode_rows = 256` is rejected up front by `PlanInput::plan`.
+                // Valid `options.decode_rows <= 64` keep the admitted m64 bucketed reserves,
+                // while `decode_rows = 256` is rejected up front by `PlanInput::plan`.
                 if label.starts_with("glm53") {
                     for mode in [BucketsMode::Auto, BucketsMode::On] {
                         let custom_rows = LayoutOptions {

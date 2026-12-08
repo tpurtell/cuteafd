@@ -12,7 +12,7 @@
 //! affects draft quality, never the verified output). The last stage's
 //! mHC head, the shared vocabulary head and the Markov head then pick the
 //! drafts greedily on the device.
-use super::{Close, Dev, Engine, UnitSlot, Workspace, LOCAL_EXPERTS, TAP_ROWS};
+use super::{Close, Dev, Engine, StepPhase, UnitSlot, Workspace, LOCAL_EXPERTS, TAP_ROWS};
 use crate::families::deepseek_v4::local::LocalLayer;
 use crate::families::deepseek_v4::metadata::WINDOW;
 use crate::families::deepseek_v4::pool::Placement;
@@ -73,7 +73,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Writes every stage's main KV for the lane's tapped rows.
-    pub(super) fn write_draft_kv(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, t: usize, cap: usize) -> Result<()> {
+    pub(super) fn write_draft_kv(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, t: usize, phase: StepPhase) -> Result<()> {
         let Some(dspark) = self.weights.dspark.as_ref().filter(|_| self.draft_ready()) else { return Ok(()) };
         let (h, n) = (self.cfg.dim, t.min(TAP_ROWS));
         let k = self.cfg.dspark_target_layer_ids.len() * h;
@@ -86,7 +86,7 @@ impl<'a> Engine<'a> {
         let first = t - n;
         for (stage, weights) in dspark.stages.iter().enumerate() {
             let cache = &self.pools[self.cfg.n_layers + stage];
-            self.run(&format!("producer_m{}", self.kernel_rows(cap)), &[
+            self.run(&format!("producer_m{}", self.kernel_rows(phase)), &[
                 ("hidden", w.main_x.buffer.ptr), ("positions", offset(&lane.tables.positions, first * 8)),
                 ("main_slots", offset(&lane.tables.main_slots, first * 8)), ("cos_sin", self.rope_window.buffer.ptr),
                 ("w_qkv", weights.ptr("w_qkv")?), ("w_qkv_scale", weights.ptr("w_qkv_scale")?),
@@ -165,7 +165,8 @@ impl<'a> Engine<'a> {
         bytes(super::bytes_of(&first), &w.first_tokens)?;
         // The mHC streams start as four copies of each input's embedding.
         self.embedding.embed(inputs, w.draft_ids.buffer, 4, lane.stream_a.buffer, self.stream)?;
-        let cap = self.decode_rows;
+        let phase = StepPhase::Decode;
+        let cap = self.kernel_rows(phase);
         let scalar = Scalar::I32(rows as i32);
         for (stage, weights) in dspark.stages.iter().enumerate() {
             let layer = self.cfg.n_layers + stage;
@@ -176,7 +177,7 @@ impl<'a> Engine<'a> {
                 ("base", weights.ptr("attn.base")?), ("norm", weights.ptr("attn.norm")?), ("post", lane.post.buffer.ptr),
                 ("comb", lane.comb.buffer.ptr), ("y", w.y.buffer.ptr), ("scratch", w.scratch.buffer.ptr),
             ], &[scalar])?;
-            self.run(&format!("producer_m{}", self.kernel_rows(cap)), &[
+            self.run(&format!("producer_m{}", self.kernel_rows(phase)), &[
                 ("hidden", w.y.buffer.ptr), ("positions", m.positions.buffer.ptr), ("main_slots", m.main_slots.buffer.ptr),
                 ("cos_sin", self.rope_window.buffer.ptr), ("w_qkv", weights.ptr("w_qkv")?),
                 ("w_qkv_scale", weights.ptr("w_qkv_scale")?), ("w_q", weights.ptr("w_q")?),
@@ -204,7 +205,7 @@ impl<'a> Engine<'a> {
                 ("post", lane.post.buffer.ptr), ("comb", lane.comb.buffer.ptr), ("y", w.y.buffer.ptr),
                 ("scratch", w.scratch.buffer.ptr),
             ], &[scalar])?;
-            let router = self.router_scores_program(true, cap);
+            let router = self.router_scores_program(phase);
             self.run(&router, &[
                 ("x", w.y.buffer.ptr), ("w", weights.ptr("gate")?), ("logits", w.logits.buffer.ptr),
             ], &[scalar])?;
@@ -219,7 +220,7 @@ impl<'a> Engine<'a> {
                 ("source_ptr", w.y.buffer.ptr), ("values_ptr", w.wire.buffer.ptr),
                 ("scale_rows_ptr", offset(&w.wire, h)), ("scale_mma_ptr", w.dummy.buffer.ptr),
             ], &[scalar, Scalar::I32(grid as i32)])?;
-            self.shared_ffn(layer, w, lane, scalar, cap, weights)?;
+            self.shared_ffn(layer, w, lane, scalar, phase, weights)?;
             if self.tp2.as_ref().is_some_and(|tp2| tp2.has_stages(self.cfg.n_layers, dspark.stages.len())) {
                 self.draft_tp2_experts(layer, rows, w, lane)?;
                 self.post(w, lane, 1, scalar, layer, Close::Post)?;

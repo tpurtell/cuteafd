@@ -1233,8 +1233,16 @@ impl<'a> GlmEngine<'a> {
     /// otherwise; `on` fails closed on anything missing; `off` stays exact-row.
     pub(crate) const QUALIFIED: bool = true;
 
-    /// Resolves the effective bucket mode for GLM 5.3 / ML4: `auto` on an unqualified build stays
-    /// exact-row.
+    /// Whether `DECODE_GRAPH_BUCKETS=auto` is physically qualified for `decode_rows`.
+    /// Stage 2 (#315) qualified `decode_rows <= 64`; wide decode (`65..=128`) stays
+    /// exact-row under `auto` until wide bucket qualification clears, while explicit
+    /// `DECODE_GRAPH_BUCKETS=on` allows opt-in validation.
+    pub(crate) const fn qualified_for(decode_rows: usize) -> bool {
+        Self::QUALIFIED && decode_rows <= DECODE_ROWS
+    }
+
+    /// Resolves the effective bucket mode for GLM 5.3 / ML4: `auto` on an unqualified build
+    /// or unmeasured wide decode capacity stays exact-row.
     pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
         match requested {
             DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
@@ -1252,11 +1260,11 @@ impl<'a> GlmEngine<'a> {
         self.use_graphs = enabled;
     }
 
-    /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`)
-    /// after peer, context, core, native, and local-expert attachments complete.
-    /// Returns whether bucketed decode graphs are active.
+    /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
+    /// extended with `[96, 128]` for explicit `on` under wide decode) after peer, context, core,
+    /// native, and local-expert attachments complete. Returns whether bucketed decode graphs are active.
     pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
-        let effective = Self::effective_mode(mode, Self::QUALIFIED);
+        let effective = Self::effective_mode(mode, Self::qualified_for(self.decode_rows));
         let buckets = zero_waste_row_buckets(self.decode_rows);
         let family = self.cfg.family_id();
         // Base projection thresholds depend only on already-loaded base specs; collecting them
@@ -5845,77 +5853,88 @@ mod live_bucket_tests {
         };
 
         let mut outcomes = std::collections::BTreeSet::new();
-        for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
-            for decode_graphs in [false, true] {
-                for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
-                    for exlr8_native in [false, true] {
-                        for static_w8a8_mlp in [false, true] {
-                            let eligibility = GlmBucketEligibility {
-                                decode_graphs,
-                                decode_rows: DECODE_ROWS as u32,
-                                attention,
-                                exlr8_native,
-                                static_w8a8_mlp,
-                            };
-                            let planned = glm_buckets(mode.into(), eligibility);
-                            let effective = GlmEngine::effective_mode(mode, GlmEngine::QUALIFIED);
-                            let layer = GlmLayerLiveSpec {
-                                dense: true,
-                                full_indexer: true,
-                                rope: true,
-                                owns_kv: true,
-                                split: true,
-                                attention_split: true,
-                                w8a8_mlp: static_w8a8_mlp,
-                                core_qa: false,
-                                core_qb: false,
-                                core_kva: false,
-                                core_index_q: false,
-                                core_o: false,
-                                core_gate: false,
-                                core_gate_inter: None,
-                                core_split_o: false,
-                                core_split_down: false,
-                                bf16_q_b: false,
-                                bf16_iq: false,
-                                bf16_o: false,
-                                bf16_gate_up: false,
-                            };
-                            let engine = resolve_decode_graph_buckets(
-                                "glm5",
-                                effective,
-                                decode_graphs,
-                                buckets,
-                                || {
-                                    if let Some(reqs) = glm_live_decode_precheck(
-                                        attention == AttentionPlacement::Layers,
-                                        exlr8_native,
-                                    ) {
-                                        return reqs;
+        for decode_rows in [DECODE_ROWS, WIDE_DECODE_ROWS] {
+            let buckets = zero_waste_row_buckets(decode_rows);
+            let mut caps = caps.clone();
+            caps.decode_rows = decode_rows;
+            for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
+                for decode_graphs in [false, true] {
+                    for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
+                        for exlr8_native in [false, true] {
+                            for static_w8a8_mlp in [false, true] {
+                                let eligibility = GlmBucketEligibility {
+                                    decode_graphs,
+                                    decode_rows: decode_rows as u32,
+                                    attention,
+                                    exlr8_native,
+                                    static_w8a8_mlp,
+                                };
+                                let planned = glm_buckets(mode.into(), eligibility);
+                                let effective = GlmEngine::effective_mode(mode, GlmEngine::qualified_for(decode_rows));
+                                let layer = GlmLayerLiveSpec {
+                                    dense: true,
+                                    full_indexer: true,
+                                    rope: true,
+                                    owns_kv: true,
+                                    split: true,
+                                    attention_split: true,
+                                    w8a8_mlp: static_w8a8_mlp,
+                                    core_qa: false,
+                                    core_qb: false,
+                                    core_kva: false,
+                                    core_index_q: false,
+                                    core_o: false,
+                                    core_gate: false,
+                                    core_gate_inter: None,
+                                    core_split_o: false,
+                                    core_split_down: false,
+                                    bf16_q_b: false,
+                                    bf16_iq: false,
+                                    bf16_o: false,
+                                    bf16_gate_up: false,
+                                };
+                                let engine = resolve_decode_graph_buckets(
+                                    "glm5",
+                                    effective,
+                                    decode_graphs,
+                                    buckets,
+                                    || {
+                                        if let Some(reqs) = glm_live_decode_precheck(
+                                            attention == AttentionPlacement::Layers,
+                                            exlr8_native,
+                                        ) {
+                                            return reqs;
+                                        }
+                                        evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
+                                    },
+                                    aligned,
+                                );
+                                match engine {
+                                    Ok(active) => assert_eq!(
+                                        planned, Ok(active),
+                                        "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}"
+                                    ),
+                                    Err(error) => {
+                                        assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
+                                        assert!(
+                                            planned.is_err(),
+                                            "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}: {error:#}"
+                                        );
                                     }
-                                    evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
-                                },
-                                aligned,
-                            );
-                            match engine {
-                                Ok(active) => assert_eq!(
-                                    planned, Ok(active),
-                                    "{mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}"
-                                ),
-                                Err(error) => {
-                                    assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
-                                    assert!(
-                                        planned.is_err(),
-                                        "{mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}: {error:#}"
-                                    );
+                                }
+                                if decode_rows == DECODE_ROWS {
+                                    outcomes.insert((format!("{mode:?}"), decode_graphs, planned.ok()));
                                 }
                             }
-                            outcomes.insert((format!("{mode:?}"), decode_graphs, planned.ok()));
                         }
                     }
                 }
             }
         }
+        // Wide m128 stays exact-row under Auto until qualified, while On activates.
+        assert!(!GlmEngine::qualified_for(WIDE_DECODE_ROWS));
+        assert_eq!(glm_buckets(DecodeGraphBuckets::Auto.into(), GlmBucketEligibility::rank_local(true, 128)), Ok(false));
+        assert_eq!(glm_buckets(DecodeGraphBuckets::On.into(), GlmBucketEligibility::rank_local(true, 128)), Ok(true));
         // Both outcomes occur under Auto and On with graphs enabled, so the sweep is non-vacuous.
         assert!(outcomes.contains(&("Auto".into(), true, Some(true)))
             && outcomes.contains(&("Auto".into(), true, Some(false))));

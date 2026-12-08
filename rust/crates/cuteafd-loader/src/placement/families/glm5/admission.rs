@@ -7,7 +7,7 @@ use crate::placement::inventory::{FigureAttribution, FigureIdentity, MemoryFigur
 use crate::placement::{AttentionPlacement, GraphRank, GraphSet, LayerMode, planner::*};
 use cuteafd_core::memory_layout::Basis;
 use crate::serving_capacity::glm_graphs::{GlmGraphLayer, GlmPrewarmFamily,
-    glm_bootstrap_bytes, glm_working_set};
+    glm_bootstrap_bytes, glm_working_set_for_rows};
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1823,7 +1823,7 @@ impl StartupGraphs {
         let mut bootstraps = Vec::with_capacity(gpus);
         let mut soft_caps = Vec::with_capacity(gpus);
         for rank in 0..gpus {
-            let measured = glm_working_set(family, gpus, rank, buckets);
+            let measured = glm_working_set_for_rows(family, gpus, rank, eligibility.decode_rows, buckets);
             let bootstrap = glm_bootstrap_bytes(family, gpus, rank);
             let policy = crate::placement::graph_reserve::current_working_set(rank, measured)
                 .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
@@ -1855,11 +1855,15 @@ impl StartupGraphs {
 
     /// This layout's checked-in working-set inputs before user overrides.
     pub fn default_reserve(&self, rank: usize) -> crate::placement::graph_reserve::WorkingSet {
-        crate::placement::graph_reserve::glm_default(self.family, self.ranks.len(), rank, self.buckets)
+        crate::placement::graph_reserve::glm_default_for_rows(
+            self.family, self.ranks.len(), rank, self.eligibility.decode_rows, self.buckets,
+        )
     }
 
     pub fn reserve_policy(&self, rank: usize) -> Result<crate::placement::graph_reserve::Resolved, Refusal> {
-        crate::placement::graph_reserve::glm_current(self.family, self.ranks.len(), rank, self.enabled, self.buckets)
+        crate::placement::graph_reserve::glm_current_for_rows(
+            self.family, self.ranks.len(), rank, self.eligibility.decode_rows, self.enabled, self.buckets,
+        )
             .map_err(|error| Refusal::InvalidFact(error.to_string()))
     }
 

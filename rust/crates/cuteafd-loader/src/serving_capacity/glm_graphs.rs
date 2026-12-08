@@ -91,6 +91,29 @@ pub fn glm_working_set(family: GlmPrewarmFamily, ranks: usize, rank: usize, buck
     WorkingSet { w1: w1_mib << 20, step_growth, capture_growth: capture_growth_mib << 20 }
 }
 
+/// Working-set inputs scaled for `decode_rows` (`<= 64` returns the exact measured `m64`
+/// inputs; wider modes such as `DECODE_ROWS=128` have no measured wide bucket plateau yet,
+/// so both exact-row and opt-in wide bucketed launches scale the exact-row `m64` working
+/// set proportionally by `decode_rows / 64`, 2 MiB chunk-aligned, as an honest upper bound).
+pub fn glm_working_set_for_rows(
+    family: GlmPrewarmFamily,
+    ranks: usize,
+    rank: usize,
+    decode_rows: u32,
+    buckets: bool,
+) -> WorkingSet {
+    if decode_rows <= DECODE_ROWS as u32 {
+        return glm_working_set(family, ranks, rank, buckets);
+    }
+    const CHUNK: u64 = 2 << 20;
+    let base = glm_working_set(family, ranks, rank, false);
+    let rows = u64::from(decode_rows);
+    let denom = DECODE_ROWS as u64;
+    let w1 = (base.w1 * rows).div_ceil(denom).next_multiple_of(CHUNK);
+    let step_growth = (base.step_growth * rows).div_ceil(denom);
+    WorkingSet { w1, step_growth, capture_growth: base.capture_growth }
+}
+
 /// Initial per-executable byte estimate before the device controller observes live captures
 /// (seeded from measured C1 census per-graph averages).
 pub fn glm_bootstrap_bytes(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> u64 {
@@ -217,6 +240,16 @@ mod tests {
             assert!(on.bytes >= on_ws.w1 + (104 << 20));
             assert_eq!(off.bytes - on.bytes, reclaimed_mib << 20,
                 "{family:?} {ranks}x/{rank} reclaimed bytes");
+
+            // Wide decode (m128) scales the exact-row working set proportionally and never
+            // claims the smaller m64 7-bucket plateau.
+            let wide_off = glm_working_set_for_rows(family, ranks, rank, 128, false);
+            let wide_on = glm_working_set_for_rows(family, ranks, rank, 128, true);
+            assert_eq!(wide_off, wide_on, "{family:?} {ranks}x/{rank} wide m128 keeps exact-row upper bound");
+            assert_eq!(wide_off.w1, off_ws.w1 * 2);
+            assert_eq!(wide_off.step_growth, off_ws.step_growth * 2);
+            assert_eq!(wide_off.capture_growth, off_ws.capture_growth);
+            assert!(wide_off.w1 > on_ws.w1);
         }
     }
 

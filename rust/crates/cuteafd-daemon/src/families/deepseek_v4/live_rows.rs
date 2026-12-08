@@ -50,6 +50,13 @@ pub(crate) const ROUTER_SKINNY_MAX_ROWS: usize = 64;
 /// Maximum admitted wide-decode capacity for DeepSeek V4 live bucketed segments.
 pub(crate) const WIDE_DECODE_MAX_ROWS: usize = 128;
 
+/// Whether `DECODE_GRAPH_BUCKETS=auto` is physically qualified for `decode_rows`.
+/// `#317` qualified `decode_rows <= 64`; wide decode (`65..=128`) stays exact-row under
+/// `auto` until wide bucket qualification clears, while explicit `on` opts in.
+pub(crate) const fn qualified_for(decode_rows: usize) -> bool {
+    QUALIFIED && decode_rows <= ROUTER_SKINNY_MAX_ROWS
+}
+
 /// The mode V4 resolves: `auto` on an unqualified family stays exact-row.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
     match requested {
@@ -353,7 +360,10 @@ mod tests {
         assert!(wide_bases.iter().any(|b| b == "dsv4f_compressor_continuation_c128_m128"));
         let wide_table = table(&wide, true);
         assert_eq!(probe(&wide, |name| Ok(wide_table.get(name)), |_| true), ready());
-        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 128,
+        assert!(resolve(DecodeGraphBuckets::On, qualified_for(128), true, 128,
+            || probe(&wide, |name| Ok(wide_table.get(name)), |_| true)).unwrap());
+        assert!(!qualified_for(128) && qualified_for(64));
+        assert!(!resolve(DecodeGraphBuckets::Auto, qualified_for(128), true, 128,
             || probe(&wide, |name| Ok(wide_table.get(name)), |_| true)).unwrap());
         let too_wide = Layout { decode_rows: 129, ..layout() };
         let too_wide_table = table(&too_wide, true);

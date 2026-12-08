@@ -153,8 +153,9 @@ impl GraphPolicies {
         if inputs.decode_graph_buckets == BucketsMode::On && (!inputs.decode_graphs || inputs.decode_rows > 128) {
             return Err(invalid("DECODE_GRAPH_BUCKETS=on requires decode graphs and at most 128 V4 decode rows"));
         }
-        let exact = crate::serving_capacity::v4_graphs::v4_reserve_policies(
-            inputs.gpus.len(), inputs.spark_ranks > 0, inputs.decode_graphs).map_err(invalid)?;
+        let exact = crate::serving_capacity::v4_graphs::v4_reserve_policies_for_rows(
+            inputs.gpus.len(), inputs.spark_ranks > 0, inputs.decode_graphs, inputs.decode_rows as usize)
+            .map_err(invalid)?;
         let measured = inputs.decode_graphs && inputs.decode_graph_buckets != BucketsMode::Off
             && inputs.bucket_census_programs && (inputs.cfg.dim, inputs.cfg.n_layers, inputs.cfg.n_heads) == (7168, 61, 128)
             && inputs.gpus.len() == 2 && inputs.spark_ranks == 6 && attention == AttentionPlacement::Context

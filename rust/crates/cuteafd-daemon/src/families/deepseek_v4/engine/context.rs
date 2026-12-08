@@ -323,10 +323,10 @@ impl<'a> Engine<'a> {
     /// this rank's head-split `wo` partial in `delta`, as [`Self::attention_front`] does.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_decode_front(&self, rank: usize, layer: usize, weights: &LayerWeights<'_>,
-        tables: &StepTables, lane: &UnitSlot<'_>, w: &Workspace<'_>, rows: Scalar, cap: usize, pre: Pre) -> Result<()> {
+        tables: &StepTables, lane: &UnitSlot<'_>, w: &Workspace<'_>, rows: Scalar, phase: super::StepPhase, pre: Pre) -> Result<()> {
         struct Bindings<'e, 'a, 'w, 'l> {
             engine: &'e Engine<'a>, weights: &'e LayerWeights<'l>, tables: &'e StepTables, lane: &'e UnitSlot<'w>,
-            w: &'e Workspace<'w>, rank: usize, layer: usize, ordinal: usize, rows: Scalar, cap: usize, t: usize,
+            w: &'e Workspace<'w>, rank: usize, layer: usize, ordinal: usize, rows: Scalar, phase: super::StepPhase, t: usize,
             pre: Pre,
         }
         impl ContextKernels for Bindings<'_, '_, '_, '_> {
@@ -335,17 +335,17 @@ impl<'a> Engine<'a> {
                 // mHC pre and this GPU's heads' query `[t, H/2, 512]` (the exchange places it in
                 // both GPUs' assembled query), then the replicated compressor: owned groups into
                 // this GPU's pool, the peer's into its scratch rows.
-                e.attention_produce(rank, self.layer, self.weights, self.lane, w, self.rows, self.cap, self.pre)?;
+                e.attention_produce(rank, self.layer, self.weights, self.lane, w, self.rows, self.phase, self.pre)?;
                 let cache = &e.caches_on(rank)[self.layer];
                 e.compress_records(rank, self.layer, self.weights, cache, None, self.tables, self.lane, w,
-                    e.attention_rope(rank, 4), self.rows, self.cap)?;
+                    e.attention_rope(rank, 4), self.rows)?;
                 Ok(Query { values: w.query.buffer.ptr, row_pitch: e.cfg.n_heads / 2 * 512 * 2, width: None })
             }
             fn score(&mut self) -> Result<Option<Candidates>> {
                 let (e, w, rank) = (self.engine, self.w, self.rank);
                 if self.tables.c4_groups == 0 { return Ok(None); }
                 let m = &self.lane.tables;
-                e.index_produce(rank, self.weights, self.lane, w, e.attention_rope(rank, 4), self.rows, self.cap)?;
+                e.index_produce(rank, self.weights, self.lane, w, e.attention_rope(rank, 4), self.rows, self.phase)?;
                 let own = &e.context()?.ranks[rank];
                 let admitted = e.context()?.admitted_pages;
                 ensure!(admitted as u64 == cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
@@ -409,8 +409,8 @@ impl<'a> Engine<'a> {
         let t = usize::try_from(t)?;
         ensure!(t >= tables.rows, "context segment narrower than its step");
         context_decode(&split.exchange, rank, ordinal, 0, t, &mut Bindings { engine: self, weights, tables, lane,
-            w, rank, layer, ordinal, rows, cap, t, pre })?;
-        self.attention_project(rank, weights, lane, w, rows, cap)
+            w, rank, layer, ordinal, rows, phase, t, pre })?;
+        self.attention_project(rank, weights, lane, w, rows, phase)
     }
 
     /// Prefill attention of C4 layer `layer` on `rank` under context (module docs): gather the
@@ -418,7 +418,7 @@ impl<'a> Engine<'a> {
     /// GPU's completed groups into its pools. Leaves the `wo` partial in `delta`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_prefill_front(&self, rank: usize, layer: usize, weights: &LayerWeights<'_>,
-        tables: &StepTables, lane: &UnitSlot<'_>, index: usize, w: &Workspace<'_>, rows: Scalar, cap: usize,
+        tables: &StepTables, lane: &UnitSlot<'_>, index: usize, w: &Workspace<'_>, rows: Scalar, phase: super::StepPhase,
         unit: &ContextUnit, pre: Pre) -> Result<()> {
         let split = self.context()?;
         let ordinal = split.ordinal(layer).context("context attention on a non-C4 layer")?;
@@ -441,14 +441,14 @@ impl<'a> Engine<'a> {
         }
         // The unchanged head-split layer over the staging view: the compressor writes the chunk's
         // groups at their logical rows, the top-k and sparse MLA read it through an identity table.
-        self.attention_produce(rank, layer, weights, lane, w, rows, cap, pre)?;
+        self.attention_produce(rank, layer, weights, lane, w, rows, phase, pre)?;
         let cache = &self.caches_on(rank)[layer];
         let rope = self.attention_rope(rank, 4);
         let (_, indexed_cache, indexed_indices, indexed_lengths) = self.compress(rank, layer, weights, cache,
-            Some((records.ptr, keys.ptr)), tables, lane, w, rope, rows, cap)?;
-        self.attention_sparse(rank, weights, tables, lane, w, rows, cap, cache.main.buffer.ptr, indexed_cache,
+            Some((records.ptr, keys.ptr)), tables, lane, w, rope, rows, phase)?;
+        self.attention_sparse(rank, weights, tables, lane, w, rows, phase, cache.main.buffer.ptr, indexed_cache,
             indexed_indices, indexed_lengths)?;
-        self.attention_project(rank, weights, lane, w, rows, cap)?;
+        self.attention_project(rank, weights, lane, w, rows, phase)?;
         // This GPU's completed groups, staging -> pool, per plane.
         let slot = unit.packed_member.map_or(index, |member| self.prefill_waves + member);
         let commit = own.commit.get(slot).context("commit lane")?;
