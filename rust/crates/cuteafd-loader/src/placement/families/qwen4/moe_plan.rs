@@ -3262,6 +3262,174 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // #438 private CPU audit: exact m128 programs already exist in the sealed role.
+    // Do not confuse a structurally compatible receipt with numerical qualification.
+    fn check_wide_exact_twin(stem: &str, narrow: &Value, wide: &Value) -> Result<()> {
+        use serde_json::json;
+        ensure!(narrow["capacity_rows"] == 64 && wide["capacity_rows"] == 128,
+            "{stem}: width-specific export capacity");
+        let mut params = narrow["params"].clone();
+        ensure!(params["max_rows"] == 64, "{stem}: narrow parameters");
+        params["max_rows"] = json!(128);
+        ensure!(params == wide["params"], "{stem}: parameter mismatch");
+        let mut geometry = narrow["geometry"].clone();
+        if geometry.get("max_rows").is_some() {
+            ensure!(geometry["max_rows"] == 64, "{stem}: narrow max_rows");
+            geometry["max_rows"] = json!(128);
+        }
+        if stem == "index_topk" {
+            ensure!(geometry["chunk_rows"] == 64, "{stem}: narrow chunk");
+            geometry["chunk_rows"] = json!(128);
+        }
+        let mut pointers = narrow["pointers"].clone();
+        if let Some(replay_rows) = geometry.get_mut("replay_rows") {
+            ensure!(*replay_rows == 64, "{stem}: narrow replay width");
+            *replay_rows = json!(128);
+            if let Some(replay_bytes) = geometry.get_mut("replay_bytes") {
+                let bytes = replay_bytes.as_u64().context("replay_bytes")?;
+                ensure!(bytes > 0 && bytes % 4 == 0, "{stem}: invalid replay extent");
+                *replay_bytes = json!(2 * bytes);
+                let replay = pointers.as_array_mut().context("pointers")?.iter_mut()
+                    .find(|p| p["name"] == "replay").context("GDN replay pointer")?;
+                let (expected, replacement) = if stem == "gdn_commit" {
+                    (format!("[layers,{}]", bytes / 4), format!("[layers,{}]", bytes / 2))
+                } else { (format!("[{}]", bytes / 4), format!("[{}]", bytes / 2)) };
+                ensure!(replay["shape"] == expected, "{stem}: narrow GDN replay shape");
+                replay["shape"] = json!(replacement);
+            } else {
+                ensure!(stem == "ple_commit", "{stem}: unknown replay layout");
+                let channels = geometry["channels"].as_u64().context("PLE channels")?;
+                let replay = pointers.as_array_mut().context("pointers")?.iter_mut()
+                    .find(|p| p["name"] == "replay").context("PLE replay pointer")?;
+                ensure!(replay["shape"] == format!("[64,{channels}]"), "PLE narrow replay shape");
+                replay["shape"] = json!(format!("[128,{channels}]"));
+            }
+        }
+        if stem.starts_with("sparse_gqa") {
+            ensure!(geometry["route"] == "decode" && geometry["attention_plan_capacity_rows"] == 64
+                && geometry["split_max_rows"] == 64 && geometry["reduction"] == "direct",
+                "{stem}: decode reduction policy changed");
+        }
+        ensure!(wide["geometry"] == geometry && wide["pointers"] == pointers
+            && wide["scalars"] == narrow["scalars"], "{stem}: geometry or ABI drift");
+        let a = &narrow["scratch_bytes_at_capacity"];
+        let b = &wide["scratch_bytes_at_capacity"];
+        if stem.starts_with("sparse_gqa") || stem.ends_with("commit") {
+            ensure!(a == b, "{stem}: constant width scratch changed");
+        } else {
+            let bytes = a["scratch"].as_u64().context("narrow scratch")?;
+            let expected = if stem == "index_topk" {
+                // A fixed 4 KiB metadata header; the row-score plane alone doubles.
+                ensure!(bytes > 4096, "index score plane missing");
+                2 * (bytes - 4096) + 4096
+            } else { 2 * bytes };
+            ensure!(*b == json!({"scratch": expected}), "{stem}: widened scratch mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the actual sealed #313 coordinator role and Qwen4 MoE checkpoint"]
+    fn sealed_wide_exact_candidate_audit() -> Result<()> {
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?);
+        let (expert, core) = ProgramKit::beside(&manifest).context("sealed coordinator kit")?.open(false)?;
+        let model = Model::open(&snapshot)?;
+        let doc: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let entries: BTreeMap<_, _> = doc["programs"].as_array().context("programs")?.iter()
+            .map(|p| (p["name"].as_str().expect("attested program name"), p)).collect();
+        let mut stems = vec!["gdn".to_owned(), "gdn_commit".into(), "ple_commit".into(),
+            "attn_projection".into(), "attn_o".into(), "index_topk".into()];
+        stems.extend(GqaRowServingLayout::ALL.iter().map(|layout| format!("sparse_gqa{}", layout.program_suffix())));
+        for stem in &stems {
+            let narrow = format!("qwen4moe_{stem}{}", if stem.ends_with("commit") { "" } else { "_m64" });
+            let wide = format!("qwen4moe_{stem}_m128");
+            let a = *entries.get(narrow.as_str()).context("narrow program")?;
+            let b = *entries.get(wide.as_str()).context("wide program")?;
+            check_wide_exact_twin(stem, a, b)?;
+            for field in ["capacity_rows", "params", "geometry", "pointers", "scalars", "scratch_bytes_at_capacity"] {
+                let mut changed = b.clone();
+                changed.as_object_mut().unwrap().remove(field);
+                assert!(check_wide_exact_twin(stem, a, &changed).is_err(), "{stem} {field}");
+            }
+        }
+        let mut pairs = BTreeMap::new();
+        for entry in entries.values().filter(|p| p["op"] == "routed_w8a8") {
+            let p = &entry["params"];
+            let rows = p["max_rows"].as_u64().context("routed rows")?;
+            if rows != 64 && rows != 128 { continue; }
+            let key = (p["units_per_expert"].as_u64().context("units")?,
+                p["owned_units"].as_u64().context("owned")?);
+            let pair: &mut [Option<&Value>; 2] = pairs.entry(key).or_default();
+            ensure!(pair[usize::from(rows == 128)].replace(entry).is_none(), "duplicate routed pair");
+        }
+        assert_eq!(pairs.len(), 10);
+        for (key, pair) in pairs {
+            let a = pair[0].context("m64 routed receipt")?;
+            let b = pair[1].context("m128 routed receipt")?;
+            let mut geom = a["geometry"]["rank_geometry"].clone();
+            geom["max_rows"] = json!(128);
+            let wide_geom = &b["geometry"]["rank_geometry"];
+            geom["scratch_regions"] = wide_geom["scratch_regions"].clone();
+            assert_eq!(&geom, wide_geom, "routed geometry changed {key:?}");
+            assert_eq!(a["pointers"], b["pointers"], "routed ABI {key:?}");
+            assert_eq!(a["scalars"], b["scalars"], "routed scalars {key:?}");
+            assert_eq!(b["capacity_rows"], 128);
+            let regions = wide_geom["scratch_regions"].as_object().context("routed regions")?;
+            let mut spans = regions.values().map(|v| {
+                let start = v[0].as_u64().context("region start")?;
+                let size = v[1].as_u64().context("region bytes")?;
+                ensure!(start % 16 == 0 && size > 0, "invalid region");
+                Ok((start, start.checked_add(size).context("region end")?))
+            }).collect::<Result<Vec<_>>>()?;
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            assert_eq!(b["scratch_bytes_at_capacity"]["scratch"], json!(spans.last().unwrap().1));
+        }
+
+        use crate::{plan::family::Family, serving_capacity::decode_graph_buckets::BucketsMode};
+        let support = crate::plan::families::qwen4_moe::QWEN4_MOE.decode_rows();
+        assert_eq!((support.single_gpu_max, support.multi_gpu_max), (64, 64));
+        for rtx in [1, 2] {
+            for &layout in GqaRowServingLayout::ALL {
+                let mut s = text(rtx, 0, Some(40), false, 64, 1, layout);
+                s.decode_rows = 128;
+                s.graphs = true;
+                model.resolve_live_core(&mut s, BucketsMode::Auto, true, &expert, &core)?;
+                assert!(!s.live_core, "must not reuse m64 measured qualification");
+                s.graphs = false;
+                let code = (0..rtx).map(|rank| {
+                    let selected = model.selected_programs(&s, &expert, &core, rank)?;
+                    assert!(selected.names.iter().all(|n| !n.ends_with("_live")));
+                    assert!(selected.names.contains(&format!("qwen4moe_sparse_gqa{}_m128", layout.program_suffix())));
+                    Ok(selected.module_bytes())
+                }).collect::<Result<Vec<_>>>()?;
+                let refused = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core, code, BlasHead::TensorLt);
+                assert!(matches!(refused, Err(err) if err.to_string().contains("unsupported Qwen4 MoE study shape")));
+                let (general64, index64) = core.workspace(64, true, true, true, true, false, layout, false)?;
+                let (general128, index128) = core.workspace(128, true, true, true, true, false, layout, false)?;
+                let (prefill, prefill_index) = core.workspace(64, true, true, true, true, false, layout, true)?;
+                assert_eq!(general64, general128); // common PLE/HC workspace dominates both
+                assert_eq!(index128, 2 * (index64 - 4096) + 4096);
+                eprintln!("rtx={rtx} format={layout:?} decode general={general128} index64={index64} index128={index128} prefill general={prefill} index={prefill_index}");
+                let cfg = model.geometry();
+                let owners: Vec<_> = (0..cfg.layers).map(|layer| usize::from(rtx == 2 && layer >= cfg.layers / 2)).collect();
+                let narrow = qwen_cache_geometry_placed_rows(cfg, &owners, false, layout, 64)?;
+                let wide = qwen_cache_geometry_placed_rows(cfg, &owners, false, layout, 128)?;
+                for (a,b) in narrow.ranks.iter().zip(&wide.ranks) {
+                    assert_eq!(a.persistent_unit_bytes, b.persistent_unit_bytes);
+                    assert_eq!(a.active_state_per_sequence_bytes, b.active_state_per_sequence_bytes);
+                    assert_eq!(a.retained_mark_bytes, b.retained_mark_bytes);
+                    assert_eq!(b.speculative_replay_bytes, 2 * a.speculative_replay_bytes);
+                    assert_eq!(b.fixed_state_bytes, 2 * a.fixed_state_bytes);
+                    eprintln!("rank replay {} -> {}, fixed {} -> {}", a.speculative_replay_bytes,b.speculative_replay_bytes,a.fixed_state_bytes,b.fixed_state_bytes);
+                }
+            }
+        }
+        eprintln!("verified {} exact core twin pairs, ten routed pairs, and all ten local rank/layout shapes (not admitted)", stems.len());
+        Ok(())
+    }
+
     /// Run against the packaged role and published checkpoint after the CPU-only native build.
     #[test]
     #[ignore = "requires a sealed SM120 live coordinator role and Qwen4-35B-A3B-FP8 checkpoint"]
