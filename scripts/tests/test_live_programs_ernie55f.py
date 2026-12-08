@@ -3,6 +3,8 @@ listed from the real ERNIE coordinator worklist without SparkInfer or a GPU."""
 from __future__ import annotations
 
 import ast
+from functools import partial
+import inspect
 import json
 import re
 from pathlib import Path
@@ -59,6 +61,8 @@ def _worklist(exporter, dense, families=("ernie55f",)):
     work = [("dense_trellis_k6", *item) for item in dense.programs(families=families, input_dtype="bf16")]
     work += [("ernie55f", *item) for item in exporter.programs(4096, 1 << 20)]
     work += exporter.mla_programs(4096, 1 << 20)
+    work += [("ernie55f", *item) for item in exporter.wide_decode_programs(exporter.WIDE_DECODE_ROWS, 1 << 20)]
+    work += exporter.mla_wide_decode_programs(exporter.WIDE_DECODE_ROWS, 1 << 20)
     for _name, k, n, side in dense.ERNIE55F_TARGET_SHAPES:
         logical = 576 if n == 640 else n
         suffix = "_f32" if side == 2 else ""
@@ -93,12 +97,13 @@ def test_ernie_native_twins_cover_every_program_a_bucketed_step_launches(ernie):
     exporter, dense, live = ernie
     work = _worklist(exporter, dense)
     exact = {(f, s): (op, params, factory) for f, s, op, params, factory in work if f in ("ernie55f", "ernie55")}
-    assert sum(f == "ernie55f" for f, _ in exact) == 23 and sum(f == "ernie55" for f, _ in exact) == 38
+    # 23 target + 2 #437 wide HCA; 38 MLA/DSA and HCA query + 17 #437 wide MLA/DSA and ContextSplit.
+    assert sum(f == "ernie55f" for f, _ in exact) == 25 and sum(f == "ernie55" for f, _ in exact) == 55
     live.append_live_work(work, _context(("ernie55f", "dense_trellis_k6")))
     twins = _native_twins(work)
     expected = {(f, f"{s}_live") for f, s in exact
                 if (f, s) not in {("ernie55f", "phase_target"), ("ernie55", "mla_phase")}
-                and not s.startswith("context_")}
+                and not s.startswith("context_") and not s.endswith("_m128")}
     assert set(twins) == expected and len(twins) == 47, "22 target + 25 MLA/DSA and HCA query twins"
     for key in (("ernie55f", "router_live"), ("ernie55f", "hca64_live"), ("ernie55f", "mhc_post_live"),
                 ("ernie55", "hca_query_h32_live"), ("ernie55", "mla_attention_i4_i8_live"),
@@ -177,6 +182,36 @@ def test_ernie_twins_are_sm120_only_idempotent_and_default(ernie):
     assert not any(name.split(".")[0] in ("b12x", "export_b12x_ernie55_aot") for name in imported), imported
 
 
+def test_ernie_twin_factories_accept_live_rows_and_wide_decode_stays_exact(ernie):
+    """Every ERNIE live twin binds against its exact builder's real signature (SparkInfer
+    compilers are stubs that take any keyword; the exporter's own m128 wrappers are real), so a
+    twin of a builder without ``live_rows`` fails here, not in a WIP export (#437 x #314)."""
+    exporter, dense, live = ernie
+    assert live.WIDE_SUFFIX == f"_m{exporter.WIDE_DECODE_ROWS}"
+    work = _worklist(exporter, dense)
+    wide = {(f, s): factory for f, s, _op, _params, factory in work
+            if f in ("ernie55f", "ernie55") and s.endswith(live.WIDE_SUFFIX)}
+    assert len(wide) == 19 and ("ernie55f", "hca64_m128") in wide and ("ernie55", "index_select_m128") in wide
+    assert not any(live.native_live(f, s) for f, s in wide), "m128 runs only above the 64-row live cap"
+    unbound = []
+    for (family, suffix), factory in wide.items():
+        if family == "ernie55f" or not suffix.startswith("context_"):
+            try:
+                inspect.signature(factory.func).bind(*factory.args, **factory.keywords, live_rows=True)
+            except TypeError:
+                unbound.append(suffix)
+    assert {"hca64_m128", "hca32_m128", "index_select_m128"} <= set(unbound), unbound
+    live.append_live_work(work, _context(("ernie55f", "dense_trellis_k6")))
+    twins = [entry for entry in work if entry[3].get("live_rows")]
+    assert len(twins) > 47
+    for family, suffix, _op, _params, factory in twins:
+        assert isinstance(factory, partial), suffix
+        # Native twins forward the exact factory plus live_rows; shared twins have own builders.
+        assert family not in ("ernie55f", "ernie55") or factory.keywords.get("live_rows") is True, suffix
+        inspect.signature(factory.func).bind(*factory.args, **factory.keywords)
+        assert (family, suffix.removesuffix("_live")) not in wide, suffix
+
+
 def test_glmf_fused_twins_skip_stems_ernie_already_exported(ernie, monkeypatch):
     """`--live-rows all` runs ernie55f before glmf: a shared geometry's fused twin exports once."""
     exporter, dense, live = ernie
@@ -252,7 +287,7 @@ def test_ernie_bms_programs_get_zero_live_twins_and_seal_cleanly(ernie, monkeypa
     monkeypatch.setattr(mla, "ernie55_bms_program_inventory",
                         lambda **kwargs: bms_inventory, raising=False)
     work = _worklist(exporter, dense)
-    assert sum(f == "ernie55" for f, *_ in work) == 48  # 38 base + 10 BMS
+    assert sum(f == "ernie55" for f, *_ in work) == 65  # 38 base + 17 wide + 10 BMS
     live.append_live_work(work, _context(("ernie55f", "dense_trellis_k6")))
     twins = _native_twins(work)
     assert len(twins) == 47
