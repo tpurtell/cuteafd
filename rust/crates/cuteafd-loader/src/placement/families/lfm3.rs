@@ -83,9 +83,35 @@ pub fn full_kv_backing(page_bytes: usize, pages: usize) -> Result<usize> {
 pub fn solve(
     checkpoint: &Checkpoint,
     s: Settings<'_>,
-    mut budgets: Vec<p::Budget>,
+    budgets: Vec<p::Budget>,
     scratch: usize,
 ) -> Result<p::ResolvedPlan> {
+    solve_inner(checkpoint, s, budgets, scratch, None)
+}
+
+/// Private eager candidate admission, not selectable from the public
+/// planner. Charge the same rank-local owner recipe used by the actual
+/// candidate cache/runner, with the page curve at the solver's chosen extent.
+pub fn solve_bms_candidate(
+    checkpoint: &Checkpoint,
+    s: Settings<'_>,
+    budgets: Vec<p::Budget>,
+    scratch: usize,
+    decode_rows: usize,
+) -> Result<p::ResolvedPlan> {
+    ensure!(s.graphs.iter().all(|g| g.bytes == 0),
+        "LFM3 BMS candidate supports no graph storage");
+    solve_inner(checkpoint, s, budgets, scratch, Some(decode_rows))
+}
+
+fn solve_inner(
+    checkpoint: &Checkpoint,
+    s: Settings<'_>,
+    mut budgets: Vec<p::Budget>,
+    scratch: usize,
+    bms_decode_rows: Option<usize>,
+) -> Result<p::ResolvedPlan> {
+    use crate::families::lfm3::bms_admission::{CandidateAdmission, RequestShape};
     let world = s.graphs.len();
     let cfg = Config::parse(checkpoint)?;
     let weights = ModelWeights::open(&cfg, checkpoint)?;
@@ -99,13 +125,27 @@ pub fn solve(
             && s.rows >= s.head_rows,
         "invalid LFM3 serving extent"
     );
-    let geometry = cfg.cache_geometry(s.formats, world, s.rows as u64)?;
-    let record = &geometry.ranks[0];
-    let page_bytes = usize::try_from(record.persistent_unit_bytes)?;
-    let mark_bytes = usize::try_from(record.retained_mark_bytes)?;
-    let active = usize::try_from(record.active_state_per_sequence_bytes)?
-        .checked_mul(s.slots)
-        .context("active state size overflow")?;
+    let candidate = bms_decode_rows.map(|decode_rows| CandidateAdmission::new(
+        &cfg, s.formats, world,
+        RequestShape {
+            slots: s.slots, pages: 1, mark_slots: s.mark_slots, rows: s.rows,
+            head_rows: s.head_rows, context, decode_rows, prefill_waves: 1,
+        }, scratch,
+    )).transpose()?;
+    let (page_bytes, mark_bytes, active) = if let Some(c) = &candidate {
+        if let Some((_, chunk)) = s.host_prefix {
+            ensure!(chunk == c.host_geometry.chunk_bytes(),
+                "LFM3 BMS host-prefix chunk differs from candidate page and mark geometry");
+        }
+        (c.ranks[0].full.page_bytes, c.ranks[0].mark_bytes, c.ranks[0].active)
+    } else {
+        let geometry = cfg.cache_geometry(s.formats, world, s.rows as u64)?;
+        let record = &geometry.ranks[0];
+        (usize::try_from(record.persistent_unit_bytes)?,
+         usize::try_from(record.retained_mark_bytes)?,
+         usize::try_from(record.active_state_per_sequence_bytes)?
+            .checked_mul(s.slots).context("active state size overflow")?)
+    };
     let mut pf = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), 64);
     pf.encoding_limit = Some(u32::MAX as u64);
     pf.target = s.target;
@@ -187,59 +227,63 @@ pub fn solve(
                 ));
             }
         };
-        let work = workspace::workspace_layout(
-            rank,
-            world,
-            s.rows,
-            context,
-            s.head_rows,
-            s.formats,
-            scratch,
-        )?;
-        allocs.push(p::Allocation::buffer(
-            work.id(),
-            gpu,
-            work.bytes() as u64,
-            life,
-            Category::Workspace,
-            "target workspace",
-        ));
-        for name in workspace::ORDERED_UPLOADS {
+        if let Some(c) = &candidate {
+            allocs.extend(c.ranks[rank].owners.iter().map(|o| o.after.clone()));
+        } else {
+            let work = workspace::workspace_layout(
+                rank,
+                world,
+                s.rows,
+                context,
+                s.head_rows,
+                s.formats,
+                scratch,
+            )?;
+            allocs.push(p::Allocation::buffer(
+                work.id(),
+                gpu,
+                work.bytes() as u64,
+                life,
+                Category::Workspace,
+                "target workspace",
+            ));
+            for name in workspace::ORDERED_UPLOADS {
+                add(
+                    &mut allocs,
+                    &format!("upload.{name}"),
+                    p::Location::PINNED,
+                    work.view(name).context("missing upload view")?.bytes(),
+                    Category::Staging,
+                    "ordered H2D",
+                );
+            }
             add(
                 &mut allocs,
-                &format!("upload.{name}"),
-                p::Location::PINNED,
-                work.view(name).context("missing upload view")?.bytes(),
-                Category::Staging,
-                "ordered H2D",
+                "full",
+                gpu,
+                page_bytes,
+                Category::Kv,
+                "paged KV",
+            );
+            add(
+                &mut allocs,
+                "active",
+                gpu,
+                active,
+                Category::Kv,
+                "convolution and SWA",
+            );
+            add(
+                &mut allocs,
+                "marks",
+                gpu,
+                mark_bytes
+                    .checked_mul(s.mark_slots)
+                    .context("mark extent overflow")?,
+                Category::Prefix,
+                "device prefix marks",
             );
         }
-        add(
-            &mut allocs,
-            "full",
-            gpu,
-            page_bytes,
-            Category::Kv,
-            "paged KV",
-        );
-        add(
-            &mut allocs,
-            "active",
-            gpu,
-            active,
-            Category::Kv,
-            "convolution and SWA",
-        );
-        add(
-            &mut allocs,
-            "marks",
-            gpu,
-            mark_bytes
-                .checked_mul(s.mark_slots)
-                .context("mark extent overflow")?,
-            Category::Prefix,
-            "device prefix marks",
-        );
         if world == 2 {
             // Every alternating receive slot is its own allocation of the widest extent.
             let sizes = reduce_receive_sizes(s.rows);

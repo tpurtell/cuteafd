@@ -489,6 +489,18 @@ pub struct Inventory {
 
 /// Offline selection uses the same pointer, scalar, capacity and scratch checks as the device binder.
 pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
+    inventory_inner(manifest, world, formats, false)
+}
+
+/// CPU-only inventory for the private eager BMS candidate. Unlike the
+/// public inventory, this requires the selected actual r5 seal pair as well
+/// as the forward writer and reader. Callers still have to bind and qualify
+/// these programs on each rank before they may execute.
+pub fn inventory_bms_candidate(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
+    inventory_inner(manifest, world, formats, true)
+}
+
+fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool) -> Result<Inventory> {
     use crate::placement::inventory::ProgramEntry;
     use std::collections::BTreeMap;
     validate_package(manifest)?;
@@ -510,14 +522,30 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
         }
     }
     let mut selected = BTreeMap::new();
-    RankPrograms::resolve(world, formats, rows, |contract| {
+    let bind = |contract: Contract| {
         let entry = entries
             .get(contract.name.as_str())
             .with_context(|| format!("missing native program {}", contract.name))?;
         contract.validate(&entry.spec, rows)?;
         selected.insert(contract.name.clone(), contract.scratch(&entry.spec)?);
         Ok(())
-    })?;
+    };
+    if bms {
+        RankPrograms::resolve_bms_candidate(world, formats, rows, bind)?;
+        for name in cuteafd_core::bms_seal_names(
+            &format!("lfm3_tp{world}"), formats.full.program_suffix(),
+        ) {
+            let entry = entries.get(name.as_str())
+                .with_context(|| format!("missing native seal program {name}"))?;
+            // Every LFM3 entry was already checked by the exact record ABI
+            // validator above (including this seal's geometry and mode).
+            ensure!(entry.spec.capacity_rows as usize >= rows && entry.spec.scratch.is_empty(),
+                "{name}: private seal capacity or scratch mismatch");
+            ensure!(selected.insert(name.clone(), 0).is_none(), "duplicate native seal {name}");
+        }
+    } else {
+        RankPrograms::resolve(world, formats, rows, bind)?;
+    }
     let scratch_bytes = selected
         .values()
         .copied()

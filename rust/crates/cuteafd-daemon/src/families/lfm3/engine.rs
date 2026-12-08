@@ -13,7 +13,7 @@ use super::{
 };
 use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::{
-    bms_kernels::SealPrograms,
+    bms_kernels::{bind_seals, SealOwner, SealPrograms},
     decode_graph::{self, census::LaunchCoverage, device::Cycle},
     memory::{
         device::{Allocation, Device, Stream},
@@ -104,6 +104,64 @@ pub struct Engine<'a> {
     pub ranks: Vec<Rank<'a>>,
 }
 
+/// Bound private native roles, held across the post-module/pre-weight
+/// memory sample and candidate admission. Not a public startup route.
+pub(super) struct BmsCandidateRoles<'a> {
+    ranks: Vec<(Device<'a>, RankPrograms<cuteafd_ffi::programs::BoundProgram<'a>>, SealPrograms<'a>)>,
+    formats: KvFormats,
+    rows: usize,
+    context: usize,
+    pub scratch: usize,
+}
+
+impl<'a> BmsCandidateRoles<'a> {
+    pub(super) fn bind(
+        programs: &Programs<'a>, devices: &[i32], formats: KvFormats,
+        rows: usize, context: usize,
+    ) -> Result<Self> {
+        let world = devices.len();
+        ensure!(matches!(world, 1 | 2) && (world == 1 || devices[0] != devices[1]),
+            "LFM3 private BMS candidate requires distinct RTX ranks");
+        let layout = cuteafd_ffi::lfm3::BmsFullLayout::new(formats.full, world)?;
+        let owner = SealOwner::Rows {
+            layout: formats.full.bms_layout().context("missing BMS format")?,
+            kv_heads: 4 / world, k_dim: 128, v_dim: 128,
+        };
+        ensure!(owner.channels() == layout.channels, "LFM3 BMS owner channels differ");
+        let library = programs.library();
+        if world == 2 {
+            ensure!(peer_split::probed_device(library, devices[0], Some(devices[1]))?
+                == Some(devices[1]), "LFM3 private BMS TP2 requires native P2P");
+        }
+        let mut ranks = Vec::with_capacity(world);
+        let mut scratch = 0;
+        for &id in devices {
+            let gpu = library.cuda_device_info(id)?;
+            ensure!(gpu.cuda_available != 0 && gpu.integrated == 0
+                && (gpu.compute_capability_major, gpu.compute_capability_minor) == (12, 0),
+                "LFM3 private BMS candidate requires discrete SM120 RTX");
+            let device = Device { library, id };
+            let (forward, bytes) = device.run(|| RankPrograms::load_bms_candidate(
+                programs, world, formats, rows, context))?;
+            let seals = bind_seals(device, programs, &format!("lfm3_tp{world}"),
+                formats.full.program_suffix(), owner)?;
+            scratch = scratch.max(bytes);
+            if world == 2 {
+                device.run(|| {
+                    library.peer_exchange_initialize()?;
+                    library.peer_abort_initialize()?;
+                    if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+                        library.peer_diagnostic_initialize()?;
+                    }
+                    Ok(())
+                })?;
+            }
+            ranks.push((device, forward, seals));
+        }
+        Ok(Self { ranks, formats, rows, context, scratch })
+    }
+}
+
 impl<'a> Engine<'a> {
     pub fn open(
         programs: &Programs<'a>,
@@ -181,6 +239,60 @@ impl<'a> Engine<'a> {
             ranks.push(rank);
         }
         Self::finish_open(ranks, cap)
+    }
+
+    /// Private eager rank construction after actual BMS modules have been
+    /// bound and their post-module device samples passed to the solver.
+    /// Public Engine::open and the shared serving scheduler cannot call it.
+    pub(super) fn open_bms_admitted(
+        roles: BmsCandidateRoles<'a>,
+        checkpoint: &Checkpoint,
+        cap: &Capacity,
+        shape: RequestShape,
+        admission: &CandidateAdmission,
+        plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    ) -> Result<(Self, Vec<SealPrograms<'a>>)> {
+        let BmsCandidateRoles { ranks: bound, formats, rows, context, scratch } = roles;
+        let world = bound.len();
+        ensure!(rows == cap.rows && context == cap.context
+            && shape.pages == cap.pages && shape.slots == cap.sequences
+            && shape.mark_slots == cap.marks && shape.rows == cap.rows
+            && shape.head_rows == cap.head_rows && shape.context == context
+            && admission.ranks.len() == world
+            && usize::try_from(plan.pool_tokens)? == cap.pages.checked_mul(64)
+                .context("LFM3 BMS admitted pool overflow")?,
+            "LFM3 BMS role extent differs from actual solved admission");
+        // Do not even begin allocating if a claimed owner differs from the
+        // exact plan that charged each of the candidate rank backings.
+        for rank in &admission.ranks {
+            rank.verify_plan(&plan.facts.allocations)?;
+        }
+        let cfg = Config::parse(checkpoint)?;
+        let mut ranks = Vec::with_capacity(world);
+        let mut seals = Vec::with_capacity(world);
+        for (index, (device, kernels, sealer)) in bound.into_iter().enumerate() {
+            let layout = CacheLayout::new_bms_candidate(
+                &cfg, formats, world, index, shape, admission)?;
+            let stream = Rc::new(Stream::new(device)?);
+            let cache = Rc::new(Cache::new(device, layout, cap.marks)?);
+            let weights = Weights::load(device, checkpoint, index, world, &stream)?.target(&cfg)?;
+            let work = Workspace::new_bms_candidate(
+                &stream, index, world, shape, formats, scratch, &admission.ranks[index],
+            )?;
+            let rank = Rank { stream, cache, work, weights, programs: kernels, index };
+            rank.validate_full_attention_scratch()?;
+            {
+                // A partial RoPE initialization must drain before any
+                // candidate rank owners can be released on an error.
+                let mut fence = rank.stream.cancellation_guard("LFM3 BMS candidate RoPE");
+                rank.initialize_rope(&cfg)?;
+                rank.stream.drain()?;
+                fence.complete = true;
+            }
+            ranks.push(rank);
+            seals.push(sealer);
+        }
+        Ok((Self::from_bms_candidate_ranks(ranks, cap, shape, admission)?, seals))
     }
 
     /// Assemble an explicitly prepared BMS candidate from already-bound,

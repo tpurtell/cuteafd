@@ -342,6 +342,19 @@ impl CandidateAdmission {
 }
 
 impl RankCandidate {
+    /// The candidate after choosing the pool size must exactly equal the
+    /// physical solver receipts for these named owners (no double charges).
+    pub fn verify_plan(&self, allocations: &[p::Allocation]) -> Result<()> {
+        for change in &self.owners {
+            let actual: Vec<_> = allocations.iter()
+                .filter(|a| a.id == change.after.id && a.view.is_none())
+                .map(|a| (a.location, a.bytes)).collect();
+            ensure!(actual == [(change.after.location, change.after.bytes)],
+                "LFM3 BMS admitted owner mismatch {}", change.after.id);
+        }
+        Ok(())
+    }
+
     /// Compare against the corresponding existing K1 solver output. All
     /// replaced owners must exist once, and newly introduced IDs must not.
     pub fn verify_base(&self, allocations: &[p::Allocation]) -> Result<()> {

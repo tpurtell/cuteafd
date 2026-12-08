@@ -817,3 +817,74 @@ fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<(
     }
     Ok(())
 }
+
+/// Uses actual pinned native exporter records plus the published checkpoint
+/// headers; this is an offline ABI and solver witness, not a device run.
+#[test]
+#[ignore = "requires published checkpoint headers and actual private LFM3 BMS AOT manifest"]
+fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
+    use super::bms_admission::{CandidateAdmission, RequestShape};
+    use crate::placement::{graph_reserve, planner as p};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let snapshot = std::env::var_os("LFM3_TEST_SNAPSHOT").context("LFM3_TEST_SNAPSHOT")?;
+    let checkpoint = crate::plan::Checkpoint::open(std::path::Path::new(&snapshot))?;
+    let cfg = Config::parse(&checkpoint)?;
+    let path = std::env::var_os("LFM3_TEST_BMS_PROGRAMS").context("LFM3_TEST_BMS_PROGRAMS")?;
+    let native = super::programs::manifest(std::path::Path::new(&path))?;
+    let shape = RequestShape {
+        slots: 4, pages: 519, mark_slots: 4, rows: 4096, head_rows: 64,
+        context: 8192, decode_rows: 1, prefill_waves: 1,
+    };
+    let budget = |id: &str, locations: Vec<p::Location>, free| p::Budget {
+        id: id.into(), locations, physical_bytes: 32 << 30, logical_bytes: 32 << 30,
+        headroom: 1 << 30,
+        baseline: p::Baseline::Sampled {
+            free, phase: p::Phase::Load, source: "fixed offline witness".into(),
+        },
+    };
+    for world in [1, 2] {
+        for full in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let mut formats = cache::KvFormats::default();
+            formats.full = full;
+            let inv = super::programs::inventory_bms_candidate(&native, world, formats)?;
+            let names = cuteafd_core::bms_seal_names(&format!("lfm3_tp{world}"), full.program_suffix());
+            assert!(names.iter().all(|name| inv.programs.names.contains(name)));
+            // Public selection remains refused even with the complete native AOT table.
+            assert!(super::programs::inventory(&native, world, formats).is_err());
+            let mut bad = native.clone();
+            bad["programs"].as_array_mut().unwrap().retain(|p| p["name"] != names[1]);
+            assert!(super::programs::inventory_bms_candidate(&bad, world, formats).is_err());
+            let scratch = inv.scratch_bytes;
+            let candidate = CandidateAdmission::new(&cfg, formats, world, shape, scratch)?;
+            let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+            let settings = || lfm3_placement::Settings {
+                formats, context: p::Context::pinned(shape.context as u64),
+                pool: Some((shape.pages * 64) as u64), target: None,
+                slots: shape.slots, rows: shape.rows, head_rows: shape.head_rows,
+                mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
+                weight_limit: crate::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                graphs: &graphs,
+            };
+            let budgets = |last_free| {
+                let mut v = (0..world).map(|rank| budget(&format!("rtx{rank}"),
+                    vec![p::Location::coordinator(rank as u8)],
+                    if rank == world - 1 { last_free } else { 30 << 30 })).collect::<Vec<_>>();
+                v.push(budget("host", vec![p::Location::HOST, p::Location::PINNED], 30 << 30));
+                v
+            };
+            MemoryPolicy::default().scoped(|| -> Result<()> {
+                let plan = lfm3_placement::solve_bms_candidate(
+                    &checkpoint, settings(), budgets(30 << 30), scratch, shape.decode_rows)?;
+                assert_eq!(plan.pool_tokens as usize, shape.pages * 64);
+                for r in &candidate.ranks {
+                    r.verify_plan(&plan.facts.allocations)?;
+                }
+                assert!(lfm3_placement::solve(&checkpoint, settings(), budgets(30 << 30), scratch).is_err());
+                assert!(lfm3_placement::solve_bms_candidate(
+                    &checkpoint, settings(), budgets(256 << 20), scratch, shape.decode_rows).is_err());
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
