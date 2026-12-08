@@ -518,17 +518,18 @@ impl<'a> AttentionUnit<'a> {
         })
     }
 
-    /// Stage MLA row write slots once alongside pre-layer HCA metadata uploads.
-    pub fn upload_slots(&self, slots: &[i32]) -> Result<()> {
-        ensure!((1..=self.rows).contains(&slots.len()), "ERNIE MLA slot metadata extent");
-        let bytes: Vec<u8> = slots.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        self.stream.device.run(|| unsafe {
-            // SAFETY: reserved staging, stream ordered exclusive workspace.
-            self.stream.device.library.copy_h2d_reserved(
-                self.buffer("slots")?,
-                &bytes,
-                self.stream.raw,
-            )
+    /// Stage named row slot planes ([`slot_planes`]): a graphed step's, alongside its pre-layer
+    /// HCA metadata uploads.
+    pub(super) fn upload_planes(&self, planes: &[(&'static str, Vec<u8>)]) -> Result<()> {
+        ensure!(planes.iter().all(|(name, bytes)| matches!(*name, "slots" | "bms_slots" | "staging_slots")
+            && !bytes.is_empty()), "ERNIE MLA slot metadata planes");
+        self.stream.device.run(|| {
+            for (name, bytes) in planes {
+                // SAFETY: reserved staging, stream ordered exclusive workspace, copied into
+                // retained pinned storage before returning.
+                unsafe { self.stream.device.library.copy_h2d_reserved(self.buffer(name)?, bytes, self.stream.raw)? };
+            }
+            Ok(())
         })
     }
 
@@ -544,10 +545,9 @@ impl<'a> AttentionUnit<'a> {
         self.stream.device.run(|| {
             for (name, data) in [
                 ("positions", &batch.positions),
-                ("slots", &batch.slots),
                 ("sequence_ids", &batch.sequence_ids),
                 ("pages", &batch.pages),
-            ].into_iter().chain(self.bms().then_some(("staging_slots", &batch.staging))) {
+            ] {
                 // SAFETY: reserved staging, stream ordered exclusive workspace,
                 // copied into retained pinned storage before returning.
                 unsafe {
@@ -558,18 +558,31 @@ impl<'a> AttentionUnit<'a> {
                     )?;
                 }
             }
-            if self.bms() {
-                // The open-page writer takes each row's physical slot as `i64`.
-                let slots: Vec<u8> = batch.slots.iter().flat_map(|&slot| i64::from(slot).to_ne_bytes()).collect();
-                // SAFETY: as above.
-                unsafe { self.stream.device.library.copy_h2d_reserved(self.buffer("bms_slots")?, &slots, self.stream.raw)? };
-            }
             Ok(())
-        })
+        })?;
+        self.upload_planes(&slot_planes(&batch.slots, &batch.staging, self.bms())?)
     }
 
     /// Whether this section carries BMS operands.
     pub fn bms(&self) -> bool { self.layout.backing.view("staging_slots").is_some() }
+}
+
+/// The row slot planes an MLA launch uploads, by section view: each row's write slot (`slots`)
+/// and, on a BMS section, the open-page writer's `i64` physical slot and staging slot
+/// ([`cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES`]). The eager sections
+/// ([`AttentionUnit::upload`]) and the graphed steps (`upload_step_metadata`) both upload
+/// exactly these, so a writer never reads another launch's slots.
+pub(super) fn slot_planes(slots: &[i32], staging: &[i32], bms: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let mut planes = vec![("slots", word_bytes(slots).to_vec())];
+    if bms {
+        ensure!(staging.len() == slots.len(), "ERNIE BMS staging slots cover {} of {} rows", staging.len(), slots.len());
+        let [physical, staged] = cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES else {
+            anyhow::bail!("ERNIE BMS slot planes")
+        };
+        planes.push((physical, slots.iter().flat_map(|&slot| i64::from(slot).to_ne_bytes()).collect()));
+        planes.push((staged, word_bytes(staging).to_vec()));
+    }
+    Ok(planes)
 }
 
 impl Drop for AttentionUnit<'_> {

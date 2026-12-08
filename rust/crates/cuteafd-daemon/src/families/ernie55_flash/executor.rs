@@ -403,7 +403,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             self.upload_live_step_header(step)?;
         }
         self.section.upload_hca(&step.batch)?;
-        self.section.upload_slots(&step.mla_slots)
+        self.section.upload_planes(&step.slot_planes(self.section.bms())?)
     }
 
     /// A section ended by the work dev captures with it (resident expert
@@ -2119,6 +2119,9 @@ pub(super) struct PreparedStep {
     pub tokens: Vec<u32>,
     pub batch: super::cache::HcaBatch,
     pub mla_slots: Vec<i32>,
+    /// Each row's open-page staging slot (`-1` past the live rows), which a BMS section's
+    /// captured writer reads beside `mla_slots`.
+    pub mla_staging: Vec<i32>,
     pub mla_width: usize,
     pub table_stride: usize,
 }
@@ -2130,13 +2133,16 @@ impl PreparedStep {
         cache: &super::cache::CacheRank<'_>,
         context: usize,
     ) -> Result<Self> {
+        Self::from_mla(input, bucket_rows, cache.mla_batch(&input.batch, context)?)
+    }
+
+    fn from_mla(input: &UnitInput, bucket_rows: usize, mut mla: super::cache::MlaBatch) -> Result<Self> {
         let actual_rows = input.tokens.len();
         let &last = input.tokens.last().context("ERNIE empty decode tokens")?;
         let mut tokens = input.tokens.clone();
         tokens.resize(bucket_rows, last);
         let mut batch = input.batch.clone();
         batch.pad_to(bucket_rows)?;
-        let mut mla = cache.mla_batch(&input.batch, context)?;
         mla.pad_to(bucket_rows)?;
         Ok(Self {
             spec: input.spec,
@@ -2145,9 +2151,18 @@ impl PreparedStep {
             tokens,
             batch,
             mla_slots: mla.slots,
+            mla_staging: mla.staging,
             mla_width: mla.width,
             table_stride: input.batch.table_stride,
         })
+    }
+
+    /// The row slot planes the step uploads before its captured sections: each row's write slot
+    /// and, on a BMS section (`bms`), the open-page writer's physical and staging slots, which
+    /// the captured `mla_pre` reads and no eager upload refreshes.
+    pub fn slot_planes(&self, bms: bool) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        ensure!((1..=self.bucket_rows).contains(&self.mla_slots.len()), "ERNIE MLA slot metadata extent");
+        super::mla::slot_planes(&self.mla_slots, &self.mla_staging, bms)
     }
 }
 
@@ -2347,6 +2362,38 @@ impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graphed decode step uploads the BMS open-page writer's slots with its own (#418): its
+    /// captured `mla_pre` writes each row's record at `bms_slots` and stages it at
+    /// `staging_slots`, and only the eager `AttentionUnit::upload` refreshed them before, so a
+    /// graphed step wrote at the previous eager launch's slots. Padded rows write nothing.
+    #[test]
+    fn graphed_step_uploads_the_bms_writer_slots() -> Result<()> {
+        use super::super::cache::{HcaBatch, MlaBatch, Placement};
+        use cuteafd_loader::families::ernie55_flash::{execution::BMS_H2D_PLANES, kv::HCA_SOURCE_PAGE};
+        let mut pool = cuteafd_engine::prefix::RefPagePool::new(4, HCA_SOURCE_PAGE);
+        let units = pool.alloc(1)?;
+        let mut placement = Placement { units: units.clone(), slot: 2, len: 60, state_len: 60, pending: false };
+        let tokens = vec![7u32; 3];
+        let batch = HcaBatch::for_decode(&[(&mut placement, &tokens)], &pool, 4, 1)?;
+        let mla = MlaBatch::from_hca(&batch, 4, 4096)?;
+        let step = PreparedStep::from_mla(&UnitInput { spec: false, tokens, batch, heads: Vec::new() }, 8, mla)?;
+        let base = units[0] as i32 * HCA_SOURCE_PAGE as i32 + 60;
+        let slots = [base, base + 1, base + 2, -1, -1, -1, -1, -1];
+        let words = |bytes: &[u8]| bytes.chunks(4).map(|w| i32::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        let planes = step.slot_planes(true)?;
+        let names = planes.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(names, ["slots", "bms_slots", "staging_slots"]);
+        assert_eq!(names[1..], *BMS_H2D_PLANES, "every BMS plane the section reserves");
+        assert_eq!(words(&planes[0].1), slots);
+        let physical = planes[1].1.chunks(8).map(|w| i64::from_ne_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(physical, slots.map(i64::from));
+        assert_eq!(words(&planes[2].1), [2, 2, 2, -1, -1, -1, -1, -1]);
+        // Without BMS pages the step uploads its write slots alone, as before.
+        let plain = step.slot_planes(false)?;
+        assert_eq!((plain.len(), plain[0].0, words(&plain[0].1)), (1, "slots", slots.to_vec()));
+        Ok(())
+    }
     #[test]
     fn transformed_batch_read_is_ordered_before_head_reuse_after_consumer_error() -> Result<()> {
         use crate::shared::memory::{Tag, device::Allocation};
