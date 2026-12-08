@@ -29,8 +29,44 @@ pub fn workspace_layout(
     formats: KvFormats,
     scratch: usize,
 ) -> Result<WeightArenaLayout> {
+    workspace_layout_inner(
+        rank, ranks, rows, context, head_rows, formats, scratch, false,
+    )
+}
+
+/// Candidate-only layout: one stable metadata view in the existing workspace
+/// owner, with a separate ordered pinned mirror reserved for that view.
+pub fn bms_candidate_workspace_layout(
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+    context: usize,
+    head_rows: usize,
+    formats: KvFormats,
+    scratch: usize,
+) -> Result<WeightArenaLayout> {
+    cuteafd_ffi::lfm3::BmsFullLayout::new(formats.full, ranks)?;
+    workspace_layout_inner(
+        rank, ranks, rows, context, head_rows, formats, scratch, true,
+    )
+}
+
+pub const BMS_STAGING_SLOTS: &str = "bms_staging_slots";
+
+#[allow(clippy::too_many_arguments)]
+fn workspace_layout_inner(
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+    context: usize,
+    head_rows: usize,
+    formats: KvFormats,
+    scratch: usize,
+    bms: bool,
+) -> Result<WeightArenaLayout> {
     ensure!(
         matches!(ranks, 1 | 2)
+            && rank < ranks
             && rows > 0
             && head_rows > 0
             && head_rows <= rows
@@ -49,36 +85,39 @@ pub fn workspace_layout(
     let table = bytes(context, 64, 2)?;
     let i32s = bytes(rows, 1, 4)?;
     let i64s = bytes(rows, 1, 8)?;
+    let mut views = vec![
+        ("hidden", h),
+        ("norm", h),
+        ("projection", bytes(rows, 3 * channels, 2)?),
+        ("operator", bytes(rows, channels, 2)?),
+        ("delta", h),
+        ("gate", bytes(rows, heads, 2)?),
+        (
+            "step",
+            bytes(rows, formats.sliding().record_bytes(kv_heads, 128), 1)?,
+        ),
+        ("scratch", scratch),
+        ("expert_ids", i32s),
+        ("probabilities", i32s),
+        ("global_cos", table),
+        ("global_sin", table),
+        ("sliding_cos", table),
+        ("sliding_sin", table),
+        ("tokens", i32s),
+        ("positions", i64s),
+        ("full_slots", i64s),
+        ("ring_slots", i64s),
+        ("state_slots", i32s),
+        ("first", i32s),
+        ("pages", bytes(rows, context.div_ceil(64), 4)?),
+        ("step_slots", i64s),
+        ("logits", bytes(head_rows, 128000 / ranks, 2)?),
+    ];
+    if bms {
+        views.push((BMS_STAGING_SLOTS, i32s));
+    }
     WeightArenaLayout::new(
         workspace_id(rank),
-        [
-            ("hidden", h),
-            ("norm", h),
-            ("projection", bytes(rows, 3 * channels, 2)?),
-            ("operator", bytes(rows, channels, 2)?),
-            ("delta", h),
-            ("gate", bytes(rows, heads, 2)?),
-            (
-                "step",
-                bytes(rows, formats.sliding().record_bytes(kv_heads, 128), 1)?,
-            ),
-            ("scratch", scratch),
-            ("expert_ids", i32s),
-            ("probabilities", i32s),
-            ("global_cos", table),
-            ("global_sin", table),
-            ("sliding_cos", table),
-            ("sliding_sin", table),
-            ("tokens", i32s),
-            ("positions", i64s),
-            ("full_slots", i64s),
-            ("ring_slots", i64s),
-            ("state_slots", i32s),
-            ("first", i32s),
-            ("pages", bytes(rows, context.div_ceil(64), 4)?),
-            ("step_slots", i64s),
-            ("logits", bytes(head_rows, 128000 / ranks, 2)?),
-        ]
-        .map(|(name, n)| (name.to_owned(), n)),
+        views.into_iter().map(|(name, n)| (name.to_owned(), n)),
     )
 }

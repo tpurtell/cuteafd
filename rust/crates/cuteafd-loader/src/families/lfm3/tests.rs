@@ -728,3 +728,92 @@ fn published_checkpoint_headers_roles_and_pages() -> Result<()> {
     assert!(err.to_string().contains(scale), "{err}");
     Ok(())
 }
+
+#[test]
+fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<()> {
+    use super::bms_admission::{CandidateAdmission, RequestShape};
+    use crate::placement::{graph_reserve, planner as p};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let checkpoint = synthetic_checkpoint();
+    let cfg = Config::parse(&checkpoint)?;
+    let shape = RequestShape {
+        slots: 4, pages: 519, mark_slots: 4, rows: 4096, head_rows: 64,
+        context: 8192, decode_rows: 1, prefill_waves: 1,
+    };
+    let scratch = 64 << 20;
+    let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+        id: id.into(), locations, physical_bytes: 32 << 30, logical_bytes: 32 << 30,
+        headroom: 1 << 30,
+        baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+    };
+    for world in [1, 2] {
+        for (bms, k1) in [
+            (GqaRowServingLayout::I4m, GqaRowServingLayout::I4),
+            (GqaRowServingLayout::I8I4m, GqaRowServingLayout::I8I4),
+        ] {
+            let mut formats = cache::KvFormats::default();
+            formats.full = bms;
+            let candidate = CandidateAdmission::new(&cfg, formats, world, shape, scratch)?;
+            let mut base = formats;
+            base.full = k1;
+            let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+            let mut budgets = (0..world)
+                .map(|rank| budget(&format!("rtx{rank}"), vec![p::Location::coordinator(rank as u8)]))
+                .collect::<Vec<_>>();
+            budgets.push(budget("host", vec![p::Location::HOST, p::Location::PINNED]));
+            let old = MemoryPolicy::default().scoped(|| {
+                lfm3_placement::solve(
+                    &checkpoint,
+                    lfm3_placement::Settings {
+                        formats: base, context: p::Context::pinned(shape.context as u64),
+                        pool: Some((shape.pages * 64) as u64), target: None,
+                        slots: shape.slots, rows: shape.rows, head_rows: shape.head_rows,
+                        mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
+                        weight_limit: crate::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                        graphs: &graphs,
+                    }, budgets, scratch)
+            })?;
+            assert_eq!(old.pool_tokens as usize, shape.pages * 64);
+            for (rank, r) in candidate.ranks.iter().enumerate() {
+                r.verify_base(&old.facts.allocations)?;
+                let owner = |name: &str| r.owners.iter().find(|c| c.after.id == format!("lfm3.r{rank}.{name}")).unwrap();
+                assert_eq!(owner("full").after.bytes as usize, lfm3_placement::full_kv_backing(r.full.page_bytes, shape.pages)?);
+                assert_eq!(owner("marks").after.bytes as usize, r.mark_bytes * shape.mark_slots);
+                assert_eq!(owner("active").before, Some(r.active as u64));
+                assert_eq!(owner("bms_staging").after.bytes, r.full.staging.bytes()?);
+                assert_eq!(owner("bms_launch_rows").after.bytes, r.launch.bytes()?);
+                assert_eq!(owner("bms_seal_list").after.bytes, r.seals.bytes()?);
+                assert_eq!(owner("upload.bms_seal_list").after.bytes, r.seals.bytes()?);
+                assert_eq!(owner("upload.bms_staging_slots").after.bytes, (shape.rows * 4) as u64);
+                assert!(r.owners.iter().all(|c| c.after.id != format!("lfm3.r{rank}.bms_staging_slots")));
+                assert_eq!(candidate.host_geometry.page_bytes, (r.full.page_bytes * world) as u64);
+                assert_eq!(candidate.host_geometry.mark_bytes, (r.mark_bytes * world) as u64);
+                // Real request extents, fake addresses for CPU reconciliation only.
+                let mut address = 1u64 << 32;
+                let mut receipts = r.owners.iter().map(|c| {
+                    let receipt = p::Receipt { allocation: c.after.clone(), address };
+                    address += c.after.bytes + 256;
+                    receipt
+                }).collect::<Vec<_>>();
+                r.reconcile(&receipts)?;
+                receipts[0].allocation.bytes += 1;
+                assert!(r.reconcile(&receipts).is_err());
+                receipts[0].allocation.bytes -= 1;
+                let duplicate = receipts[0].clone();
+                receipts.push(duplicate);
+                assert!(r.reconcile(&receipts).is_err());
+                receipts.pop();
+                receipts.pop();
+                assert!(r.reconcile(&receipts).is_err());
+            }
+            let chunk = candidate.host_geometry.chunk_bytes();
+            let host = candidate.host_prefix_owners(chunk * 2 + 1)?;
+            assert_eq!(host.len(), 2);
+            assert!(host.iter().all(|a| a.location == p::Location::PINNED && a.bytes == chunk));
+            assert!(candidate.host_prefix_owners(0)?.is_empty());
+            // Explicit candidate never changes serving refusal at placement.
+            assert!(cfg.cache_geometry(formats, world, shape.rows as u64).is_err());
+        }
+    }
+    Ok(())
+}
