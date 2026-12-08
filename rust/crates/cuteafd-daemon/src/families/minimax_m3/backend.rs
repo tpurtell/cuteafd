@@ -246,8 +246,9 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
         let mut requests = placements.iter_mut().zip(&submitted).zip(heads).map(|((placement, request), heads)|
             ServingRequest { identity: request.identity, kind: ExpertV2SourceKind::Prefill,
                 start: request.placement.len, tokens: &request.tokens, heads: heads.clone(), placement }).collect::<Vec<_>>();
-        let result = self.execution.borrow_mut().execute(&self.owners.storage, self.cfg, &self.schedule,
-            &mut requests, false, consume);
+        let plan = self.execution.borrow().plan_prefill(&self.owners.storage, self.cfg, &self.schedule, &requests)?;
+        let result = self.execution.borrow_mut().execute_planned(&self.owners.storage, self.cfg, &self.schedule,
+            &mut requests, false, consume, plan, None);
         self.completed(result)?;
         drop(requests);
         let published = (|| {
@@ -327,6 +328,21 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
         Ok(Some(logits))
     }
 }
+impl crate::shared::bms_seal::BmsPageSealer for MiniMaxBackend<'_, '_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        use crate::shared::bms_seal::SealSite;
+        ensure!(site == SealSite::Commit, "MiniMax prefill seals require their prepared member");
+        self.live()?;
+        let bms = self.owners.storage.bms.as_ref().context("MiniMax commit without BMS storage")?;
+        let plan = bms.prepared.plan_commit(seals)?;
+        self.queued((|| {
+            let scope = bms.prepared.issue(plan)?;
+            scope.seal_commit()?;
+            scope.finish()
+        })())
+    }
+}
+
 impl Drop for MiniMaxBackend<'_, '_> {
     fn drop(&mut self) {
         let _ = self.drain();
@@ -344,7 +360,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
     type Prefix = MiniMaxPrefix<'a>;
 
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
-        self.owners.storage.bms.as_ref().map(|sealers| sealers as &dyn crate::shared::bms_seal::BmsPageSealer)
+        self.owners.storage.bms.as_ref().map(|_| self as &dyn crate::shared::bms_seal::BmsPageSealer)
     }
 
     fn geometry(&self) -> scheduler::Geometry {

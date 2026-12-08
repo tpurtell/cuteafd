@@ -6,7 +6,7 @@ use crate::placement::{
     planner::{Allocation, ByteCurve, Component, Lifetime, Location, Refusal},
 };
 use cuteafd_core::memory_layout::Category;
-use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsSealList, BmsStaging, GqaBmsKvLayout,
+use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPreparedSealBanks, BmsStaging, GqaBmsKvLayout,
     KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::{
     minimax_m3::{KvLayout, Layout, Mode},
@@ -614,6 +614,7 @@ pub struct MsaCache {
     pub requests: u32,
     pub table_width: u32,
     kv_heads: u32,
+    max_context: u32,
     pub kv_layout: KvLayout,
 }
 impl MsaCache {
@@ -645,6 +646,7 @@ impl MsaCache {
             requests,
             table_width: max_context.div_ceil(64).div_ceil(4) * 4,
             kv_heads: 4,
+            max_context,
             kv_layout,
         })
     }
@@ -715,6 +717,8 @@ pub struct MsaBms {
     pub decode_rows: u32,
     /// The widest launch's rows (prefill unit or decode step).
     pub launch_rows: u32,
+    /// Maximum rows of one whole call, not just one packed unit.
+    pub prefill_span_rows: usize,
     /// Positional mark slots carrying an open-page segment (0: paged reuse, no marks).
     pub marks: u32,
 }
@@ -727,8 +731,12 @@ impl MsaBms {
     /// every K1 record. Refuses a decode step wider than one seal block.
     pub fn new(cache: &MsaCache, layers: u32, decode_rows: u32, launch_rows: u32, marks: u32) -> Result<Option<Self>, Refusal> {
         let Some(layout) = cache.kv_layout.bms() else { return Ok(None) };
+        // Each admitted slot can append up to the admitted context in one call.
+        // The pool cardinality is a separate planner variable, not the call bound.
+        let prefill_span_rows = (cache.requests as usize).checked_mul(cache.max_context as usize)
+            .ok_or(Refusal::Overflow("MiniMax BMS prefill span"))?;
         let bms = Self { layout, kv_heads: cache.kv_heads, layers, slots: cache.requests,
-            decode_rows, launch_rows, marks };
+            decode_rows, launch_rows, prefill_span_rows, marks };
         bms.buffers()?;
         Ok(Some(bms))
     }
@@ -748,8 +756,8 @@ impl MsaBms {
         BmsStaging::new(self.slots as usize, self.layers as usize, self.channels(), self.decode_rows as usize)
             .map_err(bms_refusal)
     }
-    pub fn seal_list(self) -> Result<BmsSealList, Refusal> {
-        BmsSealList::new(self.slots as usize, self.launch_rows as usize).map_err(bms_refusal)
+    pub fn seal_banks(self) -> Result<BmsPreparedSealBanks, Refusal> {
+        BmsPreparedSealBanks::new(self.slots as usize, self.prefill_span_rows).map_err(bms_refusal)
     }
     /// The launch rows, `[rows][C]` like the staging rows.
     pub fn launch(self) -> BmsLaunchRows { BmsLaunchRows { rows: self.launch_rows as usize, channels: self.channels() } }
@@ -758,7 +766,7 @@ impl MsaBms {
     /// `bms.launch_rows` and, with exact marks, `bms.marks`.
     pub fn buffers(self) -> Result<Vec<(&'static str, u64, &'static str)>, Refusal> {
         let staging = self.staging()?.owner().map_err(bms_refusal)?;
-        let list = self.seal_list()?.owner().map_err(bms_refusal)?;
+        let list = self.seal_banks()?.owner().map_err(bms_refusal)?;
         let rows = self.launch().owner().map_err(bms_refusal)?;
         let mut out = vec![("bms.open_pages", staging.bytes, KV_BMS_STAGING_OWNER),
             ("bms.seal_list", list.bytes, KV_BMS_SEAL_LIST_OWNER),
@@ -1346,7 +1354,7 @@ mod tests {
 
     #[test]
     fn bms_cache_charges_header_pages_and_exact_named_staging_owners() {
-        use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+        use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsPreparedSealBanks, BmsStaging, GqaBmsKvLayout,
             GqaPlaneIntKvLayout};
         use cuteafd_ffi::minimax_m3::KvLayout;
         for layout in GqaBmsKvLayout::ALL {
@@ -1374,7 +1382,7 @@ mod tests {
                 assert_eq!(bms.segment().unwrap(), segment);
                 let mut expected = vec![
                     ("bms.open_pages", staging.owner().unwrap().bytes, cuteafd_core::KV_BMS_STAGING_OWNER),
-                    ("bms.seal_list", BmsSealList::new(16, 4096).unwrap().owner().unwrap().bytes, cuteafd_core::KV_BMS_SEAL_LIST_OWNER),
+                    ("bms.seal_list", BmsPreparedSealBanks::new(16, 16 * 4096).unwrap().owner().unwrap().bytes, cuteafd_core::KV_BMS_SEAL_LIST_OWNER),
                     ("bms.launch_rows", BmsLaunchRows { rows: 4096, channels }.owner().unwrap().bytes,
                         cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER)];
                 assert_eq!(staging.owner().unwrap().bytes, 16 * layers as u64 * 64 * channels as u64 * 2);

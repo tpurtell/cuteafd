@@ -8,9 +8,9 @@
 //! seals around each layer's attention per segment ([`LayerSeal`]); decode and verify seal
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
 use super::cache::{PageBank, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seals, require_exported, ProgramSealer, RankSealer,
+use crate::shared::bms_kernels::{bind_seals, require_exported, PreparedProgramSealer, PreparedRankSealer,
     SealLayer, SealOwner};
-use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
+use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, prefill_unit_end, BmsKernelsNotExported, GqaBmsKvLayout};
 use cuteafd_ffi::{minimax_m3::{bms_seal_exports, bms_seal_prefix, forward::Kind, KvLayout, Mode, KV_HEAD_DIM},
@@ -87,7 +87,7 @@ pub(crate) fn segment_seals(slot: usize, units: &[u32], unit: Range<usize>, end:
 pub(crate) struct LayerSeal<'s> {
     pub sealer: &'s dyn BmsPageSealer,
     pub seals: &'s PrefillSealer,
-    /// The layer's index among its rank's BMS layers.
+    /// Global layer index; non-owning ranks have no layer plane.
     pub layer: usize,
 }
 
@@ -105,7 +105,7 @@ impl LayerSeal<'_> {
 /// One BMS layer's prefill seals of every segment of a launch, in segment order.
 #[derive(Clone, Copy)]
 pub(crate) struct LayerSeals<'s> {
-    pub sealer: &'s dyn BmsPageSealer,
+    pub sealers: &'s [&'s dyn BmsPageSealer],
     pub segments: &'s [&'s PrefillSealer],
     pub layer: usize,
 }
@@ -113,7 +113,7 @@ pub(crate) struct LayerSeals<'s> {
 impl<'s> LayerSeals<'s> {
     /// Segment `index`'s seals.
     pub fn segment(&self, index: usize) -> Result<LayerSeal<'s>> {
-        Ok(LayerSeal { sealer: self.sealer, layer: self.layer,
+        Ok(LayerSeal { sealer: *self.sealers.get(index).context("MiniMax BMS segment without its prepared member")?, layer: self.layer,
             seals: self.segments.get(index).context("MiniMax BMS segment without its seals")? })
     }
 }
@@ -135,19 +135,26 @@ fn seal_owner(plan: cuteafd_loader::families::minimax_m3::execution::MsaBms) -> 
     Ok(owner)
 }
 
-/// Every rank's seal launches: one [`ProgramSealer`] per rank (its prefill seals run in
-/// its own layer loop, on its stream), and all of them in rank order for commit seals.
+/// Every rank's prepared seal banks, bound as one all-rank issuer.
 pub(crate) struct Sealers<'a> {
-    ranks: Vec<ProgramSealer<'a>>,
+    pub(super) prepared: PreparedProgramSealer<'a>,
+    pub(super) prefill_span_rows: usize,
 }
 
 impl<'a> Sealers<'a> {
     /// Bind each rank's exported seal program to its bank's pool, staging and launch rows.
     pub fn bind(programs: &Programs<'a>, banks: &[std::rc::Rc<PageBank<'a>>], heads: bool) -> Result<Self> {
         let mut ranks = Vec::with_capacity(banks.len());
+        let mut prefill_span_rows = None;
+        let mut admitted_pinned = 0u64;
         for bank in banks {
             let bms = bank.bms.as_ref().context("MiniMax BMS seal over a bank without BMS pages")?;
             let plan = bms.plan;
+            ensure!(prefill_span_rows.is_none_or(|rows| rows == plan.prefill_span_rows),
+                "MiniMax BMS prefill span differs across ranks");
+            prefill_span_rows = Some(plan.prefill_span_rows);
+            admitted_pinned = admitted_pinned.checked_add(plan.seal_banks()?.bytes()?)
+                .context("MiniMax BMS pinned bytes overflow")?;
             ensure!(bank.readers().iter().all(|reader| reader.raw == bank.stream.raw),
                 "MiniMax BMS seals launch on the bank's one stream");
             let staging = plan.staging()?;
@@ -155,7 +162,9 @@ impl<'a> Sealers<'a> {
             // `i4m` page read at its offset inside the row-major `[K | V]` (`[V]`) rows.
             let owner = seal_owner(plan)?;
             let program = bind_seals(bank.stream.device, programs, bms_seal_prefix(heads), plan.layout.program_suffix(), owner)?;
-            let layers = bank.layers.clone().enumerate().map(|(local, layer)| {
+            let layers = (0..bank.model_layers).map(|layer| {
+                if !bank.layers.contains(&layer) { return Ok(None); }
+                let local = layer - bank.layers.start;
                 let at = staging.offset(0, local).context("MiniMax BMS staging layer outside its owner")?;
                 let pools = sealed_planes(plan.layout).into_iter().map(|pool| bank.plane(&format!("layer.{layer}.{pool}")))
                     .collect::<Result<Vec<_>>>()?;
@@ -167,31 +176,29 @@ impl<'a> Sealers<'a> {
             // its offset inside every `C`-channel row stay inside every slot's staging rows, the
             // widest launch's rows and its whole pool; the programs were bound on that device
             // after their geometry check.
-            let rank = unsafe { RankSealer::new(bank.stream.device, bank.stream.raw, program, bms.seal_list(),
-                crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)? };
-            ranks.push(ProgramSealer::new(vec![rank]));
+            let [prefill, commit] = bms.seal_banks()?;
+            let rank = unsafe { PreparedRankSealer::new(bank.stream.device, bank.stream.raw, program, prefill, commit,
+                crate::shared::bms_kernels::staging_slot_stride(staging)?, layers, plan.launch_rows as usize)? };
+            ranks.push(rank);
         }
-        Ok(Self { ranks })
-    }
-
-    /// The prefill sealer of rank `gpu`.
-    pub fn rank(&self, gpu: usize) -> Result<&dyn BmsPageSealer> {
-        Ok(self.ranks.get(gpu).context("MiniMax BMS sealer rank outside admission")?)
-    }
-}
-
-impl BmsPageSealer for Sealers<'_> {
-    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
-        ensure!(site == SealSite::Commit, "MiniMax prefill seals run on their own rank's sealer");
-        for rank in &self.ranks { rank.seal(site, seals)?; }
-        Ok(())
+        let prepared = PreparedProgramSealer::new(ranks)?;
+        let snapshot = cuteafd_ffi::memory_ledger::snapshot();
+        let name = cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER;
+        let pinned = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
+            .get(name).copied().unwrap_or(0) as u64;
+        let allocations: usize = snapshot.rows.iter().filter(|row|
+            row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned && row.key.owner == Some(name))
+            .map(|row| row.allocations).sum();
+        ensure!(pinned == admitted_pinned && allocations == 2 * banks.len(),
+            "MiniMax BMS pinned mirrors {pinned} B/{allocations} != admitted {admitted_pinned} B/{}", 2 * banks.len());
+        Ok(Self { prepared, prefill_span_rows: prefill_span_rows.context("MiniMax BMS needs ranks")? })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::bms_seal::{RecordingSealer, FROM_STAGING};
+    use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite, FROM_STAGING};
     use cuteafd_core::GqaBmsKvLayout::*;
 
     /// One launch-rows scratch serves every layer: each layer's `kv` writer precedes its seals
@@ -281,7 +288,7 @@ mod tests {
         // reads its Cp channels at `plane * Cp`, so the writer's strides are the shared ones.
         for (layout, planes) in [(I4m, 2), (I8I4m, 1)] {
             let plan = cuteafd_loader::families::minimax_m3::execution::MsaBms { layout, kv_heads: 4, layers: 3, slots: 2,
-                decode_rows: 64, launch_rows: 128, marks: 0 };
+                decode_rows: 64, launch_rows: 128, prefill_span_rows: 256, marks: 0 };
             assert_eq!((plan.planes(), plan.plane_channels(), plan.channels()), (planes, 512, planes * 512));
             assert_eq!(plan.plane_offset(1), 512);
             let staging = plan.staging().unwrap();
@@ -326,7 +333,7 @@ mod tests {
     fn the_scheduler_gets_a_sealer_only_for_bms_and_bms_snapshots_never_match_k1() {
         // Backend::bms_sealer is Storage::bms, bound only for a BMS layout.
         let backend = include_str!("backend.rs");
-        assert!(backend.contains("self.owners.storage.bms.as_ref().map(|sealers| sealers as &dyn crate::shared::bms_seal::BmsPageSealer)"));
+        assert!(backend.contains("self.owners.storage.bms.as_ref().map(|_| self as &dyn crate::shared::bms_seal::BmsPageSealer)"));
         assert!(include_str!("owners.rs").contains("admitted.kv_layout.bms().map(|_| super::bms::Sealers::bind("));
         let mut bms = Vec::new();
         for layout in GqaBmsKvLayout::ALL {

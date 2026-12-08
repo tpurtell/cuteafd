@@ -785,9 +785,11 @@ impl MiniMaxInputs {
             for (name, bytes, owner) in bms.buffers()? {
                 out.extend(buffer(format!("{id}.{name}"), location, bytes, Lifetime::TARGET, Category::Kv, owner, maximum));
             }
-            let list = bms.seal_list()?.bytes().map_err(|error| invalid(error))?;
-            out.extend(buffer(format!("{id}.bms.seal_list.upload"), Location::PINNED, list, Lifetime::TARGET,
-                Category::Staging, "BMS seal list ordered H2D staging", maximum));
+            let banks = bms.seal_banks()?;
+            for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
+                out.extend(buffer(format!("{id}.bms.seal_list.{kind}.upload"), Location::PINNED, bytes,
+                    Lifetime::TARGET, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, maximum));
+            }
         }
         // Compact decode tables have their own retained full-table upload,
         // separate from prefix restores into individual page-table slots.

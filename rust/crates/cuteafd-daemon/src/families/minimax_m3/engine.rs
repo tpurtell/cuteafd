@@ -529,21 +529,26 @@ fn bms_seals<'m>(storage: &Storage<'_>, bank: &PageBank<'_>, metadata: &'m Metad
     bank.prefill_seals(metadata)
 }
 
-/// Rank `gpu`'s seals of its BMS layer `local` around each segment's attention.
-fn layer_seals<'s>(storage: &'s Storage<'_>, gpu: usize, seals: &'s [&'s crate::shared::bms_seal::PrefillSealer],
-    local: usize) -> Result<Option<super::bms::LayerSeals<'s>>> {
-    let Some(bms) = &storage.bms else { return Ok(None) };
-    Ok(Some(super::bms::LayerSeals { sealer: bms.rank(gpu)?, segments: seals, layer: local }))
+/// Each segment refers to its original all-call member, regardless of
+/// which wave slot is reused by the executor.
+fn prepared_members<'p, 's, 'a>(scope: Option<&'p crate::shared::bms_kernels::PreparedScope<'s, 'a>>,
+    offsets: &[usize], unit: &Unit, gpu: usize)
+    -> Result<Vec<crate::shared::bms_kernels::PreparedMember<'p, 's, 'a>>> {
+    let Some(scope) = scope else { return Ok(Vec::new()); };
+    let first = *offsets.get(unit.index).context("MiniMax missing prepared unit")?;
+    (0..unit.segments.len()).map(|index| scope.rank_member(gpu, first + index)).collect()
 }
 
-struct NativeSlots<'s, 'a, F> {
+struct NativeSlots<'s, 'a, 'p, F> {
     storage: &'s Storage<'a>,
     cfg: &'s MiniMaxM3Config,
     consume: F,
     publish: bool,
     taps: Option<&'s mut super::prefill::LayerTaps>,
+    scope: Option<&'p crate::shared::bms_kernels::PreparedScope<'s, 'a>>,
+    member_offsets: &'p [usize],
 }
-impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic for NativeSlots<'_, '_, F> {
+impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic for NativeSlots<'_, '_, '_, F> {
     fn abort_split(&self) {
         if let Some(split) = &self.storage.split {
             crate::shared::decode_graph::fatal_drain(split.publish_abort(), "MiniMax split hook before ticket retirement");
@@ -596,12 +601,15 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
                 let cache = &state.ranks[gpu];
                 let segments = cache.bank.segments(&cache.prefill[unit.slot], layer)?;
                 let seals = bms_seals(self.storage, &cache.bank, &cache.prefill[unit.slot])?;
+                let members = prepared_members(self.scope, self.member_offsets, unit, gpu)?;
+                let sealers = members.iter().map(|member| member as &dyn crate::shared::bms_seal::BmsPageSealer).collect::<Vec<_>>();
+                let layer_seals = self.scope.map(|_| super::bms::LayerSeals { sealers: &sealers, segments: &seals, layer });
                 let rank = &self.storage.ranks[gpu];
                 // SAFETY: each narrow owner has distinct local KV heads and
                 // retained metadata; the shared executor orders causal units.
                 unsafe { rank.prefill[unit.slot].borrow_mut().attention_segments(&rank.kernels,
                     &rank.weights, &rank.layout, layer, &segments,
-                    layer_seals(self.storage, gpu, &seals, layer - cache.bank.layers.start)?)?; }
+                    layer_seals)?; }
             }
             let a = self.storage.ranks[0].prefill[unit.slot].borrow();
             let b = self.storage.ranks[1].prefill[unit.slot].borrow();
@@ -612,6 +620,9 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
         let request = &state.ranks[gpu];
         let segments = request.bank.segments(&request.prefill[unit.slot], layer)?;
         let seals = bms_seals(self.storage, &request.bank, &request.prefill[unit.slot])?;
+        let members = prepared_members(self.scope, self.member_offsets, unit, gpu)?;
+        let sealers = members.iter().map(|member| member as &dyn crate::shared::bms_seal::BmsPageSealer).collect::<Vec<_>>();
+        let layer_seals = self.scope.map(|_| super::bms::LayerSeals { sealers: &sealers, segments: &seals, layer });
         let rank = &self.storage.ranks[gpu];
         if let Some(taps) = &mut self.taps {
             taps.write(layer, "input", "residual", 4, unit, &rank.prefill[unit.slot].borrow())?;
@@ -620,7 +631,7 @@ impl<F: FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>> SlotArithmetic f
         // slots; the shared executor orders causal units on one issuing stream.
         unsafe { rank.prefill[unit.slot].borrow_mut().attention_segments(&rank.kernels,
             &rank.weights, &rank.layout, layer, &segments,
-            layer_seals(self.storage, gpu, &seals, layer - request.bank.layers.start)?)?; }
+            layer_seals)?; }
         if let Some(split) = &self.storage.split {
             let a = self.storage.ranks[0].prefill[unit.slot].borrow();
             let b = self.storage.ranks[1].prefill[unit.slot].borrow();
@@ -922,6 +933,13 @@ fn decode_section(captured: bool, bucket: usize, live: usize,
 
 /// Explicit layer-to-dispatcher membership; no last-rank or all-Spark inference.
 /// A failed submission retires every dispatcher before draining arithmetic.
+pub(crate) struct PlannedPrefill<'s, 'a> {
+    units: Vec<Unit>,
+    sources: Vec<RoutedRows<'a>>,
+    member_offsets: Vec<usize>,
+    seals: Option<crate::shared::bms_kernels::PreparedPlan<'s, 'a>>,
+}
+
 pub(crate) struct ServingPrefill<'a> {
     dispatchers: Vec<Dispatcher<'a>>,
     bindings: Vec<Option<RoutedBinding>>,
@@ -943,20 +961,14 @@ impl<'a> ServingPrefill<'a> {
     fn nvfp4_wire(&self) -> bool {
         self.dispatchers.iter().any(Dispatcher::nvfp4_wire)
     }
-    pub fn execute(&mut self, storage: &Storage<'a>, cfg: &MiniMaxM3Config,
-        schedule: &Requests, requests: &mut [ServingRequest<'_>], publish: bool,
-        consume: impl FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>) -> Result<()> {
-        self.execute_with_taps(storage, cfg, schedule, requests, publish, consume, None)
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_with_taps(&mut self, storage: &Storage<'a>, cfg: &MiniMaxM3Config,
-        schedule: &Requests, requests: &mut [ServingRequest<'_>], publish: bool,
-        consume: impl FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>,
-        taps: Option<&mut super::prefill::LayerTaps>) -> Result<()> {
+    // Validate the complete call on the host before its first producer issue.
+    pub fn plan_prefill<'s>(&self, storage: &'s Storage<'a>, cfg: &MiniMaxM3Config,
+        schedule: &Requests, requests: &[ServingRequest<'_>]) -> Result<PlannedPrefill<'s, 'a>> {
         ensure!(!self.terminal, "MiniMax packed serving is terminal");
         validate_execution_streams(storage)?;
         ensure!(schedule.capacity == storage.requests.borrow().capacity && schedule.layers == cfg.layers
-            && schedule.waves == storage.ranks[0].prefill.len() && self.bindings.len() == cfg.layers,
+            && schedule.waves == storage.ranks[0].prefill.len() && self.bindings.len() == cfg.layers
+            && schedule.bms == storage.bms.is_some(),
             "MiniMax packed schedule differs from retained owners");
         let rows = requests.iter().map(|request| {
             ensure!(request.start == request.placement.len && request.heads.start >= request.start
@@ -977,10 +989,46 @@ impl<'a> ServingPrefill<'a> {
         }
         let sources = units.iter().map(|unit|
             storage.ranks[0].prefill[unit.slot].borrow().routed_rows_for(unit.rows.len(), self.nvfp4_wire())).collect::<Result<Vec<_>>>()?;
-        let mut arithmetic = NativeSlots { storage, cfg, consume, publish, taps };
-        let result = run_prefill_units(&mut ServingHooks { arithmetic: &mut arithmetic, sources: &sources,
-            dispatchers: &self.dispatchers, bindings: &self.bindings, requests,
-            next_identity: &mut self.next_identity, version: self.version }, &units, schedule.waves);
+        let mut member_offsets = Vec::new();
+        let seals = storage.bms.as_ref().map(|bms| {
+            let total = rows.iter().try_fold(0usize, |total, row| total.checked_add(row.rows)
+                .context("MiniMax BMS prefill span overflow"))?;
+            ensure!(total <= bms.prefill_span_rows, "MiniMax BMS prefill span exceeds admission");
+            let mut members = Vec::new();
+            for unit in &units {
+                ensure!(unit.index == member_offsets.len(), "MiniMax BMS unit identity differs from schedule");
+                member_offsets.push(members.len());
+                for segment in &unit.segments {
+                    let request = &requests[segment.sequence];
+                    members.push(super::bms::segment_seals(request.placement.slot, &request.placement.units,
+                        segment.tokens.clone(), request.end()?)?);
+                }
+            }
+            bms.prepared.plan_prefill(&members.iter().collect::<Vec<_>>())
+        }).transpose()?;
+        Ok(PlannedPrefill { units, sources, member_offsets, seals })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_planned<'s>(&mut self, storage: &'s Storage<'a>, cfg: &'s MiniMaxM3Config,
+        schedule: &Requests, requests: &mut [ServingRequest<'_>], publish: bool,
+        consume: impl FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>,
+        plan: PlannedPrefill<'s, 'a>, taps: Option<&'s mut super::prefill::LayerTaps>) -> Result<()> {
+        let PlannedPrefill { units, sources, member_offsets, seals } = plan;
+        let result = (|| {
+            let scope = match (&storage.bms, seals) {
+                (Some(bms), Some(seals)) => Some(bms.prepared.issue(seals)?),
+                (None, None) => None,
+                _ => anyhow::bail!("MiniMax BMS plan differs from retained storage"),
+            };
+            let mut arithmetic = NativeSlots { storage, cfg, consume, publish, taps,
+                scope: scope.as_ref(), member_offsets: &member_offsets };
+            run_prefill_units(&mut ServingHooks { arithmetic: &mut arithmetic, sources: &sources,
+                dispatchers: &self.dispatchers, bindings: &self.bindings, requests,
+                next_identity: &mut self.next_identity, version: self.version }, &units, schedule.waves)?;
+            if let Some(scope) = scope { scope.finish()?; }
+            Ok(())
+        })();
         if result.is_err() {
             self.terminal = true;
             if let Some(split) = &storage.split {
@@ -1007,6 +1055,15 @@ impl<'a> ServingPrefill<'a> {
             }
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_taps(&mut self, storage: &Storage<'a>, cfg: &MiniMaxM3Config,
+        schedule: &Requests, requests: &mut [ServingRequest<'_>], publish: bool,
+        consume: impl FnMut(usize, Range<usize>, DeviceLogits) -> Result<()>,
+        taps: Option<&mut super::prefill::LayerTaps>) -> Result<()> {
+        let plan = self.plan_prefill(storage, cfg, schedule, requests)?;
+        self.execute_planned(storage, cfg, schedule, requests, publish, consume, plan, taps)
     }
 
     /// Attention consumes only live cache metadata. Independent FFN/router/join

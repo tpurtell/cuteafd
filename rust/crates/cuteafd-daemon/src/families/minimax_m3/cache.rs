@@ -412,7 +412,14 @@ pub(crate) struct BankBms<'a> {
 impl BankBms<'_> {
     fn owner(&self, name: &str) -> Buffer { self.owners[name].buffer }
     pub fn staging(&self) -> Buffer { self.owner("bms.open_pages") }
-    pub fn seal_list(&self) -> Buffer { self.owner("bms.seal_list") }
+    pub fn seal_banks(&self) -> Result<[Buffer; 2]> {
+        let banks = self.plan.seal_banks()?;
+        let list = self.owner("bms.seal_list");
+        let prefill = usize::try_from(banks.prefill_bytes)?;
+        let commit = usize::try_from(banks.commit_bytes)?;
+        ensure!(u64::try_from(list.bytes)? == banks.bytes()?, "MiniMax prepared banks differ from the list owner");
+        Ok([view(list, 0, prefill)?, view(list, prefill, commit)?])
+    }
     pub fn launch_rows(&self) -> Buffer { self.owner("bms.launch_rows") }
     /// Mark `mark`'s open-page segment (exact marks only).
     pub fn mark(&self, mark: usize) -> Result<Buffer> {
@@ -435,8 +442,18 @@ fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m
         let id = format!("{}.{name}", Owner::Cache { gpu }.id());
         let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
         ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
-            && charged[0].location == cuteafd_loader::placement::planner::Location::coordinator(gpu as u8),
+            && charged[0].location == cuteafd_loader::placement::planner::Location::coordinator(gpu as u8)
+            && charged[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
             "MiniMax BMS owner differs from admission: {id}");
+    }
+    use cuteafd_loader::placement::planner::{Lifetime, Location};
+    let banks = bms.seal_banks()?;
+    for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
+        let id = format!("{}.bms.seal_list.{kind}.upload", Owner::Cache { gpu }.id());
+        let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+        ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
+            && charged[0].location == Location::PINNED && charged[0].lifetime == Lifetime::TARGET,
+            "MiniMax BMS ordered upload differs from admission: {id}");
     }
     Ok(())
 }
@@ -494,8 +511,10 @@ impl<'a> PageBank<'a> {
         let cos_sin = Rc::new(Allocation::new(device, usize::try_from(rope.buffers()[0].1)?,
             Tag::workspace("minimax/rope"))?);
         let bms = bms.map(|plan| -> Result<_> {
-            let owners = plan.buffers()?.into_iter().map(|(name, bytes, _)| Ok((name,
-                Rc::new(Allocation::new(device, usize::try_from(bytes)?, Tag::kv("minimax/bms"))?))))
+            let owners = plan.buffers()?.into_iter().map(|(name, bytes, owner)| {
+                let _owner = cuteafd_ffi::memory_ledger::owner(owner);
+                Ok((name, Rc::new(Allocation::new(device, usize::try_from(bytes)?, Tag::kv("minimax/bms"))?)))
+            })
                 .collect::<Result<BTreeMap<_, _>>>()?;
             Ok(BankBms { plan, owners })
         }).transpose()?;
@@ -767,9 +786,11 @@ impl<'a> PageBank<'a> {
         if let Some(bms) = &self.bms {
             let cache = Owner::Cache { gpu: gpu.into() }.inventory_name().unwrap();
             for (name, allocation) in &bms.owners { allocation.inventory(inventory, &format!("{cache}.{name}"))?; }
-            // The seal list's ordered upload exists once its sealer reserved it on this stream.
-            upload_inventory(inventory, &format!("{cache}.bms.seal_list.upload"), self.stream.device.library,
-                bms.seal_list(), self.stream.raw)?;
+            // Each of the disjoint bank views has its own reserved ordered upload.
+            for (kind, buffer) in ["prefill", "commit"].into_iter().zip(bms.seal_banks()?) {
+                upload_inventory(inventory, &format!("{cache}.bms.seal_list.{kind}.upload"), self.stream.device.library,
+                    buffer, self.stream.raw)?;
+            }
         }
         upload_inventory(inventory,
             &format!("{}.upload", Owner::DecodeTable { gpu: gpu.into() }.inventory_name().unwrap()),
