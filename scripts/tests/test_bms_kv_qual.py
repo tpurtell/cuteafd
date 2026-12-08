@@ -2599,6 +2599,160 @@ def test_i8_g8_spec_decode_parity_empty_off_inactive_and_active(tmp_path: Path):
         srv.server_close()
 
 
+def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path):
+    """Review #1315: lease_command must preserve --model-id/--model-revision/--api-key-file and every non-excluded CLI option."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, model_id="org/Qwen4-MoE-Test", port=18080, spark_count=2, rtx_gpus=1)
+    api_key_file = tmp_path / "override-api.key"
+    api_key_file.write_text("secret-token\n", encoding="utf-8")
+    console_secret_file = tmp_path / "console.secret"
+    console_secret_file.write_text("console-token\n", encoding="utf-8")
+    fid_base = tmp_path / "base-fid.json"
+    fid_base.write_text("{}\n", encoding="utf-8")
+    fid_i4m = tmp_path / "cand-i4m.json"
+    fid_i4m.write_text("{}\n", encoding="utf-8")
+    fid_i8i4m = tmp_path / "cand-i8i4m.json"
+    fid_i8i4m.write_text("{}\n", encoding="utf-8")
+    out_dir = tmp_path / "lease-roundtrip-out"
+
+    cli_values: dict[str, list[str]] = {
+        "family": ["--family", "qwen4_moe"],
+        "config": ["--config", str(cfg)],
+        "wip": ["--wip", "agy-lease-rt"],
+        "bms_format": ["--bms-format", "i4m,i8:i4m"],
+        "baseline_format": ["--baseline-format", "fp8"],
+        "host_role": ["--host-role", "formal-sm121"],
+        "exclusive": ["--exclusive"],
+        "stages": ["--stages", "g8-invariance,g9-prefix-host,g10-fidelity-memory,g11-matched-ab"],
+        "nonce_seed": ["--nonce-seed", "lease-rt-seed-406"],
+        "repeats": ["--repeats", "3"],
+        "no_interleave": ["--no-interleave"],
+        "batch_widths": ["--batch-widths", "1,8,32"],
+        "g8_speculator": ["--g8-speculator", "off"],
+        "g8_prompts": ["--g8-prompts", "5"],
+        "speculator": ["--speculator", "off"],
+        "host_cache_bytes": ["--host-cache-bytes", "6GiB"],
+        "g9_prefix_chars": ["--g9-prefix-chars", "16384"],
+        "g9_eviction_fillers": ["--g9-eviction-fillers", "6"],
+        "g9_pool_tokens": ["--g9-pool-tokens", "65536"],
+        "g9_prefix_entries": ["--g9-prefix-entries", "128"],
+        "g9_skip_chunk1_ref": ["--g9-skip-chunk1-ref"],
+        "golden_prompt_lens": ["--golden-prompt-lens", "64,65,256"],
+        "golden_batch_n": ["--golden-batch-n", "6"],
+        "golden_command": ["--golden-command", "echo {prompt_len} {bms_format}"],
+        "fidelity_tier": ["--fidelity-tier", "full"],
+        "cuteafd_bin": ["--cuteafd-bin", "/usr/local/bin/cuteafd-custom"],
+        "fidelity_json": ["--fidelity-json", f"i4m={fid_i4m}", "--fidelity-json", f"i8:i4m={fid_i8i4m}"],
+        "fidelity_baseline_json": ["--fidelity-baseline-json", str(fid_base)],
+        "fidelity_candidate_json": [
+            "--fidelity-candidate-json",
+            f"i4m={fid_i4m}",
+            "--fidelity-candidate-json",
+            f"i8:i4m={fid_i8i4m}",
+        ],
+        "g11_prompts": ["--g11-prompts", "7"],
+        "max_tokens": ["--max-tokens", "96"],
+        "strict_like_for_like": ["--strict-like-for-like"],
+        "base_url": ["--base-url", "http://127.0.0.1:19999"],
+        "memory_endpoint": ["--memory-endpoint", "/console/memory"],
+        "api_key_file": ["--api-key-file", str(api_key_file)],
+        "console_secret_file": ["--console-secret-file", str(console_secret_file)],
+        "model_id": ["--model-id", "org/Override-Qwen4-MoE"],
+        "model_revision": ["--model-revision", "deadbeefcafebabe1234567890abcdef12345678"],
+        "instance": ["--instance", "custom-qual-inst"],
+        "hosts": ["--hosts", "spark-a,spark-b"],
+        "peer_ips": ["--peer-ips", "192.0.2.50,192.0.2.51"],
+        "locks": ["--locks", "sparks,gpu0,gpu1"],
+        "ready_timeout_s": ["--ready-timeout-s", "450.5"],
+        "request_timeout_s": ["--request-timeout-s", "125.0"],
+        "max_throttle_fraction": ["--max-throttle-fraction", "0.02"],
+        "strict_zero_power_cap": ["--strict-zero-power-cap"],
+        "max_host_load_ratio": ["--max-host-load-ratio", "0.75"],
+        "memory_leak_tolerance_bytes": ["--memory-leak-tolerance-bytes", "4096"],
+        "dry_run_fail_closed": ["--dry-run-fail-closed"],
+        "live_fail_closed": ["--live-fail-closed"],
+        "output_dir": ["--output-dir", str(out_dir)],
+    }
+
+    parser = mod.build_parser()
+    parser_dests = {
+        action.dest
+        for action in parser._actions
+        if action.dest not in ({"help"} | set(mod.LEASE_COMMAND_EXCLUDED_DESTS))
+    }
+    assert set(cli_values.keys()) == parser_dests, (
+        f"Missing or extra parser dests in round-trip test: "
+        f"missing={sorted(parser_dests - set(cli_values.keys()))}, "
+        f"extra={sorted(set(cli_values.keys()) - parser_dests)}"
+    )
+
+    # Pass 1: every non-excluded option except mutually exclusive --dry-run-fail-closed / --fidelity-json.
+    pass1_dests = sorted(d for d in cli_values if d not in {"dry_run_fail_closed", "fidelity_json"})
+    raw_argv = [tok for dest in pass1_dests for tok in cli_values[dest]] + [
+        "--dry-run",
+        "--allow-unleased",
+    ]
+    args = parser.parse_args(raw_argv)
+    plan = mod.build_bms_qual_plan(args, session_id="lease-rt-sess", env={}, repo_root=ROOT)
+
+    assert "--" in plan.lease_command
+    sep_idx = plan.lease_command.index("--")
+    child_argv = plan.lease_command[sep_idx + 1 :]
+    assert child_argv[:2] == ["python3", "scripts/qualify/bms_kv_qual.py"]
+    assert "--dry-run" not in child_argv
+    assert "--allow-unleased" not in child_argv
+    assert "--model-id" in child_argv and "org/Override-Qwen4-MoE" in child_argv
+    assert "--model-revision" in child_argv and "deadbeefcafebabe1234567890abcdef12345678" in child_argv
+    assert "--api-key-file" in child_argv and str(api_key_file) in child_argv
+
+    reparsed = parser.parse_args(child_argv[2:])
+    for dest in pass1_dests:
+        assert getattr(reparsed, dest) == getattr(args, dest), f"round-trip mismatch for {dest}"
+    assert reparsed.dry_run is False
+    assert reparsed.allow_unleased is False
+
+    rebuilt_plan = mod.build_bms_qual_plan(reparsed, session_id="lease-rt-sess", env={}, repo_root=ROOT)
+    assert mod.asdict(rebuilt_plan) == mod.asdict(plan)
+
+    # Pass 2: mutually exclusive --dry-run-fail-closed and --fidelity-json plus falsy 0/0.0 values.
+    pass2_argv = [
+        "--family",
+        "qwen4_moe",
+        "--config",
+        str(cfg),
+        "--wip",
+        "agy-lease-rt2",
+        "--bms-format",
+        "i4m,i8:i4m",
+        "--nonce-seed",
+        "lease-rt2-seed",
+        "--dry-run-fail-closed",
+        "--fidelity-json",
+        f"i4m={fid_i4m}",
+        "--fidelity-json",
+        f"i8:i4m={fid_i8i4m}",
+        "--max-throttle-fraction",
+        "0.0",
+        "--memory-leak-tolerance-bytes",
+        "0",
+        "--output-dir",
+        str(out_dir),
+        "--dry-run",
+    ]
+    args2 = parser.parse_args(pass2_argv)
+    plan2 = mod.build_bms_qual_plan(args2, session_id="lease-rt-sess2", env={}, repo_root=ROOT)
+    child_argv2 = plan2.lease_command[plan2.lease_command.index("--") + 1 :]
+    reparsed2 = parser.parse_args(child_argv2[2:])
+    assert reparsed2.dry_run_fail_closed is True
+    assert reparsed2.live_fail_closed is False
+    assert reparsed2.fidelity_json == [f"i4m={fid_i4m}", f"i8:i4m={fid_i8i4m}"]
+    assert reparsed2.max_throttle_fraction == 0.0
+    assert reparsed2.memory_leak_tolerance_bytes == 0
+    assert mod.asdict(
+        mod.build_bms_qual_plan(reparsed2, session_id="lease-rt-sess2", env={}, repo_root=ROOT)
+    ) == mod.asdict(plan2)
+
+
 # ---------------------------------------------------------------------------
 # 9. Privacy & legacy cache path hygiene
 # ---------------------------------------------------------------------------

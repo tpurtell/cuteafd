@@ -77,6 +77,21 @@ VALID_SCORING_POLICIES: tuple[str, ...] = (
     "calibrated-generated",
     "minimax-generated-aggregate",
 )
+LEASE_COMMAND_EXCLUDED_DESTS: frozenset[str] = frozenset({"dry_run", "allow_unleased"})
+LEASE_COMMAND_ALWAYS_EMIT_DESTS: frozenset[str] = frozenset(
+    {
+        "family",
+        "config",
+        "wip",
+        "bms_format",
+        "baseline_format",
+        "host_role",
+        "stages",
+        "nonce_seed",
+        "repeats",
+        "output_dir",
+    }
+)
 
 KV_BMS_SEAL_ROWS = 64
 KV_BMS_BLOCK_ROWS = 16
@@ -1648,6 +1663,73 @@ def _make_launch_and_stop(
     return launch_cmd, stop_cmd, env, []
 
 
+def _append_option_value(argv: list[str], flag: str, value: Any) -> None:
+    text = str(value)
+    if text.startswith("-"):
+        argv.append(f"{flag}={text}")
+    else:
+        argv.extend([flag, text])
+
+
+def build_lease_self_argv(
+    args: argparse.Namespace,
+    *,
+    family: str,
+    config_path: Path,
+    bms_formats: Sequence[str],
+    baseline_format: str,
+    host_role: str,
+    stages: Sequence[str],
+    nonce_seed: str,
+) -> list[str]:
+    """Rebuilds the complete self-invocation argv for `lease_command` from every non-excluded parser option."""
+    parser = build_parser()
+    canonical_values: dict[str, Any] = {
+        "family": family,
+        "config": str(config_path),
+        "bms_format": ",".join(bms_formats),
+        "baseline_format": baseline_format,
+        "host_role": host_role,
+        "stages": ",".join(stages),
+        "nonce_seed": nonce_seed,
+        "output_dir": str(args.output_dir),
+    }
+    argv: list[str] = ["python3", "scripts/qualify/bms_kv_qual.py"]
+    for action in parser._actions:
+        if isinstance(action, argparse._HelpAction) or action.dest in LEASE_COMMAND_EXCLUDED_DESTS:
+            continue
+        if not action.option_strings:
+            raise TypeError(f"unsupported positional parser action in lease_command builder: {action.dest!r}")
+        flag = action.option_strings[0]
+        val = (
+            canonical_values[action.dest]
+            if action.dest in canonical_values
+            else getattr(args, action.dest, action.default)
+        )
+        if isinstance(action, argparse._StoreTrueAction):
+            if val:
+                argv.append(flag)
+        elif isinstance(action, argparse._StoreFalseAction):
+            if not val:
+                argv.append(flag)
+        elif isinstance(action, argparse._AppendAction):
+            if val:
+                for item in val:
+                    _append_option_value(argv, flag, item)
+        elif isinstance(action, argparse._StoreAction):
+            if action.dest in LEASE_COMMAND_ALWAYS_EMIT_DESTS or action.required:
+                if val is not None:
+                    _append_option_value(argv, flag, val)
+            elif val is not None and val != action.default:
+                _append_option_value(argv, flag, val)
+        else:
+            raise TypeError(
+                f"unsupported argparse action type {type(action).__name__} for {action.dest!r} "
+                "in lease_command builder"
+            )
+    return argv
+
+
 def build_bms_qual_plan(
     args: argparse.Namespace,
     *,
@@ -2178,42 +2260,16 @@ def build_bms_qual_plan(
 
     inferred_locks = infer_required_locks(topology, spec)
     required_locks = compute_required_locks(topology, spec, args.locks)
-    self_argv = [
-        "python3",
-        "scripts/qualify/bms_kv_qual.py",
-        "--family",
-        spec.family,
-        "--config",
-        str(config_path),
-        "--wip",
-        args.wip,
-        "--bms-format",
-        ",".join(bms_formats),
-        "--baseline-format",
-        baseline_format,
-        "--host-role",
-        host_role_prov.host_role,
-        "--stages",
-        ",".join(stages),
-        "--nonce-seed",
-        nonce_seed,
-        "--repeats",
-        str(args.repeats),
-        "--output-dir",
-        str(args.output_dir),
-    ]
-    if args.exclusive:
-        self_argv.append("--exclusive")
-    if args.instance is not None:
-        self_argv += ["--instance", args.instance]
-    if args.hosts is not None:
-        self_argv += ["--hosts", args.hosts]
-    if args.peer_ips is not None:
-        self_argv += ["--peer-ips", args.peer_ips]
-    if args.locks:
-        self_argv += ["--locks", args.locks]
-    if getattr(args, "live_fail_closed", False):
-        self_argv.append("--live-fail-closed")
+    self_argv = build_lease_self_argv(
+        args,
+        family=spec.family,
+        config_path=config_path,
+        bms_formats=bms_formats,
+        baseline_format=baseline_format,
+        host_role=host_role_prov.host_role,
+        stages=stages,
+        nonce_seed=nonce_seed,
+    )
 
     lease_command = (
         [
