@@ -169,6 +169,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         report.vision,
     );
     let result = (|| -> anyhow::Result<_> {
+        model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing, &expert, &core)?;
         // The caps, reserves and pre-weight forecasts the daemon's live budgets carry.
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         budgets[0].headroom = crate::placement::reserve::host(total, crate::placement::reserve::DEFAULT_HOST_FLOOR);

@@ -221,6 +221,8 @@ pub struct LayoutOptions {
     pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
+    /// Plan the same Qwen prefill arithmetic that serving uses.
+    pub qwen_exact_packing: bool,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
     /// Qwen immutable attention scratch override.
@@ -437,6 +439,7 @@ impl Default for LayoutOptions {
             ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
+            qwen_exact_packing: false,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: false, fp8_head: false },
             qwen_attention_plan_rows: None,

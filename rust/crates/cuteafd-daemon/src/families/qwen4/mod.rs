@@ -36,7 +36,7 @@ pub(crate) struct EngineArgs {
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
-    /// Bucket target graph rows on builds with matching live kernels. Auto awaits qualification.
+    /// Bucket target graph rows on builds with matching live kernels. Auto selects qualified launches.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Checkpoint snapshot (coordinator weights, PLE table, config, tokenizer).
@@ -282,6 +282,19 @@ pub(crate) struct GoldenArgs {
 }
 
 impl EngineArgs {
+    fn flash_decode_shape(&self, checkpoint: &Checkpoint, experts: Option<&cuteafd_loader::OfficialV41Catalog>,
+        prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, decode_rows: usize)
+        -> cuteafd_loader::families::qwen4::FlashDecodeShape {
+        cuteafd_loader::families::qwen4::FlashDecodeShape {
+            local_exl3: self.local_experts && self.peers.is_none() && self.expert_window.is_none()
+                && experts.is_some_and(|catalog| catalog.exl3().is_some()) && self.layers.is_none() && !self.shared_only
+                && cuteafd_loader::families::qwen4::FlashDecodeShape::has_qualified_ple(checkpoint),
+            kv: self.kv_format, decode_rows: decode_rows as u64, prefill_rows: prefill.unit_rows, prefill_waves: prefill.waves,
+            slots: self.slots as u64, mtp_depth: self.mtp,
+            fp8_projections: self.fp8_decode, fp8_head: self.mtp_fp8_head,
+        }
+    }
+
     fn resolved_prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
         self.resolved_prefill_for(Qwen4Architecture::FlashNext)
     }
@@ -1163,7 +1176,9 @@ impl Opened {
         cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
         let programs = self.library.programs()?.with_manifest(&args.manifest)?;
         programs.capacities().require_context(self.cfg.family_id(), args.max_context)?;
-        let live = args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On;
+        let decode = args.flash_decode_shape(&self.checkpoint, self.experts.as_ref(), resolved, decode_rows);
+        let live = decode.live(args.decode_graph_buckets.into(), args.decode_graphs,
+            args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact, |name| programs.contains(name));
         let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format, live);
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
         let with_mtp = args.mtp > 0 && layers == self.cfg.layers;
@@ -1295,7 +1310,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, pages, args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
-        engine.configure_buckets(args.decode_graph_buckets)?;
+        engine.configure_buckets(args.decode_graph_buckets, live)?;
         engine.prefill_shape = prefill_shape;
         engine.attention_plan = attention_plan;
         engine.spark_bf16 = self.spark_bf16();
@@ -1369,7 +1384,7 @@ impl Opened {
             PushPolicy::Mount => MountMode::DirectMount,
         };
         let has_media = !media.operands.is_empty() || !media.steps.is_empty();
-        let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
+        let mut plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
@@ -1381,8 +1396,12 @@ impl Opened {
         })?;
         let (expert_programs, core_programs) =
             kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
-        let selected_core = core_programs.selected_names(&plan.shape)?;
         let model = moe_plan::Model::open(&args.snapshot)?;
+        if graph_census_trial_cap.is_none() {
+            model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
+                args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact, &expert_programs, &core_programs)?;
+        }
+        let selected_core = core_programs.selected_names(&plan.shape)?;
 
         // 2. Resolve context, check floor, and measure pre-weight device residency.
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
@@ -1598,7 +1617,9 @@ impl Opened {
             )?
         };
         engine.use_graphs = args.decode_graphs;
-        engine.configure_buckets(args.decode_graph_buckets)?;
+        engine.configure_buckets(args.decode_graph_buckets, plan.shape.live_core)?;
+        ensure!(engine.bucketed == plan.shape.live_core,
+            "Qwen4 MoE graph route differs from its admitted owner; use --decode-graph-buckets off to re-admit exact rows");
         engine.census_owners = census_owners;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
         engine.prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;

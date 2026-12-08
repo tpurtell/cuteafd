@@ -652,6 +652,22 @@ impl Model {
     }
 
     /// Only this checkpoint, SM120 selected objects and capture geometry have a live census.
+    /// Resolve Auto against the same sealed object set and owner used to price the graph reserve.
+    pub fn resolve_live_core(&self, shape: &mut Shape, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        exact_packing: bool, expert: &ExpertPrograms, core: &CorePrograms) -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        shape.live_core = match mode {
+            BucketsMode::Off => false,
+            BucketsMode::On => true,
+            BucketsMode::Auto if exact_packing && core.live => {
+                let candidate = Shape { live_core: true, ..shape.clone() };
+                self.measured_live_owner(&candidate, expert, core)?
+            }
+            BucketsMode::Auto => false,
+        };
+        Ok(())
+    }
+
     fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
         if shape.rtx != 1 || shape.sparks != 0 || shape.mtp || shape.vision || !shape.graphs
             || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
@@ -3124,6 +3140,9 @@ pub(crate) mod tests {
         let (_dir, expert, core, model) = fixture()?;
         let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
         s.graphs = true;
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        model.resolve_live_core(&mut s, BucketsMode::Auto, true, &expert, &core)?;
+        assert!(!s.live_core);
         let exact = model.selected_programs(&s, &expert, &core, 0)?;
         assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
         s.live_core = true;
@@ -3163,6 +3182,15 @@ pub(crate) mod tests {
                         eprintln!("qwen4moe_live_census_programs={}", serde_json::to_string(&live.names)?);
                     }
                     code.push(live.module_bytes());
+                }
+                use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+                for (mode, exact_packing, expected) in [
+                    (BucketsMode::Auto, true, rtx == 1 && layout == GqaRowServingLayout::Fp8),
+                    (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false), (BucketsMode::On, true, true),
+                ] {
+                    let mut shape = s.clone();
+                    model.resolve_live_core(&mut shape, mode, exact_packing, &expert, &core)?;
+                    assert_eq!(shape.live_core, expected);
                 }
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;

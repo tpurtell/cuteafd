@@ -102,7 +102,7 @@ fn live_record(name: &str, row: &Value, record: &Value, manifest: &BTreeMap<Stri
 
 pub struct CorePrograms {
     programs: BTreeMap<String, (u64, u64)>,
-    live: bool,
+    pub(super) live: bool,
     object_digests: BTreeMap<String, String>,
     receipt_sha256: String,
 }

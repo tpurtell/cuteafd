@@ -9016,6 +9016,24 @@ def test_qwen4_moe_dispatch_forwards_gqa_kv_and_single_gpu_layers_placement(tmp_
     assert _kv_flag(serve, "--gqa-kv-cache") == kv_layout
 
 
+@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe"])
+@pytest.mark.parametrize("mode", ["auto", "on", "off"])
+def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mode):
+    config = (_qwen4_moe_config() if family == "qwen4_moe" else
+              {"model_type": "qwen4_exp", "text_config": {"num_hidden_layers": 2,
+               "layer_types": ["linear_attention", "full_attention"]}})
+    model = "Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.8-Flash-Next"
+    keys = (f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nDECODE_GRAPHS=on\n"
+            f"DECODE_GRAPH_BUCKETS={mode}\nPREFILL_PACKING=exact\n")
+    result = _family_launch_result(tmp_path, config, model, keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    for command in (plan, serve):
+        assert _kv_flag(command, "--decode-graph-buckets") == mode
+        assert _kv_flag(command, "--prefill-packing") == "exact"
+
+
 def test_qwen4_moe_dispatch_allows_opt_in_mtp_and_refuses_unsupported_settings(tmp_path):
     config = _qwen4_moe_config()
     # Explicit MTP opt-in forwards --mtp with resolved depth.

@@ -54,6 +54,49 @@ pub fn flash_ple_program(fp8: bool, decode: bool) -> &'static str {
     }
 }
 
+/// Shape and arithmetic of the hosted FlashNext strict-parity run.
+#[derive(Debug, Clone, Copy)]
+pub struct FlashDecodeShape {
+    pub local_exl3: bool,
+    pub kv: cuteafd_core::GqaRowServingLayout,
+    pub decode_rows: u64,
+    pub prefill_rows: u64,
+    pub prefill_waves: u64,
+    pub slots: u64,
+    pub mtp_depth: usize,
+    pub fp8_projections: bool,
+    pub fp8_head: bool,
+}
+
+impl FlashDecodeShape {
+    /// Identify the qualified FP8 PLE table using the coordinator's checkpoint headers.
+    pub fn has_qualified_ple(checkpoint: &crate::plan::checkpoint::Checkpoint) -> bool {
+        let cfg = &checkpoint.config["text_config"];
+        cfg["hidden_size"] == 2560 && cfg["num_hidden_layers"] == 48
+            && cfg["ple_layer_ids"].as_array().is_some_and(|ids| ids.len() == 1 && ids[0] == 2)
+            && checkpoint.header("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+                .is_some_and(|table| table.dtype == cuteafd_core::DType::F8E4M3)
+    }
+
+    /// Resolve before loading modules so planning and serving charge the same programs.
+    pub fn live(self, mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        graphs: bool, exact_packing: bool, linked: impl Fn(&str) -> bool) -> bool {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        match mode {
+            BucketsMode::Off => false,
+            BucketsMode::On => true,
+            BucketsMode::Auto => graphs && exact_packing && self.local_exl3
+                && self.kv == cuteafd_core::GqaRowServingLayout::Fp8 && self.decode_rows == 128
+                && self.prefill_rows == 4096 && self.prefill_waves == 1 && self.slots == 32 && self.mtp_depth == 3
+                && !self.fp8_projections && !self.fp8_head
+                && ["hc_pre", "hc_post_pre", "hc_post", "ple_fp8_decode",
+                    "index_expand", "index_topk_m128", "attn_post_kv_fp8", "sparse_gqa_kv_fp8_m128",
+                    "gdn_m128", "attn_projection_m128", "attn_o_m128"]
+                    .iter().all(|op| linked(&format!("qwen4_{op}_live"))),
+        }
+    }
+}
+
 /// Only the selected record ABI is loaded; all non-record Qwen names retain
 /// their existing startup/validation policy (including fail-closed new names).
 pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout, live: bool) -> bool {
@@ -374,6 +417,68 @@ mod native_record_tests {
 mod live_record_tests {
     use super::*;
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+
+    #[test]
+    fn flash_auto_requires_qualified_shape_and_linked_decode_twins() {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode::{Auto, Off, On};
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8};
+        let measured = FlashDecodeShape { local_exl3: true, kv: Fp8, decode_rows: 128,
+            prefill_rows: 4096, prefill_waves: 1, slots: 32, mtp_depth: 3, fp8_projections: false, fp8_head: false };
+        assert!(measured.live(Auto, true, true, |_| true));
+        assert!(!measured.live(Off, true, true, |_| true));
+        assert!(!measured.live(Auto, false, true, |_| true));
+        assert!(!measured.live(Auto, true, false, |_| true));
+        assert!(!measured.live(Auto, true, true, |name| name != "qwen4_ple_fp8_decode_live"));
+        for other in [
+            FlashDecodeShape { kv: Bf16, ..measured }, FlashDecodeShape { decode_rows: 64, ..measured },
+            FlashDecodeShape { local_exl3: false, ..measured }, FlashDecodeShape { mtp_depth: 1, ..measured },
+            FlashDecodeShape { prefill_waves: 2, ..measured }, FlashDecodeShape { prefill_rows: 128, ..measured }, FlashDecodeShape { slots: 8, ..measured },
+            FlashDecodeShape { fp8_projections: true, ..measured }, FlashDecodeShape { fp8_head: true, ..measured },
+        ] {
+            assert!(!other.live(Auto, true, true, |_| true));
+            assert!(other.live(On, true, false, |_| false));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the sealed m128 FlashNext role and FP8-PLE EXL3 checkpoint"]
+    fn sealed_flash_auto_selects_physical_role() -> anyhow::Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_FLASH_TEST_SNAPSHOT")?);
+        let checkpoint = crate::plan::checkpoint::Checkpoint::coordinator(&snapshot, true, true)?;
+        assert!(FlashDecodeShape::has_qualified_ple(&checkpoint));
+        let plan = crate::plan::PlanInput::open(&snapshot)?;
+        assert!(FlashDecodeShape::has_qualified_ple(plan.checkpoint()));
+        let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_FLASH_TEST_MANIFEST")?);
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        // This real m128 role advertises a generic m64 capacity while linking both widths.
+        assert_eq!(metadata["capacities"]["decode_rows"], 64);
+        let module_owner = |mode| -> anyhow::Result<u64> {
+            use crate::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions};
+            let options = PlanOptions {
+                placement: ExpertPlacement::Local, decode_rows: Some(128), draft_length: Some(3),
+                mapped_scale_host_budget_bytes: Some(0),
+                layout: Some(LayoutOptions {
+                    workspace_manifest: Some(manifest.clone()), physical_sms: Some(188),
+                    concurrency: 32, native_mtp_layers: 3, prefill_rows: 4096, prefill_waves: 1,
+                    qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8, qwen_exact_packing: true,
+                    qwen_representation: resident::Qwen4Representation { fp8_projections: false, fp8_head: false },
+                    decode_graph_buckets: mode, ..Default::default()
+                }), ..Default::default()
+            };
+            let report = plan.plan(&options)?;
+            assert_eq!(report.decode_rows, 128);
+            let layout = report.memory_layout.expect("FlashNext device layout");
+            let owner = layout.devices[0].items.iter().find(|item| item.group == "context+modules")
+                .expect("selected FlashNext module owner");
+            Ok(owner.bytes)
+        };
+        let exact = module_owner(BucketsMode::Off)?;
+        let live = module_owner(BucketsMode::On)?;
+        assert!(live > exact);
+        assert_eq!(module_owner(BucketsMode::Auto)?, live);
+        Ok(())
+    }
 
     #[test]
     fn live_record_selection_keeps_the_exact_kv_layout() {

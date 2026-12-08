@@ -77,7 +77,17 @@ fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
         format!("attention placement {}", report.attention_placement)];
     shape.select_card_plans(report, options, &mut notes);
     if let Some(manifest) = &mut shape.manifest {
-        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv, options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On);
+        let decode = crate::families::qwen4::FlashDecodeShape {
+            local_exl3: gpus == 1 && report.placement == ExpertPlacement::Local
+                && report.experts.as_ref().is_some_and(|e| e.package == "qwen4:exl3-k45")
+                && crate::families::qwen4::FlashDecodeShape::has_qualified_ple(checkpoint),
+            kv: options.qwen_kv, decode_rows: u64::from(report.decode_rows), prefill_rows: shape.prefill_rows,
+            prefill_waves: options.prefill_waves, slots: shape.concurrency, mtp_depth: options.native_mtp_layers,
+            fp8_projections: options.qwen_representation.fp8_projections, fp8_head: options.qwen_representation.fp8_head,
+        };
+        let live = decode.live(options.decode_graph_buckets, options.decode_graphs, options.qwen_exact_packing,
+            |name| manifest["programs"].as_array().is_some_and(|rows| rows.iter().any(|row| row["name"].as_str() == Some(name))));
+        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv, live);
     }
     let mtp = shape.native_layers > 0;
     let routed = model.spec().moe_layers();

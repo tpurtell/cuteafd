@@ -136,6 +136,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 draft_context_slots: args.draft_context_slots,
                 decode_graphs: args.decode_graphs == "on",
                 decode_graph_buckets: args.decode_graph_buckets.into(),
+                qwen_exact_packing: args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact,
                 physical_sms: args.physical_sms,
                 mimo_draft_bf16: args.mimo_draft_bf16,
                 mimo_expert_manifest: args.mimo_expert_manifest.clone(),
@@ -764,9 +765,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         args.draft_length = get("DRAFT_LENGTH").filter(|v| *v != "auto")
             .map(|v| v.parse().context("DRAFT_LENGTH")).transpose()?;
     }
-    if !args.explicit_settings.contains("decode_graph_buckets") {
-        if let Some(value) = get("DECODE_GRAPH_BUCKETS") {
-            args.decode_graph_buckets = clap::ValueEnum::from_str(value, false).map_err(anyhow::Error::msg)?;
+    if !args.explicit_settings.contains("prefill_packing") {
+        if let Some(value) = get("PREFILL_PACKING") {
+            args.prefill_packing = clap::ValueEnum::from_str(value, false).map_err(anyhow::Error::msg)?;
         }
     }
     if !args.explicit_settings.contains("decode_graphs") {
@@ -5226,6 +5227,7 @@ mod tests {
             draft_context_slots: None,
             decode_graphs: "on".into(),
             decode_graph_buckets: Default::default(),
+            prefill_packing: Default::default(),
             physical_sms: None,
             mimo_draft_bf16: false,
             glm5_draft_bf16: false,

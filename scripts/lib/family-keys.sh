@@ -528,7 +528,7 @@ family_prefill_mode() {
 # minimax_m3 #321, deepseek_v4 #317, deepseek_v41 #383, glm5 [GLM 5.3 + ML4] #315).
 family_supports_decode_graph_buckets() {
   case "$1" in
-    glm5_flash|minimax_m3|deepseek_v4|deepseek_v41|glm5) return 0 ;;
+    glm5_flash|minimax_m3|deepseek_v4|deepseek_v41|glm5|qwen4|qwen4_moe) return 0 ;;
     *) return 1 ;;
   esac
 }

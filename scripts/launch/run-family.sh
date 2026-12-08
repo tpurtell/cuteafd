@@ -2971,6 +2971,10 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   fi
+  if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
+    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
+    [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
+  fi
   if [[ "$family" == qwen4 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$kv_cache")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")

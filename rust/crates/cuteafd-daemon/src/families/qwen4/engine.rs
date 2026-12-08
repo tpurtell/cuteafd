@@ -601,6 +601,65 @@ mod tests {
         Ok(())
     }
 
+    /// Reopen the hosted checkpoint, actual serve settings and linked coordinator table on CPU.
+    #[test]
+    #[ignore = "requires the hosted FlashNext report and sealed SM120 role"]
+    fn hosted_flash_auto_matches_linked_runtime_closure() -> anyhow::Result<()> {
+        use super::*;
+        use crate::families::qwen4::{attention_plan, expert_catalog, EngineArgs};
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command { #[command(flatten)] engine: EngineArgs }
+
+        let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_FLASH_TEST_MANIFEST")?);
+        let native = manifest.with_file_name("libcuteafd_native.so");
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var("CUTEAFD_QWEN4_FLASH_TEST_REPORT")?)?)?;
+        let settings = report["server"]["configuration"]["settings"].as_array().context("hosted serve settings")?;
+        let setting = |key: &str| settings.iter().find(|row| row["name"] == key)
+            .and_then(|row| row["value"].as_str()).with_context(|| format!("missing setting {key}"));
+        let mut argv = vec!["qwen".to_string(), "--snapshot".into(), std::env::var("CUTEAFD_QWEN4_FLASH_TEST_SNAPSHOT")?,
+            "--native-lib".into(), native.display().to_string(), "--manifest".into(), manifest.display().to_string()];
+        for key in ["slots", "mtp", "decode-rows", "prefill-rows", "prefill-units", "prefill-waves",
+                "prefill-packing", "gqa-kv-cache", "fp8-decode", "mtp-fp8-head", "max-context-tokens"] {
+            argv.extend([format!("--{key}"), setting(key)?.to_owned()]);
+        }
+        assert_eq!(setting("local-experts")?, "true");
+        argv.push("--local-experts".into());
+        let args = Command::try_parse_from(argv)?.engine;
+        assert_eq!(args.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
+        let cfg = Qwen4Config::read(&args.snapshot)?;
+        let catalog = expert_catalog(&args)?;
+        let prefill = args.resolved_prefill()?;
+        let rows = args.resolved_decode_rows(args.slots as u64)?;
+        let shape = args.flash_decode_shape(&checkpoint, catalog.as_ref(), prefill, rows);
+        assert_eq!((prefill.unit_rows, prefill.waves, prefill.span_rows, cfg.mtp_layers, args.mtp), (4096, 1, 4096, 1, 3));
+        // SAFETY: the test runner checks the sealed role and links its matching CuTe runtime.
+        // Table lookup with an explicit SM count reads host metadata without opening a CUDA context.
+        let library = unsafe { NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::QWEN4) }?;
+        let programs = library.programs()?.with_manifest_for_sms(&manifest, 188)?;
+        let observed = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let live = shape.live(args.decode_graph_buckets.into(), args.decode_graphs,
+            args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact, |name| {
+                observed.borrow_mut().insert((0, name.to_owned()));
+                programs.contains(name)
+            });
+        assert!(live);
+        let required = required_live_programs(cfg.architecture, args.kv_format, decode_cap_for(rows),
+            cfg.attention.iter().enumerate().map(|(index, &attention)| LiveLayer {
+                owner: 0, attention, w8: args.fp8_decode, ple_fp8: cfg.ple_layers.contains(&index).then_some(true),
+            }));
+        assert_eq!(observed.into_inner(), required);
+        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format, live);
+        let programs = programs.with_attention_plan(attention_plan(&args, true)?, selected)?;
+        crate::families::qwen4::programs::validate_selected(&cfg, &programs, args.max_context, args.kv_format, selected)?;
+        assert!(required.iter().all(|(_, name)| programs.contains(name) && selected(name)));
+        eprintln!("hosted FlashNext prefill={prefill:?} requested MTP={} retained={} required={} selected={}",
+            args.mtp, cfg.mtp_layers, required.len(), programs.names().filter(|name| selected(name)).count());
+        Ok(())
+    }
+
     #[test]
     fn qwen_live_bucket_mode_validates_each_rank_and_projection_boundary() -> anyhow::Result<()> {
         use super::*;
@@ -635,11 +694,11 @@ mod tests {
         }
         let buckets = decode_graph_buckets(128);
         let resolve = |mode, graphs, ladder: &[usize], required: &BTreeSet<(usize,String)>, linked: &BTreeSet<(usize,String)>| {
-            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, || required.clone(),
+            resolve_qwen_buckets("qwen4", mode, graphs, ladder, true, true, || required.clone(),
                 |rank, name| linked.contains(&(rank, name.to_owned())))
         };
         assert!(!resolve(Off, true, buckets, &both_ranks, &both_ranks)?);
-        assert!(!resolve(Auto, true, buckets, &both_ranks, &both_ranks)?);
+        assert!(resolve(Auto, true, buckets, &both_ranks, &both_ranks)?);
         assert!(resolve(On, false, buckets, &both_ranks, &both_ranks).unwrap_err().to_string().contains("decode-graphs"));
         assert!(resolve(On, true, buckets, &both_ranks, &both_ranks)?);
         assert!(resolve(On, true, zero_waste_row_buckets(128), &both_ranks, &both_ranks).unwrap_err()
@@ -1546,13 +1605,13 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
 }
 
 fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeGraphBuckets,
-    use_graphs: bool, buckets: &[usize], ple: bool,
+    use_graphs: bool, buckets: &[usize], ple: bool, selected: bool,
     required: impl FnOnce() -> std::collections::BTreeSet<(usize, String)>,
     linked: impl Fn(usize, &str) -> bool) -> Result<bool> {
     use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
     decode_graph::resolve_decode_graph_buckets(family, mode, use_graphs, buckets, || {
-        if mode == DecodeGraphBuckets::Auto {
-            return LiveDecodeRequirements::ineligible("Qwen bucket qualification pending");
+        if mode == DecodeGraphBuckets::Auto && !selected {
+            return LiveDecodeRequirements::ineligible("Qwen live decode is unavailable for this launch");
         }
         let missing = required().into_iter().filter(|(rank, name)| !linked(*rank, name))
             .map(|(rank, name)| format!("rank {rank} {name}")).collect();
@@ -1578,10 +1637,10 @@ impl<'a> Qwen4Engine<'a> {
         decode_cap_for(self.decode_rows)
     }
 
-    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<()> {
+    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets, selected: bool) -> Result<()> {
         let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
         self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, self.use_graphs,
-            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple,
+            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected,
             || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
                 self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
                     owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),

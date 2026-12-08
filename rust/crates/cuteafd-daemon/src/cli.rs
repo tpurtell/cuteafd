@@ -768,6 +768,9 @@ pub(crate) struct PlanArgs {
     /// charge the graph working set of the mode their engines resolve this to.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub(crate) decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+    /// Prefill arithmetic used by Qwen live-row qualification and placement.
+    #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
+    pub(crate) prefill_packing: crate::shared::prefill_packing::PackingMode,
     /// Physical coordinator SM count for memory-budget simulations.
     #[arg(long)]
     pub(crate) physical_sms: Option<u32>,

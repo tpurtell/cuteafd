@@ -1631,7 +1631,7 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
     assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4" CACHE STRING' in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;qwen4;qwen4moe" CACHE STRING' in top
 
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     cases = [
