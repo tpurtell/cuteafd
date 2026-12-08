@@ -84,6 +84,10 @@ The in-server run API accepts this same `panel_config` map. The `decode_content`
 `spec_lossless_set` panels accept configuration; unknown panels and fields fail before
 running. This does not change the baseline or goldens.
 
+For matched decode-level card qualification, the card runner supports
+`--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
+three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.
+
 `concurrency={"sustained":true,"multiplier":4}` adds continuous-refill rows after
 the existing closed-batch concurrency rows (which retain their schema and workload).
 `sustained` defaults to false; `multiplier` is an integer in 2..64, default 4.

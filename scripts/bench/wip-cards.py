@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
-from collections import Counter
 import concurrent.futures
 import contextlib
 import datetime
@@ -58,6 +57,7 @@ import zlib
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
+import card_qualification  # noqa: E402
 _cdi_spec = importlib.util.spec_from_file_location('cdi_gpus', REPO / 'scripts/lib/cdi_gpus.py')
 _cdi = importlib.util.module_from_spec(_cdi_spec)
 _cdi_spec.loader.exec_module(_cdi)
@@ -502,21 +502,7 @@ def sweep_retry_extra_requests(sweep):
     return extra
 
 
-def _matched_hashes_equal(hashes_a, extra_a, hashes_b, extra_b):
-    """Exact matched-prompt multiset check accounting for identical-prompt dirty-window retries.
-    When neither arm retried (`extra_a == extra_b == 0`), reduces to exact `hashes_a == hashes_b`.
-    When retries occurred, requires identical distinct-hash sets, exact retry-adjusted total
-    counts, and per-hash excess bounded by each arm's verified retry admissions."""
-    if not extra_a and not extra_b:
-        return hashes_a == hashes_b
-    if set(hashes_a) != set(hashes_b):
-        return False
-    if len(hashes_a) - extra_a != len(hashes_b) - extra_b:
-        return False
-    ca, cb = Counter(hashes_a), Counter(hashes_b)
-    excess_a = sum(max(0, ca[h] - cb[h]) for h in ca)
-    excess_b = sum(max(0, cb[h] - ca[h]) for h in cb)
-    return excess_a <= extra_a and excess_b <= extra_b
+_matched_hashes_equal = card_qualification.matched_hashes_equal
 
 
 def decode_metric(metric):
@@ -4767,6 +4753,27 @@ def parse_panel_config(text):
     return panel, value
 
 
+def record_outcomes(state, rows, arms, outcomes, qualification=None):
+    """Persist rows as they finish; an adaptive decision is made only after
+    every card and both arms of the current round have finished and torn down."""
+    verdict = None
+    for row in outcomes:
+        rows.append(row)
+        write_summary(state, rows, arms)
+        if qualification and len(rows) % (2 * len(qualification['cards'])) == 0:
+            verdict = card_qualification.evaluate(
+                rows, completed_pairs=len(rows) // (2 * len(qualification['cards'])), **qualification)
+            save(state / 'qualification.json', verdict)
+            print(f"card qualification: {verdict['decision']} after {verdict['completed_pairs']} pair(s)")
+            for level in verdict['levels']:
+                print(f"  {level['card']} C{level['level']}: median={level['median']} (n={level['n']})")
+            if verdict['early_pass'] and STOP['signal'] is None:
+                break  # sequential map: no later arm has started
+    if qualification:
+        return stopped_code() or int(verdict is None or verdict['decision'] != 'pass')
+    return stopped_code() or int(any(r['status'] != 'pass' for r in rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kit', default='gate',
@@ -4779,7 +4786,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--interleave', action='store_true')
     mode.add_argument('--matrix', action='store_true')
-    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--repeats', type=int, help='fixed interleaved repeat count (default 3)')
+    parser.add_argument('--adaptive-bar', type=float, help='qualify all requested decode levels; stop after one clean pair '
+                        'if every candidate/baseline ratio clears bar plus margin, else require three paired ratios')
+    parser.add_argument('--adaptive-margin', type=float, help='nonnegative one-pair margin (default 0.03)')
+    parser.add_argument('--adaptive-baseline', help='baseline arm for adaptive qualification (default first arm)')
     parser.add_argument('--matched-prompts', action='store_true', help='interleave with one shared nonce sequence per pair and verified prompt token hashes')
     parser.add_argument('--nonce-seed', help='explicit shared nonce seed for every job, overriding matched-prompts auto-seeds')
     parser.add_argument('--parallel', type=int, default=1)
@@ -4910,6 +4921,11 @@ def main():
             raise ValueError('sealed artifacts changed since enqueue: ' + json.dumps(artifacts, sort_keys=True))
         print('preflight at grant: pass')
         return 0
+    if args.adaptive_bar is not None and args.repeats is not None:
+        parser.error('--adaptive-bar and fixed --repeats are mutually exclusive')
+    if args.adaptive_bar is None and (args.adaptive_margin is not None or args.adaptive_baseline is not None):
+        parser.error('--adaptive-margin and --adaptive-baseline require --adaptive-bar')
+    args.repeats = args.repeats if args.repeats is not None else 3
     if not NAME.fullmatch(args.task) or args.parallel < 1 or args.repeats < 1:
         parser.error('invalid task, repeats or parallelism')
     if args.build_only and (not args.build or args.cleanup):
@@ -4926,6 +4942,16 @@ def main():
         parser.error('--matched-prompts requires --interleave')
     if args.interleave and (len(arms) < 2 or args.parallel != 1):
         parser.error('interleave needs two or more arms and --parallel 1')
+    if args.adaptive_bar is not None:
+        if not args.interleave or not args.matched_prompts or len(arms) != 2 or not args.levels or args.resume:
+            parser.error('--adaptive-bar requires two interleaved --matched-prompts arms and --levels; no --resume')
+        if args.nonce_seed is not None:
+            parser.error('--adaptive-bar uses a fresh deterministic nonce seed for each pair')
+        adaptive_baseline = args.adaptive_baseline or next(iter(arms))
+        if adaptive_baseline not in arms:
+            parser.error('--adaptive-baseline must be a selected arm')
+        adaptive_candidate = next(arm for arm in arms if arm != adaptive_baseline)
+        adaptive_margin = card_qualification.DEFAULT_MARGIN if args.adaptive_margin is None else args.adaptive_margin
     if len(arms) > 1 and not (args.interleave or args.matrix or args.cleanup or args.build_only):
         parser.error('several arms need --interleave (an A/B: alternating pairs) or --matrix (every card on every arm, once)')
     if args.resume and args.cleanup:
@@ -5007,6 +5033,11 @@ def main():
         parser.error('--window-cpu-psi-max, --window-captures-max and --dirty-window-retries need --levels or --prefill-lengths')
     if args.level_repeats is not None and not args.levels:
         parser.error('--level-repeats needs --levels')
+    if args.adaptive_bar is not None:
+        try:
+            card_qualification.validate_policy(args.adaptive_bar, adaptive_margin, window_cpu_psi_max)
+        except ValueError as error:
+            parser.error(str(error))
     dirty_window_retries = args.dirty_window_retries if args.dirty_window_retries is not None else DEFAULT_DIRTY_WINDOW_RETRIES
     level_repeats = args.level_repeats if args.level_repeats is not None else 1
     levels = None
@@ -5117,7 +5148,7 @@ def main():
             # Explicit --dirty-window-retries 0 with untouched thresholds and K=1 leaves
             # sweep_window omitted so older smoke binaries remain usable as an opt-out.
             explicit_thresholds = args.window_cpu_psi_max is not None or args.window_captures_max is not None
-            if dirty_window_retries > 0 or level_repeats > 1 or explicit_thresholds:
+            if dirty_window_retries > 0 or level_repeats > 1 or explicit_thresholds or args.adaptive_bar is not None:
                 card['sweep_window'] = dict(
                     cpu_psi_max_pct=window_cpu_psi_max,
                     captures_max=window_captures_max,
@@ -5228,6 +5259,9 @@ def main():
             job['entry']['matched_panel_window'] = True
             save(Path(job['state']) / 'matrix.json', dict(build='wip-cards', entries=[job['entry']]))
         save(Path(job['state']) / 'job.json', {**job, 'probes': sorted(job['probes'])})
+    if args.adaptive_bar is not None and (len(set(args.cards)) != len(args.cards)
+            or any(j['simulated'] or j['entry'].get('levels') != levels for j in jobs)):
+        parser.error('--adaptive-bar requires real cards with identical requested levels on both arms')
     parallel_safe(jobs, args.parallel)
     for job in jobs:
         if args.nonce_seed is not None or args.matched_prompts:
@@ -5247,8 +5281,14 @@ def main():
             for name in ('smoke', 'reports'):
                 (dest / name).symlink_to(group_root / name, target_is_directory=True)
         save(group_root / 'matrix.json', dict(build='wip-cards', entries=[job['entry'] for job in jobs]))
-    save(state / 'plan.json', {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs]})
+    qualification = (dict(cards=args.cards, levels=levels, baseline=adaptive_baseline, candidate=adaptive_candidate,
+                          bar=args.adaptive_bar, margin=adaptive_margin, psi_max=window_cpu_psi_max)
+                     if args.adaptive_bar is not None else None)
+    save(state / 'plan.json', {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs],
+                               **({'qualification': qualification, 'max_pairs': 3} if qualification else {})})
     if args.dry_run:
+        if qualification:
+            print('# adaptive qualification: run pair 1 first; all listed later pairs are conditional')
         dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
@@ -5453,10 +5493,7 @@ def main():
                     outcomes = executor.map(execute, jobs)
                 else:
                     outcomes = map(execute, jobs)
-                for row in outcomes:
-                    rows.append(row)
-                    write_summary(state, rows, arms)
-            return stopped_code() or int(any(r['status'] != 'pass' for r in rows))
+                return record_outcomes(state, rows, arms, outcomes, qualification)
     except hwlock.Cancelled:
         return stopped_code() or 1
 

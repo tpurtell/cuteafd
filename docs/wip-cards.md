@@ -83,6 +83,31 @@ prechecks, conditioning, the closed-batch warm waves and arm-local lossless
 probes are recorded but not compared. An unsupported panel combination uses
 the ordinary whole-run hash contract and still needs the server endpoint.
 
+For a matched decode-level **qualification**, add `--adaptive-bar 0.98
+--adaptive-margin 0.03 --levels 1,5,8,16,40 --matched-prompts` to a two-arm
+`--interleave` run (omit `--repeats`). The first arm is the baseline unless
+`--adaptive-baseline ARM` names it. A single pair passes only if every card
+and requested level has complete clean evidence, no retries, captures or
+evictions, identical input/output hashes, clean thermal/power limits and
+CPU PSI, and candidate/baseline ≥ bar + margin. Otherwise all cards and
+levels run two more alternating pairs; each level must have three counted
+ratios and a paired median ≥ bar. Dirty/asymmetrically retried or differently
+power-capped windows are excluded symmetrically; missing, failed, mismatched
+or eviction-tainted pair evidence cannot pass. The maximum turn is reserved
+up front, but the successful one-pair path exits before any later launch.
+`qualification.json` records the decision, per-level `n`, ratios and evidence;
+the ordinary `summary.json` remains the descriptive report, not a bar verdict.
+Explicit fixed `--repeats` runs are unchanged. Adaptive mode refuses `--resume`
+and fixed `--nonce-seed` to avoid stale or reused pairs.
+
+A chain that runs a separate matched `--repeats 1` per pair can use the same
+CPU-only verdict with `python3 -I scripts/lib/card_qualification.py --bar 0.98
+--baseline off --candidate on --cards CARD --levels 1,5,8,16,40 --candidate-first
+--summary PATH/pair1/summary.json`. Its exit 0 means pass, 3 requests the
+next alternating pair, 1 is final failure and 2 invalid evidence. Supply
+all existing summaries in launch order using repeated `--summary` options;
+retain the kit's pinned slot/commit and family-specific correctness gates.
+
 Optional `--build baseline=REV --build candidate=REV` freezes separate source
 worktrees, uses identical family scopes, stages sealed slots to the union of
 selected Spark hosts, and checks every card's local/remote seals before launch.
