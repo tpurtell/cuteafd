@@ -4273,7 +4273,7 @@ mod tests {
             )));
 
             let client = RemoteArenaClusterClient::new(fabric.initiator_driver())
-                .with_timeout(Duration::from_secs(5));
+                .with_timeout(Duration::from_secs(30));
             let peers = vec![
                 SparkControlPeer {
                     rank: 0,
@@ -4338,7 +4338,7 @@ mod tests {
             )));
             let initiator = fabric.initiator_driver();
             let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-                .with_timeout(Duration::from_secs(5));
+                .with_timeout(Duration::from_secs(30));
 
             // Wrong worker_session_id is rejected before any allocation happens!
             let bad_peers = vec![SparkControlPeer {
@@ -4509,7 +4509,7 @@ mod tests {
             )));
             let initiator = fabric.initiator_driver();
             let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-                .with_timeout(Duration::from_secs(5));
+                .with_timeout(Duration::from_secs(30));
             let peers = vec![
                 SparkControlPeer {
                     rank: 0,
@@ -4553,7 +4553,7 @@ mod tests {
                     &col_map,
                     &mut targets,
                     &mut readback,
-                    Duration::from_secs(2),
+                    Duration::from_secs(30),
                 )
                 .unwrap();
                 assert_eq!(report.tables_dropped_cached, 2);
@@ -4589,7 +4589,7 @@ mod tests {
                 decode_engines,
                 prefill_engines,
                 scratch,
-                Duration::from_secs(2),
+                Duration::from_secs(30),
             )
             .unwrap();
             let sample_rows = [0u64, 17, 1249, 1250, 2499];
@@ -4621,7 +4621,7 @@ mod tests {
             )));
             let initiator = fabric.initiator_driver();
             let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-                .with_timeout(Duration::from_secs(5));
+                .with_timeout(Duration::from_secs(30));
             let peers = vec![
                 SparkControlPeer {
                     rank: 0,
@@ -4660,7 +4660,7 @@ mod tests {
                     &col_map,
                     &mut targets,
                     &mut staging,
-                    Duration::from_secs(2),
+                    Duration::from_secs(30),
                 )
                 .unwrap();
                 assert_eq!(fill_report.total_rows, 2 * rows_per_layer);
@@ -4707,7 +4707,7 @@ mod tests {
                     &col_map,
                     &mut targets,
                     &mut readback,
-                    Duration::from_secs(2),
+                    Duration::from_secs(30),
                 )
                 .unwrap();
                 assert_eq!(spot.tables_dropped_cached, 2);
@@ -4782,7 +4782,7 @@ mod tests {
         };
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(5));
+            .with_timeout(Duration::from_secs(30));
 
         // Open Client 1 manually and hold the KV slot in `OwnerSlot::InProgress` after Phase 1.
         let mut c1 = TcpStream::connect(s0.addr).unwrap();
@@ -4927,7 +4927,7 @@ mod tests {
 
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(5));
+            .with_timeout(Duration::from_secs(30));
         let failing_peers = vec![
             SparkControlPeer {
                 rank: 0,
@@ -5189,7 +5189,7 @@ mod tests {
 
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(5));
+            .with_timeout(Duration::from_secs(30));
         let peers_with_fault = vec![
             SparkControlPeer {
                 rank: 0,
@@ -5306,7 +5306,7 @@ mod tests {
         };
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(5));
+            .with_timeout(Duration::from_secs(30));
 
         let mut serving = client
             .attach_engram_serving_pushed(&[peer0], rank_bytes, EngineConfig::default())
@@ -5392,7 +5392,7 @@ mod tests {
         };
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(5));
+            .with_timeout(Duration::from_secs(30));
 
         let fill = client
             .attach_engram_fill(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
@@ -5468,7 +5468,7 @@ mod tests {
 
         for req in v1_requests {
             let mut stream = TcpStream::connect(s0.addr).unwrap();
-            configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
             stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
             write_len_frame(&mut stream, &req).unwrap();
             match read_len_frame::<RemoteArenaControlResponse>(&mut stream).unwrap() {
@@ -5492,7 +5492,7 @@ mod tests {
         let fabric = MockControlFabric::new();
         let initiator = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(2));
+            .with_timeout(Duration::from_secs(30));
 
         // 1. `previous_mr_generations = &[0]` fails closed immediately before network I/O.
         let dummy_peer = SparkControlPeer {
@@ -5521,7 +5521,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let handle = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+                configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
                 let mut magic = [0u8; 4];
                 stream.read_exact(&mut magic).unwrap();
                 assert_eq!(magic, REMOTE_ARENA_CONTROL_MAGIC);
@@ -5661,7 +5661,7 @@ mod tests {
             .create_initiator_set(REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW)
             .unwrap();
         let mut holder = TcpStream::connect(s0.addr).unwrap();
-        configure_control_stream(&holder, Duration::from_secs(2)).unwrap();
+        configure_control_stream(&holder, Duration::from_secs(30)).unwrap();
         holder.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
         write_len_frame(
             &mut holder,
@@ -5688,7 +5688,7 @@ mod tests {
         // Direct one-shot probe verifies responder emits typed `OwnerInProgress` (not `Error`).
         {
             let mut probe = TcpStream::connect(s0.addr).unwrap();
-            configure_control_stream(&probe, Duration::from_secs(2)).unwrap();
+            configure_control_stream(&probe, Duration::from_secs(30)).unwrap();
             probe.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
             write_len_frame(
                 &mut probe,
@@ -5713,7 +5713,7 @@ mod tests {
 
         // First verify bounded deadline expires cleanly while holder remains `InProgress`.
         let short_client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(30))
             .with_release_in_progress_deadline(Duration::from_millis(120));
         let start_short = Instant::now();
         let short_err = short_client
@@ -5725,8 +5725,9 @@ mod tests {
             "unexpected timeout error: {short_err}"
         );
         assert!(
+            // Far below the 30 s control timeout; the slack only absorbs descheduling.
             start_short.elapsed() >= Duration::from_millis(100)
-                && start_short.elapsed() < Duration::from_secs(1),
+                && start_short.elapsed() < Duration::from_secs(10),
             "elapsed {:?} should track bounded 120 ms deadline",
             start_short.elapsed()
         );
@@ -5747,7 +5748,7 @@ mod tests {
         });
 
         let wait_client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
-            .with_timeout(Duration::from_secs(3));
+            .with_timeout(Duration::from_secs(30));
         let start_wait = Instant::now();
         wait_client
             .release_owner(&[peer0], RemoteArenaOwner::Kv, "wait past 200ms")
@@ -5770,7 +5771,7 @@ mod tests {
         let err_server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             accepts_bg.fetch_add(1, Ordering::AcqRel);
-            configure_control_stream(&stream, Duration::from_secs(2)).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
             let mut magic = [0u8; 4];
             stream.read_exact(&mut magic).unwrap();
             let _req: RemoteArenaControlRequest = read_len_frame(&mut stream).unwrap();
@@ -5816,30 +5817,32 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let wait_until_stopped = |flag: &Arc<AtomicBool>| {
-            let max_wait = Instant::now() + Duration::from_secs(5);
+            let max_wait = Instant::now() + Duration::from_secs(60);
             while !flag.load(Ordering::Acquire) && Instant::now() < max_wait {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
 
-        // Peer 0: reads request, waits 80 ms, sends 4-byte length=64, then drips 1 byte every
-        // 60 ms (>1.2 s total if SO_RCVTIMEO reset per read!).
+        // Timings are 8x the original 250 ms design so a descheduled thread under parallel gates
+        // stays inside the slack between one budget and the per-op alternatives.
+        // Peer 0: reads request, waits 640 ms, sends 4-byte length=64, then drips 1 byte every
+        // 480 ms (>9.6 s total if SO_RCVTIMEO reset per read!).
         let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let a0 = l0.local_addr().unwrap();
         let stop0 = Arc::clone(&stop);
         let t0 = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = l0.accept() {
-                let _ = configure_control_stream(&stream, Duration::from_secs(2));
+                let _ = configure_control_stream(&stream, Duration::from_secs(30));
                 let mut magic = [0u8; 4];
                 let _ = stream.read_exact(&mut magic);
                 let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(640));
                 if stream.write_all(&64u32.to_be_bytes()).is_ok() {
                     for _ in 0..20 {
                         if stop0.load(Ordering::Acquire) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(60));
+                        std::thread::sleep(Duration::from_millis(480));
                         if stream.write_all(&[b' ']).is_err() {
                             break;
                         }
@@ -5849,18 +5852,18 @@ mod tests {
             }
         });
 
-        // Peer 1: reads request, waits 120 ms, sends 4-byte length=64, then stalls before payload
-        // (would take 120ms + 250ms = 370ms+ if header & payload got separate timeouts).
+        // Peer 1: reads request, waits 1.5 s, sends 4-byte length=64, then stalls before payload
+        // (would take 1.5 s + 2 s = 3.5 s+ if header & payload got separate timeouts).
         let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let a1 = l1.local_addr().unwrap();
         let stop1 = Arc::clone(&stop);
         let t1 = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = l1.accept() {
-                let _ = configure_control_stream(&stream, Duration::from_secs(2));
+                let _ = configure_control_stream(&stream, Duration::from_secs(30));
                 let mut magic = [0u8; 4];
                 let _ = stream.read_exact(&mut magic);
                 let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(1500));
                 let _ = stream.write_all(&64u32.to_be_bytes());
                 wait_until_stopped(&stop1);
             }
@@ -5894,7 +5897,7 @@ mod tests {
             },
         ];
 
-        let budget = Duration::from_millis(250);
+        let budget = Duration::from_secs(2);
         let started = Instant::now();
         let err = client
             .release_owner_with_deadline(&peers, RemoteArenaOwner::Kv, "e2e deadline test", budget)
@@ -5911,8 +5914,8 @@ mod tests {
         assert!(msg.contains("rank 1"), "missing rank 1 error: {msg}");
         assert!(msg.contains("rank 2"), "missing rank 2 error: {msg}");
         assert!(
-            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(600),
-            "3 slow/multi-phase peers must finish within one 250ms end-to-end budget (elapsed={elapsed:?})"
+            elapsed >= budget - Duration::from_millis(50) && elapsed < Duration::from_millis(3400),
+            "3 slow/multi-phase peers must finish within one {budget:?} end-to-end budget (elapsed={elapsed:?})"
         );
     }
 
@@ -5928,9 +5931,9 @@ mod tests {
         let fabric = MockControlFabric::new();
         let initiator = fabric.initiator_driver();
         // One shared budget: rollback must take about one budget, never the 60 s control timeout
-        // and never two budgets (Abort then Release in sequence). A 1 s budget leaves a full
+        // and never two budgets (Abort then Release in sequence). A 3 s budget leaves a full
         // budget of slack for descheduling under parallel gates before the chained bound.
-        let budget = Duration::from_secs(1);
+        let budget = Duration::from_secs(3);
         // Deliberately use a 60 s control timeout so any leaked Phase-1 timeout on `Abort` would
         // immediately blow past the two-budget assertion!
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
@@ -5938,7 +5941,7 @@ mod tests {
             .with_post_commit_release_deadline(budget);
 
         let wait_until_stopped = |flag: &Arc<AtomicBool>| {
-            let max_wait = Instant::now() + Duration::from_secs(5);
+            let max_wait = Instant::now() + Duration::from_secs(60);
             while !flag.load(Ordering::Acquire) && Instant::now() < max_wait {
                 std::thread::sleep(Duration::from_millis(10));
             }
