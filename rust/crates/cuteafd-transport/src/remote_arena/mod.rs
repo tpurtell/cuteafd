@@ -24,7 +24,8 @@ pub mod window;
 pub use cuteafd_core::remote_arena::{
     decide_two_phase, dmabuf_aligned_export_bytes, dmabuf_interior_range, dmabuf_overalloc_bytes,
     engram_row_cache_owner_tag, engram_uncached_scratch_owner_tag, registration_overhead_bytes,
-    registration_owner_tag, split_striped_extent, stripe_location, DmabufAlignmentError,
+    registration_overhead_bytes_for_backing, registration_owner_tag, split_striped_extent,
+    stripe_location, DmabufAlignmentError,
     DmabufInterior, EngramColumnAssignment, EngramColumnMap, EngramPlacementDecision,
     EngramPlacementMode, HostCachePlacementDecision, HostCachePlacementMode,
     RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant,

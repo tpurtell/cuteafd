@@ -722,7 +722,8 @@ mod tests {
     use super::*;
     use crate::remote_arena::mock::{thp_lifecycle_test_guard, MockArenaRegistrar};
     use cuteafd_core::remote_arena::{
-        registration_overhead_bytes, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+        registration_overhead_bytes, registration_overhead_bytes_for_backing,
+        OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
     };
     use cuteafd_ffi::thp_arena::{
         in_flight_thp_reservation_bytes, unregistered_thp_bytes, CollapseOutcome, ThpArenaError,
@@ -850,12 +851,60 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
 
-        let bytes = 3 * REMOTE_ARENA_THP_BYTES; // 6 MiB = 3 PMDs (PMD 1 uncollapsible)
-        let expected_reg =
+        let bytes = 3 * REMOTE_ARENA_THP_BYTES; // 6 MiB = 3 PMDs
+        let expected_reg_full =
             registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64).unwrap();
+        assert_eq!(expected_reg_full, 4096);
+        let expected_reg_engram = registration_overhead_bytes_for_backing(
+            bytes as u64,
+            (2 * REMOTE_ARENA_THP_BYTES) as u64,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(expected_reg_engram, 73_728);
+        let expected_reg_kv = registration_overhead_bytes_for_backing(
+            bytes as u64,
+            REMOTE_ARENA_THP_BYTES as u64,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(expected_reg_kv, 143_360);
+        let expected_reg_zero =
+            registration_overhead_bytes_for_backing(bytes as u64, 0, 4096).unwrap();
+        assert_eq!(expected_reg_zero, 208_896);
         let registrar = MockArenaRegistrar::new();
 
-        // 1. Engram CoordinatorRdmaWrite path (`StagedRemoteArena::allocate_with_system`)
+        let ledger_reg_bytes = || -> usize {
+            memory_ledger::snapshot()
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.key.space == memory_ledger::Space::Pinned
+                        && r.key.tag == registration_owner_tag()
+                })
+                .map(|r| r.bytes)
+                .sum()
+        };
+
+        // 0. 100% 2 MiB THP baseline matches `registration_overhead_bytes` (4,096 B).
+        let full_sys = LifecycleThpSystem::fragmented([]);
+        let staged_full = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Kv,
+            bytes,
+            &full_sys,
+            Arc::clone(&registrar),
+        )
+        .expect("100% THP Spark StagedRemoteArena must succeed");
+        assert!(staged_full.is_thp_backed());
+        assert_eq!(staged_full.registration_bytes(), expected_reg_full);
+        assert_eq!(ledger_reg_bytes(), expected_reg_full as usize);
+        staged_full.abort().unwrap();
+        assert_eq!(ledger_reg_bytes(), 0);
+        assert_eq!(registrar.live_count(), 0);
+
+        // 1. Engram CoordinatorRdmaWrite path (PMD 1 uncollapsible -> 4 MiB THP + 2 MiB base pages):
+        //    must charge exact 73,728 B (NOT 4,096 B) in admission, phase1_report, accounting,
+        //    and Spark `memory_ledger` (`remote-arena/registration`).
         let engram_sys = LifecycleThpSystem::fragmented([1]);
         let staged = StagedRemoteArena::allocate_with_system(
             RemoteArenaOwner::Engram,
@@ -872,15 +921,27 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert!(!smaps.nohuge_flag);
         assert_eq!(smaps.rss_kib, (bytes / 1024) as u64);
         assert_eq!(smaps.anon_huge_kib, (2 * REMOTE_ARENA_THP_BYTES / 1024) as u64);
-        assert_eq!(staged.registration_bytes(), expected_reg);
+        assert_eq!(staged.registration_bytes(), expected_reg_engram);
+        assert_eq!(
+            staged.admission().unwrap().registration_estimate_bytes,
+            expected_reg_engram
+        );
+        assert!(matches!(
+            staged.phase1_report(0).outcome,
+            RemoteArenaPhase1Outcome::Allocated {
+                registration_bytes,
+                ..
+            } if registration_bytes == expected_reg_engram
+        ));
         let ptr = staged.ptr();
         assert_eq!(memory_ledger::tag_of(ptr), Some(RemoteArenaOwner::Engram.tag()));
         assert_eq!(memory_ledger::tag_of(ptr + 1), Some(registration_owner_tag()));
+        assert_eq!(ledger_reg_bytes(), expected_reg_engram as usize);
 
         let acc = staged.accounting();
         assert_eq!(acc.other_bytes(), 0);
         assert_eq!(acc.engram_bytes, bytes as u64);
-        assert_eq!(acc.registration_bytes, expected_reg);
+        assert_eq!(acc.registration_bytes, expected_reg_engram);
         let names: Vec<&str> = acc.named_entries().into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(
             names,
@@ -891,14 +952,17 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert!(!committed.is_thp_backed());
         let serving_mr = committed.transition_engram_to_serving().unwrap();
         assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
-        assert_eq!(committed.registration_bytes(), expected_reg);
+        assert_eq!(committed.registration_bytes(), expected_reg_engram);
+        assert_eq!(ledger_reg_bytes(), expected_reg_engram as usize);
         committed.release().unwrap();
         assert_eq!(registrar.live_count(), 0);
         assert_eq!(memory_ledger::tag_of(ptr), None);
         assert_eq!(memory_ledger::tag_of(ptr + 1), None);
+        assert_eq!(ledger_reg_bytes(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
 
-        // 2. KV HostCache path + clean abort
+        // 2. KV HostCache path (PMDs 0, 2 uncollapsible -> 2 MiB THP + 4 MiB base pages = 143,360 B)
+        //    + clean abort.
         let kv_sys = LifecycleThpSystem::fragmented([0, 2]);
         let staged_kv = StagedRemoteArena::allocate_with_system(
             RemoteArenaOwner::Kv,
@@ -912,7 +976,8 @@ VmFlags: rd wr mr mw me ac hg\n",
             staged_kv.smaps_check().unwrap().anon_huge_kib,
             (REMOTE_ARENA_THP_BYTES / 1024) as u64
         );
-        assert_eq!(staged_kv.registration_bytes(), expected_reg);
+        assert_eq!(staged_kv.registration_bytes(), expected_reg_kv);
+        assert_eq!(ledger_reg_bytes(), expected_reg_kv as usize);
         let kv_names: Vec<&str> = staged_kv
             .accounting()
             .named_entries()
@@ -928,10 +993,29 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert_eq!(registrar.live_count(), 0);
         assert_eq!(memory_ledger::tag_of(kv_ptr), None);
         assert_eq!(memory_ledger::tag_of(kv_ptr + 1), None);
+        assert_eq!(ledger_reg_bytes(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
 
-        // 3. Prepopulated partially-THP SparkNest-pushed arena registers cleanly via
-        //    `from_prepopulated_thp` and preserves backing on `abort_returning_arena`.
+        // 3. 0% THP (pure 4 KiB base pages -> 208,896 B) charges full base-page overhead.
+        let zero_sys = LifecycleThpSystem::fragmented([0, 1, 2]);
+        let staged_zero = StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Kv,
+            bytes,
+            &zero_sys,
+            Arc::clone(&registrar),
+        )
+        .expect("0% THP Spark KV StagedRemoteArena must succeed with ample RAM");
+        assert!(!staged_zero.is_thp_backed());
+        assert_eq!(staged_zero.smaps_check().unwrap().anon_huge_kib, 0);
+        assert_eq!(staged_zero.registration_bytes(), expected_reg_zero);
+        assert_eq!(ledger_reg_bytes(), expected_reg_zero as usize);
+        staged_zero.abort().unwrap();
+        assert_eq!(ledger_reg_bytes(), 0);
+        assert_eq!(registrar.live_count(), 0);
+
+        // 4. Prepopulated partially-THP SparkNest-pushed arena registers cleanly via
+        //    `from_prepopulated_thp` with exact 73,728 B overhead and preserves backing on
+        //    `abort_returning_arena`.
         let push_sys = LifecycleThpSystem::fragmented([1]);
         let pushed_thp = ThpHostArena::allocate_spark_remote_arena_with_system(
             RemoteArenaOwner::Engram.tag(),
@@ -940,6 +1024,10 @@ VmFlags: rd wr mr mw me ac hg\n",
         )
         .unwrap();
         assert!(!pushed_thp.is_thp_backed());
+        assert_eq!(
+            pushed_thp.admission().registration_estimate_bytes,
+            expected_reg_engram
+        );
         let staged_pushed = StagedRemoteArena::from_prepopulated_thp(
             RemoteArenaOwner::Engram,
             pushed_thp,
@@ -948,13 +1036,15 @@ VmFlags: rd wr mr mw me ac hg\n",
         )
         .map_err(|(e, _)| e)
         .expect("from_prepopulated_thp must register partially-THP Spark arena");
-        assert_eq!(staged_pushed.registration_bytes(), expected_reg);
+        assert_eq!(staged_pushed.registration_bytes(), expected_reg_engram);
+        assert_eq!(ledger_reg_bytes(), expected_reg_engram as usize);
         assert_eq!(unregistered_thp_bytes(), 0);
         let returned = staged_pushed
             .abort_returning_arena()
             .unwrap()
             .expect("abort_returning_arena must preserve prepopulated backing");
         assert!(!returned.is_mr_registered());
+        assert_eq!(ledger_reg_bytes(), 0);
         assert_eq!(unregistered_thp_bytes(), bytes as u64);
         drop(returned);
         assert_eq!(unregistered_thp_bytes(), 0);

@@ -24,7 +24,8 @@
 
 use crate::memory_ledger::{self, Space, Tag};
 use cuteafd_core::remote_arena::{
-    registration_overhead_bytes, RemoteArenaOwner, RemoteArenaRefusal, REMOTE_ARENA_THP_BYTES,
+    registration_overhead_bytes_for_backing, RemoteArenaOwner, RemoteArenaRefusal,
+    REMOTE_ARENA_THP_BYTES,
 };
 use std::ffi::c_void;
 use std::fs;
@@ -761,10 +762,17 @@ fn check_thp_admission_locked(
     } else {
         0
     };
+    let initial_anon_huge_bytes = if thp_usable { arena_u64 } else { 0 };
+    let registration_estimate_bytes =
+        registration_overhead_bytes_for_backing(arena_u64, initial_anon_huge_bytes, base_u64)
+            .map_err(|e| ThpArenaError::ThpUnavailable {
+                detail: e.to_string(),
+            })?;
     let required_bytes = arena_u64
         .saturating_add(zone_high_low_bytes)
         .saturating_add(page_metadata_bytes)
-        .saturating_add(collapse_scratch_bytes);
+        .saturating_add(collapse_scratch_bytes)
+        .saturating_add(registration_estimate_bytes);
 
     let commit_limit = mem.commit_limit_kib.unwrap();
     let committed_as = mem.committed_as_kib.unwrap();
@@ -815,13 +823,6 @@ fn check_thp_admission_locked(
         proc_pinned_bytes.saturating_add(unregistered_bytes)
     };
 
-    let registration_estimate_bytes =
-        registration_overhead_bytes(arena_u64, base_u64, REMOTE_ARENA_THP_BYTES as u64).map_err(
-            |e| ThpArenaError::ThpUnavailable {
-                detail: e.to_string(),
-            },
-        )?;
-
     Ok((
         ThpAdmissionReport {
             arena_bytes: arena_u64,
@@ -840,6 +841,35 @@ fn check_thp_admission_locked(
         },
         thp_usable,
     ))
+}
+
+/// Computes exact NIC/kernel MR registration metadata overhead from certified `/proc/self/smaps`
+/// `AnonHugePages` coverage.
+///
+/// Rounds any non-2 MiB-aligned `AnonHugePages` count DOWN to a multiple of 2 MiB (and falls back
+/// to `0` when 2 MiB THP is unusable, `nohuge_flag` is set, or `smaps.anon_huge_kib * 1024`
+/// overflows / exceeds `arena_bytes`) so MR registration metadata is never understated.
+fn certified_registration_overhead_bytes(
+    arena_bytes: u64,
+    base_page_bytes: u64,
+    smaps: SmapsVmaCheck,
+    thp_usable: bool,
+) -> Result<u64, ThpArenaError> {
+    let certified_anon_huge_bytes = if thp_usable && !smaps.nohuge_flag {
+        match smaps.anon_huge_kib.checked_mul(1024) {
+            Some(raw) if raw <= arena_bytes => {
+                let thp_u64 = REMOTE_ARENA_THP_BYTES as u64;
+                raw - (raw % thp_u64)
+            }
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    registration_overhead_bytes_for_backing(arena_bytes, certified_anon_huge_bytes, base_page_bytes)
+        .map_err(|e| ThpArenaError::SmapsVerificationFailed {
+            detail: e.to_string(),
+        })
 }
 
 fn parse_smaps_vma_fields(smaps: &str, start: usize, bytes: usize) -> Option<SmapsVmaCheck> {
@@ -1231,7 +1261,7 @@ impl ThpHostArena {
         after_fault_in: impl FnOnce(),
     ) -> Result<Self, ThpArenaError> {
         let (
-            admission,
+            mut admission,
             mut thp_usable,
             reservation_guard,
             arena_in_flight_guard,
@@ -1381,7 +1411,7 @@ impl ThpHostArena {
                 })
         };
 
-        let (smaps, thp_backed) = match policy {
+        let (smaps, thp_backed, spark_collapse_stats) = match policy {
             ThpAllocationPolicy::Strict => {
                 // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
                 // already produced 100% 2 MiB PMDs we avoid redundant compaction; otherwise invoke
@@ -1402,7 +1432,7 @@ impl ThpHostArena {
                         verify_smaps_thp(&smaps_text, inner_addr, bytes)?
                     }
                 };
-                (check, true)
+                (check, true, None)
             }
             ThpAllocationPolicy::SparkBestEffort => {
                 // Fast path: if MADV_HUGEPAGE fault-in already backed 100% of the VMA with 2 MiB
@@ -1430,39 +1460,12 @@ impl ThpHostArena {
                             (check, thp_backed, stats)
                         }
                     };
-                let anon_huge_mib = check.anon_huge_kib as f64 / 1024.0;
-                let total_mib = bytes as f64 / (1024.0 * 1024.0);
-                let thp_pct = (check.anon_huge_kib as f64 * 100.0) / (check.rss_kib as f64);
-                if thp_backed {
-                    tracing::info!(
-                        tag = tag.owner,
-                        bytes,
-                        anon_huge_mib,
-                        total_mib,
-                        thp_pct,
-                        collapsed_chunks = stats.collapsed_chunks,
-                        skipped_pmds = stats.skipped_pmds,
-                        "Spark RemoteArena allocated with 100% 2 MiB THP backing"
-                    );
-                } else {
-                    tracing::warn!(
-                        tag = tag.owner,
-                        bytes,
-                        anon_huge_mib,
-                        total_mib,
-                        thp_pct,
-                        collapsed_chunks = stats.collapsed_chunks,
-                        skipped_pmds = stats.skipped_pmds,
-                        collapse_unsupported = stats.unsupported,
-                        "Spark RemoteArena allocated with partial 2 MiB THP backing after chunked MADV_COLLAPSE"
-                    );
-                }
-                (check, thp_backed)
+                (check, thp_backed, Some(stats))
             }
             ThpAllocationPolicy::BestEffort => {
                 if !thp_usable {
                     drop(collapse_scratch_guard);
-                    (fallback_smaps(sys), false)
+                    (fallback_smaps(sys), false, None)
                 } else {
                     match sys
                         .read_self_smaps_for(inner_addr, bytes)
@@ -1470,7 +1473,7 @@ impl ThpHostArena {
                     {
                         Ok(check) => {
                             drop(collapse_scratch_guard);
-                            (check, true)
+                            (check, true, None)
                         }
                         Err(_) => {
                             // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW anonymous VMA.
@@ -1481,7 +1484,7 @@ impl ThpHostArena {
                                     .read_self_smaps_for(inner_addr, bytes)
                                     .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
                                 {
-                                    Ok(check) => (check, true),
+                                    Ok(check) => (check, true, None),
                                     Err(err) => {
                                         let check = fallback_smaps(sys);
                                         tracing::warn!(
@@ -1492,7 +1495,7 @@ impl ThpHostArena {
                                             error = %err,
                                             "best-effort 2 MiB THP collapse did not reach 100% huge pages; continuing with resident 4 KiB/mixed pages"
                                         );
-                                        (check, false)
+                                        (check, false, None)
                                     }
                                 },
                                 Err(err) => {
@@ -1505,7 +1508,7 @@ impl ThpHostArena {
                                         error = %err,
                                         "best-effort madvise(MADV_COLLAPSE) failed on fragmented host; falling back cleanly to 4 KiB base pages"
                                     );
-                                    (check, false)
+                                    (check, false, None)
                                 }
                             }
                         }
@@ -1513,6 +1516,95 @@ impl ThpHostArena {
                 }
             }
         };
+
+        // Recompute MR registration metadata overhead from certified post-collapse `/proc/self/smaps`
+        // `AnonHugePages` coverage so partial/4 KiB backing never understates `remote-arena/registration`.
+        let actual_registration_bytes = certified_registration_overhead_bytes(
+            bytes as u64,
+            admission.base_page_bytes,
+            smaps,
+            thp_usable,
+        )?;
+        debug_assert!(actual_registration_bytes >= admission.registration_estimate_bytes);
+        if actual_registration_bytes > admission.registration_estimate_bytes {
+            let extra_reg_bytes = actual_registration_bytes - admission.registration_estimate_bytes;
+            admission.registration_estimate_bytes = actual_registration_bytes;
+            admission.required_bytes = admission.required_bytes.saturating_add(extra_reg_bytes);
+
+            // Fail closed if partial/4 KiB MR registration metadata exceeds either the
+            // pre-allocation admission budget or live post-fault `/proc/meminfo` headroom.
+            if admission.admissible_bytes < admission.required_bytes {
+                return Err(ThpArenaError::InsufficientHeadroom {
+                    required_bytes: admission.required_bytes,
+                    admissible_bytes: admission.admissible_bytes,
+                    overcommit_mode: admission.overcommit_mode,
+                    commit_available_bytes: admission.commit_available_bytes,
+                });
+            }
+            let _admission_guard = thp_admission_lock();
+            let mem = parse_meminfo(&sys.read_meminfo()?)?;
+            let in_flight_bytes = IN_FLIGHT_THP_RESERVATION_BYTES.load(Ordering::Acquire);
+            let live_mem_available = mem.mem_available_kib.unwrap().saturating_mul(1024);
+            let live_free_plus_inactive = mem
+                .mem_free_kib
+                .unwrap()
+                .saturating_add(mem.inactive_file_kib.unwrap())
+                .saturating_mul(1024);
+            let live_admissible = live_mem_available
+                .min(live_free_plus_inactive)
+                .saturating_sub(in_flight_bytes);
+            let post_fault_required = admission
+                .zone_high_low_bytes
+                .saturating_add(actual_registration_bytes);
+            if live_admissible < post_fault_required {
+                let live_commit_available = mem
+                    .commit_limit_kib
+                    .unwrap()
+                    .saturating_sub(mem.committed_as_kib.unwrap())
+                    .saturating_mul(1024)
+                    .saturating_sub(in_flight_bytes);
+                return Err(ThpArenaError::InsufficientHeadroom {
+                    required_bytes: post_fault_required,
+                    admissible_bytes: live_admissible,
+                    overcommit_mode: admission.overcommit_mode,
+                    commit_available_bytes: live_commit_available,
+                });
+            }
+        } else {
+            admission.registration_estimate_bytes = actual_registration_bytes;
+        }
+
+        if let Some(stats) = spark_collapse_stats {
+            let anon_huge_mib = smaps.anon_huge_kib as f64 / 1024.0;
+            let total_mib = bytes as f64 / (1024.0 * 1024.0);
+            let thp_pct = (smaps.anon_huge_kib as f64 * 100.0) / (smaps.rss_kib as f64);
+            if thp_backed {
+                tracing::info!(
+                    tag = tag.owner,
+                    bytes,
+                    anon_huge_mib,
+                    total_mib,
+                    thp_pct,
+                    registration_estimate_bytes = admission.registration_estimate_bytes,
+                    collapsed_chunks = stats.collapsed_chunks,
+                    skipped_pmds = stats.skipped_pmds,
+                    "Spark RemoteArena allocated with 100% 2 MiB THP backing"
+                );
+            } else {
+                tracing::warn!(
+                    tag = tag.owner,
+                    bytes,
+                    anon_huge_mib,
+                    total_mib,
+                    thp_pct,
+                    registration_estimate_bytes = admission.registration_estimate_bytes,
+                    collapsed_chunks = stats.collapsed_chunks,
+                    skipped_pmds = stats.skipped_pmds,
+                    collapse_unsupported = stats.unsupported,
+                    "Spark RemoteArena allocated with partial 2 MiB THP backing after chunked MADV_COLLAPSE"
+                );
+            }
+        }
 
         let (reservation, reservation_bytes) = guard.disarm();
         // SAFETY: `inner_addr` is non-null (aligned inside a valid non-null mmap reservation).
@@ -1664,6 +1756,7 @@ impl Drop for ThpHostArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::remote_arena::registration_overhead_bytes;
 
     struct FakeThpSystem {
         base_page: usize,
@@ -2851,6 +2944,10 @@ VmFlags: rd wr mr mw me ac hg\n",
         assert_eq!(ptr % REMOTE_ARENA_THP_BYTES, 0);
         assert_eq!(arena.len(), bytes);
         assert!(!arena.is_thp_backed());
+        assert_eq!(
+            arena.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(bytes as u64, 0, 4096).unwrap()
+        );
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
         assert_eq!(unregistered_thp_bytes(), bytes as u64);
         assert_eq!(memory_ledger::tag_of(ptr), Some(row_cache_tag));
@@ -2887,6 +2984,10 @@ VmFlags: rd wr mr mw me ac hg\n",
                 .expect("best-effort must succeed when THP is [never]");
         assert!(!fallback_never.is_thp_backed());
         assert_eq!(fallback_never.len(), bytes);
+        assert_eq!(
+            fallback_never.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(bytes as u64, 0, 4096).unwrap()
+        );
         drop(fallback_never);
         assert_eq!(unregistered_thp_bytes(), 0);
 
@@ -2915,6 +3016,9 @@ VmFlags: rd wr mr mw me ac hg\n",
         proc_status: Option<String>,
         nohuge_flag: bool,
         rss_override_kib: Option<u64>,
+        anon_huge_override_kib: Option<u64>,
+        post_collapse_meminfo: Option<String>,
+        meminfo_reads: std::sync::atomic::AtomicUsize,
         initial_huge_pmds: std::collections::BTreeSet<usize>,
         uncollapsible_pmds: std::collections::BTreeSet<usize>,
         fatal_collapse_error: Option<String>,
@@ -2942,6 +3046,9 @@ VmFlags: rd wr mr mw me ac hg\n",
                 proc_status: base.proc_status,
                 nohuge_flag: false,
                 rss_override_kib: None,
+                anon_huge_override_kib: None,
+                post_collapse_meminfo: None,
+                meminfo_reads: std::sync::atomic::AtomicUsize::new(0),
                 collapsed_pmds: Mutex::new(initial.clone()),
                 initial_huge_pmds: initial,
                 uncollapsible_pmds: uncollapsible_pmds.into_iter().collect(),
@@ -2968,6 +3075,12 @@ VmFlags: rd wr mr mw me ac hg\n",
             Ok(self.pmd_size)
         }
         fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+            let call = self.meminfo_reads.fetch_add(1, Ordering::AcqRel);
+            if call > 0 {
+                if let Some(after) = &self.post_collapse_meminfo {
+                    return Ok(after.clone());
+                }
+            }
             Ok(self.meminfo.clone())
         }
         fn read_zoneinfo(&self) -> Result<String, ThpArenaError> {
@@ -2997,7 +3110,9 @@ VmFlags: rd wr mr mw me ac hg\n",
                 .iter()
                 .filter(|&&idx| idx < total_pmds)
                 .count() as u64;
-            let anon_huge_kib = huge_pmds * (REMOTE_ARENA_THP_BYTES as u64 / 1024);
+            let anon_huge_kib = self
+                .anon_huge_override_kib
+                .unwrap_or_else(|| huge_pmds * (REMOTE_ARENA_THP_BYTES as u64 / 1024));
             let flags = if self.nohuge_flag {
                 "rd wr mr mw me ac nh"
             } else {
@@ -3222,8 +3337,15 @@ Committed_AS:    1000 kB\n"
         assert_eq!(unregistered_thp_bytes(), bytes as u64);
         assert_eq!(
             arena.admission().registration_estimate_bytes,
-            registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64).unwrap()
+            registration_overhead_bytes_for_backing(
+                bytes as u64,
+                ((total_pmds - 3) * REMOTE_ARENA_THP_BYTES) as u64,
+                4096,
+            )
+            .unwrap()
         );
+        assert_eq!(arena.admission().registration_estimate_bytes, 217_088);
+        assert!(arena.admission().required_bytes <= arena.admission().admissible_bytes);
         assert_eq!(memory_ledger::tag_of(ptr), Some(tag));
         let ledger_bytes: usize = memory_ledger::snapshot()
             .rows
@@ -3259,6 +3381,11 @@ Committed_AS:    1000 kB\n"
         assert!(arena_100.is_thp_backed());
         assert_eq!(arena_100.smaps_check().anon_huge_kib, (bytes_128m / 1024) as u64);
         assert_eq!(
+            arena_100.admission().registration_estimate_bytes,
+            registration_overhead_bytes(bytes_128m as u64, 4096, REMOTE_ARENA_THP_BYTES as u64)
+                .unwrap()
+        );
+        assert_eq!(
             contiguous.calls(),
             vec![
                 (0, SPARK_COLLAPSE_CHUNK_BYTES),
@@ -3276,6 +3403,11 @@ Committed_AS:    1000 kB\n"
                 .expect("already-100% THP arena must succeed via fast path");
         assert!(arena_fast.is_thp_backed());
         assert!(already_huge.calls().is_empty());
+        assert_eq!(
+            arena_fast.admission().registration_estimate_bytes,
+            registration_overhead_bytes(bytes_4m as u64, 4096, REMOTE_ARENA_THP_BYTES as u64)
+                .unwrap()
+        );
         drop(arena_fast);
         assert_eq!(unregistered_thp_bytes(), 0);
 
@@ -3288,9 +3420,162 @@ Committed_AS:    1000 kB\n"
                 .expect("EINVAL (Unsupported) must break sweep cleanly and verify smaps");
         assert!(!arena_einval.is_thp_backed());
         assert_eq!(arena_einval.smaps_check().anon_huge_kib, (REMOTE_ARENA_THP_BYTES / 1024) as u64);
+        assert_eq!(
+            arena_einval.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(
+                bytes_4m as u64,
+                REMOTE_ARENA_THP_BYTES as u64,
+                4096,
+            )
+            .unwrap()
+        );
+        assert_eq!(arena_einval.admission().registration_estimate_bytes, 73_728);
         assert_eq!(pre_61.calls().len(), 1);
         drop(arena_einval);
         assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    #[test]
+    fn spark_remote_arena_registration_estimate_tracks_certified_backing_and_rechecks_headroom() {
+        let _ledger = memory_ledger::test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let tag = RemoteArenaOwner::Engram.tag();
+        let thp = REMOTE_ARENA_THP_BYTES;
+        let bytes_6m = 3 * thp; // 6 MiB = 3 PMDs
+
+        // 1. 100% THP (6 MiB) -> exact `registration_overhead_bytes(6 MiB, 4096, 2 MiB)` = 4,096 B.
+        let full_thp = FragmentedSparkThpSystem::new([0, 1, 2], []);
+        let arena_full =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &full_thp)
+                .expect("100% THP 6 MiB Spark arena must succeed");
+        assert!(arena_full.is_thp_backed());
+        assert_eq!(
+            arena_full.admission().registration_estimate_bytes,
+            registration_overhead_bytes(bytes_6m as u64, 4096, thp as u64).unwrap()
+        );
+        assert_eq!(arena_full.admission().registration_estimate_bytes, 4096);
+        drop(arena_full);
+
+        // 2. Partial THP (6 MiB: 4 MiB THP + 2 MiB base pages):
+        //    (2 + 512) * 136 = 69,904 -> rounded up to 4096 = 73,728 B (NOT 4,096 B!).
+        let partial = FragmentedSparkThpSystem::new([], [1]);
+        let arena_partial =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &partial)
+                .expect("partial THP 6 MiB Spark arena must succeed");
+        assert!(!arena_partial.is_thp_backed());
+        assert_eq!(arena_partial.smaps_check().anon_huge_kib, (2 * thp / 1024) as u64);
+        assert_eq!(arena_partial.admission().registration_estimate_bytes, 73_728);
+        assert!(arena_partial.admission().required_bytes <= arena_partial.admission().admissible_bytes);
+        drop(arena_partial);
+
+        // 3. 0% THP (6 MiB pure 4 KiB base pages): 1536 * 136 = 208,896 B.
+        let zero_thp = FragmentedSparkThpSystem::new([], [0, 1, 2]);
+        let arena_zero =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &zero_thp)
+                .expect("0% THP 6 MiB Spark arena with ample RAM must succeed");
+        assert!(!arena_zero.is_thp_backed());
+        assert_eq!(arena_zero.smaps_check().anon_huge_kib, 0);
+        assert_eq!(arena_zero.admission().registration_estimate_bytes, 208_896);
+        assert_eq!(
+            arena_zero.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(bytes_6m as u64, 0, 4096).unwrap()
+        );
+        drop(arena_zero);
+
+        // 4. Non-2 MiB-aligned `AnonHugePages` (2560 kB = 2.5 MiB on 6 MiB arena) must round
+        //    DOWN to 2 MiB THP + 4 MiB base pages = (1 + 1024) * 136 rounded up = 143,360 B,
+        //    never understating MR registration metadata.
+        let mut unaligned_smaps = FragmentedSparkThpSystem::new([], [0, 1, 2]);
+        unaligned_smaps.anon_huge_override_kib = Some(2560);
+        let arena_unaligned =
+            ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &unaligned_smaps)
+                .expect("unaligned AnonHugePages must round down conservatively");
+        assert_eq!(arena_unaligned.smaps_check().anon_huge_kib, 2560);
+        assert_eq!(
+            arena_unaligned.admission().registration_estimate_bytes,
+            registration_overhead_bytes_for_backing(bytes_6m as u64, thp as u64, 4096).unwrap()
+        );
+        assert_eq!(arena_unaligned.admission().registration_estimate_bytes, 143_360);
+        drop(arena_unaligned);
+
+        // 5. Post-collapse pre-allocation budget re-check:
+        //    For 6 MiB with 80 KiB zone watermarks, 24 KiB page_metadata, 2048 KiB collapse scratch:
+        //    - 100% THP requires 6144 + 80 + 24 + 2048 + 4 = 8300 KiB.
+        //    - Partial THP (4 MiB THP + 2 MiB base) requires 8300 + 68 = 8368 KiB.
+        //    With MemAvailable = 8320 KiB, pre-allocation passes (8320 >= 8300), then post-collapse
+        //    re-check MUST fail closed with InsufficientHeadroom and zero leaks!
+        let mut tight_pre = FragmentedSparkThpSystem::new([], [1]);
+        tight_pre.meminfo = "\
+MemTotal:       196608000 kB\n\
+MemFree:             8320 kB\n\
+MemAvailable:        8320 kB\n\
+Inactive(file):         0 kB\n\
+CommitLimit:    196608000 kB\n\
+Committed_AS:     1000000 kB\n"
+            .into();
+        let err_tight = ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &tight_pre)
+            .err()
+            .expect("partial THP exceeding pre-allocation headroom must fail closed");
+        assert!(
+            matches!(
+                err_tight,
+                ThpArenaError::InsufficientHeadroom {
+                    required_bytes,
+                    admissible_bytes,
+                    ..
+                } if required_bytes == 8368 * 1024 && admissible_bytes == 8320 * 1024
+            ),
+            "unexpected tight-headroom error: {err_tight:?}"
+        );
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        assert_eq!(
+            memory_ledger::allocations()
+                .into_iter()
+                .filter(|rec| rec.key.tag == tag)
+                .count(),
+            0
+        );
+
+        // 6. Post-collapse live `/proc/meminfo` re-check:
+        //    Ample pre-allocation headroom (100 MiB), but post-fault live MemAvailable drops to
+        //    100 KiB — below `zone_high_low (80 KiB) + actual_reg (72 KiB) = 152 KiB`.
+        //    Must fail closed with InsufficientHeadroom and zero leaks!
+        let mut tight_live = FragmentedSparkThpSystem::new([], [1]);
+        tight_live.post_collapse_meminfo = Some(
+            "\
+MemTotal:       196608000 kB\n\
+MemFree:              100 kB\n\
+MemAvailable:         100 kB\n\
+Inactive(file):         0 kB\n\
+CommitLimit:    196608000 kB\n\
+Committed_AS:     1000000 kB\n"
+                .into(),
+        );
+        let err_live = ThpHostArena::allocate_spark_remote_arena_with_system(tag, bytes_6m, &tight_live)
+            .err()
+            .expect("live post-fault headroom drop below zone + actual_reg must fail closed");
+        assert!(
+            matches!(
+                err_live,
+                ThpArenaError::InsufficientHeadroom {
+                    required_bytes,
+                    admissible_bytes,
+                    ..
+                } if required_bytes == 152 * 1024 && admissible_bytes == 100 * 1024
+            ),
+            "unexpected live-headroom error: {err_live:?}"
+        );
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        assert_eq!(
+            memory_ledger::allocations()
+                .into_iter()
+                .filter(|rec| rec.key.tag == tag)
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -3308,6 +3593,17 @@ Committed_AS:    1000 kB\n"
                     arena.is_thp_backed(),
                     arena.smaps_check().anon_huge_kib == arena.smaps_check().rss_kib
                 );
+                assert_eq!(
+                    arena.admission().registration_estimate_bytes,
+                    certified_registration_overhead_bytes(
+                        bytes as u64,
+                        arena.admission().base_page_bytes,
+                        arena.smaps_check(),
+                        true,
+                    )
+                    .unwrap()
+                );
+                assert!(arena.admission().required_bytes <= arena.admission().admissible_bytes);
                 assert_eq!(memory_ledger::tag_of(ptr), Some(RemoteArenaOwner::Engram.tag()));
                 drop(arena);
                 assert_eq!(memory_ledger::tag_of(ptr), None);

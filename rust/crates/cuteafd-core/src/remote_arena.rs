@@ -246,6 +246,14 @@ pub enum RemoteArenaContractError {
     UnsupportedHugePageSize { expected: u64, actual: u64 },
     #[error("invalid host base page size {page_bytes}")]
     InvalidBasePageSize { page_bytes: u64 },
+    #[error(
+        "certified AnonHugePages byte count {anon_huge_bytes} must be <= arena size {arena_bytes} and a multiple of 2 MiB ({thp_bytes})"
+    )]
+    InvalidAnonHugeBytes {
+        anon_huge_bytes: u64,
+        arena_bytes: u64,
+        thp_bytes: u64,
+    },
     #[error("RemoteArena requires at least one Spark rank (got {ranks})")]
     InvalidRankCount { ranks: usize },
     #[error("RemoteArena max_msg_bytes must be positive (got {bytes})")]
@@ -375,6 +383,66 @@ pub fn split_striped_extent(
     Ok(())
 }
 
+/// Models NIC/kernel registration metadata overhead (`remote-arena/registration`) over the
+/// actual certified physical page backing (`anon_huge_bytes` in 2 MiB THP +
+/// `arena_bytes - anon_huge_bytes` in host base pages).
+///
+/// Every physical page (whether a 2 MiB THP PMD or an uncollapsed host base page) is charged
+/// a flat 136 B:
+/// - 8 B mlx5 MTT entry,
+/// - 64 B kernel `ib_umem`/`sg_table` scatterlist entry, and
+/// - 64 B kernel xarray/page-tracking overhead.
+///
+/// The total (`(huge_pages + base_pages) * 136 B`) is rounded up to `base_page_bytes` so
+/// every non-empty registration reports at least one host base page. When
+/// `anon_huge_bytes == arena_bytes` (100% 2 MiB THP), this yields the exact same byte count as
+/// [`registration_overhead_bytes`]; when backing is partial or 0% THP, every uncollapsed base
+/// page is accounted accurately without understating registration overhead.
+pub fn registration_overhead_bytes_for_backing(
+    arena_bytes: u64,
+    anon_huge_bytes: u64,
+    base_page_bytes: u64,
+) -> Result<u64, RemoteArenaContractError> {
+    let thp = REMOTE_ARENA_THP_BYTES as u64;
+    if base_page_bytes == 0 || !base_page_bytes.is_power_of_two() || base_page_bytes > thp {
+        return Err(RemoteArenaContractError::InvalidBasePageSize {
+            page_bytes: base_page_bytes,
+        });
+    }
+    if arena_bytes == 0 || arena_bytes % thp != 0 {
+        return Err(RemoteArenaContractError::UnalignedArenaSize {
+            bytes: arena_bytes,
+            thp_bytes: thp,
+        });
+    }
+    if anon_huge_bytes > arena_bytes || anon_huge_bytes % thp != 0 {
+        return Err(RemoteArenaContractError::InvalidAnonHugeBytes {
+            anon_huge_bytes,
+            arena_bytes,
+            thp_bytes: thp,
+        });
+    }
+    let huge_pages = anon_huge_bytes / thp;
+    let base_pages = (arena_bytes - anon_huge_bytes) / base_page_bytes;
+    // Per physical page (2 MiB huge page or uncollapsed base page):
+    // 8 B mlx5 MTT entry + 64 B kernel sg/umem entry + 64 B xarray/page overhead.
+    const PER_PHYSICAL_PAGE_BYTES: u64 = 136;
+    let total_pages = huge_pages
+        .checked_add(base_pages)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let raw = total_pages
+        .checked_mul(PER_PHYSICAL_PAGE_BYTES)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    // Round up to base_page_bytes so every non-empty registration reports at least one page.
+    let rem = raw % base_page_bytes;
+    if rem == 0 {
+        Ok(raw)
+    } else {
+        raw.checked_add(base_page_bytes - rem)
+            .ok_or(RemoteArenaContractError::Overflow)
+    }
+}
+
 /// Models NIC/kernel registration metadata overhead (`remote-arena/registration`) strictly as
 /// a function of `(arena_bytes, 2 MiB)` (RFC I4; refuses any non-2 MiB huge-page size).
 ///
@@ -386,7 +454,7 @@ pub fn split_striped_extent(
 /// The total (`(arena_bytes / 2 MiB) * 136 B`) is then rounded up to `base_page_bytes` so
 /// every non-empty registration reports at least one host base page. For 31.5 GiB (16,128
 /// 2 MiB huge pages) this yields 2,195,456 B (~2.1 MiB, matching the RFC §2 / I4 "few MiB"
-/// budget under 2 MiB THP, vs ~126 MiB under 4 KiB fallback).
+/// budget under 2 MiB THP, vs ~1.05 GiB under pure 4 KiB backing).
 pub fn registration_overhead_bytes(
     arena_bytes: u64,
     base_page_bytes: u64,
@@ -399,31 +467,7 @@ pub fn registration_overhead_bytes(
             actual: huge_page_bytes,
         });
     }
-    if base_page_bytes == 0 || !base_page_bytes.is_power_of_two() || base_page_bytes > thp {
-        return Err(RemoteArenaContractError::InvalidBasePageSize {
-            page_bytes: base_page_bytes,
-        });
-    }
-    if arena_bytes == 0 || arena_bytes % thp != 0 {
-        return Err(RemoteArenaContractError::UnalignedArenaSize {
-            bytes: arena_bytes,
-            thp_bytes: thp,
-        });
-    }
-    let huge_pages = arena_bytes / thp;
-    // Per 2 MiB huge page: 8 B mlx5 MTT entry + 64 B kernel sg/umem entry + 64 B xarray/page overhead.
-    const PER_HUGE_PAGE_BYTES: u64 = 136;
-    let raw = huge_pages
-        .checked_mul(PER_HUGE_PAGE_BYTES)
-        .ok_or(RemoteArenaContractError::Overflow)?;
-    // Round up to base_page_bytes so every non-empty registration reports at least one page.
-    let rem = raw % base_page_bytes;
-    if rem == 0 {
-        Ok(raw)
-    } else {
-        raw.checked_add(base_page_bytes - rem)
-            .ok_or(RemoteArenaContractError::Overflow)
-    }
+    registration_overhead_bytes_for_backing(arena_bytes, arena_bytes, base_page_bytes)
 }
 
 /// Named-owner accounting snapshot for one or more RemoteArenas. Every byte belongs to
@@ -1399,6 +1443,78 @@ mod tests {
         assert!(matches!(
             err,
             RemoteArenaContractError::UnalignedArenaSize { .. }
+        ));
+    }
+
+    #[test]
+    fn registration_overhead_for_backing_accounts_for_full_partial_and_zero_thp() {
+        let thp = REMOTE_ARENA_THP_BYTES as u64;
+        let six_mib = 3 * thp;
+        let engram_31_5g = 63u64 * (1u64 << 29);
+
+        // 1. 100% 2 MiB THP matches `registration_overhead_bytes` identically.
+        assert_eq!(
+            registration_overhead_bytes_for_backing(six_mib, six_mib, 4096).unwrap(),
+            registration_overhead_bytes(six_mib, 4096, thp).unwrap()
+        );
+        assert_eq!(
+            registration_overhead_bytes_for_backing(six_mib, six_mib, 4096).unwrap(),
+            4096
+        );
+        assert_eq!(
+            registration_overhead_bytes_for_backing(engram_31_5g, engram_31_5g, 4096).unwrap(),
+            registration_overhead_bytes(engram_31_5g, 4096, thp).unwrap()
+        );
+        assert_eq!(
+            registration_overhead_bytes_for_backing(engram_31_5g, engram_31_5g, 4096).unwrap(),
+            2_195_456
+        );
+
+        // 2. Partial THP (6 MiB arena: 4 MiB THP + 2 MiB base pages):
+        //    (2 huge + 512 base) * 136 = 69,904 -> rounded up to 4096 = 73,728 B (NOT 4,096 B).
+        let partial_4m_2m =
+            registration_overhead_bytes_for_backing(six_mib, 2 * thp, 4096).unwrap();
+        assert_eq!(partial_4m_2m, 73_728);
+        assert_eq!(partial_4m_2m % 4096, 0);
+
+        // 6 MiB arena: 2 MiB THP + 4 MiB base pages -> (1 + 1024) * 136 = 139,400 -> 143,360 B.
+        let partial_2m_4m = registration_overhead_bytes_for_backing(six_mib, thp, 4096).unwrap();
+        assert_eq!(partial_2m_4m, 143_360);
+
+        // 3. 0% THP (pure 4 KiB base pages):
+        //    6 MiB -> 1536 * 136 = 208,896 B (already 4096-aligned).
+        //    31.5 GiB -> 8,257,536 * 136 = 1,123,024,896 B.
+        let zero_thp_6m = registration_overhead_bytes_for_backing(six_mib, 0, 4096).unwrap();
+        assert_eq!(zero_thp_6m, 208_896);
+        assert_eq!(
+            registration_overhead_bytes_for_backing(engram_31_5g, 0, 4096).unwrap(),
+            1_123_024_896
+        );
+        assert!(4096 < partial_4m_2m && partial_4m_2m < partial_2m_4m && partial_2m_4m < zero_thp_6m);
+
+        // 4. 64 KiB host base page support.
+        //    6 MiB, 4 MiB THP + 2 MiB (32 x 64 KiB) -> (2 + 32) * 136 = 4,624 -> rounded up to 65,536.
+        assert_eq!(
+            registration_overhead_bytes_for_backing(six_mib, 2 * thp, 65_536).unwrap(),
+            65_536
+        );
+
+        // 5. Invalid inputs fail closed.
+        assert!(matches!(
+            registration_overhead_bytes_for_backing(six_mib, six_mib + thp, 4096),
+            Err(RemoteArenaContractError::InvalidAnonHugeBytes { .. })
+        ));
+        assert!(matches!(
+            registration_overhead_bytes_for_backing(six_mib, thp + 4096, 4096),
+            Err(RemoteArenaContractError::InvalidAnonHugeBytes { .. })
+        ));
+        assert!(matches!(
+            registration_overhead_bytes_for_backing(0, 0, 4096),
+            Err(RemoteArenaContractError::UnalignedArenaSize { .. })
+        ));
+        assert!(matches!(
+            registration_overhead_bytes_for_backing(six_mib, 0, 0),
+            Err(RemoteArenaContractError::InvalidBasePageSize { page_bytes: 0 })
         ));
     }
 

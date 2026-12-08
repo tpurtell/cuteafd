@@ -431,7 +431,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
 fn spark_remote_engram_host_arena_tolerates_fragmented_collapse_and_fails_closed_on_misconfig()
 -> Result<()> {
     use cuteafd_core::remote_arena::{
-        registration_overhead_bytes, RemoteArenaOwner, REMOTE_ARENA_THP_BYTES,
+        registration_overhead_bytes_for_backing, RemoteArenaOwner, REMOTE_ARENA_THP_BYTES,
     };
     use cuteafd_ffi::memory_ledger;
     use cuteafd_ffi::thp_arena::{CollapseOutcome, ThpArenaError, ThpSystem};
@@ -693,8 +693,13 @@ Committed_AS:    1000 kB\n"
     );
     assert_eq!(
         thp.admission().registration_estimate_bytes,
-        registration_overhead_bytes(bytes as u64, 4096, REMOTE_ARENA_THP_BYTES as u64)?
+        registration_overhead_bytes_for_backing(
+            bytes as u64,
+            (2 * REMOTE_ARENA_THP_BYTES) as u64,
+            4096,
+        )?
     );
+    assert_eq!(thp.admission().registration_estimate_bytes, 73_728);
     drop(thp);
     assert_eq!(memory_ledger::tag_of(ptr), None);
     Ok(())
