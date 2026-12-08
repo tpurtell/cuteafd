@@ -134,3 +134,21 @@ def require_routed_mul1(source: Path = SOURCE, revision: str = REVISION) -> None
         raise ValueError(
             f"EXL3 routed-expert MUL1 requires a newer SparkInfer pin (current revision {revision})"
         )
+
+
+def supports_dense_fitq(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree exports dense MC-FITQ trellis_linear programs."""
+    return (source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py").is_file()
+
+
+def supports_routed_fitq(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree exports routed-expert MC-FITQ kernels."""
+    mixed = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+    return mixed.is_file() and "def fitq_row_scale_table(" in mixed.read_text(encoding="utf-8")
+
+
+def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq(source):
+        raise ValueError(
+            f"EXL3 routed-expert FITQ requires a newer SparkInfer pin (current revision {revision})"
+        )

@@ -158,6 +158,7 @@ class PackageProfileTests(unittest.TestCase):
         args.runtime.write_bytes(b'runtime fixture')
         pinned = ModuleType('_pinned_sparkinfer')
         pinned.REVISION = 'fixture-revision'
+        pinned.require_routed_fitq = Mock()
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -198,7 +199,7 @@ class PackageProfileTests(unittest.TestCase):
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'codebook' in options:
-                self.assertEqual(options['codebook'], 'mul1')
+                self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
             if options.get('compact_weights'):
                 self.assertEqual(len(tiers), 2)
@@ -1629,6 +1630,31 @@ class PackageProfileTests(unittest.TestCase):
                         self.assertEqual(call.kwargs.get('tile'), package.ws_tile(family, role, width, cap))
                         self.assertEqual(call.kwargs.get('ws_dynamic_tiles', False),
                                          package.ws_dynamic_tiles(family, role, width, cap))
+
+    def test_glmf_fitq_coordinator_package_records_its_codebook_and_drops_unsupported_forms(self):
+        self.assertEqual(package.package_name('glmf', [4, 6], 'fitq'), 'exl3-glmf-k46-fitq')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, capacities = self.build_fixture(
+                Path(root), 'coordinator', (4, 6), geometry='glmf',
+                capacities=(1, 16, 80, 256, 1024, 4096), profiles=('rtx-tp1', 'rtx-tp2'), codebook='fitq')
+            self.assertEqual(manifest['codebook'], 'fitq')
+            self.assertTrue(all(v.get('codebook') == 'fitq' for v in manifest['variants']))
+            self.assertTrue(all(c.kwargs.get('codebook') == 'fitq' for c in calls))
+            # FITQ kernels run BF16 rows over resident weights: no wire, compact or row-address form.
+            self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                 for key in ('wire_input', 'compact_weights', 'row_addresses')))
+            # Prefill keeps the warp-specialized cells; decode stays cooperative.
+            ws = {c.args[3] for c in calls if c.kwargs.get('warp_specialized')}
+            self.assertEqual(ws, {256, 1024, 4096})
+            self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        for role, geometry, bits, profiles in (
+                ('spark', 'glmf', (4, 6), ('tp4-width512',)),
+                ('coordinator', 'glm', (4, 6), ('rtx-tp2',)),
+                ('coordinator', 'glmf', (3, 4), ('rtx-tp1',))):
+            with self.subTest(role=role, geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'FITQ routed experts ship GLM Flash'):
+                    self.build_fixture(Path(root), role, bits, geometry=geometry,
+                                       capacities=(1,), profiles=profiles, codebook='fitq')
 
     def test_hy4f_geometry_profiles_and_mul1_only_contract(self):
         self.assertEqual(package.GEOMETRIES['hy4f'], (1536, 1536, 512, 16))

@@ -50,7 +50,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     if manifest['schema'] != 'cuteafd.exl3-package.v1':
         raise ValueError('unsupported EXL3 package schema')
     package_codebook = manifest.get('codebook', 'mcg')
-    if package_codebook not in ('mcg', 'mul1') or manifest.get('codebook') == 'mcg':
+    if package_codebook not in CODEBOOKS or manifest.get('codebook') == 'mcg':
         raise ValueError('unsupported EXL3 package codebook')
     if revision is not None and manifest['sparkinfer_revision'] != revision:
         raise ValueError('EXL3 package/source revision mismatch')
@@ -99,6 +99,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError('unsupported EXL3 package geometry')
         if manifest['geometry'] in MUL1_ONLY_GEOMETRIES and package_codebook != 'mul1':
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
+        if package_codebook == 'fitq':
+            check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -258,7 +260,8 @@ def verify_root(root: Path, revision: str | None = None, runtime: Path | None = 
     results = []
     for family in families:
         manifest = verify(family, revision, runtime, role)
-        expected_codebook = 'mul1' if family.name.endswith('-mul1') else 'mcg'
+        expected_codebook = next((codebook for codebook in CODEBOOKS
+                                  if codebook != 'mcg' and family.name.endswith(f'-{codebook}')), 'mcg')
         if manifest.get('codebook', 'mcg') != expected_codebook:
             raise ValueError(
                 f'EXL3 package directory {family.name} disagrees with manifest codebook'
@@ -326,6 +329,24 @@ GEOMETRIES = {
 }
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
+CODEBOOKS = ('mcg', 'mul1', 'fitq')
+# MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash coordinator
+# layouts. The kernels run A16 over resident per-expert weights, so FITQ has no
+# compact, wire-input or row-address export, and no Spark layout yet.
+FITQ_GEOMETRIES = frozenset({'glmf'})
+FITQ_BITS = [4, 6]
+
+
+def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = None) -> None:
+    """Reject a codebook the geometry's routed-expert packages do not ship."""
+    if codebook not in CODEBOOKS:
+        raise ValueError(f'unsupported EXL3 codebook: {codebook}')
+    if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
+        raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
+                               or (bits is not None and sorted(bits) != FITQ_BITS)
+                               or (role is not None and role != 'coordinator')):
+        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) K4/K6 coordinator packages only')
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
@@ -895,7 +916,7 @@ def decode_schedule_variants(geometry: str, role: str, profile: str,
 
 def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     """Package directory for one tier family and codebook; mirrors the daemon's resolver."""
-    if codebook not in ('mcg', 'mul1'):
+    if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     tag = ''.join(map(str, bits))
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
@@ -1154,11 +1175,8 @@ SEGMENT_MAX_ROWS = 8192
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
                            codebook: str = 'mcg') -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
-    if codebook not in ('mcg', 'mul1'):
-        raise ValueError(f'unsupported EXL3 codebook: {codebook}')
-    if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
-        raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
-    if (geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
+    check_codebook(geometry, codebook)
+    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
             or role != 'spark' or compact or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
@@ -1198,12 +1216,9 @@ def build(args: argparse.Namespace) -> None:
     if len(args.bits) != 2:
         raise ValueError('EXL3 packages require two decoder tiers')
     codebook = getattr(args, 'codebook', 'mcg')
-    if codebook not in ('mcg', 'mul1'):
-        raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     validate_destination(args.output)
     geometry = getattr(args, 'geometry', 'dsv4p')
-    if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
-        raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    check_codebook(geometry, codebook, args.bits, args.role)
     hidden = GEOMETRIES[geometry][0]
     capacities = package_capacities(geometry, args.capacities)
     if geometry in FP32_REPLY_GEOMETRIES and args.role == 'spark' and getattr(args, 'loopback', False):
@@ -1233,6 +1248,8 @@ def build(args: argparse.Namespace) -> None:
     pinned_sparkinfer = _pinned_sparkinfer_module()
     if codebook == 'mul1' and hasattr(pinned_sparkinfer, 'require_routed_mul1'):
         pinned_sparkinfer.require_routed_mul1()
+    if codebook == 'fitq':
+        pinned_sparkinfer.require_routed_fitq()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -1272,7 +1289,7 @@ def build(args: argparse.Namespace) -> None:
                     options['route_block'] = block
                 if ws:
                     options['warp_specialized'] = True
-                    if wire_input(geometry, args.role, width, capacity, compact=compact_ws):
+                    if codebook != 'fitq' and wire_input(geometry, args.role, width, capacity, compact=compact_ws):
                         options['wire_input'] = True
                     if (stages := ws_input_stages(geometry, args.role, width, capacity,
                                                  compact=compact_ws)) is not None:
@@ -1426,7 +1443,7 @@ def main() -> None:
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
-    create.add_argument('--codebook', choices=('mcg', 'mul1'), default='mcg',
+    create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')
     create.add_argument('--build-dir', type=Path, required=True)
     create.add_argument('--output', type=Path, required=True)
