@@ -196,9 +196,9 @@ impl Family for MistralLarge4 {
     }
     fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
         crate::plan::decode_rows::DecodeRowSupport::fixed(
-            64,
+            128,
             7,
-            "Mistral Large 4 coordinator decode programs cover 64 rows (missing ml4*_m128 export)",
+            "Mistral Large 4 coordinator decode programs cover up to 128 rows (ml4*_m128 / ml42_*_m128; missing ml4*_m256 export)",
         )
     }
     fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {

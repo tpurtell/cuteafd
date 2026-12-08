@@ -144,6 +144,11 @@ impl StepTables {
 /// one decode/verify step write distinct rows there (`context_scratch_units` at 64 decode rows).
 pub(crate) const C4_SCRATCH_UNITS: usize = 1;
 
+/// Scratch C4 pages per GPU under `context` for `decode_rows` decode/verify rows.
+pub(crate) fn c4_scratch_units(decode_rows: usize) -> usize {
+    decode_rows.div_ceil(64)
+}
+
 /// The geometry class a live C4 page count belongs to: its next power of two, clamped to the
 /// pool's page count. The indexer's page-table width is a baked launch scalar (its chunk loop
 /// runs `ceil(width / supertile_pages)` times), and a decode step's live page count grows with

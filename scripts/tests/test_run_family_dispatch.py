@@ -2186,10 +2186,10 @@ if family == "deepseek_v41" and gpus == 1 and decode_lanes == 1:
 decode_rows = default_rows if raw_decode_rows in (None, "", "auto") else int(raw_decode_rows)
 if decode_rows < 1:
     sys.exit("DECODE_ROWS must be auto or a positive integer")
-if family == "glm5_flash" and gpus == 2 and decode_rows > 64:
-    sys.exit("glm5_flash on 2 RTX GPUs supports DECODE_ROWS up to 64 (missing glmf2_*_m128)")
 if family == "glm5_flash" and decode_rows > 128:
-    sys.exit("glm5_flash on 1 RTX GPU supports DECODE_ROWS up to 128 (missing glmf_*_m256)")
+    sys.exit(f"glm5_flash on {gpus} RTX GPU{'s' if gpus != 1 else ''} supports DECODE_ROWS up to 128 (missing {'glmf2' if gpus == 2 else 'glmf'}_*_m256)")
+if family in ("glm5", "mistral_large4", "deepseek_v4") and decode_rows > 128:
+    sys.exit(f"{family} supports DECODE_ROWS up to 128 (missing {family}_*_m256)")
 if family == "minimax_m3" and decode_rows > 128:
     sys.exit("minimax_m3 supports DECODE_ROWS up to 128 (missing minimax_m3_*_m256)")
 if family == "inkling2" and decode_rows > 128:
@@ -2200,7 +2200,7 @@ if family == "qwen4" and decode_rows > 128:
     sys.exit("qwen4 supports DECODE_ROWS up to 128 (missing qwen4_*_m256)")
 if family == "muse_spark" and decode_rows > 128:
     sys.exit("muse_spark supports DECODE_ROWS up to 128 (missing wider decode admission)")
-if family not in ("deepseek_v41", "glm5_flash", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark") and decode_rows > 64:
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -4564,20 +4564,49 @@ def test_glmf_replay_records_reject_unsupported_layouts_before_launch(tmp_path, 
                    and "python3 -I -" not in line for line in result.stderr.splitlines())
 
 
+@pytest.mark.parametrize("rtx_gpus", [1, 2])
 @pytest.mark.parametrize("keys,expected_flag", [
     ("", None),
     ("DECODE_ROWS=auto\n", None),
     ("DECODE_ROWS=64\n", "--decode-rows 64"),
     ("DECODE_ROWS=128\n", "--decode-rows 128"),
 ])
-def test_glmf_decode_rows_are_forwarded_from_global_key(tmp_path, keys, expected_flag):
-    """DECODE_ROWS=128 (and explicit 64) reaches the coordinator as --decode-rows N; auto/unset
-    omits it; no Spark worker sees it."""
+def test_glmf_decode_rows_are_forwarded_from_global_key(tmp_path, rtx_gpus, keys, expected_flag):
+    """DECODE_ROWS=128 (and explicit 64) reaches the coordinator as --decode-rows N on 1 or 2 RTX;
+    auto/unset omits it; no Spark worker sees it."""
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/glmf",
-                                  "RTX_GPUS=1\n" + keys)
+                                  f"RTX_GPUS={rtx_gpus}\n" + keys)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     launch = next(line for line in lines if "cuteafd serve-glmf" in line)
+    if expected_flag is None:
+        assert "--decode-rows" not in launch, launch
+    else:
+        assert expected_flag in launch and launch.count("--decode-rows") == 1, launch
+    assert not any("--decode-rows" in line for line in lines if "cuteafd expertd-native" in line)
+
+
+@pytest.mark.parametrize("family,config,subcmd,model", [
+    ("glm5", {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
+     "cuteafd serve-glm", "test/glm5"),
+    ("mistral_large4", {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
+                        "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}},
+     "cuteafd serve-glm", "test/ml4"),
+    ("deepseek_v4", {"model_type": "deepseek_v4"}, "cuteafd serve-dsv4", "test/dsv4"),
+])
+@pytest.mark.parametrize("rtx_gpus", [1, 2])
+@pytest.mark.parametrize("keys,expected_flag", [
+    ("", None),
+    ("DECODE_ROWS=auto\n", None),
+    ("DECODE_ROWS=64\n", "--decode-rows 64"),
+    ("DECODE_ROWS=128\n", "--decode-rows 128"),
+])
+def test_track_a_mla_decode_rows_are_forwarded_from_global_key(tmp_path, family, config, subcmd, model, rtx_gpus, keys, expected_flag):
+    """Track A MLA families (glm5, mistral_large4, deepseek_v4) forward explicit DECODE_ROWS up to 128 on 1 or 2 RTX."""
+    result = _family_launch_result(tmp_path, config, model, f"RTX_GPUS={rtx_gpus}\n" + keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    launch = next(line for line in lines if subcmd in line)
     if expected_flag is None:
         assert "--decode-rows" not in launch, launch
     else:
@@ -4596,7 +4625,7 @@ def test_glmf_wide_decode_rows_take_shared_replay_records(tmp_path):
 
 
 @pytest.mark.parametrize("keys,message", [
-    ("RTX_GPUS=2\nDECODE_ROWS=128\n", "glmf2_*_m128"),
+    ("RTX_GPUS=2\nDECODE_ROWS=256\n", "glmf2_*_m256"),
     ("RTX_GPUS=1\nDECODE_ROWS=256\n", "glmf_*_m256"),
     ("RTX_GPUS=1\nDECODE_ROWS=wide\n", "DECODE_ROWS must be auto or a positive integer"),
     ("RTX_GPUS=1\nGLM5_FLASH_DECODE_ROWS=128\n", "GLM5_FLASH_DECODE_ROWS"),

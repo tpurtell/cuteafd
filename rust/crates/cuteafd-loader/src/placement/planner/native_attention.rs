@@ -26,6 +26,48 @@ impl NativePrograms {
         Self::resolve_scheduled(requests, rows, manifest, ProjectionSchedule::RowTiled)
     }
 
+    /// Resolve decode-stage native projections using the canonical FP8 GEMV stage (`m64` for
+    /// <= 64 rows, `m128` for 65..=128 rows) so decode/verify avoids any row-65 crossover.
+    pub fn resolve_decode(requests: &[NativeProgram<'_>], rows: usize, manifest: Option<&ProgramsManifest>)
+        -> Result<Self, Refusal> {
+        if rows <= 64 {
+            return Self::resolve(requests, rows, manifest);
+        }
+        let schedule = ProjectionSchedule::RowTiled;
+        let mut programs = BTreeSet::new();
+        let mut fp8_scratch_bytes = 0;
+        for request in requests {
+            let [n, k] = request.layout.shape;
+            let fp8 = request.layout.fp8;
+            if rows > 128 || k == 0 || n == 0
+                || k % if fp8 { 128 } else { 8 } != 0
+                || n % if fp8 { 128 } else { 8 } != 0 {
+                return Err(Refusal::InvalidFact(format!(
+                    "native decode projection {}: invalid shape [{n}, {k}] or row ceiling {rows}",
+                    request.layout.stem)));
+            }
+            let name = if fp8 {
+                cuteafd_ffi::native_attention::name_scheduled(k, n, 128, request.output, schedule)
+            } else { schedule.name(request.output, k, n) };
+            if let Some(manifest) = manifest {
+                let refusal = |detail| Refusal::MissingExport { export: name.clone(),
+                    geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
+                let entry = manifest.get(&name).ok_or_else(|| refusal("absent from PROGRAMS.json".into()))?;
+                if fp8 {
+                    cuteafd_ffi::native_attention::validate_decode_spec(&entry.spec, k, n, rows, request.output)
+                        .map_err(|error| refusal(error.to_string()))?;
+                    fp8_scratch_bytes = fp8_scratch_bytes.max(entry.spec.scratch["scratch"]);
+                } else {
+                    cuteafd_ffi::draft_projection::validate_scheduled_spec(&entry.spec, k, n, rows, request.output, schedule)
+                        .map_err(|error| refusal(error.to_string()))?;
+                }
+            } else if fp8 { fp8_scratch_bytes = fp8_scratch_bytes.max(256); }
+            programs.insert(name);
+        }
+        Ok(Self { programs: programs.into_iter().collect(), fp8_scratch_bytes,
+            resolution: if manifest.is_some() { NativeResolution::Exact } else { NativeResolution::Assumed } })
+    }
+
     pub fn resolve_scheduled(requests: &[NativeProgram<'_>], rows: usize, manifest: Option<&ProgramsManifest>,
         schedule: ProjectionSchedule) -> Result<Self, Refusal> {
         let mut programs = BTreeSet::new();

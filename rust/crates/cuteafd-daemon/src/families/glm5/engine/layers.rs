@@ -39,6 +39,7 @@ struct Bindings<'e, 'a, 't, 'l, 'c> {
 
 enum PendingWave {
     Landed(usize),
+    Reduced,
     Dispatched(crate::shared::spark_waves::WaveTicket),
 }
 
@@ -87,7 +88,7 @@ impl<'a> GlmEngine<'a> {
     pub(crate) fn bind_layer_execution(&mut self, placement: &Placement) -> Result<()> {
         ensure!(self.layers_kv() && !self.context_kv() && self.layer_execution.is_none(), "whole attention binding");
         let spec = cuteafd_loader::placement::HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: self.cfg.hidden as u64 * 2,
-            rows: self.prefill_rows.max(DECODE_ROWS) as u64, lanes: self.prefill_lanes as u64,
+            rows: self.prefill_rows.max(self.decode_rows) as u64, lanes: self.prefill_lanes as u64,
             entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader::placement::TerminalHome::Replicated };
         cuteafd_loader::placement::validate_layer_pipeline_lanes(spec.lanes, self.prefill_lanes)?;
         let plan = LayerExecutionPlan::new(placement, spec)?;
@@ -108,7 +109,7 @@ impl<'a> GlmEngine<'a> {
         }
         let exchange = self.exchange()?;
         let mut hops = HopLink::new(self.library, [0, 1].map(|rank| RankDevice {
-            device: exchange.device(rank), stream: exchange.stream(rank) }), plan.hops(), spec, DECODE_ROWS * self.cfg.hidden * 2)?;
+            device: exchange.device(rank), stream: exchange.stream(rank) }), plan.hops(), spec, self.decode_rows * self.cfg.hidden * 2)?;
         hops.attach_abort([exchange.abort_word(0)?.context("rank 0 abort")?, exchange.abort_word(1)?.context("rank 1 abort")?])?;
         hops.validate_binding(&plan, exchange)?;
         self.layer_execution = Some(Execution { plan, hops,
@@ -272,7 +273,7 @@ pub(super) fn owned_segment_key(layer: usize, phase: GlmOwnedPhase, rows: usize,
 
 impl Bindings<'_, '_, '_, '_, '_> {
     fn rows(&self) -> usize { self.tables[0].positions.len() }
-    fn cap(&self) -> &'static str { if self.tables[0].decode { "m64" } else { "m4096" } }
+    fn cap(&self) -> &'static str { if self.tables[0].decode { decode_cap(self.rows()) } else { "m4096" } }
     fn decode_graphed(&self) -> bool {
         self.tables[0].decode && self.on_layer.is_none()
             && !self.engine.force_route_check.get()
@@ -439,10 +440,11 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
             }
             if !layer.dense && e.tp2_layer(index) && e.tp2_routes_replicated() {
                 let pair = e.tp2.as_ref().context("TP2")?;
+                let cap = self.cap();
                 self.segment(1, index, GlmOwnedPhase::FfnFront, false, || {
                     if let Some((l, res)) = adopt1 { self.adopt_local(1, l, res)?; }
-                    e.shared_on_local(1, index, w1, layer1, rows, self.cap())?;
-                    e.moe_front_on(1, index, w1, layer1, rows_count)?;
+                    e.shared_on_local(1, index, w1, layer1, rows, cap)?;
+                    e.moe_front_on(1, index, w1, layer1, rows_count, cap)?;
                     e.tp2_rank_local(pair, 1, index, self.lane, w1, rows_count)
                 })?;
                 e.tp2_publish(pair, 1, index, self.lane, w1, rows_count)?;
@@ -453,8 +455,8 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
                         self.tap_drafter_local(prev)?;
                     }
                     if let Some((l, res)) = adopt0 { self.adopt_local(0, l, res)?; }
-                    e.moe_front(index, w, layer, rows_count)?;
-                    e.shared_on_local(0, index, w, layer, rows, self.cap())?;
+                    e.moe_front(index, w, layer, rows_count, cap)?;
+                    e.shared_on_local(0, index, w, layer, rows, cap)?;
                     e.tp2_rank_local(pair, 0, index, self.lane, w, rows_count)
                 })?;
                 if next_needs_r1 {
@@ -471,10 +473,11 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
                 if let Some((l, res)) = adopt0 { self.adopt_local(0, l, res)?; }
                 if let Some((l, res)) = adopt1 { self.adopt_local(1, l, res)?; }
                 self.eager_tp2_layer = true;
-                e.moe_front(index, w, layer, rows_count)?;
-                e.shared_on(0, index, w, layer, rows, self.cap())?;
-                e.moe_front_on(1, index, w1, layer1, rows_count)?;
-                e.shared_on(1, index, w1, layer1, rows, self.cap())?;
+                let cap = self.cap();
+                e.moe_front(index, w, layer, rows_count, cap)?;
+                e.shared_on(0, index, w, layer, rows, cap)?;
+                e.moe_front_on(1, index, w1, layer1, rows_count, cap)?;
+                e.shared_on(1, index, w1, layer1, rows, cap)?;
                 let pair = e.tp2.as_ref().context("TP2")?;
                 e.tp2_rank(pair, 0, index, self.lane, w, rows_count)?;
                 e.tp2_rank(pair, 1, index, self.lane, w1, rows_count)?;
@@ -500,9 +503,10 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
                 return Ok(Ticket::Complete);
             }
             // Spark / Skip MoE in graphed decode mode:
+            let cap = self.cap();
             self.segment(1, index, GlmOwnedPhase::FfnFront, false, || {
                 if let Some((l, res)) = adopt1 { self.adopt_local(1, l, res)?; }
-                e.shared_on_local(1, index, w1, layer1, rows, self.cap())
+                e.shared_on_local(1, index, w1, layer1, rows, cap)
             })?;
             e.exchange()?.push(1, slot(index, true, self.lane), w1.shared.buffer.ptr, rows_count * e.cfg.hidden * 2)?;
             if let Some(l2) = &e.peer()?.l2 {
@@ -514,14 +518,17 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
                     self.tap_drafter_local(prev)?;
                 }
                 if let Some((l, res)) = adopt0 { self.adopt_local(0, l, res)?; }
-                e.moe_front(index, w, layer, rows_count)
+                e.moe_front(index, w, layer, rows_count, cap)
             })?;
             let real = self.tables[0].exchange_rows;
-            if e.skip.is_some() { return Ok(Ticket::Skip(e.moe_skip(w, index, layer, real, self.cap())?)); }
+            if e.skip.is_some() { return Ok(Ticket::Skip(e.moe_skip(w, index, layer, real, cap)?)); }
             let execution = e.layer_execution.as_ref().context("layer execution")?;
             ensure!(execution.waves.borrow()[self.lane].is_none(), "previous Spark wave is still live");
-            let cap = self.cap();
             let (pending, ticket) = match &mut self.transport {
+                Transport::Serial(Some((link, _))) if real > e.spark_decode_rows => {
+                    e.moe_exchange_and_reduce(w, index, layer, real, cap, true, link.exchange()?)?;
+                    (PendingWave::Reduced, Ticket::Spark)
+                }
                 Transport::Serial(Some((link, _))) => (PendingWave::Landed(e.moe_exchange(w, index, layer, real, cap, true,
                     link.exchange()?)?), Ticket::Spark),
                 _ => anyhow::bail!("GLM MoE layer {index} needs Spark peers"),
@@ -531,31 +538,35 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
         }
 
         // Prefill / eager diagnostic path (unchanged multi-lane wave behavior):
+        let cap = self.cap();
         if !layer.dense && e.tp2_layer(index) {
-            e.moe_front(index, w, layer, rows_count)?;
-            e.shared_on(0, index, w, layer, rows, self.cap())?;
-            e.moe_front_on(1, index, w1, layer1, rows_count)?;
-            e.shared_on(1, index, w1, layer1, rows, self.cap())?;
+            e.moe_front(index, w, layer, rows_count, cap)?;
+            e.shared_on(0, index, w, layer, rows, cap)?;
+            e.moe_front_on(1, index, w1, layer1, rows_count, cap)?;
+            e.shared_on(1, index, w1, layer1, rows, cap)?;
             let pair = e.tp2.as_ref().context("TP2")?;
             e.tp2_rank(pair, 0, index, self.lane, w, rows_count)?;
             e.tp2_rank(pair, 1, index, self.lane, w1, rows_count)?;
             return Ok(Ticket::Complete);
         }
         peer_ffn_front(layer.dense,
-            || e.ffn_on(1, w1, layer1, e.cfg.dense_intermediate, self.cap(), w1.delta.buffer.ptr, rows),
-            || e.shared_on(1, index, w1, layer1, rows, self.cap()))?;
+            || e.ffn_on(1, w1, layer1, e.cfg.dense_intermediate, cap, w1.delta.buffer.ptr, rows),
+            || e.shared_on(1, index, w1, layer1, rows, cap))?;
         if layer.dense {
-            e.ffn(w, layer, e.cfg.dense_intermediate, self.cap(), w.delta.buffer.ptr, rows)?;
+            e.ffn(w, layer, e.cfg.dense_intermediate, cap, w.delta.buffer.ptr, rows)?;
             return Ok(Ticket::Complete);
         }
-        e.moe_front(index, w, layer, rows_count)?;
+        e.moe_front(index, w, layer, rows_count, cap)?;
         let real = self.tables[0].exchange_rows;
-        if e.skip.is_some() { return Ok(Ticket::Skip(e.moe_skip(w, index, layer, real, self.cap())?)); }
+        if e.skip.is_some() { return Ok(Ticket::Skip(e.moe_skip(w, index, layer, real, cap)?)); }
         let decode = self.tables[0].decode;
         let execution = e.layer_execution.as_ref().context("layer execution")?;
         ensure!(execution.waves.borrow()[self.lane].is_none(), "previous Spark wave is still live");
-        let cap = self.cap();
         let (pending, ticket) = match &mut self.transport {
+            Transport::Serial(Some((link, _))) if decode && real > e.spark_decode_rows => {
+                e.moe_exchange_and_reduce(w, index, layer, real, cap, true, link.exchange()?)?;
+                (PendingWave::Reduced, Ticket::Spark)
+            }
             Transport::Serial(Some((link, _))) => (PendingWave::Landed(e.moe_exchange(w, index, layer, real, cap, decode,
                 link.exchange()?)?), Ticket::Spark),
             Transport::Continuous(waves) => (PendingWave::Dispatched(e.moe_wave(w, index, layer, real, cap, waves, self.unit.map(|unit| unit.reply_origins()).transpose()?.flatten())?), Ticket::Lane),
@@ -578,6 +589,7 @@ impl PipelineKernels for Bindings<'_, '_, '_, '_, '_> {
                     unsafe { waves.reduce(slot, w.shared.buffer.ptr.cast(), w.delta.buffer.ptr.cast(), real, e.stream) }
                 };
                 match (&mut self.transport, ticket, pending) {
+                    (Transport::Serial(Some(_)), Ticket::Spark, PendingWave::Reduced) => {}
                     (Transport::Serial(Some((link, _))), Ticket::Spark, PendingWave::Landed(slot)) => reduce(link.exchange()?, slot)?,
                     (Transport::Continuous(waves), Ticket::Lane, PendingWave::Dispatched(wave)) => {
                         let slot = wave.slot();

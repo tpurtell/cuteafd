@@ -125,19 +125,29 @@ impl<'a> GlmfEngine<'a> {
         // Scratch owners are held by the workspace, never borrowed from a temporary binding.
         w.native.as_ref().map(|slot| slot.scratch.as_ref()).context("native Flash workspace not bound")
     }
+    #[allow(clippy::too_many_arguments)]
     fn native_linear(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, projection: &str,
-        input: Buffer, output: Buffer, count: usize) -> Result<()> {
+        input: Buffer, output: Buffer, count: usize, cap: &str) -> Result<()> {
         let execution = self.native_rank(rank)?;
         let scratch = self.native_scratch(w)?;
         let geometry = layer.native_projections.get(projection).context("native Flash projection geometry")?;
+        let chunk_max = if is_decode(cap) { DECODE_ROWS } else { count.max(1) };
+        let [n, k] = geometry.shape;
         self.on(rank, || {
-            let out = execution.programs.linear(geometry, |component| layer.native(&key(projection, component)),
-                scratch.linear.view(), input, count, output, false, self.stream_of(rank))?;
-            if let NativeOut::F32 { n } = out {
-                let acc = matrix(scratch.linear.view().acc, 0, count, n, 4)?;
-                let output = matrix(output, 0, count, n, 2)?;
-                // SAFETY: checked disjoint accumulator/output on this rank, retained by the lane.
-                unsafe { execution.narrow.launch(acc.ptr, output.ptr, count * n, self.stream_of(rank))?; }
+            let mut offset = 0;
+            while offset < count {
+                let rows = (count - offset).min(chunk_max);
+                let chunk_in = if offset == 0 && rows == count { input } else { matrix(input, offset, rows, k, 2)? };
+                let chunk_out = if offset == 0 && rows == count { output } else { matrix(output, offset, rows, n, 2)? };
+                let out = execution.programs.linear(geometry, |component| layer.native(&key(projection, component)),
+                    scratch.linear.view(), chunk_in, rows, chunk_out, false, self.stream_of(rank))?;
+                if let NativeOut::F32 { n } = out {
+                    let acc = matrix(scratch.linear.view().acc, 0, rows, n, 4)?;
+                    let dst = matrix(chunk_out, 0, rows, n, 2)?;
+                    // SAFETY: checked disjoint accumulator/output on this rank, retained by the lane.
+                    unsafe { execution.narrow.launch(acc.ptr, dst.ptr, rows * n, self.stream_of(rank))?; }
+                }
+                offset += rows;
             }
             Ok(())
         })
@@ -184,12 +194,12 @@ impl<'a> GlmfEngine<'a> {
         }
         let scratch = self.native_scratch(w)?;
         let (gate, up, hidden, temp) = (scratch.stage("gate")?, scratch.stage("up")?, scratch.stage("hidden")?, scratch.stage("scratch")?);
-        self.native_linear(rank, w, layer, "gate", w.x.buffer, gate, count)?;
-        self.native_linear(rank, w, layer, "up", w.x.buffer, up, count)?;
+        self.native_linear(rank, w, layer, "gate", w.x.buffer, gate, count, cap)?;
+        self.native_linear(rank, w, layer, "up", w.x.buffer, up, count, cap)?;
         let inter = layer.native_projections["gate"].shape[0];
         self.native_stage(rank, layer.split, &format!("swiglu_i{inter}"), cap,
             &[("gate", gate.ptr), ("up", up.ptr), ("hidden", hidden.ptr), ("scratch", temp.ptr)], Scalar::I32(count.try_into()?))?;
-        self.native_linear(rank, w, layer, "down", hidden, output, count)
+        self.native_linear(rank, w, layer, "down", hidden, output, count, cap)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn native_kda(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, count: Scalar,
@@ -200,11 +210,11 @@ impl<'a> GlmfEngine<'a> {
         let (q, k, v, decay, gate, beta, aux, output) = (scratch.stage("q")?, scratch.stage("k")?, scratch.stage("v")?,
             scratch.stage("decay")?, scratch.stage("output_gate")?, scratch.stage("beta")?, scratch.stage("aux")?, scratch.stage("values")?);
         for (projection, output) in [("q", q), ("k", k), ("v", v), ("beta", beta)] {
-            self.native_linear(rank, w, layer, projection, input, output, count)?;
+            self.native_linear(rank, w, layer, projection, input, output, count, cap)?;
         }
         for (a, b, output) in [("f_a", "f_b", decay), ("g_a", "g_b", gate)] {
-            self.native_linear(rank, w, layer, a, input, aux, count)?;
-            self.native_linear(rank, w, layer, b, aux, output, count)?;
+            self.native_linear(rank, w, layer, a, input, aux, count, cap)?;
+            self.native_linear(rank, w, layer, b, aux, output, count, cap)?;
         }
         let name = stage_name(layer.attention_share.split(), "kda_projected", cap);
         let stage = self.native_rank(rank)?.kda.get(&name).context("native Flash projected KDA")?;
@@ -216,20 +226,20 @@ impl<'a> GlmfEngine<'a> {
             output, replay, scratch: scratch.stage("scratch")? };
         // SAFETY: the step's validated slot/sequence tables address the live caches; every view is retained.
         self.on(rank, || unsafe { stage.launch(weights, batch, self.stream_of(rank))?; Ok(()) })?;
-        self.native_linear(rank, w, layer, "o", output, matrix(w.delta.buffer, first, count, self.cfg.hidden, 2)?, count)
+        self.native_linear(rank, w, layer, "o", output, matrix(w.delta.buffer, first, count, self.cfg.hidden, 2)?, count, cap)
     }
     pub(super) fn native_mla_producer(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, count: Scalar,
         cap: &str, cache: Buffer) -> Result<()> {
         let n = rows(count)?;
         let scratch = self.native_scratch(w)?;
         let (q, k, temp) = (scratch.stage("q")?, scratch.stage("k")?, scratch.stage("scratch")?);
-        self.native_linear(rank, w, layer, "q_a", w.x.buffer, q, n)?;
-        self.native_linear(rank, w, layer, "kv_a", w.x.buffer, k, n)?;
+        self.native_linear(rank, w, layer, "q_a", w.x.buffer, q, n, cap)?;
+        self.native_linear(rank, w, layer, "kv_a", w.x.buffer, k, n, cap)?;
         // Every rank writes the same MLA latent record, independent of its query heads.
         self.native_stage(rank, false, "rank_norm", cap, &[("q_a", q.ptr), ("kv_a", k.ptr),
             ("q_a_norm", layer.ptr("q_a_norm")?), ("kv_a_norm", layer.ptr("kv_a_norm")?),
             ("kv_slots", w.kv_slots.buffer.ptr), ("q_resid", w.q_resid.buffer.ptr), ("kv_cache", cache.ptr), ("scratch", temp.ptr)], count)?;
-        self.native_linear(rank, w, layer, "q_b", w.q_resid.buffer, q, n)?;
+        self.native_linear(rank, w, layer, "q_b", w.q_resid.buffer, q, n, cap)?;
         self.native_kv(rank, layer, "absorb", cap, q, w.query.buffer, n)
     }
     fn native_kv(&self, rank: usize, layer: &GlmfLayer<'_>, kind: &str, cap: &str,
@@ -248,7 +258,7 @@ impl<'a> GlmfEngine<'a> {
         let count = rows(count)?;
         let values = self.native_scratch(w)?.stage("values")?;
         self.native_kv(rank, layer, "values", cap, w.latent.buffer, values, count)?;
-        self.native_linear(rank, w, layer, "o", values, w.delta.buffer, count)
+        self.native_linear(rank, w, layer, "o", values, w.delta.buffer, count, cap)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn native_index(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, count: Scalar,
@@ -258,7 +268,7 @@ impl<'a> GlmfEngine<'a> {
         let (query, packed) = (scratch.stage("index_query")?, scratch.stage("index_packed")?);
         let input = matrix(w.x.buffer, first, count, self.cfg.hidden, 2)?;
         let q_resid = matrix(w.q_resid.buffer, first, count, self.cfg.q_lora_rank, 2)?;
-        self.native_linear(rank, w, layer, "index_q", q_resid, query, count)?;
+        self.native_linear(rank, w, layer, "index_q", q_resid, query, count, cap)?;
         for (projection, width, column) in INDEX_PACK {
             if projection == "index_k" {
                 let geometry = layer.native_projections.get(projection).context("native Flash index K geometry")?;

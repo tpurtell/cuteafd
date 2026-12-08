@@ -35,8 +35,8 @@
 use super::*;
 use crate::shared::peer_split::context::{local_pages, page_owner, shard_rows, ContextExchange};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::placement::families::glm5::{context_buffers, context_commit_pages, context_gather,
-    context_workspace, record_page_bytes, GlmContext};
+use cuteafd_loader::placement::families::glm5::{context_buffers_rows, context_commit_pages, context_gather,
+    context_workspace_rows, record_page_bytes, GlmContext};
 
 /// Bytes of an index page (64 x 128 E4M3 keys, then 64 FP32 scales).
 const INDEX_KEYS: usize = PAGE_ROWS * 128;
@@ -70,8 +70,9 @@ pub(super) struct GlmContextSplit<'a> {
     /// Logical pages one staging view holds: the compiled extent's.
     staging_pages: usize,
     /// Per record contract (`cfg.attention_kinds()` order), per GPU, one immutable partial
-    /// recipe for each head range.
+    /// recipe for each head range (`m64`, and `m128` when wide decode is active).
     pub(super) partial: Vec<[[String; 2]; 2]>,
+    pub(super) partial_wide: Option<Vec<[[String; 2]; 2]>>,
     /// `lse_combine2`'s sink operand (unused without a sink; GLM 5.3 has none).
     sink: [Dev<'a>; 2],
 }
@@ -88,23 +89,32 @@ impl<'a> GlmContextSplit<'a> {
     pub fn new(engine: &GlmEngine<'a>, context: GlmContext, extent: usize, manifest: &serde_json::Value,
         abort: Option<[*const u32; 2]>) -> Result<Self> {
         let cfg = &engine.cfg;
-        let (rows, lanes) = (engine.prefill_rows as u64, engine.prefill_lanes as u64);
-        let buffers = context_buffers(cfg, extent as u64, rows, lanes, context);
+        let (rows, lanes, decode_rows) = (engine.prefill_rows as u64, engine.prefill_lanes as u64, engine.decode_rows as u64);
+        let buffers = context_buffers_rows(cfg, extent as u64, rows, decode_rows, lanes, context);
         let ranks = [RankDevice { device: engine.device, stream: engine.stream_of(0) },
             RankDevice { device: engine.peer()?.device, stream: engine.stream_of(1) }];
         let exchange = ContextExchange::new(engine.library, ranks, &buffers, abort)?;
         ensure!(exchange.heads() == cfg.heads / 2 && exchange.topk() == cfg.index_topk, "context exchange geometry");
         let staging_pages = extent.div_ceil(PAGE_ROWS);
-        let list = context_workspace(cfg, extent as u64, rows, lanes, context);
+        let list = context_workspace_rows(cfg, extent as u64, rows, decode_rows, lanes, context);
         let kinds = cfg.attention_kinds();
         let mut partial: Vec<[[String; 2]; 2]> = vec![Default::default(); kinds.len()];
-        let rank = |rank: usize, partial: &mut Vec<[[String; 2]; 2]>| -> Result<(ContextRank<'a>, Dev<'a>)> {
+        let mut partial_wide = (engine.decode_rows > DECODE_ROWS).then(|| vec![Default::default(); kinds.len()]);
+        let rank = |rank: usize, partial: &mut Vec<[[String; 2]; 2]>, partial_wide: &mut Option<Vec<[[String; 2]; 2]>>| -> Result<(ContextRank<'a>, Dev<'a>)> {
             engine.on(rank, || {
                 let sms = engine.library.sm_count()?;
                 for (kind, slots) in kinds.iter().zip(partial.iter_mut()) {
                     for (slot, begin) in slots[rank].iter_mut().zip([0, cfg.heads / 2]) {
                         *slot = cuteafd_core::coordinator_programs::attention_partial_program_of(
                             manifest, cfg.program_family(), kind, "", begin, DECODE_ROWS, sms, &engine.attention_plan)?;
+                    }
+                }
+                if let Some(wide) = partial_wide.as_mut() {
+                    for (kind, slots) in kinds.iter().zip(wide.iter_mut()) {
+                        for (slot, begin) in slots[rank].iter_mut().zip([0, cfg.heads / 2]) {
+                            *slot = cuteafd_core::coordinator_programs::attention_partial_program_of(
+                                manifest, cfg.program_family(), kind, "", begin, WIDE_DECODE_ROWS, sms, &engine.attention_plan)?;
+                        }
                     }
                 }
                 let _scope = cuteafd_ffi::memory_ledger::scope("context-workspace");
@@ -138,10 +148,19 @@ impl<'a> GlmContextSplit<'a> {
                 Ok((ContextRank { candidates, own, peer, topk_scratch, partial_scratch, gather, commit, staging }, sink))
             })
         };
-        let (r0, s0) = rank(0, &mut partial)?;
-        let (r1, s1) = rank(1, &mut partial)?;
+        let (r0, s0) = rank(0, &mut partial, &mut partial_wide)?;
+        let (r1, s1) = rank(1, &mut partial, &mut partial_wide)?;
         Ok(Self { charged_extent: extent as u64, admitted_pages: cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
-            extent as u64, PAGE_ROWS as u64).try_into()?, ranks: [r0, r1], exchange, staging_pages, partial, sink: [s0, s1] })
+            extent as u64, PAGE_ROWS as u64).try_into()?, ranks: [r0, r1], exchange, staging_pages, partial, partial_wide, sink: [s0, s1] })
+    }
+
+    pub(super) fn partial_program(&self, kind: usize, rank: usize, cap: &str, heads_rank: usize) -> Result<&str> {
+        let table = if cap == "m128" {
+            self.partial_wide.as_ref().context("wide context split partial programs not bound")?
+        } else {
+            &self.partial
+        };
+        Ok(&table[kind][rank][heads_rank])
     }
 
     pub(super) fn allocation_receipts(&self, engine: &GlmEngine<'_>)
@@ -295,22 +314,22 @@ impl<'a> GlmEngine<'a> {
     /// rank's head-split o_proj partial in `delta`, as [`Self::attention_on`] does.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_decode_attention(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        layer: &GlmLayer<'_>, rows: Scalar, t: usize, tables: &StepTables) -> Result<()> {
+        layer: &GlmLayer<'_>, rows: Scalar, t: usize, cap: &str, tables: &StepTables) -> Result<()> {
         use crate::shared::peer_split::attention::{context_decode, Candidates, ContextKernels, Partial, Query};
-        struct Bindings<'e, 'a, 'w, 'l> {
+        struct Bindings<'e, 'a, 'w, 'l, 'c> {
             engine: &'e GlmEngine<'a>, w: &'e Workspace<'w>, layer: &'e GlmLayer<'l>,
-            tables: &'e StepTables, rank: usize, index: usize, rows: Scalar, t: usize,
+            tables: &'e StepTables, rank: usize, index: usize, rows: Scalar, t: usize, cap: &'c str,
         }
-        impl ContextKernels for Bindings<'_, '_, '_, '_> {
+        impl ContextKernels for Bindings<'_, '_, '_, '_, '_> {
             fn produce(&mut self) -> Result<Query> {
                 let e = self.engine;
                 let (kv, _, _) = e.rank_caches(self.rank, self.index);
                 if e.cfg.variant.ml4().is_some() {
                     // A latent-sharing layer holds no `kv_a`: it writes no record.
-                    e.ml4_core_producer(self.rank, self.w, self.index, self.layer, scalar_rows(self.rows)?, "m64",
+                    e.ml4_core_producer(self.rank, self.w, self.index, self.layer, scalar_rows(self.rows)?, self.cap,
                         kv.buffer, self.w.query.buffer.ptr, false)?;
                 } else {
-                    e.producer(self.rank, self.w, self.layer, self.rows, "m64", kv.buffer, self.w.query.buffer.ptr)?;
+                    e.producer(self.rank, self.w, self.layer, self.rows, self.cap, kv.buffer, self.w.query.buffer.ptr)?;
                 }
                 // Each layer's own latent width (576, or 512 on NoPE layers): the assembled
                 // [rows, 64, latent] query the layer's partial reads.
@@ -323,15 +342,15 @@ impl<'a> GlmEngine<'a> {
                 let (_, cache, _) = e.rank_caches(rank, self.index);
                 let Some(cache) = cache else { return Ok(None) };
                 let own = &e.context.as_ref().context("context split")?.ranks[rank];
-                e.index_producer(rank, w, self.index, self.layer, self.rows, "m64", cache.buffer)?;
+                e.index_producer(rank, w, self.index, self.layer, self.rows, self.cap, cache.buffer)?;
                 let admitted = e.context.as_ref().context("context split")?.admitted_pages;
                 ensure!(admitted as u64 == cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
                     e.context.as_ref().context("context split")?.charged_extent, 64), "selector deployment capacity changed after admission");
                 let k = e.cfg.index_topk;
                 let candidates = Candidates { scores: own.candidates.buffer.ptr,
-                    indices: view(&own.candidates, DECODE_ROWS * k * 4, self.t * k * 4)?.ptr };
+                    indices: view(&own.candidates, e.decode_rows * k * 4, self.t * k * 4)?.ptr };
                 let width = Scalar::I32(self.tables.table_stride as i32);
-                e.run_on(rank, &e.family_program("scored_index_topk_decode_m64"), &[("q", w.q_fp8.buffer.ptr),
+                e.run_on(rank, &e.family_program(&format!("scored_index_topk_decode_{}", self.cap)), &[("q", w.q_fp8.buffer.ptr),
                     ("weights", w.head_weights.buffer.ptr), ("cache", cache.buffer.ptr),
                     ("table", w.page_table.buffer.ptr), ("lengths", w.cache_lengths.buffer.ptr),
                     ("indices", candidates.indices.cast_mut()), ("scores", candidates.scores.cast_mut()),
@@ -346,7 +365,7 @@ impl<'a> GlmEngine<'a> {
                 let k = e.cfg.index_topk;
                 e.run_on(rank, &e.family_program("dsa_candidate_merge"), &[("scores", scores), ("indices", indices),
                     ("out_scores", own.candidates.buffer.ptr),
-                    ("out_indices", view(&own.candidates, DECODE_ROWS * k * 4, self.t * k * 4)?.ptr),
+                    ("out_indices", view(&own.candidates, e.decode_rows * k * 4, self.t * k * 4)?.ptr),
                     ("table", w.page_table.buffer.ptr), ("local_slots", w.indices.buffer.ptr),
                     ("local_lengths", w.lengths.buffer.ptr)],
                     &[self.rows, Scalar::I32(self.tables.table_stride as i32), Scalar::I32(rank as i32)])
@@ -357,11 +376,11 @@ impl<'a> GlmEngine<'a> {
                 let own = &split.ranks[rank];
                 let out = if heads_rank == rank { &own.own } else { &own.peer };
                 let heads = e.cfg.heads / 2;
-                let lse = view(out, DECODE_ROWS * heads * 512 * 2, self.t * heads * 4)?.ptr;
+                let lse = view(out, e.decode_rows * heads * 512 * 2, self.t * heads * 4)?.ptr;
                 let (kv, _, _) = e.rank_caches(rank, self.index);
                 let kind = e.cfg.attention_kinds().iter().position(|k| *k == e.cfg.attention_kind(self.index))
                     .context("layer record contract")?;
-                e.run_on(rank, &split.partial[kind][rank][heads_rank], &[("q", query), ("cache", kv.buffer.ptr),
+                e.run_on(rank, split.partial_program(kind, rank, self.cap, heads_rank)?, &[("q", query), ("cache", kv.buffer.ptr),
                     ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr),
                     ("extra_cache", kv.buffer.ptr), ("extra_indices", w.indices.buffer.ptr),
                     ("extra_lengths", w.lengths.buffer.ptr), ("out", out.buffer.ptr), ("lse", lse),
@@ -378,8 +397,8 @@ impl<'a> GlmEngine<'a> {
         }
         let split = self.context.as_ref().context("context split")?;
         context_decode(&split.exchange, rank, index, 0, t,
-            &mut Bindings { engine: self, w, layer, tables, rank, index, rows, t })?;
-        self.o_proj(rank, w, layer, "m64", rows)
+            &mut Bindings { engine: self, w, layer, tables, rank, index, rows, t, cap })?;
+        self.o_proj(rank, w, layer, cap, rows)
     }
 
     /// Rank-local decode attention phases for `engine/local_graph.rs` (`glm5.decode_local`):
@@ -391,25 +410,25 @@ impl<'a> GlmEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_produce_score(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        layer: &GlmLayer<'_>, rows: Scalar, t: usize, tables: &StepTables) -> Result<()> {
+        layer: &GlmLayer<'_>, rows: Scalar, t: usize, cap: &str, tables: &StepTables) -> Result<()> {
         let (kv, cache, _) = self.rank_caches(rank, index);
         if self.cfg.variant.ml4().is_some() {
-            self.ml4_core_producer(rank, w, index, layer, scalar_rows(rows)?, "m64",
+            self.ml4_core_producer(rank, w, index, layer, scalar_rows(rows)?, cap,
                 kv.buffer, w.query.buffer.ptr, false)?;
         } else {
-            self.producer(rank, w, layer, rows, "m64", kv.buffer, w.query.buffer.ptr)?;
+            self.producer(rank, w, layer, rows, cap, kv.buffer, w.query.buffer.ptr)?;
         }
         let Some(cache) = cache else { return Ok(()) };
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
-        self.index_producer(rank, w, index, layer, rows, "m64", cache.buffer)?;
+        self.index_producer(rank, w, index, layer, rows, cap, cache.buffer)?;
         let admitted = split.admitted_pages;
         ensure!(admitted as u64 == cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
             split.charged_extent, 64), "selector deployment capacity changed after admission");
         let k = self.cfg.index_topk;
-        let indices = view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr;
+        let indices = view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr;
         let width = Scalar::I32(tables.table_stride as i32);
-        self.run_on(rank, &self.family_program("scored_index_topk_decode_m64"), &[("q", w.q_fp8.buffer.ptr),
+        self.run_on(rank, &self.family_program(&format!("scored_index_topk_decode_{cap}")), &[("q", w.q_fp8.buffer.ptr),
             ("weights", w.head_weights.buffer.ptr), ("cache", cache.buffer.ptr),
             ("table", w.page_table.buffer.ptr), ("lengths", w.cache_lengths.buffer.ptr),
             ("indices", indices), ("scores", own.candidates.buffer.ptr),
@@ -436,7 +455,7 @@ impl<'a> GlmEngine<'a> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk;
-        let indices = view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr;
+        let indices = view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr;
         split.exchange.push_candidates(rank, slot, own.candidates.buffer.ptr, indices, t)
     }
 
@@ -447,33 +466,33 @@ impl<'a> GlmEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_merge_and_partials(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        rows: Scalar, t: usize, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
+        rows: Scalar, t: usize, cap: &str, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
         assembled_query: *mut c_void) -> Result<()> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk;
         self.run_on(rank, &self.family_program("dsa_candidate_merge"), &[("scores", peer_scores),
             ("indices", peer_indices), ("out_scores", own.candidates.buffer.ptr),
-            ("out_indices", view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr),
+            ("out_indices", view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr),
             ("table", w.page_table.buffer.ptr), ("local_slots", w.indices.buffer.ptr),
             ("local_lengths", w.lengths.buffer.ptr)],
             &[rows, Scalar::I32(tables.table_stride as i32), Scalar::I32(rank as i32)])?;
-        self.context_local_partial(rank, w, index, rows, t, assembled_query, 1 - rank)?;
-        self.context_local_partial(rank, w, index, rows, t, assembled_query, rank)
+        self.context_local_partial(rank, w, index, rows, t, cap, assembled_query, 1 - rank)?;
+        self.context_local_partial(rank, w, index, rows, t, cap, assembled_query, rank)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_partial(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        rows: Scalar, t: usize, query: *mut c_void, heads_rank: usize) -> Result<()> {
+        rows: Scalar, t: usize, cap: &str, query: *mut c_void, heads_rank: usize) -> Result<()> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let out = if heads_rank == rank { &own.own } else { &own.peer };
         let heads = self.cfg.heads / 2;
-        let lse = view(out, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let lse = view(out, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         let (kv, _, _) = self.rank_caches(rank, index);
         let kind = self.cfg.attention_kinds().iter().position(|k| *k == self.cfg.attention_kind(index))
             .context("layer record contract")?;
-        self.run_on(rank, &split.partial[kind][rank][heads_rank], &[("q", query), ("cache", kv.buffer.ptr),
+        self.run_on(rank, split.partial_program(kind, rank, cap, heads_rank)?, &[("q", query), ("cache", kv.buffer.ptr),
             ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr),
             ("extra_cache", kv.buffer.ptr), ("extra_indices", w.indices.buffer.ptr),
             ("extra_lengths", w.lengths.buffer.ptr), ("out", out.buffer.ptr), ("lse", lse),
@@ -484,7 +503,7 @@ impl<'a> GlmEngine<'a> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let heads = self.cfg.heads / 2;
-        let lse = view(&own.peer, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let lse = view(&own.peer, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         split.exchange.push_partial(rank, slot, own.peer.buffer.ptr, lse, t)
     }
 
@@ -495,17 +514,17 @@ impl<'a> GlmEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_combine_out(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>,
-        rows: Scalar, t: usize, received: (*mut c_void, *mut c_void)) -> Result<()> {
+        rows: Scalar, t: usize, cap: &str, received: (*mut c_void, *mut c_void)) -> Result<()> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let heads = self.cfg.heads / 2;
-        let own_lse = view(&own.own, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let own_lse = view(&own.own, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         let [first, second] = crate::shared::peer_split::context::combine_order(
             rank, (own.own.buffer.ptr, own_lse), received);
         self.run_on(rank, &self.family_program("lse_combine2"), &[("o0", first.0), ("l0", first.1),
             ("o1", second.0), ("l1", second.1), ("sink", split.sink[rank].buffer.ptr),
             ("out", w.attn.buffer.ptr)], &[rows])?;
-        self.o_proj(rank, w, layer, "m64", rows)
+        self.o_proj(rank, w, layer, cap, rows)
     }
 
     /// Prefill attention of layer `index` on `rank` under context (module docs): gather the

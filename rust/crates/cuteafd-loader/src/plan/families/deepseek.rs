@@ -66,9 +66,9 @@ impl Family for DeepSeek {
             )
         } else {
             crate::plan::decode_rows::DecodeRowSupport::fixed(
-                64,
+                128,
                 7,
-                "DeepSeek V4 coordinator decode programs cover 64 rows (missing dsv4*_m128 export)",
+                "DeepSeek V4 coordinator decode programs cover up to 128 rows (dsv4*_m128 / dsv4*2_*_m128; missing dsv4*_m256 export)",
             )
         }
     }

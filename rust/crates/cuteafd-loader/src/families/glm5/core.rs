@@ -465,9 +465,14 @@ impl CoreRankLayout {
 
 /// ML4 stages for each GPU's head share; Context writes into the combined query.
 pub(crate) fn ml4_split_programs(cfg: &GlmDsaConfig, context: bool) -> Result<Vec<String>> {
+    ml4_split_programs_rows(cfg, context, crate::placement::families::glm5::DECODE_ROWS as usize)
+}
+
+pub(crate) fn ml4_split_programs_rows(cfg: &GlmDsaConfig, context: bool, decode_rows: usize) -> Result<Vec<String>> {
     let split = cfg.split_program_family().context("Mistral Large 4 head split family")?;
+    let caps: &[&str] = if decode_rows > 64 { &["m64", "m128", "m4096"] } else { &["m64", "m4096"] };
     let mut names = Vec::new();
-    for cap in ["m64", "m4096"] {
+    for &cap in caps {
         names.push(format!("{split}_values_{cap}"));
         for tag in ["", "_nope"] {
             names.push(format!("{split}_query_scale{tag}_{cap}"));
@@ -491,8 +496,19 @@ impl CoreCharges {
     pub fn from_package(cfg: &GlmDsaConfig, core: &CoreInventory, layers: usize,
         ranks: usize, owners: Option<&[u8]>, unit: usize, slots: usize,
         draft_rows: Option<usize>, manifest: &serde_json::Value) -> Result<Self> {
+        Self::from_package_rows(cfg, core, layers, ranks, owners,
+            crate::placement::families::glm5::DECODE_ROWS as usize, unit, slots, draft_rows, manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_package_rows(cfg: &GlmDsaConfig, core: &CoreInventory, layers: usize,
+        ranks: usize, owners: Option<&[u8]>, decode_rows: usize, unit: usize, slots: usize,
+        draft_rows: Option<usize>, manifest: &serde_json::Value) -> Result<Self> {
         use crate::formats::{dense_trellis::TrellisSide, trellis_core::CoreWeightLayout};
+        let decode_cap = crate::placement::families::glm5::decode_program_rows(decode_rows as u64) as usize;
+        let stage_caps: &[&str] = if decode_cap > 64 { &["m64", "m128", "m4096"] } else { &["m64", "m4096"] };
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
+            && (1..=crate::placement::families::glm5::WIDE_DECODE_ROWS as usize).contains(&decode_rows)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
             && owners.is_none_or(|o| ranks == 2 && o.len() == layers), "GLM K6 admission geometry");
         let span = usize::try_from(crate::placement::families::glm5::prefill_span(unit as u64, slots as u64))?;
@@ -536,16 +552,17 @@ impl CoreCharges {
         for (rank, weights) in native.iter().enumerate() {
             let requests = weights.iter().map(|layout| NativeProgram { layout,
                 output: native_output(layout) }).collect::<Vec<_>>();
-            for (index, rows) in [64, unit].into_iter().enumerate() {
-                let selected = NativePrograms::resolve(&requests, rows, native_manifest.as_ref())?;
-                programs.extend(selected.programs);
-                native_scratch[rank][index] = usize::try_from(selected.fp8_scratch_bytes)?;
-            }
+            let decode_selected = NativePrograms::resolve_decode(&requests, decode_cap, native_manifest.as_ref())?;
+            programs.extend(decode_selected.programs);
+            native_scratch[rank][0] = usize::try_from(decode_selected.fp8_scratch_bytes)?;
+            let prefill_selected = NativePrograms::resolve(&requests, unit, native_manifest.as_ref())?;
+            programs.extend(prefill_selected.programs);
+            native_scratch[rank][1] = usize::try_from(prefill_selected.fp8_scratch_bytes)?;
         }
         if (bodies.iter().any(|body| !body.is_empty()) || native.iter().any(|weights| !weights.is_empty())) && cfg.variant.ml4().is_some() {
             // Mistral Large 4's attention stages (export_b12x_dsv4_aot --geometry ml4).
             let entries = manifest["programs"].as_array().context("Mistral Large 4 stage program inventory")?;
-            for cap in ["m64", "m4096"] {
+            for &cap in stage_caps {
                 let mut names = vec![format!("ml4_values_{cap}"), format!("ml4_index_query_scale_{cap}"),
                     format!("ml4_index_layer_norm_{cap}")];
                 for tag in ["", "_nope"] {
@@ -566,7 +583,7 @@ impl CoreCharges {
             let fp8_index_q = (0..layers).any(|layer| cfg.indexers[layer] == super::GlmIndexer::Full
                 && cfg.stem(layer, Op::IndexQ).is_some_and(|stem| core.get_weight(&stem).is_none()));
             if fp8_index_q {
-                for cap in ["m64", "m4096"] {
+                for &cap in stage_caps {
                     let name = format!("ml4_index_q_{cap}");
                     ensure!(entries.iter().filter(|p| p["name"] == name).count() == 1,
                         "Mistral Large 4 with an FP8 indexer wq_b requires {name}");
@@ -581,10 +598,11 @@ impl CoreCharges {
             // A head split (heads or context placement) runs each GPU's 32-head share
             // (`ml42_*`); context also writes the share into the combined query (`_context`).
             if ranks == 2 && owners.is_none() {
-                let context = crate::placement::families::glm5::context_programs(cfg,
+                let context = crate::placement::families::glm5::context_programs_rows(cfg,
                     entries.iter().filter_map(|p| p["name"].as_str()),
-                    |name| entries.iter().any(|p| p["name"] == name).then_some(0)).is_some();
-                for name in ml4_split_programs(cfg, context)? {
+                    |name| entries.iter().any(|p| p["name"] == name).then_some(0),
+                    decode_cap as u64).is_some();
+                for name in ml4_split_programs_rows(cfg, context, decode_cap)? {
                     ensure!(entries.iter().filter(|p| p["name"] == name).count() == 1,
                         "Mistral Large 4 head split requires {name}");
                     programs.insert(name);
@@ -601,10 +619,11 @@ impl CoreCharges {
                     ensure!(entries.iter().filter(|p| p["name"] == name).count() == 1, "GLM K6 requires {name}");
                 }
                 let context = prefix == "glm2" && owners.is_none()
-                    && crate::placement::families::glm5::context_programs(cfg,
+                    && crate::placement::families::glm5::context_programs_rows(cfg,
                         entries.iter().filter_map(|p| p["name"].as_str()),
-                        |name| entries.iter().any(|p| p["name"] == name).then_some(0)).is_some();
-                for cap in ["m64", "m4096"] {
+                        |name| entries.iter().any(|p| p["name"] == name).then_some(0),
+                        decode_cap as u64).is_some();
+                for &cap in stage_caps {
                     for stage in ["rank_pack", "absorb_bf16", "query_rope", "values_bf16"].into_iter()
                         .chain(context.then_some("absorb_bf16_context"))
                         .chain(context.then_some("query_rope_context")) {
@@ -641,16 +660,16 @@ impl CoreCharges {
         for (rank, body) in bodies.into_iter().enumerate() {
             let active = !body.is_empty() || !native[rank].is_empty();
             let stages = if !active { None } else {
-                Some([CoreStageLayout::new(cfg, 64, ranks, owners.is_some())?,
+                Some([CoreStageLayout::new(cfg, decode_rows, ranks, owners.is_some())?,
                     CoreStageLayout::new(cfg, unit, ranks, owners.is_some())?])
             };
-            let target_head = if rank == 0 { head_scratch(64)? } else { None };
+            let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
             layouts.push(CoreRankLayout {
-                decode: scratch(&body, 64)?, prefill: scratch(&body, unit)?, stages,
-                retained_rows: if !active { 0 } else { 64usize.checked_add(span).context("GLM K6 row span")? },
+                decode: scratch(&body, decode_rows)?, prefill: scratch(&body, unit)?, stages,
+                retained_rows: if !active { 0 } else { decode_rows.checked_add(span).context("GLM K6 row span")? },
                 receive_suffix: if ranks == 2 && split { 4usize.checked_mul(slots)
-                    .and_then(|n| n.checked_mul(unit.max(64))).and_then(|n| n.checked_mul(cfg.hidden))
+                    .and_then(|n| n.checked_mul(unit.max(decode_rows))).and_then(|n| n.checked_mul(cfg.hidden))
                     .and_then(|n| n.checked_mul(attention_partial_bytes)).context("GLM K6 receive suffix overflow")? } else { 0 },
                 native: native[rank].clone(), native_scratch: native_scratch[rank], attention_partial_bytes,
                 fp8_head_scratch: if rank == 0 { fp8_head_scratch } else { None },

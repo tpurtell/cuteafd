@@ -69,11 +69,13 @@ fn pro_bucket_reserve_requires_the_measured_topology() {
     ] {
         check(&unmeasured, EXACT, None);
     }
-    for (decode_graphs, decode_rows) in [(false, 64), (true, 65)] {
+    for (decode_graphs, decode_rows) in [(false, 64), (true, 129)] {
         let forced = V4Inputs { decode_graph_buckets: BucketsMode::On, decode_graphs, decode_rows, ..input.clone() };
         let error = prepare(&forced).err().expect("unsupported forced buckets").to_string();
-        assert!(error.contains("requires decode graphs and at most 64"), "{error}");
+        assert!(error.contains("requires decode graphs and at most 128"), "{error}");
     }
+    let wide = V4Inputs { decode_graph_buckets: BucketsMode::On, decode_rows: 128, spark_decode_rows: 128, ..input.clone() };
+    check(&wide, EXACT, None);
 }
 
 #[test]

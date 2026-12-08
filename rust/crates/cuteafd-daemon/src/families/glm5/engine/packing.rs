@@ -156,7 +156,7 @@ fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item =
     let required = names.into_iter().filter(|name| {
         (selected.contains(name)
             || cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, split))
-            && !name.ends_with("_m64") && !name.contains("_decode_") && !name.ends_with("_live")
+            && !name.ends_with("_m64") && !name.ends_with("_m128") && !name.contains("_decode_") && !name.ends_with("_live")
     }).collect::<Vec<_>>();
     let mut inventory = Vec::new();
     for &name in &required {
@@ -197,7 +197,7 @@ fn variant_inventory<'n>(family: &str, names: impl IntoIterator<Item = &'n str>)
     use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family, split_family: None };
     let required = names.into_iter().filter(|name| selected.contains(name)
-        && !name.ends_with("_m64") && !name.contains("_decode_") && !name.ends_with("_live")).collect::<Vec<_>>();
+        && !name.ends_with("_m64") && !name.ends_with("_m128") && !name.contains("_decode_") && !name.ends_with("_live")).collect::<Vec<_>>();
     let mut inventory = Vec::new();
     for &name in &required {
         let suffix = &name[family.len() + 1..];

@@ -128,6 +128,31 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
     }
 }
 
+pub(super) fn resolve_decode_rows(
+    family: &str,
+    engine_args: &mut super::EngineArgs,
+    max_sequences: usize,
+    draft_length: Option<usize>,
+) -> Result<u32> {
+    let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
+        family,
+        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            requested: engine_args.decode_rows.as_option(),
+            concurrency: max_sequences as u64,
+            decode_lanes: 1,
+            rtx_gpus: 1 + usize::from(engine_args.split_device.is_some()),
+            draft_length: if engine_args.draft.is_some() || engine_args.dspark {
+                draft_length.map(|n| n as u32)
+            } else {
+                Some(0)
+            },
+        },
+    )?;
+    engine_args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
+    cuteafd_bench::context::set_resolved("decode-rows", &verify_rows.to_string());
+    Ok(verify_rows)
+}
+
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     args.draft_length.report_inactive(args.engine.dspark || args.engine.draft.is_some());
     let view = args.engine.attention.selected_view.clone().map(Ok)
@@ -143,6 +168,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let max_sequences = crate::shared::memory::budget::serving_concurrency(
         args.max_sequences, &args.engine.native_lib, args.engine.device)?;
     cuteafd_core::concurrency::validate(cfg.family_id(), max_sequences as u64)?;
+    resolve_decode_rows(cfg.family_id(), &mut args.engine, max_sequences, args.draft_length.draft_length)?;
     args.prefix.resolve_entries(max_sequences);
     if cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
         super::check_native_record(args.engine.mla_kv_cache, true)?;
@@ -643,7 +669,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     let mut stalled: Vec<Active<'_>> = Vec::new();
     let mut reserve = Reserve::new(prefix.reserve.config(engine.max_context)?, cache.pool().page_rows());
     let (mut requests, mut generated_total, mut admitted_total) = (0u64, 0u64, 0u64);
-    let mut selector = TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, DECODE_ROWS)?;
+    let mut selector = TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?;
     // Host seconds per step phase since the last completed request: draft
     // (anchor rows + drafter), plan (policy + copy windows), embed (verify
     // rows), verify, select (sampling + streaming), drafter context update;
@@ -783,7 +809,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 reject(&job, format!("prompt of {} tokens is outside 1..{}", tokens.len(), engine.max_context));
                 continue;
             }
-            let lease = match reserve.lease(tokens.len(), job.max_tokens, DECODE_ROWS, Reserve::limit(&cache, &family, engine.max_context)) {
+            let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.verify_rows, Reserve::limit(&cache, &family, engine.max_context)) {
                 Ok(lease) => lease,
                 Err(error) => { reject(&job, format!("{error}")); continue; }
             };
@@ -836,7 +862,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 // Diagnostic tails can be smaller than the pipeline's 512-row minimum.
                 let prefill_rows = engine.prefill_capacity();
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, prefill_rows,
-                    DECODE_ROWS, probe::verify_rows(&job.probe), true, false, &mut state,
+                    engine.verify_rows, probe::verify_rows(&job.probe), true, false, &mut state,
                     |(placement, transport), chunk, rows, position| {
                         offer()?;
                         let experts = transport.as_deref_mut().map(|t| (t, runtime));
@@ -1263,7 +1289,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
     let (phases_before, engine_before) = (*phases, tally.live().then(|| *engine.profile.borrow()));
     // Rows each sequence may add after its next token. Over BMS pages no verify window crosses
     // a page end (RFC #402 C5).
-    let room = DECODE_ROWS.saturating_sub(active.len());
+    let room = engine.verify_rows.saturating_sub(active.len());
     let bms = engine.cfg.kv_cache.is_bms();
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
         room.min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len - 1)
@@ -1276,7 +1302,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
         if drafts { batch -= 1; }
         (a.ticket.id(), if drafts { limit } else { 0 })
     }).collect();
-    let depths = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, DECODE_ROWS));
+    let depths = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, engine.verify_rows));
     let run_draft = depths.iter().any(|&depth| depth > 0);
     let timer = Instant::now();
     let drafted: Vec<Option<crate::shared::speculation::dflash::Draft>> = match drafter {
@@ -1313,7 +1339,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
             id: a.ticket.id(), tokens, head: d.as_ref().map(|d| d.confidence.as_slice()), history: &a.history, greedy: a.job.sampling.is_greedy() }).collect();
         let min_end = active.iter().map(|a| a.placement.len + 1).max().unwrap_or(1);
         let max_end = active.iter().zip(&limits).map(|(a, &room)| a.placement.len + room + 1).max().unwrap_or(min_end);
-        policy.shape_with_padding(&mut shaped, DECODE_ROWS, None, |rows|
+        policy.shape_with_padding(&mut shaped, engine.verify_rows, None, |rows|
             Some(engine.verify_explore_bucket(rows, min_end, max_end)));
     }
     let sequences: Vec<Vec<u32>> = active.iter().zip(&proposals).map(|(a, proposal)| {

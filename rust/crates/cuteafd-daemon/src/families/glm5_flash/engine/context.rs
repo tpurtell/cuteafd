@@ -36,8 +36,8 @@ use crate::shared::memory::Tag;
 use crate::shared::peer_split::context::{commit_blocks, local_pages, page_owner,
     CommitPlane, ContextExchange};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::placement::families::glm5_flash::{context_buffers, context_commit_units, context_workspace,
-    GlmfAttention};
+use cuteafd_loader::placement::families::glm5_flash::{context_buffers_rows, context_commit_units,
+    context_workspace_rows, GlmfAttention};
 
 /// Pool-key page bytes: 64 x 128 E4M3 keys, then 64 FP32 scales.
 pub(super) const POOL_PAGE_BYTES: usize = PAGE_ROWS * 132;
@@ -75,10 +75,23 @@ pub(super) struct GlmfContextSplit<'a> {
     pub exchange: ContextExchange<'a>,
     /// Logical units one staging view holds: the compiled extent's.
     staging_units: usize,
-    /// Per GPU, one immutable startup recipe for heads `[0, H/2)` and `[H/2, H)`.
+    /// Per GPU, one immutable startup recipe for heads `[0, H/2)` and `[H/2, H)` at `m64`,
+    /// plus `m128` when wide decode is enabled (`decode_rows > 64`).
     partial: [[String; 2]; 2],
+    partial_wide: Option<[[String; 2]; 2]>,
     /// `lse_combine2`'s sink operand (never read: GLM Flash has no sink).
     sink: [Dev<'a>; 2],
+}
+
+impl GlmfContextSplit<'_> {
+    fn partial_program(&self, rank: usize, cap: &str, heads_rank: usize) -> Result<&str> {
+        let name = if cap == "m128" {
+            &self.partial_wide.as_ref().context("wide context split partial programs absent")?[rank][heads_rank]
+        } else {
+            &self.partial[rank][heads_rank]
+        };
+        name.strip_prefix("glmf_").context("partial program name")
+    }
 }
 
 /// A view of `bytes` at `offset` inside `dev`.
@@ -94,21 +107,25 @@ impl<'a> GlmfContextSplit<'a> {
     pub fn new(engine: &GlmfEngine<'a>, context: GlmfAttention, extent: usize, manifest: &serde_json::Value,
         abort: Option<[*const u32; 2]>) -> Result<Self> {
         let cfg = &engine.cfg;
-        let (rows, lanes) = (engine.prefill_rows as u64, engine.prefill_waves as u64);
-        let buffers = context_buffers(cfg, extent as u64, rows, lanes, context);
+        let (rows, lanes, decode_rows) = (engine.prefill_rows as u64, engine.prefill_waves as u64, engine.decode_rows as u64);
+        let buffers = context_buffers_rows(cfg, extent as u64, rows, decode_rows, lanes, context);
         let ranks = [RankDevice { device: engine.device, stream: engine.stream_of(0) },
             RankDevice { device: engine.peer()?.device, stream: engine.stream_of(1) }];
         let exchange = ContextExchange::new(engine.library, ranks, &buffers, abort)?;
         ensure!(exchange.heads() == cfg.heads / 2 && exchange.topk() == cfg.index_topk / KPOOL, "context exchange geometry");
         let staging_units = extent.div_ceil(UNIT_ROWS);
-        let list = context_workspace(cfg, extent as u64, rows, lanes, context);
-        let rank = |rank: usize| -> Result<(ContextRank<'a>, Dev<'a>, [String; 2])> {
+        let list = context_workspace_rows(cfg, extent as u64, rows, decode_rows, lanes, context);
+        let rank = |rank: usize| -> Result<(ContextRank<'a>, Dev<'a>, [String; 2], Option<[String; 2]>)> {
             engine.on(rank, || {
                 let sms = engine.library.sm_count()?;
-                let partial = [0, cfg.heads / 2].map(|begin| cuteafd_core::coordinator_programs::attention_partial_program(
-                    manifest, "glmf", "", begin, DECODE_ROWS, sms, &engine.attention_plan));
-                let [a, b] = partial;
-                let partial = [a?, b?];
+                let resolve_pair = |cap_rows: usize| -> Result<[String; 2]> {
+                    let [a, b] = [0, cfg.heads / 2].map(|begin| cuteafd_core::coordinator_programs::attention_partial_program(
+                        manifest, "glmf", "", begin, cap_rows, sms, &engine.attention_plan));
+                    Ok([a?, b?])
+                };
+                let partial = resolve_pair(DECODE_ROWS)?;
+                let partial_wide = (engine.decode_rows > DECODE_ROWS)
+                    .then(|| resolve_pair(WIDE_DECODE_ROWS)).transpose()?;
                 let mut allocations = list.iter()
                     .map(|&(_, bytes)| engine.alloc(bytes as usize, Tag::workspace("glmf/context")))
                     .collect::<Result<Vec<_>>>()?.into_iter();
@@ -132,13 +149,14 @@ impl<'a> GlmfContextSplit<'a> {
                 let sink = engine.alloc(0, Tag::workspace("glmf/context"))?;
                 Ok((ContextRank { candidates, local, own, peer, topk_scratch, partial_scratch, gather, commit, identity,
                     staging },
-                    sink, partial))
+                    sink, partial, partial_wide))
             })
         };
-        let (r0, s0, p0) = rank(0)?;
-        let (r1, s1, p1) = rank(1)?;
+        let (r0, s0, p0, pw0) = rank(0)?;
+        let (r1, s1, p1, pw1) = rank(1)?;
+        let partial_wide = match (pw0, pw1) { (Some(a), Some(b)) => Some([a, b]), _ => None };
         Ok(Self { charged_extent: extent as u64, admitted_pages: cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
-            extent as u64, cfg.index_kpool as u64 * 64).try_into()?, ranks: [r0, r1], exchange, staging_units, partial: [p0, p1], sink: [s0, s1] })
+            extent as u64, cfg.index_kpool as u64 * 64).try_into()?, ranks: [r0, r1], exchange, staging_units, partial: [p0, p1], partial_wide, sink: [s0, s1] })
     }
 
     /// Bytes this split allocated on each GPU beside the exchange (the solver's "context
@@ -261,7 +279,7 @@ impl<'a> GlmfEngine<'a> {
                 let (e, w, rank) = (self.engine, self.w, self.rank);
                 let own = &e.context.as_ref().context("context split")?.ranks[rank];
                 let k = e.cfg.index_topk / KPOOL;
-                let local_lengths = if local_lengths.is_null() { view(&own.local, DECODE_ROWS * k * 4, self.t * 4)?.ptr }
+                let local_lengths = if local_lengths.is_null() { view(&own.local, e.decode_rows * k * 4, self.t * 4)?.ptr }
                     else { local_lengths };
                 e.run_on(rank, false, "index_expand_owned", &[("positions", w.positions.buffer.ptr),
                     ("local_pools", own.local.buffer.ptr), ("local_lengths", local_lengths),
@@ -292,11 +310,11 @@ impl<'a> GlmfEngine<'a> {
                     e.context.as_ref().context("context split")?.charged_extent, e.cfg.index_kpool as u64 * 64), "selector deployment capacity changed after admission");
                 let k = e.cfg.index_topk / KPOOL;
                 let candidates = Candidates { scores: own.candidates.buffer.ptr,
-                    indices: view(&own.candidates, DECODE_ROWS * k * 4, self.t * k * 4)?.ptr };
+                    indices: view(&own.candidates, e.decode_rows * k * 4, self.t * k * 4)?.ptr };
                 let caches = e.caches_of(rank);
                 let pools = &caches.index[self.index].as_ref().context("MLA layer without an index cache")?.pools;
                 let width = Scalar::I32(self.tables.context_stride as i32);
-                e.run_on(rank, false, "scored_index_topk_decode_m64", &[("q", w.q_fp8.buffer.ptr),
+                e.run_on(rank, false, &format!("scored_index_topk_decode_{}", self.cap), &[("q", w.q_fp8.buffer.ptr),
                     ("weights", w.head_weights.buffer.ptr), ("cache", pools.buffer.ptr),
                     ("table", w.pool_table.buffer.ptr), ("lengths", w.cache_lengths.buffer.ptr),
                     ("indices", candidates.indices.cast_mut()), ("scores", candidates.scores.cast_mut()),
@@ -309,10 +327,10 @@ impl<'a> GlmfEngine<'a> {
                 let (e, w, rank) = (self.engine, self.w, self.rank);
                 let own = &e.context.as_ref().context("context split")?.ranks[rank];
                 let k = e.cfg.index_topk / KPOOL;
-                let local_lengths = view(&own.local, DECODE_ROWS * k * 4, self.t * 4)?.ptr;
+                let local_lengths = view(&own.local, e.decode_rows * k * 4, self.t * 4)?.ptr;
                 e.run_on(rank, false, "dsa_candidate_merge", &[("scores", scores), ("indices", indices),
                     ("out_scores", own.candidates.buffer.ptr),
-                    ("out_indices", view(&own.candidates, DECODE_ROWS * k * 4, self.t * k * 4)?.ptr),
+                    ("out_indices", view(&own.candidates, e.decode_rows * k * 4, self.t * k * 4)?.ptr),
                     ("table", w.pool_table.buffer.ptr), ("local_slots", own.local.buffer.ptr),
                     ("local_lengths", local_lengths)],
                     &[self.rows, Scalar::I32(self.tables.context_stride as i32), Scalar::I32(rank as i32)])?;
@@ -324,9 +342,9 @@ impl<'a> GlmfEngine<'a> {
                 let own = &split.ranks[rank];
                 let out = if heads_rank == rank { &own.own } else { &own.peer };
                 let heads = e.cfg.heads / 2;
-                let lse = view(out, DECODE_ROWS * heads * 512 * 2, self.t * heads * 4)?.ptr;
+                let lse = view(out, e.decode_rows * heads * 512 * 2, self.t * heads * 4)?.ptr;
                 let kv = e.caches_of(rank).kv[self.index].as_ref().context("MLA layer without a record pool")?.buffer.ptr;
-                let name = split.partial[rank][heads_rank].strip_prefix("glmf_").context("partial program name")?;
+                let name = split.partial_program(rank, self.cap, heads_rank)?;
                 e.run_on(rank, false, name, &[("q", query), ("cache", kv),
                     ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr),
                     ("extra_cache", kv), ("extra_indices", w.indices.buffer.ptr),
@@ -343,7 +361,7 @@ impl<'a> GlmfEngine<'a> {
             }
         }
         let t = tables.positions.len();
-        ensure!(t <= DECODE_ROWS, "a context decode step of {t} rows (the exchange holds {DECODE_ROWS})");
+        ensure!(t <= self.decode_rows, "a context decode step of {t} rows (the exchange holds {})", self.decode_rows);
         let ordinal = self.caches_of(rank).mla_ordinal[index].context("MLA layer without an ordinal")?;
         let split = self.context.as_ref().context("context split")?;
         context_decode(&split.exchange, rank, ordinal, 0, t,
@@ -358,14 +376,14 @@ impl<'a> GlmfEngine<'a> {
     pub(super) fn context_local_produce_score(&self, rank: usize, w: &Workspace<'_>, index: usize,
         layer: &GlmfLayer<'_>, rows: Scalar, cap: &str, tables: &StepTables) -> Result<()> {
         let t = tables.positions.len();
-        ensure!(t <= DECODE_ROWS, "a context decode step of {t} rows (the exchange holds {DECODE_ROWS})");
+        ensure!(t <= self.decode_rows, "a context decode step of {t} rows (the exchange holds {})", self.decode_rows);
         self.mla_producer(rank, w, index, layer, rows, cap, true)?;
         self.index_producer(rank, w, index, layer, rows, cap, tables)?;
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk / KPOOL;
         if !tables.long {
-            let local_lengths = view(&own.local, DECODE_ROWS * k * 4, t * 4)?.ptr;
+            let local_lengths = view(&own.local, self.decode_rows * k * 4, t * 4)?.ptr;
             return self.run_on(rank, false, "index_expand_owned", &[("positions", w.positions.buffer.ptr),
                 ("local_pools", own.local.buffer.ptr), ("local_lengths", local_lengths),
                 ("units", w.pool_table.buffer.ptr), ("indices", w.indices.buffer.ptr),
@@ -375,10 +393,10 @@ impl<'a> GlmfEngine<'a> {
         let admitted = split.admitted_pages;
         ensure!(admitted as u64 == cuteafd_core::coordinator_programs::scored_decode::admitted_pages(
             split.charged_extent, self.cfg.index_kpool as u64 * 64), "selector deployment capacity changed after admission");
-        let candidates_indices = view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr;
+        let candidates_indices = view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr;
         let pools = &self.caches_of(rank).index[index].as_ref().context("MLA layer without an index cache")?.pools;
         let width = Scalar::I32(tables.context_stride as i32);
-        self.run_on(rank, false, "scored_index_topk_decode_m64", &[("q", w.q_fp8.buffer.ptr),
+        self.run_on(rank, false, &format!("scored_index_topk_decode_{cap}"), &[("q", w.q_fp8.buffer.ptr),
             ("weights", w.head_weights.buffer.ptr), ("cache", pools.buffer.ptr),
             ("table", w.pool_table.buffer.ptr), ("lengths", w.cache_lengths.buffer.ptr),
             ("indices", candidates_indices), ("scores", own.candidates.buffer.ptr),
@@ -389,15 +407,15 @@ impl<'a> GlmfEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_merge_and_partials(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        rows: Scalar, t: usize, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
+        rows: Scalar, cap: &str, t: usize, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
         assembled_query: *mut c_void) -> Result<()> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk / KPOOL;
-        let local_lengths = view(&own.local, DECODE_ROWS * k * 4, t * 4)?.ptr;
+        let local_lengths = view(&own.local, self.decode_rows * k * 4, t * 4)?.ptr;
         self.run_on(rank, false, "dsa_candidate_merge", &[("scores", peer_scores), ("indices", peer_indices),
             ("out_scores", own.candidates.buffer.ptr),
-            ("out_indices", view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr),
+            ("out_indices", view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr),
             ("table", w.pool_table.buffer.ptr), ("local_slots", own.local.buffer.ptr),
             ("local_lengths", local_lengths)],
             &[rows, Scalar::I32(tables.context_stride as i32), Scalar::I32(rank as i32)])?;
@@ -408,19 +426,20 @@ impl<'a> GlmfEngine<'a> {
             &[rows, Scalar::I32(tables.context_stride as i32), Scalar::I32(rank as i32)])?;
         // Both partials read the assembled [rows, H, D] query returned by `wait_query`,
         // matching `shared/peer_split/attention.rs::context_decode` (never half-stride `w.query`).
-        self.context_local_partial(rank, w, index, rows, t, assembled_query, 1 - rank)?;
-        self.context_local_partial(rank, w, index, rows, t, assembled_query, rank)
+        self.context_local_partial(rank, w, index, rows, cap, t, assembled_query, 1 - rank)?;
+        self.context_local_partial(rank, w, index, rows, cap, t, assembled_query, rank)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_partial(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        rows: Scalar, t: usize, query: *mut c_void, heads_rank: usize) -> Result<()> {
+        rows: Scalar, cap: &str, t: usize, query: *mut c_void, heads_rank: usize) -> Result<()> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let out = if heads_rank == rank { &own.own } else { &own.peer };
         let heads = self.cfg.heads / 2;
-        let lse = view(out, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let lse = view(out, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         let kv = self.caches_of(rank).kv[index].as_ref().context("MLA layer without a record pool")?.buffer.ptr;
-        let name = split.partial[rank][heads_rank].strip_prefix("glmf_").context("partial program name")?;
+        let name = split.partial_program(rank, cap, heads_rank)?;
         self.run_on(rank, false, name, &[("q", query), ("cache", kv),
             ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr),
             ("extra_cache", kv), ("extra_indices", w.indices.buffer.ptr),
@@ -433,7 +452,7 @@ impl<'a> GlmfEngine<'a> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let heads = self.cfg.heads / 2;
-        let own_lse = view(&own.own, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let own_lse = view(&own.own, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         let [first, second] = crate::shared::peer_split::context::combine_order(
             rank, (own.own.buffer.ptr, own_lse), received);
         self.run_on(rank, false, "lse_combine2", &[("o0", first.0), ("l0", first.1),
@@ -461,7 +480,7 @@ impl<'a> GlmfEngine<'a> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk / KPOOL;
-        let indices = view(&own.candidates, DECODE_ROWS * k * 4, t * k * 4)?.ptr;
+        let indices = view(&own.candidates, self.decode_rows * k * 4, t * k * 4)?.ptr;
         split.exchange.push_candidates(rank, slot, own.candidates.buffer.ptr, indices, t)
     }
 
@@ -473,7 +492,7 @@ impl<'a> GlmfEngine<'a> {
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let heads = self.cfg.heads / 2;
-        let lse = view(&own.peer, DECODE_ROWS * heads * 512 * 2, t * heads * 4)?.ptr;
+        let lse = view(&own.peer, self.decode_rows * heads * 512 * 2, t * heads * 4)?.ptr;
         split.exchange.push_partial(rank, slot, own.peer.buffer.ptr, lse, t)
     }
 

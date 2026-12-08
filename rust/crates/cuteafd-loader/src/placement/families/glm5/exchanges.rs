@@ -26,6 +26,7 @@ pub struct ExchangeBuffers {
 pub struct ContextOwners {
     pub extent: u64,
     pub prefill: PrefillShape,
+    pub decode_rows: u64,
     pub scratch: GlmContext,
 }
 
@@ -97,6 +98,7 @@ impl ExchangeBuffers {
             if let Some(context) = self.context {
                 let shape = context.prefill;
                 if context.extent == 0
+                    || !(1..=super::WIDE_DECODE_ROWS).contains(&context.decode_rows)
                     || cfg.heads == 0
                     || cfg.heads % 8 != 0
                     || cfg.index_topk == 0
@@ -108,17 +110,18 @@ impl ExchangeBuffers {
                     return Err(Refusal::InvalidFact("GLM context owner geometry".into()));
                 }
                 // Check every product before using the executor's shared geometry helpers.
-                mul(cfg.index_topk as u64, super::DECODE_ROWS * 8)?;
-                mul(cfg.heads as u64 / 2, super::DECODE_ROWS * (512 * 2 + 4))?;
-                mul(cfg.heads as u64 / 2, super::DECODE_ROWS * 576 * 2)?;
+                mul(cfg.index_topk as u64, context.decode_rows * 8)?;
+                mul(cfg.heads as u64 / 2, context.decode_rows * (512 * 2 + 4))?;
+                mul(cfg.heads as u64 / 2, context.decode_rows * 576 * 2)?;
                 let pages = context.extent.div_ceil(PAGE_ROWS);
                 let half = pages.div_ceil(2);
                 mul(half, 8)?;
                 let staging = mul(pages, record_page_bytes(cfg) + INDEX_PAGE_BYTES)?;
-                let workspace = super::context_workspace(
+                let workspace = super::context_workspace_rows(
                     cfg,
                     context.extent,
                     shape.rows,
+                    context.decode_rows,
                     shape.waves,
                     context.scratch,
                 );
@@ -126,10 +129,11 @@ impl ExchangeBuffers {
                     sum.checked_add(bytes.max(FLOOR))
                         .ok_or(Refusal::Overflow("GLM context workspace"))
                 })?;
-                let buffers = super::context_buffers(
+                let buffers = super::context_buffers_rows(
                     cfg,
                     context.extent,
                     shape.rows,
+                    context.decode_rows,
                     shape.waves,
                     context.scratch,
                 );
@@ -286,6 +290,7 @@ mod tests {
                 buffers.context = Some(ContextOwners {
                     extent,
                     prefill,
+                    decode_rows: super::super::DECODE_ROWS,
                     scratch,
                 });
                 let owners = allocations(&cfg, &buffers);
@@ -371,6 +376,7 @@ mod tests {
                 rows: 128,
                 waves: 3,
             },
+            decode_rows: super::super::DECODE_ROWS,
             scratch: GlmContext::default(),
         };
         let mut context_buffers = ExchangeBuffers {

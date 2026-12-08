@@ -155,18 +155,42 @@ impl<'a> Engine<'a> {
     /// Stage transformers and their full shared expert stay on GPU0. Both routed
     /// halves borrow the backbone's serialized scratch, payload and exchange.
     pub(super) fn draft_tp2_experts(&self, layer: usize, rows: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>) -> Result<()> {
+        let tp2 = self.tp2.as_ref().context("dSpark TP2 arena")?;
+        let limit = tp2.ranks[0].borrow().decode_chunk_rows()
+            .min(tp2.ranks[1].borrow().decode_chunk_rows());
+        let mut start = 0;
+        while start < rows {
+            let chunk = (rows - start).min(limit);
+            self.draft_tp2_experts_slice(layer, start, chunk, w, lane)?;
+            start += chunk;
+        }
+        Ok(())
+    }
+
+    fn draft_tp2_experts_slice(&self, layer: usize, start: usize, rows: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>) -> Result<()> {
         use cuteafd_ffi::peer_exchange::PeerPlane;
         let tp2 = self.tp2.as_ref().context("dSpark TP2 arena")?;
         let peer_workspace = self.peer()?.decode_workspace.borrow();
         let peer = peer_workspace.as_ref().context("dSpark peer workspace")?;
-        let inputs = [(&w.wire, &peer.wire, rows * (self.cfg.dim + self.cfg.dim / 32)),
-            (&w.route_ids, &peer.route_ids, rows * self.cfg.n_activated_experts * 4),
-            (&w.route_weights, &peer.route_weights, rows * self.cfg.n_activated_experts * 4)];
-        let planes = inputs.into_iter().map(|(source, destination, bytes)| {
+        let wire_row = self.cfg.dim + self.cfg.dim / 32;
+        let route_row = self.cfg.n_activated_experts * 4;
+        let bf16_row = self.cfg.dim * 2;
+        let (wire_off, route_off, bf16_off) = (start * wire_row, start * route_row, start * bf16_row);
+        ensure!(wire_off % 16 == 0 && route_off % 16 == 0 && bf16_off % 16 == 0,
+            "dSpark TP2 chunk offsets must stay 16-byte aligned");
+        let inputs = [(&w.wire, &peer.wire, wire_off, rows * wire_row),
+            (&w.route_ids, &peer.route_ids, route_off, rows * route_row),
+            (&w.route_weights, &peer.route_weights, route_off, rows * route_row)];
+        let planes = inputs.into_iter().map(|(source, destination, off, bytes)| {
             let bytes = bytes.next_multiple_of(16);
-            ensure!(bytes <= source.buffer.bytes && bytes <= destination.buffer.bytes, "dSpark TP2 input exceeds workspace");
-            Ok(PeerPlane { source: source.buffer.ptr, destination: destination.buffer.ptr,
-                rows: 1, row_bytes: bytes as u64, source_pitch: bytes as u64, destination_pitch: bytes as u64 })
+            ensure!(off + bytes <= source.buffer.bytes && off + bytes <= destination.buffer.bytes,
+                "dSpark TP2 input exceeds workspace");
+            // SAFETY: offsets and lengths are bounds-checked against persistent workspace buffers.
+            Ok(PeerPlane {
+                source: unsafe { source.buffer.ptr.cast::<u8>().add(off) }.cast(),
+                destination: unsafe { destination.buffer.ptr.cast::<u8>().add(off) }.cast(),
+                rows: 1, row_bytes: bytes as u64, source_pitch: bytes as u64, destination_pitch: bytes as u64,
+            })
         }).collect::<Result<Vec<_>>>()?;
         tp2.routes.push_planes(0, 0, &planes)?;
         tp2.routes.wait(1, 0)?;
@@ -175,9 +199,15 @@ impl<'a> Engine<'a> {
                 let mut experts = tp2.ranks[rank].borrow_mut();
                 // SAFETY: published inputs/routes remain live on each rank's
                 // serialized stream through its output publication below.
-                unsafe { experts.enqueue(layer, rows, ExpertInput::Fp8K32(workspace.wire.buffer.ptr),
-                    Routes { ids: workspace.route_ids.buffer.ptr, weights: workspace.route_weights.buffer.ptr },
-                    self.stream_of(rank), &mut || self.abort_tp2_or_terminate())?; }
+                unsafe {
+                    experts.enqueue(layer, rows,
+                        ExpertInput::Fp8K32(workspace.wire.buffer.ptr.cast::<u8>().add(wire_off).cast()),
+                        Routes {
+                            ids: workspace.route_ids.buffer.ptr.cast::<u8>().add(route_off).cast(),
+                            weights: workspace.route_weights.buffer.ptr.cast::<u8>().add(route_off).cast(),
+                        },
+                        self.stream_of(rank), &mut || self.abort_tp2_or_terminate())?;
+                }
                 if rank == 1 {
                     self.exchange()?.push(1, 0, experts.output(), rows * self.cfg.dim * 4)?;
                 }
@@ -187,12 +217,14 @@ impl<'a> Engine<'a> {
         self.exchange()?.wait(0, 0)?;
         self.on(0, || {
             let experts = tp2.ranks[0].borrow();
+            let shared_slice = super::context::view(&lane.shared, bf16_off, rows * bf16_row)?;
+            let delta_slice = super::context::view(&w.delta, bf16_off, rows * bf16_row)?;
             // SAFETY: rank1's FP32 token sums have landed; rank0 sums and
             // shared/output buffers remain live on the owner stream.
             unsafe {
                 tp2.combine[1].sum(experts.output(), self.exchange()?.recv(0, 0)?,
                     w.sum.buffer.ptr.cast(), rows, self.cfg.dim, self.stream)?;
-                tp2.add.launch(w.sum.buffer, lane.shared.buffer, w.delta.buffer, rows * self.cfg.dim, self.stream)?;
+                tp2.add.launch(w.sum.buffer, shared_slice, delta_slice, rows * self.cfg.dim, self.stream)?;
             }
             Ok(())
         })?;
@@ -319,8 +351,10 @@ impl<'a> Engine<'a> {
 
     /// The indivisible sequence enqueue -> partial -> push protects the single
     /// expert output from the next lane. All three use the executor's one stream.
-    pub(super) fn tp2_experts(&self, rank: usize, layer: usize, index: usize, w: &Workspace<'_>, rows: usize)
-        -> Result<()> {
+    /// During decode, backends with a canonical decode cap below `rows` (Native MXFP4
+    /// at `<= 80`) execute in invariant slices before the single peer push.
+    pub(super) fn tp2_experts(&self, rank: usize, layer: usize, index: usize, w: &Workspace<'_>, rows: usize,
+        decode: bool) -> Result<()> {
         let tp2 = self.tp2.as_ref().context("TP2 experts")?;
         let lane = &w.slots[index];
         let payload = lane.payload.as_ref().context("TP2 lane payload")?;
@@ -358,15 +392,43 @@ impl<'a> Engine<'a> {
             let combine = self.combine(rows)?;
             ensure!(combine.payload_bytes(rows, self.cfg.dim) <= payload.buffer.bytes, "TP2 payload exceeds admission");
             let mut experts = tp2.ranks[rank].borrow_mut();
-            // SAFETY: routes and locally quantized wire rows are complete on this rank's stream.
-            unsafe { experts.enqueue(layer, rows, ExpertInput::Fp8K32(w.wire.buffer.ptr), routes, stream,
-                &mut || self.abort_tp2_or_terminate())?; }
-            tp2.output_pending[rank].set(true);
-            // SAFETY: owned FP32 output and shared BF16 rows remain live through this stream-ordered copy.
-            let copied = unsafe { combine.partial(experts.output().cast(), lane.shared.buffer.ptr.cast(),
-                payload.buffer.ptr, rows, self.cfg.dim, stream) };
-            copied?;
-            tp2.output_pending[rank].set(false);
+            let limit = if decode { experts.decode_chunk_rows() } else { usize::MAX };
+            let wire_row = self.cfg.dim + self.cfg.dim / 32;
+            let route_row = self.cfg.n_activated_experts * 4;
+            let shared_row = self.cfg.dim * 2;
+            let mut start = 0;
+            while start < rows {
+                let chunk = (rows - start).min(limit);
+                // SAFETY: sliced routes and locally quantized wire rows are complete on this rank's stream.
+                unsafe {
+                    experts.enqueue(
+                        layer,
+                        chunk,
+                        ExpertInput::Fp8K32(w.wire.buffer.ptr.cast::<u8>().add(start * wire_row).cast()),
+                        Routes {
+                            ids: routes.ids.cast::<u8>().add(start * route_row).cast(),
+                            weights: routes.weights.cast::<u8>().add(start * route_row).cast(),
+                        },
+                        stream,
+                        &mut || self.abort_tp2_or_terminate(),
+                    )?;
+                }
+                tp2.output_pending[rank].set(true);
+                // SAFETY: owned FP32 output and sliced shared/payload views remain live through this stream-ordered copy.
+                let copied = unsafe {
+                    combine.partial(
+                        experts.output().cast(),
+                        lane.shared.buffer.ptr.cast::<u8>().add(start * shared_row).cast(),
+                        payload.buffer.ptr.cast::<u8>().add(combine.payload_bytes(start, self.cfg.dim)).cast(),
+                        chunk,
+                        self.cfg.dim,
+                        stream,
+                    )
+                };
+                copied?;
+                tp2.output_pending[rank].set(false);
+                start += chunk;
+            }
             // Publish before either stream queues its matching wait; no wait in the local expert path.
             if rank == 1 || layer + 1 < self.cfg.n_layers {
                 self.record_peer(rank, "ffn", slot(layer, true, index), true, layer, index);
@@ -564,6 +626,11 @@ impl<'a> Engine<'a> {
                     self.run_on(rank, false, "router_scores", &[
                         ("x", w.y.buffer.ptr), ("w", weights.ptr("gate")?), ("logits", w.logits.buffer.ptr),
                     ], &[Scalar::I32(1)])?;
+                    if self.decode_rows > 64 {
+                        self.run_on(rank, false, &format!("router_scores_m{}", self.decode_rows), &[
+                            ("x", w.y.buffer.ptr), ("w", weights.ptr("gate")?), ("logits", w.logits.buffer.ptr),
+                        ], &[Scalar::I32(1)])?;
+                    }
                     let (bias, table) = if hash { (std::ptr::null_mut(), weights.ptr("gate.tid2eid")?) }
                         else { (weights.ptr("gate.bias")?, std::ptr::null_mut()) };
                     // SAFETY: initialized persistent rows and rank-local route buffers, no peer work queued.

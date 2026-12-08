@@ -33,6 +33,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     input: &crate::plan::PlanInput, options: &mut LayoutOptions) -> MemoryLayout {
     report.tp2_dflash = Some(options.tp2_dflash);
     let checkpoint = input.checkpoint();
+    let decode_rows = crate::placement::families::glm5::decode_program_rows(u64::from(options.decode_rows));
     let mut fallback_note = None;
     let mut context_programs = None;
     if let Ok(cfg) = GlmDsaConfig::from_hf(&checkpoint.config).map(|cfg| cfg.with_kv_cache(options.mla_kv)) {
@@ -52,7 +53,8 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
                 manifest.as_ref().map(|manifest| {
                     validate_unique_program_names(manifest)?;
                     let launch = select_launch(manifest.clone(), &cfg, report)?;
-                    crate::placement::families::glm5::manifest_context_for_cards(&cfg, launch.manifest(), &[sms], plan)
+                    crate::placement::families::glm5::manifest_context_for_cards_rows(
+                        &cfg, launch.manifest(), &[sms], plan, decode_rows)
                 }).transpose().map(Option::flatten)
             })();
             match selected {
@@ -65,7 +67,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             .expect("standard GLM supports whole-layer attention");
         if report.requested_attention.is_none() && resolved == Some(crate::placement::AttentionPlacement::Layers) {
             fallback_note = Some(format!("auto attention fallback: layers; missing context programs: {}",
-                crate::placement::families::glm5::context_program_list(&cfg)));
+                crate::placement::families::glm5::context_program_list_rows(&cfg, decode_rows)));
         }
         if resolved != report.requested_attention {
             report.requested_attention = resolved;
@@ -123,8 +125,8 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
         let owners = layers.then(|| crate::placement::families::glm5::attention_owners(&cfg, cfg.layers)).transpose()?;
         let (_, draft_rows) = drafter_admission(options, checkpoint)?;
-        Ok(Some(crate::families::glm5::core::CoreCharges::from_package(&cfg, &core, cfg.layers,
-            ranks, owners.as_deref(), shape.prefill_rows as usize, prefill.waves as usize, draft_rows,
+        Ok(Some(crate::families::glm5::core::CoreCharges::from_package_rows(&cfg, &core, cfg.layers,
+            ranks, owners.as_deref(), decode_rows as usize, shape.prefill_rows as usize, prefill.waves as usize, draft_rows,
             shape.manifest.as_deref().context("GLM K6 requires PROGRAMS.json with native exports")?)?))
     });
     let lanes = prefill.waves;
@@ -472,7 +474,8 @@ fn figure_recommendation(admitted: &crate::placement::families::glm5::admission:
 }
 
 fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &GlmDsaConfig,
-    context: u64, attention: crate::placement::AttentionPlacement, gpus: usize, maximum_pages: u64)
+    context: u64, attention: crate::placement::AttentionPlacement, gpus: usize, maximum_pages: u64,
+    decode_rows: u64)
     -> anyhow::Result<(crate::placement::families::glm5::admission::DraftFacts,
         Vec<crate::placement::planner::Component>, u64)> {
     use crate::placement::{families::glm5::{self as glm, admission::DraftFacts}, planner::*};
@@ -535,7 +538,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         else { geometry.resolve(options.host_cache_bytes, context, concurrency as u64, host.0, geometry.chunk_bytes())
             .context("invalid GLM host prefix geometry or quota")? };
     let serving = ServingOwners { selector: SelectorOwners { location: Location::coordinator(0),
-        capacity: 64, vocab: cfg.vocab_size, device_sampling: true },
+        capacity: decode_rows as usize, vocab: cfg.vocab_size, device_sampling: true },
         prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota) } };
     let owners = serving.components(maximum_pages)?;
     // Window marks snapshot the drafter's rings and live beside them.
@@ -551,6 +554,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     use crate::placement::{families::glm5 as glm, planner::*};
     use glm::{admission::*, local_physical::*};
     let checkpoint = input.checkpoint();
+    let decode_rows = glm::decode_program_rows(u64::from(options.decode_rows));
     // The launch's latent records (`MLA_KV_CACHE`) size the pool; the checkpoint config reads FP8.
     let cfg = crate::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv);
     let spark_ranks = match report.placement { ExpertPlacement::Sparks { ranks } => ranks, ExpertPlacement::Local => 0 };
@@ -570,9 +574,9 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
         Ok(selected)
     }).transpose()?;
     let scratch = selected_manifest.as_ref().map(|m| -> anyhow::Result<_> {
-        let mut scratch = glm::manifest_scratch(&cfg, devices.len() == 2, m)?;
+        let mut scratch = glm::manifest_scratch_rows(&cfg, devices.len() == 2, decode_rows, m)?;
         if report.requested_attention == Some(crate::placement::AttentionPlacement::Layers) {
-            let whole = glm::manifest_scratch(&cfg, false, m)?;
+            let whole = glm::manifest_scratch_rows(&cfg, false, decode_rows, m)?;
             for i in 0..2 { scratch[i].programs = scratch[i].programs.max(whole[i].programs); }
         }
         Ok(scratch)
@@ -584,7 +588,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
         } else { crate::placement::AttentionPlacement::Heads });
     if attention == crate::placement::AttentionPlacement::Context && context_programs.is_none() {
         return Err(crate::placement::PlacementError::MissingContextPrograms {
-            family: cfg.family_id(), programs: glm::context_program_list(&cfg),
+            family: cfg.family_id(), programs: glm::context_program_list_rows(&cfg, decode_rows),
         }.into());
     }
     let page_tokens = if attention == crate::placement::AttentionPlacement::Context { 128 } else { 64 };
@@ -627,12 +631,12 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     };
     let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core)?;
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
-        max_rows: rows.max(glm::DECODE_ROWS) as usize, lanes: lanes as usize,
+        max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize,
         storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical, None)).transpose()?;
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpus, maximum_pages)?;
+        context, attention, gpus, maximum_pages, decode_rows)?;
     use crate::plan::encoder::{EncoderRequest, EncoderHardware, EncoderGpuBudget, EncoderSparkBudget, EncoderKind};
     let towers = towers(report, checkpoint);
     let (weights, encoder_scratch) = match towers.vision {
@@ -662,7 +666,9 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
         encoders.push(crate::plan::encoder::encoder_placement(crate::plan::MediaMode::Off, &hardware, 0, 0, 1));
     }
     anyhow::ensure!(!encoders.is_empty(), "requested bundled encoder has no executable device");
-    let (decode_link, prefill_link) = production_links(&cfg, spark_ranks, prefill,
+    let spark_decode_rows = crate::plan::spark_executions::SparkBackend::for_catalog(&catalog)
+        .map_or(decode_rows, |backend| u64::from(backend.decode_handoff_rows(decode_rows as u32)));
+    let (decode_link, prefill_link) = production_links_rows(&cfg, spark_ranks, prefill, spark_decode_rows,
         if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
         cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
         options.spark_reply_formats)?;
@@ -674,7 +680,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
         decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
-        attention, gpus, prefill,
+        attention, gpus, decode_rows, prefill,
         blas_head: if core.is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some()) { serving::BlasHead::Native }
             else { options.bf16_target_head }, blas: vec![], target, draft, scratch: scratch.unwrap_or_default(), context_scratch: context_programs,
         exchange_element_bytes: if exchange_f32 { 4 } else { 2 }, peer_diagnostics: false,
@@ -727,6 +733,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     anyhow::ensure!(options.mla_kv == cuteafd_core::MlaKvLayout::Fp8,
         "EXLR8 GLM 5.3 stores fp8 latent records, not {}", options.mla_kv);
     let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?;
+    let decode_rows = glm::decode_program_rows(u64::from(options.decode_rows));
     let rows = if options.prefill_rows == 0 { 4096 } else { options.prefill_rows };
     let context = if options.context_tokens == 0 { 1 << 20 } else { options.context_tokens };
     let (active_drafts, _) = drafter_admission(options, checkpoint)?;
@@ -747,18 +754,18 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
         .then(|| glm::attention_owners(&cfg, cfg.layers)).transpose()?;
     let whole_mla = owners.as_ref().map(|owners| owners.iter().enumerate()
         .map(|(layer, &rank)| (layer, usize::from(rank))).collect()).unwrap_or_default();
-    let mut scratch = glm::manifest_scratch(&cfg, split, &manifest)?;
+    let mut scratch = glm::manifest_scratch_rows(&cfg, split, decode_rows, &manifest)?;
     if owners.is_some() {
-        for (split, whole) in scratch.iter_mut().zip(glm::manifest_scratch(&cfg, false, &manifest)?) {
+        for (split, whole) in scratch.iter_mut().zip(glm::manifest_scratch_rows(&cfg, false, decode_rows, &manifest)?) {
             split.programs = split.programs.max(whole.programs);
         }
     }
     let context_programs = if attention == crate::placement::AttentionPlacement::Context {
         let sms = options.physical_sms.unwrap_or_else(|| crate::placement::ArchContext::for_device(
             "sm_120", options.rtx_bytes[0]).sms) as usize;
-        Some(glm::manifest_context_for_cards(&cfg, &manifest, &[sms], plan)?
+        Some(glm::manifest_context_for_cards_rows(&cfg, &manifest, &[sms], plan, decode_rows)?
             .ok_or_else(|| crate::placement::PlacementError::MissingContextPrograms { family: cfg.family_id(),
-                programs: glm::context_program_list(&cfg) })?)
+                programs: glm::context_program_list_rows(&cfg, decode_rows) })?)
     } else { None };
     let records = DenseRecord::inventory(&checkpoint.snapshot)?;
     let selection = DenseSelection::from_hf(&checkpoint.config)?;
@@ -792,7 +799,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
                 gpu_count, rows, lanes, glm::local_exchange_f32()?, options.exlr8_prefill_activations, metadata, &manifest)?)
         };
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
-        max_rows: rows.max(glm::DECODE_ROWS) as usize, lanes: lanes as usize, storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
+        max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize, storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
     let source = local.as_ref().map(|local| {
         let catalog = crate::read_expert_catalog(&checkpoint.snapshot)?;
@@ -819,15 +826,18 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     let pool = crate::placement::prepare_pool(pool_facts)?;
     let maximum_pages = pool.maximum_tokens().div_ceil(page_tokens);
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpu_count, maximum_pages)?;
+        context, attention, gpu_count, maximum_pages, decode_rows)?;
     additional.extend(retained_expert_metadata(&checkpoint.snapshot, &cfg, cfg.layers, gpu_count, metadata, maximum_pages)?);
     let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
         topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
         activation: cuteafd_core::ExpertActivation::SiluUnclamped };
     let rings = cuteafd_core::SparkRings { max_frame_bytes: geometry.native_frame_budget(
-        u32::try_from(rows.max(glm::DECODE_ROWS))?).context("EXLR8 native frame geometry")?,
+        u32::try_from(rows.max(decode_rows))?).context("EXLR8 native frame geometry")?,
         depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
-    let (decode_link, prefill_link) = production_links(&cfg, spark_ranks, prefill,
+    let spark_decode_rows = u64::from(
+        crate::plan::spark_executions::SparkBackend::Exlr8.decode_handoff_rows(decode_rows as u32),
+    );
+    let (decode_link, prefill_link) = production_links_rows(&cfg, spark_ranks, prefill, spark_decode_rows,
         cuteafd_core::SparkIngress::Fp8K32, rings, options.spark_reply_formats)?;
     let host = super::recipe_host_memory(options)?;
     let budgets = production_budgets(&options.rtx_bytes.iter().map(|&n| (n, n)).collect::<Vec<_>>(),
@@ -838,7 +848,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
         decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
-        attention, gpus: gpu_count, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
+        attention, gpus: gpu_count, decode_rows, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
         exchange_element_bytes: if glm::local_exchange_f32()? { 4 } else { 2 }, peer_diagnostics: false,
         prefix_host: crate::families::glm5::host_prefix_enabled(gpu_count, attention,
             options.host_cache_bytes != Some(0), options.mimo_prefix_entries),
@@ -1362,7 +1372,7 @@ mod tests {
         let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
         off.host_memory = Some(crate::plan::testing::SimulatedHost::raptor().host_ram);
         let mark_owner = |options: &LayoutOptions, attention, gpus| {
-            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768).unwrap();
+            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768, 64).unwrap();
             draft.owners().iter().filter(|owner| owner.id == "glm.draft.window_marks")
                 .map(|owner| owner.bytes).sum::<u64>()
         };
@@ -1696,9 +1706,8 @@ mod tests {
                 assert!(r_refused.hints.iter().any(|h| h.what.contains("requires DECODE_GRAPHS=on")),
                     "{label}: {:?}", r_refused.hints);
 
-                // Caller `options.decode_rows` must not diverge offline planning from the fixed-64
-                // GLM engine (`glm::DECODE_ROWS`): `decode_rows = 128` is rejected up front by
-                // `PlanInput::plan` (while direct `ProductionInput` callers always derive `DECODE_ROWS`).
+                // Valid `options.decode_rows` up to `WIDE_DECODE_ROWS` (128) keep the admitted
+                // bucketed reserves, while `decode_rows = 256` is rejected up front by `PlanInput::plan`.
                 if label.starts_with("glm53") {
                     for mode in [BucketsMode::Auto, BucketsMode::On] {
                         let custom_rows = LayoutOptions {
@@ -1742,7 +1751,7 @@ mod tests {
                     workspace_manifest: Some(manifest_path.clone()),
                     decode_graphs: true,
                     decode_graph_buckets: BucketsMode::Auto,
-                    decode_rows: 128,
+                    decode_rows: 256,
                     ..Default::default()
                 };
                 assert!(input.plan(&PlanOptions {
@@ -1751,7 +1760,7 @@ mod tests {
                     vision: crate::plan::MediaMode::Off,
                     layout: Some(wide),
                     ..Default::default()
-                }).is_err(), "{label}: decode_rows=128 must be rejected up front");
+                }).is_err(), "{label}: decode_rows=256 must be rejected up front");
 
                 if gpus == 2 {
                     let r_layers_auto = run(BucketsMode::Auto, true, AttentionPlacement::Layers);
@@ -1784,7 +1793,7 @@ mod tests {
             }
             let mut opts_on = native_fixture_options(2);
             opts_on.decode_graph_buckets = BucketsMode::On;
-            opts_on.decode_rows = 128;
+            opts_on.decode_rows = 64;
             let err = native_layout_with_metadata(&exlr8_ckpt, &opts_on, 4, &exlr8_manifest,
                 "k4", Some(&exlr8_meta), Some(AttentionPlacement::Context), None).unwrap_err();
             assert!(format!("{err:#}").contains("EXLR8 native"), "{err:#}");

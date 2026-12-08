@@ -4688,12 +4688,30 @@ fn glm5_flash_layout_charges_the_wide_decode_rows() {
     }
     let state = |report| item(report, "state").unwrap().1;
     assert_eq!(state(&broad) - state(&narrow), 9_453_568 + 768);
-    // A build without the wide programs cannot run 128 rows; a head split is refused at boot naming glmf2_*_m128.
+    // A build without the wide programs cannot run 128 rows; a 2-GPU build without `glmf2_*_m128`
+    // is refused naming the missing head-split exports, while a manifest with `glmf2_*_m128` succeeds.
     let missing = plan(dir.path(), &options(128, &narrow_path, 1)).unwrap();
     assert!(!missing.placement_supported && refused(&missing, wide_build));
     assert!(!refused(&plan(dir.path(), &options(64, &narrow_path, 1)).unwrap(), wide_build));
-    let split = plan(dir.path(), &options(128, &wide_path, 2)).unwrap_err().to_string();
-    assert!(split.contains("glmf2_*_m128"), "{split}");
+    let split_missing = plan(dir.path(), &options(128, &wide_path, 2)).unwrap();
+    assert!(!split_missing.placement_supported && refused(&split_missing, "glmf2_*_m128"));
+    let split_wide = [
+        ("glmf2_mhc_post_pre_m64", 409_600u64), ("glmf2_kda_m64", 10_526_720), ("glmf2_kda_w8_m64", 10_526_720),
+        ("glmf2_mla_producer_m64", 2_359_296), ("glmf2_o_m64", 2_097_152), ("glmf2_sparse_mla_decode_m64", 8_404_992),
+        ("glmf2_ffn_i1024_m64", 786_432), ("glmf2_ffn_i6144_m64", 4_718_592),
+        ("glmf2_mhc_post_pre_m4096", 26_214_400), ("glmf2_kda_m4096", 782_236_672), ("glmf2_kda_w8_m4096", 782_236_672),
+        ("glmf2_kda_w8_expanded_m4096", 782_236_672),
+        ("glmf2_mla_producer_m4096", 168_296_448), ("glmf2_o_m4096", 203_423_744), ("glmf2_sparse_mla_prefill_m4096", 1_048_576),
+        ("glmf2_ffn_i1024_m4096", 67_633_152), ("glmf2_ffn_i6144_m4096", 353_894_400),
+        ("glmf2_mhc_post_pre_m128", 819_200), ("glmf2_kda_m128", 21_053_440), ("glmf2_kda_w8_m128", 21_053_440),
+        ("glmf2_mla_producer_m128", 4_718_592), ("glmf2_o_m128", 4_194_304), ("glmf2_sparse_mla_decode_m128", 16_809_984),
+        ("glmf2_ffn_i1024_m128", 1_572_864), ("glmf2_ffn_i6144_m128", 9_437_184),
+    ];
+    let (split_wide_path, _) = write("split-wide.json", &[base.clone(), wide.to_vec(), split_wide.to_vec()].concat());
+    let split_ok = plan(dir.path(), &options(128, &split_wide_path, 2)).unwrap();
+    assert!(split_ok.placement_supported && !refused(&split_ok, wide_build) && !refused(&split_ok, one_gpu),
+        "supported={} hints={:?} notes={:?}", split_ok.placement_supported, split_ok.hints,
+        split_ok.memory_layout.as_ref().map(|m| &m.notes));
     assert!(!refused(&plan(dir.path(), &options(64, &wide_path, 2)).unwrap(), one_gpu));
     // Shared replay records at either row count: the state sheds the KDA layer's records of those rows
     // (18,907,136 B at 128), which the 782,236,672-byte prefill scratch holds without growing.

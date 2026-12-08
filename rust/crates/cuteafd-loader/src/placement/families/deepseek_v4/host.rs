@@ -265,8 +265,9 @@ pub fn links(inputs: &V4Inputs) -> Result<Vec<crate::placement::PreparedSparkLin
                 ring_depth: None, partial_reply_bytes: None }, rings: RINGS },
             waves as usize, prefill, true, SparkIntakeCandidates::Probed, reply, Lifetime::TARGET)
     };
-    Ok(vec![endpoint("v4.decode", inputs.decode_rows, 1, false, cuteafd_core::SparkReplyFormat::Bf16)?,
-        endpoint("v4.prefill", inputs.prefill_rows.max(inputs.decode_rows), inputs.prefill_waves, true,
+    let decode_handoff = inputs.spark_decode_rows;
+    Ok(vec![endpoint("v4.decode", decode_handoff, 1, false, cuteafd_core::SparkReplyFormat::Bf16)?,
+        endpoint("v4.prefill", inputs.prefill_rows.max(decode_handoff), inputs.prefill_waves, true,
             inputs.spark_reply_format)?])
 }
 

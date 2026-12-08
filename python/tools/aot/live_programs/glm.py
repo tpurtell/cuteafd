@@ -297,6 +297,220 @@ def glm_context_split_live_programs(
     return out + mla_kv_live_variants(partials, kv_caches, rope=True)
 
 
+def glm_wide_live_decode_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_m128_live`` GLM 5.3 decode/verify programs preserving m64 routes (#436)."""
+    _require_glm_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    if r != _shared.WIDE_DECODE_ROWS:
+        raise ValueError(f"GLM wide live decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import glm_attention as attn
+    from b12x.integration.cuteafd import glm_ffn as ffn
+    from b12x.integration.cuteafd import glm_indexer as idx
+    from b12x.integration.cuteafd import glm_sparse_mla as mla
+
+    index_pages = -(-int(max_context) // int(page_rows))
+    out = [
+        (f"router_scores_m{r}_live", "router_scores",
+         {"max_rows": r, "skinny_max_rows": r, "live_rows": True},
+         lambda: _shared.compile_router_scores_m128(g, name="glm_router_scores", live_rows=True)),
+        (f"producer_m{r}_live", "producer",
+         {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r, "live_rows": True},
+         lambda: _shared.compile_glm_w8_m128("producer", g, live_rows=True)),
+        (f"index_producer_m{r}_live", "index_producer",
+         {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r, "live_rows": True},
+         lambda: _shared.compile_glm_w8_m128("index_producer", g, live_rows=True)),
+        (f"o_m{r}_live", "o",
+         {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r, "live_rows": True},
+         lambda: _shared.compile_glm_w8_m128("o", g, live_rows=True)),
+    ]
+    for inter in (g.moe_inter, g.dense_inter):
+        out.append((
+            f"ffn_i{inter}_m{r}_live",
+            "ffn",
+            {"max_rows": r, "inter": inter, "fp8_only": "decode", "decode_gemv_rows": r, "live_rows": True},
+            lambda i=inter: _shared.compile_glm_ffn_w8_m128(g, inter=i, live_rows=True),
+        ))
+    out += [
+        (f"producer_bf16_m{r}_live", "producer", {"max_rows": r, "weights": "bf16", "live_rows": True},
+         lambda: attn.compile_glm_producer_aot(g, max_rows=r, live_rows=True)),
+        (f"index_producer_bf16_m{r}_live", "index_producer", {"max_rows": r, "weights": "bf16", "live_rows": True},
+         lambda: attn.compile_glm_index_producer_aot(g, max_rows=r, live_rows=True)),
+        (f"o_bf16_m{r}_live", "o", {"max_rows": r, "weights": "bf16", "live_rows": True},
+         lambda: attn.compile_glm_o_aot(g, max_rows=r, live_rows=True)),
+    ]
+    for inter in dict.fromkeys((g.moe_inter, g.dense_inter)):
+        out.append((
+            f"ffn_i{inter}_bf16_m{r}_live",
+            "ffn",
+            {"max_rows": r, "inter": inter, "weights": "bf16", "live_rows": True},
+            lambda i=inter: ffn.compile_glm_ffn_aot(g, inter=i, max_rows=r, live_rows=True),
+        ))
+    out += [
+        (f"index_topk_decode_m{r}_live", "index_topk",
+         {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
+         lambda: idx.compile_glm_index_topk_aot(g, max_rows=r, max_pages=index_pages, mode="decode", live_rows=True)),
+        (f"sparse_mla_decode_m{r}_live", "sparse_mla",
+         {"route": "decode", "max_rows": r, "plan_capacity_rows": 64, "live_rows": True},
+         lambda sm_count=None: mla.compile_glm_sparse_mla_aot(
+             g, route="decode", max_rows=r, plan_capacity_rows=64, sm_count=sm_count, live_rows=True)),
+        (f"sparse_mla_decode_m{r}_bf16_live", "sparse_mla",
+         {"route": "decode", "max_rows": r, "plan_capacity_rows": 64,
+          "attention_precision": "bf16", "live_rows": True},
+         lambda sm_count=None: mla.compile_glm_sparse_mla_aot(
+             g, route="decode", max_rows=r, plan_capacity_rows=64,
+             sm_count=sm_count, precision="bf16", live_rows=True)),
+    ]
+    kv_base = []
+    for stem, op, params, _ in out:
+        if op == "producer":
+            if params.get("fp8_only") == "decode":
+                kv_base.append((stem, op, params, partial(_shared.compile_glm_w8_m128, "producer", g, live_rows=True)))
+            else:
+                kv_base.append((stem, op, params, partial(attn.compile_glm_producer_aot, g, max_rows=r, live_rows=True)))
+        elif op == "sparse_mla" and "attention_precision" not in params:
+            kv_base.append((stem, op, params, partial(
+                mla.compile_glm_sparse_mla_aot, g, route="decode", max_rows=r, plan_capacity_rows=64, live_rows=True)))
+    return out + mla_kv_live_variants(kv_base, kv_caches, rope=True)
+
+
+def glm_head_split_wide_live_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_m128_live`` TP2 head-split GLM 5.3 decode programs (``glm2_*_m128_live``)."""
+    keep = (
+        "producer_m",
+        "producer_bf16_m",
+        "producer_kv",
+        "producer_bf16_kv",
+        "o_m",
+        "o_bf16_m",
+        "ffn_i",
+        "sparse_mla_",
+    )
+    return [
+        item for item in glm_wide_live_decode_programs(
+            g, decode_rows, wide_rows, max_context, kv_caches, page_rows=page_rows
+        )
+        if item[0].startswith(keep)
+    ]
+
+
+def glm_stage_wide_live_programs(g, decode_rows: int, wide_rows: int, kv_caches=("fp8",)):
+    """Zero-waste ``*_m128_live`` decode attention stage programs (``glm[2]_stage_*_m128_live``)."""
+    _require_glm_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd.glm_attention import compile_glm_attention_stage_aot
+
+    out = []
+    for stage in ("rank_pack", "query_rope", "index_post", "absorb", "values"):
+        modes = (None, "decode") if stage in ("absorb", "values") else (None,)
+        for weights in modes:
+            params = dict(stage=stage, max_rows=r, fp8_only=weights, live_rows=True)
+            suffix = "_bf16" if weights is None and stage in ("absorb", "values") else ""
+            out.append((
+                f"{stage}{suffix}_m{r}_live",
+                "attention_stage",
+                params,
+                partial(compile_glm_attention_stage_aot, g, **params),
+            ))
+    if g.heads == 32:
+        for stage in ("query_rope", "absorb"):
+            modes = ("decode", None) if stage == "absorb" else (None,)
+            for weights in modes:
+                params = dict(stage=stage, max_rows=r, query_row=2 * g.heads * g.latent_dim, live_rows=True)
+                if stage == "absorb":
+                    params["fp8_only"] = weights
+                suffix = "_bf16" if stage == "absorb" and weights is None else ""
+                out.append((
+                    f"{stage}{suffix}_context_m{r}_live",
+                    "attention_stage",
+                    params,
+                    partial(compile_glm_attention_stage_aot, g, **params),
+                ))
+    rank_packs = [item for item in out if item[2].get("stage") == "rank_pack"]
+    return out + mla_kv_live_variants(rank_packs, kv_caches, rope=True)
+
+
+def glm_context_split_wide_live_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_m128_live`` context-split GLM 5.3 decode programs preserving m64 split plans."""
+    _require_glm_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import context_split as split
+
+    pages = -(-int(max_context) // int(page_rows))
+    half = g.heads // 2
+    out = [
+        (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
+         {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
+         lambda: split.compile_scored_index_topk_aot(g, max_rows=r, max_pages=pages, mode="decode", live_rows=True)),
+    ]
+    plans = _shared.context_split_partial_plans(g, r, half)
+    partials = []
+    for begin in (0, half):
+        for splits in sorted(set(plans.values())):
+            served = sorted(key for key, s in plans.items() if s == splits)
+            sms_served = sorted({sm for sm, _ in served})
+            params = {
+                "max_rows": r,
+                "head_begin": begin,
+                "head_count": half,
+                "num_splits": splits,
+                "device_sm_counts": sms_served,
+                "row_caps": {str(sm): [cap for s2, cap in served if s2 == sm] for sm in sms_served},
+                "live_rows": True,
+            }
+            base_compile = partial(
+                split.compile_sparse_mla_partial_aot,
+                g,
+                max_rows=r,
+                head_begin=begin,
+                head_count=half,
+                num_splits=splits,
+                live_rows=True,
+            )
+            entry = (f"sparse_mla_partial_h{begin}_s{splits}_m{r}_live", "sparse_mla_partial", params, base_compile)
+            out.append(entry)
+            partials.append(entry)
+            out.append((
+                f"sparse_mla_partial_h{begin}_s{splits}_m{r}_bf16_live",
+                "sparse_mla_partial",
+                {**params, "attention_precision": "bf16"},
+                partial(base_compile, precision="bf16"),
+            ))
+    return out + mla_kv_live_variants(partials, kv_caches, rope=True)
+
+
 def glm_fused_k8_live_programs(*, families=("glm",), max_rows=4096):
     """Zero-waste ``*_live`` fused K8 decode programs for GLM 5.3 ``k8-compact`` cores.
 
@@ -371,7 +585,7 @@ def glm_shared_live_selector(*, wants_dense: bool):
             match = _shared.NATIVE_FP8_SUFFIX.fullmatch(suffix)
             return (
                 match is not None
-                and int(match.group(3)) == 64
+                and int(match.group(3)) in (64, _shared.WIDE_DECODE_ROWS)
                 and (int(match.group(1)), int(match.group(2))) in fp8_shapes
             )
         if family == "draft_bf16" and op == "bf16_projection":
@@ -460,6 +674,51 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 for item in glm_context_split_live_programs(
                     GLM53,
                     decode_rows,
+                    ctx.geometry_context("glm", ctx.max_context),
+                    ctx.kv_caches.get("glm", ("fp8",)),
+                    page_rows=ctx.page_rows,
+                )
+            ]
+        wide_rows = _shared.WIDE_DECODE_ROWS
+        if "glm" in geometries:
+            work += [
+                ("glm", *item)
+                for item in glm_wide_live_decode_programs(
+                    GLM53, decode_rows, wide_rows,
+                    ctx.geometry_context("glm", ctx.max_context),
+                    ctx.kv_caches.get("glm", ("fp8",)),
+                    page_rows=ctx.page_rows,
+                )
+            ]
+        if "glm2" in geometries:
+            work += [
+                ("glm2", *item)
+                for item in glm_head_split_wide_live_programs(
+                    glm2, decode_rows, wide_rows,
+                    ctx.geometry_context("glm2", ctx.max_context),
+                    ctx.kv_caches.get("glm2", ("fp8",)),
+                    page_rows=ctx.page_rows,
+                )
+            ]
+        if "glm_stage" in geometries:
+            work += [
+                ("glm_stage", *item)
+                for item in glm_stage_wide_live_programs(
+                    GLM53, decode_rows, wide_rows, ctx.kv_caches.get("glm_stage", ("fp8",)),
+                )
+            ]
+        if "glm2_stage" in geometries:
+            work += [
+                ("glm2_stage", *item)
+                for item in glm_stage_wide_live_programs(
+                    glm2, decode_rows, wide_rows, ctx.kv_caches.get("glm2_stage", ("fp8",)),
+                )
+            ]
+        if ctx.context_split == "on" and "glm" in geometries:
+            work += [
+                ("glm", *item)
+                for item in glm_context_split_wide_live_programs(
+                    GLM53, decode_rows, wide_rows,
                     ctx.geometry_context("glm", ctx.max_context),
                     ctx.kv_caches.get("glm", ("fp8",)),
                     page_rows=ctx.page_rows,

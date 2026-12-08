@@ -118,3 +118,55 @@ def test_exports_are_unchanged_without_the_namespace_and_default_on(dsv4):
         live.family_geometries = live_family_geometries
     assert work[:len(before)] == before, "twins append after every exact program"
     assert len(work) > len(before) and all(suffix.endswith("_live") for _, suffix, *_ in work[len(before):])
+
+
+def test_dsv4_wide_decode_m128_exact_and_live_twins(dsv4):
+    """#436 Track A: DeepSeek V4 exports complete m128 exact programs and *_m128_live twins
+    for whole, head-split (dsv4f2), context-split, router_scores, and compressors."""
+    exporter, live = dsv4
+    v4_ctx = types.SimpleNamespace(**{**vars(V4), "record_bytes": 584, "page_rows": 64, "kv_page_bytes": 584 * 64})
+    work = _worklist(exporter)
+    work += [("dsv4f", *item) for item in exporter.dsv4_wide_decode_programs(v4_ctx, 64, 128, 1 << 20)]
+    work += [("dsv4f2", *item) for item in exporter.dsv4_head_split_wide_decode_programs(V4_HALF, 64, 128, 1 << 20)]
+    work += [("dsv4f", *item) for item in exporter.context_split_wide_decode_programs(v4_ctx, 64, 128, 1 << 20)]
+    for family, suffix, op, params, _ in list(work):
+        if op in ("sparse_mla", "sparse_mla_partial") and "_m128" in suffix and not suffix.endswith("_bf16"):
+            work.append((family, f"{suffix}_bf16", op, {**params, "attention_precision": "bf16"}, None))
+
+    exact_map = {f"{fam}_{suf}": params for fam, suf, _, params, _ in work}
+    expected_m128 = {
+        "dsv4f_router_scores_m128",
+        "dsv4f_mhc_post_pre_m128",
+        "dsv4f_producer_m128",
+        "dsv4f_index_producer_m128",
+        "dsv4f_wo_m128",
+        "dsv4f_shared_ffn_m128",
+        "dsv4f_index_topk_decode_m128",
+        "dsv4f_compressor_decode_c4_m128",
+        "dsv4f_compressor_decode_c128_m128",
+        "dsv4f_compressor_continuation_c4_m128",
+        "dsv4f_compressor_continuation_c128_m128",
+        "dsv4f_scored_index_topk_decode_m128",
+        "dsv4f_sparse_mla_decode_c4_m128",
+        "dsv4f_sparse_mla_decode_c4_m128_bf16",
+        "dsv4f_sparse_mla_partial_h0_s4_m128",
+        "dsv4f_sparse_mla_partial_h0_s4_m128_bf16",
+        "dsv4f2_producer_m128",
+        "dsv4f2_wo_m128",
+        "dsv4f2_shared_ffn_m128",
+        "dsv4f2_sparse_mla_decode_c4_m128",
+        "dsv4f2_sparse_mla_decode_c4_m128_bf16",
+    }
+    assert expected_m128 <= set(exact_map)
+    assert exact_map["dsv4f_sparse_mla_decode_c4_m128"]["plan_capacity_rows"] == 64
+    assert exact_map["dsv4f_sparse_mla_partial_h0_s4_m128"]["row_caps"] == {"188": [64, 128]}
+
+    twins = live.dsv4_live_twins(work, 64, {"dsv4f": v4_ctx, "dsv4f2": V4_HALF})
+    twin_map = {f"{fam}_{suf}": (op, params, build) for fam, suf, op, params, build in twins}
+    for base in expected_m128:
+        live_name = f"{base}_live"
+        assert live_name in twin_map, live_name
+        op, params, build = twin_map[live_name]
+        assert params == {**exact_map[base], "live_rows": True}, live_name
+        _, fn, _, kw = build()
+        assert kw["live_rows"] is True and fn.startswith("compile_"), live_name

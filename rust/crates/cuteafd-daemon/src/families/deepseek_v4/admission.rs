@@ -55,9 +55,11 @@ mod spark_tests {
     fn planner_and_serve_admit_identical_spark_owners() -> anyhow::Result<()> {
         use cuteafd_loader::plan::spark_executions::SparkBackend;
         for backend in [SparkBackend::Fp8, SparkBackend::Native, SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)] {
-            for (waves, unit) in [(1usize, 4096usize), (2, 4096), (3, 2752), (4, 2048)] {
-                assert_eq!(super::spark_model(backend, 64, unit, waves)?.executions,
-                    planned("deepseek_v4", backend, Some(64), unit as u64, waves as u64));
+            for decode in [64usize, 128] {
+                for (waves, unit) in [(1usize, 4096usize), (2, 4096), (3, 2752), (4, 2048)] {
+                    assert_eq!(super::spark_model(backend, decode, unit, waves)?.executions,
+                        planned("deepseek_v4", backend, Some(decode as u32), unit as u64, waves as u64));
+                }
             }
         }
         Ok(())
@@ -104,7 +106,7 @@ mod spark_tests {
     #[test]
     fn v4_spark_endpoints_match_the_decode_and_prefill_links() -> anyhow::Result<()> {
         use cuteafd_loader::plan::spark_executions::SparkBackend;
-        for (decode_rows, compiled) in [(16, 16), (64, 80), (80, 80)] {
+        for (decode_rows, compiled) in [(16, 16), (64, 80), (80, 80), (128, 128)] {
             let model = super::spark_model(SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), decode_rows, 2752, 3)?;
             model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_FLASH)?;
             // The static prefill owner holds the selected unit; EXL3 exports m2752.
@@ -117,6 +119,11 @@ mod spark_tests {
             assert_eq!(model.endpoints[1].capacity, 2752);
             assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32));
         }
+        // Native MXFP4 chunks 128-row decode into <=80-row Spark handoffs to preserve canonical m80 reduction.
+        let native_128 = super::spark_model(SparkBackend::Native, 128, 2752, 3)?;
+        native_128.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_FLASH)?;
+        assert_eq!(native_128.executions.decode, [cuteafd_core::DecodeExecution { capacity: 80, compiled_capacity: 80 }]);
+        assert_eq!(native_128.endpoints[0].capacity, 80);
         Ok(())
     }
 }
@@ -124,12 +131,12 @@ mod spark_tests {
 pub(crate) fn spark_model(backend: cuteafd_loader::plan::spark_executions::SparkBackend,
     decode_rows: usize, unit_rows: usize, waves: usize) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
-    // The installed coordinator manifest fixes this build's decode rows.
+    let handoff = backend.decode_handoff_rows(u32::try_from(decode_rows)?);
     let executions = cuteafd_loader::plan::spark_executions::admit_family("deepseek_v4", &backend.exports(),
-        Some(u32::try_from(decode_rows)?), unit_rows as u64, waves as u64)?;
+        Some(handoff), unit_rows as u64, waves as u64)?;
     let endpoints = vec![
-        SparkEndpoint { ring_depth: None, capacity: u32::try_from(decode_rows)?, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
-        SparkEndpoint { ring_depth: None, capacity: u32::try_from(unit_rows.max(decode_rows))?, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+        SparkEndpoint { ring_depth: None, capacity: handoff, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+        SparkEndpoint { ring_depth: None, capacity: u32::try_from(unit_rows.max(handoff as usize))?, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
     ];
     cuteafd_transport::worker_selection::ModelAdmission::new(endpoints,
         crate::shared::placement::spark_rings(64 << 20)?, executions)
@@ -318,6 +325,8 @@ pub(crate) fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inp
         }
     } else { (Vec::new(), [0; 2]) };
     let spark_ranks = if args.skip_routed_experts { 0 } else { args.peers.split(',').filter(|p| !p.is_empty()).count() };
+    let spark_decode_rows = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(inputs.catalog)?
+        .decode_handoff_rows(u32::try_from(decode)?) as u64;
     Ok(v4::V4Inputs { target_pool: None,
         decode_graphs: args.decode_graphs, decode_graph_buckets: args.decode_graph_buckets.into(),
         bucket_census_programs: v4::bucket_census_programs(inputs.catalog, args.attention_precision, inputs.sms.iter().copied()),
@@ -325,6 +334,7 @@ pub(crate) fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inp
         resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), serving_context: cuteafd_loader::placement::planner::Context::resolve(inputs.max_context as u64, (args.max_context > 0).then_some(args.max_context as u64)), cfg: cache_cfg, weights, cache_stages: inputs.cache_stages,
         gpus: baselines, spark_ranks,
         sequences: args.max_sequences as u64, prefill_rows: prefill, prefill_waves: shape.waves, decode_rows: decode,
+        spark_decode_rows,
         max_context: inputs.max_context as u64, mark_slots,
         workspace: Some(workspace), draft_half: if args.tp2_dspark_experts { v4::draft_half_costs(inputs.catalog, stages)? } else { Vec::new() },
         experts, draft, expert_workspace, first_routed: routed.first_layer,

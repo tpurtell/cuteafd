@@ -681,15 +681,21 @@ def test_ml4_engine_program_names_are_exported_stems():
         (exporter, 'ml4_programs', 'ml4'),
         (exporter, 'ml4_head_split_programs', 'ml42'),
         (exporter, 'ml4_context_split_programs', 'ml4'),
+        (exporter, 'ml4_wide_decode_programs', 'ml4'),
+        (exporter, 'ml4_head_split_wide_decode_programs', 'ml42'),
+        (exporter, 'ml4_context_split_wide_decode_programs', 'ml4'),
         (live_exporter, 'ml4_live_decode_programs', 'ml4'),
         (live_exporter, 'ml4_head_split_live_programs', 'ml42'),
         (live_exporter, 'ml4_context_split_live_programs', 'ml4'),
+        (live_exporter, 'ml4_wide_live_decode_programs', 'ml4'),
+        (live_exporter, 'ml4_head_split_wide_live_programs', 'ml42'),
+        (live_exporter, 'ml4_context_split_wide_live_programs', 'ml4'),
     ):
         body = source.split(f'def {function}(')[1].split('\ndef ')[0]
         for stem in re.findall(r'\(\s*f?"([a-z0-9_{}]+)",\s*"', body):
             names = {stem}
             for field, values in (('{tag}', ('', '_nope')), ('{mode}', ('decode', 'prefill')),
-                                  ('{rows}', ('64', '4096')), ('{decode_rows}', ('64',)), ('{r}', ('64',)),
+                                  ('{rows}', ('64', '128', '4096')), ('{decode_rows}', ('64', '128')), ('{r}', ('64', '128')),
                                   ('{inter}', ('24576', '6144', '12288', '3072')),
                                   ('{begin}', ('0', '32')), ('{splits}', ('1', '4', '8', '11', '32'))):
                 names = {n.replace(field, v) for n in names for v in values} if field in stem else names
@@ -704,8 +710,9 @@ def test_ml4_engine_program_names_are_exported_stems():
         # Positional `{}` hides which tag a call passes (it once asked for `_rope`); name it.
         assert '{}' not in pattern, f'{pattern}: use named fields'
         names = {pattern}
+        cap_values = ('m64', 'm128') if pattern.endswith('_live') else ('m64', 'm128', 'm4096')
         for field, values in (('{family}', ('ml4', 'ml42')), ('{tag}', ('', '_nope')),
-                              ('{mode}', ('decode', 'prefill')), ('{cap}', ('m64', 'm4096')),
+                              ('{mode}', ('decode', 'prefill')), ('{cap}', cap_values),
                               ('{intermediate}', ('6144', '12288', '3072')),
                               ('{placed}', ('', '_context')), ('{scale_placed}', ('', '_context'))):
             names = {n.replace(field, v) for n in names for v in values}

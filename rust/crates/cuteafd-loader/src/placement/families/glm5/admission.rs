@@ -57,6 +57,7 @@ pub struct GlmRecipe<'a> {
     pub gpus: usize,
     /// Retained links, even when one assignment onboards every target layer.
     pub spark_links: bool,
+    pub decode_rows: u64,
     pub prefill: Vec<PrefillShape>,
     pub lanes: Vec<u64>,
     pub embedding: Vec<EmbeddingHome>,
@@ -269,13 +270,13 @@ impl GlmRecipe<'_> {
         }).collect();
         let hop_spec = HopSpec { storage: HopStorage::ReceiveSlots,
             row_bytes: (self.cfg.hidden as u64).checked_mul(2).ok_or(Refusal::Overflow("GLM hop rows"))?,
-            rows: solved.decisions.prefill.rows.max(super::DECODE_ROWS),
+            rows: solved.decisions.prefill.rows.max(self.decode_rows),
             lanes: solved.decisions.prefill.waves, entry_gpu: 0, head_gpu: 0,
             terminal: if self.gpus == 2 { TerminalHome::Replicated } else { TerminalHome::AttentionOwner } };
         let residual = residual_homes(modes, &hop_spec).map_err(|error| invalid(&error.to_string()))?;
         let hops = plan_hops(modes, &hop_spec).map_err(|error| invalid(&error.to_string()))?;
-        let context = super::context_buffers(self.cfg, self.context, solved.decisions.prefill.rows,
-            solved.decisions.prefill.waves, super::GlmContext::default());
+        let context = super::context_buffers_rows(self.cfg, self.context, solved.decisions.prefill.rows,
+            self.decode_rows, solved.decisions.prefill.waves, super::GlmContext::default());
         let mut peer_row_bytes = 0u64;
         for (layer, mode) in modes.iter().enumerate() {
             if *mode != LayerMode::ContextSplit { continue; }
@@ -942,6 +943,7 @@ pub struct ProductionInput<'a> {
     pub pool: crate::placement::PoolPolicy,
     pub attention: AttentionPlacement,
     pub gpus: usize,
+    pub decode_rows: u64,
     pub prefill: PrefillShape,
     pub blas_head: serving::BlasHead,
     pub blas: Vec<serving::BlasOwners>,
@@ -1052,8 +1054,18 @@ pub fn production_links(cfg: &GlmDsaConfig, ranks: usize, prefill: PrefillShape,
     ingress: cuteafd_core::SparkIngress, rings: cuteafd_core::SparkRings,
     replies: SparkReplyFormats) -> Result<(Option<crate::placement::PreparedSparkLink>,
         Option<crate::placement::PreparedSparkLink>), Refusal> {
+    production_links_rows(cfg, ranks, prefill, super::DECODE_ROWS, ingress, rings, replies)
+}
+
+pub fn production_links_rows(cfg: &GlmDsaConfig, ranks: usize, prefill: PrefillShape,
+    decode_rows: u64, ingress: cuteafd_core::SparkIngress, rings: cuteafd_core::SparkRings,
+    replies: SparkReplyFormats) -> Result<(Option<crate::placement::PreparedSparkLink>,
+        Option<crate::placement::PreparedSparkLink>), Refusal> {
     use crate::placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     if ranks == 0 { return Ok((None, None)); }
+    if !(1..=super::WIDE_DECODE_ROWS).contains(&decode_rows) {
+        return Err(invalid("GLM transport decode rows outside 1..=128"));
+    }
     let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
         topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
         activation: cuteafd_core::ExpertActivation::SiluUnclamped };
@@ -1062,7 +1074,7 @@ pub fn production_links(cfg: &GlmDsaConfig, ranks: usize, prefill: PrefillShape,
             capacity: u32::try_from(shape.rows).map_err(|_| Refusal::Overflow("GLM transport rows"))?,
             ingress, ring_depth: None, partial_reply_bytes: None }, rings },
         shape.waves as usize, prefill, true, SparkIntakeCandidates::Probed, reply, Lifetime::TARGET);
-    Ok((Some(endpoint("glm.decode", PrefillShape { rows: super::DECODE_ROWS, waves: 1 }, false, replies.decode())?),
+    Ok((Some(endpoint("glm.decode", PrefillShape { rows: decode_rows, waves: 1 }, false, replies.decode())?),
         Some(endpoint("glm.prefill", prefill, true, replies.prefill(geometry.partial_replies()))?)))
 }
 
@@ -1096,7 +1108,7 @@ impl<'a> ProductionInput<'a> {
             return Err(Refusal::PoolBelowContext { tokens: self.pool.maximum_tokens(), context: self.context });
         }
         if !(1..=2).contains(&self.gpus) || self.layers == 0 || self.layers > self.cfg.layers
-            || self.context == 0
+            || self.context == 0 || !(1..=super::WIDE_DECODE_ROWS).contains(&self.decode_rows)
             || self.spark_ranks > 8 || self.target.weights.is_empty()
             || self.target.weights.iter().any(|(_, weights)| weights.ranks != self.gpus)
             || self.target.hooks.len() != self.gpus
@@ -1113,7 +1125,7 @@ impl<'a> ProductionInput<'a> {
         let TargetFacts { mut weights, hooks, embedding_read, native_load, static_w8a8_mlp } = self.target;
         let bucket_eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
             decode_graphs: self.decode_graphs,
-            decode_rows: super::DECODE_ROWS as u32,
+            decode_rows: self.decode_rows as u32,
             attention: self.attention,
             exlr8_native: native_load.is_some(),
             static_w8a8_mlp,
@@ -1174,7 +1186,7 @@ impl<'a> ProductionInput<'a> {
                 routed_layers: (self.cfg.first_moe_layer..self.layers).collect() });
         let mut recipe = GlmRecipe { expert_usage, cfg: self.cfg, context: self.context, page_tokens,
             maximum_pages, attention, gpus: self.gpus, spark_links: self.spark_ranks > 0,
-            prefill: vec![self.prefill], lanes: vec![1],
+            decode_rows: self.decode_rows, prefill: vec![self.prefill], lanes: vec![1],
             embedding: weights.iter().map(|(home, _)| *home).collect(), draft_homes: self.draft.homes(self.gpus),
             encoders: vec![], media_cache_bytes: 0, blas: self.blas, experts,
             targets: vec![], hooks: vec![], exchanges: vec![], weights: vec![], graphs: vec![],
@@ -1237,7 +1249,7 @@ impl<'a> ProductionInput<'a> {
             let partial = recipe.hooks.iter().filter_map(|hook| hook.value.core.as_ref())
                 .map(|core| core.attention_partial_bytes as u64).max().unwrap_or(0);
             let width = self.cfg.hidden as u64 * (self.exchange_element_bytes + if core_rows { partial } else { 0 });
-            let receive = self.prefill.rows.max(super::DECODE_ROWS).checked_mul(width)
+            let receive = self.prefill.rows.max(self.decode_rows).checked_mul(width)
                 .ok_or(Refusal::Overflow("GLM peer receive slots"))?;
             recipe.exchanges.push(Case { when: vec![When::Prefill(self.prefill)], value: ExchangeBuffers {
                 physical_devices: [0, 1], maximum_pages,
@@ -1245,7 +1257,7 @@ impl<'a> ProductionInput<'a> {
                 terminal_abort: true, diagnostics: self.peer_diagnostics,
                 peer_resident: self.draft.is_tp2(),
                 context: self.context_scratch.map(|scratch| super::exchanges::ContextOwners {
-                    extent: self.context, prefill: self.prefill, scratch }),
+                    extent: self.context, prefill: self.prefill, decode_rows: self.decode_rows, scratch }),
             } });
         }
         let mut local = BTreeMap::new();
@@ -1257,7 +1269,7 @@ impl<'a> ProductionInput<'a> {
                 Some((source, input)) => {
                     let mut input = input.clone();
                     input.layers = (self.cfg.first_moe_layer..self.cfg.first_moe_layer + count).collect();
-                    if input.max_rows as u64 != self.prefill.rows.max(super::DECODE_ROWS)
+                    if input.max_rows as u64 != self.prefill.rows.max(self.decode_rows)
                         || input.lanes as u64 != self.prefill.waves {
                         return Err(invalid("local owners differ from selected prefill geometry"));
                     }
@@ -1296,6 +1308,7 @@ impl<'a> ProductionInput<'a> {
                     router: count > 0 && device == 1,
                     native_head: recipe.hooks[device as usize].value.core.as_ref()
                         .is_some_and(|core| core.target_head.is_some() || core.fp8_head_scratch.is_some()),
+                    decode_rows: self.decode_rows,
                     decode: Some(self.scratch[0]), prefill: Some((self.prefill, self.scratch[1])),
                     payload_row_bytes: if count > 0 && self.gpus == 2 {
                         self.cfg.hidden as u64 * self.exchange_element_bytes
@@ -1321,7 +1334,7 @@ impl<'a> ProductionInput<'a> {
         }
         if self.skip_routed_experts {
             let owners = SparkIntakeOwners { gpu: 0, ranks: super::SKIP_RANKS,
-                rows: self.prefill.rows.max(super::DECODE_ROWS), row_bytes: self.cfg.hidden as u64 * 2,
+                rows: self.prefill.rows.max(self.decode_rows), row_bytes: self.cfg.hidden as u64 * 2,
                 waves: 1, mode: SparkIntakeMode::Host }.allocations("glm.diagnostic", Lifetime::TARGET)?;
             recipe.owners.push(Case { when: vec![], value: physical_components(owners, maximum_pages) });
         }
@@ -2249,7 +2262,7 @@ impl Recipe for GlmRecipe<'_> {
             remote,
         };
         for &shape in &self.prefill {
-            let owner = super::buffers::sync_h2d_successor(shape)?;
+            let owner = super::buffers::sync_h2d_successor_rows(shape, self.decode_rows)?;
             let bytes = ByteCurve::fixed(owner.bytes, self.maximum_pages);
             domains.append(
                 &mut contract,
@@ -2265,7 +2278,7 @@ impl Recipe for GlmRecipe<'_> {
         if self.gpus == 2 && self.attention.iter().any(|mode| matches!(mode, LayerMode::Whole { .. })) {
             for &shape in &self.prefill {
                 let spec = crate::placement::HopSpec { storage: crate::placement::HopStorage::ReceiveSlots,
-                    row_bytes: self.cfg.hidden as u64 * 2, rows: shape.rows.max(super::DECODE_ROWS),
+                    row_bytes: self.cfg.hidden as u64 * 2, rows: shape.rows.max(self.decode_rows),
                     lanes: shape.waves, entry_gpu: 0, head_gpu: 0, terminal: crate::placement::TerminalHome::Replicated };
                 let hops = crate::placement::plan_hops(&self.attention, &spec)
                     .map_err(|error| invalid(&error.to_string()))?;

@@ -86,6 +86,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
         return unsupported_prefill(report, error);
     }
     shape.prefill_rows = prefill.unit_rows;
+    if options.decode_rows > 64 {
+        shape.decode_rows = 128;
+    }
     report.prefill_span_rows = Some(prefill.span_rows);
     let gpus = options.rtx_bytes.len().clamp(1, 2);
     let split = gpus == 2 && options.head_split;
@@ -361,6 +364,8 @@ fn v4_inputs(report: &PlanReport, input: &super::super::PlanInput, options: &Lay
         extra.push(crate::placement::Demand::new(0, Category::Weights, "loaded drafter weights", 0, Basis::Exact)
             .with_resident_weights(crate::placement::ResidentWeights(options.drafter_bytes)));
     }
+    let spark_decode_rows = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)
+        .map_or(shape.decode_rows, |backend| u64::from(backend.decode_handoff_rows(shape.decode_rows as u32)));
     let inputs = v4::V4Inputs { target_pool: options.target_pool_tokens,
         decode_graphs: options.decode_graphs, decode_graph_buckets: options.decode_graph_buckets,
         bucket_census_programs: v4::bucket_census_programs(catalog,
@@ -370,7 +375,7 @@ fn v4_inputs(report: &PlanReport, input: &super::super::PlanInput, options: &Lay
         resident_weight_limit: Some(crate::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), serving_context: crate::placement::planner::Context::resolve(shape.context_tokens, (options.context_tokens > 0).then_some(options.context_tokens)), cfg: cfg.clone(),
         weights,
         cache_stages: shape.native_layers, gpus,
-        spark_ranks, sequences: shape.concurrency, prefill_rows: shape.prefill_rows, prefill_waves: options.prefill_waves, decode_rows: shape.decode_rows,
+        spark_ranks, sequences: shape.concurrency, prefill_rows: shape.prefill_rows, prefill_waves: options.prefill_waves, decode_rows: shape.decode_rows, spark_decode_rows,
         max_context: shape.context_tokens, mark_slots, workspace,
         draft_half: if options.tp2_dspark_experts { v4::draft_half_costs(catalog, shape.native_layers)? } else { Vec::new() },
         experts, draft, expert_workspace, first_routed: routed.first_layer,

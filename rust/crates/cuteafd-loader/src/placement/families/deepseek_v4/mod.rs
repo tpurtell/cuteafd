@@ -56,6 +56,8 @@ pub struct V4Inputs {
     pub prefill_rows: u64,
     pub prefill_waves: u64,
     pub decode_rows: u64,
+    /// Per-handoff Spark decode rows (equal to `decode_rows` for EXL3/FP8; capped at 80 for Native MXFP4).
+    pub spark_decode_rows: u64,
     pub max_context: u64,
     /// Prefix mark slots (`MarkArena::slots_for`), 0 without a prefix cache.
     pub mark_slots: u64,
@@ -217,7 +219,7 @@ fn intake_requests(inputs: &V4Inputs, rank: usize) -> Result<Vec<u64>, Placement
     )
     .map_err(|_| PlacementError::Inventory("V4 Spark reply width or allocation overflow"))?;
     requests.extend(crate::serving_capacity::spark_intake_requests(
-        1, ranks, inputs.decode_rows, hidden));
+        1, ranks, inputs.spark_decode_rows, hidden));
     Ok(requests)
 }
 
@@ -366,7 +368,7 @@ mod default_tests {
                     cache_stages: 0, gpus: vec![(96 << 30, Baseline::Planned {
                         context_bytes: 0, loaded_bytes: 0 }); gpus],
                     spark_ranks: 6, sequences: 16, prefill_rows: 2752, prefill_waves: 3,
-                    decode_rows: 64, max_context: 262144, mark_slots: 0,
+                    decode_rows: 64, spark_decode_rows: 64, max_context: 262144, mark_slots: 0,
                     workspace: None, experts: Vec::new(), draft: Vec::new(), draft_half: Vec::new(), experts_half: Vec::new(),
                     tp2_workspace: [0; 2], exchange_f32: false, expert_workspace: 0,
                     first_routed: 0, requested_pool: Some(262144), onboard: Onboard::Layers(0),
@@ -436,7 +438,7 @@ mod default_tests {
             weights: test_weights(2),
             cache_stages: 0, gpus: vec![(96 << 30, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }); 2],
             spark_ranks: 6, sequences: 1, prefill_rows: 4096, prefill_waves: 3,
-            decode_rows: 64, max_context: 262144, mark_slots: 0,
+            decode_rows: 64, spark_decode_rows: 64, max_context: 262144, mark_slots: 0,
             workspace: None, experts: Vec::new(), draft: Vec::new(), draft_half: Vec::new(), experts_half: Vec::new(),
             tp2_workspace: [0; 2], exchange_f32: false, expert_workspace: 0, first_routed: 0,
             requested_pool: Some(262144), onboard: Onboard::Layers(0),

@@ -550,3 +550,93 @@ def test_glm_and_ml4_share_shared_mla_kv_helper_and_bootstrap_pinned_sparkinfer(
     with pytest.raises(ValueError, match="expected \\*_live stem"):
         shared.mla_kv_live_variants([("producer_m64", "producer", {}, lambda **kw: kw)], ("bf16",), rope=True)
 
+
+def test_glm_and_ml4_wide_decode_m128_live_twins_and_native_attention(stub_b12x):
+    """#436 Track A: GLM 5.3 and Mistral Large 4 export complete *_m128_live twins for
+    body, TP2 head split, stages, context split, router scores, ml4 index_q, and
+    native_attention FP8 decode projections."""
+    import export_b12x_dsv4_aot as exporter
+    import live_programs
+    import live_programs.glm as glm_live
+    import live_programs.ml4 as ml4_live
+
+    kv = ("fp8", "bf16", "i8")
+    glm_body = {s: (o, p, t) for s, o, p, t in glm_live.glm_wide_live_decode_programs(
+        stub_b12x.glm53, 64, 128, 1048576, kv, page_rows=64)}
+    assert {
+        "router_scores_m128_live", "producer_m128_live", "producer_bf16_m128_live",
+        "producer_kvbf16_m128_live", "producer_kvi8_m128_live",
+        "index_producer_m128_live", "index_producer_bf16_m128_live",
+        "o_m128_live", "o_bf16_m128_live",
+        "ffn_i2048_m128_live", "ffn_i12288_m128_live",
+        "ffn_i2048_bf16_m128_live", "ffn_i12288_bf16_m128_live",
+        "index_topk_decode_m128_live", "sparse_mla_decode_m128_live",
+        "sparse_mla_decode_m128_bf16_live", "sparse_mla_decode_kvi8_m128_live",
+    } <= set(glm_body)
+    assert glm_body["sparse_mla_decode_m128_live"][1]["plan_capacity_rows"] == 64
+
+    glm2 = dataclasses.replace(stub_b12x.glm53, heads=32, dense_inter=6144, moe_inter=1024)
+    glm2_stems = {s for s, *_ in glm_live.glm_head_split_wide_live_programs(glm2, 64, 128, 1048576, kv, page_rows=64)}
+    assert {"producer_m128_live", "o_m128_live", "ffn_i1024_m128_live", "ffn_i6144_m128_live",
+            "sparse_mla_decode_m128_live", "sparse_mla_decode_m128_bf16_live"} <= glm2_stems
+
+    glm_stage = {s for s, *_ in glm_live.glm_stage_wide_live_programs(stub_b12x.glm53, 64, 128, kv)}
+    assert {"rank_pack_m128_live", "query_rope_m128_live", "index_post_m128_live",
+            "absorb_m128_live", "values_m128_live"} <= glm_stage
+
+    glm_ctx = {s: p for s, _, p, _ in glm_live.glm_context_split_wide_live_programs(
+        stub_b12x.glm53, 64, 128, 1048576, kv, page_rows=64)}
+    assert {"scored_index_topk_decode_m128_live", "sparse_mla_partial_h0_s4_m128_live",
+            "sparse_mla_partial_h0_s4_m128_bf16_live", "sparse_mla_partial_h0_s4_kvi8_m128_live"} <= set(glm_ctx)
+    assert glm_ctx["sparse_mla_partial_h0_s4_m128_live"]["row_caps"] == {"188": [64, 128]}
+
+    ml4_body = {s: (o, p, t) for s, o, p, t in ml4_live.ml4_wide_live_decode_programs(
+        stub_b12x.ml4, 64, 128, 1048576, kv, page_rows=64)}
+    assert {
+        "router_scores_m128_live", "index_q_m128_live", "index_query_scale_m128_live",
+        "index_layer_norm_m128_live", "index_topk_decode_m128_live",
+        "query_scale_m128_live", "query_scale_nope_m128_live",
+        "rank_pack_m128_live", "rank_pack_nope_m128_live",
+        "absorb_m128_live", "absorb_nope_m128_live",
+        "index_post_m128_live", "index_post_nope_m128_live",
+        "sparse_mla_decode_m128_live", "sparse_mla_decode_m128_bf16_live",
+        "sparse_mla_nope_decode_m128_live", "sparse_mla_nope_decode_m128_bf16_live",
+        "values_m128_live",
+    } <= set(ml4_body)
+    assert ml4_body["sparse_mla_decode_m128_live"][1]["plan_capacity_rows"] == 64
+
+    ml42_stems = {s for s, *_ in ml4_live.ml4_head_split_wide_live_programs(stub_b12x.ml4_tp2, 64, 128, kv)}
+    assert {"query_scale_context_m128_live", "absorb_nope_context_m128_live",
+            "sparse_mla_nope_decode_m128_bf16_live", "values_m128_live"} <= ml42_stems
+
+    ml4_ctx = {s for s, *_ in ml4_live.ml4_context_split_wide_live_programs(
+        stub_b12x.ml4, 64, 128, 1048576, kv, page_rows=64)}
+    assert {"scored_index_topk_decode_m128_live", "sparse_mla_partial_h0_s4_m128_live",
+            "sparse_mla_nope_partial_h32_s4_m128_bf16_live"} <= ml4_ctx
+
+    # Shared native_attention FP8 decode m128 (+ _f32) exact & live twins for both GLM and ML4.
+    exact_work = [("native_attention", *item) for item in exporter.native_attention_programs()]
+    exact_work += [("native_attention", *item) for item in exporter.native_attention_wide_decode_programs()]
+    exact_names = {f"{fam}_{stem}" for fam, stem, *_ in exact_work}
+    assert "native_attention_n2048_k6144_m128" in exact_names
+    assert "native_attention_n6144_k4096_m128_f32" in exact_names
+    work = list(exact_work)
+    ctx = live_programs.LiveExportContext(
+        geometries=("glm", "ml4"),
+        decode_rows=64,
+        prefill_rows=4096,
+        max_context=1048576,
+        context_split="on",
+        kv_caches={"glm": ("fp8",), "ml4": ("fp8",)},
+        dense_families=("glm", "ml4"),
+        glmf_wide_decode_rows=0,
+        geometry_context=lambda _g, cap: cap,
+        page_rows=64,
+        args=None,
+        props=None,
+    )
+    live_programs.append_live_programs(work, ("glm", "ml4"), ctx)
+    live_names = {f"{fam}_{stem}" for fam, stem, *_ in work[len(exact_work):]}
+    assert "native_attention_n2048_k6144_m128_live" in live_names
+    assert "native_attention_n6144_k4096_m128_f32_live" in live_names
+

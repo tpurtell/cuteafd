@@ -170,6 +170,9 @@ def native_attention_bf16_f32_shapes():
 
 
 def compile_native_attention_projection(n, k, max_rows, output="bf16", static=False):
+    if max_rows == 128 and not static:
+        from live_programs import _shared
+        return _shared.compile_native_fp8_projection_128(n, k, output, live_rows=False)
     # CuTe resolves deferred JIT annotations in module globals, not this factory's locals.
     global cute, cuda, Int32, Int64
     import torch
@@ -287,6 +290,26 @@ def native_attention_prefill_programs():
         suffix = "_f32" if output == "f32" else ""
         out.append((f"n{n}_k{k}_m4096_a8{suffix}", "attention_projection",
             dict(max_rows=4096), partial(compile_native_attention_prefill, n, k, output)))
+    return out
+
+
+def native_attention_wide_decode_programs():
+    """Canonical block-128 FP8 m128 decode projections for GLM 5.3 and Mistral Large 4.
+
+    Appended after prefill programs so existing native_attention indices remain unchanged.
+    Each m128 stem keeps the GEMV route across all 1..=128 rows (zero row-65 GEMV->TMA cliff).
+    """
+    from functools import partial
+    out = []
+    shapes = (native_attention_shapes()["glm"] | mc_fp8_core_shapes()["glm"]
+              | native_attention_shapes()["ml4"])
+    f32_shapes = native_attention_f32_shapes() | mc_fp8_f32_shapes() | {(8192, 2048)}
+    for n, k in sorted(shapes):
+        for output in (("bf16", "f32") if (n, k) in f32_shapes else ("bf16",)):
+            suffix = "_f32" if output == "f32" else ""
+            out.append((f"n{n}_k{k}_m128{suffix}", "attention_projection",
+                        dict(max_rows=128, decode_rows=128),
+                        partial(compile_native_attention_projection, n, k, 128, output)))
     return out
 
 
@@ -1082,6 +1105,62 @@ def head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int
     return [item for item in programs(g, decode_rows, prefill_rows, max_context) if item[0].startswith(keep)]
 
 
+def dsv4_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int):
+    """DeepSeek V4 m128 decode/verify programs preserving m64's numerical route across 1..=128."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import dsv4_ffn as ffn
+    from b12x.integration.cuteafd import dsv4_indexer as idx
+    from b12x.integration.cuteafd import dsv4_mhc as mhc
+    from b12x.integration.cuteafd import dsv4_producer as prod
+    from b12x.integration.cuteafd import dsv4_wo as wo
+    from live_programs import _shared
+
+    r = int(wide_rows)
+    if r != _shared.WIDE_DECODE_ROWS:
+        raise ValueError(f"DeepSeek V4 wide decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
+    index_pages = -(-max_context // 4 // PAGE_ROWS)
+    c128_width = -(-max_context // 128 // 64) * 64
+    out = [
+        (f"router_scores_m{r}", "router_scores", {"max_rows": r, "skinny_max_rows": r},
+         lambda: _shared.compile_router_scores_m128(g, name="dsv4_router_scores")),
+        (f"mhc_post_pre_m{r}", "mhc_post_pre", {"max_rows": r, "route": "decode"},
+         lambda: mhc.compile_dsv4_mhc_post_pre_aot(g, max_rows=r, route="decode")),
+        (f"producer_m{r}", "producer", {"max_rows": r},
+         lambda: prod.compile_dsv4_producer_aot(g, max_rows=r)),
+        (f"index_producer_m{r}", "index_producer", {"max_rows": r},
+         lambda: prod.compile_dsv4_index_producer_aot(g, max_rows=r)),
+        (f"wo_m{r}", "wo", {"max_rows": r},
+         lambda: wo.compile_dsv4_wo_projection_aot(g, max_rows=r)),
+        (f"shared_ffn_m{r}", "shared_ffn", {"max_rows": r},
+         lambda: ffn.compile_dsv4_shared_ffn_aot(g, max_rows=r)),
+    ]
+    for ratio in (4, 128):
+        for mode in ("decode", "continuation"):
+            out.append((f"compressor_{mode}_c{ratio}_m{r}", f"compressor_{mode}",
+                        {"ratio": ratio, "max_rows": r},
+                        lambda mode=mode, ratio=ratio: _shared.compile_dsv4_compressor_m128(
+                            g, ratio=ratio, mode=mode)))
+    out.append((f"index_topk_decode_m{r}", "index_topk",
+                {"mode": "decode", "max_rows": r, "max_pages": index_pages},
+                lambda: idx.compile_dsv4_index_topk_aot(g, max_rows=r, max_pages=index_pages, mode="decode")))
+    for kind, width, page_rows in (("win", 0, 64), ("c4", g.index_topk, 64), ("c128", c128_width, 2)):
+        out.append((f"sparse_mla_decode_{kind}_m{r}", "sparse_mla",
+                    {"route": "decode", "max_rows": r, "plan_capacity_rows": 64,
+                     "indexed_width": width, "indexed_page_rows": page_rows},
+                    lambda width=width, page_rows=page_rows, sm_count=None:
+                        _shared.compile_dsv4_sparse_mla_decode_m128(
+                            g, indexed_width=width, indexed_page_rows=page_rows, sm_count=sm_count)))
+    return out
+
+
+def dsv4_head_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int):
+    """One GPU's share of DeepSeek V4 two-GPU m128 head-split decode programs."""
+    keep = ("producer_m", "wo_m", "shared_ffn_m", "sparse_mla_")
+    return [item for item in dsv4_wide_decode_programs(g, decode_rows, wide_rows, max_context)
+            if item[0].startswith(keep)]
+
+
 def glm_stage_geometry(g, split: bool):
     return dataclasses.replace(g, name="glm53_tp2", heads=g.heads // 2,
                                dense_inter=g.dense_inter // 2, moe_inter=g.moe_inter // 2) if split else g
@@ -1120,6 +1199,35 @@ def glm_stage_programs(g, decode_rows: int, prefill_rows: int, kv_caches=("fp8",
         params = dict(inter=inter)
         out.append((f"swiglu_i{inter}", "swiglu_split", params,
                     partial(compile_swiglu_split_aot, **params)))
+    return out + mla_kv_variants([item for item in out if item[2].get("stage") == "rank_pack"], kv_caches, rope=True)
+
+
+def glm_stage_wide_decode_programs(g, decode_rows: int, wide_rows: int, kv_caches=("fp8",)):
+    """Additive m128 decode stages for GLM 5.3 native/trellis cores."""
+    if wide_rows <= decode_rows:
+        return []
+    from functools import partial
+    from b12x.integration.cuteafd.glm_attention import compile_glm_attention_stage_aot
+
+    r = int(wide_rows)
+    out = []
+    for stage in ("rank_pack", "query_rope", "index_post", "absorb", "values"):
+        modes = (None, "decode") if stage in ("absorb", "values") else (None,)
+        for weights in modes:
+            params = dict(stage=stage, max_rows=r, fp8_only=weights)
+            suffix = "_bf16" if weights is None and stage in ("absorb", "values") else ""
+            out.append((f"{stage}{suffix}_m{r}", "attention_stage", params,
+                        partial(compile_glm_attention_stage_aot, g, **params)))
+    if g.heads == 32:
+        for stage in ("query_rope", "absorb"):
+            modes = ("decode", None) if stage == "absorb" else (None,)
+            for weights in modes:
+                params = dict(stage=stage, max_rows=r, query_row=2 * g.heads * g.latent_dim)
+                if stage == "absorb":
+                    params["fp8_only"] = weights
+                suffix = "_bf16" if stage == "absorb" and weights is None else ""
+                out.append((f"{stage}{suffix}_context_m{r}", "attention_stage", params,
+                            partial(compile_glm_attention_stage_aot, g, **params)))
     return out + mla_kv_variants([item for item in out if item[2].get("stage") == "rank_pack"], kv_caches, rope=True)
 
 
@@ -1173,9 +1281,17 @@ def glmf_stage_programs(g, decode_rows: int, prefill_rows: int, kv_caches=("fp8"
                   (g.hidden, g.kda_width), (g.kda_width, g.hidden),
                   (g.hidden, g.q_lora_rank), (g.hidden, g.kv_lora_rank)}
         for k, n in sorted(shapes):
-            params = dict(input_features=k, output_features=n, max_rows=rows, decode=rows in decode_caps)
-            out.append((f"fp8_linear_k{k}_n{n}_m{rows}", "attention_projection", params,
-                        partial(compile_glmf_fp8_linear_aot, **params)))
+            if rows == 128 and rows in decode_caps:
+                from live_programs import _shared
+                params = dict(input_features=k, output_features=n, max_rows=rows, decode=True,
+                              decode_gemv_rows=128)
+                out.append((f"fp8_linear_k{k}_n{n}_m{rows}", "attention_projection", params,
+                            partial(_shared.compile_glmf_fp8_linear_m128,
+                                    input_features=k, output_features=n)))
+            else:
+                params = dict(input_features=k, output_features=n, max_rows=rows, decode=rows in decode_caps)
+                out.append((f"fp8_linear_k{k}_n{n}_m{rows}", "attention_projection", params,
+                            partial(compile_glmf_fp8_linear_aot, **params)))
     return out + mla_kv_variants([item for item in out if item[2].get("stage") == "rank_norm"], kv_caches, rope=False)
 
 
@@ -1272,6 +1388,77 @@ def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context:
     norms, router and expert input stay the whole model's programs."""
     keep = ("producer_m", "producer_bf16_m", "producer_kv", "producer_bf16_kv", "o_m", "o_bf16_m", "ffn_i", "sparse_mla_")
     return [item for item in glm_programs(g, decode_rows, prefill_rows, max_context, kv_caches)
+            if item[0].startswith(keep)]
+
+
+def glm_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
+    """GLM 5.3 m128 decode/verify programs preserving m64's numerical route across 1..=128."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import glm_attention as attn
+    from b12x.integration.cuteafd import glm_ffn as ffn
+    from b12x.integration.cuteafd import glm_indexer as idx
+    from b12x.integration.cuteafd import glm_sparse_mla as mla
+    from live_programs import _shared
+
+    r = int(wide_rows)
+    if r != _shared.WIDE_DECODE_ROWS:
+        raise ValueError(f"GLM wide decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
+    index_pages = -(-max_context // PAGE_ROWS)
+    out = [
+        (f"router_scores_m{r}", "router_scores", {"max_rows": r, "skinny_max_rows": r},
+         lambda: _shared.compile_router_scores_m128(g, name="glm_router_scores")),
+        (f"producer_m{r}", "producer", {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r},
+         lambda: _shared.compile_glm_w8_m128("producer", g)),
+        (f"index_producer_m{r}", "index_producer", {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r},
+         lambda: _shared.compile_glm_w8_m128("index_producer", g)),
+        (f"o_m{r}", "o", {"max_rows": r, "fp8_only": "decode", "decode_gemv_rows": r},
+         lambda: _shared.compile_glm_w8_m128("o", g)),
+    ]
+    for inter in (g.moe_inter, g.dense_inter):
+        out.append((f"ffn_i{inter}_m{r}", "ffn",
+                    {"max_rows": r, "inter": inter, "fp8_only": "decode", "decode_gemv_rows": r},
+                    lambda i=inter: _shared.compile_glm_ffn_w8_m128(g, inter=i)))
+    out += [
+        (f"producer_bf16_m{r}", "producer", {"max_rows": r, "weights": "bf16"},
+         lambda: attn.compile_glm_producer_aot(g, max_rows=r)),
+        (f"index_producer_bf16_m{r}", "index_producer", {"max_rows": r, "weights": "bf16"},
+         lambda: attn.compile_glm_index_producer_aot(g, max_rows=r)),
+        (f"o_bf16_m{r}", "o", {"max_rows": r, "weights": "bf16"},
+         lambda: attn.compile_glm_o_aot(g, max_rows=r)),
+    ]
+    for inter in dict.fromkeys((g.moe_inter, g.dense_inter)):
+        out.append((f"ffn_i{inter}_bf16_m{r}", "ffn", {"max_rows": r, "inter": inter, "weights": "bf16"},
+                    lambda i=inter: ffn.compile_glm_ffn_aot(g, inter=i, max_rows=r)))
+    out += [
+        (f"ffn_i{g.dense_inter}_pt_m{r}", "ffn",
+         {"max_rows": r, "inter": g.dense_inter, "fp8_only": "prefill", "tensor_scales": True},
+         lambda: ffn.compile_glm_ffn_aot(g, inter=g.dense_inter, max_rows=r, fp8_only="prefill",
+                                         tensor_scales=True)),
+        (f"index_topk_decode_m{r}", "index_topk", {"mode": "decode", "max_rows": r, "max_pages": index_pages},
+         lambda: idx.compile_glm_index_topk_aot(g, max_rows=r, max_pages=index_pages, mode="decode")),
+        (f"sparse_mla_decode_m{r}", "sparse_mla",
+         {"route": "decode", "max_rows": r, "plan_capacity_rows": 64},
+         lambda sm_count=None: mla.compile_glm_sparse_mla_aot(
+             g, route="decode", max_rows=r, plan_capacity_rows=64, sm_count=sm_count)),
+    ]
+    kv_entries = []
+    for stem, op, params, _ in out:
+        if op == "producer":
+            if params.get("fp8_only") == "decode":
+                kv_entries.append((stem, op, params, functools.partial(_shared.compile_glm_w8_m128, "producer", g)))
+            else:
+                kv_entries.append((stem, op, params, functools.partial(attn.compile_glm_producer_aot, g, max_rows=r)))
+        elif op == "sparse_mla":
+            kv_entries.append((stem, op, params, functools.partial(
+                mla.compile_glm_sparse_mla_aot, g, route="decode", max_rows=r, plan_capacity_rows=64)))
+    return out + mla_kv_variants(kv_entries, kv_caches, rope=True)
+
+
+def glm_head_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
+    """One GPU's share of a two-GPU GLM 5.3 m128 head-split decode table."""
+    keep = ("producer_m", "producer_bf16_m", "producer_kv", "producer_bf16_kv", "o_m", "o_bf16_m", "ffn_i", "sparse_mla_")
+    return [item for item in glm_wide_decode_programs(g, decode_rows, wide_rows, max_context, kv_caches)
             if item[0].startswith(keep)]
 
 
@@ -1503,6 +1690,9 @@ def glmf_kv_variants(g, entries, kv_caches):
 
     def compiler(op, params):
         if op == "mla_producer":
+            if params.get("max_rows") == 128 and params.get("fp8_only") == "decode":
+                from live_programs import _shared
+                return functools.partial(_shared.compile_glmf_mla_producer_w8_m128, g)
             return functools.partial(glmf.compile_glmf_mla_producer_aot, g, **params)
         route = params["route"]
         return functools.partial(mla.compile_glm_sparse_mla_aot, g, route=route, max_rows=params["max_rows"],
@@ -1527,10 +1717,13 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
     from b12x.integration.cuteafd import dsv4_mhc as mhc
     from b12x.integration.cuteafd import glm_sparse_mla as mla
     from b12x.integration.cuteafd import glmf
+    from live_programs import _shared
 
     mg = glmf.mhc_geometry(g)
     pool_pages = -(-max_context // (g.index_kpool * PAGE_ROWS))
     r = int(wide_rows)
+    w8_128 = r == _shared.WIDE_DECODE_ROWS
+    w8_meta = {"decode_gemv_rows": r} if w8_128 else {}
     out = [
         (f"index_producer_m{r}", "index_producer", {"max_rows": r},
          lambda: glmf.compile_glmf_index_producer_aot(g, max_rows=r)),
@@ -1544,28 +1737,33 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
                                                 wide_partials_per_cta=25, wide_min_rows=64)),
         (f"kda_m{r}", "kda", {"max_rows": r, "fp8": True, "seq_ctas": 8, "decode_tiles": True},
          lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8=True, seq_ctas=8, decode_tiles=True)),
-        (f"kda_w8_m{r}", "kda", {"max_rows": r, "fp8_only": "decode"},
-         lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode")),
+        (f"kda_w8_m{r}", "kda", {"max_rows": r, "fp8_only": "decode", **w8_meta},
+         (lambda: _shared.compile_glmf_kda_w8_m128(g)) if w8_128
+         else (lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode"))),
         (f"kda_s16_m{r}", "kda", {"max_rows": r, "fp8": True, "state_dtype": "bfloat16", "state_rounding": "window",
                                  "seq_ctas": 8, "decode_tiles": True},
          lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8=True, state_dtype="bfloat16", state_rounding="window",
                                          seq_ctas=8, decode_tiles=True)),
         (f"kda_w8_s16_m{r}", "kda", {"max_rows": r, "fp8_only": "decode", "state_dtype": "bfloat16",
-                                     "state_rounding": "window"},
-         lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", state_dtype="bfloat16",
-                                         state_rounding="window")),
-        (f"mla_producer_m{r}", "mla_producer", {"max_rows": r, "fp8_only": "decode"},
-         lambda: glmf.compile_glmf_mla_producer_aot(g, max_rows=r, fp8_only="decode")),
-        (f"o_m{r}", "o", {"max_rows": r, "fp8_only": "decode"},
-         lambda: glmf.compile_glmf_o_aot(g, max_rows=r, fp8_only="decode")),
+                                     "state_rounding": "window", **w8_meta},
+         (lambda: _shared.compile_glmf_kda_w8_m128(g, state_dtype="bfloat16", state_rounding="window")) if w8_128
+         else (lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", state_dtype="bfloat16",
+                                                 state_rounding="window"))),
+        (f"mla_producer_m{r}", "mla_producer", {"max_rows": r, "fp8_only": "decode", **w8_meta},
+         (lambda: _shared.compile_glmf_mla_producer_w8_m128(g)) if w8_128
+         else (lambda: glmf.compile_glmf_mla_producer_aot(g, max_rows=r, fp8_only="decode"))),
+        (f"o_m{r}", "o", {"max_rows": r, "fp8_only": "decode", **w8_meta},
+         (lambda: _shared.compile_glmf_o_w8_m128(g)) if w8_128
+         else (lambda: glmf.compile_glmf_o_aot(g, max_rows=r, fp8_only="decode"))),
         # Wide execution preserves the m64 numerical domain and selected recipe.
         (f"sparse_mla_decode_m{r}", "sparse_mla", {"route": "decode", "max_rows": r, "plan_capacity_rows": 64},
          lambda sm_count=None: mla.compile_glm_sparse_mla_aot(g, route="decode", max_rows=r, name="glmf_sparse_mla",
                                                 fp32_partials=True, plan_capacity_rows=64, sm_count=sm_count)),
     ]
     for inter in (g.moe_inter, g.dense_inter):
-        out.append((f"ffn_i{inter}_m{r}", "ffn", {"max_rows": r, "inter": inter, "fp8_only": "decode"},
-                    lambda i=inter: glmf.compile_glmf_ffn_aot(g, inter=i, max_rows=r, fp8_only="decode")))
+        out.append((f"ffn_i{inter}_m{r}", "ffn", {"max_rows": r, "inter": inter, "fp8_only": "decode", **w8_meta},
+                    (lambda i=inter: _shared.compile_glmf_ffn_w8_m128(g, inter=i)) if w8_128
+                    else (lambda i=inter: glmf.compile_glmf_ffn_aot(g, inter=i, max_rows=r, fp8_only="decode"))))
     # The commits read the speculative step's records: r rows per layer (glmf_kda_commit's 64).
     for stem, params, state in (("kda_commit", {}, "float32"), ("kda_commit_s16", {"state_dtype": "bfloat16"}, "bfloat16")):
         out.append((f"{stem}_m{r}", "kda_commit", {**params, "replay_rows": r},
@@ -1575,6 +1773,37 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
         out.append((f"{stem}_m{r}", "kda_commit", {"index_cache": "compact", **params, "replay_rows": r},
                     lambda s=state: glmf.compile_glmf_kda_commit_c_aot(g, state_dtype=s, replay_rows=r)))
     return out + glmf_kv_variants(g, out, kv_caches)
+
+
+def glmf2_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
+    """One GPU's share of a two-GPU GLM 5.3 Flash m128 head-split decode table (``glmf2_*_m128``)."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import glmf
+    from live_programs import _shared
+
+    keep = ("kda_m", "kda_w8_m", "kda_commit", "mla_producer_m", "mla_producer_kv", "o_m", "sparse_mla_", "ffn_i")
+    r = int(wide_rows)
+    w8_128 = r == _shared.WIDE_DECODE_ROWS
+    w8_meta = {"decode_gemv_rows": r} if w8_128 else {}
+    programs = [
+        item for item in glmf_wide_decode_programs(g, decode_rows, wide_rows, max_context, kv_caches)
+        if item[0].startswith(keep) and not item[0].startswith("kda_commit_c") and "_s16" not in item[0]
+    ]
+    programs.append((f"kda_w8_norm_m{r}", "kda",
+                     {"max_rows": r, "fp8_only": "decode", "output_kind": "norm", **w8_meta},
+                     (lambda: _shared.compile_glmf_kda_w8_m128(g, output_kind="norm")) if w8_128
+                     else (lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", output_kind="norm"))))
+    programs.append((f"kda_output_rows_m{r}", "kda_output_rows",
+                     {"max_rows": r, "fp8_only": "decode", **w8_meta},
+                     (lambda: _shared.compile_glmf_kda_output_rows_m128(g)) if w8_128
+                     else (lambda: glmf.compile_glmf_kda_output_rows_aot(g, max_rows=r, fp8_only="decode"))))
+    programs.append((f"kda_w8_f32_m{r}", "kda",
+                     {"max_rows": r, "fp8_only": "decode", "output_dtype": "float32", **w8_meta},
+                     (lambda: _shared.compile_glmf_kda_w8_m128(g, output_dtype="float32")) if w8_128
+                     else (lambda: glmf.compile_glmf_kda_aot(
+                         g, max_rows=r, fp8_only="decode", output_dtype="float32"))))
+    return programs
 
 
 def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
@@ -1819,6 +2048,135 @@ def ml4_context_split_programs(g, decode_rows: int, max_context: int, kv_caches=
         variants += mla_kv_variants([item for item in out if item[1] == "sparse_mla_partial" and item[2]["rope"] == rope],
                                     kv_caches, rope)
         variants += mla_gather_kv_variants(f"paged_staging_gather_kv{tag}", kv_caches, rope)
+    return out + variants
+
+
+def ml4_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
+    """Mistral Large 4 m128 decode/verify programs preserving m64's numerical route across 1..=128."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import glm_indexer as idx
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+    from live_programs import _shared
+
+    r = int(wide_rows)
+    if r != _shared.WIDE_DECODE_ROWS:
+        raise ValueError(f"Mistral Large 4 wide decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
+    rope_g = ml4.rope_attention(g)
+    index_pages = -(-max_context // PAGE_ROWS)
+    out = [
+        (f"router_scores_m{r}", "router_scores", {"max_rows": r, "skinny_max_rows": r},
+         lambda: _shared.compile_router_scores_m128(rope_g, name="glm_router_scores")),
+    ]
+    for rope in (True, False):
+        tag = "" if rope else "_nope"
+        out += [
+            (f"query_scale{tag}_m{r}", "query_scale", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_query_scale_aot(g, rope=rope, max_rows=r)),
+            (f"rank_pack{tag}_m{r}", "rank_pack", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_rank_pack_aot(g, rope=rope, max_rows=r)),
+            (f"absorb{tag}_m{r}", "absorb", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_kv_b_aot(g, stage="absorb", rope=rope, max_rows=r)),
+            (f"index_post{tag}_m{r}", "index_post", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_index_post_aot(g, rope=rope, max_rows=r)),
+            (f"sparse_mla{tag}_decode_m{r}", "sparse_mla",
+             {"rope": rope, "route": "decode", "max_rows": r, "plan_capacity_rows": 64},
+             functools.partial(ml4.compile_sparse_mla_aot, g, rope=rope, route="decode",
+                               max_rows=r, plan_capacity_rows=64)),
+        ]
+    out += [
+        (f"values_m{r}", "values", {"max_rows": r},
+         lambda: ml4.compile_kv_b_aot(g, stage="values", rope=True, max_rows=r)),
+        (f"index_query_scale_m{r}", "query_scale", {"rope": False, "heads": g.index_heads, "max_rows": r},
+         lambda: ml4.compile_query_scale_aot(g, rope=False, max_rows=r, heads=g.index_heads,
+                                             head_dim=g.index_head_dim)),
+        (f"index_q_m{r}", "index_q",
+         {"mode": "decode", "max_rows": r, "fp8_weights": "only", "decode_gemv_rows": r},
+         lambda: _shared.compile_ml4_index_q_w8_m128(g)),
+        (f"index_layer_norm_m{r}", "layer_norm", {"width": g.hidden, "max_rows": r},
+         lambda: ml4.compile_layer_norm_aot(width=g.hidden, max_rows=r, eps=g.index_norm_eps)),
+        (f"index_topk_decode_m{r}", "index_topk", {"mode": "decode", "max_rows": r, "max_pages": index_pages},
+         lambda: idx.compile_glm_index_topk_aot(rope_g, max_rows=r, max_pages=index_pages, mode="decode")),
+    ]
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_variants([
+            (stem, op, params, thunk if op == "sparse_mla" else functools.partial(ml4.compile_rank_pack_aot, g, **params))
+            for stem, op, params, thunk in out if op in ("rank_pack", "sparse_mla") and params["rope"] == rope],
+            kv_caches, rope)
+    return out + variants
+
+
+def ml4_head_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, kv_caches=("fp8",)):
+    """One GPU's share of Mistral Large 4's two-GPU m128 head-split decode table (``ml42_*_m128``)."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+
+    r = int(wide_rows)
+    out = []
+    for rope in (True, False):
+        tag = "" if rope else "_nope"
+        combined = 2 * g.heads * (g.kv_lora_rank + (g.qk_rope_dim if rope else 0))
+        out += [
+            (f"query_scale{tag}_m{r}", "query_scale", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_query_scale_aot(g, rope=rope, max_rows=r)),
+            (f"absorb{tag}_m{r}", "absorb", {"rope": rope, "max_rows": r},
+             lambda rope=rope: ml4.compile_kv_b_aot(g, stage="absorb", rope=rope, max_rows=r)),
+            (f"absorb{tag}_context_m{r}", "absorb", {"rope": rope, "max_rows": r, "query_row": combined},
+             lambda rope=rope, c=combined: ml4.compile_kv_b_aot(g, stage="absorb", rope=rope,
+                                                                max_rows=r, query_row=c)),
+            (f"sparse_mla{tag}_decode_m{r}", "sparse_mla",
+             {"rope": rope, "route": "decode", "max_rows": r, "plan_capacity_rows": 64},
+             functools.partial(ml4.compile_sparse_mla_aot, g, rope=rope, route="decode",
+                               max_rows=r, plan_capacity_rows=64)),
+        ]
+        if rope:
+            out.append((f"query_scale_context_m{r}", "query_scale",
+                        {"rope": True, "max_rows": r, "query_row": combined},
+                        lambda c=combined: ml4.compile_query_scale_aot(g, rope=True, max_rows=r, query_row=c)))
+    out.append((f"values_m{r}", "values", {"max_rows": r},
+                lambda: ml4.compile_kv_b_aot(g, stage="values", rope=True, max_rows=r)))
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_variants([item for item in out if item[1] == "sparse_mla" and item[2]["rope"] == rope],
+                                    kv_caches, rope)
+    return out + variants
+
+
+def ml4_context_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
+    """Mistral Large 4 m128 context-split decode extras (preserving m64 partial split plans)."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import context_split as split
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+    from live_programs import _shared
+
+    r = int(wide_rows)
+    rope_g, nope_g = ml4.rope_attention(g), ml4.nope_attention(g)
+    pages = -(-max_context // PAGE_ROWS)
+    half = g.heads // 2
+    out = [
+        (f"scored_index_topk_decode_m{r}", "scored_index_topk",
+         {"max_rows": r, "max_pages": pages, "mode": "decode"},
+         lambda: split.compile_scored_index_topk_aot(rope_g, max_rows=r, max_pages=pages)),
+    ]
+    for tag, attention in (("", rope_g), ("_nope", nope_g)):
+        plans = _shared.context_split_partial_plans(attention, r, half)
+        for begin in (0, half):
+            for splits in sorted(set(plans.values())):
+                served = sorted(key for key, s in plans.items() if s == splits)
+                sms_served = sorted({sm for sm, _ in served})
+                out.append((f"sparse_mla{tag}_partial_h{begin}_s{splits}_m{r}", "sparse_mla_partial",
+                            {"max_rows": r, "head_begin": begin, "head_count": half,
+                             "num_splits": splits, "device_sm_counts": sms_served, "rope": not tag,
+                             "row_caps": {str(sm): [cap for s2, cap in served if s2 == sm] for sm in sms_served}},
+                            functools.partial(split.compile_sparse_mla_partial_aot, attention, max_rows=r,
+                                              head_begin=begin, head_count=half, num_splits=splits)))
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_variants([item for item in out if item[1] == "sparse_mla_partial" and item[2]["rope"] == rope],
+                                    kv_caches, rope)
     return out + variants
 
 
@@ -2538,6 +2896,46 @@ def context_split_kv_variants(g, decode_rows: int, max_context: int, kv_caches):
             + mla_gather_kv_variants("paged_staging_gather_kv", kv_caches, rope))
 
 
+def context_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int):
+    """Capacity-scoped m128 context-split decode programs preserving m64 split plans."""
+    if wide_rows <= decode_rows:
+        return []
+    from b12x.integration.cuteafd import context_split as split
+    from live_programs import _shared
+
+    r = int(wide_rows)
+    v4 = hasattr(g, "o_groups")
+    pooled = v4 or hasattr(g, "index_kpool")
+    pages = -(-max_context // (4 if pooled else 1) // PAGE_ROWS)
+    half = g.heads // 2
+    out = [
+        (f"scored_index_topk_decode_m{r}", "scored_index_topk",
+         {"max_rows": r, "max_pages": pages, "mode": "decode"},
+         lambda: split.compile_scored_index_topk_aot(g, max_rows=r, max_pages=pages)),
+    ]
+    plans = _shared.context_split_partial_plans(g, r, half)
+    for begin in (0, half):
+        for splits in sorted(set(plans.values())):
+            served = sorted(key for key, s in plans.items() if s == splits)
+            sms_served = sorted({sm for sm, _ in served})
+            out.append((f"sparse_mla_partial_h{begin}_s{splits}_m{r}", "sparse_mla_partial",
+                        {"max_rows": r, "head_begin": begin, "head_count": half,
+                         "num_splits": splits, "device_sm_counts": sms_served,
+                         "row_caps": {str(sm): [cap for s2, cap in served if s2 == sm] for sm in sms_served}},
+                        functools.partial(split.compile_sparse_mla_partial_aot, g, max_rows=r,
+                                          head_begin=begin, head_count=half, num_splits=splits)))
+    return out
+
+
+def context_split_wide_kv_variants(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches):
+    """GLM 5.3 / GLM 5.3 Flash (NoPE) m128 context-split partial KV variants."""
+    if wide_rows <= decode_rows:
+        return []
+    rope = not hasattr(g, "index_kpool")
+    return mla_kv_variants([item for item in context_split_wide_decode_programs(g, decode_rows, wide_rows, max_context)
+                            if item[1] == "sparse_mla_partial"], kv_caches, rope)
+
+
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
     if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo"}:
@@ -2804,6 +3202,7 @@ def build_worklist(args, props):
             manifest["families"][name] = {"scale_block": 128, "decode_rows": 64}
             work += [(name, *item) for item in native_attention_programs()]
             work += [(name, *item) for item in native_attention_prefill_programs()]
+            work += [(name, *item) for item in native_attention_wide_decode_programs()]
             continue
         if name in ("glmf_stage", "glmf2_stage"):
             g = GLM53_FLASH
@@ -3001,8 +3400,56 @@ def build_worklist(args, props):
         work += [("glmf", *item) for item in glmf_wide_decode_programs(GLM53_FLASH, args.decode_rows,
                                                                        args.glmf_wide_decode_rows, geometry_context("glmf", args.max_context),
                                                                        kv_caches["glmf"])]
+    if not args.context_split_only:
+        from live_programs import _shared as _live_shared
+        mla_wide_rows = _live_shared.WIDE_DECODE_ROWS
+        if "glmf2" in geometries:
+            glmf2_wide = dataclasses.replace(GLM53_FLASH, name="glm53_flash_tp2", heads=GLM53_FLASH.heads // 2,
+                                             kda_heads=GLM53_FLASH.kda_heads // 2,
+                                             dense_inter=GLM53_FLASH.dense_inter // 2,
+                                             moe_inter=GLM53_FLASH.moe_inter // 2)
+            work += [("glmf2", *item) for item in glmf2_wide_decode_programs(
+                glmf2_wide, args.decode_rows, args.glmf_wide_decode_rows,
+                geometry_context("glmf2", args.max_context), kv_caches["glmf2"])]
+        if "glm" in geometries:
+            work += [("glm", *item) for item in glm_wide_decode_programs(
+                GLM53, args.decode_rows, mla_wide_rows, geometry_context("glm", args.max_context), kv_caches["glm"])]
+        if "glm2" in geometries:
+            glm2_wide = dataclasses.replace(GLM53, name="glm53_tp2", heads=GLM53.heads // 2,
+                                            dense_inter=GLM53.dense_inter // 2, moe_inter=GLM53.moe_inter // 2)
+            work += [("glm2", *item) for item in glm_head_split_wide_decode_programs(
+                glm2_wide, args.decode_rows, mla_wide_rows, geometry_context("glm2", args.max_context),
+                kv_caches["glm2"])]
+        for stage_name in ("glm_stage", "glm2_stage"):
+            if stage_name in geometries:
+                work += [(stage_name, *item) for item in glm_stage_wide_decode_programs(
+                    glm_stage_geometry(GLM53, stage_name == "glm2_stage"),
+                    args.decode_rows, mla_wide_rows, kv_caches[stage_name])]
+        if "ml4" in geometries:
+            from b12x.integration.cuteafd.mistral_large4 import ML4, ML4_TP2
+            extent = geometry_context("ml4", args.max_context)
+            work += [("ml4", *item) for item in ml4_wide_decode_programs(
+                ML4, args.decode_rows, mla_wide_rows, extent, kv_caches["ml4"])]
+            work += [("ml42", *item) for item in ml4_head_split_wide_decode_programs(
+                ML4_TP2, args.decode_rows, mla_wide_rows, kv_caches["ml4"])]
+        for dsv4_name, dsv4_fam, dsv4_base, is_split in (
+            ("flash", "dsv4f", FLASH, False),
+            ("flash2", "dsv4f2", FLASH, True),
+            ("pro", "dsv4p", PRO, False),
+            ("pro2", "dsv4p2", PRO, True),
+        ):
+            if dsv4_name not in geometries:
+                continue
+            dsv4_g = (dataclasses.replace(dsv4_base, name=f"{dsv4_base.name}_tp2",
+                                          heads=dsv4_base.heads // 2, o_groups=dsv4_base.o_groups // 2,
+                                          moe_inter=dsv4_base.moe_inter // 2) if is_split else dsv4_base)
+            fn = dsv4_head_split_wide_decode_programs if is_split else dsv4_wide_decode_programs
+            work += [(dsv4_fam, *item) for item in fn(
+                dsv4_g, args.decode_rows, mla_wide_rows, geometry_context(dsv4_name, args.max_context))]
     if args.context_split == "on":
         # After every other program, so each existing object and table index is unchanged.
+        from live_programs import _shared as _live_shared
+        mla_wide_rows = _live_shared.WIDE_DECODE_ROWS
         bases = {"flash": FLASH, "pro": PRO, "glm": GLM53, "glmf": GLM53_FLASH}
         families = {"flash": "dsv4f", "pro": "dsv4p", "glm": "glm", "glmf": "glmf"}
         for name in (n for n in geometries if n in bases):
@@ -3025,6 +3472,27 @@ def build_worklist(args, props):
                                         moe_inter=GLM53_FLASH.moe_inter // 2)
             work.append(("glmf2", "kda_commit_c", "kda_commit", {"index_cache": "compact"},
                          lambda: glmf.compile_glmf_kda_commit_c_aot(glmf2)))
+        # Append m128 context-split decode programs after all m64 context-split entries.
+        for name in (n for n in geometries if n in bases):
+            wide_cap = args.glmf_wide_decode_rows if name == "glmf" else mla_wide_rows
+            work += [(families[name], *item) for item in context_split_wide_decode_programs(
+                bases[name], args.decode_rows, wide_cap, geometry_context(name, args.max_context))]
+            if name in ("glm", "glmf"):
+                work += [(families[name], *item) for item in context_split_wide_kv_variants(
+                    bases[name], args.decode_rows, wide_cap, geometry_context(name, args.max_context), kv_caches[name])]
+        if "ml4" in geometries:
+            from b12x.integration.cuteafd.mistral_large4 import ML4
+            work += [("ml4", *item) for item in ml4_context_split_wide_decode_programs(
+                ML4, args.decode_rows, mla_wide_rows, geometry_context("ml4", args.max_context), kv_caches["ml4"])]
+        if "glmf2" in geometries and args.glmf_wide_decode_rows > args.decode_rows:
+            from b12x.integration.cuteafd import glmf
+            glmf2 = dataclasses.replace(GLM53_FLASH, name="glm53_flash_tp2", heads=GLM53_FLASH.heads // 2,
+                                        kda_heads=GLM53_FLASH.kda_heads // 2, dense_inter=GLM53_FLASH.dense_inter // 2,
+                                        moe_inter=GLM53_FLASH.moe_inter // 2)
+            r = int(args.glmf_wide_decode_rows)
+            work.append(("glmf2", f"kda_commit_c_m{r}", "kda_commit",
+                         {"index_cache": "compact", "replay_rows": r},
+                         lambda g2=glmf2, rr=r: glmf.compile_glmf_kda_commit_c_aot(g2, replay_rows=rr)))
     if "exlr8" in geometries:
         # Last, so every other family's objects and table indices are unchanged.
         # The fork owns the program list and its role split.
@@ -3070,6 +3538,8 @@ def build_worklist(args, props):
             ("glm", "glm2", "kimik3", "kimik31", "step5", "step52", "muse", "muse2", "ml4")):
         work += [("native_attention", *item) for item in native_attention_programs()]
         work += [("native_attention", *item) for item in native_attention_prefill_programs()]
+        if any(name in geometries for name in ("glm", "glm2", "ml4")):
+            work += [("native_attention", *item) for item in native_attention_wide_decode_programs()]
     if "minimax" in geometries:
         from export_b12x_exlr8_dense_aot import minimax_programs
         manifest["families"]["minimax"] = {"abi_version": 1}
@@ -3239,12 +3709,18 @@ def build_worklist(args, props):
         elif family in ("glm", "glm2", "glmf", "glmf2") and params["route"] == "prefill":
             continue  # Native Q2P2 serves both precision tiers.
         elif family.startswith("dsv4"):
-            from b12x.integration.cuteafd import dsv4_sparse_mla as v4_mla
             g = {"dsv4f": FLASH, "dsv4p": PRO,
                  "dsv4f2": dsv4_half["flash2"], "dsv4p2": dsv4_half["pro2"]}[family]
-            compile_ = functools.partial(v4_mla.compile_dsv4_sparse_mla_aot, g, route=params["route"],
-                max_rows=params["max_rows"], indexed_width=params["indexed_width"],
-                indexed_page_rows=params["indexed_page_rows"], precision="bf16")
+            if params.get("plan_capacity_rows") == 64:
+                from live_programs import _shared as _live_shared
+                compile_ = functools.partial(_live_shared.compile_dsv4_sparse_mla_decode_m128, g,
+                    indexed_width=params["indexed_width"],
+                    indexed_page_rows=params["indexed_page_rows"], precision="bf16")
+            else:
+                from b12x.integration.cuteafd import dsv4_sparse_mla as v4_mla
+                compile_ = functools.partial(v4_mla.compile_dsv4_sparse_mla_aot, g, route=params["route"],
+                    max_rows=params["max_rows"], indexed_width=params["indexed_width"],
+                    indexed_page_rows=params["indexed_page_rows"], precision="bf16")
         else:
             from b12x.integration.cuteafd import glm_sparse_mla as glm_mla
             g = {"glm": GLM53, "glm2": glm2, "glmf": GLM53_FLASH, "glmf2": glmf2}[family]

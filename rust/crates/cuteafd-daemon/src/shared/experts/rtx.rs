@@ -150,6 +150,10 @@ pub(crate) trait RtxExpertLayer {
     /// Exact device bytes of the execution workspace (scratch and the routed
     /// output) for up to `rows` rows; feeds `ExpertCost`.
     fn workspace_bytes(&self) -> usize;
+    /// Maximum rows per invariant decode launch; larger decode batches are chunked by callers.
+    fn decode_chunk_rows(&self) -> usize {
+        usize::MAX
+    }
     /// Route grouping of the selected live-row package; zero queries the compiled maximum.
     fn group_rows(&self, _rows: usize) -> Result<usize> {
         anyhow::bail!("expert backend does not publish installed grouping metadata")

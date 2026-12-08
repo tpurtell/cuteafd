@@ -19,8 +19,15 @@ pub mod weights;
 
 pub const PAGE_ROWS: u64 = 64;
 pub const DECODE_ROWS: u64 = 64;
+/// Wide decode capacity (`_m128` programs) unlocked by explicit `--decode-rows` > 64.
+pub const WIDE_DECODE_ROWS: u64 = 128;
 pub const DEFAULT_PREFILL_LANES: u64 = 3;
 pub const SKIP_RANKS: usize = 4;
+
+/// Program-table decode capacity serving `rows` live rows (`64` for `<= 64`, `128` for `65..=128`).
+pub const fn decode_program_rows(rows: u64) -> u64 {
+    if rows > DECODE_ROWS { WIDE_DECODE_ROWS } else { DECODE_ROWS }
+}
 
 /// Immutable phase/row pairs avoid pinned-source reuse and host synchronization.
 pub const USAGE_MAX_ROWS: usize = 4096;
@@ -77,12 +84,24 @@ pub fn context_gather(cfg: &GlmDsaConfig, kind: &str) -> String {
 /// The `context` programs of `cfg`, for the fail-closed reason when a build's
 /// manifest lacks them (issue #202).
 pub fn context_program_list(cfg: &GlmDsaConfig) -> String {
+    context_program_list_rows(cfg, DECODE_ROWS)
+}
+
+/// [`context_program_list`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn context_program_list_rows(cfg: &GlmDsaConfig, decode_rows: u64) -> String {
     let family = cfg.program_family();
     let mut names: Vec<String> = CONTEXT_PROGRAMS.iter().map(|n| format!("{family}_{n}")).collect();
     for kind in cfg.attention_kinds() {
         names.push(context_gather(cfg, kind));
         names.push(format!("{family}_{kind}_partial_h0_s*_m64"));
         names.push(format!("{family}_{kind}_partial_h{}_s*_m64", cfg.heads / 2));
+    }
+    if decode_rows > DECODE_ROWS {
+        names.push(format!("{family}_scored_index_topk_decode_m{WIDE_DECODE_ROWS}"));
+        for kind in cfg.attention_kinds() {
+            names.push(format!("{family}_{kind}_partial_h0_s*_m{WIDE_DECODE_ROWS}"));
+            names.push(format!("{family}_{kind}_partial_h{}_s*_m{WIDE_DECODE_ROWS}", cfg.heads / 2));
+        }
     }
     names.join(", ")
 }
@@ -92,18 +111,35 @@ pub fn context_program_list(cfg: &GlmDsaConfig) -> String {
 /// standard auto uses whole-layer owners without replicating the records).
 pub fn context_programs<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = &'n str> + Clone,
     lookup: impl Fn(&str) -> Option<u64>) -> Option<GlmContext> {
+    context_programs_rows(cfg, names, lookup, DECODE_ROWS)
+}
+
+/// [`context_programs`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn context_programs_rows<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = &'n str> + Clone,
+    lookup: impl Fn(&str) -> Option<u64>, decode_rows: u64) -> Option<GlmContext> {
     let family = cfg.program_family();
-    let partial = |kind: &str, begin: usize| names.clone().into_iter()
+    let partial = |kind: &str, begin: usize, rows: usize| names.clone().into_iter()
         .filter(|n| cuteafd_core::coordinator_programs::is_attention_partial(
-            n, family, kind, "", begin, DECODE_ROWS as usize))
+            n, family, kind, "", begin, rows))
         .filter_map(&lookup).max();
     CONTEXT_PROGRAMS.iter().all(|n| lookup(&format!("{family}_{n}")).is_some()).then_some(())?;
+    let mut topk_scratch = lookup(&format!("{family}_{}", CONTEXT_PROGRAMS[0]))?;
     let mut partial_scratch = 0;
     for kind in cfg.attention_kinds() {
         lookup(&context_gather(cfg, kind))?;
-        partial_scratch = partial_scratch.max(partial(kind, 0)?).max(partial(kind, cfg.heads / 2)?);
+        partial_scratch = partial_scratch
+            .max(partial(kind, 0, DECODE_ROWS as usize)?)
+            .max(partial(kind, cfg.heads / 2, DECODE_ROWS as usize)?);
     }
-    Some(GlmContext { selector_tile: None, topk_scratch: lookup(&format!("{family}_{}", CONTEXT_PROGRAMS[0]))?, partial_scratch })
+    if decode_rows > DECODE_ROWS {
+        topk_scratch = topk_scratch.max(lookup(&format!("{family}_scored_index_topk_decode_m{WIDE_DECODE_ROWS}"))?);
+        for kind in cfg.attention_kinds() {
+            partial_scratch = partial_scratch
+                .max(partial(kind, 0, WIDE_DECODE_ROWS as usize)?)
+                .max(partial(kind, cfg.heads / 2, WIDE_DECODE_ROWS as usize)?);
+        }
+    }
+    Some(GlmContext { selector_tile: None, topk_scratch, partial_scratch })
 }
 
 /// Index records per page (64 keys) and their bytes (64 x 128 E4M3, 64 FP32 scales).
@@ -126,7 +162,13 @@ pub fn context_commit_pages(rows: u64) -> u64 {
 /// lengths, its indices/lengths the merged local selection.
 pub fn context_workspace(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, lanes: u64, context: GlmContext)
     -> Vec<(&'static str, u64)> {
-    let (rows, k, half_heads) = (DECODE_ROWS, cfg.index_topk as u64, cfg.heads as u64 / 2);
+    context_workspace_rows(cfg, extent, prefill_rows, DECODE_ROWS, lanes, context)
+}
+
+/// [`context_workspace`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn context_workspace_rows(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, decode_rows: u64,
+    lanes: u64, context: GlmContext) -> Vec<(&'static str, u64)> {
+    let (rows, k, half_heads) = (decode_rows, cfg.index_topk as u64, cfg.heads as u64 / 2);
     let partial = rows * half_heads * (512 * 2 + 4);
     // History pages of either parity, as compact local-page lists.
     let half = extent.div_ceil(PAGE_ROWS).div_ceil(2);
@@ -148,30 +190,50 @@ pub fn context_workspace(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, lan
 /// engine's allocation (`ContextExchange` and staging) both come from this.
 pub fn context_buffers(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, lanes: u64, context: GlmContext)
     -> ContextBuffers {
+    context_buffers_rows(cfg, extent, prefill_rows, DECODE_ROWS, lanes, context)
+}
+
+/// [`context_buffers`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn context_buffers_rows(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, decode_rows: u64,
+    lanes: u64, context: GlmContext) -> ContextBuffers {
     ContextBuffers { staging_unit_bytes: record_page_bytes(cfg) + INDEX_PAGE_BYTES, staging_unit_rows: PAGE_ROWS,
         // Own heads' absorbed BF16 query at the widest latent (576 with RoPE); a partial of
         // 32 heads and its LSE.
         query_row_bytes: cfg.heads as u64 / 2 * cfg.max_latent_dim() as u64 * 2,
         partial_row_bytes: cfg.heads as u64 / 2 * (512 * 2 + 4),
-        candidate_row_bytes: cfg.index_topk as u64 * 8, compiled_extent: extent, decode_rows: DECODE_ROWS,
+        candidate_row_bytes: cfg.index_topk as u64 * 8, compiled_extent: extent, decode_rows,
         // The gather-route prefill never exchanges; decode runs one lane.
-        lanes: 1, workspace_bytes: context_workspace_bytes(cfg, extent, prefill_rows, lanes, context) }
+        lanes: 1, workspace_bytes: context_workspace_bytes_rows(cfg, extent, prefill_rows, decode_rows, lanes, context) }
 }
 
 /// The `context` programs a manifest carries (PROGRAMS.json), as [`context_programs`].
 pub fn manifest_context(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: usize,
     plan: &cuteafd_core::coordinator_programs::AttentionReductionPlan) -> Option<GlmContext> {
+    manifest_context_rows(cfg, manifest, sms, plan, DECODE_ROWS)
+}
+
+/// [`manifest_context`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn manifest_context_rows(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: usize,
+    plan: &cuteafd_core::coordinator_programs::AttentionReductionPlan, decode_rows: u64) -> Option<GlmContext> {
     let programs = manifest["programs"].as_array()?;
     let lookup = |name: &str| programs.iter().find(|p| p["name"].as_str() == Some(name))
         .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0));
     let names = programs.iter().filter_map(|p| p["name"].as_str());
-    let mut context = context_programs(cfg, names, lookup)?;
+    let mut context = context_programs_rows(cfg, names, lookup, decode_rows)?;
+    let topk_name = if decode_rows > DECODE_ROWS {
+        format!("{}_scored_index_topk_decode_m{WIDE_DECODE_ROWS}", cfg.program_family())
+    } else {
+        format!("{}_{}", cfg.program_family(), CONTEXT_PROGRAMS[0])
+    };
     context.selector_tile = cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
-        &programs.iter().find(|p| p["name"] == format!("{}_{}", cfg.program_family(), CONTEXT_PROGRAMS[0]))?["geometry"]).ok()?;
-    context.partial_scratch = cfg.attention_kinds().iter().flat_map(|kind| [0, cfg.heads / 2].map(|begin| (*kind, begin)))
-        .map(|(kind, begin)| {
+        &programs.iter().find(|p| p["name"] == topk_name)?["geometry"]).ok()?;
+    let caps: &[usize] = if decode_rows > DECODE_ROWS { &[DECODE_ROWS as usize, WIDE_DECODE_ROWS as usize] }
+        else { &[DECODE_ROWS as usize] };
+    context.partial_scratch = caps.iter().flat_map(|&cap|
+        cfg.attention_kinds().iter().flat_map(move |kind| [0, cfg.heads / 2].map(move |begin| (cap, *kind, begin))))
+        .map(|(cap, kind, begin)| {
             let name = cuteafd_core::coordinator_programs::attention_partial_program_of(
-                manifest, cfg.program_family(), kind, "", begin, DECODE_ROWS as usize, sms, plan).ok()?;
+                manifest, cfg.program_family(), kind, "", begin, cap, sms, plan).ok()?;
             lookup(&name)
         }).collect::<Option<Vec<_>>>()?.into_iter().max()?;
     Some(context)
@@ -180,6 +242,12 @@ pub fn manifest_context(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: u
 /// Resolve context recipes and scratch on every participating card before choosing operand owners.
 pub fn manifest_context_for_cards(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: &[usize],
     plan: cuteafd_core::coordinator_programs::AttentionReductionPlan) -> anyhow::Result<Option<GlmContext>> {
+    manifest_context_for_cards_rows(cfg, manifest, sms, plan, DECODE_ROWS)
+}
+
+/// [`manifest_context_for_cards`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn manifest_context_for_cards_rows(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: &[usize],
+    plan: cuteafd_core::coordinator_programs::AttentionReductionPlan, decode_rows: u64) -> anyhow::Result<Option<GlmContext>> {
     let mut context: Option<GlmContext> = None;
     for &sm_count in sms {
         let mut selected = manifest.clone();
@@ -188,7 +256,7 @@ pub fn manifest_context_for_cards(cfg: &GlmDsaConfig, manifest: &serde_json::Val
             family: cfg.program_family(), split_family: cfg.split_program_family() };
         cuteafd_core::coordinator_programs::select_core_view_plans(&mut selected, plan,
             |name| family.contains(name))?;
-        let Some(card) = manifest_context(cfg, &selected, sm_count, &plan) else { return Ok(None) };
+        let Some(card) = manifest_context_rows(cfg, &selected, sm_count, &plan, decode_rows) else { return Ok(None) };
         context = Some(match context {
             Some(previous) => GlmContext { selector_tile: card.selector_tile, topk_scratch: previous.topk_scratch.max(card.topk_scratch),
                 partial_scratch: previous.partial_scratch.max(card.partial_scratch) },
@@ -201,14 +269,42 @@ pub fn manifest_context_for_cards(cfg: &GlmDsaConfig, manifest: &serde_json::Val
 /// [`context_workspace`]'s bytes with the engine's allocation floor.
 pub fn context_workspace_bytes(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, lanes: u64, context: GlmContext)
     -> u64 {
-    context_workspace(cfg, extent, prefill_rows, lanes, context).iter().map(|&(_, b)| b.max(FLOOR)).sum()
+    context_workspace_bytes_rows(cfg, extent, prefill_rows, DECODE_ROWS, lanes, context)
+}
+
+/// [`context_workspace_rows`]'s bytes with the engine's allocation floor.
+pub fn context_workspace_bytes_rows(cfg: &GlmDsaConfig, extent: u64, prefill_rows: u64, decode_rows: u64,
+    lanes: u64, context: GlmContext) -> u64 {
+    context_workspace_rows(cfg, extent, prefill_rows, decode_rows, lanes, context)
+        .iter().map(|&(_, b)| b.max(FLOOR)).sum()
 }
 
 /// Program scratch selection mirrors `glm5::engine::workspace_here`. Optional
 /// BF16/per-tensor programs participate when present, even in a mixed checkpoint.
 pub fn step_scratch(cfg: &GlmDsaConfig, split: bool, decode: bool,
     lookup: impl Fn(&str) -> Option<u64>) -> anyhow::Result<GlmScratch> {
-    let (cap, mode) = if decode { ("m64", "decode") } else { ("m4096", "prefill") };
+    step_scratch_rows(cfg, split, decode, DECODE_ROWS, lookup)
+}
+
+/// [`step_scratch`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn step_scratch_rows(cfg: &GlmDsaConfig, split: bool, decode: bool, decode_rows: u64,
+    lookup: impl Fn(&str) -> Option<u64>) -> anyhow::Result<GlmScratch> {
+    if !decode {
+        return step_cap_scratch(cfg, split, "m4096", "prefill", &lookup);
+    }
+    let narrow = step_cap_scratch(cfg, split, "m64", "decode", &lookup)?;
+    if decode_rows <= DECODE_ROWS {
+        return Ok(narrow);
+    }
+    let wide = step_cap_scratch(cfg, split, "m128", "decode", &lookup)?;
+    // Wide decode also requires the invariant m128 skinny router scores export.
+    let router = format!("{}_router_scores_m{WIDE_DECODE_ROWS}", cfg.program_family());
+    lookup(&router).ok_or_else(|| anyhow::anyhow!("{} wide decode needs program {router}", cfg.program_family()))?;
+    Ok(GlmScratch { programs: narrow.programs.max(wide.programs), topk: narrow.topk.max(wide.topk) })
+}
+
+fn step_cap_scratch(cfg: &GlmDsaConfig, split: bool, cap: &str, mode: &str,
+    lookup: &impl Fn(&str) -> Option<u64>) -> anyhow::Result<GlmScratch> {
     if !cfg.variant.is_glm() {
         // Attention through the variant's stage programs (K6 core only): the sparse
         // MLA of both record kinds is the only scratch owner, whole or a head split's share.
@@ -480,10 +576,17 @@ pub fn drafter_staging(snapshot: &std::path::Path, slots: usize, sequences: usiz
 
 pub fn manifest_scratch(cfg: &GlmDsaConfig, split: bool, manifest: &serde_json::Value)
     -> anyhow::Result<[GlmScratch; 2]> {
+    manifest_scratch_rows(cfg, split, DECODE_ROWS, manifest)
+}
+
+/// [`manifest_scratch`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn manifest_scratch_rows(cfg: &GlmDsaConfig, split: bool, decode_rows: u64, manifest: &serde_json::Value)
+    -> anyhow::Result<[GlmScratch; 2]> {
     let programs = manifest["programs"].as_array().ok_or_else(|| anyhow::anyhow!("program manifest has no programs"))?;
     let lookup = |name: &str| programs.iter().find(|p| p["name"].as_str() == Some(name))
         .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0));
-    Ok([step_scratch(cfg, split, true, lookup)?, step_scratch(cfg, split, false, lookup)?])
+    Ok([step_scratch_rows(cfg, split, true, decode_rows, lookup)?,
+        step_scratch_rows(cfg, split, false, decode_rows, lookup)?])
 }
 
 /// Local package arithmetic, including its input and routed-partial representation.

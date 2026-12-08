@@ -77,6 +77,9 @@ pub(crate) struct EngineArgs {
     /// Independently outstanding units; defaults to one locally, two below six Sparks, three otherwise.
     #[arg(long)]
     pub prefill_waves: Option<usize>,
+    /// Maximum decode/verify batch rows (`auto` = 64, or explicit `1..=128`).
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     /// Sequences that can be resident at once (compressor state slots).
     #[arg(long, default_value_t = 8)]
     pub max_sequences: usize,
@@ -208,11 +211,27 @@ pub(crate) struct GoldenArgs {
 
 /// The V4 decode/verify programs whose exports branch on their live `rows` scalar.
 fn exact_row_programs(family: &str, decode_rows: u64) -> Vec<String> {
-    ["compressor_decode_c4", "compressor_decode_c128", "compressor_continuation_c4",
-        "compressor_continuation_c128", "router_scores", "expert_input_quant"].iter()
-        .map(|name| format!("{family}_{name}"))
-        .chain(std::iter::once(format!("{family}_shared_ffn_m{decode_rows}")))
-        .collect()
+    let mut names = vec![format!("{family}_expert_input_quant"), format!("{family}_shared_ffn_m{decode_rows}")];
+    if decode_rows > 64 {
+        names.push(format!("{family}_router_scores_m{decode_rows}"));
+        for name in ["compressor_decode_c4", "compressor_decode_c128",
+            "compressor_continuation_c4", "compressor_continuation_c128"] {
+            names.push(format!("{family}_{name}_m{decode_rows}"));
+        }
+    } else {
+        for name in ["compressor_decode_c4", "compressor_decode_c128",
+            "compressor_continuation_c4", "compressor_continuation_c128", "router_scores"] {
+            names.push(format!("{family}_{name}"));
+        }
+    }
+    names
+}
+
+/// Whether `name` is a wide (`_m128`) decode program kept unloaded on 64-row launches.
+pub(crate) fn is_wide_decode_program(name: &str) -> bool {
+    let base = name.strip_suffix("_live").unwrap_or(name);
+    let base = base.strip_suffix("_bf16").unwrap_or(base);
+    base.ends_with("_m128")
 }
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
@@ -310,6 +329,24 @@ mod prefill_shape_tests {
 impl EngineArgs {
     fn expert_usage_enabled(&self) -> Result<bool> {
         self.expert_usage_reader.configure(self.expert_usage, self.skip_routed_experts).map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) fn resolved_decode_rows(&self, manifest_decode: usize) -> Result<usize> {
+        let max = live_rows::WIDE_DECODE_MAX_ROWS;
+        match self.decode_rows.as_option() {
+            None => Ok(manifest_decode),
+            Some(rows) => {
+                let rows = rows as usize;
+                ensure!((1..=max).contains(&rows),
+                    "DeepSeek V4 --decode-rows {rows} outside 1..={max}");
+                Ok(rows)
+            }
+        }
+    }
+
+    pub(crate) fn program_decode_rows(&self, manifest_decode: usize) -> Result<usize> {
+        let verify = self.resolved_decode_rows(manifest_decode)?;
+        Ok(if verify > manifest_decode { 128 } else { manifest_decode })
     }
 
     fn prefill_shape(&self, compiled_rows: u64, span_rows: Option<u64>)
@@ -449,12 +486,16 @@ pub(crate) fn with_engine<T>(
     let programs = loaded.library.programs()?.with_manifest(&args.manifest)?
         .with_sparse_mla_precision(args.attention_precision, |name| selected.contains(name))?;
     let caps = &loaded.manifest["capacities"];
+    let manifest_decode = caps["decode_rows"].as_u64().context("decode_rows")? as usize;
+    let verify_rows = args.resolved_decode_rows(manifest_decode)?;
+    let decode_rows = args.program_decode_rows(manifest_decode)?;
+    let wide_decode = decode_rows > manifest_decode;
     let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
         crate::shared::memory::device::Device { library: &loaded.library, id: args.device })?);
     let stream = stream_owner.raw;
     // The head split's second GPU and its stream (load kernels, then the engine's).
     // A head split needs its share's programs (`dsv4f2` / `dsv4p2`) in this build.
-    let share_program = format!("{}2_wo_m{}", loaded.family, caps["decode_rows"].as_u64().unwrap_or(64));
+    let share_program = format!("{}2_wo_m{decode_rows}", loaded.family);
     let split_device = match args.split_device {
         Some(device) if programs.spec(&share_program).is_ok() => Some(device),
         Some(device) => {
@@ -469,14 +510,13 @@ pub(crate) fn with_engine<T>(
         family: loaded.family, split_family: split_device.map(|_| split_family.as_str()),
     };
     selected.validate_v4(caps["prefill_rows"].as_u64().context("prefill_rows")?,
-        caps["decode_rows"].as_u64().context("decode_rows")?, programs.names())?;
+        decode_rows as u64, programs.names())?;
     // Exports that branch on their live rows (skinny GEMV, then tensor cores) must keep one
     // route through every decode/verify width. The rest compile one lowering per capacity;
     // `row_invariance_tests` sweeps them all on a GPU.
-    let exact_rows = exact_row_programs(loaded.family,
-        caps["decode_rows"].as_u64().context("decode_rows")?);
+    let exact_rows = exact_row_programs(loaded.family, decode_rows as u64);
     crate::shared::decode_graph::require_exact_decode_rows(&programs,
-        exact_rows.iter().map(String::as_str), caps["decode_rows"].as_u64().context("decode_rows")? as usize)?;
+        exact_rows.iter().map(String::as_str), decode_rows)?;
     let started = Instant::now();
     if let Some(device) = split_device {
         ensure!(device != args.device, "--split-device must differ from --device");
@@ -489,7 +529,9 @@ pub(crate) fn with_engine<T>(
     // `ArchContext` + `ProgramSet`.
     let devices: Vec<i32> = std::iter::once(args.device).chain(split_device).collect();
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&loaded.library, &devices, crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-        let (loaded_count, skipped) = programs.load_matching(|name| selected.contains(name))?;
+        let (loaded_count, skipped) = programs.load_matching(|name| {
+            selected.contains(name) && (wide_decode || !is_wide_decode_program(name))
+        })?;
         tracing::info!(loaded = loaded_count, skipped, elapsed_ms = started.elapsed().as_millis() as u64,
             "DeepSeek V4 programs loaded");
         Ok(())
@@ -507,7 +549,8 @@ pub(crate) fn with_engine<T>(
         .map(|value| value.parse::<u64>().context("CUTEAFD_PREFILL_SPAN_ROWS must be an integer")).transpose()?;
     let prefill = args.prefill_shape(prefill_kernel_rows as u64, span_rows)?;
     let prefill_rows = usize::try_from(prefill.unit_rows)?;
-    let decode_rows = caps["decode_rows"].as_u64().context("decode_rows")? as usize;
+    let spark_backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&loaded.catalog)?;
+    let spark_decode_rows = spark_backend.decode_handoff_rows(u32::try_from(decode_rows)?) as usize;
     let skip = args.skip_routed_experts;
     let peers = args.peers.split(',').filter(|p| !p.is_empty()).map(str::parse)
         .collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
@@ -687,7 +730,7 @@ pub(crate) fn with_engine<T>(
     let (placement, host_prefix, expert_usage, graphs, embedding, model, mut shares) = placement;
     let context_mode = if check_modes(&placement, split_device.is_some(), &loaded.cfg)? {
         Some(cuteafd_loader::placement::families::deepseek_v4::manifest_context(&loaded.manifest, loaded.family,
-            loaded.cfg.n_heads, caps["decode_rows"].as_u64().context("decode_rows")?)
+            loaded.cfg.n_heads, decode_rows as u64)
             .context("context placement without the build's C4 context programs")?)
     } else { None };
     // The solver charged staging over the compiled extent it was given.
@@ -707,7 +750,9 @@ pub(crate) fn with_engine<T>(
         cfg: loaded.cfg.clone(),
         weights: model,
         family: loaded.family,
-        decode_rows: caps["decode_rows"].as_u64().context("decode_rows")? as usize,
+        decode_rows,
+        verify_rows,
+        spark_decode_rows,
         prefill_rows,
         prefill_kernel_rows,
         prefill_waves: usize::try_from(prefill.waves)?,
@@ -811,17 +856,17 @@ pub(crate) fn with_engine<T>(
             layer.experts == cuteafd_loader::placement::ExpertHome::Spark);
         if remote_experts {
             transports.push(SparkLink::new(&loaded.library,
-                spark_world.context("Spark transport needs a declared world")?, &peers, engine.decode_rows as u32,
+                spark_world.context("Spark transport needs a declared world")?, &peers, engine.spark_decode_rows as u32,
                 TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: Duration::from_secs(120), max_frame_bytes: 64 << 20 },
                 loaded.cfg.dim * 2)?);
             transports.push(SparkLink::new_waves(&loaded.library,
-                spark_world.context("Spark transport needs a declared world")?, &peers, engine.prefill_rows.max(engine.decode_rows) as u32,
+                spark_world.context("Spark transport needs a declared world")?, &peers, engine.prefill_rows.max(engine.spark_decode_rows) as u32,
                 TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: Duration::from_secs(120), max_frame_bytes: 64 << 20 },
                 loaded.cfg.dim * 2, engine.prefill_waves, engine.prefill_rows as u32)?);
         }
         for transport in &mut transports { transport.enable_terminal_ownership(loaded.library.clone())?; }
         for (index, transport) in transports.iter_mut().enumerate() {
-            let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
+            let rows = if index == 0 { engine.spark_decode_rows } else { engine.prefill_rows };
             transport.bootstrap(&engine.session_shape(rows)?)?;
         }
         crate::shared::memory_report::release_load_staging(&loaded.library)?;
@@ -832,14 +877,14 @@ pub(crate) fn with_engine<T>(
         for (index, transport) in transports.iter_mut().enumerate() {
             let layer = placement.layers.iter().position(|home|
                 home.experts == cuteafd_loader::placement::ExpertHome::Spark).context("remote V4 layer")?;
-            let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
+            let rows = if index == 0 { engine.spark_decode_rows } else { engine.prefill_rows };
             let kind = if index == 0 { cuteafd_transport::ExpertV2SourceKind::Decode }
                 else { cuteafd_transport::ExpertV2SourceKind::Prefill };
             transport.warm_experts(&engine.session_shape(rows)?, layer, loaded.cfg.n_routed_experts, kind)?;
             let reports = transport.installed_grouping()?;
             for (rank, report) in reports.iter().enumerate() {
                 report.validate_for(identity.as_ref().context("Spark worker identity")?, rank,
-                    engine.decode_rows, engine.local_layers()..loaded.cfg.n_layers)?;
+                    engine.spark_decode_rows, engine.local_layers()..loaded.cfg.n_layers)?;
             }
             if let Some(previous) = &installed {
                 ensure!(previous == &reports, "Spark transports report different installed expert packages");
@@ -1389,12 +1434,33 @@ mod program_selection_tests {
                         let args = line.split("self.run").nth(1).unwrap_or_else(|| line.trim_start().strip_prefix("gather").unwrap());
                         let Some(start) = args.find('"') else {
                             assert!(args.trim() == "_on(0, false, name, pointers, scalars)"
+                                || args.trim().starts_with("_on(rank, false, &router,")
+                                || args.trim().starts_with("_on(0, false, &router,")
+                                || args.trim().starts_with("(&router,")
                                 || (line.trim_start().starts_with("let gather = |name: &str, pool: *mut c_void, staging: *mut c_void|")
                                     && args.trim() == "_on(rank, false, name,"),
                                 "unrecognized nonliteral dispatch: {line}");
                             continue;
                         };
                         let template = args[start + 1..].split('"').next().unwrap();
+                        if template == "router_scores_m{}" {
+                            assert!(selected.contains(&format!("{family}_router_scores_m128"))
+                                && selected.v4_required(4096, 128).contains(&format!("{family}_router_scores_m128")));
+                            checked += 1;
+                            continue;
+                        }
+                        if template.ends_with("_c{ratio}{wide_suffix}") {
+                            for ratio in ["4", "128"] {
+                                let base = template.replace("{ratio}", ratio).replace("{wide_suffix}", "");
+                                let wide = template.replace("{ratio}", ratio).replace("{wide_suffix}", "_m128");
+                                assert!(selected.contains(&format!("{family}_{base}"))
+                                    && required.contains(&format!("{family}_{base}")));
+                                assert!(selected.contains(&format!("{family}_{wide}"))
+                                    && selected.v4_required(4096, 128).contains(&format!("{family}_{wide}")));
+                            }
+                            checked += 1;
+                            continue;
+                        }
                         for (mode, cap) in [("decode", "64"), ("prefill", "4096")] {
                             if template.contains("_decode_") && mode != "decode" { continue; }
                             for attention in ["win", "c4", "c128"] {
@@ -1454,8 +1520,64 @@ mod program_selection_tests {
                     assert_eq!(&error.0, missing);
                     assert!(error.to_string().contains(missing));
                 }
+                let required_wide = selected.v4_required(4096, 128);
+                assert!(required_wide.contains(&format!("{family}_router_scores_m128")));
+                assert!(required_wide.contains(&format!("{family}_producer_m128")));
+                assert!(required_wide.contains(&format!("{family}_compressor_decode_c4_m128")));
+                assert!(required_wide.contains(&format!("{family}_sparse_mla_decode_c4_m128")));
+                if split {
+                    assert!(required_wide.contains(&format!("{split_family}_producer_m128")));
+                    assert!(required_wide.contains(&format!("{split_family}_wo_m128")));
+                    assert!(required_wide.contains(&format!("{split_family}_shared_ffn_m128")));
+                    assert!(required_wide.contains(&format!("{split_family}_sparse_mla_decode_c4_m128")));
+                }
+                selected.validate_v4(4096, 128, &required_wide).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn decode_rows_resolves_auto_and_explicit_128_and_wide_program_classification() -> anyhow::Result<()> {
+        use super::{exact_row_programs, is_wide_decode_program, serve, EngineArgs};
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] engine: EngineArgs }
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["v4", "--snapshot", "/missing", "--native-lib", "/missing.so"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv).unwrap().engine
+        };
+        let mut auto_args = parse(&[]);
+        assert_eq!(auto_args.resolved_decode_rows(64)?, 64);
+        assert_eq!(serve::resolve_decode_rows(&mut auto_args, None)?, 64);
+        for extra in [
+            &["--decode-rows", "128", "--dspark", "--max-sequences", "16"][..],
+            &["--decode-rows", "128", "--dspark", "--max-sequences", "16", "--split-device", "1"][..],
+            &["--decode-rows", "96", "--dspark", "--max-sequences", "16", "--split-device", "1"][..],
+        ] {
+            let mut args = parse(extra);
+            let expected = args.decode_rows.as_option().unwrap();
+            assert_eq!(serve::resolve_decode_rows(&mut args, Some(7))?, expected);
+            assert_eq!(args.resolved_decode_rows(64)?, expected as usize);
+        }
+        let mut too_wide = parse(&["--decode-rows", "256", "--dspark", "--max-sequences", "32"]);
+        assert!(serve::resolve_decode_rows(&mut too_wide, Some(7)).is_err());
+        assert_eq!(exact_row_programs("dsv4f", 64).iter().any(|n| n == "dsv4f_router_scores"), true);
+        assert_eq!(exact_row_programs("dsv4f", 128).iter().any(|n| n == "dsv4f_router_scores_m128"), true);
+        assert_eq!(exact_row_programs("dsv4f", 128).iter().any(|n| n == "dsv4f_compressor_decode_c4_m128"), true);
+        assert!(is_wide_decode_program("dsv4f_producer_m128"));
+        assert!(is_wide_decode_program("dsv4f_sparse_mla_decode_c4_m128_bf16_live"));
+        assert!(!is_wide_decode_program("dsv4f_producer_m64_live"));
+        // V4KvLayout allocates 2 C4 scratch units at DECODE_ROWS=128 (vs 1 at 64) in Context mode.
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v4_snapshot(dir.path());
+        let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(dir.path(), 0)?;
+        let c4_layers = cfg.compress_ratios.iter().filter(|&&r| r == 4).count();
+        let kv64 = cuteafd_loader::serving_capacity::V4KvLayout::new(&cfg, 8, 16, 16, true, 0, 4096, 1, 64)?;
+        let kv128 = cuteafd_loader::serving_capacity::V4KvLayout::new(&cfg, 8, 16, 16, true, 0, 4096, 1, 128)?;
+        let decode_table_delta = (128 - 64) * 16 * 4;
+        assert_eq!(kv128.bytes() - kv64.bytes(), c4_layers * (37_440 + 8_448) + decode_table_delta);
+        Ok(())
     }
 }
 

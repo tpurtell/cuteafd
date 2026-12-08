@@ -152,6 +152,7 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     let mut cli = Cli::try_parse_from(argv)?;
     cli.engine.max_context = case.context as usize;
     crate::commands::bench::assert_resolved_family_seam("deepseek_v4", &["attention-plan-rows"], || {
+    super::serve::resolve_decode_rows(&mut cli.engine, None)?;
     cli.prefix.resolve_entries(cli.engine.max_sequences);
     // The selected model owns caches only for its retained dSpark stages.
     let stages = (0..).take_while(|stage| catalog.tensors().iter()
@@ -168,11 +169,13 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
         }).collect();
     // The planner's EXL3 arena from the same capacity manifests serve-dsv4 reads.
     let prefill = cli.engine.prefill_shape(manifest["capacities"]["prefill_rows"].as_u64().unwrap(), None)?;
-    let max_rows = prefill.unit_rows.max(manifest["capacities"]["decode_rows"].as_u64().unwrap());
+    let manifest_decode = manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize;
+    let decode_rows = cli.engine.resolved_decode_rows(manifest_decode)?;
+    let max_rows = prefill.unit_rows.max(decode_rows as u64);
     let expert_workspace = layout_expert_workspace(case, &catalog, max_rows)?;
     let inputs = admission::Inputs { sms: (0..case.rtx).map(|rank| case.sms(rank)).collect(), cfg: &cfg, catalog: &catalog, manifest: &manifest, family, gpus,
         pending_code, weights_resident: false, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
-        decode_rows: manifest["capacities"]["decode_rows"].as_u64().unwrap() as usize,
+        decode_rows,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: tp1_available.then_some(expert_workspace),
         tp2_workspace: if case.rtx == 2 { cuteafd_loader::serving_capacity::deepseek_v4_tp2_workspace(
             &catalog, Some(case.manifest), max_rows).ok().map(|b| [b; 2]) } else { None },
@@ -560,6 +563,47 @@ fn removed_peer_expert_ranges_has_a_clear_error() {
     let err = Cli::try_parse_from(["serve", "--snapshot", "fixture", "--native-lib", "none", "--peer-expert-ranges"])
         .err().expect("old flag must refuse").to_string();
     assert!(err.contains("GPU1 whole-layer expert ranges were replaced by TP2 halves"), "{err}");
+}
+
+#[test]
+fn planner_equals_runtime_deepseek_v4_decode_rows_128() {
+    use cuteafd_loader::placement::AttentionPlacement;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = synthetic_context(dir.path());
+    cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
+    // Add the wide _m128 decode & context-split programs alongside _m64.
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let programs = manifest["programs"].as_array_mut().unwrap();
+    for (name, scratch) in [
+        ("dsv4f_index_topk_decode_m128", 17_307_648u64),
+        ("dsv4f_scored_index_topk_decode_m128", 18_356_224),
+        ("dsv4f_sparse_mla_partial_h0_s4_m128", 8_000_000),
+        ("dsv4f_sparse_mla_partial_h32_s4_m128", 8_000_000),
+    ] {
+        programs.push(serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch}}));
+    }
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let shared = Shared::open(dir.path()).unwrap();
+    for (rtx, attention) in [(1, AttentionPlacement::Heads), (2, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
+        let case = Case { snapshot: dir.path(), manifest: &manifest_path, rtx, sparks: 2,
+            context: 1_048_576, budget: 32 << 30, peer_budget: None,
+            onboard: Some(OnboardSetting::Layers(2)), dspark: true, tp2_draft: false,
+            exchange_f32: false, physical_sms: Some(188), attention: Some(attention) };
+        let mut options = plan_options(&case, false);
+        let layout_opts = options.layout.as_mut().unwrap();
+        layout_opts.concurrency = 16;
+        layout_opts.decode_rows = 128;
+        let report = shared.input.plan(&options).unwrap();
+        assert!(report.placement_supported, "rtx={rtx} {attention:?}: {:?}", report.hints);
+        let planned_placement = report.solver_placement.as_ref().unwrap();
+        let layout = report.memory_layout.as_ref().unwrap();
+        let runtime = runtime_admission(&shared, &case, layout, true, false, false, &report,
+            &["--max-sequences", "16", "--decode-rows", "128"]).unwrap();
+        assert_eq!(runtime.placement.pool_tokens, planned_placement.pool_tokens,
+            "rtx={rtx} {attention:?} decode_rows=128 pool mismatch");
+        assert_eq!(runtime.placement.onboard_layers, planned_placement.onboard_layers,
+            "rtx={rtx} {attention:?} decode_rows=128 onboard mismatch");
+    }
 }
 
 fn snapshot(model: &str) -> Option<PathBuf> {

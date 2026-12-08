@@ -273,6 +273,206 @@ def ml4_context_split_live_programs(
     return out + variants
 
 
+def ml4_wide_live_decode_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_m128_live`` Mistral Large 4 decode/verify programs preserving m64 routes (#436)."""
+    _require_ml4_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    if r != _shared.WIDE_DECODE_ROWS:
+        raise ValueError(f"Mistral Large 4 wide live decode expects {_shared.WIDE_DECODE_ROWS} rows, got {r}")
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import glm_indexer as idx
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+
+    rope_g = ml4.rope_attention(g)
+    index_pages = -(-int(max_context) // int(page_rows))
+    out = [
+        (f"router_scores_m{r}_live", "router_scores",
+         {"max_rows": r, "skinny_max_rows": r, "live_rows": True},
+         lambda: _shared.compile_router_scores_m128(rope_g, name="glm_router_scores", live_rows=True)),
+    ]
+    kv_entries = {True: [], False: []}
+    for rope in (True, False):
+        tag = "" if rope else "_nope"
+        rp_params = {"rope": rope, "max_rows": r, "live_rows": True}
+        rp_entry = (f"rank_pack{tag}_m{r}_live", "rank_pack", rp_params,
+                    partial(ml4.compile_rank_pack_aot, g, **rp_params))
+        mla_params = {"rope": rope, "route": "decode", "max_rows": r, "plan_capacity_rows": 64, "live_rows": True}
+        mla_compile = partial(ml4.compile_sparse_mla_aot, g, rope=rope, route="decode",
+                              max_rows=r, plan_capacity_rows=64, live_rows=True)
+        mla_entry = (f"sparse_mla{tag}_decode_m{r}_live", "sparse_mla", mla_params, mla_compile)
+        out += [
+            (f"query_scale{tag}_m{r}_live", "query_scale", {"rope": rope, "max_rows": r, "live_rows": True},
+             lambda rope=rope: ml4.compile_query_scale_aot(g, rope=rope, max_rows=r, live_rows=True)),
+            rp_entry,
+            (f"absorb{tag}_m{r}_live", "absorb", {"rope": rope, "max_rows": r, "live_rows": True},
+             lambda rope=rope: ml4.compile_kv_b_aot(g, stage="absorb", rope=rope, max_rows=r, live_rows=True)),
+            (f"index_post{tag}_m{r}_live", "index_post", {"rope": rope, "max_rows": r, "live_rows": True},
+             lambda rope=rope: ml4.compile_index_post_aot(g, rope=rope, max_rows=r, live_rows=True)),
+            mla_entry,
+            (f"sparse_mla{tag}_decode_m{r}_bf16_live", "sparse_mla",
+             {**mla_params, "attention_precision": "bf16"},
+             partial(mla_compile, precision="bf16")),
+        ]
+        kv_entries[rope].extend([rp_entry, mla_entry])
+    out += [
+        (f"values_m{r}_live", "values", {"max_rows": r, "live_rows": True},
+         lambda: ml4.compile_kv_b_aot(g, stage="values", rope=True, max_rows=r, live_rows=True)),
+        (f"index_query_scale_m{r}_live", "query_scale",
+         {"rope": False, "heads": g.index_heads, "max_rows": r, "live_rows": True},
+         lambda: ml4.compile_query_scale_aot(
+             g, rope=False, max_rows=r, heads=g.index_heads, head_dim=g.index_head_dim, live_rows=True)),
+        (f"index_q_m{r}_live", "index_q",
+         {"mode": "decode", "max_rows": r, "fp8_weights": "only", "decode_gemv_rows": r, "live_rows": True},
+         lambda: _shared.compile_ml4_index_q_w8_m128(g, live_rows=True)),
+        (f"index_layer_norm_m{r}_live", "layer_norm", {"width": g.hidden, "max_rows": r, "live_rows": True},
+         lambda: ml4.compile_layer_norm_aot(width=g.hidden, max_rows=r, eps=g.index_norm_eps, live_rows=True)),
+        (f"index_topk_decode_m{r}_live", "index_topk",
+         {"mode": "decode", "max_rows": r, "max_pages": index_pages, "live_rows": True},
+         lambda: idx.compile_glm_index_topk_aot(rope_g, max_rows=r, max_pages=index_pages,
+                                                mode="decode", live_rows=True)),
+    ]
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
+    return out + variants
+
+
+def ml4_head_split_wide_live_programs(g, decode_rows: int, wide_rows: int, kv_caches=("fp8",)):
+    """Zero-waste ``*_m128_live`` TP2 head-split Mistral Large 4 decode programs (``ml42_*_m128_live``)."""
+    _require_ml4_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+
+    out = []
+    kv_entries = {True: [], False: []}
+    for rope in (True, False):
+        tag = "" if rope else "_nope"
+        combined = 2 * g.heads * (g.kv_lora_rank + (g.qk_rope_dim if rope else 0))
+        mla_params = {"rope": rope, "route": "decode", "max_rows": r, "plan_capacity_rows": 64, "live_rows": True}
+        mla_compile = partial(ml4.compile_sparse_mla_aot, g, rope=rope, route="decode",
+                              max_rows=r, plan_capacity_rows=64, live_rows=True)
+        mla_entry = (f"sparse_mla{tag}_decode_m{r}_live", "sparse_mla", mla_params, mla_compile)
+        out += [
+            (f"query_scale{tag}_m{r}_live", "query_scale", {"rope": rope, "max_rows": r, "live_rows": True},
+             lambda rope=rope: ml4.compile_query_scale_aot(g, rope=rope, max_rows=r, live_rows=True)),
+            (f"absorb{tag}_m{r}_live", "absorb", {"rope": rope, "max_rows": r, "live_rows": True},
+             lambda rope=rope: ml4.compile_kv_b_aot(g, stage="absorb", rope=rope, max_rows=r, live_rows=True)),
+            (f"absorb{tag}_context_m{r}_live", "absorb",
+             {"rope": rope, "max_rows": r, "query_row": combined, "live_rows": True},
+             lambda rope=rope, c=combined: ml4.compile_kv_b_aot(
+                 g, stage="absorb", rope=rope, max_rows=r, query_row=c, live_rows=True)),
+            mla_entry,
+            (f"sparse_mla{tag}_decode_m{r}_bf16_live", "sparse_mla",
+             {**mla_params, "attention_precision": "bf16"},
+             partial(mla_compile, precision="bf16")),
+        ]
+        if rope:
+            out.append((
+                f"query_scale_context_m{r}_live",
+                "query_scale",
+                {"rope": True, "max_rows": r, "query_row": combined, "live_rows": True},
+                lambda c=combined: ml4.compile_query_scale_aot(
+                    g, rope=True, max_rows=r, query_row=c, live_rows=True),
+            ))
+        kv_entries[rope].append(mla_entry)
+    out.append((
+        f"values_m{r}_live",
+        "values",
+        {"max_rows": r, "live_rows": True},
+        lambda: ml4.compile_kv_b_aot(g, stage="values", rope=True, max_rows=r, live_rows=True),
+    ))
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
+    return out + variants
+
+
+def ml4_context_split_wide_live_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_m128_live`` context-split Mistral Large 4 decode programs preserving m64 split plans."""
+    _require_ml4_decode_rows(decode_rows)
+    if int(wide_rows) <= int(decode_rows):
+        return []
+    r = int(wide_rows)
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd import context_split as split
+    from b12x.integration.cuteafd import mistral_large4 as ml4
+
+    rope_g, nope_g = ml4.rope_attention(g), ml4.nope_attention(g)
+    pages = -(-int(max_context) // int(page_rows))
+    half = g.heads // 2
+    out = [
+        (f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
+         {"max_rows": r, "max_pages": pages, "mode": "decode", "live_rows": True},
+         lambda: split.compile_scored_index_topk_aot(rope_g, max_rows=r, max_pages=pages,
+                                                     mode="decode", live_rows=True)),
+    ]
+    kv_partials = {True: [], False: []}
+    for tag, rope, attention in (("", True, rope_g), ("_nope", False, nope_g)):
+        plans = _shared.context_split_partial_plans(attention, r, half)
+        for begin in (0, half):
+            for splits in sorted(set(plans.values())):
+                served = sorted(key for key, s in plans.items() if s == splits)
+                sms_served = sorted({sm for sm, _ in served})
+                params = {
+                    "max_rows": r,
+                    "head_begin": begin,
+                    "head_count": half,
+                    "num_splits": splits,
+                    "device_sm_counts": sms_served,
+                    "rope": rope,
+                    "row_caps": {str(sm): [cap for s2, cap in served if s2 == sm] for sm in sms_served},
+                    "live_rows": True,
+                }
+                base_compile = partial(
+                    split.compile_sparse_mla_partial_aot,
+                    attention,
+                    max_rows=r,
+                    head_begin=begin,
+                    head_count=half,
+                    num_splits=splits,
+                    live_rows=True,
+                )
+                entry = (
+                    f"sparse_mla{tag}_partial_h{begin}_s{splits}_m{r}_live",
+                    "sparse_mla_partial",
+                    params,
+                    base_compile,
+                )
+                out.append(entry)
+                kv_partials[rope].append(entry)
+                out.append((
+                    f"sparse_mla{tag}_partial_h{begin}_s{splits}_m{r}_bf16_live",
+                    "sparse_mla_partial",
+                    {**params, "attention_precision": "bf16"},
+                    partial(base_compile, precision="bf16"),
+                ))
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_live_variants(kv_partials[rope], kv_caches, rope=rope)
+    return out + variants
+
+
 def ml4_shared_live_selector(*, wants_dense: bool):
     """Select exact-row shared programs (``native_attention``, ``draft_bf16``,
     ``dense_trellis_k6``) that Mistral Large 4 bucketed decode graphs launch (#309 / #315).
@@ -298,7 +498,7 @@ def ml4_shared_live_selector(*, wants_dense: bool):
             match = _shared.NATIVE_FP8_SUFFIX.fullmatch(suffix)
             return (
                 match is not None
-                and int(match.group(3)) == 64
+                and int(match.group(3)) in (64, _shared.WIDE_DECODE_ROWS)
                 and (int(match.group(1)), int(match.group(2))) in fp8_shapes
             )
         if family == "draft_bf16" and op == "bf16_projection":
@@ -351,6 +551,24 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 ("ml4", *item)
                 for item in ml4_context_split_live_programs(
                     ML4, decode_rows, extent, kv_caches, page_rows=ctx.page_rows
+                )
+            ]
+        wide_rows = _shared.WIDE_DECODE_ROWS
+        work += [
+            ("ml4", *item)
+            for item in ml4_wide_live_decode_programs(
+                ML4, decode_rows, wide_rows, extent, kv_caches, page_rows=ctx.page_rows
+            )
+        ]
+        work += [
+            ("ml42", *item)
+            for item in ml4_head_split_wide_live_programs(ML4_TP2, decode_rows, wide_rows, kv_caches)
+        ]
+        if ctx.context_split == "on":
+            work += [
+                ("ml4", *item)
+                for item in ml4_context_split_wide_live_programs(
+                    ML4, decode_rows, wide_rows, extent, kv_caches, page_rows=ctx.page_rows
                 )
             ]
     _shared.append_live_twins(work, ml4_shared_live_selector(wants_dense=wants_dense))

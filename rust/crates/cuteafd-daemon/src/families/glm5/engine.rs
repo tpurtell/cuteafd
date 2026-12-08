@@ -112,8 +112,8 @@ type Dev<'a> = DeviceAllocation<'a>;
 
 pub(crate) const PAGE_ROWS: usize = 64;
 
-/// Statuses follow the ids in a decode workspace's `select` buffer at a fixed offset.
-const SELECT_STATUS_OFFSET: usize = DECODE_ROWS * 4;
+/// Statuses follow the ids in a decode workspace's `select` buffer at a `decode_rows * 4` offset.
+fn select_status_offset(decode_rows: usize) -> usize { decode_rows * 4 }
 /// One FP8 latent record with RoPE (656 B), which GLM 5.3's native prefill kernel reads. Every
 /// other size comes from the configuration ([`GlmDsaConfig::record_bytes`]).
 pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.record_bytes();
@@ -123,8 +123,27 @@ pub(crate) const INDEX_PAGE_BYTES: usize = 8448;
 const MAX_RANKS: usize = crate::shared::spark_intake::MAX_INTAKE_RANKS;
 /// Ranks whose (zero) partials a skipped exchange uploads: the TP4 layout.
 const SKIP_RANKS: usize = cuteafd_loader::placement::families::glm5::SKIP_RANKS;
-/// Rows of the decode-route programs (`_m64`), imported from loader `glm_graphs`.
+/// Rows of the default decode-route programs (`_m64`), imported from loader `glm_graphs`.
 pub(crate) const DECODE_ROWS: usize = cuteafd_loader::serving_capacity::glm_graphs::DECODE_ROWS;
+/// Rows of the wide decode-route programs (`_m128`).
+pub(crate) const WIDE_DECODE_ROWS: usize = cuteafd_loader::placement::families::glm5::WIDE_DECODE_ROWS as usize;
+
+/// Decode program capacity suffix for `rows` (`"m64"` for `1..=64`, `"m128"` for `65..=128`).
+pub(crate) fn decode_cap(rows: usize) -> &'static str {
+    if rows > DECODE_ROWS { "m128" } else { "m64" }
+}
+
+/// True for decode-route capacity tags (`"m64"` or `"m128"`), false for prefill (`"m4096"`).
+pub(crate) fn is_decode_cap(cap: &str) -> bool {
+    cap != "m4096"
+}
+
+/// True for wide-decode-only (`*_m128`) program exports excluded on 64-row launches.
+pub(crate) fn is_wide_decode_program(name: &str) -> bool {
+    let base = name.strip_suffix("_live").unwrap_or(name);
+    let base = base.strip_suffix("_f32").or_else(|| base.strip_suffix("_bf16")).unwrap_or(base);
+    base.ends_with("_m128")
+}
 /// Fewest rows per lane worth another exchange per layer.
 const MIN_LANE_ROWS: usize = 256;
 
@@ -678,6 +697,12 @@ pub(crate) struct GlmEngine<'a> {
     stream_owner: Rc<crate::shared::memory::device::Stream<'a>>,
     pub max_context: usize,
     pub prefill_rows: usize,
+    /// Compiled decode workspace/program capacity (`64` or `128`).
+    pub decode_rows: usize,
+    /// Resolved serving decode/verify row cap (`1..=decode_rows`).
+    pub verify_rows: usize,
+    /// Maximum rows per Spark decode handoff (`64` on EXLR8, `decode_rows` on EXL3/FP8).
+    pub spark_decode_rows: usize,
     packed_row_cap: Cell<Option<usize>>,
     packed_fallback_reason: RefCell<String>,
     pub pages: usize,
@@ -922,7 +947,7 @@ impl<'a> GlmEngine<'a> {
         let (kv, index, cos_sin) = caches(library, &cfg, &weights.layers, local, max_context, weights.rope_alpha.as_ref(), cos_sin)?;
         let device = library.cuda_get_device()?;
         Ok(Self { admitted_host_config: None, max_pool_tokens_no_onboard: None, packed_row_cap: Cell::new(None), packed_fallback_reason: RefCell::new(String::new()), quantize_grid, device, exlr8_prefill_activations: super::Exlr8PrefillActivations::A16, native_experts: Vec::new(), native_dense: Vec::new(), native_scratch: Vec::new(), core_programs: Vec::new(), core_admission: None, peer: None, exchange: None, tp2: None, whole: None, tp2_exchange: ExchangeDtype::Bf16, force_route_check: Cell::new(false), context_mode, context: None, layer_execution: None,
-            context_units: RefCell::new(Vec::new()), library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, pages, kv, index, cos_sin,
+            context_units: RefCell::new(Vec::new()), library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, decode_rows: DECODE_ROWS, verify_rows: DECODE_ROWS, spark_decode_rows: DECODE_ROWS, pages, kv, index, cos_sin,
             decode_workspace: RefCell::new(None), prefill_slots: RefCell::new(Vec::new()),
             prefill_lanes, depth,
             staged: Cell::new(library.cuda_event_create_ordering()?),
@@ -973,7 +998,7 @@ impl<'a> GlmEngine<'a> {
             if let Some(admitted) = admitted {
                 let span = cuteafd_loader::placement::families::glm5::prefill_span(
                     self.prefill_rows as u64, self.prefill_lanes as u64) as usize;
-                ensure!(admitted.retained_rows == if admitted.body.is_empty() && admitted.native.is_empty() { 0 } else { DECODE_ROWS + span },
+                ensure!(admitted.retained_rows == if admitted.body.is_empty() && admitted.native.is_empty() { 0 } else { self.decode_rows + span },
                     "GLM K6 retained row reserve differs from admission");
             }
             if let Some(admission) = admission.as_ref() {
@@ -982,16 +1007,16 @@ impl<'a> GlmEngine<'a> {
                 }))?;
             }
             let programs = self.on(rank, || super::core_runtime::CorePrograms::new(self.programs, &self.cfg,
-                layers, self.prefill_rows, self.ranks(), admitted))?;
+                layers, self.decode_rows, self.prefill_rows, self.ranks(), admitted))?;
             if let (Some(admitted), Some(exchange)) = (admitted, &self.exchange) {
-                let prefix = self.prefill_rows.max(DECODE_ROWS) * self.cfg.hidden * self.tp2_exchange.element_bytes();
+                let prefix = self.prefill_rows.max(self.decode_rows) * self.cfg.hidden * self.tp2_exchange.element_bytes();
                 ensure!(exchange.slot_bytes().checked_sub(prefix).and_then(|n| n.checked_mul(4 * self.prefill_lanes))
                     == Some(admitted.receive_suffix), "GLM K6 peer suffix differs from admission");
             }
             self.core_programs.push(programs);
         }
         if matches!(&self.weights.head,super::weights::GlmHead::K6(_) | super::weights::GlmHead::BlockFp8(_)) {
-            self.target_core_head = Some(Rc::new(super::core_runtime::CoreHead::new(self.programs, &self.weights.head, DECODE_ROWS,
+            self.target_core_head = Some(Rc::new(super::core_runtime::CoreHead::new(self.programs, &self.weights.head, self.decode_rows,
                 crate::shared::memory::device::Device { library: self.library, id: self.device }, self.stream,
                 admission.as_ref().map(|a| &a.ranks[0])
                     .context("GLM native target head has no admitted scratch")?, false,
@@ -1058,14 +1083,14 @@ impl<'a> GlmEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_peer_exchange(library: &'a NativeLibrary, cfg: &GlmDsaConfig, device: i32,
         stream: *mut c_void, peer_device: i32, peer_stream: *mut c_void, prefill_lanes: usize,
-        prefill_rows: usize, tp2_exchange: ExchangeDtype, core_bytes: usize)
+        prefill_rows: usize, decode_rows: usize, tp2_exchange: ExchangeDtype, core_bytes: usize)
         -> Result<std::rc::Rc<PeerExchange<'a>>> {
-        let rows = prefill_rows.max(DECODE_ROWS);
+        let rows = prefill_rows.max(decode_rows);
         Ok(std::rc::Rc::new(PeerExchange::new_abortable(library,
             [RankDevice { device, stream }, RankDevice { device: peer_device, stream: peer_stream }],
             4 * prefill_lanes.max(1),
             rows * cfg.hidden * (tp2_exchange.element_bytes() + core_bytes),
-            decode_peer_bytes(DECODE_ROWS, cfg.hidden, tp2_exchange))?))
+            decode_peer_bytes(decode_rows, cfg.hidden, tp2_exchange))?))
     }
 
     /// Attaches the head split's second GPU: `device` with `stream`, holding
@@ -1083,7 +1108,7 @@ impl<'a> GlmEngine<'a> {
         let stream = stream_owner.raw;
         ensure!(layers.len() == self.weights.layers.len() && layers.iter().chain(&self.weights.layers).all(|l| l.split),
             "attach_peer needs the head-split shares of every loaded layer");
-        let rows = self.prefill_rows.max(DECODE_ROWS);
+        let rows = self.prefill_rows.max(self.decode_rows);
         let core_bytes = if layers.iter().chain(&self.weights.layers).any(|layer|
             layer.attention_native.values().any(|w| w.layout.ranks > 1
                 && w.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input)) { 4 }
@@ -1099,12 +1124,13 @@ impl<'a> GlmEngine<'a> {
                 exchange
             }
             None => Self::new_peer_exchange(self.library, &self.cfg, self.device, self.stream,
-                device, stream, self.prefill_lanes, self.prefill_rows, self.tp2_exchange, core_bytes)?,
+                device, stream, self.prefill_lanes, self.prefill_rows, self.decode_rows, self.tp2_exchange, core_bytes)?,
         };
+        let wide_decode = self.decode_rows > DECODE_ROWS;
         let peer = exchange.on(1, || -> Result<GlmPeer<'a>> {
             let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: self.cfg.program_family(),
                 split_family: self.cfg.split_program_family() };
-            self.programs.load_matching(|name| startup_base_program(selected, name))?;
+            self.programs.load_matching(|name| startup_base_program(selected, name) && (wide_decode || !is_wide_decode_program(name)))?;
             let (kv, index, cos_sin) = caches(self.library, &self.cfg, &layers, self.local_pages(), self.max_context,
                 self.weights.rope_alpha.as_ref(), cos_sin)?;
             let released = crate::shared::memory::device::Event::new(
@@ -1231,7 +1257,7 @@ impl<'a> GlmEngine<'a> {
     /// Returns whether bucketed decode graphs are active.
     pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
         let effective = Self::effective_mode(mode, Self::QUALIFIED);
-        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let buckets = zero_waste_row_buckets(self.decode_rows);
         let family = self.cfg.family_id();
         // Base projection thresholds depend only on already-loaded base specs; collecting them
         // upfront (only when buckets may activate) lets `live_decode_requirements` mutably bind
@@ -1264,7 +1290,7 @@ impl<'a> GlmEngine<'a> {
     ) -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
         let mut thresholds = Vec::new();
         for core_rank in self.core_programs.iter().flatten() {
-            thresholds.extend(core_rank.projections_thresholds(DECODE_ROWS)?);
+            thresholds.extend(core_rank.projections_thresholds(self.decode_rows)?);
         }
         Ok(thresholds)
     }
@@ -1306,11 +1332,13 @@ impl<'a> GlmEngine<'a> {
         );
         let mut context_partials = std::collections::BTreeSet::new();
         if let Some(split) = &self.context {
-            for kind in &split.partial {
-                for rank_slots in kind {
-                    for name in rank_slots {
-                        if !name.is_empty() {
-                            context_partials.insert(name.clone());
+            for table in std::iter::once(&split.partial).chain(split.partial_wide.iter()) {
+                for kind in table {
+                    for rank_slots in kind {
+                        for name in rank_slots {
+                            if !name.is_empty() {
+                                context_partials.insert(name.clone());
+                            }
                         }
                     }
                 }
@@ -1319,10 +1347,12 @@ impl<'a> GlmEngine<'a> {
         let needs_fp8_expert_input = !self.spark_bf16
             || self.tp2.as_ref().is_some_and(|p| p.uses_fp8_input())
             || self.whole.as_ref().is_some_and(|w| w.uses_fp8_input());
+        let decode_rows = self.decode_rows;
         let caps = GlmLiveDecodeCaps {
             missing_live_decode_abi: self.library.missing_live_decode_abi(abi_reqs),
             is_ml4,
             ranks: self.ranks(),
+            decode_rows,
             dense_intermediate: self.cfg.dense_intermediate,
             moe_intermediate: self.cfg.moe_intermediate,
             context_split: self.context.is_some(),
@@ -1355,6 +1385,7 @@ impl<'a> GlmEngine<'a> {
                 bind_core_programs_live_per_rank(
                     core_programs,
                     programs,
+                    decode_rows,
                     |rank, body| {
                         crate::shared::peer_split::on_device(library, rank_devices[rank], || Ok(body()))
                     },
@@ -1401,7 +1432,7 @@ impl<'a> GlmEngine<'a> {
 
     /// Benchmarks: MoE layers skip the Spark exchange from now on.
     pub fn skip_routed_experts(&mut self) -> Result<()> {
-        let rows = self.prefill_rows.max(DECODE_ROWS);
+        let rows = self.prefill_rows.max(self.decode_rows);
         self.skip = Some(SparkIntake::new(self.library, IntakeMode::Host, SKIP_RANKS, rows, self.cfg.hidden * 2)?);
         Ok(())
     }
@@ -1444,44 +1475,27 @@ impl<'a> GlmEngine<'a> {
         })
     }
 
-    /// Program scratch of a step (`decode`: the m64 programs).
-    fn step_scratch(&self, decode: bool) -> Result<usize> {
-        if !self.cfg.variant.is_glm() {
-            return Ok(cuteafd_loader::placement::families::glm5::step_scratch(&self.cfg, false, decode,
-                |name| self.scratch(name).ok().map(|n| n as u64))?.programs as usize);
-        }
-        let (cap, mode) = if decode { ("m64", "decode") } else { ("m4096", "prefill") };
-        let mut scratch = 0usize;
+    /// Program and top-k scratch of a step (`decode`: covers `m64`, and `m128` when wide decode is active).
+    fn step_scratch(&self, decode: bool) -> Result<cuteafd_loader::placement::families::glm5::GlmScratch> {
         let split = self.weights.layers.first().is_some_and(|l| l.split);
-        let (moe, dense) = (self.cfg.moe_intermediate, self.cfg.dense_intermediate);
-        // A head split's layers (all of them) run its share's programs.
-        let (prefix, moe, dense) = if split { ("glm2", moe / 2, dense / 2) } else { ("glm", moe, dense) };
         let whole = self.weights.layers.iter().any(|layer| layer.attention_owner.is_some());
-        for name in [format!("glm_index_producer_{cap}"), format!("{prefix}_producer_{cap}"),
-            format!("{prefix}_sparse_mla_{mode}_{cap}"), format!("{prefix}_o_{cap}"), format!("{prefix}_ffn_i{moe}_{cap}"),
-            format!("{prefix}_ffn_i{dense}_{cap}")] {
-            scratch = scratch.max(self.scratch(&name)?);
-        }
-        let tensor_ffn = format!("{prefix}_ffn_i{dense}_pt_{cap}");
-        if self.weights.layers.iter().any(|layer|
+        let lookup = |name: &str| self.scratch(name).ok().map(|n| n as u64);
+        let mut scratch = cuteafd_loader::placement::families::glm5::step_scratch_rows(
+            &self.cfg, split, decode, self.decode_rows as u64, lookup)?;
+        if self.cfg.variant.is_glm() && self.weights.layers.iter().any(|layer|
             layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8) {
-            // Declared W8A8 cannot fall back, including decode graph warmup.
-            scratch = scratch.max(self.scratch(&tensor_ffn)?);
-        }
-        // Optional programs for checkpoint-precision modules in older libraries.
-        let mut optional = vec![format!("glm_index_producer_bf16_{cap}"), format!("{prefix}_producer_bf16_{cap}"),
-            format!("{prefix}_o_bf16_{cap}"), format!("{prefix}_ffn_i{moe}_bf16_{cap}"),
-            format!("{prefix}_ffn_i{dense}_bf16_{cap}")];
-        if !decode {
-            optional.push(format!("{prefix}_ffn_i{dense}_pt_{cap}"));
-        }
-        for name in optional {
-            scratch = scratch.max(self.scratch(&name).unwrap_or(0));
+            let (prefix, dense) = if split { ("glm2", self.cfg.dense_intermediate / 2) } else { ("glm", self.cfg.dense_intermediate) };
+            let caps: &[&str] = if !decode { &["m4096"] } else if self.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
+            for &cap in caps {
+                // Declared W8A8 cannot fall back, including decode graph warmup.
+                scratch.programs = scratch.programs.max(self.scratch(&format!("{prefix}_ffn_i{dense}_pt_{cap}"))? as u64);
+            }
         }
         if whole {
-            let extra = cuteafd_loader::placement::families::glm5::step_scratch(&self.cfg, false, decode,
-                |name| self.scratch(name).ok().map(|n| n as u64))?;
-            scratch = scratch.max(extra.programs as usize);
+            let extra = cuteafd_loader::placement::families::glm5::step_scratch_rows(
+                &self.cfg, false, decode, self.decode_rows as u64, lookup)?;
+            scratch.programs = scratch.programs.max(extra.programs);
+            scratch.topk = scratch.topk.max(extra.topk);
         }
         Ok(scratch)
     }
@@ -1492,13 +1506,12 @@ impl<'a> GlmEngine<'a> {
     /// the pinned router staging. Shared by every prefill slot on the GPU.
     fn shared_here(&self, rank: usize, t: usize, decode: bool) -> Result<SharedStep<'a>> {
         let h = self.cfg.hidden;
-        let (cap, mode) = if decode { ("m64", "decode") } else { ("m4096", "prefill") };
         let lead = rank == 0;
         let scratch = self.step_scratch(decode)?;
         let native_head = matches!(self.weights.head, super::weights::GlmHead::K6(_) | super::weights::GlmHead::BlockFp8(_));
         let head_workspace = cuteafd_loader::placement::families::glm5::head_workspace_bytes(lead, native_head)
             .map(|bytes| self.alloc(bytes as usize).map(Buf::owned)).transpose()?;
-        let topk = self.alloc(self.scratch(&format!("{}_index_topk_{mode}_{cap}", self.cfg.program_family()))?)?;
+        let topk = self.alloc(scratch.topk as usize)?;
         self.library.cuda_zero_bytes(topk.buffer, topk.buffer.bytes)?;
         let step_header = if decode {
             let header = Buf::owned(self.alloc(std::mem::size_of::<DecodeStepHeader>())?);
@@ -1511,7 +1524,7 @@ impl<'a> GlmEngine<'a> {
             None
         };
         Ok(SharedStep {
-            scratch: Buf::owned(self.alloc(scratch)?),
+            scratch: Buf::owned(self.alloc(scratch.programs as usize)?),
             topk_scratch: Buf::owned(topk),
             native_shared: self.native_experts.get(rank)
                 .map(|native| native.execution(self.library, self.programs).map(Rc::new)).transpose()?,
@@ -1900,7 +1913,7 @@ impl<'a> GlmEngine<'a> {
         self.graphs.borrow_mut().cache_cycle(cycle);
         if let Some(peer) = &self.peer { peer.graphs.borrow_mut().cache_cycle(cycle); }
         let rows: usize = sequences.iter().map(|(_, n)| n).sum();
-        ensure!(rows > 0 && rows <= DECODE_ROWS && tokens.len() == rows, "decode step of {rows} rows");
+        ensure!(rows > 0 && rows <= self.verify_rows && tokens.len() == rows, "decode step of {rows} rows");
         let mut needed = 1;
         for (placement, count) in sequences.iter() {
             ensure!(placement.len + count <= self.max_context, "decode at {} past the context", placement.len + count - 1);
@@ -1933,7 +1946,7 @@ impl<'a> GlmEngine<'a> {
 
     pub(crate) fn verify_explore_bucket(&self, rows: usize, _min_end: usize, _max_end: usize) -> usize {
         if self.decode_buckets_active() {
-            zero_waste_row_bucket(rows, DECODE_ROWS)
+            zero_waste_row_bucket(rows, self.decode_rows)
         } else {
             rows
         }
@@ -1978,7 +1991,7 @@ impl<'a> GlmEngine<'a> {
             *self.graph_cycles.borrow_mut() = Some(crate::shared::decode_graph::device::EventCycles::new(self.library, &streams)?);
         }
         if self.decode_workspace.borrow().is_none() {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true)?);
         }
         drop(self.peer_workspaces(true, 1)?);
         self.graphs_ready.set(true);
@@ -2043,7 +2056,7 @@ impl<'a> GlmEngine<'a> {
         let (h, t) = (self.cfg.hidden, tables.positions.len());
         // Decode steps have their own workspace; a serial prefill uses the first lane's.
         if tables.decode && self.decode_workspace.borrow().is_none() {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true)?);
         }
         if !tables.decode { self.ensure_prefill_slots()?; }
         let (decode_workspace, prefill_slots) = (self.decode_workspace.borrow(), self.prefill_slots.borrow());
@@ -2094,7 +2107,7 @@ impl<'a> GlmEngine<'a> {
         }
         let tables = &ranked[0][0];
         let rows = Scalar::I32(t as i32);
-        let cap = if tables.decode { "m64" } else { "m4096" };
+        let cap = if tables.decode { decode_cap(t) } else { "m4096" };
         if self.layer_execution.is_some() {
             self.embedding.embed(tokens, w.ids.buffer, 1, w.h.buffer, self.stream)?;
             self.inject_media(w, tables)?;
@@ -2152,10 +2165,10 @@ impl<'a> GlmEngine<'a> {
                     self.publish_projection(0, index, 0, w, layer, "down", t)?;
                 }
             } else if self.local_layer(index) {
-                self.moe_front(index, w, layer, t)?;
+                self.moe_front(index, w, layer, t, cap)?;
                 self.local_ffn(index, 0, w, w1, t, cap)?;
             } else if let Some(skip) = &self.skip {
-                self.moe_front(index, w, layer, t)?;
+                self.moe_front(index, w, layer, t, cap)?;
                 let ranks = self.moe_skip(w, index, layer, t, cap)?;
                 self.reduce(skip.pointers(), w, ranks, t)?;
             } else {
@@ -2282,7 +2295,7 @@ impl<'a> GlmEngine<'a> {
         let Some(peer) = &self.peer else { return Ok(None) };
         if decode {
             if peer.decode_workspace.borrow().is_none() {
-                *peer.decode_workspace.borrow_mut() = Some(self.workspace_on(1, DECODE_ROWS, true)?);
+                *peer.decode_workspace.borrow_mut() = Some(self.workspace_on(1, self.decode_rows, true)?);
             }
             return Ok(Some(PeerWorkspaces::Decode(peer.decode_workspace.borrow())));
         }
@@ -2371,10 +2384,11 @@ impl<'a> GlmEngine<'a> {
     /// Greedy tokens of the first `rows` logits rows into `select`.
     fn select_greedy(&self, w: &Workspace<'_>, rows: usize) -> Result<()> {
         let vocab = self.cfg.vocab_size;
+        let status_offset = select_status_offset(w.rows);
         // SAFETY: the logits rows and the select buffer (ids, then statuses) are live buffers of these shapes.
         unsafe {
             self.library.cuda_logits_greedy_f32_async(w.logits.buffer.ptr, rows, vocab, vocab, w.select.buffer.ptr,
-                std::ptr::null_mut(), Self::region(w.select.buffer, SELECT_STATUS_OFFSET, rows * 4).ptr, self.stream)
+                std::ptr::null_mut(), Self::region(w.select.buffer, status_offset, rows * 4).ptr, self.stream)
         }
     }
 
@@ -2382,8 +2396,9 @@ impl<'a> GlmEngine<'a> {
     /// selection from [`Self::select_greedy`]).
     fn device_logits(&self, w: &Workspace<'_>, rows: usize, greedy: bool) -> DeviceLogits {
         let vocab = self.cfg.vocab_size;
+        let status_offset = select_status_offset(w.rows);
         DeviceLogits { ptr: w.logits.buffer.ptr, rows, vocab, stride: vocab, stream: self.stream,
-            greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(), Self::region(w.select.buffer, SELECT_STATUS_OFFSET, rows * 4).ptr
+            greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(), Self::region(w.select.buffer, status_offset, rows * 4).ptr
                 .cast_const())) }
     }
 
@@ -2512,27 +2527,25 @@ impl<'a> GlmEngine<'a> {
     /// Router, shared expert and the Spark routed experts; leaves
     /// routed + shared in `delta` for the next norm's residual add.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn moe(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize, cap: &str, decode: bool,
         transport: &mut SparkLink<'_>) -> Result<()> {
-        self.moe_front(index, w, layer, t)?;
+        self.moe_front(index, w, layer, t, cap)?;
         let waves = transport.exchange()?;
-        let slot = self.moe_exchange(w, index, layer, t, cap, decode, waves)?;
-        // SAFETY: the wave landed on this stream; shared and delta are live workspace views.
-        unsafe { waves.reduce(slot, w.shared.buffer.ptr.cast(), w.delta.buffer.ptr.cast(), t, self.stream) }
+        self.moe_exchange_and_reduce(w, index, layer, t, cap, decode, waves)
     }
 
     /// Router scores, the sigmoid top-k selection and the wire rows (device only).
-    fn moe_front(&self, index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, t: usize) -> Result<()> {
-        self.moe_front_on(0, index, w, layer, t)
+    fn moe_front(&self, index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, t: usize, cap: &str) -> Result<()> {
+        self.moe_front_on(0, index, w, layer, t, cap)
     }
 
-    fn moe_front_on(&self, rank: usize, index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, t: usize) -> Result<()> {
+    fn moe_front_on(&self, rank: usize, index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, t: usize, cap: &str) -> Result<()> {
         let (h, topk) = (self.cfg.hidden, self.cfg.topk);
         let rows = Scalar::I32(t as i32);
         let ml4 = self.cfg.variant.ml4().is_some();
         let live_ptr = self.active_live_rows(rank);
-        self.run_on(rank, &self.family_program("router_scores"), &[("x", w.x.buffer.ptr),
+        let router = if cap == "m128" { "router_scores_m128" } else { "router_scores" };
+        self.run_on(rank, &self.family_program(router), &[("x", w.x.buffer.ptr),
             ("w", layer.ptr("gate")?), ("logits", w.router_logits.buffer.ptr)], &[rows])?;
         if ml4 {
             // Softmax top-k over FP32 logits, renormalized, times the routed scale
@@ -2608,6 +2621,49 @@ impl<'a> GlmEngine<'a> {
         Ok(slot)
     }
 
+    /// Runs [`Self::moe_exchange`] and reduces routed + shared into `w.delta`, chunking decode
+    /// Spark handoffs at `self.spark_decode_rows` when `decode && t > self.spark_decode_rows`
+    /// (e.g. EXLR8 64-row Spark decode handoff on a 128-row decode batch).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_exchange_and_reduce(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize,
+        cap: &str, decode: bool, transport: &mut crate::shared::spark_waves::Waves<'_>) -> Result<()> {
+        if !decode || t <= self.spark_decode_rows {
+            let slot = self.moe_exchange(w, index, layer, t, cap, decode, transport)?;
+            // SAFETY: the wave landed on this stream; shared and delta are live workspace views.
+            return unsafe { transport.reduce(slot, w.shared.buffer.ptr.cast(), w.delta.buffer.ptr.cast(), t, self.stream) };
+        }
+        ensure!(transport.ranks() <= MAX_RANKS, "{} Spark ranks exceed the reduction planes", transport.ranks());
+        let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
+        let wire_row = if bf16 { h * 2 } else { h + h / 32 };
+        self.route_sample(w, index, t, cap)?;
+        self.shared_on_local(0, index, w, layer, Scalar::I32(t as i32), cap)?;
+        for first in (0..t).step_by(self.spark_decode_rows) {
+            let rows = (t - first).min(self.spark_decode_rows);
+            let layout = crate::shared::experts::staging::RouteStaging::new(rows, topk, wire_row)?;
+            let ids = crate::shared::prefix::view(w.route_ids.buffer, first * topk * 4, rows * topk * 4)?;
+            let weights = crate::shared::prefix::view(w.route_weights.buffer, first * topk * 4, rows * topk * 4)?;
+            let wire = crate::shared::prefix::view(if bf16 { w.x.buffer } else { w.wire.buffer },
+                first * wire_row, rows * wire_row)?;
+            let shared = crate::shared::prefix::view(w.shared.buffer, first * h * 2, rows * h * 2)?;
+            let delta = crate::shared::prefix::view(w.delta.buffer, first * h * 2, rows * h * 2)?;
+            let timer = std::time::Instant::now();
+            // SAFETY: chunk views stay within the live workspace buffers in stream order.
+            let ticket = unsafe {
+                transport.send(rows, transport.compact_payload(rows), layout, [ids, weights, wire], self.stream,
+                    crate::shared::spark_waves::single_reply_eligible(rows, ExpertV2SourceKind::Decode),
+                    Box::new(move |routes, wire| expert_request_parts(routes, wire, index, rows, h, topk, true, bf16)))?
+            };
+            self.exchange_host.borrow_mut()[0] += timer.elapsed().as_secs_f64();
+            let slot = ticket.slot();
+            transport.land(ticket, self.stream)?;
+            // SAFETY: the chunk wave landed on this stream; shared and delta chunks are live views.
+            unsafe {
+                transport.reduce(slot, shared.ptr.cast(), delta.ptr.cast(), rows, self.stream)?;
+            }
+        }
+        self.prefetch(index)
+    }
+
     /// [`Self::moe_exchange`] without the Spark request (benchmarks): the
     /// stage, then zero partials of [`SKIP_RANKS`] ranks uploaded through
     /// the skip intake's pinned staging (a host-mode wave's cost).
@@ -2616,7 +2672,7 @@ impl<'a> GlmEngine<'a> {
     pub(super) fn moe_skip(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize, cap: &str) -> Result<usize> {
         let skip = self.skip.as_ref().context("routed experts are not skipped")?;
         self.moe_stage(w, index, layer, t, cap)?;
-        if cap == "m64" {
+        if is_decode_cap(cap) {
             let mark = crate::shared::l2_prefetch::exchange_mark(self.library, self.stream)?;
             self.prefetch(index)?;
             crate::shared::l2_prefetch::exchange_wait(self.library, mark)?;
@@ -2692,7 +2748,7 @@ impl<'a> GlmEngine<'a> {
             let word = |offset: usize, i: usize| u32::from_le_bytes(staged[offset + i * 4..][..4].try_into().unwrap());
             cuteafd_transport::route_log::save_sample(cuteafd_transport::route_log::InputSample {
                 ordinal, layer: layer_index as u32, wave_rows: t as u32, hidden: h as u32, topk: topk as u32,
-                kind: if cap == "m64" { cuteafd_transport::ExpertV2SourceKind::Decode } else { cuteafd_transport::ExpertV2SourceKind::Prefill },
+                kind: if is_decode_cap(cap) { cuteafd_transport::ExpertV2SourceKind::Decode } else { cuteafd_transport::ExpertV2SourceKind::Prefill },
                 x_bf16: pinned.bytes()[..rows * h * 2].to_vec(),
                 ids: (0..rows * topk).map(|i| word(0, i) as i32).collect(),
                 weights: (0..rows * topk).map(|i| f32::from_bits(word(route_bytes, i))).collect(),
@@ -2761,7 +2817,7 @@ impl<'a> GlmEngine<'a> {
         let word = |offset: usize, i: usize| u32::from_le_bytes(staged[offset + i * 4..][..4].try_into().unwrap());
         cuteafd_transport::route_log::save_sample(cuteafd_transport::route_log::InputSample {
             ordinal, layer: index as u32, wave_rows: t as u32, hidden: h as u32, topk: topk as u32,
-            kind: if cap == "m64" { cuteafd_transport::ExpertV2SourceKind::Decode } else { cuteafd_transport::ExpertV2SourceKind::Prefill },
+            kind: if is_decode_cap(cap) { cuteafd_transport::ExpertV2SourceKind::Decode } else { cuteafd_transport::ExpertV2SourceKind::Prefill },
             x_bf16: pinned.bytes()[..rows * h * 2].to_vec(),
             ids: (0..rows * topk).map(|i| word(0, i) as i32).collect(),
             weights: (0..rows * topk).map(|i| f32::from_bits(word(rows * topk * 4, i))).collect(),
@@ -2923,7 +2979,7 @@ impl<'a> GlmEngine<'a> {
                 }
                 Ok(())
             } else {
-                self.moe_front(index, w, layer, counts[unit])
+                self.moe_front(index, w, layer, counts[unit], cap)
             }
         };
         // h += ffn (routed partials reduced first); x = the next input norm.
@@ -3078,7 +3134,7 @@ impl<'a> GlmEngine<'a> {
             return self.attention_on(rank, w, index, layer, rows, cap, tables);
         }
         if tables.decode {
-            return self.context_decode_attention(rank, w, index, layer, rows, tables.positions.len(), tables);
+            return self.context_decode_attention(rank, w, index, layer, rows, tables.positions.len(), cap, tables);
         }
         let index_of = context_plan_index(self.context_unit.get(), lane);
         let units = self.context_units.borrow();
@@ -3394,7 +3450,7 @@ impl<'a> GlmEngine<'a> {
     /// Scalars of the programs over FP8 weights: `rows`, plus the prefill
     /// programs' `fp8_rows` (1: W8A8, 0: W8A16).
     pub(super) fn projection_scalars(&self, rows: Scalar, cap: &str, group: &'static str) -> Vec<Scalar> {
-        if cap == "m64" {
+        if is_decode_cap(cap) {
             vec![rows]
         } else {
             vec![rows, Scalar::I32(i32::from(self.fp8_group(group)))]
@@ -3426,11 +3482,11 @@ impl<'a> GlmEngine<'a> {
             let rows = scalar_rows(rows)?;
             let out = cuteafd_ffi::CuteafdDeviceBuffer { ptr: out, bytes: rows * self.cfg.hidden * 2,
                 device_id: self.exchange_device(rank)?, flags: 0 };
-            return self.native_ffn(rank, w, layer, rows, out);
+            return self.native_ffn(rank, w, layer, rows, is_decode_cap(cap), out);
         }
         let intermediate = intermediate / if layer.split { 2 } else { 1 };
         let declared_w8a8 = layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8;
-        if declared_w8a8 || (cap != "m64" && self.fp8_group("ffn")
+        if declared_w8a8 || (!is_decode_cap(cap) && self.fp8_group("ffn")
             && layer.range("w_gate_up_tscale").is_some()) {
             // ModelOpt per-tensor FP8: static W8A8 with the checkpoint's input and weight scales.
             let pointers = [("x", w.x.buffer.ptr), ("w_gate_up_fp8", layer.ptr("w_gate_up_fp8")?),
@@ -3611,7 +3667,7 @@ fn weight(layer: &GlmLayer<'_>, name: &'static str, cap: &str) -> Result<Vec<(&'
         return Ok(vec![(name, layer.ptr(name)?)]);
     }
     let (fp8, scale, kscale) = super::weights::fp8_operand_names(name);
-    let scale = if cap != "m64" && !kscale.is_empty() { kscale } else { scale };
+    let scale = if !is_decode_cap(cap) && !kscale.is_empty() { kscale } else { scale };
     Ok(vec![(fp8, layer.ptr(fp8)?), (scale, layer.ptr(scale)?)])
 }
 
@@ -3760,6 +3816,7 @@ struct GlmLiveDecodeCaps {
     missing_live_decode_abi: Vec<&'static str>,
     is_ml4: bool,
     ranks: usize,
+    decode_rows: usize,
     dense_intermediate: usize,
     moe_intermediate: usize,
     context_split: bool,
@@ -3855,6 +3912,7 @@ fn collect_glm_layer_live_decode_requirements(
     required: &mut std::collections::BTreeSet<String>,
 ) {
     let ffn_prefix = if layer.split { "glm2" } else { "glm" };
+    let caps_list: &[&str] = if caps.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
     if caps.is_ml4 {
         let tag = if layer.rope { "" } else { "_nope" };
         let attn_family = if layer.attention_split { "ml42" } else { "ml4" };
@@ -3879,63 +3937,67 @@ fn collect_glm_layer_live_decode_requirements(
                 "ML4 layer without core/attention_native o has no bucketed live o_proj".to_string(),
             );
         }
-        required.insert(format!("{attn_family}_query_scale{tag}_m64_live"));
-        required.insert(format!("{attn_family}_absorb{tag}_m64_live"));
-        if layer.core_kva {
-            required.insert(format!("ml4_rank_pack{tag}_m64_live"));
-        }
-        if layer.full_indexer {
-            required.insert("ml4_index_layer_norm_m64_live".to_string());
-            if !layer.core_index_q {
-                required.insert("ml4_index_q_m64_live".to_string());
+        for &cap in caps_list {
+            required.insert(format!("{attn_family}_query_scale{tag}_{cap}_live"));
+            required.insert(format!("{attn_family}_absorb{tag}_{cap}_live"));
+            if layer.core_kva {
+                required.insert(format!("ml4_rank_pack{tag}_{cap}_live"));
             }
-            required.insert("ml4_index_query_scale_m64_live".to_string());
-            required.insert("ml4_index_kw_live".to_string());
-            required.insert(format!("ml4_index_post{tag}_m64_live"));
+            if layer.full_indexer {
+                required.insert(format!("ml4_index_layer_norm_{cap}_live"));
+                if !layer.core_index_q {
+                    required.insert(format!("ml4_index_q_{cap}_live"));
+                }
+                required.insert(format!("ml4_index_query_scale_{cap}_live"));
+                required.insert("ml4_index_kw_live".to_string());
+                required.insert(format!("ml4_index_post{tag}_{cap}_live"));
+                if !caps.context_split {
+                    required.insert(format!("ml4_index_topk_decode_{cap}_live"));
+                }
+            }
             if !caps.context_split {
-                required.insert("ml4_index_topk_decode_m64_live".to_string());
+                required.insert(format!("{attn_family}_sparse_mla{tag}_decode_{cap}_live"));
             }
+            required.insert(format!("{attn_family}_values_{cap}_live"));
         }
-        if !caps.context_split {
-            required.insert(format!("{attn_family}_sparse_mla{tag}_decode_m64_live"));
-        }
-        required.insert(format!("{attn_family}_values_m64_live"));
     } else {
         let attn_prefix = if layer.attention_split { "glm2" } else { "glm" };
-        if layer.core_qa {
-            required.insert(format!("{attn_prefix}_stage_rank_pack_m64_live"));
-            required.insert(format!("{attn_prefix}_stage_absorb_bf16_m64_live"));
-            required.insert(format!("{attn_prefix}_stage_query_rope_m64_live"));
-        } else if layer.bf16_q_b {
-            required.insert(format!("{attn_prefix}_producer_bf16_m64_live"));
-        } else {
-            required.insert(format!("{attn_prefix}_producer_m64_live"));
-        }
-        if layer.full_indexer {
-            if layer.bf16_iq {
-                required.insert("glm_index_producer_bf16_m64_live".to_string());
+        for &cap in caps_list {
+            if layer.core_qa {
+                required.insert(format!("{attn_prefix}_stage_rank_pack_{cap}_live"));
+                required.insert(format!("{attn_prefix}_stage_absorb_bf16_{cap}_live"));
+                required.insert(format!("{attn_prefix}_stage_query_rope_{cap}_live"));
+            } else if layer.bf16_q_b {
+                required.insert(format!("{attn_prefix}_producer_bf16_{cap}_live"));
             } else {
-                required.insert("glm_index_producer_m64_live".to_string());
+                required.insert(format!("{attn_prefix}_producer_{cap}_live"));
+            }
+            if layer.full_indexer {
+                if layer.bf16_iq {
+                    required.insert(format!("glm_index_producer_bf16_{cap}_live"));
+                } else {
+                    required.insert(format!("glm_index_producer_{cap}_live"));
+                }
+                if !caps.context_split {
+                    required.insert(format!("glm_index_topk_decode_{cap}_live"));
+                }
             }
             if !caps.context_split {
-                required.insert("glm_index_topk_decode_m64_live".to_string());
+                required.insert(format!("{attn_prefix}_sparse_mla_decode_{cap}_live"));
             }
-        }
-        if !caps.context_split {
-            required.insert(format!("{attn_prefix}_sparse_mla_decode_m64_live"));
-        }
-        if layer.core_o {
-            required.insert(format!("{attn_prefix}_stage_values_bf16_m64_live"));
-        } else if layer.bf16_o {
-            required.insert(format!("{attn_prefix}_o_bf16_m64_live"));
-        } else {
-            required.insert(format!("{attn_prefix}_o_m64_live"));
+            if layer.core_o {
+                required.insert(format!("{attn_prefix}_stage_values_bf16_{cap}_live"));
+            } else if layer.bf16_o {
+                required.insert(format!("{attn_prefix}_o_bf16_{cap}_live"));
+            } else {
+                required.insert(format!("{attn_prefix}_o_{cap}_live"));
+            }
         }
     }
 
     // Shared FFN dispatch (`ffn_on`): staged `core_ffn` (`ml4_swiglu_i*` / `glm[2]_stage_swiglu_i*`),
     // ModelOpt static W8A8 per-tensor FFN (ineligible: no `*_live` dispatcher), or fused
-    // `glm[2]_ffn_i*[_bf16]_m64`.
+    // `glm[2]_ffn_i*[_bf16]_m64` (plus `_m128` at `DECODE_ROWS > 64`).
     if layer.core_gate {
         let intermediate = layer.core_gate_inter.unwrap_or_else(|| {
             (if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate })
@@ -3953,10 +4015,12 @@ fn collect_glm_layer_live_decode_requirements(
     } else {
         let inter = if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate }
             / if layer.split { 2 } else { 1 };
-        if layer.bf16_gate_up {
-            required.insert(format!("{ffn_prefix}_ffn_i{inter}_bf16_m64_live"));
-        } else {
-            required.insert(format!("{ffn_prefix}_ffn_i{inter}_m64_live"));
+        for &cap in caps_list {
+            if layer.bf16_gate_up {
+                required.insert(format!("{ffn_prefix}_ffn_i{inter}_bf16_{cap}_live"));
+            } else {
+                required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
+            }
         }
     }
 }
@@ -4081,6 +4145,7 @@ where
 fn bind_core_programs_live_per_rank<'a, F>(
     core_programs: &mut [Option<super::core_runtime::CorePrograms<'a>>],
     programs: &'a Programs<'a>,
+    decode_rows: usize,
     mut on_rank: F,
 ) -> Vec<LiveDecodeRequirements>
 where
@@ -4089,7 +4154,7 @@ where
     let mut out = Vec::new();
     for (rank, slot) in core_programs.iter_mut().enumerate() {
         let Some(core) = slot.as_mut() else { continue; };
-        match on_rank(rank, &mut || core.bind_live_decode(programs, rank)) {
+        match on_rank(rank, &mut || core.bind_live_decode(programs, rank, decode_rows)) {
             Ok(req) => out.push(req),
             Err(err) => out.push(LiveDecodeRequirements::checked(
                 Vec::new(),
@@ -4126,10 +4191,14 @@ fn evaluate_glm_live_decode_requirements(
         missing_set.insert(format!("libcuteafd_native.so:{sym}"));
     }
     let prefix = if caps.is_ml4 { "ml4" } else { "glm" };
+    let caps_list: &[&str] = if caps.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
     let mut required = std::collections::BTreeSet::new();
     required.insert(format!("{prefix}_norm_live"));
     if layers.iter().any(|l| !l.dense) {
         required.insert(format!("{prefix}_router_scores_live"));
+        if caps.decode_rows > DECODE_ROWS {
+            required.insert(format!("{prefix}_router_scores_m128_live"));
+        }
         if caps.needs_fp8_expert_input {
             required.insert(format!("{prefix}_expert_input_quant_live"));
         }
@@ -4141,7 +4210,9 @@ fn evaluate_glm_live_decode_requirements(
         required.insert("glm_norm_head_split_live".to_string());
     }
     if caps.context_split {
-        required.insert(format!("{prefix}_scored_index_topk_decode_m64_live"));
+        for &cap in caps_list {
+            required.insert(format!("{prefix}_scored_index_topk_decode_{cap}_live"));
+        }
         required.insert(format!("{prefix}_dsa_candidate_merge_live"));
         required.insert(format!("{prefix}_lse_combine2_live"));
         for partial in &caps.context_partials {
@@ -4731,6 +4802,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 1,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 12288,
             moe_intermediate: 2048,
             context_split: false,
@@ -4783,6 +4855,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 2,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 12288,
             moe_intermediate: 2048,
             context_split: true,
@@ -4825,6 +4898,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: true,
             ranks: 2,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 24576,
             moe_intermediate: 6144,
             context_split: true,
@@ -4915,6 +4989,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 1,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 12288,
             moe_intermediate: 2048,
             context_split: false,
@@ -5158,6 +5233,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 2,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 12288,
             moe_intermediate: 2048,
             context_split: false,
@@ -5438,6 +5514,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 2,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 12288,
             moe_intermediate: 2048,
             context_split: false,
@@ -5450,7 +5527,7 @@ mod live_bucket_tests {
         let auto = resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::Auto, true, buckets,
             || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
-                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, DECODE_ROWS, |rank, body| {
                     crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
                 })
             }),
@@ -5460,7 +5537,7 @@ mod live_bucket_tests {
         let err = resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::On, true, buckets,
             || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
-                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, DECODE_ROWS, |rank, body| {
                     crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
                 })
             }),
@@ -5473,7 +5550,7 @@ mod live_bucket_tests {
         let err = resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::On, true, buckets,
             || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
-                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, DECODE_ROWS, |rank, body| {
                     if rank == 1 { anyhow::bail!("cudaSetDevice(1) failed"); }
                     crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
                 })
@@ -5487,7 +5564,7 @@ mod live_bucket_tests {
         let active = resolve_decode_graph_buckets(
             "glm5", DecodeGraphBuckets::On, true, buckets,
             || evaluate_glm_live_decode_requirements(&caps, &[], all_ok, || {
-                bind_core_programs_live_per_rank(&mut core_programs, &programs, |rank, body| {
+                bind_core_programs_live_per_rank(&mut core_programs, &programs, DECODE_ROWS, |rank, body| {
                     crate::shared::peer_split::on_device(&library, rank_devices[rank], || Ok(body()))
                 })
             }),
@@ -5598,6 +5675,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: true,
             ranks,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 24576,
             moe_intermediate: 6144,
             context_split: false,
@@ -5755,6 +5833,7 @@ mod live_bucket_tests {
             missing_live_decode_abi: Vec::new(),
             is_ml4: false,
             ranks: 2,
+            decode_rows: DECODE_ROWS,
             dense_intermediate: 16384,
             moe_intermediate: 2048,
             context_split: true,

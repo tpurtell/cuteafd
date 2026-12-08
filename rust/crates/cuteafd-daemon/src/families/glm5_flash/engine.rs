@@ -126,6 +126,11 @@ pub(crate) const SPARSE_TOPK: usize = 2112;
 /// width. Rows past it take the TMA GEMM, whose K order differs -- for the `_m64`
 /// programs that is the prefill route, for the `_m128` programs rows 65 to 128.
 const FP8_DECODE_ROWS: i32 = 64;
+/// Canonical GEMV cap for wide `_m128` FP8 decode programs (no width-64 crossover cliff).
+const FP8_WIDE_DECODE_ROWS: i32 = 128;
+fn fp8_decode_rows(cap: &str) -> i32 {
+    if cap == "m128" { FP8_WIDE_DECODE_ROWS } else { FP8_DECODE_ROWS }
+}
 /// The decode program capacity a step of `rows` rows runs: `m64`, or the wide `m128` past
 /// [`DECODE_ROWS`] rows.
 pub(crate) fn decode_cap(rows: usize) -> &'static str {
@@ -281,7 +286,7 @@ fn collect_layer_live_decode_requirements(
                 if caps.index_cache == IndexCache::Compact { "c_" } else { "" }));
             if caps.context_split {
                 required.insert("glmf_index_expand_owned_live".to_string());
-                required.insert(format!("glmf_scored_index_topk_decode_m{DECODE_ROWS}_live"));
+                required.insert(format!("glmf_scored_index_topk_decode_{cap}_live"));
             } else {
                 required.insert(format!("glmf_index_topk_decode_{cap}_live"));
                 required.insert("glmf_index_expand_live".to_string());
@@ -390,13 +395,16 @@ where
 
 /// GLM 5.3 Flash projection and trellis decode arithmetic/tiling thresholds validated against the
 /// active zero-waste bucket ladder (`check_bucket_thresholds`).
-pub(super) fn glmf_projection_thresholds() -> Vec<ProjectionThreshold> {
+pub(super) fn glmf_projection_thresholds(decode_rows: usize) -> Vec<ProjectionThreshold> {
     vec![
         ProjectionThreshold { name: "trellis.m8", skinny_rows: 8 },
         ProjectionThreshold { name: "trellis.m16", skinny_rows: 16 },
         ProjectionThreshold { name: "trellis.m32", skinny_rows: 32 },
         ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
-        ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: FP8_DECODE_ROWS as usize },
+        ProjectionThreshold {
+            name: "fp8.decode_gemv",
+            skinny_rows: if decode_rows > DECODE_ROWS { WIDE_DECODE_ROWS } else { FP8_DECODE_ROWS as usize },
+        },
     ]
 }
 
@@ -1954,9 +1962,6 @@ impl<'a> GlmfEngine<'a> {
         // Under context each GPU's MLA caches hold half the units (an even pool).
         ensure!(context_mode.is_none() || (pages / UNIT_PAGES) % 2 == 0,
             "a context pool has two equal halves, not {} units", pages / UNIT_PAGES);
-        // The head split's share programs (`glmf2_*`) exist at 64 decode rows only.
-        ensure!(!split || decode_rows == DECODE_ROWS,
-            "a head split takes decode steps of up to {DECODE_ROWS} rows (--decode-rows {DECODE_ROWS})");
         let kda_heads = cfg.kda_heads / if split { 2 } else { 1 };
         ensure!(records.is_none() || !split, "a head split keeps the replay records of its own (--replay-records own)");
         let replay_records = if records.is_some() { ReplayRecords::Shared } else { ReplayRecords::Own };
@@ -2029,7 +2034,7 @@ impl<'a> GlmfEngine<'a> {
             buckets,
             || self.live_decode_requirements(),
             |buckets| {
-                let mut thresholds = glmf_projection_thresholds();
+                let mut thresholds = glmf_projection_thresholds(self.decode_rows);
                 for core_rank in self.core.iter().flatten() {
                     for projection in core_rank.projections_thresholds(self.decode_rows)? {
                         thresholds.push(projection);
@@ -2844,12 +2849,9 @@ impl<'a> GlmfEngine<'a> {
         let stream = stream_owner.raw;
         ensure!(layers.len() == self.weights.layers.len() && layers.iter().chain(&self.weights.layers).all(|l| l.split),
             "attach_peer needs the head-split shares of every loaded layer");
-        // The share programs (`glmf2_*`) exist at 64 decode rows only.
-        ensure!(self.decode_rows == DECODE_ROWS,
-            "a head split takes decode steps of up to {DECODE_ROWS} rows (--decode-rows {DECODE_ROWS})");
         validate_attention_shares(execution, self.weights.layers.iter().map(|layer| layer.attention_share), 0, 2)?;
         validate_attention_shares(execution, layers.iter().map(|layer| layer.attention_share), 1, 2)?;
-        let rows = self.prefill_rows.max(DECODE_ROWS);
+        let rows = self.prefill_rows.max(self.decode_rows);
         let exchange = PeerExchange::new_abortable(self.library, [RankDevice { device: self.device, stream: self.stream },
             RankDevice { device, stream }], if self.kda_output_shard { 6 } else { 4 } * self.prefill_waves,
             rows * self.cfg.hidden * (self.partial_bytes()
@@ -4777,7 +4779,7 @@ impl<'a> GlmfEngine<'a> {
         pointers.extend([("w_o_fp8", layer.ptr_or("w_o_fp8", "w_o")?), (o_scale, layer.ptr_or(o_scale, "w_o")?)]);
         pointers.extend([("conv_state", conv_state), ("state", state), ("slots", slots), ("seq_first", seq_first),
             ("out", out)]);
-        let mut scalars = self.fp8_scalars(rows, decode, layer.has(if decode { "w_in_fp8" } else { "w_in_kscale" }));
+        let mut scalars = self.fp8_scalars(rows, cap, layer.has(if decode { "w_in_fp8" } else { "w_in_kscale" }));
         if !decode && layer.has("w_in_kscale") {
             // Prefill fp8_rows bits: 1 the in-projection, 2 o_proj.
             scalars[1] = Scalar::I32(self.fp8_prefill.kda_bits);
@@ -4807,7 +4809,7 @@ impl<'a> GlmfEngine<'a> {
             ("a_log", layer.ptr("a_log")?), ("dt_bias", layer.ptr("dt_bias")?), ("o_norm", layer.ptr("o_norm")?),
             ("w_o_fp8", layer.ptr("w_o_fp8")?), ("w_o_kscale", layer.ptr("w_o_kscale")?), ("conv_state", conv_state),
             ("state", state), ("slots", slots), ("seq_first", seq_first), ("out", out)];
-        let mut scalars = vec![rows, Scalar::I32(if decode { FP8_DECODE_ROWS } else { self.fp8_prefill.kda_bits })];
+        let mut scalars = vec![rows, Scalar::I32(if decode { fp8_decode_rows(cap) } else { self.fp8_prefill.kda_bits })];
         if decode {
             pointers.push(("replay", replay));
             scalars.push(Scalar::I32(i32::from(spec)));
@@ -4825,13 +4827,14 @@ impl<'a> GlmfEngine<'a> {
         self.run_on(rank, layer.attention_share.split(), &name, &pointers, &scalars)
     }
 
-    /// `[rows, fp8]`: the decode programs' `fp8_rows` (`FP8_DECODE_ROWS` when the layer has
+    /// `[rows, fp8]`: the decode programs' `fp8_rows` (`fp8_decode_rows(cap)` when the layer has
     /// the FP8 copy, else 0), or the prefill programs' `fp8` switch (1: rows
     /// past the skinny GEMV run the block-FP8 GEMMs).
-    fn fp8_scalars(&self, rows: Scalar, decode: bool, fp8: bool) -> Vec<Scalar> {
+    fn fp8_scalars(&self, rows: Scalar, cap: &str, fp8: bool) -> Vec<Scalar> {
+        let decode = is_decode(cap);
         vec![rows, Scalar::I32(match (fp8, decode) {
             (false, _) => 0,
-            (true, true) => FP8_DECODE_ROWS,
+            (true, true) => fp8_decode_rows(cap),
             (true, false) => 1,
         })]
     }
@@ -4872,7 +4875,7 @@ impl<'a> GlmfEngine<'a> {
         // FP8-only weights: decode rows up to `fp8_rows` on the GEMV; prefill W8A8 or W8A16.
         let inter = inter / if layer.split { 2 } else { 1 };
         self.run_on(rank, layer.split, &format!("ffn_i{inter}_{cap}"), &pointers,
-            &self.fp8_scalars(rows, decode, decode || self.fp8_prefill.ffn))
+            &self.fp8_scalars(rows, cap, decode || self.fp8_prefill.ffn))
     }
 
     /// The rows and tables the DSA indexer, top-k and selection run over: each packed sequence's
@@ -4932,7 +4935,7 @@ impl<'a> GlmfEngine<'a> {
             ("w_q_b_fp8", layer.ptr("w_q_b_fp8")?), ("w_q_b_scale", layer.ptr("w_q_b_scale")?)];
         pointers.extend([("w_uk", layer.ptr("w_uk")?), ("kv_cache", cache), ("query", w.query.buffer.ptr),
             ("q_resid", w.q_resid.buffer.ptr), ("scratch", w.scratch.buffer.ptr)]);
-        self.run_on(rank, layer.attention_share.split(), &format!("mla_producer_{cap}"), &pointers, &self.fp8_scalars(rows, decode, fp8))
+        self.run_on(rank, layer.attention_share.split(), &format!("mla_producer_{cap}"), &pointers, &self.fp8_scalars(rows, cap, fp8))
     }
 
     /// One sequence part's DSA index producer on `rank` (per-token keys, or the compact cache's
@@ -4998,7 +5001,7 @@ impl<'a> GlmfEngine<'a> {
         let pointers = [("attn", w.latent.buffer.ptr), ("w_uv", layer.ptr("w_uv")?),
             ("w_o_fp8", layer.ptr("w_o_fp8")?), ("w_o_scale", layer.ptr("w_o_scale")?),
             ("out", w.delta.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
-        self.run_on(rank, layer.attention_share.split(), &format!("o_{cap}"), &pointers, &self.fp8_scalars(rows, decode, fp8))
+        self.run_on(rank, layer.attention_share.split(), &format!("o_{cap}"), &pointers, &self.fp8_scalars(rows, cap, fp8))
     }
 
     /// The head split's MLA of layer `index` on `rank` over the record and pool-key buffers given
@@ -6332,8 +6335,8 @@ mod decode_extent_tests {
         assert_eq!(&padded.pool_table[3..], &[0; 5]);
         assert!(base.padded_to(2).is_err());
         check_decode_slots(padded.kda_slots.iter().copied())?;
-        check_bucket_thresholds(zero_waste_row_buckets(64), &glmf_projection_thresholds())?;
-        check_bucket_thresholds(zero_waste_row_buckets(128), &glmf_projection_thresholds())?;
+        check_bucket_thresholds(zero_waste_row_buckets(64), &glmf_projection_thresholds(64))?;
+        check_bucket_thresholds(zero_waste_row_buckets(128), &glmf_projection_thresholds(128))?;
         Ok(())
     }
 
@@ -6357,12 +6360,12 @@ mod decode_extent_tests {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
         let buckets = zero_waste_row_buckets(64);
         let straddling = |b: &[usize]| -> Result<()> {
-            let mut thresholds = glmf_projection_thresholds();
+            let mut thresholds = glmf_projection_thresholds(64);
             thresholds.push(ProjectionThreshold { name: "dense_trellis", skinny_rows: 24 });
             check_bucket_thresholds(b, &thresholds)
         };
         let malformed = |_b: &[usize]| -> Result<()> { anyhow::bail!("malformed decode_route_thresholds") };
-        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
         let empty_req = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
 
         for use_graphs in [true, false] {
@@ -6465,7 +6468,7 @@ mod decode_extent_tests {
         };
 
         let buckets = zero_waste_row_buckets(64);
-        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
 
         // 1. BF16 attention projection: rejected with honest dispatcher ineligibility reason
         //    EVEN THOUGH `draft_bf16_k4096_n4096_live` exists in `programs`!
@@ -6616,7 +6619,7 @@ mod decode_extent_tests {
         )];
 
         let buckets = zero_waste_row_buckets(64);
-        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
 
         // All-dense local shard alone does not require MoE *_live programs.
         let local_only = evaluate_live_decode_requirements(

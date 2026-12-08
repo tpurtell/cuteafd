@@ -344,11 +344,11 @@ impl<'a> GlmfEngine<'a> {
                     let (ps1, pi1) = self.context_local_wait_candidates(1, slot1)?;
                     let aq1 = self.context_local_wait_query(1, slot1)?;
                     if bucketed {
-                        self.context_local_merge_and_partials(1, w1, index, exact_rows, t, tables1, ps1, pi1, aq1)?;
+                        self.context_local_merge_and_partials(1, w1, index, exact_rows, cap, t, tables1, ps1, pi1, aq1)?;
                     } else {
                         let key1 = GraphKey::new_sub(index, 1, t, tables1).normalized(Some(layer1.attention));
                         self.replay_on(1, key1, || {
-                            self.context_local_merge_and_partials(1, w1, index, exact_rows, t, tables1, ps1, pi1, aq1)
+                            self.context_local_merge_and_partials(1, w1, index, exact_rows, cap, t, tables1, ps1, pi1, aq1)
                         })?;
                     }
                     self.context_local_push_partial(1, slot1, t)?;
@@ -356,11 +356,11 @@ impl<'a> GlmfEngine<'a> {
                     let (ps0, pi0) = self.context_local_wait_candidates(0, slot0)?;
                     let aq0 = self.context_local_wait_query(0, slot0)?;
                     if bucketed {
-                        self.context_local_merge_and_partials(0, w, index, exact_rows, t, tables, ps0, pi0, aq0)?;
+                        self.context_local_merge_and_partials(0, w, index, exact_rows, cap, t, tables, ps0, pi0, aq0)?;
                     } else {
                         let key0 = GraphKey::new_sub(index, 1, t, tables).normalized(Some(layer0.attention));
                         self.replay_on(0, key0, || {
-                            self.context_local_merge_and_partials(0, w, index, exact_rows, t, tables, ps0, pi0, aq0)
+                            self.context_local_merge_and_partials(0, w, index, exact_rows, cap, t, tables, ps0, pi0, aq0)
                         })?;
                     }
                     self.context_local_push_partial(0, slot0, t)?;
@@ -368,14 +368,14 @@ impl<'a> GlmfEngine<'a> {
                     // Short context: peer partial -> push_partial -> own partial per rank,
                     // batched by rank (Rank 1 first) to overlap partial P2P and avoid device ping-pong.
                     let aq1 = self.context_local_wait_query(1, slot1)?;
-                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 0)?;
+                    self.context_local_partial(1, w1, index, exact_rows, cap, t, aq1, 0)?;
                     self.context_local_push_partial(1, slot1, t)?;
-                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 1)?;
+                    self.context_local_partial(1, w1, index, exact_rows, cap, t, aq1, 1)?;
 
                     let aq0 = self.context_local_wait_query(0, slot0)?;
-                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 1)?;
+                    self.context_local_partial(0, w, index, exact_rows, cap, t, aq0, 1)?;
                     self.context_local_push_partial(0, slot0, t)?;
-                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 0)?;
+                    self.context_local_partial(0, w, index, exact_rows, cap, t, aq0, 0)?;
                 }
 
                 // Both ranks' partials are pushed: wait -> combine_out -> push attention (Rank 1 first).

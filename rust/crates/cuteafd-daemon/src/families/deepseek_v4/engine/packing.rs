@@ -38,7 +38,10 @@ pub(super) fn coordinator_inventory(family: &str, split: Option<&str>, rows: usi
     // preparation do not execute in packed prefill; no row role is inferred for them.
     let required = cuteafd_core::coordinator_programs::CoordinatorPrograms { family, split_family: split }
         .v4_required(rows as u64, rows as u64).into_iter()
-        .filter(|name| !name.contains("_decode_") && !name.ends_with("_block_fp8_scale_prep"))
+        .filter(|name| !name.contains("_decode_") && !name.ends_with("_block_fp8_scale_prep")
+            && !name.ends_with(&format!("_router_scores_m{rows}"))
+            && !name.ends_with(&format!("_compressor_continuation_c4_m{rows}"))
+            && !name.ends_with(&format!("_compressor_continuation_c128_m{rows}")))
         .chain(context.then(|| [format!("{family}_paged_staging_gather_c4"),
             format!("{family}_paged_staging_gather_index")]).into_iter().flatten())
         .collect::<Vec<_>>();
@@ -336,7 +339,7 @@ impl<'a> Engine<'a> {
                     ("x", work.y.buffer.ptr), ("w13", weights.ptr("w13")?), ("w13_scale", weights.ptr("w13_scale")?),
                     ("w2", weights.ptr("w2")?), ("w2_scale", weights.ptr("w2_scale")?),
                     ("out", lane.shared.buffer.ptr), ("scratch", work.scratch.buffer.ptr)], &[rows])?;
-                if self.tp2_layer(layer) { self.tp2_experts(1, layer, 0, work, total)?; }
+                if self.tp2_layer(layer) { self.tp2_experts(1, layer, 0, work, total, false)?; }
                 else {
                     self.exchange()?.push(1, slot(layer, true, 0), lane.shared.buffer.ptr, total * self.cfg.dim * 2)?;
                     self.record_peer(1, "ffn", slot(layer, true, 0), true, layer, 0);

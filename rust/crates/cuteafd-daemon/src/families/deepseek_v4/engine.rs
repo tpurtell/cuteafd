@@ -116,6 +116,10 @@ pub(crate) struct Engine<'a> {
     pub weights: ModelWeights<'a>,
     pub family: &'static str,
     pub decode_rows: usize,
+    /// Maximum live decode/verify batch rows admitted by `--decode-rows` (`<= decode_rows`).
+    pub verify_rows: usize,
+    /// Maximum rows per Spark decode handoff (`80` for Native MXFP4, `decode_rows` for EXL3/FP8).
+    pub spark_decode_rows: usize,
     pub prefill_rows: usize,
     /// Export row capacity used for program names, independent of live unit cuts.
     pub prefill_kernel_rows: usize,
@@ -219,6 +223,9 @@ fn slot(layer: usize, ffn: bool, lane: usize) -> usize {
 const LOCAL_EXPERTS: usize = usize::MAX;
 /// `exchange` result for a layer whose routed experts were skipped.
 const SKIPPED_EXPERTS: usize = usize::MAX - 1;
+/// `exchange` result for a decode layer whose Spark request ran in `<= spark_decode_rows`
+/// chunks and already reduced `shared + routed` into `w.delta` (and consumed the reply slot).
+const CHUNKED_SPARK_EXPERTS: usize = usize::MAX - 2;
 
 /// How a layer's FFN close leaves its lane, as GLM 5.3 Flash and ERNIE chain mHC: `Post`
 /// writes the residual streams alone (mHC post); `Chain` is one fused mHC post_pre
@@ -373,6 +380,8 @@ pub(crate) struct EngineParts<'a> {
     pub weights: ModelWeights<'a>,
     pub family: &'static str,
     pub decode_rows: usize,
+    pub verify_rows: usize,
+    pub spark_decode_rows: usize,
     pub prefill_rows: usize,
     /// Export row capacity used for program names, independent of live unit cuts.
     pub prefill_kernel_rows: usize,
@@ -392,8 +401,9 @@ pub(crate) struct EngineParts<'a> {
 
 /// C4 pool pages one GPU allocates: every unit, or under `context` its half plus the scratch
 /// pages non-owner compressor rows write (one 64-row page per 64 decode/verify rows).
-fn c4_units(shape: PoolShape, context: bool) -> usize {
-    if context { shape.units / 2 + metadata::C4_SCRATCH_UNITS } else { shape.units }
+#[allow(dead_code)]
+fn c4_units(shape: PoolShape, context: bool, decode_rows: usize) -> usize {
+    if context { shape.units / 2 + metadata::c4_scratch_units(decode_rows) } else { shape.units }
 }
 
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
@@ -652,7 +662,11 @@ impl<'a> Engine<'a> {
             RankDevice { device, stream }], 4 * self.prefill_waves, slot_bytes,
             self.exchange_policy.decode_bytes(self.decode_rows, self.cfg.dim))?;
         let peer = exchange.on(1, || -> Result<V4Peer<'a>> {
-            self.programs.load_matching(|name| self.selected_programs().contains(name))?;
+            let wide_decode = self.decode_rows > 64;
+            self.programs.load_matching(|name| {
+                self.selected_programs().contains(name)
+                    && (wide_decode || !super::is_wide_decode_program(name))
+            })?;
             // The peer's caches and RoPE tables are KV, not exchange storage.
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
             let kv_arena = Self::kv_arena(self.library, &self.cfg, parts.shape,
@@ -720,7 +734,7 @@ impl<'a> Engine<'a> {
             parts.cfg.dim);
         // Layers past the backbone are the dSpark stages' window caches.
         let stages = parts.weights.dspark.as_ref().map_or(0, |d| d.stages.len());
-        let attention_reduction = AttentionReductionPlan::new(parts.decode_rows,
+        let attention_reduction = AttentionReductionPlan::new(parts.decode_rows.min(64),
             (stages > 0).then_some(parts.cfg.dspark_block_size), None)?;
         let kv_arena = Self::kv_arena(parts.library, &parts.cfg, parts.shape, parts.context.is_some(),
             stages, parts.max_context, parts.prefill_waves, parts.decode_rows)?;
@@ -767,6 +781,8 @@ impl<'a> Engine<'a> {
             weights: parts.weights,
             family: parts.family,
             decode_rows: parts.decode_rows,
+            verify_rows: parts.verify_rows,
+            spark_decode_rows: parts.spark_decode_rows,
             prefill_rows: parts.prefill_rows,
             prefill_kernel_rows: parts.prefill_kernel_rows,
             prefill_waves: parts.prefill_waves,
@@ -913,7 +929,7 @@ impl<'a> Engine<'a> {
             wire: self.alloc(t * (h + h / 32), WORKSPACE)?,
             scratch: self.alloc(self.scratch_bytes(shared_page_list)?, WORKSPACE)?,
             dummy: self.zeroed(4096, WORKSPACE)?,
-            vocab_logits: self.alloc(lead_only(t.min(LOGIT_ROWS) * self.cfg.vocab_size * 4), WORKSPACE)?,
+            vocab_logits: self.alloc(lead_only(if shared_page_list { t.min(LOGIT_ROWS) } else { t } * self.cfg.vocab_size * 4), WORKSPACE)?,
             main_x: self.alloc(draft_bytes(t.min(TAP_ROWS) * h * 2), DRAFT_WORKSPACE)?,
             main_work: self.alloc(draft_bytes(t.min(TAP_ROWS) * h * 4), DRAFT_WORKSPACE)?,
             first_tokens: self.alloc(draft_bytes(t * 4), DRAFT_WORKSPACE)?,
@@ -1127,7 +1143,7 @@ impl<'a> Engine<'a> {
         runtime: &tokio::runtime::Runtime,
     ) -> Result<DeviceLogits> {
         let _coverage_step = self.graph_coverage.step("decode", rows.len(), rows.len());
-        ensure!(!rows.is_empty() && rows.len() <= self.decode_rows, "decode batch of {} rows", rows.len());
+        ensure!(!rows.is_empty() && rows.len() <= self.verify_rows, "decode batch of {} rows", rows.len());
         for (placement, _) in rows.iter() {
             ensure!(placement.len > 0 && placement.len < self.max_context, "decode at {} outside the context", placement.len);
         }
@@ -1174,7 +1190,7 @@ impl<'a> Engine<'a> {
     ) -> Result<DeviceLogits> {
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
         let _coverage_step = self.graph_coverage.step("verify", sequences.len(), tokens.len());
-        ensure!(!tokens.is_empty() && tokens.len() <= self.decode_rows, "verify step of {} rows", tokens.len());
+        ensure!(!tokens.is_empty() && tokens.len() <= self.verify_rows, "verify step of {} rows", tokens.len());
         for (placement, tokens) in sequences.iter() {
             ensure!(!tokens.is_empty() && placement.len > 0 && placement.len + tokens.len() <= self.max_context,
                 "verify of {} rows at {} outside the context", tokens.len(), placement.len);
@@ -1371,7 +1387,7 @@ impl<'a> Engine<'a> {
                 }
                 let _ = runtime;
                 ranks = self.decode_experts(layer, t, w, lane, cap, decode_link.as_deref_mut())?;
-                unread = !warming && layer >= local_layers && !self.skip_routed;
+                unread = !warming && layer >= local_layers && !self.skip_routed && ranks != CHUNKED_SPARK_EXPERTS;
                 crate::shared::console::layer_mark(layer);
             }
             // The tail: the last post, its taps and the drafter's KV, then the head.
@@ -1596,7 +1612,7 @@ impl<'a> Engine<'a> {
     fn post_layer(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, index: usize, ranks: usize,
         reduction: Option<crate::shared::spark_waves::ReplyReduction<'_>>, rows: Scalar, layer: usize, close: Close)
         -> Result<()> {
-        if let Some(reduction) = reduction.filter(|_| !matches!(ranks, LOCAL_EXPERTS | SKIPPED_EXPERTS)) {
+        if let Some(reduction) = reduction.filter(|_| !matches!(ranks, LOCAL_EXPERTS | SKIPPED_EXPERTS | CHUNKED_SPARK_EXPERTS)) {
             let Scalar::I32(count) = rows else { unreachable!() };
             // SAFETY: the landed decode slot and workspace outlive this graph and every replay.
             unsafe { reduction.launch(self.library, lane.shared.buffer.ptr.cast(), w.delta.buffer.ptr.cast(),
@@ -1661,7 +1677,7 @@ impl<'a> Engine<'a> {
         let Scalar::I32(t) = rows else { unreachable!() };
         if self.tp2_layer(layer) {
             if cap != self.decode_rows {
-                self.tp2_experts(1, layer, index, w, t as usize)?;
+                self.tp2_experts(1, layer, index, w, t as usize, false)?;
             }
             Ok(())
         } else {
@@ -1672,7 +1688,7 @@ impl<'a> Engine<'a> {
 
     fn peer_experts(&self, layer: usize, index: usize, w: &Workspace<'_>, t: usize, decode: bool) -> Result<()> {
         if !self.tp2_layer(layer) { return Ok(()); }
-        let run = || self.tp2_experts(1, layer, index, w, t);
+        let run = || self.tp2_experts(1, layer, index, w, t, decode);
         if decode { self.replay_on(1, self.tp2_key(layer, t, index), run) } else { run() }
     }
 
@@ -1905,6 +1921,14 @@ impl<'a> Engine<'a> {
         ], &[rows])
     }
 
+    pub(super) fn router_scores_program(&self, decode: bool, cap: usize) -> String {
+        if decode && cap == self.decode_rows && self.decode_rows > 64 {
+            format!("router_scores_m{}", self.decode_rows)
+        } else {
+            "router_scores".to_string()
+        }
+    }
+
     /// mHC post_pre over the attention output `x` (stream a -> stream b, y), then on
     /// rank 0 the router scores and expert input quantization.
     #[allow(clippy::too_many_arguments)]
@@ -1921,7 +1945,8 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let Scalar::I32(t) = rows else { unreachable!() };
-        self.run_on(rank, false, "router_scores", &[
+        let router = self.router_scores_program(decode, cap);
+        self.run_on(rank, false, &router, &[
             ("x", w.y.buffer.ptr), ("w", weights.ptr("gate")?), ("logits", w.logits.buffer.ptr),
         ], &[rows])?;
         let (bias, tid2eid) = if weights.hash {
@@ -2048,12 +2073,13 @@ impl<'a> Engine<'a> {
             ]);
         }
         pointers.push(("scratch", w.scratch.buffer.ptr));
+        let wide_suffix = if self.decode_rows > 64 { format!("_m{}", self.decode_rows) } else { String::new() };
         if tables.chunked {
             // Grid bounds: a row completes at most one group, and there are
             // at most as many sequences as rows.
-            self.run_on(rank, false, &format!("compressor_continuation_c{ratio}"), &pointers, &[rows, rows, rows])
+            self.run_on(rank, false, &format!("compressor_continuation_c{ratio}{wide_suffix}"), &pointers, &[rows, rows, rows])
         } else if tables.decode {
-            self.run_on(rank, false, &format!("compressor_decode_c{ratio}"), &pointers, &[rows])
+            self.run_on(rank, false, &format!("compressor_decode_c{ratio}{wide_suffix}"), &pointers, &[rows])
         } else {
             let completed = names[0].1[0].max(1);
             let program = if tables.start == 0 { "prefill" } else { "continuation" };
@@ -2120,21 +2146,27 @@ impl<'a> Engine<'a> {
     fn local_experts(&self, layer: usize, t: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, cap: usize, index: usize) -> Result<()> {
         let timer = Instant::now();
         self.count_route_fallback(layer);
+        let decode = cap == self.decode_rows;
         let run = || -> Result<()> {
             self.shared_ffn(layer, w, lane, Scalar::I32(t as i32), cap, &self.weights.layers[layer])?;
             if self.tp2_layer(layer) {
-                self.tp2_experts(0, layer, index, w, t)?;
+                self.tp2_experts(0, layer, index, w, t, decode)?;
             } else {
                 ensure!(self.peer.is_none(), "TP1 routed backbone experts are forbidden under a head split");
                 let mut local = self.local.borrow_mut();
                 let local = local.as_mut().context("local experts")?;
                 // SAFETY: wire, routes and shared rows are complete in stream order.
-                unsafe { local.run(super::local::LocalLayer::Backbone(layer), t, w.wire.buffer.ptr,
-                    w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?; }
+                if decode {
+                    unsafe { local.run_decode(super::local::LocalLayer::Backbone(layer), t, w.wire.buffer.ptr,
+                        w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?; }
+                } else {
+                    unsafe { local.run(super::local::LocalLayer::Backbone(layer), t, w.wire.buffer.ptr,
+                        w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?; }
+                }
             }
             Ok(())
         };
-        if cap == self.decode_rows {
+        if decode {
             let key = if self.tp2_layer(layer) { self.tp2_key(layer, t, index) } else { Self::expert_key(layer, t, index) };
             self.replay(key, run)?;
         } else { run()?; }
@@ -2540,6 +2572,9 @@ impl<'a> Engine<'a> {
                 self.local_experts(layer, t, w, lane, cap, 0)?;
                 return Ok(LOCAL_EXPERTS);
             }
+            if t > self.spark_decode_rows {
+                return Ok(CHUNKED_SPARK_EXPERTS);
+            }
             // The shared expert is an eager launch outside every capture, and
             // `check_routes` already exercised it where one runs.
             return Ok(transport.context("no transport")?.exchange()?.ranks());
@@ -2556,6 +2591,56 @@ impl<'a> Engine<'a> {
         }
         let exchange = transport.context("no transport")?.exchange()?;
         let (h, topk) = (self.cfg.dim, self.cfg.n_activated_experts);
+        if t > self.spark_decode_rows {
+            // Native MXFP4 Spark decode caps at <=80 rows per handoff to keep canonical m80
+            // reduction across 1..=128. Run shared_ffn once, then chunk Spark sends and reduce
+            // each landed slice directly into `w.delta` before advancing the decode slot.
+            self.coverage_launch("shared", 0, lane.index, t,
+                crate::shared::decode_graph::census::Launch::Eager, "spark-host");
+            self.shared_ffn(layer, w, lane, Scalar::I32(t as i32), cap, &self.weights.layers[layer])?;
+            let wire_row_bytes = h + h / 32;
+            let route_row_bytes = topk * 4;
+            let bf16_row_bytes = h * 2;
+            let reduction = exchange.reduction(0)?;
+            let slice_buf = |dev: &Dev<'_>, byte_offset: usize, bytes: usize| -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+                ensure!(byte_offset + bytes <= dev.buffer.bytes, "chunked V4 Spark slice exceeds workspace");
+                Ok(cuteafd_ffi::CuteafdDeviceBuffer {
+                    // SAFETY: bounds checked above against the persistent workspace allocation.
+                    ptr: unsafe { dev.buffer.ptr.cast::<u8>().add(byte_offset) }.cast(),
+                    bytes,
+                    ..dev.buffer
+                })
+            };
+            let mut start = 0;
+            while start < t {
+                let chunk = (t - start).min(self.spark_decode_rows);
+                let layout = crate::shared::experts::staging::RouteStaging::new(chunk, topk, wire_row_bytes)?;
+                let ids = slice_buf(&w.route_ids, start * route_row_bytes, chunk * route_row_bytes)?;
+                let weights = slice_buf(&w.route_weights, start * route_row_bytes, chunk * route_row_bytes)?;
+                let wire = slice_buf(&w.wire, start * wire_row_bytes, chunk * wire_row_bytes)?;
+                let timer = Instant::now();
+                // SAFETY: sliced route/wire rows hold this chunk's rows in stream order.
+                let ticket = unsafe {
+                    exchange.send(chunk, exchange.compact_payload(chunk), layout, [ids, weights, wire], self.stream, false,
+                        Box::new(move |routes, wire| spark_request(h, topk, layer, chunk, routes, wire, ExpertV2SourceKind::Decode)))?
+                };
+                self.profile.borrow_mut().add(Phase::Routing, timer);
+                exchange.land(ticket, self.stream)?;
+                // SAFETY: landed chunk planes and sliced shared/delta views remain live on self.stream.
+                unsafe {
+                    reduction.launch(
+                        self.library,
+                        lane.shared.buffer.ptr.cast::<u8>().add(start * bf16_row_bytes).cast(),
+                        w.delta.buffer.ptr.cast::<u8>().add(start * bf16_row_bytes).cast(),
+                        chunk,
+                        self.stream,
+                    ).with_context(|| format!("layer {layer} chunked expert reduction at row {start}"))?;
+                }
+                exchange.consumed(0, self.stream)?;
+                start += chunk;
+            }
+            return Ok(CHUNKED_SPARK_EXPERTS);
+        }
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, h + h / 32)?;
         let timer = Instant::now();
         // SAFETY: ids, weights and wire rows hold this unit's `t` rows in

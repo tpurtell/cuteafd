@@ -84,18 +84,16 @@ impl Family for Glm {
     fn decode_lanes(&self) -> crate::plan::decode_lanes::LaneSupport { self.decode_lanes }
     fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
         if self.id == "glm5_flash" {
-            crate::plan::decode_rows::DecodeRowSupport {
-                single_gpu_max: 128,
-                multi_gpu_max: 64,
-                native_draft_block: 7,
-                missing_single_gpu: "GLM Flash 1-GPU wide decode programs cover up to 128 rows (glmf_*_m128; missing glmf_*_m256 export)",
-                missing_multi_gpu: "GLM Flash 2-GPU head-split decode programs cover 64 rows (missing glmf2_*_m128 export)",
-            }
+            crate::plan::decode_rows::DecodeRowSupport::fixed(
+                128,
+                7,
+                "GLM Flash coordinator decode programs cover up to 128 rows (glmf*_m128 / glmf2_*_m128; missing glmf*_m256 export)",
+            )
         } else {
             crate::plan::decode_rows::DecodeRowSupport::fixed(
-                64,
+                128,
                 7,
-                "GLM 5.3 coordinator decode programs cover 64 rows (missing glm*_m128 export)",
+                "GLM 5.3 coordinator decode programs cover up to 128 rows (glm*_m128 / glm2_*_m128; missing glm*_m256 export)",
             )
         }
     }

@@ -25,6 +25,7 @@ pub(super) fn target(device: u8) -> TargetBuffers {
         split_heads: true,
         router: false,
         native_head: false,
+        decode_rows: DECODE_ROWS,
         decode: Some(GlmScratch {
             programs: 81,
             topk: 1024,

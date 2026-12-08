@@ -22,9 +22,10 @@ pub(crate) struct CorePrograms<'a> {
 }
 impl<'a> CorePrograms<'a> {
     pub(crate) fn new(programs: &'a Programs<'a>, cfg: &cuteafd_loader::families::glm5::GlmDsaConfig,
-        layers: &[super::weights::GlmLayer<'_>], unit: usize, ranks: usize,
+        layers: &[super::weights::GlmLayer<'_>], decode_rows: usize, unit: usize, ranks: usize,
         admitted: Option<&cuteafd_loader::families::glm5::core::CoreRankLayout>) -> Result<Option<Self>> {
-        let rows = unit.max(super::engine::DECODE_ROWS);
+        let decode_cap = cuteafd_loader::placement::families::glm5::decode_program_rows(decode_rows as u64) as usize;
+        let rows = unit.max(decode_rows);
         let mut projections = BTreeMap::new();
         let mut layouts: [Option<ProjectionLayout>; 2] = [None, None];
         for weights in layers.iter().flat_map(|layer| layer.core.values()) {
@@ -34,7 +35,7 @@ impl<'a> CorePrograms<'a> {
                 rows, TrellisDType::Bf16)?;
             ProjectionLayout::new(&projection.program, rows)?;
             let fused = projection.program.has_fused();
-            for (layout, rows) in layouts.iter_mut().zip([super::engine::DECODE_ROWS, unit]) {
+            for (layout, rows) in layouts.iter_mut().zip([decode_rows, unit]) {
                 let required = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
                     key.0, key.1, rows, fused)?;
                 let required = ProjectionLayout { rows, extents: required.extents };
@@ -62,8 +63,10 @@ impl<'a> CorePrograms<'a> {
         let requests = native_layouts.iter().map(|&layout| NativeProgram { layout,
             output: native_output(layout) }).collect::<Vec<_>>();
         let mut native_programs = std::collections::BTreeSet::new();
-        for capacity in [super::engine::DECODE_ROWS, unit] {
-            let selected = NativePrograms::resolve(&requests, capacity, None)?;
+        for selected in [
+            NativePrograms::resolve_decode(&requests, decode_cap, None)?,
+            NativePrograms::resolve(&requests, unit, None)?,
+        ] {
             for name in &selected.programs {
                 ensure!(programs.contains(name), "GLM native projection export {name} missing before capture");
             }
@@ -77,11 +80,16 @@ impl<'a> CorePrograms<'a> {
             DraftProjections::load_with_output_base_only(programs, &shapes(false, false), rows, ProjectionOutput::Bf16)?,
             DraftProjections::load_with_output_base_only(programs, &shapes(false, true), rows, ProjectionOutput::F32)?,
         ];
-        let fp8 = |capacity| -> Result<_> { Ok([
-            Fp8Projections::load_base_only(programs, &shapes(true, false), capacity, ProjectionOutput::Bf16)?,
-            Fp8Projections::load_base_only(programs, &shapes(true, true), capacity, ProjectionOutput::F32)?,
-        ]) };
-        let native_fp8 = [fp8(super::engine::DECODE_ROWS)?, fp8(unit)?];
+        let native_fp8 = [
+            [
+                Fp8Projections::load_decode_base_only(programs, &shapes(true, false), decode_cap, ProjectionOutput::Bf16)?,
+                Fp8Projections::load_decode_base_only(programs, &shapes(true, true), decode_cap, ProjectionOutput::F32)?,
+            ],
+            [
+                Fp8Projections::load_base_only(programs, &shapes(true, false), unit, ProjectionOutput::Bf16)?,
+                Fp8Projections::load_base_only(programs, &shapes(true, true), unit, ProjectionOutput::F32)?,
+            ],
+        ];
         let mut native_scratch = [0usize; 2];
         for (index, group) in native_fp8.iter().enumerate() {
             for (output, registry) in group.iter().enumerate() {
@@ -98,7 +106,8 @@ impl<'a> CorePrograms<'a> {
         ensure!(actual == expected, "GLM native projection owners differ from admission");
         // Neutral projection and GLM stage namespaces are distinct; both must
         // resolve on this rank before an unmatched peer wait or graph capture.
-        programs.load_matching(|name| stage_program(name, ranks))?;
+        let wide_decode = decode_cap > super::engine::DECODE_ROWS;
+        programs.load_matching(|name| stage_program(name, ranks) && (wide_decode || !super::engine::is_wide_decode_program(name)))?;
         let owned = layers.iter().any(|layer| layer.attention_owner.is_some());
         for inter in [cfg.dense_intermediate / ranks, cfg.moe_intermediate * cfg.shared_experts / ranks] {
             let name = if cfg.variant.is_glm() {
@@ -106,7 +115,7 @@ impl<'a> CorePrograms<'a> {
             } else { format!("{}_swiglu_i{inter}", cfg.program_family()) };
             programs.program(&name, &["gate", "up", "hidden"])?;
         }
-        let stages = [cuteafd_loader::families::glm5::core::CoreStageLayout::new(cfg, super::engine::DECODE_ROWS, ranks, owned)?,
+        let stages = [cuteafd_loader::families::glm5::core::CoreStageLayout::new(cfg, decode_rows, ranks, owned)?,
             cuteafd_loader::families::glm5::core::CoreStageLayout::new(cfg, unit, ranks, owned)?];
         ensure!(admitted.stages.as_ref() == Some(&stages), "GLM K6 loaded BF16 stages differ from admission");
         Ok(Some(Self { projections, layouts, stages, native_bf16, native_fp8, native_scratch, native_programs,
@@ -136,8 +145,9 @@ impl<'a> CorePrograms<'a> {
         &mut self,
         programs: &'a Programs<'a>,
         rank: usize,
+        decode_rows: usize,
     ) -> crate::shared::decode_graph::LiveDecodeRequirements {
-        bind_core_live_decode(&mut self.projections, &mut self.native_fp8[0], &mut self.native_bf16, programs, rank)
+        bind_core_live_decode(&mut self.projections, &mut self.native_fp8[0], &mut self.native_bf16, programs, rank, decode_rows)
     }
 
     #[cfg(test)]
@@ -276,9 +286,10 @@ fn bind_core_live_decode<'a>(
     native_bf16: &mut [cuteafd_ffi::draft_projection::DraftProjections<'a>],
     programs: &'a Programs<'a>,
     rank: usize,
+    decode_rows: usize,
 ) -> crate::shared::decode_graph::LiveDecodeRequirements {
     use cuteafd_ffi::dense_trellis::TrellisRoute;
-    let buckets = crate::shared::decode_graph::zero_waste_row_buckets(super::engine::DECODE_ROWS);
+    let buckets = crate::shared::decode_graph::zero_waste_row_buckets(decode_rows);
     let mut missing = std::collections::BTreeSet::new();
     for (&(_, _, side, _, _), projection) in projections.iter_mut() {
         let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
@@ -751,7 +762,7 @@ mod tests {
             let loaded_at_startup = fixture.loaded_programs(&library, &entries)?;
             assert!(loaded_at_startup.iter().all(|name| !name.ends_with("_live")),
                 "base-only startup loaded live twins: {loaded_at_startup:?}");
-            let req = bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, 0);
+            let req = bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, 0, 64);
             let thresholds = core_projections_thresholds(&projections, &native_bf16, 64)?
                 .into_iter().map(|t| t.skinny_rows).collect();
             Ok((req, thresholds))
@@ -874,7 +885,7 @@ mod tests {
             let mut native_bf16 = [
                 DraftProjections::load_with_output_base_only(&programs, &[], 64, ProjectionOutput::Bf16)?,
             ];
-            let req = bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank);
+            let req = bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank, 64);
             assert_eq!(req.missing, vec![format!("dense_trellis_k6_out_live (rank {rank})")]);
             merged.extend(req.missing);
         }
@@ -1061,13 +1072,13 @@ mod tests {
             // 3. `Auto` falls back cleanly and `On` fails closed with per-rank diagnostic.
             let auto_active = resolve_decode_graph_buckets(
                 "glm5", DecodeGraphBuckets::Auto, true, buckets,
-                || bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank),
+                || bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank, 64),
                 aligned,
             )?;
             assert!(!auto_active, "{expected_name}: Auto must fall back");
             let err = resolve_decode_graph_buckets(
                 "glm5", DecodeGraphBuckets::On, true, buckets,
-                || bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank),
+                || bind_core_live_decode(&mut projections, &mut native_fp8, &mut native_bf16, &programs, rank, 64),
                 aligned,
             ).unwrap_err();
             let msg = format!("{err:#}");

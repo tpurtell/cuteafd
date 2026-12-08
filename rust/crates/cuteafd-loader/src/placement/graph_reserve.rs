@@ -26,8 +26,9 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize, buckets:
 }
 
 /// Widest GLM 5.3 / Mistral Large 4 decode-row cap whose zero-waste bucket ladder
-/// (`[1, 4, 8, 16, 32, 48, 64]`) is supported (matches `_m64` decode programs).
-pub const GLM_BUCKET_MAX_ROWS: u32 = crate::placement::families::glm5::DECODE_ROWS as u32;
+/// (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) is supported
+/// (matches `_m64` and `_m128` decode programs).
+pub const GLM_BUCKET_MAX_ROWS: u32 = crate::placement::families::glm5::WIDE_DECODE_ROWS as u32;
 
 /// Planner-visible eligibility facts for GLM 5.3 / Mistral Large 4 zero-waste
 /// `*d_live_rows` decode graph buckets, matching the engine's own ineligibility
@@ -961,7 +962,7 @@ mod tests {
         use crate::serving_capacity::decode_graph_buckets::BucketsMode;
         for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
             for decode_graphs in [false, true] {
-                for decode_rows in [0u32, 1, 64, 65, 128] {
+                for decode_rows in [0u32, 1, 64, 65, 128, 129] {
                     for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
                         for exlr8_native in [false, true] {
                             for static_w8a8_mlp in [false, true] {
@@ -998,7 +999,8 @@ mod tests {
         // Check each individual refusal message on `BucketsMode::On`.
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(false, 64))
             .unwrap_err().contains("requires DECODE_GRAPHS=on"));
-        assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(true, 65))
+        assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(true, 128)).unwrap());
+        assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility::rank_local(true, 129))
             .unwrap_err().contains("DECODE_ROWS"));
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility {
             attention: AttentionPlacement::Layers,

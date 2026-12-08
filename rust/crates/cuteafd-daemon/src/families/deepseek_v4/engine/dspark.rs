@@ -126,7 +126,7 @@ impl<'a> Engine<'a> {
         let dspark = self.weights.dspark.as_ref().context("the checkpoint has no dSpark drafter")?;
         ensure!(self.draft_ready(), "dSpark stage experts are not resident on the coordinator");
         let h = self.cfg.dim;
-        let rows = draft_rows(requests.len(), block, self.cfg.dspark_block_size, self.decode_rows, inputs.len())?;
+        let rows = draft_rows(requests.len(), block, self.cfg.dspark_block_size, self.verify_rows, inputs.len())?;
         let slot = &self.decode_workspace;
         if slot.borrow().is_none() {
             *slot.borrow_mut() = Some(self.workspace(self.decode_rows, 1, false)?);
@@ -204,7 +204,8 @@ impl<'a> Engine<'a> {
                 ("post", lane.post.buffer.ptr), ("comb", lane.comb.buffer.ptr), ("y", w.y.buffer.ptr),
                 ("scratch", w.scratch.buffer.ptr),
             ], &[scalar])?;
-            self.run("router_scores", &[
+            let router = self.router_scores_program(true, cap);
+            self.run(&router, &[
                 ("x", w.y.buffer.ptr), ("w", weights.ptr("gate")?), ("logits", w.logits.buffer.ptr),
             ], &[scalar])?;
             // SAFETY: logits, bias and route outputs are live buffers of `rows` rows.
@@ -227,7 +228,7 @@ impl<'a> Engine<'a> {
                 let local = owner.as_mut().context("local experts")?;
                 // SAFETY: wire, routes and shared rows are complete in stream order.
                 unsafe {
-                    local.run(LocalLayer::Stage(stage), rows, w.wire.buffer.ptr, w.route_ids.buffer.ptr,
+                    local.run_decode(LocalLayer::Stage(stage), rows, w.wire.buffer.ptr, w.route_ids.buffer.ptr,
                         w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?;
                 }
                 drop(owner);

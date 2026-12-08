@@ -72,7 +72,6 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let lanes = prefill.waves;
         let decode_rows_req = u64::from(options.decode_rows);
         let decode_rows = if decode_rows_req > 64 { 128 } else { 64 };
-        anyhow::ensure!(ranks == 1 || decode_rows_req <= 64, "a head split takes --decode-rows <= 64");
         anyhow::ensure!(exlr8.is_none() || decode_rows_req <= 64,
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let draft_config = if options.glmf_drafter_disabled || options.drafter_bytes > 0 { None } else {
@@ -105,8 +104,8 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         // Context and step admission use the same boot-time numerical recipe as serving.
         let context_programs = if ranks == 2 && !matches!(report.requested_attention,
             Some(placement::AttentionPlacement::Heads | placement::AttentionPlacement::Layers)) {
-            manifest.map(|m| glmf::manifest_context_for_cards(
-                m, cfg.heads, &[sms as usize], attention_plan)).transpose()?.flatten()
+            manifest.map(|m| glmf::manifest_context_for_cards_rows(
+                m, cfg.heads, &[sms as usize], attention_plan, decode_rows)).transpose()?.flatten()
         } else { None };
         let requested_attention = if options.glmf_pool_marks && options.prefix_entries("glm5_flash") > 0
             && report.requested_attention.is_none() && ranks == 2 { Some(placement::AttentionPlacement::Heads) }
@@ -114,7 +113,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let attention = glmf::resolve_attention(requested_attention, ranks, context_programs)?;
         if report.requested_attention.is_none() && ranks == 2 && context_programs.is_none() {
             notes.push(format!("auto attention fallback: layers; missing context programs: {}",
-                glmf::context_program_list()));
+                glmf::context_program_list_rows(decode_rows)));
         }
         let lanes = glmf::admitted_prefill_waves(attention.mode, lanes)?;
         report.attention_placement = attention.mode;
@@ -123,8 +122,17 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
             placement::AttentionPlacement::Heads if ranks == 2 => crate::serving_capacity::GlmfIndexCache::Keys,
             _ => options.glmf_index,
         };
-        if decode_rows > 64 && manifest.is_some_and(|m| crate::serving_capacity::glmf_manifest_scratch(m)("glmf_mhc_post_pre_m128").is_none()) {
-            anyhow::bail!("wide decode needs CUTEAFD_GLMF_WIDE_DECODE_ROWS=128");
+        if decode_rows > 64 {
+            if let Some(m) = manifest {
+                let lookup = crate::serving_capacity::glmf_manifest_scratch(m);
+                if lookup("glmf_mhc_post_pre_m128").is_none() {
+                    anyhow::bail!("wide decode needs CUTEAFD_GLMF_WIDE_DECODE_ROWS=128");
+                }
+                if ranks == 2 && ["glmf2_mla_producer_m128", "glmf2_o_m128", "glmf2_sparse_mla_decode_m128"]
+                    .iter().any(|name| lookup(name).is_none()) {
+                    anyhow::bail!("2-GPU GLM Flash wide decode needs glmf2_*_m128 exports (CUTEAFD_GLMF_WIDE_DECODE_ROWS=128)");
+                }
+            }
         }
         let core = if exlr8.is_some() { crate::families::glm5_flash::core::CoreInventory::default() }
             else { crate::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, checkpoint)? };

@@ -177,6 +177,7 @@ pub fn resolve(family: &dyn super::Family, request: DecodeRowsRequest) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::Family;
 
     fn req(requested: Option<u32>, concurrency: u64, decode_lanes: u8, rtx_gpus: usize, draft_length: Option<u32>) -> DecodeRowsRequest {
         DecodeRowsRequest { requested, concurrency, decode_lanes, rtx_gpus, draft_length }
@@ -257,15 +258,25 @@ mod tests {
     }
 
     #[test]
-    fn glmf_supports_128_on_one_gpu_and_refuses_128_on_two_gpus_naming_missing_program() {
+    fn track_a_mla_families_support_128_on_one_or_two_gpus_and_refuse_above_128() {
         let glmf = &crate::plan::families::glm::GLM5_FLASH;
-        assert_eq!(resolve(glmf, req(Some(128), 16, 1, 1, None)).unwrap(), 128);
-        let err = resolve(glmf, req(Some(128), 16, 1, 2, None)).unwrap_err();
-        assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 128, capacity: 64, .. }), "{err}");
-        assert!(err.to_string().contains("glmf2_"), "{err}");
-        let err = resolve(glmf, req(Some(256), 32, 1, 1, None)).unwrap_err();
-        assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }), "{err}");
-        assert!(err.to_string().contains("glmf_"), "{err}");
+        let glm5 = &crate::plan::families::glm::GLM5;
+        let ml4 = &crate::plan::families::mistral_large4::MISTRAL_LARGE4;
+        let dsv4 = &crate::plan::families::deepseek::DEEPSEEK_V4;
+        for (family, needle) in [
+            (glmf as &dyn Family, "glmf"),
+            (glm5 as &dyn Family, "glm"),
+            (ml4 as &dyn Family, "ml4"),
+            (dsv4 as &dyn Family, "dsv4"),
+        ] {
+            for gpus in [1, 2] {
+                assert_eq!(resolve(family, req(None, 16, 1, gpus, None)).unwrap(), 64);
+                assert_eq!(resolve(family, req(Some(128), 16, 1, gpus, None)).unwrap(), 128);
+                let err = resolve(family, req(Some(256), 32, 1, gpus, None)).unwrap_err();
+                assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }), "{err}");
+                assert!(err.to_string().contains(needle), "{err}");
+            }
+        }
     }
 
     #[test]

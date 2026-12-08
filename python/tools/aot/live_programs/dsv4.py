@@ -21,7 +21,7 @@ from functools import partial
 from pathlib import Path
 import sys
 
-from live_programs import LiveExportContext
+from live_programs import LiveExportContext, _shared
 from live_programs._shared import append_live_twins
 
 #: Exporter geometry -> program family.
@@ -66,7 +66,7 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
     """The ``live_rows=True`` compile thunk of one exact-row decode entry, or ``None``."""
     split, comp, ffn, idx, mhc, prod, mla, wo = _compilers()
     rows = params.get("max_rows")
-    decode = rows == decode_rows
+    decode = rows in {decode_rows, _shared.WIDE_DECODE_ROWS}
     precision = params.get("attention_precision", "fp8")
     if params.get("kv_cache", "fp8") != "fp8":
         return None
@@ -75,23 +75,36 @@ def live_compile(op: str, params: dict, g, decode_rows: int):
     if op == "mhc_post":
         return partial(mhc.compile_dsv4_mhc_post_aot, g, live_rows=True)
     if op == "router_scores":
+        if rows == _shared.WIDE_DECODE_ROWS:
+            return partial(_shared.compile_router_scores_m128, g, name="dsv4_router_scores", live_rows=True)
         return partial(ffn.compile_dsv4_router_scores_aot, g, live_rows=True)
     if op == "expert_input_quant":
         return partial(ffn.compile_dsv4_expert_input_quant_aot, g, live_rows=True)
-    if op == "mhc_post_pre" and decode and "route" not in params:
-        return partial(mhc.compile_dsv4_mhc_post_pre_aot, g, max_rows=rows, live_rows=True)
+    if op == "mhc_post_pre" and decode and params.get("route") in (None, "decode"):
+        extra = {"route": "decode"} if params.get("route") == "decode" else {}
+        return partial(mhc.compile_dsv4_mhc_post_pre_aot, g, max_rows=rows, live_rows=True, **extra)
     builders = {"producer": prod.compile_dsv4_producer_aot, "index_producer": prod.compile_dsv4_index_producer_aot,
                 "wo": wo.compile_dsv4_wo_projection_aot, "shared_ffn": ffn.compile_dsv4_shared_ffn_aot}
     if op in builders and decode:
         return partial(builders[op], g, max_rows=rows, live_rows=True)
     if op == "compressor_decode":
+        if rows == _shared.WIDE_DECODE_ROWS:
+            return partial(_shared.compile_dsv4_compressor_m128, g, ratio=params["ratio"], mode="decode",
+                           live_rows=True)
         return partial(comp.compile_dsv4_compressor_decode_aot, g, ratio=params["ratio"], live_rows=True)
     if op == "compressor_continuation":
+        if rows == _shared.WIDE_DECODE_ROWS:
+            return partial(_shared.compile_dsv4_compressor_m128, g, ratio=params["ratio"], mode="continuation",
+                           live_rows=True)
         return partial(comp.compile_dsv4_compressor_continuation_aot, g, ratio=params["ratio"], live_rows=True)
     if op == "index_topk" and params.get("mode") == "decode" and decode:
         return partial(idx.compile_dsv4_index_topk_aot, g, max_rows=rows, max_pages=params["max_pages"],
                        mode="decode", live_rows=True)
     if op == "sparse_mla" and params.get("route") == "decode" and decode:
+        if params.get("plan_capacity_rows") == 64:
+            return partial(_shared.compile_dsv4_sparse_mla_decode_m128, g,
+                           indexed_width=params["indexed_width"], indexed_page_rows=params["indexed_page_rows"],
+                           precision=precision, live_rows=True)
         return partial(mla.compile_dsv4_sparse_mla_aot, g, route="decode", max_rows=rows,
                        indexed_width=params["indexed_width"], indexed_page_rows=params["indexed_page_rows"],
                        precision=precision, live_rows=True)

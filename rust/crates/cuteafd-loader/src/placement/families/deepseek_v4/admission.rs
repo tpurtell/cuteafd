@@ -150,8 +150,8 @@ struct GraphPolicies {
 
 impl GraphPolicies {
     fn for_inputs(inputs: &V4Inputs, attention: AttentionPlacement) -> Result<Self, Refusal> {
-        if inputs.decode_graph_buckets == BucketsMode::On && (!inputs.decode_graphs || inputs.decode_rows > 64) {
-            return Err(invalid("DECODE_GRAPH_BUCKETS=on requires decode graphs and at most 64 V4 decode rows"));
+        if inputs.decode_graph_buckets == BucketsMode::On && (!inputs.decode_graphs || inputs.decode_rows > 128) {
+            return Err(invalid("DECODE_GRAPH_BUCKETS=on requires decode graphs and at most 128 V4 decode rows"));
         }
         let exact = crate::serving_capacity::v4_graphs::v4_reserve_policies(
             inputs.gpus.len(), inputs.spark_ranks > 0, inputs.decode_graphs).map_err(invalid)?;
@@ -322,6 +322,8 @@ pub fn prepare(inputs: &V4Inputs) -> Result<PreparedV4<'_>, Refusal> {
         || inputs.prefill_rows == 0
         || inputs.prefill_waves == 0
         || inputs.decode_rows == 0
+        || inputs.spark_decode_rows == 0
+        || inputs.spark_decode_rows > inputs.decode_rows
     {
         return Err(invalid("zero V4 context or prefill geometry"));
     }

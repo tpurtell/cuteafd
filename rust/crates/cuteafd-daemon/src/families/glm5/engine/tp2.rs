@@ -11,7 +11,7 @@ impl<'a> GlmEngine<'a> {
                 && self.weights.layers.get(id).is_some_and(|layer| !layer.dense)),
             "invalid GLM whole routed prefix");
         let whole = crate::shared::experts::rtx::pair::Whole::new(self.library, self.device,
-            backend, self.cfg.hidden, self.prefill_rows.max(DECODE_ROWS))?;
+            backend, self.cfg.hidden, self.prefill_rows.max(self.decode_rows))?;
         cuteafd_bench::context::set_resolved("rtx-whole-layers", &format!("{:?}", whole.layers));
         self.whole = Some(whole);
         Ok(())
@@ -89,8 +89,8 @@ impl<'a> GlmEngine<'a> {
             ranks,
             self.cfg.hidden,
             self.cfg.topk,
-            self.prefill_rows.max(DECODE_ROWS),
-            DECODE_ROWS,
+            self.prefill_rows.max(self.decode_rows),
+            self.decode_rows,
             self.prefill_lanes,
             self.tp2_exchange,
         )?);
@@ -189,24 +189,24 @@ impl<'a> GlmEngine<'a> {
     pub(crate) fn prime_tp2(&self) -> Result<()> {
         if let Some(whole) = &self.whole {
             if self.decode_workspace.borrow().is_none() {
-                *self.decode_workspace.borrow_mut() = Some(self.workspace(DECODE_ROWS, true)?);
+                *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true)?);
             }
             self.ensure_prefill_slots()?;
             let owned = self.prefill_slots.borrow();
             let decode = self.decode_workspace.borrow();
-            let w = if self.prefill_rows >= DECODE_ROWS {
+            let w = if self.prefill_rows >= self.decode_rows {
                 &owned[0]
             } else {
                 decode.as_ref().context("decode workspace")?
             };
-            let cap = if self.prefill_rows >= DECODE_ROWS { "m4096" } else { "m64" };
+            let cap = if self.prefill_rows >= self.decode_rows { "m4096" } else { decode_cap(self.decode_rows) };
             let layer_id = whole.layers[0];
             let layer = &self.weights.layers[layer_id];
             // SAFETY: startup buffers are initialized and exclusively owned on GPU 0's stream.
             unsafe {
                 self.library.cuda_zero_bytes_async(w.x.buffer, w.rows * self.cfg.hidden * 2, self.stream)?;
             }
-            self.moe_front_on(0, layer_id, w, layer, w.rows)?;
+            self.moe_front_on(0, layer_id, w, layer, w.rows, cap)?;
             self.shared_on_local(0, layer_id, w, layer, Scalar::I32(w.rows as i32), cap)?;
             let input = if whole.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) }
                 else { ExpertInput::Bf16(w.x.buffer.ptr) };
@@ -220,7 +220,7 @@ impl<'a> GlmEngine<'a> {
             return Ok(());
         };
         if self.decode_workspace.borrow().is_none() {
-            *self.decode_workspace.borrow_mut() = Some(self.workspace(DECODE_ROWS, true)?);
+            *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true)?);
         }
         self.ensure_prefill_slots()?;
         drop(self.peer_workspaces(true, 1)?);
@@ -237,7 +237,7 @@ impl<'a> GlmEngine<'a> {
             } else {
                 self.peer()?.decode_workspace.borrow()
             };
-            let w = if self.prefill_rows >= DECODE_ROWS {
+            let w = if self.prefill_rows >= self.decode_rows {
                 &owned[0]
             } else {
                 decode.as_ref().context("decode workspace")?
@@ -256,12 +256,12 @@ impl<'a> GlmEngine<'a> {
                 } else {
                     &self.peer()?.layers[pair.layers[0]]
                 };
-                self.moe_front_on(rank, pair.layers[0], w, layer, w.rows)?;
-                let cap = if self.prefill_rows >= DECODE_ROWS {
+                let cap = if self.prefill_rows >= self.decode_rows {
                     "m4096"
                 } else {
-                    "m64"
+                    decode_cap(self.decode_rows)
                 };
+                self.moe_front_on(rank, pair.layers[0], w, layer, w.rows, cap)?;
                 self.shared_on(rank, pair.layers[0], w, layer, Scalar::I32(w.rows as i32), cap)?;
                 let input = if pair.uses_fp8_input() {
                     ExpertInput::Fp8K32(w.wire.buffer.ptr)
@@ -299,7 +299,7 @@ impl<'a> GlmEngine<'a> {
     ) -> Result<()> {
         let pair = self.tp2.as_ref().context("TP2 experts")?;
         self.shared_on(0, layer, w, &self.weights.layers[layer], Scalar::I32(rows as i32), cap)?;
-        self.moe_front_on(1, layer, w1, &self.peer()?.layers[layer], rows)?;
+        self.moe_front_on(1, layer, w1, &self.peer()?.layers[layer], rows, cap)?;
         self.tp2_rank(pair, 0, layer, lane, w, rows)?;
         self.tp2_rank(pair, 1, layer, lane, w1, rows)?;
         // Rank1 has no final norm/head, but must consume every publication
@@ -631,7 +631,7 @@ mod whole_tests {
         let eager = engine.split("fn step_inner(").nth(1).unwrap().split("fn ").next().unwrap();
         let prefill = engine.split("fn local_ffn(&mut self").nth(1).unwrap().split("fn send_experts(").next().unwrap();
         assert!(eager.contains("self.local_ffn(index, 0, w, w1, t, cap)?"));
-        assert!(local.contains("self.whole_ffn_local(index, w, t, \"m64\")"));
+        assert!(local.contains("self.whole_ffn_local(index, w, t, exact_cap)"));
         assert!(local.contains("self.tp2_rank_local(pair, 1, index, 0, w1, t)"));
         assert!(local.contains("self.tp2_rank_local(pair, 0, index, 0, w, t)"));
         assert!(prefill.contains("self.engine.local_ffn(layer, slot"));

@@ -986,7 +986,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
             let Some(constraint) = crate::shared::api::admission_result(&ready.job().job.events,
                 ready.job().job.constraint.as_ref().map(|spec| grammars.matcher(spec)).transpose()) else { continue; };
             if let Some(probe) = &ready.job().job.probe {
-                if let Err(error) = probe.spec.validate_cold_steps(ready.job().tokens.len(), engine.prefill_capacity(), DECODE_ROWS) {
+                if let Err(error) = probe.spec.validate_cold_steps(ready.job().tokens.len(), engine.prefill_capacity(), verify_rows) {
                     probe.fail(format!("cold replay: {error:#}"));
                     reject(&ready, format!("cold replay: {error:#}"));
                     continue;

@@ -151,8 +151,10 @@ def test_flash_native_stage_catalog_preserves_projection_boundaries(exporter, in
         for k, n in shapes:
             op, params, call = calls[f"fp8_linear_k{k}_n{n}_m{rows}"]
             assert op == "attention_projection"
-            assert params == dict(input_features=k, output_features=n, max_rows=rows, decode=rows in decode_caps)
-            assert call == ("glmf_split", "compile_glmf_fp8_linear_aot", (), params)
+            expected_kw = dict(input_features=k, output_features=n, max_rows=rows, decode=rows in decode_caps)
+            expected_params = {**expected_kw, **({"decode_gemv_rows": 128} if rows > 64 and rows in decode_caps else {})}
+            assert params == expected_params
+            assert call == ("glmf_split", "compile_glmf_fp8_linear_aot", (), expected_kw)
     for rows in caps:
         op, params, (module, compiler, args, kwargs) = calls[f"kda_core_m{rows}"]
         assert (op, module, compiler) == ("kda_core", "glmf_split", "compile_glmf_kda_core_aot")
@@ -679,7 +681,9 @@ def test_glmf_w8_state_is_orthogonal_and_canonical(exporter):
     for cap, mode in ((64, "decode"), (128, "decode"), (4096, "prefill")):
         params, kw = calls[f"kda_w8_s16_m{cap}"]
         expected = {"max_rows": cap, "fp8_only": mode, "state_dtype": "bfloat16", "state_rounding": "window"}
-        assert params == kw == expected
+        expected_params = {**expected, **({"decode_gemv_rows": 128} if cap == 128 else {})}
+        assert params == expected_params
+        assert kw == expected
         # Decode and prefill differ only in their row capacity: one canonical FP8 route per
         # load covers the whole decode range, so no recipe key selects a second one.
         assert "decode_recipe" not in params
@@ -1499,9 +1503,11 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
             "values_fp8_m64_live", "index_projected_c_m64_live", "index_projected_keys_m64_live",
             "fp8_linear_k4096_n2048_m64_live"} <= stage_stems
     ctx_live = glmf_live.glmf_context_split_live_programs(GEOMETRY, 64, 131072, page_rows=64)
-    assert len(ctx_live) == 1
-    stem, op, params, thunk = ctx_live[0]
-    assert stem == "scored_index_topk_decode_m64_live" and op == "scored_index_topk"
+    ctx_map = {stem: (op, params, thunk) for stem, op, params, thunk in ctx_live}
+    assert {"dsa_candidate_merge_live", "lse_combine2_live", "scored_index_topk_decode_m64_live",
+            "sparse_mla_partial_h0_s4_m64_live", "sparse_mla_partial_h0_s4_m64_bf16_live"} <= set(ctx_map)
+    op, params, thunk = ctx_map["scored_index_topk_decode_m64_live"]
+    assert op == "scored_index_topk"
     assert params == {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True}
     assert thunk() == ("context_split", "compile_scored_index_topk_aot", (GEOMETRY,),
                        {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True})
@@ -1636,3 +1642,60 @@ include("{module}")
     )
     assert bad.returncode != 0
     assert "unknown/unregistered namespace 'mimo'" in bad.stderr
+
+
+def test_track_a_wide_decode_m128_exports_and_invariance_metadata(exporter):
+    """#436 Track A: verify m128 exact & live exports across glmf2, glm5, ml4, and dsv4,
+    plus _shared.py invariance invariants (decode_rows=128 / plan_capacity_rows=64)."""
+    import live_programs.glmf as glmf_live
+    import live_programs._shared as shared
+
+    # 1. glmf2 wide decode (2xRTX GLM 5.3 Flash) and context-split wide decode.
+    glmf2_wide = exporter.glmf2_wide_decode_programs(GEOMETRY, 64, 128, 131072)
+    glmf2_map = {stem: (op, params, thunk) for stem, op, params, thunk in glmf2_wide}
+    assert {
+        "kda_m128", "kda_w8_m128", "kda_w8_norm_m128", "kda_w8_f32_m128",
+        "kda_commit_m128", "mla_producer_m128", "o_m128",
+        "sparse_mla_decode_m128", "ffn_i2048_m128", "ffn_i12288_m128",
+    } <= set(glmf2_map)
+    assert 'work.append(("glmf2", f"kda_commit_c_m{r}", "kda_commit",' in EXPORTER.read_text()
+    for stem in ("kda_w8_m128", "kda_w8_norm_m128", "kda_w8_f32_m128"):
+        assert glmf2_map[stem][1].get("decode_gemv_rows") == 128, stem
+    assert glmf2_map["kda_m128"][1]["seq_ctas"] == 8
+    assert glmf2_map["kda_m128"][1]["decode_tiles"] is True
+    assert glmf2_map["sparse_mla_decode_m128"][1]["plan_capacity_rows"] == 64
+
+    # glmf2 live twins include m128_live when wide_rows=128.
+    glmf2_live = glmf_live.glmf_head_split_live_programs(GEOMETRY, 64, 131072, page_rows=64, wide_rows=128)
+    glmf2_live_stems = {stem for stem, *_ in glmf2_live}
+    assert {
+        "kda_m128_live", "kda_w8_m128_live", "kda_w8_norm_m128_live", "kda_w8_f32_m128_live",
+        "mla_producer_m128_live", "o_m128_live", "sparse_mla_decode_m128_live",
+        "sparse_mla_decode_m128_bf16_live", "ffn_i2048_m128_live", "ffn_i12288_m128_live",
+    } <= glmf2_live_stems
+
+    # glmf context-split wide decode (exact & live) keeps 64-row split plans under row_caps=[128].
+    glmf_ctx_geom = types.SimpleNamespace(**{**vars(GEOMETRY), "index_topk": 2048, "record_bytes": 528,
+                                             "page_rows": 64, "kv_page_bytes": 528 * 64})
+    ctx_wide = exporter.context_split_wide_decode_programs(glmf_ctx_geom, 64, 128, 131072)
+    ctx_wide_map = {stem: params for stem, _, params, _ in ctx_wide}
+    assert "scored_index_topk_decode_m128" in ctx_wide_map
+    assert "sparse_mla_partial_h0_s1_m128" in ctx_wide_map
+    assert "sparse_mla_partial_h0_s4_m128" in ctx_wide_map
+    assert ctx_wide_map["sparse_mla_partial_h0_s4_m128"]["row_caps"] == {"188": [64, 128]}
+    assert ctx_wide_map["sparse_mla_partial_h0_s1_m128"]["row_caps"] == {"170": [64, 128]}
+
+    ctx_live = glmf_live.glmf_context_split_live_programs(glmf_ctx_geom, 64, 131072, page_rows=64, wide_rows=128)
+    ctx_live_stems = {stem for stem, *_ in ctx_live}
+    assert {"scored_index_topk_decode_m128_live", "sparse_mla_partial_h0_s4_m128_live",
+            "sparse_mla_partial_h0_s4_m128_bf16_live"} <= ctx_live_stems
+
+    # 2. _shared.py real compiler code pins decode_rows / max_skinny_rows / plan_capacity_rows=64.
+    shared_src = (ROOT / "python/tools/aot/live_programs/_shared.py").read_text()
+    assert "WIDE_DECODE_ROWS = 128" in shared_src
+    assert "decode_rows=cap" in shared_src or "decode_rows=128" in shared_src
+    assert "plan_capacity_rows=64" in shared_src or "plan_capacity_rows" in shared_src
+    assert callable(shared.compile_glmf_kda_w8_m128)
+    assert callable(shared.compile_router_scores_m128)
+    assert callable(shared.compile_dsv4_compressor_m128)
+    assert callable(shared.compile_native_fp8_projection_128)

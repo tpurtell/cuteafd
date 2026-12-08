@@ -84,6 +84,16 @@ impl EngineArgs {
     fn dflash_kv(&self) -> Result<cuteafd_core::GqaPlaneKvLayout> {
         Ok(cuteafd_core::GqaPlaneKvLayout::parse_float_draft(self.draft_kv_cache.label())?)
     }
+
+    /// Resolved decode/verify row cap (`auto` defaults to 64).
+    pub(crate) fn resolved_decode_rows(&self) -> usize {
+        self.decode_rows.as_option().map_or(engine::DECODE_ROWS, |n| n as usize)
+    }
+
+    /// Compiled decode program capacity covering [`Self::resolved_decode_rows`] (`64` or `128`).
+    pub(crate) fn program_decode_rows(&self) -> usize {
+        cuteafd_loader::placement::families::glm5::decode_program_rows(self.resolved_decode_rows() as u64) as usize
+    }
 }
 
 /// What every GLM command needs to stand up the engine.
@@ -94,8 +104,12 @@ pub(crate) struct EngineArgs {
     /// Enable GLM/ML4 decode graphs; false reserves no graph memory.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Decode/verify row capacity (`auto` = 64; explicit values up to 128).
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto` default, `on`, `off`):
-    /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` for GLM 5.3 and Mistral Large 4.
+    /// bucket ladder up to the active decode capacity (`[1, 4, 8, 16, 32, 48, 64]` at 64,
+    /// `[..., 96, 128]` at 128) for GLM 5.3 and Mistral Large 4.
     /// Both variants are qualified (#315): `on` captures buckets (failing closed when `*_live`
     /// programs/ABI or aligned thresholds are missing) and `auto` does the same while keeping
     /// exact-row graphs when anything is missing.
@@ -288,17 +302,23 @@ use cuteafd_loader::plan::spark_executions::SparkBackend;
 /// maximum, waves only buffer per-unit I/O).
 fn spark_model(family: &str, backend: SparkBackend, waves: usize, unit_rows: u32, bf16: bool)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    spark_model_rows(family, backend, waves, engine::DECODE_ROWS as u32, unit_rows, bf16)
+}
+
+fn spark_model_rows(family: &str, backend: SparkBackend, waves: usize, decode_rows: u32, unit_rows: u32, bf16: bool)
+    -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     ensure!(waves > 0, "GLM Spark admission requires at least one prefill wave");
     let native = backend == SparkBackend::Exlr8;
+    let handoff = backend.decode_handoff_rows(decode_rows);
     let ingress = if native { cuteafd_core::SparkIngress::Fp8K32 }
         else if bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 };
-    let executions = cuteafd_loader::plan::spark_executions::admit_family(family, &backend.exports(), None,
+    let executions = cuteafd_loader::plan::spark_executions::admit_family(family, &backend.exports(), Some(handoff),
         u64::from(unit_rows), waves as u64)?;
     let rings = crate::shared::placement::spark_rings(if native {
         cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, executions.capacity())?
     } else { 64 << 20 })?;
     let model = cuteafd_transport::worker_selection::ModelAdmission::new(
-        vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: engine::DECODE_ROWS as u32, ingress, partial_reply_bytes: None },
+        vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: handoff, ingress, partial_reply_bytes: None },
             cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit_rows, ingress, partial_reply_bytes: None }], rings, executions)?;
     validate_spark_endpoint_count(family, model.endpoints.len(), waves)?;
     Ok(model)
@@ -735,6 +755,7 @@ mod draft_cli_tests {
                         attention,
                         gpus,
                         prefill,
+                        decode_rows: glm::DECODE_ROWS,
                         blas_head,
                         blas: vec![],
                         target,
@@ -889,6 +910,7 @@ mod draft_cli_tests {
                 &["max-context-tokens", "pool-tokens", "rtx-expert-layers", "draft-window-marks", "attention-plan-rows"], || {
                     crate::commands::bench::fixture_prefix().resolve_entries(16);
                     serve::resolve_serving_capacity(&mut args, 16);
+                    serve::resolve_decode_rows("glm5", &mut args, 16, None)?;
                     resolve_prefill(&mut args)?;
                     spark_model("glm5", SparkBackend::Fp8, usize::from(args.prefill_waves), args.prefill_rows as u32, true)?;
                     Ok(())
@@ -901,6 +923,47 @@ mod draft_cli_tests {
         assert_eq!(resolve(&["--attention-placement", "layers", "--split-device", "1"]), (2752, 3, 8256));
         assert_eq!(resolve(&["--prefill-rows", "2752", "--prefill-waves", "3", "--prefill-span-rows", "8256"]),
             (2752, 3, 8256));
+    }
+
+    #[test]
+    fn decode_rows_resolves_auto_and_explicit_128_for_glm5_and_mistral_large4() -> Result<()> {
+        for family in ["glm5", "mistral_large4"] {
+            let mut auto = Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native"])?.engine;
+            assert_eq!(auto.resolved_decode_rows(), engine::DECODE_ROWS);
+            assert_eq!(serve::resolve_decode_rows(family, &mut auto, 16, None)?, 64);
+            for extra in [
+                &["--decode-rows", "128", "--draft", "/dflash"][..],
+                &["--decode-rows", "128", "--draft", "/dflash", "--split-device", "1"][..],
+                &["--decode-rows", "96", "--draft", "/dflash", "--split-device", "1"][..],
+            ] {
+                let mut argv = vec!["test", "--snapshot", "/checkpoint", "--native-lib", "/native"];
+                argv.extend_from_slice(extra);
+                let mut args = Parse::try_parse_from(argv)?.engine;
+                let expected = args.decode_rows.as_option().unwrap();
+                assert_eq!(serve::resolve_decode_rows(family, &mut args, 16, Some(7))?, expected);
+                assert_eq!(args.resolved_decode_rows(), expected as usize);
+            }
+            let mut over = Parse::try_parse_from([
+                "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+                "--decode-rows", "256", "--draft", "/dflash",
+            ])?.engine;
+            assert!(serve::resolve_decode_rows(family, &mut over, 32, Some(7)).is_err(), "{family} must refuse 256");
+        }
+        // Spark decode handoff rows: 128 for EXL3 & FP8, 64-chunked for EXLR8 (#434).
+        let exl3 = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest);
+        for family in ["glm5", "mistral_large4"] {
+            let m_exl3 = spark_model_rows(family, exl3, 3, 128, 2752, false)?;
+            assert_eq!(m_exl3.endpoints[0].capacity, 128);
+            assert_eq!(m_exl3.executions.decode[0].compiled_capacity, 128);
+        }
+        let m_fp8 = spark_model_rows("glm5", SparkBackend::Fp8, 3, 128, 2752, false)?;
+        assert_eq!(m_fp8.endpoints[0].capacity, 128);
+        assert_eq!(m_fp8.executions.decode[0].compiled_capacity, 128);
+        let m_exlr8 = spark_model_rows("glm5", SparkBackend::Exlr8, 3, 128, 2752, false)?;
+        assert_eq!(m_exlr8.endpoints[0].capacity, 64);
+        assert_eq!(m_exlr8.executions.decode[0].compiled_capacity,
+            cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32);
+        Ok(())
     }
 
     #[test]
@@ -1568,6 +1631,12 @@ impl ResolvedEngineArgs {
                 || args.decode_graphs,
             "glm5: --decode-graph-buckets on requires --decode-graphs true"
         );
+        let verify_rows = args.resolved_decode_rows();
+        ensure!(
+            (1..=engine::WIDE_DECODE_ROWS).contains(&verify_rows),
+            "glm5: --decode-rows {verify_rows} must be in 1..={}",
+            engine::WIDE_DECODE_ROWS
+        );
         let fp8_prefill = cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?;
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
         let mut resolved = args.clone();
@@ -1843,14 +1912,17 @@ impl Opened {
         use cuteafd_loader::families::glm5::DensePrograms;
         let dense_programs = if native { DensePrograms::Exlr8 } else { DensePrograms::Fp8 };
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
+        let verify_rows = args.resolved_decode_rows();
+        let decode_rows = args.program_decode_rows();
+        let wide_decode = decode_rows > engine::DECODE_ROWS;
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
             .map_err(anyhow::Error::msg)?;
         let context = if devices.len() == 2 && !matches!(requested,
             Some(cuteafd_loader::placement::AttentionPlacement::Heads | cuteafd_loader::placement::AttentionPlacement::Layers)) {
             let sms = devices.iter().map(|&device| crate::shared::peer_split::on_device(
                 &self.library, device, || self.library.sm_count())).collect::<Result<Vec<_>>>()?;
-            cuteafd_loader::placement::families::glm5::manifest_context_for_cards(
-                &self.cfg, manifest, &sms, attention_plan)?
+            cuteafd_loader::placement::families::glm5::manifest_context_for_cards_rows(
+                &self.cfg, manifest, &sms, attention_plan, decode_rows as u64)?
         } else { None };
         let requested = cuteafd_loader::placement::families::glm5::resolve_context_attention(
             &self.cfg, requested, devices.len(), context.is_some(), !native)?;
@@ -1885,7 +1957,9 @@ impl Opened {
         // backbone geometry and the separately owned vocabulary; optional `*_live`
         // decode twins are validated and loaded per-rank during bucket admission.
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &devices, crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-            let (loaded, skipped) = programs.load_matching(|name| !name.ends_with("_live") && (selected.contains(name)
+            let (loaded, skipped) = programs.load_matching(|name| !name.ends_with("_live")
+                && (wide_decode || !engine::is_wide_decode_program(name))
+                && (selected.contains(name)
                 || (native && (native_load.contains(name) || dense_programs.stage(name, true)
                     || (cuteafd_core::coordinator_programs::program_namespace(name) == Some("exlr8")
                         && !name.starts_with("exlr8_dense_"))))))?;
@@ -1951,8 +2025,11 @@ impl Opened {
         })).collect::<Result<Vec<_>>>()?;
         let scratch = |decode| -> Result<_> {
             let lookup = |name: &str| programs.spec(name).ok().map(|p| p.scratch.get("scratch").copied().unwrap_or(0));
-            let mut scratch = glm::step_scratch(&self.cfg, devices.len() == 2, decode, lookup)?;
-            if owners.is_some() { scratch.programs = scratch.programs.max(glm::step_scratch(&self.cfg, false, decode, lookup)?.programs); }
+            let mut scratch = glm::step_scratch_rows(&self.cfg, devices.len() == 2, decode, decode_rows as u64, lookup)?;
+            if owners.is_some() {
+                scratch.programs = scratch.programs.max(
+                    glm::step_scratch_rows(&self.cfg, false, decode, decode_rows as u64, lookup)?.programs);
+            }
             Ok(scratch)
         };
         let draft_facts = match (&ml4_draft, args.draft.as_deref(), &provisional_drafter) {
@@ -1991,19 +2068,19 @@ impl Opened {
                 (None, Some(layout)) => Some(layout.lead().capacity().block_rows),
                 (None, None) => None,
             };
-            Ok(Some(cuteafd_loader::families::glm5::core::CoreCharges::from_package(&self.cfg,
-                &core, layers, devices.len(), owners.as_deref(), args.prefill_rows, prefill_lanes,
+            Ok(Some(cuteafd_loader::families::glm5::core::CoreCharges::from_package_rows(&self.cfg,
+                &core, layers, devices.len(), owners.as_deref(), decode_rows, args.prefill_rows, prefill_lanes,
                 draft_rows, manifest)?))
         }).transpose()?.flatten();
         // Context/program and graph bytes come from maintained recipe figures.
         let exchange_f32 = glm::local_exchange_f32()?;
         let onboard = args.rtx_expert_layers.resolve(self.catalog.routed_experts().routed_layers());
         let local = glm::select_local_inventory(&self.cfg, &self.catalog, manifest_path, layers, devices.len(),
-            args.prefill_rows as u64, prefill_lanes as u64, exchange_f32, onboard,
+            args.prefill_rows.max(decode_rows) as u64, prefill_lanes as u64, exchange_f32, onboard,
             args.skip_routed_experts, args.exlr8_manifest.as_deref()
                 .map(|selected| (selected, args.exlr8_prefill_activations)))?;
         if let Some(local) = &local {
-            let max_rows = args.prefill_rows.max(engine::DECODE_ROWS);
+            let max_rows = args.prefill_rows.max(decode_rows);
             match local.format {
                 glm::GlmLocalFormat::Exl3 => ensure!(crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
                     &local.package, self.cfg.hidden, max_rows)? as u64 == local.backend_workspace,
@@ -2071,7 +2148,7 @@ impl Opened {
         let mut selected_target = target.clone();
         let native_load = target.native_load.clone();
         let physical = LocalPhysicalInput { layers: (self.cfg.first_moe_layer..layers).collect(),
-            max_rows: args.prefill_rows.max(engine::DECODE_ROWS), lanes: prefill_lanes, storage,
+            max_rows: args.prefill_rows.max(decode_rows), lanes: prefill_lanes, storage,
             route_checks: true, peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
             activations: args.exlr8_prefill_activations };
         let metadata = args.exlr8_manifest.as_deref().map(|selected|
@@ -2119,14 +2196,16 @@ impl Opened {
         if serving.is_some() {
             use cuteafd_loader::placement::planner::serving::{ServingOwners, SelectorOwners, HostPrefixOwners};
             additional.extend(ServingOwners { selector: SelectorOwners { location: Location::coordinator(0),
-                capacity: engine::DECODE_ROWS, vocab: self.cfg.vocab_size, device_sampling: true },
+                capacity: decode_rows, vocab: self.cfg.vocab_size, device_sampling: true },
                 prefix: HostPrefixOwners { quota_bytes: host_config.as_ref().map_or(0, |config| config.bytes),
                     chunk_bytes: host_config.as_ref().map_or(0, |config| config.chunk_bytes) },
             }.components(maximum_pages)?);
         }
+        let spark_backend = SparkBackend::for_catalog(&self.catalog)?;
+        let spark_decode_rows = usize::try_from(spark_backend.decode_handoff_rows(u32::try_from(decode_rows)?))?;
         let frame_bytes = if native { cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5,
-            u32::try_from(args.prefill_rows.max(engine::DECODE_ROWS))?)? } else { 64 << 20 };
-        let (decode_link, prefill_link) = production_links(&self.cfg, spark_ranks, prefill,
+            u32::try_from(args.prefill_rows.max(decode_rows))?)? } else { 64 << 20 };
+        let (decode_link, prefill_link) = production_links_rows(&self.cfg, spark_ranks, prefill, spark_decode_rows as u64,
             if !native && spark_bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
             cuteafd_core::SparkRings { max_frame_bytes: frame_bytes, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
             cuteafd_core::spark_reply::requested())?;
@@ -2148,7 +2227,7 @@ impl Opened {
         let admitted = ProductionInput { decode_graphs: args.decode_graphs,
             decode_graph_buckets: args.decode_graph_buckets.into(),
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
-            pool, attention, gpus: devices.len(), prefill,
+            pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!native
                 && !core.as_ref().is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some())), blas, target,
             draft: draft_facts.clone().with_window_marks(mark_bytes.checked_mul(args.draft_window_marks)
@@ -2217,7 +2296,7 @@ impl Opened {
                 crate::shared::experts::rtx::ExchangeDtype::F32
             } else { crate::shared::experts::rtx::ExchangeDtype::Bf16 };
             Some(engine::GlmEngine::new_peer_exchange(&self.library, &self.cfg, args.device, stream,
-                peer_device, peer_stream, prefill_lanes, args.prefill_rows, exchange_dtype, core_bytes)?)
+                peer_device, peer_stream, prefill_lanes, args.prefill_rows, decode_rows, exchange_dtype, core_bytes)?)
         } else { None };
         let draft_home = if let Some(exchange) = &shared_exchange {
             ensure!(cuteafd_loader::placement::draft::require_home(&placement, "glm5", &[0, 1])?.is_none(),
@@ -2263,7 +2342,7 @@ impl Opened {
         let reserved_weights = selected_target.device_weight_bytes(embedding_home)?;
         let whole_range = (devices.len() == 1).then(|| placement.expert_ranges.first().copied())
             .flatten().filter(|range| range.layers > 0);
-        let max_rows = args.prefill_rows.max(engine::DECODE_ROWS);
+        let max_rows = args.prefill_rows.max(decode_rows);
         let tp2_devices = || -> Result<[crate::shared::memory::device::Device<'_>; 2]> {
             Ok([crate::shared::memory::device::Device { library: &self.library, id: args.device },
                 crate::shared::memory::device::Device { library: &self.library, id: split_device.context("TP2 peer")? }])
@@ -2350,7 +2429,7 @@ impl Opened {
                 .collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
             let admission = crate::shared::placement::SparkAdmission::plan_view(&self.view,
                 self.catalog.routed_experts().geometry()?, Some(&self.catalog), &working,
-                peers.len(), spark_model(self.cfg.family_id(), SparkBackend::for_catalog(&self.catalog)?, prefill_lanes, u32::try_from(args.prefill_rows.max(engine::DECODE_ROWS))?, spark_bf16)?,
+                peers.len(), spark_model_rows(self.cfg.family_id(), spark_backend, prefill_lanes, u32::try_from(decode_rows)?, u32::try_from(args.prefill_rows.max(decode_rows))?, spark_bf16)?,
                 args.exlr8_manifest.as_deref())?;
             // Plan coordinator membership before offers; a Required failure
             // refuses startup rather than silently reading through the mount.
@@ -2561,6 +2640,9 @@ impl Opened {
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill_lanes, args.prefill_rows)?;
         let mut engine = engine::GlmEngine::new(&self.library, &programs, self.cfg.clone(), model, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, pages, embedding, depth, context.filter(|_| context_kv), rotary.remove(0))?;
+        engine.decode_rows = decode_rows;
+        engine.verify_rows = verify_rows;
+        engine.spark_decode_rows = spark_decode_rows;
         engine.initialize_usage(admitted.expert_usage.clone(), args.expert_usage_reader.clone())?;
         engine.max_pool_tokens_no_onboard = placement.max_pool_tokens_no_onboard;
         engine.admitted_host_config = host_config;
@@ -2636,7 +2718,7 @@ impl Opened {
             Ok((peers, world))
         };
         let config = cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(),
-            timeout: std::time::Duration::from_secs(120), max_frame_bytes: if native { cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, u32::try_from(args.prefill_rows.max(engine::DECODE_ROWS))?)? } else { 64 << 20 } };
+            timeout: std::time::Duration::from_secs(120), max_frame_bytes: if native { cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, u32::try_from(args.prefill_rows.max(decode_rows))?)? } else { 64 << 20 } };
         crate::shared::memory_report::release_load_staging(&self.library)?;
         self.startup_probe(&devices, "glm/pool-before-transport", None, false)?;
         // Connect every rank and register full-size buffers now: the first
@@ -2655,7 +2737,7 @@ impl Opened {
                 admitted.decode_link.clone().context("admitted decode transport")?)?;
             // The bootstrap opens every rank before any wave does, so the
             // installed grouping is readable from here on, without executing experts.
-            link.bootstrap(&session_shape(engine::DECODE_ROWS)?)?;
+            link.bootstrap(&session_shape(spark_decode_rows)?)?;
             Ok(link)
         }).transpose()?;
         // One prefill transport with `prefill_lanes` waves in flight (PLAN
@@ -3257,8 +3339,8 @@ fn width_invariance(args: &GoldenArgs, engine: &engine::GlmEngine<'_>,
     let tokens: Vec<u32> = std::fs::read(args.golden.join("tokens.bin"))?
         .chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     let max_rows = *args.width_invariance.iter().max().unwrap();
-    ensure!(args.width_invariance.iter().all(|&w| (1..=engine::DECODE_ROWS).contains(&w)),
-        "--width-invariance takes widths 1..={}", engine::DECODE_ROWS);
+    ensure!(args.width_invariance.iter().all(|&w| (1..=engine.decode_rows).contains(&w)),
+        "--width-invariance takes widths 1..={}", engine.decode_rows);
     ensure!(transport.is_some() || engine.skip_routed()
         || engine.weights.layers.iter().enumerate().all(|(i, layer)| layer.dense
             || engine.local_layers().is_some_and(|layers| layers.contains(&i))),
@@ -3341,7 +3423,7 @@ fn bench_verify(args: &GoldenArgs, engine: &engine::GlmEngine<'_>,
     mut transport: Option<&mut SparkLink<'_>>, runtime: &tokio::runtime::Runtime, max_rows: usize) -> Result<()> {
     let tokens: Vec<u32> = std::fs::read(args.golden.join("tokens.bin"))?
         .chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-    ensure!(max_rows >= 1 && max_rows <= engine::DECODE_ROWS, "--bench-verify takes 1..={} rows", engine::DECODE_ROWS);
+    ensure!(max_rows >= 1 && max_rows <= engine.decode_rows, "--bench-verify takes 1..={} rows", engine.decode_rows);
     ensure!(transport.is_some() || engine.skip_routed(), "--bench-verify needs Spark peers or --skip-routed-experts");
     let prefill = args.bench_context.or(args.prefill).unwrap_or(512);
     let tokens: Vec<u32> = tokens.iter().copied().cycle().take(prefill + max_rows).collect();

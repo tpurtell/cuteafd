@@ -597,7 +597,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             || matches!(baseline, Baseline::Measured { free_bytes } if free_bytes > total))
         || i.drafter_bridge.as_ref().is_some_and(|bridge| gpus != 2 || i.drafter_bytes == 0
             || bridge.placement_gpu != 1 || bridge.demands.iter().any(|d| usize::from(d.gpu) >= gpus))
-        || gpus == 2 && i.decode_rows != cache::GLMF_DECODE_ROWS
+        || i.decode_rows == 0 || i.decode_rows > cache::GLMF_WIDE_DECODE_ROWS
         || i.attention.mode == AttentionPlacement::Context && i.pool_marks
         || i.drafter_bytes == 0 && i.drafter_scratch.iter().any(|&bytes| bytes > 0)
  {
@@ -932,7 +932,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         }
     }
     if i.attention.mode == AttentionPlacement::Context {
-        for (index, demand) in context_buffers(i.cfg, i.max_context, i.prefill_rows, i.prefill_lanes,
+        for (index, demand) in context_buffers_rows(i.cfg, i.max_context, i.prefill_rows, i.decode_rows, i.prefill_lanes,
             i.attention).demands().map_err(invalid)?.iter().enumerate() {
             add_demand(&mut contract, demand, &[], format!("glmf.context.{index}"), p::Activation::always())?;
         }

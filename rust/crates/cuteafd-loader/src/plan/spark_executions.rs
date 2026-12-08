@@ -86,6 +86,10 @@ impl SparkBackend {
     pub fn decode_handoff_rows(self, coordinator_rows: u32) -> u32 {
         match self {
             Self::Exlr8 | Self::Pmul1xF16K1p5 => coordinator_rows.min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32),
+            // Non-V4.1 Native MXFP4 (DeepSeek V4 Flash/Pro) exports [1, 80, 256, 1024, 4096];
+            // above 80 rows it switches to the 256-row recipe (atomic FP32 on Pro, slice 32->128
+            // on Flash). Keep decode handoffs <= 80 rows and chunk wider batches on the coordinator.
+            Self::Native => coordinator_rows.min(80),
             _ => coordinator_rows,
         }
     }

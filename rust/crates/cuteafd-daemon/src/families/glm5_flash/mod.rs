@@ -141,7 +141,7 @@ pub(crate) struct EngineArgs {
     /// Rows per unit; 0 selects the shared topology policy (at most 4096).
     #[arg(long, default_value_t = 0)]
     pub prefill_rows: usize,
-    /// Global decode/verify row budget (`DECODE_ROWS`): `auto` (64), or 1..=128 on one GPU
+    /// Global decode/verify row budget (`DECODE_ROWS`): `auto` (64), or 1..=128 on one or two GPUs
     /// (steps above 64 rows run the wide `_m128` programs; steps up to 64 keep `_m64`).
     #[arg(long, default_value = "auto")]
     pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
@@ -334,6 +334,23 @@ pub(crate) fn wide_decode_programs(args: &EngineArgs, cfg: &GlmNextConfig) -> Ve
     }
     let commit = if compact { args.kda_state.compact_commit_program() } else { args.kda_state.commit_program() };
     names.push(format!("glmf_{commit}_{cap}"));
+    if args.split_device.is_some() {
+        for name in ["mla_producer".to_string(), "o".into(), "sparse_mla_decode".into(),
+            format!("ffn_i{}", cfg.moe_intermediate / 2), format!("ffn_i{}", cfg.dense_intermediate / 2)] {
+            names.push(format!("glmf2_{name}_{cap}"));
+        }
+        let kda_split = if args.kda_fp8 == fp8::KdaFp8::Off {
+            args.kda_state.program(&cap)
+        } else if args.kda_output_shard {
+            format!("kda_w8_norm_{cap}")
+        } else if args.kda_fp32_partials {
+            format!("kda_w8_f32_{cap}")
+        } else {
+            args.kda_state.w8_program(&cap)
+        };
+        names.push(format!("glmf2_{kda_split}"));
+        names.push(format!("glmf2_{commit}_{cap}"));
+    }
     names
 }
 
@@ -529,7 +546,7 @@ mod draft_cli_tests {
     #[test]
     fn startup_loads_only_the_programs_a_glm_flash_engine_launches() {
         let names = ["glmf_kda_m64", "glmf_kda_s16_m4096", "glmf_kda_commit_c_s16", "glmf_index_producer_c_m64",
-            "glmf_head_fp8", "glmf2_kda_m64", "glmf2_join_rows", "dsv4f_attention_m64", "dsv4p_compressor_m4096",
+            "glmf_head_fp8", "glmf2_kda_m64", "glmf2_kda_m128", "glmf2_join_rows", "dsv4f_attention_m64", "dsv4p_compressor_m4096",
             "glm_mla_m64", "mimo_attention_m64", "qwen4_gdn_m64", "glmf_kda_m128", "glmf_kda_commit_c_s16_m128",
             "glmf_mla_producer_kvi8_m64", "glmf2_sparse_mla_prefill_kvbf16_m4096",
             "glmf_sparse_mla_decode_kvi4_m128", "glmf_paged_staging_gather_kv_kvi8"];
@@ -540,9 +557,12 @@ mod draft_cli_tests {
             "glmf_index_producer_c_m64", "glmf_head_fp8"]);
         assert_eq!(kept(true, false), ["glmf_kda_m64", "glmf_kda_s16_m4096", "glmf_kda_commit_c_s16",
             "glmf_index_producer_c_m64", "glmf_head_fp8", "glmf2_kda_m64", "glmf2_join_rows"]);
-        // `--decode-rows 128` (one GPU) adds the wide programs, which no step of up to 64 rows launches.
+        // `--decode-rows 128` adds the wide programs, which no step of up to 64 rows launches.
         assert_eq!(kept(false, true), ["glmf_kda_m64", "glmf_kda_s16_m4096", "glmf_kda_commit_c_s16",
             "glmf_index_producer_c_m64", "glmf_head_fp8", "glmf_kda_m128", "glmf_kda_commit_c_s16_m128"]);
+        assert_eq!(kept(true, true), ["glmf_kda_m64", "glmf_kda_s16_m4096", "glmf_kda_commit_c_s16",
+            "glmf_index_producer_c_m64", "glmf_head_fp8", "glmf2_kda_m64", "glmf2_kda_m128", "glmf2_join_rows",
+            "glmf_kda_m128", "glmf_kda_commit_c_s16_m128"]);
         assert_eq!(format!("_m{}", engine::WIDE_DECODE_ROWS), "_m128");
         // Every program lookup the engine makes: `run_on`'s prefix and the FP8 head (re-check the
         // predicate if another appears).
@@ -1064,8 +1084,8 @@ mod draft_cli_tests {
         }
         let over = check_options(&parse(&["--decode-rows", "256"])).unwrap_err().to_string();
         assert!(over.contains("glmf_*_m256"), "{over}");
-        let error = check_options(&parse(&["--decode-rows", "128", "--split-device", "1"])).unwrap_err().to_string();
-        assert!(error.contains("glmf2_*_m128"), "{error}");
+        check_options(&parse(&["--decode-rows", "128", "--split-device", "1"])).unwrap();
+        check_options(&parse(&["--decode-rows", "96", "--split-device", "1"])).unwrap();
         check_options(&parse(&["--decode-rows", "64", "--split-device", "1"])).unwrap();
         let exlr8_err = check_options(&parse(&["--decode-rows", "128", "--exlr8-manifest", "k3"])).unwrap_err().to_string();
         assert!(exlr8_err.contains("EXLR8") && exlr8_err.contains("#435"), "{exlr8_err}");
@@ -1114,6 +1134,14 @@ mod draft_cli_tests {
         assert!(glmf_startup_program("glmf_sparse_mla_decode_m128_bf16_live", false, true));
         assert!(glmf_startup_program("glmf2_kda_m64_live", true, false));
         assert!(!glmf_startup_program("glmf2_kda_m64_live", false, false));
+        assert!(!glmf_startup_program("glmf2_kda_m128_live", true, false));
+        assert!(glmf_startup_program("glmf2_kda_m128_live", true, true));
+        assert!(!glmf_startup_program("glmf2_kda_m128_live", false, true));
+        let split_wide = wide_decode_programs(&parse(&["--decode-rows", "128", "--split-device", "1", "--kda-fp8", "row128"]), &cfg);
+        for stem in ["glmf2_mla_producer_m128", "glmf2_o_m128", "glmf2_sparse_mla_decode_m128",
+            "glmf2_ffn_i1024_m128", "glmf2_ffn_i6144_m128", "glmf2_kda_w8_m128", "glmf2_kda_commit_m128"] {
+            assert!(split_wide.iter().any(|name| name == stem), "missing {stem} in {split_wide:?}");
+        }
         assert!(!glmf_startup_program("glmf_mla_producer_kvi8_m64_live", false, false));
         assert!(!glmf_startup_program("glmf_stage_rank_norm_kvbf16_m64_live", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_kvi4_m128_live", false, true));
@@ -1762,9 +1790,6 @@ fn check_options(args: &EngineArgs) -> Result<()> {
     let decode_rows = args.resolved_decode_rows();
     ensure!(decode_rows <= engine::WIDE_DECODE_ROWS,
         "--decode-rows {decode_rows} exceeds GLM 5.3 Flash's exported 128-row decode capacity (missing glmf_*_m256)");
-    ensure!(decode_rows <= engine::DECODE_ROWS || args.split_device.is_none(),
-        "--decode-rows {decode_rows} runs the wide decode programs on one GPU: a head split (--split-device) lacks glmf2_*_m128 and takes \
-        --decode-rows <= {}", engine::DECODE_ROWS);
     ensure!(decode_rows <= engine::DECODE_ROWS || args.exlr8_manifest.is_none(),
         "--decode-rows {decode_rows} on GLM 5.3 Flash native EXLR8 is pending #435 hardware qualification: use --decode-rows <= {}",
         engine::DECODE_ROWS);
@@ -1825,7 +1850,7 @@ pub(crate) fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool 
     let stem = base.strip_suffix("_bf16").unwrap_or(base);
     cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8
         && ((stem.starts_with("glmf_") && (wide || !stem.ends_with("_m128")))
-            || (split && stem.starts_with("glmf2_")))
+            || (split && stem.starts_with("glmf2_") && (wide || !stem.ends_with("_m128"))))
 }
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
@@ -2537,14 +2562,23 @@ impl Opened {
             let sms = std::iter::once(args.device).chain(split_device).map(|device|
                 crate::shared::peer_split::on_device(&self.library, device, || self.library.sm_count()))
                 .collect::<Result<Vec<_>>>()?;
-            cuteafd_loader::placement::families::glm5_flash::manifest_context_for_cards(
-                manifest, self.cfg.heads, &sms, attention_plan)
+            cuteafd_loader::placement::families::glm5_flash::manifest_context_for_cards_rows(
+                manifest, self.cfg.heads, &sms, attention_plan, args.program_decode_rows() as u64)
         }).transpose()?.flatten();
         let attention = resolve_attention(args, available, split_device.is_some())?;
         let context_manifest = (attention.mode == cuteafd_loader::placement::AttentionPlacement::Context)
             .then_some(available_manifest).flatten();
         let context_mode = (attention.mode == cuteafd_loader::placement::AttentionPlacement::Context).then_some(attention);
         let index_cache = served_index_cache(args.index_cache, split_device.is_some(), attention.mode);
+        if args.program_decode_rows() > engine::DECODE_ROWS && index_cache == engine::IndexCache::Compact {
+            let cap = format!("m{}", engine::WIDE_DECODE_ROWS);
+            let commit = args.kda_state.compact_commit_program();
+            for name in [format!("glmf_index_producer_c_{cap}"), format!("glmf_{commit}_{cap}")]
+                .into_iter().chain(split_device.is_some().then(|| format!("glmf2_{commit}_{cap}"))) {
+                programs.spec(&name).with_context(|| format!(
+                    "--decode-rows {} with compact index cache needs program {name}", args.resolved_decode_rows()))?;
+            }
+        }
         if let (Some(device), true, None) = (split_device, index_cache != args.index_cache, context_mode) {
             tracing::warn!(device, "--index-cache compact is single-GPU under heads; the head split keeps the token keys");
         }

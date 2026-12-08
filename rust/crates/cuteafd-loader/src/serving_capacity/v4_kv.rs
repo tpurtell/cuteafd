@@ -20,7 +20,7 @@ impl V4KvLayout {
         ensure!(!context || units % 2 == 0, "V4 context pool needs even units");
         let mut layout = Self { bytes: 0, views: BTreeMap::new() };
         let mul = |a: usize, b: usize| a.checked_mul(b).context("V4 KV extent overflow");
-        let c4_units = if context { units / 2 + 1 } else { units };
+        let c4_units = if context { units / 2 + decode_rows.div_ceil(64) } else { units };
         for layer in 0..cfg.n_layers.checked_add(stages).context("V4 cached layer overflow")? {
             layout.push(format!("layer{layer}.main"), mul(mul(sequences, ring_pages)?, 149_760)?)?;
             let ratio = cfg.compress_ratios.get(layer).copied().unwrap_or(0);
@@ -83,18 +83,21 @@ mod tests {
             "index_n_heads":64,"index_head_dim":128,"index_topk":512,"hc_mult":4,"hc_sinkhorn_iters":20,
             "compress_rope_theta":160000,"compress_ratios":[0,4,128]
         }), 3)?;
-        for context in [false, true] {
-            let layout = V4KvLayout::new(&cfg, 16, 17, 8194, context, 3, 131072, 3, 64)?;
-            let mut views = layout.views().values().cloned().collect::<Vec<_>>();
-            views.sort_by_key(|r| r.start);
-            assert!(views.iter().all(|r| r.start % 64 == 0));
-            assert!(views.windows(2).all(|w| w[0].end <= w[1].start));
-            assert_eq!(views.last().unwrap().end, layout.bytes());
-            assert_eq!(layout.view("layer1.compressed")?.len(), if context { 4098 } else { 8194 } * 37_440);
-            assert_eq!(layout.view("layer2.compressed")?.len(), 8194 * 1_728);
-            assert_eq!(layout.view("layer5.main")?.len(), 16 * 17 * 149_760);
-            assert_eq!(layout.view("tables.prefill2")?.len(), 16 * (8194 + 3) * 4);
-            assert_eq!(layout.view("tables.decode")?.len(), 64 * 8194 * 4);
+        for decode_rows in [64usize, 128] {
+            for context in [false, true] {
+                let layout = V4KvLayout::new(&cfg, 16, 17, 8194, context, 3, 131072, 3, decode_rows)?;
+                let mut views = layout.views().values().cloned().collect::<Vec<_>>();
+                views.sort_by_key(|r| r.start);
+                assert!(views.iter().all(|r| r.start % 64 == 0));
+                assert!(views.windows(2).all(|w| w[0].end <= w[1].start));
+                assert_eq!(views.last().unwrap().end, layout.bytes());
+                let scratch = decode_rows.div_ceil(64);
+                assert_eq!(layout.view("layer1.compressed")?.len(), if context { 4097 + scratch } else { 8194 } * 37_440);
+                assert_eq!(layout.view("layer2.compressed")?.len(), 8194 * 1_728);
+                assert_eq!(layout.view("layer5.main")?.len(), 16 * 17 * 149_760);
+                assert_eq!(layout.view("tables.prefill2")?.len(), 16 * (8194 + 3) * 4);
+                assert_eq!(layout.view("tables.decode")?.len(), decode_rows * 8194 * 4);
+            }
         }
         Ok(())
     }

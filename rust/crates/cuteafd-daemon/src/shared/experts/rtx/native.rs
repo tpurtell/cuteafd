@@ -860,6 +860,9 @@ impl RtxExpertLayer for NativeTp2<'_> {
     fn workspace_bytes(&self) -> usize {
         self.workspace_bytes
     }
+    fn decode_chunk_rows(&self) -> usize {
+        self.reduction_plan.as_ref().map_or(usize::MAX, |plan| plan.decode_rows())
+    }
     fn group_rows(&self, rows: usize) -> Result<usize> {
         if rows == 0 {
             return Ok(self

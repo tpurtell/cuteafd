@@ -57,7 +57,7 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
         expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: crate::placement::prepare_pool(pool_facts(
         cfg, &vec![96 << 30; gpus], 4096, Some(4096), if gpus == 2 { 128 } else { 64 })).unwrap(),
         attention: if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads },
-        gpus, prefill, blas_head: serving::BlasHead::TensorLt, blas: vec![],
+        gpus, decode_rows: super::super::DECODE_ROWS, prefill, blas_head: serving::BlasHead::TensorLt, blas: vec![],
         target: TargetFacts {
             weights: vec![(EmbeddingHome::Device(0), WeightInventory { ranks: gpus, owners: vec![],
                 core_loading: Default::default(), dense_mount: Default::default() })],
@@ -826,6 +826,7 @@ fn recipe(cfg: &GlmDsaConfig) -> GlmRecipe<'_> {
         attention: vec![LayerMode::ContextSplit; cfg.layers],
         gpus: 2,
         spark_links: true,
+        decode_rows: super::super::DECODE_ROWS,
         prefill,
         lanes: vec![1],
         encoders: vec![], media_cache_bytes: 0, blas: vec![],
@@ -869,6 +870,7 @@ fn recipe(cfg: &GlmDsaConfig) -> GlmRecipe<'_> {
                         split_heads: true,
                         router: local,
                         native_head: false,
+                        decode_rows: recipe.decode_rows,
                         decode: Some(super::super::GlmScratch {
                             programs: 1024,
                             topk: 4096,
@@ -898,6 +900,7 @@ fn recipe(cfg: &GlmDsaConfig) -> GlmRecipe<'_> {
                 context: Some(super::super::exchanges::ContextOwners {
                     extent: recipe.context,
                     prefill: shape,
+                    decode_rows: recipe.decode_rows,
                     scratch: super::super::GlmContext { selector_tile: None,
                         topk_scratch: 512,
                         partial_scratch: 1024,

@@ -45,8 +45,10 @@ pub(crate) const QUALIFIED: bool = true;
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
 /// sparkinfer `dsv4_ffn.ROUTER_SKINNY_MAX_ROWS`: `router_scores_live` runs the row-invariant
-/// skinny GEMV only, while the exact program switches to the TMA MMA kernel above it.
+/// skinny GEMV up to 64 rows; `router_scores_m128_live` extends the same skinny GEMV to 128 rows.
 pub(crate) const ROUTER_SKINNY_MAX_ROWS: usize = 64;
+/// Maximum admitted wide-decode capacity for DeepSeek V4 live bucketed segments.
+pub(crate) const WIDE_DECODE_MAX_ROWS: usize = 128;
 
 /// The mode V4 resolves: `auto` on an unqualified family stays exact-row.
 pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
@@ -70,16 +72,22 @@ pub(crate) fn ladder(max_rows: usize) -> Vec<usize> {
 /// bucket replay picks the route of `B`, an exact replay the route of the live count; they
 /// agree only when no edge lies strictly between two adjacent rungs. Programs that carry
 /// an `exact_row_cap` in their geometry are checked per launch layout in [`probe`].
-pub(crate) fn route_thresholds() -> Vec<ProjectionThreshold> {
+pub(crate) fn route_thresholds(max_rows: usize) -> Vec<ProjectionThreshold> {
+    let skinny_rows = if max_rows > ROUTER_SKINNY_MAX_ROWS {
+        WIDE_DECODE_MAX_ROWS
+    } else {
+        ROUTER_SKINNY_MAX_ROWS
+    };
     vec![
-        // sparkinfer dsv4_ffn.py `_RouterScores`: skinny GEMV at `rows <= 64`, TMA MMA above.
-        ProjectionThreshold { name: "router_scores.skinny", skinny_rows: ROUTER_SKINNY_MAX_ROWS },
+        // sparkinfer dsv4_ffn.py `_RouterScores`: skinny GEMV at `rows <= 64` (unshaped) or
+        // `rows <= 128` (`router_scores_m128`), TMA MMA above.
+        ProjectionThreshold { name: "router_scores.skinny", skinny_rows },
     ]
 }
 
 /// V4's `check_bucket_thresholds` registration over the effective ladder.
 pub(crate) fn check_ladder(max_rows: usize) -> Result<()> {
-    check_bucket_thresholds(&ladder(max_rows), &route_thresholds())
+    check_bucket_thresholds(&ladder(max_rows), &route_thresholds(max_rows))
 }
 
 /// The one key function of a decode segment: the rows its graph is captured, keyed and
@@ -123,14 +131,20 @@ pub(crate) struct Layout<'a> {
 pub(crate) fn live_program_bases(layout: &Layout<'_>) -> Vec<String> {
     let d = layout.decode_rows;
     let whole = layout.family;
-    let mut names: Vec<String> = ["mhc_pre", "mhc_post", "router_scores", "expert_input_quant"].iter()
+    let wide = d > ROUTER_SKINNY_MAX_ROWS;
+    let mut names: Vec<String> = ["mhc_pre", "mhc_post", "expert_input_quant"].iter()
         .map(|suffix| format!("{whole}_{suffix}")).collect();
+    names.push(if wide { format!("{whole}_router_scores_m{d}") } else { format!("{whole}_router_scores") });
     for suffix in ["mhc_post_pre", "producer", "index_producer", "wo", "shared_ffn", "index_topk_decode"] {
         names.push(format!("{whole}_{suffix}_m{d}"));
     }
     for ratio in [4, 128] {
         for mode in ["decode", "continuation"] {
-            names.push(format!("{whole}_compressor_{mode}_c{ratio}"));
+            names.push(if wide {
+                format!("{whole}_compressor_{mode}_c{ratio}_m{d}")
+            } else {
+                format!("{whole}_compressor_{mode}_c{ratio}")
+            });
         }
     }
     for family in std::iter::once(whole).chain(layout.split_family) {
@@ -170,8 +184,8 @@ pub(crate) fn probe<'s>(layout: &Layout<'_>, lookup: impl Fn(&str) -> Result<Opt
     has_symbol: impl Fn(LiveDecodeAbiSymbol) -> bool) -> LiveDecodeRequirements {
     let mut ineligible = Vec::new();
     let mut missing = Vec::new();
-    if layout.decode_rows > ROUTER_SKINNY_MAX_ROWS {
-        ineligible.push(format!("decode rows {} exceed the live router's {ROUTER_SKINNY_MAX_ROWS}-row skinny route",
+    if layout.decode_rows > WIDE_DECODE_MAX_ROWS {
+        ineligible.push(format!("decode rows {} exceed the live router's {WIDE_DECODE_MAX_ROWS}-row skinny route",
             layout.decode_rows));
     }
     if layout.device_gather && !layout.live_gather {
@@ -210,7 +224,7 @@ pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs
         tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps exact-row graphs until V4 qualifies");
     }
     let active = resolve_decode_graph_buckets(FAMILY, mode, use_graphs, &ladder(max_rows), requirements,
-        |buckets| check_bucket_thresholds(buckets, &route_thresholds()))?;
+        |buckets| check_bucket_thresholds(buckets, &route_thresholds(max_rows)))?;
     if active { TAIL_CAPTURE_POLICY.validate("deepseek_v4 head/taps/dSpark", None)?; }
     Ok(active)
 }
@@ -286,12 +300,15 @@ mod tests {
 
     #[test]
     fn ladder_covers_every_registered_route_threshold() {
-        for max_rows in [1, 16, 24, 32, 64] {
+        for max_rows in [1, 16, 24, 32, 64, 128] {
             check_ladder(max_rows).unwrap_or_else(|error| panic!("max_rows={max_rows}: {error:#}"));
         }
-        assert!(route_thresholds().iter().any(|t| t.name == "router_scores.skinny" && t.skinny_rows == 64));
-        let error = check_bucket_thresholds(&[1, 4, 8, 16, 32, 48, 96], &route_thresholds()).unwrap_err();
+        assert!(route_thresholds(64).iter().any(|t| t.name == "router_scores.skinny" && t.skinny_rows == 64));
+        assert!(route_thresholds(128).iter().any(|t| t.name == "router_scores.skinny" && t.skinny_rows == 128));
+        let error = check_bucket_thresholds(&[1, 4, 8, 16, 32, 48, 96], &route_thresholds(64)).unwrap_err();
         assert!(error.to_string().contains("router_scores.skinny"), "{error:#}");
+        let wide_err = check_bucket_thresholds(&[1, 4, 8, 16, 32, 64, 96, 160], &route_thresholds(128)).unwrap_err();
+        assert!(wide_err.to_string().contains("router_scores.skinny"), "{wide_err:#}");
     }
 
     #[test]
@@ -327,12 +344,23 @@ mod tests {
         let ineligible = || LiveDecodeRequirements::ineligible("row-FP8 embedding");
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, ineligible).is_err());
         assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, ineligible).unwrap());
-        // A 128-row workspace straddles nothing registered but its live router is skinny-only.
+        // A 128-row workspace passes using the explicit m128 skinny router and compressors;
+        // > 128 exceeds the skinny route cap and fails closed.
         let wide = Layout { decode_rows: 128, ..layout() };
-        let table = table(&wide, true);
-        let probed = probe(&wide, |name| Ok(table.get(name)), |_| true);
+        let wide_bases = live_program_bases(&wide);
+        assert!(wide_bases.iter().any(|b| b == "dsv4f_router_scores_m128"));
+        assert!(wide_bases.iter().any(|b| b == "dsv4f_compressor_decode_c4_m128"));
+        assert!(wide_bases.iter().any(|b| b == "dsv4f_compressor_continuation_c128_m128"));
+        let wide_table = table(&wide, true);
+        assert_eq!(probe(&wide, |name| Ok(wide_table.get(name)), |_| true), ready());
+        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 128,
+            || probe(&wide, |name| Ok(wide_table.get(name)), |_| true)).unwrap());
+        let too_wide = Layout { decode_rows: 129, ..layout() };
+        let too_wide_table = table(&too_wide, true);
+        let probed = probe(&too_wide, |name| Ok(too_wide_table.get(name)), |_| true);
         assert!(probed.ineligible.iter().any(|reason| reason.contains("skinny route")), "{probed:?}");
-        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 128, || probe(&wide, |name| Ok(table.get(name)), |_| true)).is_err());
+        assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 129,
+            || probe(&too_wide, |name| Ok(too_wide_table.get(name)), |_| true)).is_err());
     }
 
     #[test]

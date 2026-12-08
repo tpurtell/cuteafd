@@ -778,8 +778,7 @@ pub fn glm_flash_placed_cache_geometry_rows(
     use crate::placement::AttentionPlacement;
     selected("glm5_flash", cfg.layers, layers)?;
     if first_owner >= ranks || (attention != AttentionPlacement::Heads && ranks != 2)
-        || (attention == AttentionPlacement::Context && index != GlmfIndexCache::Compact)
-        || (ranks == 2 && attention != AttentionPlacement::Heads && decode_rows != GLMF_DECODE_ROWS) {
+        || (attention == AttentionPlacement::Context && index != GlmfIndexCache::Compact) {
         return Err(CacheGeometryError::Unsupported {
             family: "glm5_flash", what: "owned/context attention cache geometry",
         });
@@ -1304,11 +1303,17 @@ mod tests {
             }
         }
         for (ranks, cache, rows, mode, first) in [(1, GlmfIndexCache::Compact, 64, Context, 0),
-            (2, GlmfIndexCache::Keys, 64, Context, 0), (2, GlmfIndexCache::Compact, 128, Context, 0),
-            (2, GlmfIndexCache::Compact, 64, Heads, 0), (2, GlmfIndexCache::Keys, 128, Layers, 0),
+            (2, GlmfIndexCache::Keys, 64, Context, 0), (2, GlmfIndexCache::Compact, 256, Context, 0),
+            (2, GlmfIndexCache::Compact, 64, Heads, 0), (2, GlmfIndexCache::Keys, 256, Layers, 0),
             (2, GlmfIndexCache::Compact, 64, Layers, 2)] {
             assert!(glm_flash_placed_cache_geometry_rows(&cfg, 45, ranks, cache, 4, rows, mode, first).is_err());
         }
+        // Track A (#436): 2-GPU Context & Layers also support DECODE_ROWS=128 (scaling replay & commit tables).
+        let ctx128 = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Compact, 4, 128, Context, 0).unwrap();
+        assert_eq!(ctx128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
+        assert_eq!(ctx128.ranks[0].speculative_replay_bytes, 2 * context.ranks[0].speculative_replay_bytes);
+        let layers128 = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Keys, 4, 128, Layers, 0).unwrap();
+        assert_eq!(layers128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
         let keys = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Keys, 4, 64, Layers, 1).unwrap();
         let full = glm_flash_cache_geometry(&cfg, 45).unwrap();
         assert_eq!(keys.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(), full.ranks[0].persistent_unit_bytes);

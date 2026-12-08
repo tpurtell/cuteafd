@@ -17,10 +17,15 @@ pub(crate) const FLOOR: u64 = 256;
 /// Warmup presizes it for decode lengths and the largest admitted prefill arena.
 /// Serialized ranks and slots reuse this store; they do not own separate copies.
 pub fn sync_h2d_successor(prefill: PrefillShape) -> Result<Allocation, Refusal> {
-    if prefill.rows == 0 || prefill.waves == 0 {
+    sync_h2d_successor_rows(prefill, DECODE_ROWS)
+}
+
+/// [`sync_h2d_successor`] at explicit decode capacity `decode_rows` (`64` or `128`).
+pub fn sync_h2d_successor_rows(prefill: PrefillShape, decode_rows: u64) -> Result<Allocation, Refusal> {
+    if prefill.rows == 0 || prefill.waves == 0 || decode_rows == 0 || decode_rows > super::WIDE_DECODE_ROWS {
         return Err(Refusal::InvalidFact("empty GLM workspace upload shape".into()));
     }
-    let rows = mul(prefill.rows, prefill.waves)?.max(DECODE_ROWS);
+    let rows = mul(prefill.rows, prefill.waves)?.max(decode_rows);
     let bytes = mul(rows, 4)?;
     usize::try_from(bytes).map_err(|_| Refusal::Overflow("GLM workspace upload"))?;
     Ok(Allocation::buffer(
@@ -87,6 +92,7 @@ pub struct TargetBuffers {
     pub split_heads: bool,
     pub router: bool,
     pub native_head: bool,
+    pub decode_rows: u64,
     pub decode: Option<GlmScratch>,
     pub prefill: Option<(PrefillShape, GlmScratch)>,
     /// Optional TP2 payload and K6 row arenas; their hook-local owners are separate.
@@ -409,6 +415,7 @@ impl TargetBuffers {
             || self.context == 0
             || self.page_tokens == 0
             || self.page_tokens % (PAGE_ROWS * divisor) != 0
+            || !(1..=super::WIDE_DECODE_ROWS).contains(&self.decode_rows)
             || self.owned_layers.is_empty()
             || self.owned_layers.len() > cfg.layers
             || cfg.indexers.len() != cfg.layers
@@ -499,7 +506,7 @@ impl TargetBuffers {
                 self,
                 true,
                 PrefillShape {
-                    rows: DECODE_ROWS,
+                    rows: self.decode_rows,
                     waves: 1,
                 },
                 scratch,
@@ -514,7 +521,7 @@ impl TargetBuffers {
 
     /// A BMS launch's named owners on this GPU (`MLA_KV_CACHE=i4m`, `i4m:i8`; RFC #402 C4): its
     /// owned latent layers' open-page staging for every decode request slot (at most
-    /// `DECODE_ROWS` requests decode together), the seal list, and the BF16 launch rows of its
+    /// `decode_rows` requests decode together), the seal list, and the BF16 launch rows of its
     /// in-flight prefill units. None for another record or a GPU owning no latent.
     pub fn bms_owners(&self, cfg: &GlmDsaConfig) -> Result<Vec<(&'static str, u64)>, Refusal> {
         let layers = self.owned_layers.iter().enumerate().filter(|&(layer, &owned)| owned && cfg.owns_kv(layer)).count();
@@ -527,8 +534,8 @@ impl TargetBuffers {
         }
         let invalid = |error: cuteafd_core::BmsError| Refusal::InvalidFact(format!("GLM BMS owners: {error}"));
         let int = |n: u64| usize::try_from(n).map_err(|_| Refusal::Overflow("GLM BMS owners"));
-        let slots = int(DECODE_ROWS)?;
-        let launch = self.prefill.as_ref().map_or(Ok(0), |(shape, _)| mul(shape.rows, shape.waves))?.max(DECODE_ROWS);
+        let slots = int(self.decode_rows)?;
+        let launch = self.prefill.as_ref().map_or(Ok(0), |(shape, _)| mul(shape.rows, shape.waves))?.max(self.decode_rows);
         let rows = int(launch)?;
         let staging = cuteafd_core::BmsStaging::new(slots, layers, cuteafd_core::KV_BMS_MLA_CHANNELS, slots).map_err(invalid)?;
         let list = cuteafd_core::BmsSealList::new(slots, rows).map_err(invalid)?;

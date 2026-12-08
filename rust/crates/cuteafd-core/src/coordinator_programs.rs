@@ -390,6 +390,14 @@ impl CoordinatorPrograms<'_> {
                 add(self.family, format!("compressor_{mode}_c{ratio}"));
             }
         }
+        if decode_rows > 64 {
+            add(self.family, format!("router_scores_m{decode_rows}"));
+            for ratio in [4, 128] {
+                for mode in ["decode", "continuation"] {
+                    add(self.family, format!("compressor_{mode}_c{ratio}_m{decode_rows}"));
+                }
+            }
+        }
         for (mode, rows) in [("decode", decode_rows), ("prefill", prefill_rows)] {
             for suffix in [format!("mhc_post_pre_m{rows}"), format!("index_producer_m{rows}"),
                 format!("index_topk_{mode}_m{rows}")] {

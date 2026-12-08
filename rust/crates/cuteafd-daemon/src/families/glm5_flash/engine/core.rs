@@ -302,7 +302,7 @@ impl<'a> GlmfEngine<'a> {
                         // live_rows_ptr remain live on this stream throughout graph replay.
                         return unsafe { program.launch(&[input.ptr, weights.values.buffer.ptr, scales.ptr,
                             output.ptr, scratch.ptr, live_ptr.cast_mut().cast()],
-                            &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?), true, true),
+                            &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?), cap, true),
                             self.stream_of(rank)) };
                     }
                     let program = self.programs.program(&resolved, &["x", "weight", "scales", "out", "scratch"])?;
@@ -310,7 +310,7 @@ impl<'a> GlmfEngine<'a> {
                     // remain live on this stream throughout graph replay.
                     return unsafe { program.launch(&[input.ptr, weights.values.buffer.ptr, scales.ptr,
                         output.ptr, scratch.ptr], &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?),
-                            is_decode(cap), is_decode(cap) || a8), self.stream_of(rank)) };
+                            cap, is_decode(cap) || a8), self.stream_of(rank)) };
                 }
                 ensure!(self.active_live_rows(rank).is_null(),
                     "bucketed decode capture requires a *_live BF16 projection for {name}");

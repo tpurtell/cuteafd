@@ -1843,11 +1843,17 @@ pub(crate) fn spark_host_transport(report: &PlanReport, options: &LayoutOptions,
     if family == "hy4" {
         geometry.activation = cuteafd_core::ExpertActivation::SiluClamp10;
     }
-    let v4_decode = (family == "deepseek_v4").then(|| options.workspace_manifest.as_deref().or_else(|| {
-        let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
-        path.is_file().then_some(path)
-    }).and_then(|path| input.manifest(path).ok())
-        .and_then(|manifest| manifest["capacities"]["decode_rows"].as_u64()).unwrap_or(64));
+    let v4_decode = (family == "deepseek_v4").then(|| {
+        let base = options.workspace_manifest.as_deref().or_else(|| {
+            let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+            path.is_file().then_some(path)
+        }).and_then(|path| input.manifest(path).ok())
+            .and_then(|manifest| manifest["capacities"]["decode_rows"].as_u64()).unwrap_or(64);
+        let requested = if options.decode_rows > 64 { 128 } else { base };
+        input.expert_catalog().ok()
+            .and_then(|catalog| super::spark_executions::SparkBackend::for_catalog(catalog).ok())
+            .map_or(requested, |backend| u64::from(backend.decode_handoff_rows(requested as u32)))
+    });
     let endpoints = if family == "deepseek_v41" { v41_spark_endpoints(options.decode_lanes) }
         else { spark_endpoints(family, lanes) };
     crate::serving_capacity::spark_host_transport(geometry, endpoints, report.spark_ranks,

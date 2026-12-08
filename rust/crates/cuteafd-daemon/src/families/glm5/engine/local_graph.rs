@@ -48,6 +48,7 @@ impl<'a> GlmEngine<'a> {
         let exchange = self.exchange()?;
         let is_context = self.context_kv();
         let rows = Scalar::I32(graph_rows as i32);
+        let graph_cap = decode_cap(graph_rows);
 
         if index == 0 {
             exchange.wait(1, DIRECT)?;
@@ -79,9 +80,9 @@ impl<'a> GlmEngine<'a> {
                 }
             }
             if is_context {
-                self.context_local_produce_score(1, w1, index, layer1, rows, graph_rows, tables1)
+                self.context_local_produce_score(1, w1, index, layer1, rows, graph_rows, graph_cap, tables1)
             } else {
-                self.attention_unit(1, w1, index, layer1, rows, "m64", ranked, 0)
+                self.attention_unit(1, w1, index, layer1, rows, graph_cap, ranked, 0)
             }
         })?;
 
@@ -119,6 +120,8 @@ impl<'a> GlmEngine<'a> {
         let graph_rows = if bucketed { bucket_rows } else { t };
         let exact_rows = Scalar::I32(t as i32);
         let graph_scalar = Scalar::I32(graph_rows as i32);
+        let graph_cap = decode_cap(graph_rows);
+        let exact_cap = decode_cap(t);
         let layers = &self.weights.layers;
         let bytes = t * self.cfg.hidden * 2;
         let header0 = if bucketed { Some(w.step_header_ptr()?) } else { None };
@@ -212,15 +215,15 @@ impl<'a> GlmEngine<'a> {
                                     ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
                                     &[graph_scalar, Scalar::I32(deltas)])?;
                             }
-                            self.attention_unit(0, w, index, layer, graph_scalar, "m64", ranked, 0)?;
+                            self.attention_unit(0, w, index, layer, graph_scalar, graph_cap, ranked, 0)?;
                             self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
                                 ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
                                 ("weight", layer.ptr("post_norm")?), ("out", w.x.buffer.ptr)],
                                 &[graph_scalar, Scalar::I32(1)])?;
                             if layer.dense {
-                                self.ffn(w, layer, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, graph_scalar)
+                                self.ffn(w, layer, self.cfg.dense_intermediate, graph_cap, w.delta.buffer.ptr, graph_scalar)
                             } else {
-                                self.moe_front(index, w, layer, graph_rows)
+                                self.moe_front(index, w, layer, graph_rows, graph_cap)
                             }
                         })?;
                     }
@@ -228,10 +231,10 @@ impl<'a> GlmEngine<'a> {
                         Previous::Delta
                     } else if self.local_layer(index) {
                         // Whole routed experts run outside bucketed capture at exact `t` rows.
-                        self.whole_ffn_local(index, w, t, "m64")?;
+                        self.whole_ffn_local(index, w, t, exact_cap)?;
                         Previous::Delta
                     } else if self.skip.is_some() {
-                        let ranks = self.moe_skip(w, index, layer, t, "m64")?;
+                        let ranks = self.moe_skip(w, index, layer, t, exact_cap)?;
                         self.reduce(self.skip.as_ref().context("skip intake")?.pointers(), w, ranks, t)?;
                         Previous::Delta
                     } else {
@@ -240,11 +243,15 @@ impl<'a> GlmEngine<'a> {
                         let (transport, _) = experts.as_mut()
                             .with_context(|| format!("layer {index} is an MoE layer; pass Spark peers for its routed experts"))?;
                         let waves = transport.exchange()?;
-                        let wave_slot = self.moe_exchange(w, index, layer, t, "m64", true, waves)?;
-                        // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
-                        unsafe {
-                            waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
-                                w.delta.buffer.ptr.cast(), t, self.stream)?;
+                        if t <= self.spark_decode_rows {
+                            let wave_slot = self.moe_exchange(w, index, layer, t, exact_cap, true, waves)?;
+                            // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
+                            unsafe {
+                                waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
+                                    w.delta.buffer.ptr.cast(), t, self.stream)?;
+                            }
+                        } else {
+                            self.moe_exchange_and_reduce(w, index, layer, t, exact_cap, true, waves)?;
                         }
                         Previous::Delta
                     };
@@ -290,18 +297,18 @@ impl<'a> GlmEngine<'a> {
                         }
                         return Ok(());
                     };
-                    self.attention_unit(0, w, index, layer, exact_rows, "m64", ranked, 0)?;
+                    self.attention_unit(0, w, index, layer, exact_rows, exact_cap, ranked, 0)?;
                     self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
                         ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
                         ("weight", layer.ptr("post_norm")?), ("out", w.x.buffer.ptr)],
                         &[exact_rows, Scalar::I32(1)])?;
                     if layer.dense {
-                        self.ffn(w, layer, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, exact_rows)
+                        self.ffn(w, layer, self.cfg.dense_intermediate, exact_cap, w.delta.buffer.ptr, exact_rows)
                     } else if self.local_layer(index) {
-                        self.moe_front(index, w, layer, t)?;
-                        self.whole_ffn_local(index, w, t, "m64")
+                        self.moe_front(index, w, layer, t, exact_cap)?;
+                        self.whole_ffn_local(index, w, t, exact_cap)
                     } else {
-                        self.moe_front(index, w, layer, t)
+                        self.moe_front(index, w, layer, t, exact_cap)
                     }
                 };
                 let key = Self::local_key(index, 0, t, tables,
@@ -326,15 +333,20 @@ impl<'a> GlmEngine<'a> {
                     None => break,
                     Some(layer) if layer.dense || self.local_layer(index) => Previous::Delta,
                     Some(layer) if self.skip.is_some() => Previous::Planes(
-                        self.moe_skip(w, index, layer, t, "m64")?),
+                        self.moe_skip(w, index, layer, t, exact_cap)?),
                     Some(layer) => {
                         let _range = crate::shared::probe::verify_timing::range(Some(self.library),
                             || format!("L{index} experts exchange {t}/{t}"));
                         let (transport, _) = experts.as_mut()
                             .with_context(|| format!("layer {index} is an MoE layer; pass Spark peers for its routed experts"))?;
                         let waves = transport.exchange()?;
-                        self.moe_exchange(w, index, layer, t, "m64", true, waves)?;
-                        Previous::Planes(waves.ranks())
+                        if t <= self.spark_decode_rows {
+                            self.moe_exchange(w, index, layer, t, exact_cap, true, waves)?;
+                            Previous::Planes(waves.ranks())
+                        } else {
+                            self.moe_exchange_and_reduce(w, index, layer, t, exact_cap, true, waves)?;
+                            Previous::Delta
+                        }
                     }
                 };
                 crate::shared::console::layer_mark(index);
@@ -392,9 +404,9 @@ impl<'a> GlmEngine<'a> {
                     }
                 }
                 if is_context {
-                    self.context_local_produce_score(0, w, index, layer0, graph_scalar, graph_rows, tables)
+                    self.context_local_produce_score(0, w, index, layer0, graph_scalar, graph_rows, graph_cap, tables)
                 } else {
-                    self.attention_unit(0, w, index, layer0, graph_scalar, "m64", ranked, 0)
+                    self.attention_unit(0, w, index, layer0, graph_scalar, graph_cap, ranked, 0)
                 }
             })?;
             // Under bucketed capture (`ExactRowOutsideGraph`), `sub = 0` never modifies `w.h`
@@ -418,7 +430,7 @@ impl<'a> GlmEngine<'a> {
                     let key1 = Self::local_key(index, 1, graph_rows, &ranked[1], true, Previous::First, false);
                     self.replay_on(1, key1, || {
                         let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
-                        self.context_local_merge_and_partials(1, w1, index, graph_scalar, graph_rows, &ranked[1], ps1, pi1, aq1)
+                        self.context_local_merge_and_partials(1, w1, index, graph_scalar, graph_rows, graph_cap, &ranked[1], ps1, pi1, aq1)
                     })?;
                     self.context_local_push_partial(1, cslot, t)?;
 
@@ -427,21 +439,21 @@ impl<'a> GlmEngine<'a> {
                     let key0 = Self::local_key(index, 1, graph_rows, tables, true, Previous::First, false);
                     self.replay_on(0, key0, || {
                         let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
-                        self.context_local_merge_and_partials(0, w, index, graph_scalar, graph_rows, tables, ps0, pi0, aq0)
+                        self.context_local_merge_and_partials(0, w, index, graph_scalar, graph_rows, graph_cap, tables, ps0, pi0, aq0)
                     })?;
                     self.context_local_push_partial(0, cslot, t)?;
                 } else {
                     // Shared-indexer layer: overlap peer partial P2P with own partial compute
                     // (two kernels total, avoids <=2-node GRAPH_TOO_SMALL; runs eagerly at exact `t`).
                     let aq1 = self.context_local_wait_query(1, cslot)?;
-                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 0)?;
+                    self.context_local_partial(1, w1, index, exact_rows, t, exact_cap, aq1, 0)?;
                     self.context_local_push_partial(1, cslot, t)?;
-                    self.context_local_partial(1, w1, index, exact_rows, t, aq1, 1)?;
+                    self.context_local_partial(1, w1, index, exact_rows, t, exact_cap, aq1, 1)?;
 
                     let aq0 = self.context_local_wait_query(0, cslot)?;
-                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 1)?;
+                    self.context_local_partial(0, w, index, exact_rows, t, exact_cap, aq0, 1)?;
                     self.context_local_push_partial(0, cslot, t)?;
-                    self.context_local_partial(0, w, index, exact_rows, t, aq0, 0)?;
+                    self.context_local_partial(0, w, index, exact_rows, t, exact_cap, aq0, 0)?;
                 }
 
                 // Multi-kernel o_proj (K6/K8/native) exceeds 2 nodes and captures cleanly.
@@ -453,10 +465,10 @@ impl<'a> GlmEngine<'a> {
                     let key1 = Self::local_key(index, 2, graph_rows, &ranked[1], false, Previous::First, false);
                     self.replay_on(1, key1, || {
                         let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
-                        self.context_local_combine_out(1, w1, layer1, graph_scalar, graph_rows, recv1)
+                        self.context_local_combine_out(1, w1, layer1, graph_scalar, graph_rows, graph_cap, recv1)
                     })?;
                 } else {
-                    self.context_local_combine_out(1, w1, layer1, exact_rows, t, recv1)?;
+                    self.context_local_combine_out(1, w1, layer1, exact_rows, t, exact_cap, recv1)?;
                 }
                 self.publish_projection(1, index, 0, w1, layer1, "o", t)?;
 
@@ -465,10 +477,10 @@ impl<'a> GlmEngine<'a> {
                     let key0 = Self::local_key(index, 2, graph_rows, tables, false, Previous::First, false);
                     self.replay_on(0, key0, || {
                         let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
-                        self.context_local_combine_out(0, w, layer0, graph_scalar, graph_rows, recv0)
+                        self.context_local_combine_out(0, w, layer0, graph_scalar, graph_rows, graph_cap, recv0)
                     })?;
                 } else {
-                    self.context_local_combine_out(0, w, layer0, exact_rows, t, recv0)?;
+                    self.context_local_combine_out(0, w, layer0, exact_rows, t, exact_cap, recv0)?;
                 }
                 self.publish_projection(0, index, 0, w, layer0, "o", t)?;
             } else {
@@ -483,7 +495,7 @@ impl<'a> GlmEngine<'a> {
                     let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
                         graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.ffn_on(1, w1, layer1, self.cfg.dense_intermediate, "m64", w1.delta.buffer.ptr, graph_scalar)
+                    self.ffn_on(1, w1, layer1, self.cfg.dense_intermediate, graph_cap, w1.delta.buffer.ptr, graph_scalar)
                 })?;
                 self.publish_projection(1, index, 0, w1, layer1, "down", t)?;
 
@@ -493,7 +505,7 @@ impl<'a> GlmEngine<'a> {
                     let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
                         graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.ffn(w, layer0, self.cfg.dense_intermediate, "m64", w.delta.buffer.ptr, graph_scalar)
+                    self.ffn(w, layer0, self.cfg.dense_intermediate, graph_cap, w.delta.buffer.ptr, graph_scalar)
                 })?;
                 if !last {
                     self.publish_projection(0, index, 0, w, layer0, "down", t)?;
@@ -506,8 +518,8 @@ impl<'a> GlmEngine<'a> {
                     let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
                         graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.shared_on_local(1, index, w1, layer1, graph_scalar, "m64")?;
-                    self.moe_front_on(1, index, w1, layer1, graph_rows)?;
+                    self.shared_on_local(1, index, w1, layer1, graph_scalar, graph_cap)?;
+                    self.moe_front_on(1, index, w1, layer1, graph_rows, graph_cap)?;
                     if !bucketed {
                         self.tp2_rank_local(pair, 1, index, 0, w1, t)?;
                     }
@@ -524,8 +536,8 @@ impl<'a> GlmEngine<'a> {
                     let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
                         graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.moe_front_on(0, index, w, layer0, graph_rows)?;
-                    self.shared_on_local(0, index, w, layer0, graph_scalar, "m64")?;
+                    self.moe_front_on(0, index, w, layer0, graph_rows, graph_cap)?;
+                    self.shared_on_local(0, index, w, layer0, graph_scalar, graph_cap)?;
                     if !bucketed {
                         self.tp2_rank_local(pair, 0, index, 0, w, t)?;
                     }
@@ -545,9 +557,9 @@ impl<'a> GlmEngine<'a> {
                     exact_rows, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
                 self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
                     exact_rows, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                self.moe_front(index, w, layer0, t)?;
-                self.shared_on(1, index, w1, layer1, exact_rows, "m64")?;
-                self.tp2_pair(index, 0, w, w1, t, "m64")?;
+                self.moe_front(index, w, layer0, t, exact_cap)?;
+                self.shared_on(1, index, w1, layer1, exact_rows, exact_cap)?;
+                self.tp2_pair(index, 0, w, w1, t, exact_cap)?;
             } else {
                 // Spark or skip MoE: Rank 1 finishes shared FFN & pushes immediately,
                 // while Rank 0 runs router + Spark exchange + reduction.
@@ -557,7 +569,7 @@ impl<'a> GlmEngine<'a> {
                     let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                     self.projection_norm(1, index, 0, w1, layer1, "o", layer1.ptr("post_norm")?,
                         graph_scalar, w1.delta.buffer.ptr, self.recv(1, att_slot)?)?;
-                    self.shared_on_local(1, index, w1, layer1, graph_scalar, "m64")
+                    self.shared_on_local(1, index, w1, layer1, graph_scalar, graph_cap)
                 })?;
                 exchange.push(1, ffn_slot, w1.shared.buffer.ptr, bytes)?;
                 if !last {
@@ -572,10 +584,10 @@ impl<'a> GlmEngine<'a> {
                     let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
                     self.projection_norm(0, index, 0, w, layer0, "o", layer0.ptr("post_norm")?,
                         graph_scalar, w.delta.buffer.ptr, self.recv(0, att_slot)?)?;
-                    self.moe_front(index, w, layer0, graph_rows)
+                    self.moe_front(index, w, layer0, graph_rows, graph_cap)
                 })?;
                 if self.skip.is_some() {
-                    let ranks = self.moe_skip(w, index, layer0, t, "m64")?;
+                    let ranks = self.moe_skip(w, index, layer0, t, exact_cap)?;
                     self.reduce(self.skip.as_ref().context("skip intake")?.pointers(), w, ranks, t)?;
                 } else {
                     let _range = crate::shared::probe::verify_timing::range(Some(self.library),
@@ -583,11 +595,15 @@ impl<'a> GlmEngine<'a> {
                     let (transport, _) = experts.as_mut()
                         .with_context(|| format!("layer {index} is an MoE layer; pass Spark peers for its routed experts"))?;
                     let waves = transport.exchange()?;
-                    let wave_slot = self.moe_exchange(w, index, layer0, t, "m64", true, waves)?;
-                    // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
-                    unsafe {
-                        waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
-                            w.delta.buffer.ptr.cast(), t, self.stream)?;
+                    if t <= self.spark_decode_rows {
+                        let wave_slot = self.moe_exchange(w, index, layer0, t, exact_cap, true, waves)?;
+                        // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
+                        unsafe {
+                            waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
+                                w.delta.buffer.ptr.cast(), t, self.stream)?;
+                        }
+                    } else {
+                        self.moe_exchange_and_reduce(w, index, layer0, t, exact_cap, true, waves)?;
                     }
                 }
                 if !last {

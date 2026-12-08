@@ -82,12 +82,36 @@ fn prefix_score_path(position: usize, input_rows: usize) -> probe::ScorePath {
     if position > 0 && input_rows == 1 { probe::ScorePath::Decode } else { probe::ScorePath::Prefill }
 }
 
+pub(super) fn resolve_decode_rows(
+    engine_args: &mut super::EngineArgs,
+    draft_length: Option<usize>,
+) -> Result<u32> {
+    let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
+        "deepseek_v4",
+        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            requested: engine_args.decode_rows.as_option(),
+            concurrency: engine_args.max_sequences as u64,
+            decode_lanes: 1,
+            rtx_gpus: 1 + usize::from(engine_args.split_device.is_some()),
+            draft_length: if engine_args.dspark {
+                draft_length.map(|n| n as u32)
+            } else {
+                Some(0)
+            },
+        },
+    )?;
+    engine_args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
+    cuteafd_bench::context::set_resolved("decode-rows", &verify_rows.to_string());
+    Ok(verify_rows)
+}
+
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     {
         cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
     }
     args.draft_length.report_inactive(args.engine.dspark);
     cuteafd_core::concurrency::validate("deepseek_v4", args.engine.max_sequences as u64)?;
+    let _verify_rows = resolve_decode_rows(&mut args.engine, args.draft_length.draft_length)?;
     args.prefix.resolve_entries(args.engine.max_sequences);
     let api = args.api.load()?;
     let mut profile = ModelProfile::new(
@@ -443,7 +467,7 @@ fn speculative_step(
     shape: &mut StepShape,
 ) -> Result<Vec<bool>> {
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
-        engine.decode_rows.saturating_sub(active.len())
+        engine.verify_rows.saturating_sub(active.len())
             .min(a.job.max_tokens.saturating_sub(a.generated + 1))
             .min(a.capacity.saturating_sub(a.placement.len + 2))
             .min(reserved_drafts(a.placement.len, a.placement.units.len(), SOURCE_PAGE_TOKENS))
@@ -451,13 +475,13 @@ fn speculative_step(
     let native = shared.block();
     let round_started = Instant::now();
     let requests: Vec<_> = active.iter().zip(&limits).map(|(request, &room)| (request.ticket.id(), room)).collect();
-    let depths = shared.plan(&requests, engine.decode_rows);
+    let depths = shared.plan(&requests, engine.verify_rows);
     // The narrowest installed block that covers the longest planned draft; the drafter's
     // workspace fits `rows / block` participants, rotated so none is starved.
     let longest = depths.iter().copied().max().unwrap_or(0);
     let block = draft_widths(native).into_iter().find(|&width| width >= longest).unwrap_or(native);
     let wanted: Vec<usize> = depths.iter().map(|&depth| depth.min(block)).collect();
-    let rooms = if longest == 0 { vec![0; active.len()] } else { action_rooms(&wanted, block, engine.decode_rows, *round as usize) };
+    let rooms = if longest == 0 { vec![0; active.len()] } else { action_rooms(&wanted, block, engine.verify_rows, *round as usize) };
     *round += 1;
     let noise = engine.cfg.dspark_noise_token_id as u32;
     let draft_indices: Vec<usize> = rooms.iter().enumerate().filter_map(|(i, &room)|
@@ -482,7 +506,7 @@ fn speculative_step(
     {
         let mut shaped: Vec<_> = active.iter().zip(drafts.iter_mut()).map(|(a, tokens)| Proposal {
             id: a.ticket.id(), tokens, head: None, history: &a.history, greedy: a.job.sampling.is_greedy() }).collect();
-        shared.shape(&mut shaped, engine.decode_rows);
+        shared.shape(&mut shaped, engine.verify_rows);
     }
     let sequences: Vec<Vec<u32>> = active.iter().zip(&drafts).map(|(a, proposal)| {
         let mut rows: Vec<u32> = std::iter::once(a.next).chain(proposal.iter().copied()).collect();
@@ -491,7 +515,7 @@ fn speculative_step(
         Ok(rows)
     }).collect::<Result<_>>()?;
     let total_rows: usize = sequences.iter().map(Vec::len).sum();
-    ensure!(total_rows <= engine.decode_rows, "shared V4 verifier budget exceeded");
+    ensure!(total_rows <= engine.verify_rows, "shared V4 verifier budget exceeded");
     let lengths: Vec<_> = sequences.iter().map(|rows| rows.len() - 1).collect();
     let starts: Vec<usize> = active.iter().map(|a| a.placement.len).collect();
     let round_starts = starts.clone();
@@ -775,7 +799,7 @@ fn schedule(
                 reject(&job, format!("prompt of {} tokens is outside 1..{}", tokens.len(), engine.max_context));
                 continue;
             }
-            let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.decode_rows,
+            let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.verify_rows,
                 Reserve::limit(&cache, &family, engine.max_context)) {
                 Ok(lease) => lease,
                 Err(error) => { reject(&job, format!("{error}")); continue; }
@@ -819,7 +843,7 @@ fn schedule(
             if let Some(from) = probe::scoring(&job.probe) {
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let mut placement = admitted.placement;
-                let scored = probe::score(&loaded.library, &job.probe, &tokens, from, chunk_limit, engine.decode_rows, probe::verify_rows(&job.probe), true, false,
+                let scored = probe::score(&loaded.library, &job.probe, &tokens, from, chunk_limit, engine.verify_rows, probe::verify_rows(&job.probe), true, false,
                     &mut (&mut placement, &mut *transports),
                     |(placement, transports), chunk, rows, position| {
                         if prefix_score_path(placement.len, chunk.len()) == probe::ScorePath::Decode {
@@ -878,7 +902,7 @@ fn schedule(
             let caching = cache.enabled();
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed(limits.rows, engine.decode_rows,
+            let finished = prefills.round_packed(limits.rows, engine.verify_rows,
                 |p| packed_chunk(p).map(|(_, rows)| rows),
                 |group, next| engine.packed_plan(&group.iter().chain([next])
                     .filter_map(packed_chunk).collect::<Vec<_>>()).is_ok(),

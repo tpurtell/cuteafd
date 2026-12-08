@@ -390,6 +390,10 @@ impl ExpertReductionPlan {
         Ok(plan)
     }
 
+    pub(crate) fn decode_rows(&self) -> usize {
+        self.decode_rows
+    }
+
     pub(crate) fn merges_stream_capacity(&self, capacity: usize) -> bool {
         self.stream_recipe(capacity).is_some()
     }

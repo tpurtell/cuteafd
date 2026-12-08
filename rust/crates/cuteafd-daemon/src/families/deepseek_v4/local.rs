@@ -572,6 +572,58 @@ impl<'a> LocalExperts<'a> {
         unsafe { self.run_into(layer, rows, wire, ids, weights, shared, self.output.buffer.ptr, stream) }
     }
 
+    /// Runs layer `layer`'s experts for `rows` decode/verify rows, chunking Native MXFP4
+    /// batches above its canonical decode ceiling (`<= 80`) so `1..=128` never crosses onto
+    /// `m256`'s prefill/atomic reduction recipe. EXL3 already exports an invariant `m128`.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::run`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_decode(
+        &mut self,
+        layer: LocalLayer,
+        rows: usize,
+        wire: *mut c_void,
+        ids: *mut c_void,
+        weights: *mut c_void,
+        shared: *mut c_void,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let native_limit = match &self.backend {
+            Backend::Native { reduction_plan, .. } => Some(reduction_plan.decode_rows()),
+            Backend::Exl3 { .. } => None,
+        };
+        let Some(limit) = native_limit.filter(|&limit| rows > limit) else {
+            // SAFETY: identical pointer/stream contract to `run`.
+            return unsafe { self.run(layer, rows, wire, ids, weights, shared, stream) };
+        };
+        let h = cuteafd_core::expert_geometry().hidden as usize;
+        let wire_row_bytes = h + h / 32;
+        let route_row_bytes = self.topk * 4;
+        let bf16_row_bytes = h * 2;
+        let out_base = self.output.buffer.ptr;
+        let mut start = 0;
+        while start < rows {
+            let chunk = (rows - start).min(limit);
+            // SAFETY: every chunk lies strictly inside the caller's `[0..rows]` slices and
+            // `self.output` (sized for `max_rows >= rows`), ordered sequentially on `stream`.
+            unsafe {
+                self.run_into(
+                    layer,
+                    chunk,
+                    wire.cast::<u8>().add(start * wire_row_bytes).cast(),
+                    ids.cast::<u8>().add(start * route_row_bytes).cast(),
+                    weights.cast::<u8>().add(start * route_row_bytes).cast(),
+                    shared.cast::<u8>().add(start * bf16_row_bytes).cast(),
+                    out_base.cast::<u8>().add(start * bf16_row_bytes).cast(),
+                    stream,
+                )?;
+            }
+            start += chunk;
+        }
+        Ok(())
+    }
+
     /// As `run`, reducing directly into the consumer's output instead of copying it later.
     ///
     /// # Safety

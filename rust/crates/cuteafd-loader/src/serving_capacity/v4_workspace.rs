@@ -324,7 +324,7 @@ fn step(
         mul(&[rows, h + h / 32])?,
         scratch.shared_bytes,
         4096,
-        lead(mul(&[rows.min(64), cfg.vocab_size as u64, 4])?),
+        lead(mul(&[if prefill { rows.min(64) } else { rows }, cfg.vocab_size as u64, 4])?),
         draft(mul(&[rows.min(128), h, 2])?),
         draft(mul(&[rows.min(128), h, 4])?),
         draft(mul(&[rows, 4])?),
@@ -404,6 +404,10 @@ mod tests {
                             assert_eq!(logits, if rank == 0 { rows.min(64) * 129280 * 4 } else { 256 });
                         }
                     }
+                    let (decode_requests, _) = step(&cfg, 128, 1, 1024, rank, ranks,
+                        V4WorkspaceScratch::default(), false).unwrap();
+                    let decode_logits = decode_requests[6 + 28 + 15];
+                    assert_eq!(decode_logits, if rank == 0 { 128 * 129280 * 4 } else { 256 });
                 }
             }
         }

@@ -116,8 +116,9 @@ impl<'a> V4ContextSplit<'a> {
         // local units, so compressor slots address them; the rest is allocated here as listed.
         let list: Vec<_> = context_workspace(cfg, extent as u64, prefill, decode, lanes, context).into_iter()
             .filter(|(name, _)| !name.starts_with("C4 scratch")).collect();
-        ensure!(metadata::C4_SCRATCH_UNITS as u64 >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(decode),
-            "{decode} decode rows need more than {} C4 scratch pages", metadata::C4_SCRATCH_UNITS);
+        ensure!(metadata::c4_scratch_units(engine.decode_rows) as u64
+            >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(decode),
+            "{decode} decode rows need more than {} C4 scratch pages", metadata::c4_scratch_units(engine.decode_rows));
         let mut partial: [[String; 2]; 2] = Default::default();
         let mut build = |rank: usize| -> Result<ContextRank<'a>> {
             engine.on(rank, || {
@@ -215,9 +216,10 @@ impl<'a> Engine<'a> {
             _ => None,
         };
         // One reduction plan for every step, after the drafter loaded: each sequence verifies
-        // draft_block() + 1 rows (C1), plain decode one.
+        // draft_block() + 1 rows (C1), plain decode one. The numerical plan domain stays
+        // capped at 64 rows so 128-row decode shares the exact 64-row split recipe.
         let block = self.draft_block();
-        let plan = AttentionReductionPlan::new(self.decode_rows, (block > 0).then_some(block), plan_rows)
+        let plan = AttentionReductionPlan::new(self.decode_rows.min(64), (block > 0).then_some(block), plan_rows)
             .map_err(|error| anyhow::anyhow!("V4 attention reduction plan: {error:?}"))?;
         let split = V4ContextSplit::new(self, context, extent, manifest, abort, &plan)?;
         cuteafd_bench::context::set_resolved("attention-plan-rows", &plan.rows().to_string());
@@ -490,27 +492,28 @@ mod tests {
     /// same bytes the solver charged for them.
     #[test]
     fn engine_allocations_are_the_solver_charge() {
-        for (heads, topk, ratios) in [(64, 512, (0..43).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }).collect()),
-            (128, 1024, (0..61).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }).collect::<Vec<_>>())] {
-            let cfg = cfg(heads, topk, ratios);
-            let c4 = cfg.compress_ratios.iter().filter(|&&r| r == 4).count();
-            let context = V4Context { selector_tile: None, topk_scratch: 9_178_112, partial_scratch: 4_000_000 };
-            let list = context_workspace(&cfg, 1 << 20, 2752, 64, 3, context);
-            let charged: u64 = list.iter().map(|&(_, b)| b.max(256)).sum();
-            let allocated: u64 = list.iter().filter(|(n, _)| !n.starts_with("C4 scratch")).map(|&(_, b)| b.max(256)).sum();
-            let in_pools = (c4 * metadata::C4_SCRATCH_UNITS * (metadata::compressed_page_bytes(4) + INDEX_PAGE_BYTES)) as u64;
-            assert_eq!(allocated + in_pools, charged, "{heads} heads");
-            assert_eq!(context_buffers(&cfg, 1 << 20, 2752, 64, 3, context).workspace_bytes, charged);
-            // Shared buffers precede ordinary wave and private packed-member commit lists.
-            let names: Vec<_> = list.iter().map(|(n, _)| *n).filter(|n| !n.starts_with("C4 scratch")).collect();
-            let mut expected = vec!["candidates", "own-head partial", "peer-head partial", "scored top-k scratch",
-                "partial scratch", "gather tables", "local selected lengths", "empty window lengths"];
-            expected.extend(std::iter::repeat("commit blocks").take(3 + cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS));
-            assert_eq!(names, expected);
+        for decode_rows in [64usize, 128] {
+            for (heads, topk, ratios) in [(64, 512, (0..43).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }).collect()),
+                (128, 1024, (0..61).map(|i| if i < 2 { 0 } else if i % 2 == 0 { 4 } else { 128 }).collect::<Vec<_>>())] {
+                let cfg = cfg(heads, topk, ratios);
+                let c4 = cfg.compress_ratios.iter().filter(|&&r| r == 4).count();
+                let context = V4Context { selector_tile: None, topk_scratch: 9_178_112, partial_scratch: 4_000_000 };
+                let list = context_workspace(&cfg, 1 << 20, 2752, decode_rows as u64, 3, context);
+                let charged: u64 = list.iter().map(|&(_, b)| b.max(256)).sum();
+                let allocated: u64 = list.iter().filter(|(n, _)| !n.starts_with("C4 scratch")).map(|&(_, b)| b.max(256)).sum();
+                let in_pools = (c4 * metadata::c4_scratch_units(decode_rows) * (metadata::compressed_page_bytes(4) + INDEX_PAGE_BYTES)) as u64;
+                assert_eq!(allocated + in_pools, charged, "{heads} heads m{decode_rows}");
+                assert_eq!(context_buffers(&cfg, 1 << 20, 2752, decode_rows as u64, 3, context).workspace_bytes, charged);
+                // Shared buffers precede ordinary wave and private packed-member commit lists.
+                let names: Vec<_> = list.iter().map(|(n, _)| *n).filter(|n| !n.starts_with("C4 scratch")).collect();
+                let mut expected = vec!["candidates", "own-head partial", "peer-head partial", "scored top-k scratch",
+                    "partial scratch", "gather tables", "local selected lengths", "empty window lengths"];
+                expected.extend(std::iter::repeat("commit blocks").take(3 + cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS));
+                assert_eq!(names, expected);
+            }
+            assert!(metadata::c4_scratch_units(decode_rows) as u64
+                >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(decode_rows as u64));
         }
-        // One scratch page covers every decode row (a step's discarded groups write distinct rows).
-        assert!(metadata::C4_SCRATCH_UNITS as u64
-            >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(64));
     }
 
     /// V4's reduction plan is chosen once from dSpark's verify width (block 5 + 1 = 6 rows) and

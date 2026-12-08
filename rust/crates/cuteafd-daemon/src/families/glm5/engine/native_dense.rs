@@ -113,31 +113,42 @@ impl<'a> GlmEngine<'a> {
         let programs = self.native_programs(rank)?;
         let stream = self.stream_of(rank);
         let (_, _, cos_sin) = self.rank_caches(rank, 0);
-        let x = head(w.x.buffer, rows * self.cfg.hidden * 2)?;
-        for (projection, pack) in [("q_a", "exlr8_dense_f32_narrow_pack_n2048_p2624"), ("kv_a", "exlr8_dense_f32_narrow_pack_n576_p2624")] {
-            self.native_linear(rank, w, layer, projection, x, rows, s.q.buffer)?;
-            let c0 = if projection == "q_a" { 0 } else { self.cfg.q_lora_rank as u32 };
-            // SAFETY: acc holds the projection's F32 rows; qkv holds rows x 2624 BF16.
-            self.on(rank, || unsafe { programs.companion(pack)?.launch(&[s.linear.view().acc.ptr, s.qkv.buffer.ptr],
-                rows as u32, c0, stream).map_err(anyhow::Error::from) })?;
-        }
-        let prefix = if layer.attention_split { "glm2" } else { "glm" };
-        self.run_on(rank, &format!("{prefix}_stage_rank_pack_{cap}"), &[("qkv", s.qkv.buffer.ptr),
-            ("q_norm", layer.ptr("q_a_norm")?), ("kv_norm", layer.ptr("kv_a_norm")?),
-            ("positions", w.positions.buffer.ptr), ("slots", w.slots.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr),
-            ("q_resid", w.q_resid.buffer.ptr), ("cache", kv.ptr)], &[Scalar::I32(rows as i32)])?;
-        let q_resid = head(w.q_resid.buffer, rows * self.cfg.q_lora_rank * 2)?;
         let heads = self.cfg.heads / if layer.attention_split { 2 } else { 1 };
-        let q_bytes = rows * heads * 256 * 2;
-        match self.native_linear(rank, w, layer, "q_b", q_resid, rows, s.q.buffer)? {
-            NativeOut::F32 { n } => self.native_narrow(rank, w, rows, n, head(s.q.buffer, q_bytes)?)?,
-            NativeOut::Bf16 { .. } => {}
-        }
+        let prefix = if layer.attention_split { "glm2" } else { "glm" };
         let suffix = if context { "_context" } else { "" };
-        self.run_on(rank, &format!("{prefix}_stage_absorb{suffix}_{cap}"), &[("a", s.q.buffer.ptr),
-            ("w", layer.ptr("w_uk_fp8")?), ("scale", layer.ptr("w_uk_scale")?), ("out", query)], &[Scalar::I32(rows as i32)])?;
-        self.run_on(rank, &format!("{prefix}_stage_query_rope{suffix}_{cap}"), &[("q", s.q.buffer.ptr),
-            ("positions", w.positions.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr), ("query", query)], &[Scalar::I32(rows as i32)])
+        let chunk_max = if is_decode_cap(cap) { NATIVE_DECODE_ROWS } else { rows.max(1) };
+        let stage_cap = if is_decode_cap(cap) && rows > NATIVE_DECODE_ROWS { "m64" } else { cap };
+        let query_row_bytes = (if context { self.cfg.heads } else { heads }) * 576 * 2;
+        for first in (0..rows).step_by(chunk_max) {
+            let count = (rows - first).min(chunk_max);
+            let x = crate::shared::prefix::view(w.x.buffer, first * self.cfg.hidden * 2, count * self.cfg.hidden * 2)?;
+            for (projection, pack) in [("q_a", "exlr8_dense_f32_narrow_pack_n2048_p2624"), ("kv_a", "exlr8_dense_f32_narrow_pack_n576_p2624")] {
+                self.native_linear(rank, w, layer, projection, x, count, s.q.buffer)?;
+                let c0 = if projection == "q_a" { 0 } else { self.cfg.q_lora_rank as u32 };
+                // SAFETY: acc holds the projection's F32 rows; qkv holds count x 2624 BF16.
+                self.on(rank, || unsafe { programs.companion(pack)?.launch(&[s.linear.view().acc.ptr, s.qkv.buffer.ptr],
+                    count as u32, c0, stream).map_err(anyhow::Error::from) })?;
+            }
+            let positions = crate::shared::prefix::view(w.positions.buffer, first * 8, count * 8)?;
+            let slots = crate::shared::prefix::view(w.slots.buffer, first * 8, count * 8)?;
+            let q_resid = crate::shared::prefix::view(w.q_resid.buffer, first * self.cfg.q_lora_rank * 2, count * self.cfg.q_lora_rank * 2)?;
+            // SAFETY: caller owns `rows` rows of `query` at `query_row_bytes` pitch.
+            let query_chunk = unsafe { query.cast::<u8>().add(first * query_row_bytes).cast::<c_void>() };
+            self.run_on(rank, &format!("{prefix}_stage_rank_pack_{stage_cap}"), &[("qkv", s.qkv.buffer.ptr),
+                ("q_norm", layer.ptr("q_a_norm")?), ("kv_norm", layer.ptr("kv_a_norm")?),
+                ("positions", positions.ptr), ("slots", slots.ptr), ("cos_sin", cos_sin.buffer.ptr),
+                ("q_resid", q_resid.ptr), ("cache", kv.ptr)], &[Scalar::I32(count as i32)])?;
+            let q_bytes = count * heads * 256 * 2;
+            match self.native_linear(rank, w, layer, "q_b", q_resid, count, s.q.buffer)? {
+                NativeOut::F32 { n } => self.native_narrow(rank, w, count, n, head(s.q.buffer, q_bytes)?)?,
+                NativeOut::Bf16 { .. } => {}
+            }
+            self.run_on(rank, &format!("{prefix}_stage_absorb{suffix}_{stage_cap}"), &[("a", s.q.buffer.ptr),
+                ("w", layer.ptr("w_uk_fp8")?), ("scale", layer.ptr("w_uk_scale")?), ("out", query_chunk)], &[Scalar::I32(count as i32)])?;
+            self.run_on(rank, &format!("{prefix}_stage_query_rope{suffix}_{stage_cap}"), &[("q", s.q.buffer.ptr),
+                ("positions", positions.ptr), ("cos_sin", cos_sin.buffer.ptr), ("query", query_chunk)], &[Scalar::I32(count as i32)])?;
+        }
+        Ok(())
     }
 
     /// Native DSA index producer: index_q over q_resid, index_k | weights over x,
@@ -149,25 +160,34 @@ impl<'a> GlmEngine<'a> {
         let stream = self.stream_of(rank);
         let (_, _, cos_sin) = self.rank_caches(rank, 0);
         let ih = self.cfg.index_heads;
-        let q_resid = head(w.q_resid.buffer, rows * self.cfg.q_lora_rank * 2)?;
-        let n = match self.native_linear(rank, w, layer, "index_q", q_resid, rows, s.iq.buffer)? {
-            NativeOut::F32 { n } => n, NativeOut::Bf16 { .. } => anyhow::bail!("index_q is MXFP8") };
-        self.native_narrow(rank, w, rows, n, s.iq.buffer)?;
-        let x = head(w.x.buffer, rows * self.cfg.hidden * 2)?;
-        self.native_linear(rank, w, layer, "index_k", x, rows, s.q.buffer)?;
-        // SAFETY (both): acc holds the F32 rows; kw holds rows x (128 + I) BF16; weights_proj is resident.
-        self.on(rank, || unsafe { programs.companion("exlr8_dense_f32_narrow_pack_n128_p160")?
-            .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], rows as u32, 0, stream).map_err(anyhow::Error::from) })?;
-        self.on(rank, || unsafe { programs.companion("exlr8_dense_bf16_index_weights")?
-            .launch(&[x.ptr, layer.native(&cuteafd_loader::plan::exlr8::dense::requests::key("index_w", "bf16"))?.ptr, s.linear.view().acc.ptr],
-                rows as u32, 0, stream)?;
-            programs.companion("exlr8_dense_f32_narrow_pack_n32_p160")?
-                .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], rows as u32, 128, stream).map_err(anyhow::Error::from) })?;
-        self.run_on(rank, &format!("glm_stage_index_post_{cap}"), &[("iq", s.iq.buffer.ptr), ("kw", s.kw.buffer.ptr),
-            ("positions", w.positions.buffer.ptr), ("slots", w.slots.buffer.ptr), ("cos_sin", cos_sin.buffer.ptr),
-            ("k_weight", layer.ptr("k_norm_w")?), ("k_bias", layer.ptr("k_norm_b")?), ("q_fp8", w.q_fp8.buffer.ptr),
-            ("head_weights", w.head_weights.buffer.ptr), ("cache", index_cache.ptr)], &[Scalar::I32(rows as i32)])?;
-        let _ = ih;
+        let chunk_max = if is_decode_cap(cap) { NATIVE_DECODE_ROWS } else { rows.max(1) };
+        let stage_cap = if is_decode_cap(cap) && rows > NATIVE_DECODE_ROWS { "m64" } else { cap };
+        let q_fp8_row = ih * self.cfg.index_head_dim;
+        for first in (0..rows).step_by(chunk_max) {
+            let count = (rows - first).min(chunk_max);
+            let q_resid = crate::shared::prefix::view(w.q_resid.buffer, first * self.cfg.q_lora_rank * 2, count * self.cfg.q_lora_rank * 2)?;
+            let n = match self.native_linear(rank, w, layer, "index_q", q_resid, count, s.iq.buffer)? {
+                NativeOut::F32 { n } => n, NativeOut::Bf16 { .. } => anyhow::bail!("index_q is MXFP8") };
+            self.native_narrow(rank, w, count, n, s.iq.buffer)?;
+            let x = crate::shared::prefix::view(w.x.buffer, first * self.cfg.hidden * 2, count * self.cfg.hidden * 2)?;
+            self.native_linear(rank, w, layer, "index_k", x, count, s.q.buffer)?;
+            // SAFETY (both): acc holds the F32 rows; kw holds count x (128 + I) BF16; weights_proj is resident.
+            self.on(rank, || unsafe { programs.companion("exlr8_dense_f32_narrow_pack_n128_p160")?
+                .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], count as u32, 0, stream).map_err(anyhow::Error::from) })?;
+            self.on(rank, || unsafe { programs.companion("exlr8_dense_bf16_index_weights")?
+                .launch(&[x.ptr, layer.native(&cuteafd_loader::plan::exlr8::dense::requests::key("index_w", "bf16"))?.ptr, s.linear.view().acc.ptr],
+                    count as u32, 0, stream)?;
+                programs.companion("exlr8_dense_f32_narrow_pack_n32_p160")?
+                    .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], count as u32, 128, stream).map_err(anyhow::Error::from) })?;
+            let positions = crate::shared::prefix::view(w.positions.buffer, first * 8, count * 8)?;
+            let slots = crate::shared::prefix::view(w.slots.buffer, first * 8, count * 8)?;
+            let q_fp8 = crate::shared::prefix::view(w.q_fp8.buffer, first * q_fp8_row, count * q_fp8_row)?;
+            let head_weights = crate::shared::prefix::view(w.head_weights.buffer, first * ih * 4, count * ih * 4)?;
+            self.run_on(rank, &format!("glm_stage_index_post_{stage_cap}"), &[("iq", s.iq.buffer.ptr), ("kw", s.kw.buffer.ptr),
+                ("positions", positions.ptr), ("slots", slots.ptr), ("cos_sin", cos_sin.buffer.ptr),
+                ("k_weight", layer.ptr("k_norm_w")?), ("k_bias", layer.ptr("k_norm_b")?), ("q_fp8", q_fp8.ptr),
+                ("head_weights", head_weights.ptr), ("cache", index_cache.ptr)], &[Scalar::I32(count as i32)])?;
+        }
         Ok(())
     }
 
@@ -177,38 +197,52 @@ impl<'a> GlmEngine<'a> {
         -> Result<()> {
         let s = self.native_scratch(rank, w)?;
         let prefix = if layer.attention_split { "glm2" } else { "glm" };
-        self.run_on(rank, &format!("{prefix}_stage_values_{cap}"), &[("a", w.attn.buffer.ptr),
-            ("w", layer.ptr("w_uv_fp8")?), ("scale", layer.ptr("w_uv_scale")?), ("out", s.values.buffer.ptr)],
-            &[Scalar::I32(rows as i32)])?;
         let heads = self.cfg.heads / if layer.attention_split { 2 } else { 1 };
-        let values = head(s.values.buffer, rows * heads * self.cfg.v_head_dim * 2)?;
-        match self.native_linear(rank, w, layer, "o", values, rows, w.delta.buffer)? {
-            NativeOut::F32 { n } => self.native_narrow(rank, w, rows, n, w.delta.buffer),
-            NativeOut::Bf16 { .. } => Ok(()),
+        let chunk_max = if is_decode_cap(cap) { NATIVE_DECODE_ROWS } else { rows.max(1) };
+        let stage_cap = if is_decode_cap(cap) && rows > NATIVE_DECODE_ROWS { "m64" } else { cap };
+        for first in (0..rows).step_by(chunk_max) {
+            let count = (rows - first).min(chunk_max);
+            let attn = crate::shared::prefix::view(w.attn.buffer, first * heads * 512 * 2, count * heads * 512 * 2)?;
+            let delta = crate::shared::prefix::view(w.delta.buffer, first * self.cfg.hidden * 2, count * self.cfg.hidden * 2)?;
+            self.run_on(rank, &format!("{prefix}_stage_values_{stage_cap}"), &[("a", attn.ptr),
+                ("w", layer.ptr("w_uv_fp8")?), ("scale", layer.ptr("w_uv_scale")?), ("out", s.values.buffer.ptr)],
+                &[Scalar::I32(count as i32)])?;
+            let values = head(s.values.buffer, count * heads * self.cfg.v_head_dim * 2)?;
+            match self.native_linear(rank, w, layer, "o", values, count, delta)? {
+                NativeOut::F32 { n } => self.native_narrow(rank, w, count, n, delta)?,
+                NativeOut::Bf16 { .. } => {}
+            }
         }
+        Ok(())
     }
 
     /// Native dense SwiGLU MLP (layers before the first MoE layer) into `out`.
-    pub(super) fn native_ffn(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, rows: usize, out: Buffer)
+    pub(super) fn native_ffn(&self, rank: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>, rows: usize, decode: bool, out: Buffer)
         -> Result<()> {
         let s = self.native_scratch(rank, w)?;
         let programs = self.native_programs(rank)?;
-        let x = head(w.x.buffer, rows * self.cfg.hidden * 2)?;
         let inter = self.cfg.dense_intermediate / if layer.split { 2 } else { 1 };
-        for (projection, dst) in [("gate", s.gate.buffer), ("up", s.up.buffer)] {
-            match self.native_linear(rank, w, layer, projection, x, rows, dst)? {
+        let chunk_max = if decode { NATIVE_DECODE_ROWS } else { rows.max(1) };
+        for first in (0..rows).step_by(chunk_max) {
+            let count = (rows - first).min(chunk_max);
+            let x = crate::shared::prefix::view(w.x.buffer, first * self.cfg.hidden * 2, count * self.cfg.hidden * 2)?;
+            let out_chunk = crate::shared::prefix::view(out, first * self.cfg.hidden * 2, count * self.cfg.hidden * 2)?;
+            for (projection, dst) in [("gate", s.gate.buffer), ("up", s.up.buffer)] {
+                match self.native_linear(rank, w, layer, projection, x, count, dst)? {
+                    NativeOut::Bf16 { .. } => {}
+                    NativeOut::F32 { .. } => anyhow::bail!("dense {projection} is trellis"),
+                }
+            }
+            // SAFETY: gate/up/hidden hold count x inter BF16 on this rank's stream.
+            self.on(rank, || unsafe { programs.companion(&format!("exlr8_dense_swiglu_split_i{inter}"))?
+                .launch(&[s.gate.buffer.ptr, s.up.buffer.ptr, s.hidden.buffer.ptr], count as u32, 0, self.stream_of(rank))
+                .map_err(anyhow::Error::from) })?;
+            match self.native_linear(rank, w, layer, "down", head(s.hidden.buffer, count * inter * 2)?, count, out_chunk)? {
                 NativeOut::Bf16 { .. } => {}
-                NativeOut::F32 { .. } => anyhow::bail!("dense {projection} is trellis"),
+                NativeOut::F32 { .. } => anyhow::bail!("dense down is trellis"),
             }
         }
-        // SAFETY: gate/up/hidden hold rows x inter BF16 on this rank's stream.
-        self.on(rank, || unsafe { programs.companion(&format!("exlr8_dense_swiglu_split_i{inter}"))?
-            .launch(&[s.gate.buffer.ptr, s.up.buffer.ptr, s.hidden.buffer.ptr], rows as u32, 0, self.stream_of(rank))
-            .map_err(anyhow::Error::from) })?;
-        match self.native_linear(rank, w, layer, "down", head(s.hidden.buffer, rows * inter * 2)?, rows, out)? {
-            NativeOut::Bf16 { .. } => Ok(()),
-            NativeOut::F32 { .. } => anyhow::bail!("dense down is trellis"),
-        }
+        Ok(())
     }
 }
 
@@ -245,7 +279,7 @@ impl<'a> GlmEngine<'a> {
     /// the following routed/BF16 publication must not overwrite a live core.
     fn core_received(&self, rank: usize, slot: usize, rows: usize, element_bytes: usize) -> Result<Buffer> {
         let exchange = self.exchange()?;
-        let offset = self.prefill_rows.max(DECODE_ROWS) * self.cfg.hidden * self.tp2_exchange.element_bytes();
+        let offset = self.prefill_rows.max(self.decode_rows) * self.cfg.hidden * self.tp2_exchange.element_bytes();
         let bytes = rows * self.cfg.hidden * element_bytes;
         ensure!(offset + bytes <= exchange.slot_bytes(), "GLM K6 peer core exceeds admitted receive slot");
         let base = Buffer { ptr: exchange.recv(rank, slot)?, bytes: exchange.slot_bytes(),

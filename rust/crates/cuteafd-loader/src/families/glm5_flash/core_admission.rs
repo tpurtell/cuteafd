@@ -85,7 +85,7 @@ impl CoreCharges {
         draft_rows: Option<usize>, output_shard: bool, manifest: &serde_json::Value) -> Result<Self> {
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
-            && (1..=128).contains(&decode_rows) && (ranks == 1 || decode_rows <= 64)
+            && (1..=128).contains(&decode_rows)
             && owners.is_none_or(|o| ranks == 2 && o.len() == layers), "Flash K6 admission geometry");
         let owned = owned_mla(cfg, layers, ranks, owners.is_some());
         let mut bodies = vec![Vec::new(); ranks];

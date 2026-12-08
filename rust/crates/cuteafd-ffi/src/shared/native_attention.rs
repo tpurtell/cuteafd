@@ -55,14 +55,21 @@ fn capacity(rows: usize) -> Result<usize> {
 }
 
 fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
-    let g = &spec.geometry;
     let capacity = capacity(spec.capacity_rows as usize)?;
+    validate_at_capacity(spec, k, n, capacity, output, schedule)
+}
+
+fn validate_at_capacity(spec: &ProgramSpec, k: usize, n: usize, capacity: usize,
+    output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
+    let g = &spec.geometry;
     let static_route = schedule == ProjectionSchedule::Static;
     let route = if static_route {
         g["reduction"] == "canonical_fp8_static_w8a16"
         && g["exact_row_cap"].as_u64().is_some_and(|cap| cap >= capacity as u64)
         && g["decode_route_thresholds"].as_array().is_some_and(|edges| edges.is_empty())
         && spec.scratch.get("scratch") == Some(&256)
+    } else if capacity == 128 {
+        g["reduction"] == "canonical_fp8_gemv128_w8a16" && g["decode_rows"] == 128
     } else {
         g["reduction"] == "canonical_fp8_gemv64_w8a16" && g["decode_rows"] == 64
     };
@@ -79,6 +86,20 @@ fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, sc
         && g["storage"] == "row_major_e4m3",
         format!("{}: expected native block-128 FP8 ABI with {schedule:?} W8A16 route", spec.name))?;
     Ok(())
+}
+
+/// Row-capacity stage for wide decode callers opting into canonical 128-row GEMV (`m64` or `m128`).
+pub fn decode_capacity(rows: usize) -> Result<usize> {
+    require((1..=128).contains(&rows), "native FP8 decode projection capacity must be 1..128")?;
+    Ok(if rows <= 64 { 64 } else { 128 })
+}
+
+/// Validate a decode native FP8 projection using the canonical GEMV stage (`m64` for <= 64,
+/// `m128` for 65..=128) so decode/verify never crosses the row-65 GEMV->TMA boundary.
+pub fn validate_decode_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<()> {
+    let stage = decode_capacity(rows)?;
+    validate_at_capacity(spec, k, n, stage, output, ProjectionSchedule::RowTiled)
 }
 
 /// Validate the cached typed entry using the same capacity selection as runtime loading.
@@ -107,6 +128,25 @@ impl<'a> Fp8Projections<'a> {
     pub fn load_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput) -> Result<Self> {
         Self::load_scheduled_base_only(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
+    }
+
+    /// Resolve base decode programs using the canonical GEMV stage (`m64` for <= 64 rows,
+    /// `m128` for 65..=128 rows) without probing optional `*_live` twins.
+    pub fn load_decode_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput) -> Result<Self> {
+        let stage = decode_capacity(max_rows)?;
+        let schedule = ProjectionSchedule::RowTiled;
+        for &(k, n) in shapes {
+            validate_decode_spec(programs.spec(&name_scheduled(k, n, stage, output, schedule))?, k, n, max_rows, output)?;
+        }
+        let mut loaded = BTreeMap::new();
+        for &(k, n) in shapes {
+            if loaded.contains_key(&(k, n)) { continue; }
+            let name = name_scheduled(k, n, stage, output, schedule);
+            let program = programs.program(&name, &POINTERS)?;
+            loaded.insert((k, n), program);
+        }
+        Ok(Self { programs: loaded, live: BTreeMap::new(), output, schedule })
     }
 
     pub fn load_scheduled_base_only(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,

@@ -37,9 +37,23 @@ pub fn admitted_prefill_waves(_mode: AttentionPlacement, requested: u64) -> Resu
 /// The `context` programs (beside the split partials), for the fail-closed
 /// reason when a build's manifest lacks them (issue #202).
 pub fn context_program_list() -> String {
+    context_program_list_rows(cache::GLMF_DECODE_ROWS)
+}
+
+/// [`context_program_list`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn context_program_list_rows(decode_rows: u64) -> String {
     let mut names: Vec<String> = CONTEXT_PROGRAMS.iter().map(|n| (*n).to_string()).collect();
     names.extend(["glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096",
         "glmf_sparse_mla_partial_h0_s*_m64", "glmf_sparse_mla_partial_h32_s*_m64"].map(str::to_string));
+    if decode_rows > cache::GLMF_DECODE_ROWS {
+        names.extend([
+            "glmf_scored_index_topk_decode_m128",
+            "glmf2_kda_commit_c_m128",
+            "glmf_index_producer_c_m128",
+            "glmf_sparse_mla_partial_h0_s*_m128",
+            "glmf_sparse_mla_partial_h32_s*_m128",
+        ].map(str::to_string));
+    }
     names.join(", ")
 }
 
@@ -48,23 +62,48 @@ pub fn context_program_list() -> String {
 /// Needs the head split's compact commit too.
 pub fn context_programs<'n>(names: impl IntoIterator<Item = &'n str> + Clone,
     lookup: impl Fn(&str) -> Option<u64>) -> Option<GlmfAttention> {
-    let partial = |begin: usize| names.clone().into_iter()
-        .filter(|n| cuteafd_core::coordinator_programs::is_attention_partial(n, "glmf", "sparse_mla", "", begin, 64))
+    context_programs_rows(names, lookup, cache::GLMF_DECODE_ROWS)
+}
+
+/// [`context_programs`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn context_programs_rows<'n>(names: impl IntoIterator<Item = &'n str> + Clone,
+    lookup: impl Fn(&str) -> Option<u64>, decode_rows: u64) -> Option<GlmfAttention> {
+    let partial = |begin: usize, rows: usize| names.clone().into_iter()
+        .filter(|n| cuteafd_core::coordinator_programs::is_attention_partial(n, "glmf", "sparse_mla", "", begin, rows))
         .filter_map(&lookup).max();
     CONTEXT_PROGRAMS.iter().chain(&["glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096"])
         .all(|n| lookup(n).is_some()).then_some(())?;
-    Some(GlmfAttention { selector_tile: None, mode: AttentionPlacement::Context, first_owner: 0, topk_scratch: lookup(CONTEXT_PROGRAMS[0])?,
-        partial_scratch: partial(0)?.max(partial(32)?) })
+    let mut topk_scratch = lookup(CONTEXT_PROGRAMS[0])?;
+    let mut partial_scratch = partial(0, 64)?.max(partial(32, 64)?);
+    if decode_rows > cache::GLMF_DECODE_ROWS {
+        for required in ["glmf_scored_index_topk_decode_m128", "glmf2_kda_commit_c_m128", "glmf_index_producer_c_m128"] {
+            lookup(required)?;
+        }
+        topk_scratch = topk_scratch.max(lookup("glmf_scored_index_topk_decode_m128")?);
+        partial_scratch = partial_scratch.max(partial(0, 128)?).max(partial(32, 128)?);
+    }
+    Some(GlmfAttention { selector_tile: None, mode: AttentionPlacement::Context, first_owner: 0,
+        topk_scratch, partial_scratch })
 }
 
 /// The `context` programs a manifest carries (PROGRAMS.json), as [`context_programs`].
 pub fn manifest_context(manifest: &serde_json::Value) -> Option<GlmfAttention> {
+    manifest_context_rows(manifest, cache::GLMF_DECODE_ROWS)
+}
+
+/// [`manifest_context`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn manifest_context_rows(manifest: &serde_json::Value, decode_rows: u64) -> Option<GlmfAttention> {
     let programs = manifest["programs"].as_array()?;
     let names = programs.iter().filter_map(|p| p["name"].as_str());
-    let mut context = context_programs(names, |name| programs.iter().find(|p| p["name"].as_str() == Some(name))
-        .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0)))?;
+    let mut context = context_programs_rows(names, |name| programs.iter().find(|p| p["name"].as_str() == Some(name))
+        .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0)), decode_rows)?;
+    let topk_name = if decode_rows > cache::GLMF_DECODE_ROWS {
+        "glmf_scored_index_topk_decode_m128"
+    } else {
+        CONTEXT_PROGRAMS[0]
+    };
     context.selector_tile = cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
-        &programs.iter().find(|p| p["name"] == CONTEXT_PROGRAMS[0])?["geometry"]).ok()?;
+        &programs.iter().find(|p| p["name"] == topk_name)?["geometry"]).ok()?;
     Some(context)
 }
 
@@ -75,21 +114,30 @@ pub(crate) fn recipe_program(name: &str, wide: bool, split: bool) -> bool {
     let base = name.strip_suffix("_live").unwrap_or(name);
     let stem = base.strip_suffix("_bf16").unwrap_or(base);
     cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8
-        && ((stem.starts_with("glmf_") && (wide || !stem.ends_with("_m128")))
-            || (split && stem.starts_with("glmf2_")))
+        && (wide || !stem.ends_with("_m128"))
+        && (stem.starts_with("glmf_") || (split && stem.starts_with("glmf2_")))
 }
 
 /// Context admission selects the same partial program as runtime, not the largest exported variant.
 pub fn manifest_context_for_plan(manifest: &serde_json::Value, heads: usize, sms: usize,
     plan: &cuteafd_core::coordinator_programs::AttentionReductionPlan) -> anyhow::Result<Option<GlmfAttention>> {
-    let Some(mut context) = manifest_context(manifest) else { return Ok(None) };
+    manifest_context_for_plan_rows(manifest, heads, sms, plan, cache::GLMF_DECODE_ROWS)
+}
+
+/// [`manifest_context_for_plan`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn manifest_context_for_plan_rows(manifest: &serde_json::Value, heads: usize, sms: usize,
+    plan: &cuteafd_core::coordinator_programs::AttentionReductionPlan, decode_rows: u64) -> anyhow::Result<Option<GlmfAttention>> {
+    let Some(mut context) = manifest_context_rows(manifest, decode_rows) else { return Ok(None) };
     let mut scratch = 0;
-    for begin in [0, heads / 2] {
-        let Ok(name) = cuteafd_core::coordinator_programs::attention_partial_program(
-            manifest, "glmf", "", begin, 64, sms, plan) else { return Ok(None) };
-        let bytes = crate::serving_capacity::glmf_manifest_scratch(manifest)(&name)
-            .ok_or_else(|| anyhow::anyhow!("selected Flash context partial missing: {name}"))?;
-        scratch = scratch.max(bytes);
+    let caps: &[usize] = if decode_rows > cache::GLMF_DECODE_ROWS { &[64, 128] } else { &[64] };
+    for &cap in caps {
+        for begin in [0, heads / 2] {
+            let Ok(name) = cuteafd_core::coordinator_programs::attention_partial_program(
+                manifest, "glmf", "", begin, cap, sms, plan) else { return Ok(None) };
+            let bytes = crate::serving_capacity::glmf_manifest_scratch(manifest)(&name)
+                .ok_or_else(|| anyhow::anyhow!("selected Flash context partial missing: {name}"))?;
+            scratch = scratch.max(bytes);
+        }
     }
     context.partial_scratch = scratch;
     Ok(Some(context))
@@ -98,13 +146,20 @@ pub fn manifest_context_for_plan(manifest: &serde_json::Value, heads: usize, sms
 /// Resolve the same per-card numerical recipes for serving and plan admission.
 pub fn manifest_context_for_cards(manifest: &serde_json::Value, heads: usize, sms: &[usize],
     plan: cuteafd_core::coordinator_programs::AttentionReductionPlan) -> anyhow::Result<Option<GlmfAttention>> {
+    manifest_context_for_cards_rows(manifest, heads, sms, plan, cache::GLMF_DECODE_ROWS)
+}
+
+/// [`manifest_context_for_cards`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn manifest_context_for_cards_rows(manifest: &serde_json::Value, heads: usize, sms: &[usize],
+    plan: cuteafd_core::coordinator_programs::AttentionReductionPlan, decode_rows: u64) -> anyhow::Result<Option<GlmfAttention>> {
     let mut context: Option<GlmfAttention> = None;
+    let wide = decode_rows > cache::GLMF_DECODE_ROWS;
     for &sm_count in sms {
         let mut selected = manifest.clone();
         cuteafd_core::coordinator_programs::select_card_plans(&mut selected, sm_count.try_into()?)?;
         cuteafd_core::coordinator_programs::select_core_view_plans(&mut selected, plan,
-            |name| recipe_program(name, false, true))?;
-        let Some(card) = manifest_context_for_plan(&selected, heads, sm_count, &plan)? else { return Ok(None) };
+            |name| recipe_program(name, wide, true))?;
+        let Some(card) = manifest_context_for_plan_rows(&selected, heads, sm_count, &plan, decode_rows)? else { return Ok(None) };
         context = Some(match context {
             Some(previous) => GlmfAttention { topk_scratch: previous.topk_scratch.max(card.topk_scratch),
                 partial_scratch: previous.partial_scratch.max(card.partial_scratch), ..card },
@@ -152,7 +207,13 @@ pub fn context_commit_units(rows: u64) -> u64 {
 /// shard's pools; `local` holds the candidate merge's local pool slots and counts.
 pub fn context_workspace(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64,
     context: GlmfAttention) -> Vec<(&'static str, u64)> {
-    let decode = cache::GLMF_DECODE_ROWS;
+    context_workspace_rows(cfg, extent, rows, cache::GLMF_DECODE_ROWS, lanes, context)
+}
+
+/// [`context_workspace`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn context_workspace_rows(cfg: &GlmNextConfig, extent: u64, rows: u64, decode_rows: u64, lanes: u64,
+    context: GlmfAttention) -> Vec<(&'static str, u64)> {
+    let decode = decode_rows;
     let k = (cfg.index_topk / cfg.index_kpool) as u64;
     let partial = decode * cfg.heads as u64 / 2 * (512 * 2 + 4);
     let units = extent.div_ceil(256);
@@ -172,12 +233,18 @@ pub fn context_workspace(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64
 
 pub fn context_buffers(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64,
     context: GlmfAttention) -> ContextBuffers {
+    context_buffers_rows(cfg, extent, rows, cache::GLMF_DECODE_ROWS, lanes, context)
+}
+
+/// [`context_buffers`] at explicit decode capacity `decode_rows` (64 or 128).
+pub fn context_buffers_rows(cfg: &GlmNextConfig, extent: u64, rows: u64, decode_rows: u64, lanes: u64,
+    context: GlmfAttention) -> ContextBuffers {
     ContextBuffers { staging_unit_bytes: 256 * cfg.record_bytes() as u64 + 64 * 132, staging_unit_rows: 256,
         query_row_bytes: cfg.heads as u64 / 2 * 512 * 2,
         partial_row_bytes: cfg.heads as u64 / 2 * (512 * 2 + 4),
         candidate_row_bytes: (cfg.index_topk / cfg.index_kpool) as u64 * 8,
-        compiled_extent: extent, decode_rows: cache::GLMF_DECODE_ROWS, lanes: 1,
-        workspace_bytes: context_workspace(cfg, extent, rows, lanes, context).iter()
+        compiled_extent: extent, decode_rows, lanes: 1,
+        workspace_bytes: context_workspace_rows(cfg, extent, rows, decode_rows, lanes, context).iter()
             .map(|&(_, bytes)| bytes.max(256)).sum() }
 }
 
