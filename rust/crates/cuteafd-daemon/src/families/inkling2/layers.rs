@@ -116,6 +116,7 @@ impl<'a> Kernels<'a> {
 
     pub(crate) fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         ensure!(!rank.mini && rank.shape.decode_rows<=64 && rank.shape.prefill_waves==1,"Inkling Small BMS candidate geometry");
+        rank.require_linked_programs(programs)?;
         Self::bind_formats_inner(programs,rank.serving_format()?,rank.swa_format,rank.parts,rank.shape.decode_rows)
     }
 

@@ -107,7 +107,18 @@ impl BmsGeometry {
             channels: layout.channels(kv_heads, 128, 128), kv_heads, heads })
     }
 
-    pub(crate) fn validate(self, layout: GqaBmsKvLayout, geometry: &Value) -> Result<()> {
+    /// Native Inkling BMS readers retain the same split partial and LSE
+    /// extents as their K1 peers. The direct prefill has one 1 KiB dummy
+    /// scratch binding rather than allocating decode partials per prefill row.
+    pub fn attention_scratch(self, route: &str, capacity: usize) -> Result<u64> {
+        match (route, capacity) {
+            ("decode", 64 | 128) => Ok((capacity * 32 * self.heads * (128 * 4 + 4)) as u64),
+            ("prefill", 4096) => Ok(1024),
+            _ => anyhow::bail!("Inkling BMS reader scratch capacity differs"),
+        }
+    }
+
+    pub fn validate(self, layout: GqaBmsKvLayout, geometry: &Value) -> Result<()> {
         ensure!(geometry["kv_format"] == layout.label() && geometry["kv_cache"] == layout.label()
             && geometry["bms_version"] == KV_BMS_PAGE_VERSION
             && geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
@@ -164,6 +175,9 @@ fn validate_bms_entry(name: &str, entry: &Value, core: &str, mini: bool, parts: 
             && geometry["split_chunk"] == if decode { 512 } else { 0 }
             && geometry["rows_per_cta"] == if decode { 1 } else if mini { 21 } else { 10 },
             "{name}: BMS biased-sink reader geometry/capacity differs");
+        let scratch = entry["scratch_bytes_at_capacity"].as_object().context("Inkling BMS reader scratch manifest")?;
+        ensure!(scratch.len() == 1 && scratch.get("scratch").and_then(Value::as_u64) == Some(g.attention_scratch(route, capacity)?),
+            "{name}: BMS reader scratch bytes differ from native split plan");
         pointers = vec![("q","bfloat16",&q,"in"), ("kv_cache","uint8",&cache,"in"), ("positions","int64","[rows]","in"),
             ("page_table","int32","[tables,table_stride]","in"), ("table_indices","int32","[rows]","in"),
             ("seq_first","int32","[rows]","in"), ("tile_rows","int32","[tiles]","in"), ("rel","bfloat16",&rel,"in"),

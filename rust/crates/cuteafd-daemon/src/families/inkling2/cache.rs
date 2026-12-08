@@ -72,10 +72,7 @@ impl<'a> CacheBank<'a> {
         candidate:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         // Verify the exact selected AOT role before even the private
         // candidate's page/mark allocation. Production still refuses.
-        for name in cuteafd_loader::families::inkling2::bms_target_names(candidate.mini,candidate.parts,
-            candidate.shape.decode_rows,candidate.layout)? {
-            programs.spec(&name)?;
-        }
+        candidate.require_linked_programs(programs)?;
         let layout=candidate.small_cache_layout(cfg)?;
         let mut bank=Self::allocate(vec![stream.clone()],layout,candidate.shape.mark_slots)?;
         let prefix=format!("inkling2.cache.{}",candidate.rank);

@@ -168,6 +168,38 @@ impl RankCandidate {
 
     pub fn serving_format(&self)->Result<GqaRowServingLayout> { Ok(format_pair(self.layout)?.1) }
 
+    /// Preflight the *linked* table, not just the names in a JSON receipt.
+    /// `Programs::spec` propagates the selected record ABI check made when
+    /// attaching the manifest. An unattached native table has no geometry
+    /// and must not permit even the private candidate's allocations.
+    pub fn require_linked_programs(&self, programs: &cuteafd_ffi::programs::Programs<'_>) -> Result<()> {
+        self.check_program_specs(|name| programs.spec(name))
+    }
+
+    fn check_program_specs<'a>(&self, mut spec: impl FnMut(&str) -> Result<&'a cuteafd_ffi::programs::ProgramSpec>) -> Result<()> {
+        self.shape.validate()?;
+        let geometry = cuteafd_ffi::inkling2::records::BmsGeometry::new(self.mini, self.parts, self.layout)?;
+        ensure!(geometry == self.bms.geometry, "Inkling candidate rank geometry differs");
+        for name in super::bms_target_names(self.mini, self.parts, self.shape.decode_rows, self.layout)? {
+            let program = spec(&name)?;
+            ensure!(program.name == name, "Inkling candidate native role renamed selected program {name}");
+            geometry.validate(self.layout, &program.geometry)
+                .with_context(||format!("Inkling candidate linked role {name}"))?;
+            if name.contains("_global_attention_") {
+                let route = if name.contains("_decode_") { "decode" } else { "prefill" };
+                let capacity = if route == "decode" { 64 } else { 4096 };
+                ensure!(program.capacity_rows as usize == capacity &&
+                    program.scratch.len() == 1 &&
+                    program.scratch.get("scratch").copied() == Some(geometry.attention_scratch(route, capacity)?),
+                    "Inkling candidate linked reader {name} capacity/scratch differs");
+            } else {
+                ensure!(program.capacity_rows == 4096 && program.scratch.is_empty(),
+                    "Inkling candidate linked writer/sealer {name} capacity/scratch differs");
+            }
+        }
+        Ok(())
+    }
+
     /// Explicit private candidate cache geometry. The ordinary constructors
     /// still reject BMS; callers must use the rank plan and not allocate
     /// either the K1 pool or the base mark arena separately.
@@ -377,6 +409,28 @@ impl CandidateAdmission {
         Self::assemble(vec![candidate],u64::try_from(cache.sequence_bytes)?)
     }
 
+    /// Seal the currently selected family program inventory against the
+    /// actual compiler receipt before a private plan is passed to runtime.
+    /// This is not a public serving admission: separate linked table checks,
+    /// solved owner/driver charges and physical G8–G11 still apply.
+    pub fn validate_manifest(&self, manifest: &serde_json::Value, pinned_revision: &str) -> Result<()> {
+        ensure!(pinned_revision.len() == 40 && pinned_revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && manifest["schema"] == 1 && manifest["sparkinfer_revision"] == pinned_revision
+            && manifest["capability"] == serde_json::json!([12, 0]), "Inkling candidate manifest is not the pinned coordinator role");
+        for rank in &self.ranks {
+            super::validate_bms_target_records(Some(manifest), rank.mini, rank.parts, rank.shape.decode_rows, rank.layout)?;
+            let names = super::bms_target_names(rank.mini, rank.parts, rank.shape.decode_rows, rank.layout)?;
+            for name in names {
+                let entry = manifest["programs"].as_array().unwrap().iter().find(|e| e["name"] == name)
+                    .context("validated candidate entry absent")?;
+                ensure!(entry["object_sha256"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && entry["entry"].as_str().is_some_and(|s| !s.is_empty()),
+                    "Inkling candidate native object receipt absent for {name}");
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile the complete candidate subset at once, including physical
     /// host pinned ranges across both TP2 ranks. A host mirror cannot be
     /// claimed by another rank under a different allocation ID.
@@ -409,6 +463,61 @@ mod tests {
     }
     fn shape()->RequestShape {
         RequestShape {sequences:3,pool_pages:97,mark_slots:5,context:4096,decode_rows:47,prefill_rows:256,prefill_waves:1}
+    }
+
+    #[test]
+    fn inkling_bms_postpin_role_seals_the_private_candidate() -> Result<()> {
+        use cuteafd_ffi::programs::ProgramSpec;
+        use serde_json::Value;
+        let manifest: Value = serde_json::from_str(include_str!("../../../tests/fixtures/inkling2_bms_records.json"))?;
+        // Actual pinned coordinator exporter and native table receipt, job #8148.
+        let revision = "32c99937849040ce89c5b7dacd3b4258fbd44c93";
+        let entries = manifest["programs"].as_array().unwrap();
+        let specs: BTreeMap<String,ProgramSpec> = entries.iter().map(|entry| {
+            let name = entry["name"].as_str().unwrap().to_owned();
+            let spec = ProgramSpec { name: name.clone(),
+                pointers: entry["pointers"].as_array().unwrap().iter().map(|p|p["name"].as_str().unwrap().to_owned()).collect(),
+                scalar_kinds: entry["scalars"].as_array().unwrap().iter().map(|s|match s["type"].as_str().unwrap() {
+                    "int32" => b'i', "int64" => b'l', "float32" => b'f', _ => panic!("native scalar kind")
+                }).collect(),
+                scratch: serde_json::from_value(entry["scratch_bytes_at_capacity"].clone()).unwrap(),
+                capacity_rows: entry["capacity_rows"].as_u64().unwrap() as u32,
+                geometry: entry["geometry"].clone(),
+            };
+            (name,spec)
+        }).collect();
+        assert_eq!(specs.len(),42);
+        for layout in [I4m,I8I4m] {
+            for plan in [CandidateAdmission::small(&small()?,1,layout,L::I8,shape())?,
+                CandidateAdmission::small(&small()?,2,layout,L::I8,shape())?,
+                CandidateAdmission::mini(&mini()?,layout,L::I8,shape())?] {
+                plan.validate_manifest(&manifest,revision)?;
+                assert!(plan.validate_manifest(&manifest,"dd15198a4f5ced3c196f1859f8877efb45e5c1c9").is_err());
+                for rank in &plan.ranks {
+                    let names = super::super::bms_target_names(rank.mini,rank.parts,rank.shape.decode_rows,rank.layout)?;
+                    rank.check_program_specs(|name| specs.get(name).context("not linked"))?;
+                    // A linked role cannot substitute an unattached, incomplete,
+                    // or under-described scratch extent even when the name exists.
+                    let selected = names.iter().find(|n|n.contains("_global_attention_decode_")).unwrap();
+                    let mut bad = specs[selected].clone();
+                    bad.geometry = Value::Null;
+                    assert!(rank.check_program_specs(|name| if name == selected {Ok(&bad)} else {specs.get(name).context("not linked")}).is_err());
+                    bad = specs[selected].clone();
+                    bad.scratch.insert("scratch".into(),0);
+                    assert!(rank.check_program_specs(|name| if name == selected {Ok(&bad)} else {specs.get(name).context("not linked")}).is_err());
+                    let mut raw = manifest.clone();
+                    let entry = raw["programs"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == *selected).unwrap();
+                    entry["scratch_bytes_at_capacity"]["scratch"] = 0.into();
+                    assert!(plan.validate_manifest(&raw,revision).is_err());
+                    // Public admission stays a typed refusal even with all
+                    // actual linked native records available.
+                    assert!(super::super::validate_integer_target_records(Some(&manifest),rank.mini,rank.parts,
+                        rank.shape.decode_rows,rank.serving_format()?,rank.swa_format)
+                        .unwrap_err().downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

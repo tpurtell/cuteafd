@@ -126,6 +126,8 @@ def programs(geometries, decode_rows, prefill_rows):
                         add(family, f"kv_pack_{tag}_{dtype_tag}_v2{suffix}", "kv_pack",
                             compile_inkling2_kv_pack_aot, params)
                         work[-1][3]["input_dtype"] = str(dtype).removeprefix("torch.")
+            from export_b12x_inkling_bms import programs as inkling_bms_programs
+            work.extend(inkling_bms_programs(family, decode_rows, prefill_rows))
         else:
             from b12x.integration.cuteafd import minimax
             from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
