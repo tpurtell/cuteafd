@@ -134,6 +134,15 @@ fn native_mtp_contract_accepts_only_validated_predictor_headers() -> anyhow::Res
 
 #[test]
 fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> anyhow::Result<()> {
+    assert_full_context_mtp_forecast(false)
+}
+
+#[test]
+fn full_context_no_mtp_forecast_matches_public_plan() -> anyhow::Result<()> {
+    assert_full_context_mtp_forecast(true)
+}
+
+fn assert_full_context_mtp_forecast(no_mtp: bool) -> anyhow::Result<()> {
     use crate::placement::{inventory::{self, ArchContext}, *};
     use super::admission::{self, MarkRule, RuntimeInputs};
     let fixture = snapshot("fp8");
@@ -148,10 +157,12 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let programs = ProgramSet::from_manifest(&manifest, &["step5", "step52"]);
     let capacity = inventory::PRO_TOTAL_BYTES;
+    let spark_catalog = input.expert_catalog()?;
     let arch = ArchContext::coordinator(capacity, None);
     for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
-        let inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
+        if no_mtp && kv_format != cuteafd_core::GqaPlaneKvLayout::Bf16 { continue; }
+        let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
             full_format: kv_format.into(), kv_format: kv_format.into(),
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
@@ -164,9 +175,13 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 "step5", "step5:fp8", true, rank, &arch, Some(&programs)).bytes).collect(),
             peer_diagnostics: false, onboard: None,
         };
-        for depth in [0, 1, 3].into_iter().filter(|&depth|
-            (depth != 1) == (kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16)) {
-            let admitted = admission::forecast_mtp(cp, &inputs, depth)?;
+        inputs.spark_owners = admission::spark_owners(spark_catalog, &inputs)?;
+        let depth = if no_mtp { 0 } else if kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16 { 3 } else { 1 };
+        {
+            let admitted = if kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16 && !no_mtp {
+                // Keep one direct public forecast and compare it with the plan.
+                admission::forecast_mtp(cp, &inputs, depth)?
+            } else { admission::admit_mtp_with_contract(cp, &inputs, depth, &contract)? };
             assert_eq!(admitted.cache.context, 1_048_576);
             assert_eq!(admitted.placement.pool_tokens, 1_048_576);
             assert_eq!(admitted.marks, 2);
@@ -269,7 +284,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 "owners": admitted.ownership.execution().modes().iter().map(|mode| format!("{mode:?}")).collect::<Vec<_>>(),
                 "ranks": by_category }));
         }
-        assert!(admission::forecast_mtp(cp, &inputs, 4).is_err());
+        assert!(admission::admit_mtp_with_contract(cp, &inputs, 4, &contract).is_err());
     }
     Ok(())
 }
@@ -807,7 +822,7 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     let manifest = native_manifest(dir.path());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let plan = |gpus, gib, ranks, pool, context| input.plan(&report_options(&manifest, gpus, gib, ranks, pool, context)).unwrap();
-    let r = plan(2, 96, 6, Some(262_144), 262_144);
+    let r = plan(2, 96, 6, Some(262_144), 0);
     assert!(r.wip_launchable(), "{:?}", r.hints);
     assert_eq!((r.prefill_unit_rows, r.prefill_waves, r.prefill_span_rows),
         (Some(2752), Some(3), Some(8256)));
@@ -815,8 +830,6 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     assert!(r.native_serving_admitted);
     assert_eq!(r.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
     assert!(r.memory_layout.as_ref().unwrap().devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
-    let r = plan(2, 96, 6, Some(262_144), 0);
-    assert!(r.wip_launchable(), "{:?}", r.hints);
     assert_eq!(r.phase_ledger.as_ref().unwrap().served_context_tokens, 262_144);
     assert_eq!(r.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
     let pinned = plan(2, 96, 6, Some(262_144), 1_048_576);
@@ -836,6 +849,8 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     assert_eq!(tp4.onboard_layers, Some(19));
     let memory = tp4.memory_layout.as_ref().unwrap();
     assert_eq!(memory.pool_tokens, 369_344);
+    assert!(memory.notes.iter().any(|n| n.contains("decode graphs true")));
+    assert!(memory.notes.iter().any(|n| n.contains("compiled extent 1048576")));
     let sparks = memory.devices.iter().filter(|device|
         device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect::<Vec<_>>();
     assert_eq!(sparks.len(), 4);
@@ -856,12 +871,22 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     let r = plan(2, 96, 6, Some(32_768), 0);
     assert!(!r.wip_launchable());
     assert!(r.hints.iter().any(|h| h.what.contains("at least 256K")));
-    let r = plan(2, 96, 6, None, 0);
+}
+
+#[test]
+fn card_explicit_context_and_unbounded_pool_complement() {
+    let dir = snapshot("fp8");
+    let manifest = native_manifest(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let pinned = input.plan(&report_options(&manifest, 2, 96, 6, Some(262_144), 262_144)).unwrap();
+    assert!(pinned.wip_launchable(), "{:?}", pinned.hints);
+    assert_eq!(pinned.phase_ledger.as_ref().unwrap().served_context_tokens, 262_144);
+    assert_eq!(pinned.memory_layout.as_ref().unwrap().pool_tokens, 262_144);
+    let r = input.plan(&report_options(&manifest, 2, 96, 6, None, 0)).unwrap();
     let memory = r.memory_layout.unwrap();
     assert!(memory.pool_tokens >= 262_144);
     assert!(memory.notes.iter().any(|n| n.contains("decode graphs true")));
     assert!(memory.notes.iter().any(|n| n.contains("compiled extent 1048576")));
-
 }
 
 #[test]
@@ -1283,6 +1308,15 @@ fn native_rope_plan_honors_checkpoint_layer_policy_and_factor_one() -> Result<()
 
 #[test]
 fn spark_admission_is_scoped_to_validated_native_layers() {
+    assert_spark_layer_scope(false)
+}
+
+#[test]
+fn spark_full_layer_scope_integrates_all_routed_formats() {
+    assert_spark_layer_scope(true)
+}
+
+fn assert_spark_layer_scope(full: bool) {
     use crate::plan::experts::{checkpoint_spark_recipe, spark_recipe};
     for kind in ["fp8", "nvfp4", "bf16"] {
         let dir = snapshot(kind);
@@ -1292,7 +1326,8 @@ fn spark_admission_is_scoped_to_validated_native_layers() {
         if kind != "bf16" {
             for world in [4, 6] {
                 assert_eq!(checkpoint_spark_recipe(cp, world, &[3]).unwrap(), spark_recipe(&format!("step5:{kind}"), 1536, world).unwrap());
-                assert!(checkpoint_spark_recipe(cp, world, &(3..88).collect::<Vec<_>>()).is_ok());
+                let layers = if full { (3..88).collect::<Vec<_>>() } else { vec![3, 87] };
+                assert!(checkpoint_spark_recipe(cp, world, &layers).is_ok());
             }
             for world in [1, 2, 3, 7, 8] {
                 assert!(checkpoint_spark_recipe(cp, world, &[3]).is_err(), "TP{world}");
@@ -1313,15 +1348,13 @@ fn spark_admission_is_scoped_to_validated_native_layers() {
                 assert_eq!(checkpoint_spark_recipe(cp, world, &layers).unwrap(),
                     spark_recipe("step5:bf16", 1536, world).unwrap());
             }
-            if kind != "bf16" {
-                assert!(checkpoint_spark_recipe(cp, world, &(3..91).collect::<Vec<_>>()).is_ok());
-            } else {
-                assert!(checkpoint_spark_recipe(cp, world, &(3..91).collect::<Vec<_>>()).is_err());
-            }
+            let layers = if full { (3..91).collect::<Vec<_>>() } else { vec![3, 88] };
+            assert_eq!(checkpoint_spark_recipe(cp, world, &layers).is_ok(), kind != "bf16");
             for layers in [vec![], vec![3, 3], vec![4, 3], vec![0], vec![91], vec![95]] {
                 assert!(checkpoint_spark_recipe(&cp, world, &layers).is_err());
             }
         }
+        if !full && kind != "bf16" { continue; }
         let r = input.plan(&report_options(&manifest, 2, 96, 6, None, 0)).unwrap();
         assert_eq!(r.executable(), r.wip_launchable());
         assert_eq!(r.wip_launchable(), kind != "bf16", "{:?}", r.hints);
@@ -1527,6 +1560,8 @@ fn prefill_selection_preserves_overrides_and_never_retries_on_capacity() {
                 }), ..Default::default()
             }).unwrap();
             assert!(!report.wip_launchable(), "a 33 GiB coordinator cannot hold an explicit 64M-token pool");
+            assert!(!report.hints.iter().any(|hint| hint.what.contains("5090")
+                || hint.what.contains("unqualified") || hint.what.contains("coordinator/Spark count")), "{:?}", report.hints);
             assert_eq!(report.prefill_unit_rows, Some(expected_unit));
             assert_eq!(report.prefill_waves, Some(expected_waves));
             assert_eq!(report.prefill_span_rows, Some(expected_span));
@@ -1614,9 +1649,20 @@ fn exl3_plan_reports_every_component_ready_and_k46_spark_recipe() {
     assert_eq!(routed.formats.keys().cloned().collect::<Vec<_>>(), ["exl3-k4", "exl3-k6"]);
     assert_eq!(routed.tensors, 88 * 352 * 3 * 4);
     let cp = input.checkpoint();
-    // Every shared width-class world; the evenly splitting ones are exact.
+    assert_exl3_width_recipes(cp, &[3, 88]);
+}
+
+#[test]
+fn exl3_full_routed_layer_width_recipes_integrate_complete_inventory() {
+    let fixture = exl3_snapshot();
+    let cp = Checkpoint::open(fixture.path()).unwrap();
+    assert_exl3_width_recipes(&cp, &(3..91).collect::<Vec<_>>());
+}
+
+fn assert_exl3_width_recipes(cp: &Checkpoint, layers: &[usize]) {
+    // Both evenly divided and compact width classes retain the same validated native recipe.
     for world in [4, 5] {
-        let recipe = crate::plan::experts::checkpoint_spark_recipe(cp, world, &(3..91).collect::<Vec<_>>()).unwrap();
+        let recipe = crate::plan::experts::checkpoint_spark_recipe(cp, world, layers).unwrap();
         let compact = if 12 % world == 0 {
             assert_eq!(recipe.widths, vec![1536 / world; world]);
             ""
@@ -1721,6 +1767,21 @@ fn exl3_two_rtx_onboards_tp2_halves_and_sparks_keep_the_rest() {
     assert!(tp2.peak_bytes.iter().all(|&peak| peak > exchange));
     assert_eq!(auto.onboard_layers, Some(onboarded));
     assert!(auto.memory_layout.as_ref().unwrap().notes.iter().any(|n| n.contains("split TP2 over both RTX")));
+    assert!(solved.pool_tokens >= 2 << 20, "pool target first: {}", solved.pool_tokens);
+    eprintln!("Step-5 EXL3 2 RTX + 6 Sparks: onboard {onboarded} layers TP2, pool {}", solved.pool_tokens);
+}
+
+#[test]
+fn exl3_fixed_onboard_counts_match_real_tp2_and_spark_homes() {
+    use crate::placement::{ExpertHome, OnboardSetting};
+    let fixture = exl3_snapshot();
+    let input = testing::BudgetedPlanInput::open(fixture.path()).unwrap();
+    let manifest = native_manifest(fixture.path());
+    let plan_with = |onboard: Option<OnboardSetting>| input.plan(&PlanOptions {
+        placement: ExpertPlacement::from_spark_ranks(6), draft_ownership: Some(spec::DraftOwnership::None),
+        layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
+            workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),
+        ..Default::default() }).unwrap();
     let none = plan_with(Some(OnboardSetting::Layers(0)));
     assert_eq!(none.onboard_layers, Some(0));
     assert!(none.solver_placement.unwrap().layers.iter().all(|l| l.experts == ExpertHome::Spark
@@ -1732,8 +1793,6 @@ fn exl3_two_rtx_onboards_tp2_halves_and_sparks_keep_the_rest() {
     assert_eq!(fixed.layers.iter().filter(|l| l.experts == ExpertHome::RtxTp2).count(), 2);
     assert!(fixed.layers.iter().all(|l| !matches!(l.experts, ExpertHome::RtxWhole { .. })));
     assert_eq!((fixed.tp2.as_ref().unwrap().first, fixed.tp2.as_ref().unwrap().layers), (3, 2));
-    assert!(solved.pool_tokens >= 2 << 20, "pool target first: {}", solved.pool_tokens);
-    eprintln!("Step-5 EXL3 2 RTX + 6 Sparks: onboard {onboarded} layers TP2, pool {}", solved.pool_tokens);
 }
 
 #[test]
@@ -1765,11 +1824,24 @@ fn nvfp4_whole_onboarding_is_refused_with_its_missing_executor() {
             workspace_manifest: Some(manifest.clone()), onboard, ..Default::default() }),
         ..Default::default() }).unwrap();
     let auto = plan_with(None);
+    assert!(auto.native_serving_admitted && auto.wip_launchable(), "{:?}", auto.hints);
     assert_eq!(auto.onboard_layers, Some(0), "{:#?}", auto.hints);
     assert!(auto.memory_layout.as_ref().unwrap().notes.iter()
         .any(|n| n == super::admission::NATIVE_ONBOARDING_TWO_RTX));
     let explicit = plan_with(Some(crate::placement::OnboardSetting::Layers(2)));
     assert!(explicit.hints.iter().any(|h| h.what.contains(super::admission::NATIVE_ONBOARDING_TWO_RTX)), "{:#?}", explicit.hints);
+    let two = input.plan(&PlanOptions {
+        placement: ExpertPlacement::from_spark_ranks(6), draft_ownership: Some(spec::DraftOwnership::None),
+        layout: Some(layout::LayoutOptions { host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
+            workspace_manifest: Some(manifest.clone()), onboard: Some(crate::placement::OnboardSetting::Layers(2)), ..Default::default() }),
+        ..Default::default()
+    }).unwrap();
+    assert!(two.executable(), "{:?}", two.hints);
+    assert_eq!(two.onboard_layers, Some(2));
+    assert_eq!(two.solver_placement.as_ref().unwrap().layers.iter()
+        .filter(|layer| layer.experts == crate::placement::ExpertHome::RtxTp2).count(), 2);
+    assert!(!two.hints.iter().any(|hint| hint.what.contains("deprecated")));
 }
 
 #[test]

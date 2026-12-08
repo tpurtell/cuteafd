@@ -1097,9 +1097,18 @@ mod tests {
         let dir = crate::plan::families::step5::tests::exl3_snapshot();
         let cp = Checkpoint::coordinator(dir.path(), false, true).unwrap();
         let one = RankWeightLayout::from_checkpoint(&cp, 0, 1).unwrap();
+        use crate::formats::dense_trellis::TrellisSide;
         let cfg = crate::plan::families::step5::Config::parse(&cp).unwrap();
         let contract = CoordinatorContract::from_checkpoint(&cp).unwrap();
-        assert!(!one.core.is_empty());
+        assert_eq!(contract.retained_sync_h2d_bytes().unwrap(), 128896 * 4096 * 6 / 8);
+        assert_eq!(one.core.len(), 645);
+        assert!(one.core.keys().all(|name| !one.operands.iter().any(|operand| &operand.name == name)));
+        assert!(!one.operands.iter().any(|operand| operand.name.ends_with(".gate_up_proj.weight")));
+        assert!(one.operands.iter().any(|operand| operand.name == "model.layers.3.self_attn.g_proj.weight"));
+        assert!(one.operands.iter().any(|operand| operand.name == "model.layers.3.self_attn.sparse_indexer_q.weight"));
+        let core_bytes: u64 = one.core.values().map(|core| core.bytes as u64).sum();
+        assert!((8 << 30..10 << 30).contains(&core_bytes), "{core_bytes}");
+        assert_eq!(one.resident_bytes, core_bytes + one.operands.iter().map(|operand| operand.allocation_bytes).sum::<u64>());
         let arena = assert_arena(&one);
         eprintln!("Step-5 EXL3 TP1 rank 0: {}", census(&one, &arena));
         for rank in 0..2 {
@@ -1109,10 +1118,25 @@ mod tests {
             // A K-split o_proj owner keeps only this rank's input columns.
             let o = &layout.core["model.layers.3.self_attn.o_proj.weight"];
             assert_eq!((o.rank, o.ranks), (rank, 2));
+            if rank == 1 {
+                let q = &layout.core["model.layers.4.self_attn.q_proj.weight"];
+                let o = &layout.core["model.layers.4.self_attn.o_proj.weight"];
+                assert_eq!((q.side, q.shape, q.rank, q.ranks), (TrellisSide::Output, [6144, 4096], 1, 2));
+                assert_eq!((o.side, o.shape, o.rank, o.ranks), (TrellisSide::Input, [4096, 6144], 1, 2));
+                assert_eq!(layout.core["model.layers.4.share_expert.gate_proj.weight"].shape, [1536, 4096]);
+                assert_eq!(layout.core["model.layers.0.mlp.down_proj.weight"].shape, [4096, 13824]);
+            }
         }
         // The predictor arena is its own scope: no target layer or global appears in it.
         let mtp = RankWeightLayout::mtp_from_contract(&cp, &contract, 3).unwrap();
         let predictor = assert_arena(&mtp);
+        for stage in 0..3 {
+            let layout = RankWeightLayout::mtp_stage_from_contract(&cp, &contract, stage).unwrap();
+            assert_eq!(layout.core.len(), 9);
+            assert!(layout.core.values().all(|owner| owner.bits == 4 && owner.ranks == 1));
+            assert!(layout.core.contains_key(&format!("model.layers.{}.transformer.shared_head.output.weight", 92 + stage)));
+            assert!(!layout.core.contains_key("lm_head.weight"));
+        }
         assert!(predictor.views().keys().all(|name| name.strip_prefix("model.layers.")
             .and_then(|rest| rest.split('.').next()).and_then(|l| l.parse::<usize>().ok())
             .is_some_and(|layer| layer >= cfg.layers)), "predictor arena holds a target owner");

@@ -974,6 +974,15 @@ mod tests {
 
     #[test]
     fn reused_header_contract_preserves_boundary_candidates() -> Result<()> {
+        assert_reused_header_contract_boundaries(&[48])
+    }
+
+    #[test]
+    fn reused_header_contract_preserves_endpoint_candidates() -> Result<()> {
+        assert_reused_header_contract_boundaries(&[0, 92])
+    }
+
+    fn assert_reused_header_contract_boundaries(boundaries: &[usize]) -> Result<()> {
         use super::super::{coordinator::{CoordinatorContract, RankWeightLayout}, native};
         let fixture = super::super::tests::exl3_snapshot();
         let checkpoint = Checkpoint::open(fixture.path())?;
@@ -987,7 +996,7 @@ mod tests {
         inputs.full_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
         inputs.kv_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
         let mut recipes = Vec::new();
-        for boundary in [0, 48, 92] {
+        for &boundary in boundaries {
             let owners = (0..cfg.layers).map(|layer| u8::from(layer >= boundary)).collect::<Vec<_>>();
             let ownership = inputs.ownership_for(&cfg, &owners)?;
             let mut legacy = Vec::new();
@@ -1006,7 +1015,7 @@ mod tests {
             assert_eq!(legacy, reused, "CSA boundary {boundary}");
             recipes.push((ownership.execution().modes().to_vec(), legacy, reused));
         }
-        assert_eq!(recipes.len(), 3);
+        assert_eq!(recipes.len(), boundaries.len());
         Ok(())
     }
 
@@ -1476,14 +1485,33 @@ mod tests {
 
     #[test]
     fn bf16_predictors_share_one_named_gemm_pool_and_native_heads_have_none() -> Result<()> {
+        assert_blas_head_owners(false)
+    }
+
+    #[test]
+    fn native_head_zero_and_alternate_depths_share_no_blas_handles() -> Result<()> {
+        assert_blas_head_owners(true)
+    }
+
+    fn assert_blas_head_owners(complement: bool) -> Result<()> {
         use crate::placement::planner::{Location, Phase, serving::BlasHead};
-        for native in [false, true] {
+        for native in [false, true].into_iter().filter(|&native| !complement || native) {
             let fixture = if native { super::super::tests::exl3_snapshot() }
                 else { super::super::tests::snapshot("bf16") };
             let checkpoint = Checkpoint::open(fixture.path())?;
             let contract = super::super::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+            // Both coordinator widths have the same complete Spark world,
+            // prefill unit/waves and no onboarding. Derive its exact owners
+            // once, not once per unrelated BLAS head/depth witness.
+            let catalog = crate::read_expert_catalog(fixture.path())?;
+            let spark = spark_owners(&catalog, &inputs(2))?;
             for (ranks, mode, depth) in [(1, BlasHead::TensorLt, 0), (2, BlasHead::Gemm, 0), (2, BlasHead::Gemm, 3), (2, BlasHead::TensorLt, 3)] {
+                // Native depth 3 with GEMM selected proves absence despite
+                // both target and predictor callers; the release complement
+                // repeats the other native mode/depth combinations.
+                if native && ((mode == BlasHead::Gemm && depth == 3) == complement) { continue; }
                 let mut input = inputs(ranks);
+                input.spark_owners = spark.clone();
                 // This isolates head/handle ownership, not the unsupported BF16 card fit.
                 input.spark_bytes = vec![512 << 30; input.inventory.spark_ranks];
                 input.bf16_target_head = mode;
@@ -1601,13 +1629,40 @@ mod tests {
             workspace: 12345, tp2_workspace: [23456, 34567],
             workspace_requests: vec![vec![23456], vec![34567]], mode: Onboard::Layers(routed),
         });
-        let admitted = run(&inputs)?;
-        assert_eq!(admitted.placement.onboard_layers, routed);
-        for rank in 0..2 {
-            let arena = admitted.placement.items[rank].iter()
-                .filter(|item| item.group == "Step-5 RTX expert arena").map(|item| item.bytes).sum::<u64>();
-            assert_eq!(arena, inputs.onboard.as_ref().unwrap().tp2_workspace[rank]);
-            assert_eq!(admitted.placement.tp2.as_ref().unwrap().peak_bytes[rank], arena + routed as u64 * 512);
+        use crate::placement::{ExpertHome, planner::Location};
+        for count in [0, 2, routed] {
+            inputs.onboard.as_mut().unwrap().mode = Onboard::Layers(count);
+            let admitted = run(&inputs)?;
+            assert_eq!(admitted.placement.onboard_layers, count);
+            let routes = &admitted.placement.layers[3..3 + routed];
+            assert!(routes[..count].iter().all(|layer| layer.experts == ExpertHome::RtxTp2));
+            assert!(routes[count..].iter().all(|layer| layer.experts == ExpertHome::Spark));
+            assert!(admitted.placement.layers.iter().all(|layer| !matches!(layer.experts, ExpertHome::RtxWhole { .. })));
+            if count == 0 {
+                assert!(admitted.placement.tp2.is_none());
+                assert!(!admitted.solved.facts.allocations.iter().any(|owner| owner.id.starts_with("step5.expert.")));
+                continue;
+            }
+            let tp2 = admitted.placement.tp2.as_ref().unwrap();
+            assert_eq!((tp2.first, tp2.layers), (3, count));
+            for rank in 0..2 {
+                let arena = admitted.placement.items[rank].iter()
+                    .filter(|item| item.group == "Step-5 RTX expert arena").map(|item| item.bytes).sum::<u64>();
+                assert_eq!(arena, inputs.onboard.as_ref().unwrap().tp2_workspace[rank]);
+                assert_eq!(tp2.peak_bytes[rank], arena + count as u64 * 512);
+                for (id, bytes) in [(format!("step5.expert.{}.{}", 2 + count, rank), count as u64 * 512),
+                    (format!("step5.expert.arena.{rank}"), arena)] {
+                    let matches = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+                    assert_eq!(matches.len(), 1, "{id} must have one root");
+                    assert_eq!((matches[0].bytes, matches[0].location), (bytes, Location::coordinator(rank as u8)));
+                    let tails = admitted.solved.facts.allocation_granularity.iter()
+                        .filter(|owner| owner.id == format!("{id}.tail")).collect::<Vec<_>>();
+                    assert_eq!(tails.len(), 1, "{id} must have one request tail");
+                    assert_eq!(tails[0].requests(), [bytes]);
+                }
+                assert_eq!(admitted.solved.facts.allocations.iter()
+                    .filter(|owner| owner.id.starts_with("step5.expert.") && owner.location == Location::coordinator(rank as u8)).count(), 2);
+            }
         }
         Ok(())
     }
