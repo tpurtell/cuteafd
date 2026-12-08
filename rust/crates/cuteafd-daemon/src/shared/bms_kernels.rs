@@ -491,14 +491,20 @@ impl<'a> RankSealer<'a> {
 /// launch path of GQA and MLA pages.
 pub(crate) struct ProgramSealer<'a> {
     ranks: Vec<RankSealer<'a>>,
-    /// The list each rank holds now, so the layers of one prefill launch upload it once.
+    /// The bytes each seal list holds now, so the layers of one prefill launch upload it once.
     uploaded: RefCell<Vec<Option<Vec<u8>>>>,
+    /// Per rank sealer, its list's entry in `uploaded`: sealers sharing one list (an MLA rank's
+    /// RoPE and NoPE page geometries, on one stream) share one entry, so neither skips an
+    /// upload the other's overwrote.
+    list: Vec<usize>,
 }
 
 impl<'a> ProgramSealer<'a> {
     pub(crate) fn new(ranks: Vec<RankSealer<'a>>) -> Self {
+        let list = ranks.iter().enumerate().map(|(index, rank)| ranks[..index].iter()
+            .position(|other| other.list.ptr == rank.list.ptr).unwrap_or(index)).collect();
         let uploaded = RefCell::new(vec![None; ranks.len()]);
-        Self { ranks, uploaded }
+        Self { ranks, uploaded, list }
     }
 }
 
@@ -523,11 +529,12 @@ impl BmsPageSealer for ProgramSealer<'_> {
             if staged + launched == 0 || layers.iter().all(Vec::is_empty) { continue; }
             rank.device.run(|| {
                 let mut uploaded = self.uploaded.borrow_mut();
-                if uploaded[index].as_deref() != Some(&lists.bytes[..]) {
+                let list = self.list[index];
+                if uploaded[list].as_deref() != Some(&lists.bytes[..]) {
                     // SAFETY: the list was reserved on this stream at startup; every seal launch
-                    // reading it is ordered on the same stream.
+                    // reading it is ordered on the same stream (sealers sharing a list share it).
                     unsafe { rank.device.library.copy_h2d_reserved(rank.list, &lists.bytes, rank.stream)? };
-                    uploaded[index] = Some(lists.bytes.clone());
+                    uploaded[list] = Some(lists.bytes.clone());
                 }
                 drop(uploaded);
                 for plane in layers.iter().flatten() {
