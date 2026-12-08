@@ -786,15 +786,6 @@ impl<'a> QwenMoe<'a> {
             ensure!(s.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
                 "{}", cuteafd_core::BmsError::DecodeRows(s.decode_rows));
             crate::families::qwen4::require_bms_programs("qwen4_moe", "qwen4moe", s.kv_format, |name| core.contains(name))?;
-            // Even when a 56-program union kit includes the 10 BMS core exports, keep Qwen4 MoE
-            // failing closed until hardware-validated on the shared GQA sealer.
-            return Err(cuteafd_core::BmsEngineNotWired {
-                family: "qwen4_moe",
-                key: "GQA_KV_CACHE",
-                choice: s.kv_format.label(),
-                gap: "Qwen4 MoE BMS serving is not hardware-validated yet (pending SparkInfer pin bump)",
-            }
-            .into());
         }
         let cfg = &model.model.geometry;
         let layers = cfg.layers;
@@ -4947,29 +4938,62 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen4_moe_bms_refuses_missing_exports_then_engine_not_wired_even_on_56_program_kit() -> Result<()> {
+    fn qwen4_moe_bms_refuses_missing_exports_and_admits_56_and_84_program_kits() -> Result<()> {
+        use crate::serving_capacity::decode_graph_buckets::BucketsMode;
         let (_dir, expert, core, model) = fixture()?;
-        let core_with_bms = core.with_bms_exports();
+        let core_56 = core.with_bms_exports();
+        let core_84 = core.with_live_and_bms_exports();
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             let s = text(1, 0, Some(40), false, 4096, 1, layout);
-            // 46-program kit: absent exports are named first via BmsKernelsNotExported.
+            // 46-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
             let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
                 .expect("46-program kit must refuse BMS");
             assert!(
                 missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(),
                 "{layout}: expected BmsKernelsNotExported, got {missing_err:#}"
             );
-            // 56-program kit: even with all 10 BMS exports present, refuse with BmsEngineNotWired
-            // until hardware-validated on the shared GQA sealer.
-            let wired_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_with_bms).err()
-                .expect("56-program kit must still refuse unvalidated Qwen4 MoE BMS");
-            let wired = wired_err.downcast_ref::<cuteafd_core::BmsEngineNotWired>()
-                .unwrap_or_else(|| panic!("{layout}: expected BmsEngineNotWired, got {wired_err:#}"));
-            assert_eq!((wired.family, wired.key, wired.choice), ("qwen4_moe", "GQA_KV_CACHE", layout.label()));
+            // Native MTP with BMS stays refused fail-closed even when BMS exports exist.
+            let mtp_s = text(1, 0, Some(40), true, 4096, 1, layout);
+            let mtp_err = recipe(&model, &mtp_s, sampled_budgets(&mtp_s), &expert, &core_56).err()
+                .expect("BMS + native MTP must refuse");
+            assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err:#}");
+            // 56-program (exact+BMS) and 84-program (live+BMS) kits both admit BMS cleanly and
+            // charge all four named BMS device owners plus pinned uploads.
+            for (label, kit_core) in [("56-exact", &core_56), ("84-live", &core_84)] {
+                let mut resolved_shape = s.clone();
+                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 84-program live kit;
+                // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
+                model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, &expert, kit_core)?;
+                assert!(!resolved_shape.live_core, "{label} {layout}: auto must keep BMS exact-row");
+                assert!(model.resolve_live_core(&mut resolved_shape, BucketsMode::On, true, true, &expert, kit_core).is_err());
+
+                let solved = recipe(&model, &resolved_shape, sampled_budgets(&resolved_shape), &expert, kit_core)?.admit()?;
+                for owner in [
+                    cuteafd_core::KV_BMS_STAGING_OWNER,
+                    cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER,
+                    cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+                    cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER,
+                    "staging/bms-uploads",
+                ] {
+                    assert!(
+                        solved.facts.allocations.iter().any(|a| a.group == owner && a.bytes > 0),
+                        "{label} {layout}: missing admitted BMS owner {owner}"
+                    );
+                }
+                let selected = model.selected_programs(&resolved_shape, &expert, kit_core, 0)?;
+                assert!(!selected.names.iter().any(|n| n.ends_with("_live")), "{label} {layout}: no live twins");
+                for want in crate::families::qwen4::bms_programs("qwen4moe", layout) {
+                    assert!(selected.names.contains(&want), "{label} {layout}: missing selected {want}");
+                }
+            }
         }
-        // Non-BMS layouts still plan cleanly on a 56-program kit.
+        // Non-BMS layouts still plan cleanly on 56-program and 84-program kits without selecting BMS programs.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
-        assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, &core_with_bms)?.admit().is_ok());
+        for kit_core in [&core_56, &core_84] {
+            assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit().is_ok());
+            let selected = model.selected_programs(&fp8, &expert, kit_core, 0)?;
+            assert!(!selected.names.iter().any(|n| n.contains("i4m") || n.contains("bms_seal")));
+        }
         Ok(())
     }
 }

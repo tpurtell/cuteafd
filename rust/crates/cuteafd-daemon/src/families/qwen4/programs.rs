@@ -75,15 +75,6 @@ fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd
         }
         validate(cfg, context, spec(name)?)?;
     }
-    if cfg.architecture == Qwen4Architecture::Moe && layout.bms_layout().is_some() {
-        return Err(cuteafd_core::BmsEngineNotWired {
-            family: "qwen4_moe",
-            key: "GQA_KV_CACHE",
-            choice: layout.label(),
-            gap: "Qwen4 MoE BMS serving is not hardware-validated yet (pending SparkInfer pin bump)",
-        }
-        .into());
-    }
     Ok(())
 }
 

@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_unvalidated_engine() -> Result<()> {
+    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_56_program_kit() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
         let cfg = config()?;
         let base = exported()?;
@@ -331,14 +331,26 @@ mod tests {
                     }),
                 });
             }
-            // Absent exports report BmsKernelsNotExported first.
+            // Absent exports report BmsKernelsNotExported fail-closed.
             let err = bind(&cfg, layout, &base).unwrap_err();
             assert!(err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(), "{layout}: {err:#}");
-            // Complete 56-program exports still refuse with BmsEngineNotWired until validated.
-            let err = bind(&cfg, layout, &with_bms).unwrap_err();
-            let wired = err.downcast_ref::<cuteafd_core::BmsEngineNotWired>()
-                .unwrap_or_else(|| panic!("{layout}: expected BmsEngineNotWired, got {err:#}"));
-            assert_eq!((wired.family, wired.key, wired.choice), ("qwen4_moe", "GQA_KV_CACHE", layout.label()));
+            // Complete 56-program inventory validates every BMS writer, reader, and sealer cleanly.
+            bind(&cfg, layout, &with_bms)?;
+            let selected_names = with_bms.keys().filter(|name| selected(cfg.architecture, name, layout))
+                .map(String::as_str).collect::<BTreeSet<_>>();
+            let required_names = required(layout);
+            assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
+            assert_eq!(selected_names.len(), 31);
+            packed_inventory(cfg.architecture, selected_names.iter().copied())?;
+            // Removing any single BMS program refuses with BmsKernelsNotExported.
+            for bms_name in super::super::super::bms::programs(cfg.architecture, layout) {
+                let mut incomplete = with_bms.clone();
+                incomplete.remove(&bms_name).unwrap();
+                let err = bind(&cfg, layout, &incomplete).unwrap_err();
+                let missing = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+                    .unwrap_or_else(|| panic!("{layout} missing {bms_name}: expected BmsKernelsNotExported, got {err:#}"));
+                assert_eq!(missing.missing, bms_name);
+            }
         }
         // Non-BMS layouts remain unaffected on the 56-program inventory.
         for &layout in GqaRowServingLayout::ALL {

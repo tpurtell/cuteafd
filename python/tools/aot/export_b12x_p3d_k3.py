@@ -1,6 +1,7 @@
 """Native target and sliding-window cache programs for the selected serving geometries."""
 
 import dataclasses
+import importlib
 import inspect
 from functools import partial
 from pathlib import Path
@@ -13,6 +14,8 @@ INTEGER_FORMATS = ("i8", "i8:i4", "i4")
 MINIMAX_FORMATS = (*INTEGER_FORMATS, "bf16")
 # Opt-in BMS page values of MiniMax's planes (`GQA_KV_CACHE=i4m`, `i8:i4m`).
 MINIMAX_BMS_FORMATS = ("i4m", "i8:i4m")
+# Opt-in unrotated BMS page values of Qwen4 and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`).
+QWEN_BMS_FORMATS = ("i4m", "i8:i4m")
 FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38")
 
 
@@ -83,6 +86,7 @@ def programs(geometries, decode_rows, prefill_rows):
                     add(family, f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa",
                         a.compile_qwen4_sparse_gqa_aot,
                         dict(max_rows=rows, kv_format=fmt, route=route), c.QWEN38_FLASH_NEXT)
+            work += qwen4_bms_programs(c.QWEN38_FLASH_NEXT, a, decode_rows, prefill_rows)
         elif family in ("qwen35", "qwen38"):
             from b12x.integration.cuteafd import qwen_dense as dense
             g = c.QWEN35_9B if family == "qwen35" else c.QWEN38_27B
@@ -99,6 +103,7 @@ def programs(geometries, decode_rows, prefill_rows):
                     add(family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa",
                         dense.compile_qwen_dense_full_gqa_aot,
                         params, g)
+            work += qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows)
         elif family in ("inkling2", "inkling2_mini"):
             import torch
             from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot
@@ -178,4 +183,88 @@ def minimax_bms_programs(minimax, pack, attention, decode_rows, prefill_rows):
             for stem in ("bms_seal", "bms_seal_from"):
                 name = f"{seal_prefix}{stem}_kv_{tag}"
                 work.append(("minimax", name, stem, dict(heads=kvh, kv_format=fmt), seals[f"minimax_{name}"]))
+    return work
+
+
+def _supports_qwen_bms(g) -> bool:
+    """Return True when the SparkInfer pin's Qwen geometry exposes unrotated BMS layouts."""
+    if not hasattr(g, "kv_page_stride_bytes"):
+        return False
+    try:
+        return all(g.kv_record_bytes(fmt) > 0 and g.kv_page_stride_bytes(fmt) > 0 for fmt in QWEN_BMS_FORMATS)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _require_gqa_bms_seal():
+    """Load the shared Option (a) GQA BMS sealer module; a BMS pin lacking it is an export error."""
+    seals = importlib.import_module("b12x.integration.cuteafd.gqa_bms_seal")
+    if not (
+        callable(getattr(seals, "compile_gqa_bms_seal_aot", None))
+        and callable(getattr(seals, "compile_gqa_bms_seal_from_launch_rows_aot", None))
+    ):
+        raise AttributeError("b12x.integration.cuteafd.gqa_bms_seal lacks BMS seal compilers")
+    return seals
+
+
+def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
+    """Opt-in Qwen4 BMS pages (#412): per unrotated BMS format (`i4m`, `i8:i4m`), the Option (a)
+    attn_post writer, decode (`m64` only: BMS caps DECODE_ROWS at 64, no `_m128`) and prefill
+    (`m4096`) sparse GQA readers, and both shared GQA BMS sealers (`bms_seal` at capacity 64,
+    `bms_seal_from` at capacity `prefill_rows`). Exact-row only (no `*_live` twins). A pin without
+    Qwen4 BMS layouts exports none; on a pin that has them a missing sealer is an export error."""
+    if not _supports_qwen_bms(g):
+        return []
+    seals = _require_gqa_bms_seal()
+    bms_decode_rows = min(decode_rows, 64)
+    work = []
+    for fmt in QWEN_BMS_FORMATS:
+        tag = fmt.replace(":", "_")
+        post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+        work.append(("qwen4", f"attn_post_kv_{tag}", "attn_post", post_params,
+                     partial(attention.compile_qwen4_attn_post_aot, g, **post_params)))
+        for route, rows in (("decode", bms_decode_rows), ("prefill", prefill_rows)):
+            reader_params = dict(max_rows=rows, kv_format=fmt, route=route)
+            work.append(("qwen4", f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa", reader_params,
+                         partial(attention.compile_qwen4_sparse_gqa_aot, g, **reader_params)))
+        work.append(("qwen4", f"bms_seal_kv_{tag}", "bms_seal",
+                     dict(max_rows=64, kv_format=fmt, mode="staging"),
+                     partial(seals.compile_gqa_bms_seal_aot, kv_heads=g.kv_heads, head_dim=g.head_dim,
+                             kv_format=fmt, name=f"qwen4_bms_seal_kv_{tag}")))
+        work.append(("qwen4", f"bms_seal_from_kv_{tag}", "bms_seal_from",
+                     dict(max_rows=prefill_rows, kv_format=fmt, mode="launch_rows"),
+                     partial(seals.compile_gqa_bms_seal_from_launch_rows_aot, kv_heads=g.kv_heads,
+                             head_dim=g.head_dim, kv_format=fmt, name=f"qwen4_bms_seal_from_kv_{tag}")))
+    return work
+
+
+def qwen_dense_bms_programs(family, g, dense, decode_rows, prefill_rows):
+    """Opt-in dense Qwen (`qwen35`/`qwen38`) BMS pages (#412): per unrotated BMS format (`i4m`,
+    `i8:i4m`), the Option (a) attn_post writer, single-split `full_gqa` readers (`m64` and
+    `m4096`, no `route` key, no `_m128`), and both shared GQA BMS sealers (`bms_seal` at capacity
+    64, `bms_seal_from` at capacity `prefill_rows`). Exact-row only (no `*_live` twins). A pin
+    without dense Qwen BMS layouts exports none; on a pin that has them a missing sealer is an
+    export error."""
+    if not _supports_qwen_bms(g):
+        return []
+    seals = _require_gqa_bms_seal()
+    bms_decode_rows = min(decode_rows, 64)
+    work = []
+    for fmt in QWEN_BMS_FORMATS:
+        tag = fmt.replace(":", "_")
+        post_params = dict(max_rows=prefill_rows, kv_format=fmt)
+        work.append((family, f"attn_post_kv_{tag}", "attn_post", post_params,
+                     partial(dense.compile_qwen_dense_post_aot, g, **post_params)))
+        for rows in dict.fromkeys((bms_decode_rows, prefill_rows)):
+            reader_params = dict(max_rows=rows, max_splits=1, kv_format=fmt)
+            work.append((family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa", reader_params,
+                         partial(dense.compile_qwen_dense_full_gqa_aot, g, **reader_params)))
+        work.append((family, f"bms_seal_kv_{tag}", "bms_seal",
+                     dict(max_rows=64, kv_format=fmt, mode="staging"),
+                     partial(seals.compile_gqa_bms_seal_aot, kv_heads=g.kv_heads, head_dim=g.head_dim,
+                             kv_format=fmt, name=f"{family}_bms_seal_kv_{tag}")))
+        work.append((family, f"bms_seal_from_kv_{tag}", "bms_seal_from",
+                     dict(max_rows=prefill_rows, kv_format=fmt, mode="launch_rows"),
+                     partial(seals.compile_gqa_bms_seal_from_launch_rows_aot, kv_heads=g.kv_heads,
+                             head_dim=g.head_dim, kv_format=fmt, name=f"{family}_bms_seal_from_kv_{tag}")))
     return work

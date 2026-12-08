@@ -28,6 +28,7 @@ import dataclasses
 import functools
 import gc
 import hashlib
+import inspect
 import json
 import multiprocessing
 import os
@@ -2631,7 +2632,10 @@ def qwen4moe_work(geometries, capability):
         if capability != 120:
             raise ValueError("Qwen4 MoE core exports require SM120")
         from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core, program_inventory as core_inventory
-        for name, (capacity, _) in core_inventory().items():
+        inventory = (core_inventory(include_bms=True)
+                     if "include_bms" in inspect.signature(core_inventory).parameters
+                     else core_inventory())
+        for name, (capacity, _) in inventory.items():
             suffix = name.removeprefix("qwen4moe_")
             items.append(("qwen4moe", suffix, suffix, {"max_rows": capacity},
                           functools.partial(compile_qwen4moe_core, name)))

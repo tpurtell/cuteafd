@@ -2062,11 +2062,11 @@ def test_mimo_worker_selection_is_default_on_both_ends(tmp_path):
     assert "worker bootstrap ready" in result.stderr
 
 
-@pytest.mark.parametrize("setting", ["int8", "fp8:bf16", "i4:i8"])
+@pytest.mark.parametrize("setting", ["int8", "fp8:bf16", "i4:i8", "i4mr", "i8:i4mr"])
 def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")
     assert result.returncode == 2
-    expected = f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16, i8, i8:i4, i4)"
+    expected = f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16, i8, i8:i4, i4, i4m, i8:i4m)"
     refused = expected in result.stderr
     launched = "serve-qwen4 --snapshot" in result.stderr or "docker run -d" in result.stderr
     assert refused
@@ -2785,5 +2785,56 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
+
+
+@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe", "qwen3_5"])
+@pytest.mark.parametrize("setting", ["i4m", "i8:i4m"])
+def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, family, setting):
+    """#412: `qwen4`, `qwen4_moe`, and `qwen3_5` accept unrotated BMS `GQA_KV_CACHE=i4m`/`i8:i4m`,
+    run the settings-only P3-D preflight, and forward `--gqa-kv-cache` to both plan and serve."""
+    if family == "qwen4_moe":
+        config = _qwen4_moe_config()
+        model = "Qwen/Qwen4-35B-A3B-FP8"
+        serve_marker = "serve-qwen4 --snapshot"
+        extra_args = ()
+        encoder_plan = None
+    elif family == "qwen4":
+        config = SPLIT_CONFIGS["qwen4"]
+        model = "Qwen/Qwen3.8-Flash-Next"
+        serve_marker = "serve-qwen4 --snapshot"
+        extra_args = ()
+        encoder_plan = None
+    else:
+        config = DENSE_CONFIG
+        model = "Qwen/Qwen3.5-9B"
+        serve_marker = "serve-qwen35 --snapshot"
+        extra_args = ("--wip", "dense-bms-test")
+        encoder_plan = {"placement_supported": True, "fits": True, "spark_ranks": 0}
+    keys = (
+        f"RTX_GPUS=1\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n"
+        f"{'' if family == 'qwen3_5' else 'EXPERT_BACKEND=local\n'}"
+        f"GQA_KV_CACHE={setting}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, config, model, keys, extra_args=extra_args, encoder_plan=encoder_plan
+    )
+    assert result.returncode == 0, result.stderr
+    assert "cuteafd-p3d-kv-check.config" in result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == setting
+    assert _kv_flag(serve, "--gqa-kv-cache") == setting
+
+
+@pytest.mark.parametrize("family", ["qwen4_moe", "qwen3_5"])
+@pytest.mark.parametrize("setting", ["i4mr", "i8:i4mr"])
+def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, family, setting):
+    config = _qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG
+    model = "Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B"
+    result = _family_launch_result(tmp_path, config, model, f"SPARK_COUNT=0\nSPECULATOR=off\nGQA_KV_CACHE={setting}\n")
+    assert result.returncode == 2
+    assert f"GQA_KV_CACHE={setting} is not a {family} KV cache format" in result.stderr
+    assert "docker run -d" not in result.stderr
+
 
 

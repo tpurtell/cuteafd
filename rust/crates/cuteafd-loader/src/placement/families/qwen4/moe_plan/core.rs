@@ -14,6 +14,8 @@ use std::{
 pub(crate) const CORE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-core-receipt.v2";
 pub(crate) const EXPECTED_CORE_PROGRAMS: usize = 46;
 pub(crate) const EXPECTED_BMS_CORE_PROGRAMS: usize = 10;
+pub(crate) const LIVE_CORE_PROGRAMS: usize = 74;
+pub(crate) const LIVE_BMS_CORE_PROGRAMS: usize = LIVE_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS;
 
 pub(crate) const EXPECTED_BMS_CORE_NAMES: [&str; EXPECTED_BMS_CORE_PROGRAMS] = [
     "qwen4moe_attn_post_kv_i4m",
@@ -142,7 +144,7 @@ impl CorePrograms {
     /// Verified coordinator core objects loaded for one rank. Routed objects are independently bound.
     pub fn selected_names(&self, shape: &super::Shape) -> Result<BTreeSet<&str>> {
         ensure!(!shape.live_core || shape.graphs && self.live,
-            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry v3 coordinator core");
+            "Qwen4 MoE live decode requires decode graphs and a sealed 74-entry (or 84-entry BMS) v3 coordinator core");
         let live = if shape.live_core {
             let capacity = crate::families::qwen4::decode_capacity(shape.decode_rows);
             let names = live_names(shape.kv_format, capacity);
@@ -189,7 +191,23 @@ impl CorePrograms {
             let cap = if name.ends_with("_m64") || name.contains("_bms_seal_kv_") { 64 } else { 4096 };
             programs.entry(name.to_owned()).or_insert((cap, 0));
         }
-        Self { programs, live: false, object_digests: BTreeMap::new(), receipt_sha256: self.receipt_sha256.clone() }
+        Self { programs, live: self.live, object_digests: self.object_digests.clone(), receipt_sha256: self.receipt_sha256.clone() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_live_and_bms_exports(&self) -> Self {
+        let mut out = self.with_bms_exports();
+        for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {
+            for rows in [64usize, 128] {
+                for name in live_names(layout, rows) {
+                    let base = name.strip_suffix("_live").unwrap();
+                    let entry = out.programs.get(base).copied().unwrap_or((rows as u64, 0));
+                    out.programs.entry(name).or_insert(entry);
+                }
+            }
+        }
+        out.live = true;
+        out
     }
 
     /// Open coordinator BF16 core programs from a production union-role `ProgramKit` sidecar
@@ -202,10 +220,11 @@ impl CorePrograms {
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
         let count = usize::try_from(core_meta.get("program_count").and_then(Value::as_u64).context("core program count")?)?;
-        let live = count == 74;
+        let live = count == LIVE_CORE_PROGRAMS || count == LIVE_BMS_CORE_PROGRAMS;
+        let has_bms = count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS || count == LIVE_BMS_CORE_PROGRAMS;
         ensure!(
             core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
-                && (count == EXPECTED_CORE_PROGRAMS || count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS || live),
+                && (count == EXPECTED_CORE_PROGRAMS || has_bms || live),
             "invalid coordinator core receipt metadata in kit.json"
         );
         let core_bytes =
@@ -259,7 +278,7 @@ impl CorePrograms {
         );
 
         let mut expected_names: BTreeSet<String> = EXPECTED_CORE_NAMES.into_iter().map(str::to_owned).collect();
-        if count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS {
+        if has_bms {
             expected_names.extend(EXPECTED_BMS_CORE_NAMES.into_iter().map(str::to_owned));
         }
         if live {
@@ -455,6 +474,269 @@ mod tests {
         assert!(err.contains(missing) && err.contains("capacity 64"), "{err}");
         shape.decode_rows = 128;
         assert!(core.selected_names(&shape)?.contains("qwen4moe_sparse_gqa_kv_fp8_m128_live"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_union_accepts_56_and_84_entry_bms_kits_and_rejects_partial_bms() -> Result<()> {
+        use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
+        let lock: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../third_party/sparkinfer.lock.json"
+        )))?;
+        let rev = lock["revision"].as_str().unwrap();
+        let tree = lock["source_tree_sha256"].as_str().unwrap();
+        let lib_sha = format!("{:x}", Sha256::digest(b"synthetic-coordinator-dso"));
+        let core_fixture: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../../../cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let mut base_records: BTreeMap<String, Value> = BTreeMap::new();
+        for row in &core_fixture {
+            let name = row["name"].as_str().unwrap().to_owned();
+            let op = name.strip_prefix("qwen4moe_").unwrap();
+            let cap = row["capacity_rows"].as_u64().unwrap();
+            let scratch_bytes = row["scratch"].get("scratch").and_then(Value::as_u64);
+            let pointers: Vec<Value> = row["pointers"].as_array().unwrap().iter().map(|p| {
+                let p = p.as_str().unwrap();
+                let role = if p == "scratch" { "scratch" } else { "in" };
+                json!({"name": p, "dtype": if p == "scratch" { "uint8" } else { "bfloat16" }, "shape": "[rows]", "role": role})
+            }).collect();
+            let scalars: Vec<Value> = (0..row["scalar_kinds"].as_str().unwrap().len())
+                .map(|i| json!({"name": format!("s{i}"), "type": "int32"}))
+                .collect();
+            let scratch_map = match scratch_bytes {
+                Some(n) if n > 0 => json!({"scratch": n}),
+                _ => json!({}),
+            };
+            base_records.insert(name.clone(), json!({
+                "name": name,
+                "family": "qwen4moe",
+                "op": op,
+                "params": {"max_rows": cap},
+                "capacity_rows": cap,
+                "scratch_bytes_at_capacity": scratch_map,
+                "pointers": pointers,
+                "scalars": scalars,
+                "geometry": row["geometry"],
+                "entry": format!("_mlir_cuteafd_{name}__entry"),
+                "object_sha256": format!("{:x}", Sha256::digest(format!("obj:{name}"))),
+            }));
+        }
+        let mut bms_records: BTreeMap<String, Value> = BTreeMap::new();
+        for bms in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+            let tag = bms.program_tag();
+            let page = BmsPageLayout::gqa_rows(bms, 2, 256, 256, KV_BMS_SEAL_ROWS);
+            let channels = bms.channels(2, 256, 256);
+            let page_shape = format!("[pages,{}]", page.stride());
+            let staging_shape = format!("[staging_slots,{KV_BMS_SEAL_ROWS},{channels}]");
+            let launch_shape = format!("[rows,{channels}]");
+            let writer_name = format!("qwen4moe_attn_post_kv_{tag}");
+            bms_records.insert(writer_name.clone(), json!({
+                "name": writer_name,
+                "family": "qwen4moe",
+                "op": format!("attn_post_kv_{tag}"),
+                "params": {"max_rows": 4096},
+                "capacity_rows": 4096,
+                "scratch_bytes_at_capacity": {},
+                "pointers": [
+                    {"name": "proj", "dtype": "bfloat16", "shape": "[rows,9856]", "role": "in"},
+                    {"name": "q_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "k_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                    {"name": "iq_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
+                    {"name": "ik_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
+                    {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "block_rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "pool_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                    {"name": "token_keys", "dtype": "bfloat16", "shape": "[record_slots,128]", "role": "inout"},
+                    {"name": "index_cache", "dtype": "bfloat16", "shape": "[pool_slots,128]", "role": "inout"},
+                    {"name": "query", "dtype": "bfloat16", "shape": "[rows,16,256]", "role": "out"},
+                    {"name": "gate", "dtype": "bfloat16", "shape": "[rows,4096]", "role": "out"},
+                    {"name": "index_q", "dtype": "bfloat16", "shape": "[rows,4,128]", "role": "out"},
+                    {"name": "staging", "dtype": "bfloat16", "shape": staging_shape, "role": "inout"},
+                    {"name": "staging_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                    {"name": "launch_rows", "dtype": "bfloat16", "shape": launch_shape, "role": "out"},
+                ],
+                "scalars": [
+                    {"name": "rows", "type": "int32"},
+                    {"name": "staging_slot_stride", "type": "int64"},
+                    {"name": "launch_rows_stride", "type": "int64"},
+                ],
+                "geometry": {
+                    "heads": 16, "kv_heads": 2, "head_dim": 256, "page_rows": KV_BMS_SEAL_ROWS,
+                    "max_rows": 4096, "kv_format": bms.label(), "kv_cache": bms.label(),
+                    "record_bytes": page.record, "header_bytes": page.header,
+                    "page_stride_bytes": page.stride(), "bms_version": KV_BMS_PAGE_VERSION,
+                    "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                    "staging_channels": channels, "staging_row_bytes": channels * 2,
+                },
+                "entry": format!("_mlir_cuteafd_{writer_name}__entry"),
+                "object_sha256": format!("{:x}", Sha256::digest(format!("obj:{writer_name}"))),
+            }));
+            for (rows, route) in [(64u64, "decode"), (4096u64, "prefill")] {
+                let reader_name = format!("qwen4moe_sparse_gqa_kv_{tag}_m{rows}");
+                bms_records.insert(reader_name.clone(), json!({
+                    "name": reader_name,
+                    "family": "qwen4moe",
+                    "op": format!("sparse_gqa_kv_{tag}_m{rows}"),
+                    "params": {"max_rows": rows},
+                    "capacity_rows": rows,
+                    "scratch_bytes_at_capacity": {"scratch": 16_384u64},
+                    "pointers": [
+                        {"name": "query", "dtype": "bfloat16", "shape": "[rows,16,256]", "role": "in"},
+                        {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "in"},
+                        {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                        {"name": "page_table", "dtype": "int32", "shape": "[rows|1,table_stride]", "role": "in"},
+                        {"name": "indices", "dtype": "int32", "shape": "[rows,2112]", "role": "in"},
+                        {"name": "out", "dtype": "bfloat16", "shape": "[rows,4096]", "role": "out"},
+                        {"name": "scratch", "dtype": "uint8", "shape": "[sparse_gqa_scratch_bytes]", "role": "scratch"},
+                    ],
+                    "scalars": [
+                        {"name": "rows", "type": "int32"}, {"name": "table_width", "type": "int32"},
+                        {"name": "table_stride", "type": "int32"}, {"name": "plan_rows", "type": "int32"},
+                    ],
+                    "geometry": {
+                        "heads": 16, "kv_heads": 2, "head_dim": 256, "width": 2112,
+                        "page_rows": KV_BMS_SEAL_ROWS, "max_rows": rows, "route": route,
+                        "kv_format": bms.label(), "record_bytes": page.record, "header_bytes": page.header,
+                        "page_stride_bytes": page.stride(), "bms_version": KV_BMS_PAGE_VERSION,
+                    },
+                    "entry": format!("_mlir_cuteafd_{reader_name}__entry"),
+                    "object_sha256": format!("{:x}", Sha256::digest(format!("obj:{reader_name}"))),
+                }));
+            }
+            for (stem, from, cap) in [("bms_seal", false, 64u64), ("bms_seal_from", true, 4096u64)] {
+                let (ptrs, scalars, mode) = cuteafd_core::bms_seal_abi(from);
+                let src_shape = if from { launch_shape.clone() } else { staging_shape.clone() };
+                let seal_name = format!("qwen4moe_{stem}_kv_{tag}");
+                bms_records.insert(seal_name.clone(), json!({
+                    "name": seal_name,
+                    "family": "qwen4moe",
+                    "op": format!("{stem}_kv_{tag}"),
+                    "params": {"max_rows": cap},
+                    "capacity_rows": cap,
+                    "scratch_bytes_at_capacity": {},
+                    "pointers": [
+                        {"name": ptrs[0], "dtype": "bfloat16", "shape": src_shape, "role": "in"},
+                        {"name": ptrs[1], "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                        {"name": ptrs[2], "dtype": "int32", "shape": "[count]", "role": "in"},
+                        {"name": ptrs[3], "dtype": "int32", "shape": "[count]", "role": "in"},
+                    ],
+                    "scalars": scalars.iter().map(|&(n, t)| json!({"name": n, "type": t})).collect::<Vec<_>>(),
+                    "geometry": {
+                        "kv_heads": 2, "k_dim": 256, "v_dim": 256,
+                        "kv_format": bms.label(), "kv_cache": bms.label(),
+                        "bms_version": KV_BMS_PAGE_VERSION, "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                        "page_rows": KV_BMS_SEAL_ROWS, "block_rows": KV_BMS_BLOCK_ROWS,
+                        "record_bytes": page.record, "header_bytes": page.header,
+                        "page_stride_bytes": page.stride(),
+                        "staging_channels": channels, "staging_row_bytes": channels * 2,
+                        "mode": mode,
+                    },
+                    "entry": format!("_mlir_cuteafd_{seal_name}__entry"),
+                    "object_sha256": format!("{:x}", Sha256::digest(format!("obj:{seal_name}"))),
+                }));
+            }
+        }
+        assert_eq!(bms_records.len(), EXPECTED_BMS_CORE_PROGRAMS);
+
+        let open_synthetic = |records: &BTreeMap<String, Value>, live: bool| -> Result<CorePrograms> {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir_all(dir.path().join("core"))?;
+            let manifest = json!({"schema": 1, "programs": records.values().cloned().collect::<Vec<_>>()});
+            let manifest_bytes = serde_json::to_vec(&manifest)?;
+            let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+            let rows: Vec<Value> = records.iter().map(|(name, rec)| {
+                let raw = serde_json::to_string(rec).unwrap();
+                let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
+                if live {
+                    json!({"name": name, "record_json": raw, "record_sha256": sha})
+                } else {
+                    json!({
+                        "name": name,
+                        "op": rec["op"],
+                        "capacity_rows": rec["capacity_rows"],
+                        "scratch_bytes": rec["scratch_bytes_at_capacity"].get("scratch").and_then(Value::as_u64).unwrap_or(0),
+                        "pointers": rec["pointers"],
+                        "scalars": rec["scalars"],
+                        "geometry": rec["geometry"],
+                        "record_sha256": sha,
+                    })
+                }
+            }).collect();
+            let core_bytes = serde_json::to_vec(&json!({
+                "schema": if live { LIVE_CORE_SCHEMA } else { CORE_RECEIPT_SCHEMA_V2 },
+                "role": "coordinator",
+                "sm": 120,
+                "manifest_sha256": manifest_sha,
+                "library_sha256": lib_sha,
+                "sparkinfer_revision": rev,
+                "sparkinfer_source_tree_sha256": tree,
+                "expected_core_programs": records.len(),
+                "programs": rows,
+            }))?;
+            fs::write(dir.path().join("core/core-receipt.json"), &core_bytes)?;
+            let receipt_sha = format!("{:x}", Sha256::digest(&core_bytes));
+            let kit = json!({
+                "library_sha256": lib_sha,
+                "sparkinfer_revision": rev,
+                "sparkinfer_source_tree_sha256": tree,
+                "core": {
+                    "receipt": "core/core-receipt.json",
+                    "receipt_sha256": receipt_sha,
+                    "program_count": records.len(),
+                },
+            });
+            CorePrograms::open_union(dir.path(), &manifest, &manifest_sha, &kit)
+        };
+
+        // 1. 56-entry v2 exact+BMS kit opens cleanly.
+        let mut records_56 = base_records.clone();
+        records_56.extend(bms_records.clone());
+        let core_56 = open_synthetic(&records_56, false)?;
+        assert!(!core_56.live);
+        assert_eq!(core_56.programs.len(), 56);
+        for name in EXPECTED_BMS_CORE_NAMES {
+            assert!(core_56.contains(name), "56-entry missing {name}");
+        }
+
+        // 2. 84-entry v3 live+BMS kit opens cleanly (28 non-BMS live twins, zero BMS live twins).
+        let mut records_84 = records_56.clone();
+        let mut live_set = BTreeSet::new();
+        for layout in GqaRowServingLayout::ALL.iter().copied().filter(|l| l.bms_layout().is_none()) {
+            for rows in [64, 128] { live_set.extend(live_names(layout, rows)); }
+        }
+        assert_eq!(live_set.len(), 28);
+        for live_name in live_set {
+            let base_name = live_name.strip_suffix("_live").unwrap();
+            let mut rec = base_records[base_name].clone();
+            rec["name"] = json!(live_name);
+            rec["op"] = json!(live_name.strip_prefix("qwen4moe_").unwrap());
+            rec["params"]["live_rows"] = json!(true);
+            rec["geometry"]["live_rows"] = json!(true);
+            rec["pointers"].as_array_mut().unwrap()
+                .push(json!({"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}));
+            rec["entry"] = json!(format!("_mlir_cuteafd_{live_name}__entry"));
+            rec["object_sha256"] = json!(format!("{:x}", Sha256::digest(format!("obj:{live_name}"))));
+            records_84.insert(live_name, rec);
+        }
+        assert_eq!(records_84.len(), 84);
+        let core_84 = open_synthetic(&records_84, true)?;
+        assert!(core_84.live);
+        assert_eq!(core_84.programs.len(), 84);
+        for name in EXPECTED_BMS_CORE_NAMES {
+            assert!(core_84.contains(name), "84-entry missing {name}");
+            assert!(!core_84.contains(&format!("{name}_live")), "BMS must never have live twins");
+        }
+
+        // 3. Partial BMS sets (e.g. 55 or 83 entries) fail closed.
+        let mut partial_55 = records_56.clone();
+        partial_55.remove("qwen4moe_bms_seal_kv_i4m").unwrap();
+        assert!(open_synthetic(&partial_55, false).is_err());
+        let mut partial_83 = records_84.clone();
+        partial_83.remove("qwen4moe_bms_seal_from_kv_i8_i4m").unwrap();
+        assert!(open_synthetic(&partial_83, true).is_err());
         Ok(())
     }
 }

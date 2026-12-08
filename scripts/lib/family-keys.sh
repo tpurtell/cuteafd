@@ -55,9 +55,9 @@ family_kv_caches() {
     # pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; the ring's RoPE key follows
     # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16).
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
-    qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
-    qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
-    qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
+    qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;
+    qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;
+    qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     ergo) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8' 'SWA_KV_CACHE fp8 bf16 i8' ;;

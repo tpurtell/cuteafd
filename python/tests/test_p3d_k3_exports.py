@@ -273,3 +273,77 @@ def test_minimax_bms_pages_export_only_on_a_pin_with_their_kernels(modules, monk
     # Another family's selection never pulls them in.
     assert [row[:4] for row in m.programs(("qwen4",), 64, 4096)] == [
         row[:4] for row in m.programs(m.FAMILIES, 64, 4096) if row[0] == "qwen4"]
+
+
+def test_qwen4_and_dense_qwen_bms_pages_export_only_on_a_pin_with_their_kernels(modules, monkeypatch):
+    """#412: a pin with Qwen4 and dense Qwen BMS layouts and shared GQA BMS sealers exports, per
+    unrotated BMS format (`i4m`, `i8:i4m`), the writer, `m64`/`m4096` readers (no `_m128`), and
+    both seals (`bms_seal` at capacity 64, `bms_seal_from` at capacity 4096); an older pin exports
+    none, and a BMS pin lacking `gqa_bms_seal` fails closed."""
+    m, exporter, c, _ = modules
+    for family in ("qwen4", "qwen35", "qwen38"):
+        before = m.programs((family,), 64, 4096)
+        assert not any("i4m" in row[1] or "bms_seal" in row[1] for row in before), family
+
+    bms_supported = ("bf16", "fp8", "i8", "i8:i4", "i4", "i4m", "i8:i4m")
+    for g in (c.QWEN38_FLASH_NEXT, c.QWEN35_9B, c.QWEN38_27B):
+        monkeypatch.setattr(g, "kv_record_bytes",
+                            lambda fmt, _g=g: _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)))
+        monkeypatch.setattr(g, "kv_page_stride_bytes",
+                            lambda fmt, _g=g: 64 * _g.kv_heads * _g.head_dim if fmt in bms_supported else (_ for _ in ()).throw(ValueError(fmt)),
+                            raising=False)
+
+    # Geometry claims BMS support without gqa_bms_seal -> fail closed.
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", None)
+    with pytest.raises(ImportError):
+        m.programs(("qwen4",), 64, 4096)
+    with pytest.raises(ImportError):
+        m.programs(("qwen35",), 64, 4096)
+
+    seal_mod = ModuleType("b12x.integration.cuteafd.gqa_bms_seal")
+    seal_mod.compile_gqa_bms_seal_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal", kv_heads, head_dim, kv_format, name)
+    seal_mod.compile_gqa_bms_seal_from_launch_rows_aot = lambda *, kv_heads, head_dim, kv_format, name: ("seal_from", kv_heads, head_dim, kv_format, name)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.gqa_bms_seal", seal_mod)
+    monkeypatch.setattr(c, "gqa_bms_seal", seal_mod, raising=False)
+
+    # Check qwen4, qwen35, qwen38 at both decode_rows=64 and decode_rows=128 (BMS stays capped at m64).
+    for decode_rows in (64, 128):
+        q4_work = m.programs(("qwen4",), decode_rows, 4096)
+        q4_bms = {exporter.program_stem(*row[:3]): row for row in q4_work if "i4m" in row[1] or "bms_seal" in row[1]}
+        assert len(q4_bms) == 10
+        assert not any(name.endswith("_m128") for name in q4_bms)
+        q4_expected = {}
+        for fmt in ("i4m", "i8:i4m"):
+            tag = fmt.replace(":", "_")
+            q4_expected[f"qwen4_attn_post_kv_{tag}"] = ("attn_post", {"max_rows": 4096, "kv_format": fmt}, ("qwen4", 4096, fmt))
+            q4_expected[f"qwen4_sparse_gqa_kv_{tag}_m64"] = ("sparse_gqa", {"max_rows": 64, "kv_format": fmt, "route": "decode"}, ("qwen4", 64, fmt, "decode"))
+            q4_expected[f"qwen4_sparse_gqa_kv_{tag}_m4096"] = ("sparse_gqa", {"max_rows": 4096, "kv_format": fmt, "route": "prefill"}, ("qwen4", 4096, fmt, "prefill"))
+            q4_expected[f"qwen4_bms_seal_kv_{tag}"] = ("bms_seal", {"max_rows": 64, "kv_format": fmt, "mode": "staging"},
+                                                       ("seal", c.QWEN38_FLASH_NEXT.kv_heads, c.QWEN38_FLASH_NEXT.head_dim, fmt, f"qwen4_bms_seal_kv_{tag}"))
+            q4_expected[f"qwen4_bms_seal_from_kv_{tag}"] = ("bms_seal_from", {"max_rows": 4096, "kv_format": fmt, "mode": "launch_rows"},
+                                                            ("seal_from", c.QWEN38_FLASH_NEXT.kv_heads, c.QWEN38_FLASH_NEXT.head_dim, fmt, f"qwen4_bms_seal_from_kv_{tag}"))
+        assert {name: (row[2], row[3], row[-1]()) for name, row in q4_bms.items()} == q4_expected
+
+        for family, geom in (("qwen35", c.QWEN35_9B), ("qwen38", c.QWEN38_27B)):
+            dense_work = m.programs((family,), decode_rows, 4096)
+            dense_bms = {exporter.program_stem(*row[:3]): row for row in dense_work if "i4m" in row[1] or "bms_seal" in row[1]}
+            assert len(dense_bms) == 10
+            assert not any(name.endswith("_m128") for name in dense_bms)
+            dense_expected = {}
+            for fmt in ("i4m", "i8:i4m"):
+                tag = fmt.replace(":", "_")
+                dense_expected[f"{family}_attn_post_kv_{tag}"] = ("attn_post", {"max_rows": 4096, "kv_format": fmt}, (family, 4096, fmt))
+                for rows in (64, 4096):
+                    dense_expected[f"{family}_full_gqa_kv_{tag}_m{rows}"] = (
+                        "full_gqa", {"max_rows": rows, "max_splits": 1, "kv_format": fmt}, (family, rows, 1, 0, fmt))
+                dense_expected[f"{family}_bms_seal_kv_{tag}"] = (
+                    "bms_seal", {"max_rows": 64, "kv_format": fmt, "mode": "staging"},
+                    ("seal", geom.kv_heads, geom.head_dim, fmt, f"{family}_bms_seal_kv_{tag}"))
+                dense_expected[f"{family}_bms_seal_from_kv_{tag}"] = (
+                    "bms_seal_from", {"max_rows": 4096, "kv_format": fmt, "mode": "launch_rows"},
+                    ("seal_from", geom.kv_heads, geom.head_dim, fmt, f"{family}_bms_seal_from_kv_{tag}"))
+            assert {name: (row[2], row[3], row[-1]()) for name, row in dense_bms.items()} == dense_expected
+            assert all("route" not in row[3] for row in dense_bms.values())
+
+    # No cross-family leakage: requesting minimax alone exports zero qwen BMS programs.
+    assert not any(row[0] in ("qwen4", "qwen35", "qwen38") for row in m.programs(("minimax",), 64, 4096))

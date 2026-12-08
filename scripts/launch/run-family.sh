@@ -1718,6 +1718,8 @@ if ((standalone_family)) && [[ -n "$wip_slot" ]]; then
     release_die "WIP slot $wip_slot has no '$serve' command; build the slot from a commit that serves $family"
 fi
 
+# GQA_KV_CACHE: fp8 (default), bf16, K1 integer records, or opt-in unrotated BMS pages
+# (i4m, i8:i4m; rotated i4mr/i8:i4mr stay refused).
 if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
   release_kv_cache kv_cache GQA_KV_CACHE
 fi
@@ -2231,6 +2233,8 @@ if [[ "$family" == muse_spark ]]; then
   release_kv_cache muse_swa_kv SWA_KV_CACHE
   family_args+=(--gqa-kv-cache "$muse_kv_cache" --swa-kv-cache "$muse_swa_kv")
 fi
+# GQA_KV_CACHE: i8 (default), bf16, fp8, K1 integer records, or opt-in unrotated BMS pages
+# (i4m, i8:i4m; rotated i4mr/i8:i4mr stay refused). DRAFT_KV_CACHE stays independent.
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
   if [[ "$speculator" == mtp && -z "$(get DRAFT_KV_CACHE)" ]]; then

@@ -22,6 +22,9 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     fixed = {"hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand"}
     for name, (capacity, _) in program_inventory().items():
         op = name.removeprefix("qwen4moe_")
+        # Opt-in BMS pages stay exact-row (no *_live twins) so DECODE_GRAPH_BUCKETS=auto stays exact-row.
+        if op.startswith("bms_seal") or "_kv_i4m" in op or "_kv_i8_i4m" in op:
+            continue
         stem, _, cap = op.rpartition("_m")
         if op not in fixed and not op.startswith("attn_post") and not (
             cap in {"64", "128"}
