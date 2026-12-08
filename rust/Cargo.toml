@@ -58,6 +58,11 @@ opt-level = 2
 [profile.test.package.cuteafd-loader]
 opt-level = 2
 
+# Arm D of the scoped CI profile benchmark (#468) improved total gate
+# time while preserving test debug assertions and overflow checks.
+[profile.test.package.cuteafd-core]
+opt-level = 2
+
 # Keep the host-cache randomized chain-vs-oracle and proptest suites fast (~3s vs ~31s at
 # opt-level 0) while preserving debug assertions and overflow checks.
 [profile.test.package.cuteafd-hostcache]
