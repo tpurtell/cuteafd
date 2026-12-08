@@ -323,3 +323,137 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Private G9 sizing preflight only: actual checkpoint headers and immutable
+/// staged native metadata, fixed budgets, no driver, host allocation or model run.
+#[test]
+#[ignore = "requires CUTEAFD_INKLING_G9_SNAPSHOT and CUTEAFD_INKLING_G9_PROGRAMS"]
+fn inkling_bms_private_actual_mini_host_prefix_owners() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use crate::families::inkling2::{bms_plan, draft::prefix_mark_slots};
+    use crate::families::inkling2_mini::admission::{self, Coordinator, FactsRequest, SelectedWeights};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Location, Operation, PrefillShape, ResolvedPlan, serving::{HostPrefixOwners, ServingOwners}};
+    use cuteafd_core::{GqaRowServingLayout as L, prefix::HostCacheGeometry};
+    use sha2::{Digest, Sha256};
+
+    let path = |name| -> anyhow::Result<std::path::PathBuf> {
+        Ok(std::env::var_os(name).with_context(|| format!("missing {name}"))?.into())
+    };
+    let snapshot = path("CUTEAFD_INKLING_G9_SNAPSHOT")?;
+    let manifest_path = path("CUTEAFD_INKLING_G9_PROGRAMS")?;
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    // Immutable Mini own-text native checkpoint identity and Batch3 manifest.
+    assert_eq!(snapshot.file_name().and_then(|n| n.to_str()), Some("7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"));
+    assert_eq!(digest(&std::fs::read(snapshot.join("config.json"))?), "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2");
+    assert_eq!(digest(&std::fs::read(snapshot.join("tokenizer.json"))?), "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6");
+    let bytes = std::fs::read(manifest_path)?;
+    assert_eq!(digest(&bytes), "451182ad2b52e9da5e68f032bb4a27af2e3e79522d02bba2d3fe76ce5d119886");
+    let manifest = std::sync::Arc::new(serde_json::from_slice::<serde_json::Value>(&bytes)?);
+    let revision = bms_plan::pinned_revision()?;
+    assert_eq!(revision, "32c99937849040ce89c5b7dacd3b4258fbd44c93");
+    assert_eq!(manifest["sparkinfer_revision"].as_str(), Some(revision.as_str()));
+    let input = PlanInput::open(&snapshot)?;
+    let checkpoint = input.checkpoint();
+    let cfg = crate::families::inkling2_mini::Inkling2MiniConfig::from_hf(&checkpoint.config)?;
+    let catalog = input.expert_catalog()?;
+    let shape = PrefillShape { rows: 64, waves: 1 };
+
+    // An explicit host cache quota can legally buy zero complete snapshots in
+    // the ordinary planner. This *qualification fixture* refuses such a quota,
+    // and validates the actual selected slab allocations, not just a total.
+    let require_complete_host_snapshot = |geom: HostCacheGeometry, owners: HostPrefixOwners,
+        context: u64, solved: &ResolvedPlan| -> anyhow::Result<()> {
+        ensure!(owners.chunk_bytes > 0 && geom.conversations(owners.quota_bytes, context, owners.chunk_bytes) > 0,
+            "private G9 quota cannot hold one complete prefix snapshot");
+        let expected = owners.allocations("host.prefix", ServingOwners::LIFETIME)?;
+        let selected = solved.facts.allocations.iter().filter(|a| a.id.starts_with("host.prefix.")).collect::<Vec<_>>();
+        ensure!(selected.len() == expected.len(), "private G9 host slab count differs");
+        for e in &expected {
+            let mut entries = selected.iter().filter(|a| a.id == e.id);
+            let got = entries.next().context("private G9 host slab missing")?;
+            ensure!(entries.next().is_none() && got.bytes == e.bytes && got.location == Location::PINNED
+                && got.lifetime == e.lifetime && got.category == e.category && got.view.is_none(),
+                "private G9 host slab differs: {}", e.id);
+        }
+        Ok(())
+    };
+
+    for format in [L::I4m, L::I8I4m] {
+        let request = |quota| FactsRequest {
+            vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+            checkpoint, catalog, cfg: &cfg, kv_format: format, swa_format: L::I8,
+            drafter: None, dflash: None, manifest_path: None, manifest: Some(manifest.clone()),
+            coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96<<30,None) },
+            prefill: shape, decode_graphs: false, decode_rows: 64, context_tokens: 8192,
+            pool_tokens: Some(8192), target_pool_tokens: None, sequences: 4,
+            host: (512<<30, 480<<30), host_cache_bytes: quota, prefix_entries: 8, prefix_mark_budget: 2<<30,
+            head: crate::plan::layout::LayoutOptions::default().bf16_target_head, expert_usage: false,
+            resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+        };
+        let weights = || SelectedWeights::new(checkpoint, &cfg, false);
+        assert!(admission::gather_with_weights(&request(None), weights()?).is_err());
+        let prepared = admission::gather_bms_with_weights(&request(None), weights()?, &revision)?;
+        let admitted_context = prepared.inputs().context.maximum;
+        assert_eq!(admitted_context, 8192);
+        let host = prepared.inputs().host_prefix;
+        let req = shared::request(prepared.inputs().context, Some(8192), prepared.inputs().routed.len(), shape,
+            Operation::Serving, prepared.inputs().resident_weight_limit);
+        let solved = prepared.admit(req)?;
+        let candidate = solved.candidate();
+        candidate.validate_solved(solved.solved())?;
+        let rank = &candidate.ranks[0];
+        let cache = rank.mini_cache_layout(&cfg)?;
+        assert_eq!(candidate.ranks.len(), 1);
+        assert_eq!(cache.global_slots.len(), 8);
+        let page = rank.bms.geometry.page;
+        assert!(page.header > 0);
+        assert_eq!(cache.page_bytes, 64 * page.record + page.header);
+        let page_bytes = (cache.global_slots.len() * cache.page_bytes) as u64;
+        let staging = rank.bms.staging.slot_bytes()?;
+        assert_eq!(cache.sequence_bytes, rank.base_mark_bytes + staging);
+        assert_eq!(rank.mark_offset, rank.base_mark_bytes);
+        assert_eq!(candidate.host_page_bytes, page_bytes);
+        assert_eq!(candidate.host_mark_bytes, cache.sequence_bytes as u64);
+        assert_eq!(candidate.mark_budget_bytes, candidate.host_mark_bytes); // TP1, no replication
+        let geom = HostCacheGeometry { unit_rows: 64, page_bytes,
+            mark_bytes: cache.sequence_bytes as u64, draft_bytes: 0, draft_page_bytes: 0 };
+        assert_eq!(host.quota_bytes, geom.resolve(None, admitted_context, 4, 512<<30, geom.chunk_bytes()).unwrap());
+        assert_eq!(host.chunk_bytes, geom.chunk_bytes());
+        let marks = prefix_mark_slots(4, 8, candidate.mark_budget_bytes, 0, 2<<30, true)?;
+        assert_eq!(rank.shape.mark_slots, marks);
+        let find = |id: &str| -> anyhow::Result<_> {
+            let mut rows = solved.solved().facts.allocations.iter().filter(|a| a.id == id);
+            let a = rows.next().context("private G9 owner missing")?;
+            ensure!(rows.next().is_none() && a.view.is_none(), "private G9 duplicate or aliased owner {id}");
+            Ok(a)
+        };
+        for slot in &cache.global_slots {
+            let a = find(&format!("inkling2_mini.kv.{slot}.0.records"))?;
+            assert_eq!((a.location, a.bytes), (Location::coordinator(0),
+                crate::placement::planner::sm120_request_backing((cache.page_bytes * cache.pool_pages) as u64)?));
+        }
+        assert_eq!(find("inkling2_mini.cache.0.marks")?.bytes, (cache.sequence_bytes * marks) as u64);
+        assert_eq!(find("inkling2_mini.cache.0.bms_staging")?.bytes, (staging * rank.shape.sequences) as u64);
+        assert_eq!(find("inkling2_mini.cache.0.bms_seal_list.upload")?.location, Location::PINNED);
+        require_complete_host_snapshot(geom, host, admitted_context, solved.solved())?;
+
+        let mut bad = solved.solved().clone();
+        let slab = bad.facts.allocations.iter_mut().find(|a| a.id == "host.prefix.0").unwrap();
+        slab.bytes -= 1;
+        assert!(require_complete_host_snapshot(geom, host, admitted_context, &bad).unwrap_err().to_string().contains("host slab differs"));
+        let mut bad = solved.solved().clone();
+        let marks = bad.facts.allocations.iter_mut().find(|a| a.id == "inkling2_mini.cache.0.marks").unwrap();
+        marks.bytes -= staging as u64;
+        assert!(candidate.validate_solved(&bad).is_err());
+        let short = admission::gather_bms_with_weights(&request(Some(page_bytes - 1)), weights()?, &revision)?;
+        assert_eq!(geom.conversations(short.inputs().host_prefix.quota_bytes, admitted_context,
+            short.inputs().host_prefix.chunk_bytes), 0);
+        assert!(require_complete_host_snapshot(geom, short.inputs().host_prefix, admitted_context, solved.solved())
+            .unwrap_err().to_string().contains("cannot hold one complete prefix snapshot"));
+        eprintln!("Mini {format:?}: pages={} page={} mark={} staging/slot={} marks={} host quota={} chunk={} complete contexts={}",
+            cache.pool_pages, page_bytes, geom.mark_bytes, staging, rank.shape.mark_slots, host.quota_bytes, host.chunk_bytes,
+            geom.conversations(host.quota_bytes, admitted_context, host.chunk_bytes));
+    }
+    Ok(())
+}
