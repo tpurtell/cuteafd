@@ -141,7 +141,7 @@ pub(crate) struct Hy4Backend<'a> {
     vision: Option<cuteafd_loader::families::hy4_flash::vision::VisionContract>,
     config: serde_json::Value,
     /// A BMS launch's seal launch, shared with the engine's prefill (RFC #402).
-    bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRank<'a>>>,
+    bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRanks<'a>>>,
 }
 
 impl<'a> Hy4Backend<'a> {

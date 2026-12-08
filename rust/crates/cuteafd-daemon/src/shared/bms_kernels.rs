@@ -232,7 +232,7 @@ pub(crate) enum SealPages<'a> {
     /// 64-row pages): every GQA family (64-row or 256-row pool pages) and every MLA launch that
     /// keeps a layer's pages on one rank.
     Whole { pool_rows: usize },
-    /// ContextSplit parity shards (Kimi K3 and K3.1): of `ranks`, this `rank` holds the pool
+    /// ContextSplit parity shards (Kimi K3 and K3.1, Hy4 and Hy4-flash): of `ranks`, this `rank` holds the pool
     /// pages `unit % ranks == rank`, packed at its own page `unit / ranks`. A page's parity owner
     /// is the one rank that staged its open rows and wrote its launch rows, so each rank seals
     /// only the pages it holds and skips its peers'.
@@ -244,7 +244,6 @@ pub(crate) enum SealPages<'a> {
     /// pages a unit holds whole seal from their owner's launch rows before attention, and the
     /// call's final page after attention, on its owner alone. Without `sync` the sealer refuses
     /// the resumed page ([`BmsSplitResumeNotSynced`]): fail closed until the family wires it.
-    #[allow(dead_code, reason = "Kimi binds it with its ContextSplit BMS engine wiring (#420)")]
     Parity { pool_rows: usize, rank: usize, ranks: usize, family: &'static str, layout: MlaKvLayout,
         sync: Option<Box<dyn SplitPageSync + 'a>> },
 }
@@ -653,6 +652,14 @@ pub(crate) fn mla_staging_slots(members: impl IntoIterator<Item = (usize, std::o
         }
     }
     Ok(slots)
+}
+
+/// The rows of a parity rank's open page a positional mark at `len` keeps (RFC C6): only the
+/// owner of the open page (`len / 64 % 2`) staged its rows; every other rank of a parity split,
+/// and an aligned frontier, keeps none, so its mark segment is all zeros and one prefix always
+/// yields the same bytes. Pass the result to [`BmsMarkSegment::stale`].
+pub(crate) fn rank_mark_live_len(len: usize, rank: usize, parity: bool) -> usize {
+    if parity && len / KV_BMS_SEAL_ROWS % 2 != rank { len - len % KV_BMS_SEAL_ROWS } else { len }
 }
 
 /// One BMS layer an MLA rank seals: its staging at slot 0, the launch's BF16 latent rows

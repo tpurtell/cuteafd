@@ -1193,8 +1193,25 @@ fn hy4_bms_pages_need_their_programs_and_charge_staging_operands_and_marks() -> 
         std::fs::write(&manifest, exported_manifest(&record_programs(MlaKvLayout::I4, scope)).to_string())?;
         let refused = gather(layout, 1, None).unwrap_err().what;
         assert!(refused.contains("needs BMS kernels") && refused.contains(&format!("hy4_mla_bms_seal_{tag}")), "{refused}");
-        // Two GPUs wait for ContextSplit gathered-prefill seals.
-        assert!(gather(layout, 2, None).unwrap_err().what.contains("gathered-prefill seals"));
+        // Two GPUs (#483) are ContextSplit: refused the same way without their TP2 kernels.
+        let refused = gather(layout, 2, None).unwrap_err().what;
+        assert!(refused.contains("needs BMS kernels") && refused.contains(&format!("hy42_mla_bms_seal_{tag}")), "{refused}");
+        let scope2 = RecordScope { gpus: 2, context_split: true, draft_tp: None };
+        std::fs::write(&manifest, exported_manifest(&record_programs(layout, scope2)).to_string())?;
+        let inputs = gather(layout, 2, None)?;
+        let request = hy4_place::request(inputs.context, None, crate::placement::Onboard::Auto, prefill,
+            Operation::Serving, inputs.resident_weight_limit, replies);
+        let admitted = inputs.admit(request)?;
+        let items = admitted.placement.items.iter().flatten().collect::<Vec<_>>();
+        let charged = |group: &str| items.iter().filter(|item| item.group == group).map(|item| item.bytes).collect::<Vec<_>>();
+        // Each GPU holds every layer's parity pages: its own staging, writer operands and two seal
+        // lists (its pool's and its gathered-prefill staging's), each with its pinned upload.
+        assert_eq!(charged(KV_BMS_STAGING_OWNER), [16 * 78 * 64 * KV_BMS_MLA_CHANNELS as u64 * 2; 2]);
+        assert_eq!(charged(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), [2 * (16 + 32) * 16; 2]);
+        assert_eq!(charged("BMS writer latent, RoPE and staging slots").len(), 2);
+        let pinned = admitted.solved.items(crate::placement::planner::Location::PINNED)?;
+        assert_eq!(pinned.iter().filter(|item| item.group == "BMS seal list upload").map(|item| item.bytes).sum::<u64>(),
+            4 * (16 + 32) * 16);
 
         std::fs::write(&manifest, exported_manifest(&record_programs(layout, scope)).to_string())?;
         for host_cache_bytes in [None, Some(0)] {

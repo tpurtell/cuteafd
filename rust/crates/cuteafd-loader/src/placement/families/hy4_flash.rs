@@ -656,6 +656,13 @@ impl Hy4Inputs {
                 Category::Workspace, "BMS writer latent, RoPE and staging slots", maximum));
             out.extend(buffer(bms.uploads.id(), Location::PINNED, bms.uploads.bytes() as u64, Lifetime::TARGET,
                 Category::Staging, "BMS staging-slot uploads", maximum));
+            // A ContextSplit rank also seals its gathered-prefill staging (#483).
+            if self.modes.iter().any(|m| *m == LayerMode::ContextSplit) {
+                out.extend(buffer(BmsOwners::gathered_seal_list_id("hy4_flash", gpu), location, bms.seal_bytes().map_err(refusal)?,
+                    Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_SEAL_LIST_OWNER, maximum));
+                out.extend(buffer(BmsOwners::gathered_seal_upload_id("hy4_flash", gpu), Location::PINNED,
+                    bms.seal_bytes().map_err(refusal)?, Lifetime::TARGET, Category::Staging, "BMS seal list upload", maximum));
+            }
         }
 
         // Fixed per-sequence SWA-512 rings + pending indexer tokens + exact retained prefix marks.

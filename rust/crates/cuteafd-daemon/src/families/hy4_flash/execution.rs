@@ -7,7 +7,7 @@ use super::graphs::{Hy4Graphs, Key as GraphKey, Section as GraphSection};
 use super::native::Hy4NativeScratch;
 use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::{Hy4EngramHost, Hy4EngramWave, Hy4RankWeights};
-use crate::families::hy4_common::bms::{call_ends, prefill_sealer, BmsRank, SealMember};
+use crate::families::hy4_common::bms::{self as bms, call_ends, prefill_sealer, BmsRank, BmsRanks, ContextBms, GatheredBms, SealMember};
 use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
@@ -1920,6 +1920,8 @@ struct ActiveMember {
     row_len: usize,
     next_engram_tail: [u32; 2],
     gathered: Option<GatheredMemberPlan>,
+    /// A gathered BMS member's staging seals and seam page (#483).
+    bms: Option<GatheredBms>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2028,8 +2030,8 @@ pub(crate) struct Hy4Engine<'a> {
     verify_keys: Option<Vec<Allocation<'a>>>,
     verifying: bool,
     draft: Option<super::draft::Drafter<'a>>,
-    /// The seal launch of a BMS launch (`MLA_KV_CACHE=i4m`, `i4m:i8`); `None` otherwise.
-    bms: Option<Rc<BmsRank<'a>>>,
+    /// A BMS launch's ranks (`MLA_KV_CACHE=i4m`, `i4m:i8`); `None` otherwise.
+    bms: Option<Rc<BmsRanks<'a>>>,
 }
 
 impl<'a> Hy4Engine<'a> {
@@ -2667,31 +2669,37 @@ impl<'a> Hy4Engine<'a> {
             .collect()
     }
 
-    /// Bind a BMS launch's writer and seal on its one rank; `None` for every other record. The
-    /// BMS programs were required at admission (`hy4_records::require_installed`), so a build
-    /// without them never gets here.
+    /// Bind a BMS launch's writer and seals on each rank (two GPUs: the ContextSplit ranks of its
+    /// DSA layers, #483); `None` for every other record. The BMS programs were required at
+    /// admission (`hy4_records::require_installed`), so a build without them never gets here.
     #[allow(clippy::too_many_arguments)]
     fn bind_bms_ranks(ranks: &mut [RankRuntime<'a>], programs: &'a Programs<'a>, cfg: &Hy4FlashConfig, formats: KvFormats,
         context_split: bool, sequences: usize, decode_rows: usize, rows: usize, waves: usize)
-        -> Result<Option<Rc<BmsRank<'a>>>> {
+        -> Result<Option<Rc<BmsRanks<'a>>>> {
         use cuteafd_loader::families::hy4_bms::BmsOwners;
         if !formats.dsa.is_bms() { return Ok(None); }
-        // The gathered ContextSplit prefill attends rank-local staging and commits records after
-        // attention, so its seals need a staging-side seal first.
-        ensure!(!context_split && ranks.len() == 1, "Hy4-flash MLA_KV_CACHE={} runs on one GPU: 2-GPU ContextSplit \
-            needs the gathered-prefill BMS seal, which this build does not wire yet", formats.dsa);
+        ensure!(ranks.len() == 1 || context_split, "Hy4-flash MLA_KV_CACHE={} on two GPUs needs ATTENTION_PLACEMENT=context",
+            formats.dsa);
         let layers = cfg.sparse_layers().len();
-        let owners = BmsOwners::new("hy4_flash", 0, layers, sequences, decode_rows, rows, waves)?;
-        let r = &mut ranks[0];
-        let rank = Rc::new(r.device.run(|| BmsRank::new("hy4_flash", "hy4f", 0, r.stream.clone(), r.cache.clone(), layers,
-            programs, formats.dsa, owners))?);
+        let prefix = if ranks.len() == 1 { "hy4f" } else { "hy4f2" };
         let dsa_index_of: BTreeMap<usize, usize> = cfg.sparse_layers().into_iter().enumerate().map(|(i, layer)| (layer, i)).collect();
-        r.bms = Some(RankBms { rank: rank.clone(), dsa_index_of });
-        Ok(Some(rank))
+        let mut bound = Vec::with_capacity(ranks.len());
+        for (gpu, r) in ranks.iter_mut().enumerate() {
+            let owners = BmsOwners::new("hy4_flash", gpu, layers, sequences, decode_rows, rows, waves)?;
+            let context = match &r.context_staging {
+                Some(staging) => Some(ContextBms { rank: gpu, staging: staging.kv.buffer }),
+                None => None,
+            };
+            let rank = Rc::new(r.device.run(|| BmsRank::new("hy4_flash", prefix, gpu, r.stream.clone(), r.cache.clone(), layers,
+                programs, formats.dsa, owners, context))?);
+            r.bms = Some(RankBms { rank: rank.clone(), dsa_index_of: dsa_index_of.clone() });
+            bound.push(rank);
+        }
+        Ok(Some(Rc::new(BmsRanks::new(bound)?)))
     }
 
     /// The seal launch of a BMS launch, for the scheduler's commit seals.
-    pub(crate) fn bms_sealer(&self) -> Option<Rc<BmsRank<'a>>> { self.bms.clone() }
+    pub(crate) fn bms_sealer(&self) -> Option<Rc<BmsRanks<'a>>> { self.bms.clone() }
 
     /// BMS: upload the unit's per-row staging slots before its writers run and, in prefill,
     /// build its page seals (RFC #402 C4). Decode and verify rows and the prefill rows
@@ -2699,11 +2707,24 @@ impl<'a> Hy4Engine<'a> {
     /// own latent rows are not staged.
     fn bind_unit_bms(&self, batch: &mut ActiveBatch, placements: &[Hy4Placement], call_ends: &[usize],
         priority: ReadPriority) -> Result<()> {
-        let Some(rank) = &self.bms else { return Ok(()) };
+        let Some(ranks) = &self.bms else { return Ok(()) };
         let prefill = priority != ReadPriority::Decode;
-        let slots = rank.staging_slots(batch.members.iter().map(|m| (m.slot, m.pos_start..m.pos_start + m.row_len,
-            prefill.then(|| call_ends[m.sequence]))))?;
-        rank.upload_slots(batch.wave_slot, &slots)?;
+        let slots = crate::shared::bms_kernels::mla_staging_slots(batch.members.iter().map(|m| (m.slot,
+            m.pos_start..m.pos_start + m.row_len, prefill.then(|| call_ends[m.sequence]))))?;
+        for r in &self.ranks {
+            let rank = &r.bms.as_ref().context("Hy4-flash BMS launch rank without its BMS state")?.rank;
+            r.device.run(|| rank.upload_slots(batch.wave_slot, &slots))?;
+        }
+        // A gathered ContextSplit prefill (#483): each member's staging seals and seam page, and
+        // each seam page's staged rows pulled to its peer.
+        if prefill && batch.context_gathered {
+            for m in batch.members.iter_mut() {
+                let units = &placements.get(m.sequence).context("Hy4-flash BMS member placement out of range")?.units;
+                m.bms = Some(GatheredBms::plan(m.slot, units, m.pos_start..m.pos_start + m.row_len, call_ends[m.sequence],
+                    m.row_start)?);
+            }
+            return ranks.pull_seams(batch.members.iter().filter_map(|m| m.bms.as_ref()?.seam.as_ref()));
+        }
         if prefill {
             batch.seals = prefill_sealer(batch.members.iter().map(|m| SealMember { slot: m.slot as i32,
                 units: &placements[m.sequence].units, tokens: m.pos_start..m.pos_start + m.row_len, end: call_ends[m.sequence],
@@ -3058,8 +3079,8 @@ impl<'a> Hy4Engine<'a> {
                 retained_inv.device(&format!("hy4_flash.context_exchange.{rank}"), buf)?;
             }
         }
-        if let Some(bms) = &self.bms {
-            bms.inventory(retained_inv)?;
+        for bms in self.ranks.iter().filter_map(|r| r.bms.as_ref()) {
+            bms.rank.inventory(retained_inv)?;
         }
         for (rank, r) in self.ranks.iter().enumerate() {
             r.weights.inventory(weights_inv, retained_inv)?;
@@ -3313,7 +3334,8 @@ impl<'a> Hy4Engine<'a> {
         let context_gathered = self.context_split && usage_phase == UsagePhase::Prefill;
         let context_decode = self.context_split && !context_gathered;
         let kv_rec_bytes = self.ranks[0].cache.formats.dsa.record_bytes();
-        let kv_page_bytes = PAGE_ROWS * kv_rec_bytes;
+        // A BMS page carries its block headers after its records.
+        let kv_page_bytes = self.ranks[0].cache.layout.dsa_kv_page_bytes;
         let groups_per_page = PAGE_ROWS / self.cfg.indexer_compress_ratio;
         let idx_page_bytes = groups_per_page * INDEX_GROUP_RECORD_BYTES;
         let gather_half = self.max_seq_pages.div_ceil(2);
@@ -3492,13 +3514,19 @@ impl<'a> Hy4Engine<'a> {
                     }
                 }
                 let planes = [
-                    CommitPlane {
-                        first: pos_start,
-                        rows: n,
-                        rows_per_unit: PAGE_ROWS,
-                        row_bytes: kv_rec_bytes,
-                        base: 0,
-                        unit_bytes: kv_page_bytes,
+                    // BMS (#483): the pages the member opens commit whole, headers included; its
+                    // seam page's rows are copied by their owner after the peer's gather.
+                    if self.bms.is_some() {
+                        bms::opened_commit_plane(pos_start..pos_end, kv_page_bytes)
+                    } else {
+                        CommitPlane {
+                            first: pos_start,
+                            rows: n,
+                            rows_per_unit: PAGE_ROWS,
+                            row_bytes: kv_rec_bytes,
+                            base: 0,
+                            unit_bytes: kv_page_bytes,
+                        }
                     },
                     CommitPlane {
                         first: first_gid,
@@ -3537,6 +3565,7 @@ impl<'a> Hy4Engine<'a> {
                 row_len: n,
                 next_engram_tail: next_tail,
                 gathered,
+                bms: None,
             });
             row_cursor += n;
         }
@@ -3804,7 +3833,604 @@ impl<'a> Hy4Engine<'a> {
             self.ranks[1].cache.dsa_index_layer(dsa_idx)?,
         ];
         let num_members = batch.members.len();
+        let kv_rec_bytes = self.ranks[0].cache.formats.dsa.record_bytes();
+        let kv_page_bytes = self.ranks[0].cache.layout.dsa_kv_page_bytes;
 
+        struct Bindings<'e, 'a> {
+            r: &'e RankRuntime<'a>,
+            ctx_progs: &'e super::programs::Hy4ContextPrograms<'a>,
+            ctx: &'e ContextScratch<'a>,
+            staging: &'e ContextStaging<'a>,
+            w: &'e WaveScratch<'a>,
+            gather_buf: CuteafdDeviceBuffer,
+            commit_buf: CuteafdDeviceBuffer,
+            ex_buf: context::SlotBuffers,
+            kv_pools: [CuteafdDeviceBuffer; 2],
+            idx_pools: [CuteafdDeviceBuffer; 2],
+            p: &'e str,
+            layer: usize,
+            dsa_idx: usize,
+            rank: usize,
+            local_heads: usize,
+            rows: usize,
+            groups_per_page: usize,
+            ctx_pt_stride: usize,
+            gather_half: usize,
+            commit_limit: usize,
+            member_idx: usize,
+            is_last_member: bool,
+            capture_draft: bool,
+            m: &'e ActiveMember,
+            plan: GatheredMemberPlan,
+            wave_slot: usize,
+            /// A BMS launch's ranks and record geometry (#483).
+            bms: Option<(&'e BmsRanks<'a>, usize, usize)>,
+        }
+        impl GatheredKernels for Bindings<'_, '_> {
+            fn gather(&mut self, owner: usize) -> Result<()> {
+                let shard = self.plan.shards[owner];
+                if shard == 0 {
+                    return Ok(());
+                }
+                let table_off = (self.member_idx * 2 + owner) * self.gather_half * 4;
+                let table = slice_buf(self.gather_buf, table_off, shard * 4)?;
+                self.r.device.run(|| unsafe {
+                    self.ctx_progs.paged_staging_gather_kv.launch(
+                        &[self.kv_pools[owner].ptr, table.ptr, self.staging.kv.buffer.ptr],
+                        &[
+                            Scalar::I32((shard * PAGE_ROWS) as i32),
+                            Scalar::I32(2),
+                            Scalar::I32(owner as i32),
+                        ],
+                        self.r.stream.raw,
+                    )?;
+                    self.ctx_progs.paged_staging_gather_index.launch(
+                        &[self.idx_pools[owner].ptr, table.ptr, self.staging.index.buffer.ptr],
+                        &[
+                            Scalar::I32((shard * self.groups_per_page) as i32),
+                            Scalar::I32(2),
+                            Scalar::I32(owner as i32),
+                        ],
+                        self.r.stream.raw,
+                    )
+                })
+            }
+
+            fn produce(&mut self) -> Result<()> {
+                let r = self.r;
+                let m = self.m;
+                let n = m.row_len;
+                let s_n = [Scalar::I32(n as i32)];
+                let inv_freq = r.weights.inv_freq_dsa.buffer.ptr;
+                let (w_uk, _) = r.weights.kv_b_absorbed(self.layer, self.local_heads)?;
+                let ip = format!("{}.self_attn.compressed_indexer", self.p);
+                let q_a = slice_buf(r.shared.q_a.buffer, m.row_start * Q_LORA * 2, n * Q_LORA * 2)?;
+                let kv_a = slice_buf(r.shared.kv_a.buffer, m.row_start * KV_A_DIM * 2, n * KV_A_DIM * 2)?;
+                let slots = slice_buf(self.w.dsa_slots_i64.buffer, m.row_start * 8, n * 8)?;
+                let pos64 = slice_buf(self.w.positions_i64.buffer, m.row_start * 24, n * 24)?;
+                let q_resid = slice_buf(r.shared.q_resid.buffer, m.row_start * Q_LORA * 2, n * Q_LORA * 2)?;
+                let q_raw = slice_buf(
+                    r.shared.q_raw.buffer,
+                    m.row_start * self.local_heads * 256 * 2,
+                    n * self.local_heads * 256 * 2,
+                )?;
+                let query = slice_buf(
+                    r.shared.query.buffer,
+                    m.row_start * self.local_heads * KV_A_DIM * 2,
+                    n * self.local_heads * KV_A_DIM * 2,
+                )?;
+                let y_slice = slice_buf(self.w.y.buffer, m.row_start * H * 2, n * H * 2)?;
+
+                let q_norm = r.weights.buf(&format!("{}.self_attn.q_a_layernorm.weight", self.p))?.ptr;
+                let kv_norm = r.weights.buf(&format!("{}.self_attn.kv_a_layernorm.weight", self.p))?.ptr;
+                r.device.run(|| unsafe {
+                    match (&r.bms, &m.bms) {
+                        // BMS (#483): the pre-pass leaves the member's latent and RoPE rows at its
+                        // launch rows; the writer stores its records in the logical staging and
+                        // stages the rows of its open pages.
+                        (Some(bms), Some(_)) => {
+                            let [latent, rope] = bms.rank.latent_rope_at(m.row_start)?;
+                            r.programs.mla_rank_norm_pack_dsa.launch(&[q_a.ptr, kv_a.ptr, q_norm, kv_norm, pos64.ptr,
+                                inv_freq, q_resid.ptr, latent, rope], &s_n, r.stream.raw)?;
+                            bms.rank.open_write_rows(self.dsa_idx, self.wave_slot, self.staging.kv.buffer, slots.ptr,
+                                m.row_start..m.row_start + n)?;
+                        }
+                        (None, None) => r.programs.mla_rank_norm_pack_dsa.launch(
+                            &[q_a.ptr, kv_a.ptr, q_norm, kv_norm, slots.ptr, pos64.ptr, inv_freq, q_resid.ptr,
+                                self.staging.kv.buffer.ptr],
+                            &s_n,
+                            r.stream.raw,
+                        )?,
+                        _ => anyhow::bail!("Hy4-flash gathered BMS member without its plan"),
+                    }
+                    launch_proj_out(
+                        r,
+                        &format!("{}.self_attn.q_b_proj", self.p),
+                        &r.programs.proj_q_b_dsa,
+                        n,
+                        StepPhase::Prefill,
+                        q_resid,
+                        q_raw,
+                    )?;
+                    r.programs.mla_q_absorb_dsa.launch(
+                        &[q_raw.ptr, w_uk, pos64.ptr, inv_freq, query.ptr],
+                        &s_n,
+                        r.stream.raw,
+                    )?;
+
+                    // Pool completed 4-token groups into logical staging `staging.index`.
+                    let pending = r.cache.pending_counts.borrow()[m.slot][self.dsa_idx];
+                    ensure!(
+                        pending == m.pos_start % 4,
+                        "Hy4 DSA layer {} slot {} pending count {pending} != {}",
+                        self.layer,
+                        m.slot,
+                        m.pos_start % 4
+                    );
+                    let total_avail = pending + n;
+                    let complete = total_avail / 4;
+                    let new_pending = total_avail % 4;
+                    ensure!(
+                        complete == self.plan.complete_groups,
+                        "Hy4 gathered complete groups {complete} != staged {}",
+                        self.plan.complete_groups
+                    );
+                    let pending_buf = r.cache.pending_key_slot(m.slot, self.dsa_idx)?;
+                    let tok_src_base = m.row_start * IDX_DIM * 2;
+                    if complete > 0 {
+                        if pending > 0 {
+                            let dst_p = slice_buf(r.shared.idx_group_tok.buffer, 0, pending * IDX_DIM * 2)?;
+                            r.device.library.copy_d2d_async(
+                                dst_p,
+                                pending_buf,
+                                pending * IDX_DIM * 2,
+                                r.stream.raw,
+                            )?;
+                        }
+                        let copy_from_cur = complete * 4 - pending;
+                        let dst_cur = slice_buf(
+                            r.shared.idx_group_tok.buffer,
+                            pending * IDX_DIM * 2,
+                            copy_from_cur * IDX_DIM * 2,
+                        )?;
+                        let src_cur = slice_buf(
+                            r.shared.idx_tk.buffer,
+                            tok_src_base,
+                            copy_from_cur * IDX_DIM * 2,
+                        )?;
+                        r.device.library.copy_d2d_async(
+                            dst_cur,
+                            src_cur,
+                            copy_from_cur * IDX_DIM * 2,
+                            r.stream.raw,
+                        )?;
+                        let g_pos = slice_buf(
+                            self.w.idx_group_pos.buffer,
+                            self.plan.group_start * 24,
+                            complete * 24,
+                        )?;
+                        let g_slots = slice_buf(
+                            self.w.idx_group_slots.buffer,
+                            self.plan.group_start * 8,
+                            complete * 8,
+                        )?;
+                        r.programs.indexer_pool_group.launch(
+                            &[
+                                r.shared.idx_group_tok.buffer.ptr,
+                                r.weights.weight(&format!("{ip}.key_value_projection"))?.ptr,
+                                r.weights.weight(&format!("{ip}.key_gate_projection"))?.ptr,
+                                r.weights.buf(&format!("{ip}.intra_group_ape"))?.ptr,
+                                r.weights.buf(&format!("{ip}.key_norm.weight"))?.ptr,
+                                g_pos.ptr,
+                                g_slots.ptr,
+                                inv_freq,
+                                self.staging.index.buffer.ptr,
+                            ],
+                            &[Scalar::I32(complete as i32)],
+                            r.stream.raw,
+                        )?;
+                    }
+                    if new_pending > 0 {
+                        if complete == 0 {
+                            let dst = slice_buf(pending_buf, pending * IDX_DIM * 2, n * IDX_DIM * 2)?;
+                            let src = slice_buf(r.shared.idx_tk.buffer, tok_src_base, n * IDX_DIM * 2)?;
+                            r.device.library.copy_d2d_async(dst, src, n * IDX_DIM * 2, r.stream.raw)?;
+                        } else {
+                            let tail_off = tok_src_base + (complete * 4 - pending) * IDX_DIM * 2;
+                            let src = slice_buf(r.shared.idx_tk.buffer, tail_off, new_pending * IDX_DIM * 2)?;
+                            r.device.library.copy_d2d_async(
+                                pending_buf,
+                                src,
+                                new_pending * IDX_DIM * 2,
+                                r.stream.raw,
+                            )?;
+                        }
+                    }
+                    r.cache.pending_counts.borrow_mut()[m.slot][self.dsa_idx] = new_pending;
+
+                    if m.pos_start + n > CANDIDATE_TOPK {
+                        r.programs.proj_indexer_wq_b.launch(
+                            &[
+                                q_resid.ptr,
+                                r.weights.weight(&format!("{ip}.query_projection"))?.ptr,
+                                r.shared.idx_q_raw.buffer.ptr,
+                            ],
+                            &s_n,
+                            r.stream.raw,
+                        )?;
+                        r.programs.proj_indexer_weights.launch(
+                            &[
+                                y_slice.ptr,
+                                r.weights.weight(&format!("{ip}.head_weight_projection"))?.ptr,
+                                r.shared.idx_w_raw.buffer.ptr,
+                            ],
+                            &s_n,
+                            r.stream.raw,
+                        )?;
+                        r.programs.indexer_query_rope.launch(
+                            &[
+                                r.shared.idx_q_raw.buffer.ptr,
+                                r.shared.idx_w_raw.buffer.ptr,
+                                pos64.ptr,
+                                inv_freq,
+                                r.shared.idx_q_rot.buffer.ptr,
+                                r.shared.idx_w_out.buffer.ptr,
+                            ],
+                            &s_n,
+                            r.stream.raw,
+                        )?;
+                    }
+                    Ok(())
+                })
+            }
+
+            fn attention(&mut self) -> Result<()> {
+                let r = self.r;
+                let m = self.m;
+                // BMS (#483): seal the member's staging pages around its attention.
+                let seals = match (&r.bms, &m.bms) {
+                    (Some(bms), Some(plan)) => Some((bms.rank.staging_sealer()?, &plan.staging)),
+                    _ => None,
+                };
+                if let Some((sealer, seals)) = seals { seals.before_attention(sealer, self.dsa_idx)?; }
+                self.attend()?;
+                if let Some((sealer, seals)) = seals { seals.after_attention(sealer, self.dsa_idx)?; }
+                Ok(())
+            }
+
+            fn commit(&mut self) -> Result<()> {
+                self.commit_blocks()?;
+                // BMS (#483): the seam page's owner commits its rows and seals it after the
+                // peer's gather.
+                if let (Some((ranks, record_bytes, page_bytes)), Some(seam)) =
+                    (self.bms, self.m.bms.as_ref().and_then(|plan| plan.seam.as_ref())) {
+                    if seam.owner == self.rank {
+                        ranks.commit_seam(self.dsa_idx, seam, self.staging.kv.buffer, self.kv_pools[self.rank],
+                            record_bytes, page_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn output(&mut self) -> Result<()> {
+                if !self.is_last_member {
+                    return Ok(());
+                }
+                self.r.device.run(|| {
+                    self.r.attn_out(self.p, self.layer, true, 2, self.local_heads, self.rows, StepPhase::Prefill)
+                })
+            }
+        }
+        impl Bindings<'_, '_> {
+            fn attend(&mut self) -> Result<()> {
+                let r = self.r;
+                let m = self.m;
+
+                let n = m.row_len;
+                let seq_end = m.pos_start + n;
+                let need_score = seq_end > CANDIDATE_TOPK;
+                let query = slice_buf(
+                    r.shared.query.buffer,
+                    m.row_start * self.local_heads * KV_A_DIM * 2,
+                    n * self.local_heads * KV_A_DIM * 2,
+                )?;
+                let attn_out = slice_buf(
+                    r.shared.attn_out.buffer,
+                    m.row_start * self.local_heads * 512 * 2,
+                    n * self.local_heads * 512 * 2,
+                )?;
+                let lse_out = slice_buf(
+                    r.shared.lse_out.buffer,
+                    m.row_start * self.local_heads * 4,
+                    n * self.local_heads * 4,
+                )?;
+                r.device.run(|| unsafe {
+                    if need_score {
+                        let max_groups = seq_end / 4;
+                        let tile_cap = (r.shared.idx_score_floats / max_groups.max(1)).max(1);
+                        for tile_start in (0..n).step_by(tile_cap) {
+                            let tile_rows = (n - tile_start).min(tile_cap);
+                            let abs_row = m.row_start + tile_start;
+                            let q_rot_ptr = r
+                                .shared
+                                .idx_q_rot
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(tile_start * IDX_HEADS * IDX_DIM * 2)
+                                .cast();
+                            let w_out_ptr = r
+                                .shared
+                                .idx_w_out
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(tile_start * IDX_HEADS * 4)
+                                .cast();
+                            let lim_ptr = self
+                                .w
+                                .idx_limits
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(abs_row * 4)
+                                .cast();
+                            let pos_ptr = self
+                                .w
+                                .positions_i32
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(abs_row * 4)
+                                .cast();
+                            let slot_ptr = r
+                                .shared
+                                .idx_cand_slots
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(tile_start * CANDIDATE_TOPK * 4)
+                                .cast();
+                            let len_ptr = r
+                                .shared
+                                .idx_cand_lens
+                                .buffer
+                                .ptr
+                                .cast::<u8>()
+                                .wrapping_add(tile_start * 4)
+                                .cast();
+                            // `table_stride = 0`: every row reads shared `staging.identity_pt[0..]`.
+                            r.programs.indexer_score_groups.launch(
+                                &[
+                                    q_rot_ptr,
+                                    w_out_ptr,
+                                    self.staging.index.buffer.ptr,
+                                    self.staging.identity_pt.buffer.ptr,
+                                    lim_ptr,
+                                    r.shared.idx_scores.buffer.ptr,
+                                ],
+                                &[
+                                    Scalar::I32(tile_rows as i32),
+                                    Scalar::I32(max_groups as i32),
+                                    Scalar::I32(0),
+                                ],
+                                r.stream.raw,
+                            )?;
+                            r.programs.indexer_topk_expand.launch(
+                                &[
+                                    r.shared.idx_scores.buffer.ptr,
+                                    pos_ptr,
+                                    self.staging.identity_pt.buffer.ptr,
+                                    slot_ptr,
+                                    len_ptr,
+                                ],
+                                &[
+                                    Scalar::I32(tile_rows as i32),
+                                    Scalar::I32(max_groups as i32),
+                                    Scalar::I32(0),
+                                ],
+                                r.stream.raw,
+                            )?;
+                            if self.capture_draft && tile_start + tile_rows == n {
+                                let last_in_tile = tile_rows - 1;
+                                let last_abs = m.row_start + n - 1;
+                                let score_last = r
+                                    .shared
+                                    .idx_scores
+                                    .buffer
+                                    .ptr
+                                    .cast::<u8>()
+                                    .wrapping_add(last_in_tile * max_groups * 4)
+                                    .cast();
+                                let pos_last = self
+                                    .w
+                                    .positions_i32
+                                    .buffer
+                                    .ptr
+                                    .cast::<u8>()
+                                    .wrapping_add(last_abs * 4)
+                                    .cast();
+                                let lim_last = self
+                                    .w
+                                    .idx_limits
+                                    .buffer
+                                    .ptr
+                                    .cast::<u8>()
+                                    .wrapping_add(last_abs * 4)
+                                    .cast();
+                                let half_bytes = GROUP_TOPK * 4;
+                                self.ctx_progs.indexer_scored_topk.launch(
+                                    &[
+                                        score_last,
+                                        pos_last,
+                                        lim_last,
+                                        self.ex_buf.scores,
+                                        self.ex_buf.indices,
+                                    ],
+                                    &[
+                                        Scalar::I32(1),
+                                        Scalar::I32(max_groups as i32),
+                                        Scalar::I32(1),
+                                        Scalar::I32(0),
+                                    ],
+                                    r.stream.raw,
+                                )?;
+                                let dst_s_hi = CuteafdDeviceBuffer {
+                                    ptr: self.ex_buf.scores.cast::<u8>().wrapping_add(half_bytes).cast(),
+                                    bytes: half_bytes,
+                                    device_id: r.device.id,
+                                    flags: 0,
+                                };
+                                let dst_i_hi = CuteafdDeviceBuffer {
+                                    ptr: self.ex_buf.indices.cast::<u8>().wrapping_add(half_bytes).cast(),
+                                    bytes: half_bytes,
+                                    device_id: r.device.id,
+                                    flags: 0,
+                                };
+                                r.device.library.copy_d2d_async(
+                                    dst_s_hi,
+                                    self.staging.empty_cand_scores.buffer,
+                                    half_bytes,
+                                    r.stream.raw,
+                                )?;
+                                r.device.library.copy_d2d_async(
+                                    dst_i_hi,
+                                    self.staging.empty_cand_indices.buffer,
+                                    half_bytes,
+                                    r.stream.raw,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let pos_ptr = self
+                            .w
+                            .positions_i32
+                            .buffer
+                            .ptr
+                            .cast::<u8>()
+                            .wrapping_add(m.row_start * 4)
+                            .cast();
+                        r.programs.indexer_topk_expand.launch(
+                            &[
+                                r.shared.idx_scores.buffer.ptr,
+                                pos_ptr,
+                                self.staging.identity_pt.buffer.ptr,
+                                r.shared.idx_cand_slots.buffer.ptr,
+                                r.shared.idx_cand_lens.buffer.ptr,
+                            ],
+                            &[Scalar::I32(n as i32), Scalar::I32(1), Scalar::I32(0)],
+                            r.stream.raw,
+                        )?;
+                    }
+                    r.programs.mla_dsa_decode.launch(
+                        &[
+                            query.ptr,
+                            self.staging.kv.buffer.ptr,
+                            r.shared.idx_cand_slots.buffer.ptr,
+                            r.shared.idx_cand_lens.buffer.ptr,
+                            self.w.dsa_cu_seqlens.buffer.ptr,
+                            attn_out.ptr,
+                            lse_out.ptr,
+                            r.shared.attn_scratch.buffer.ptr,
+                        ],
+                        &[
+                            Scalar::I32(n as i32),
+                            Scalar::I32(n as i32),
+                            Scalar::I64(CANDIDATE_TOPK as i64),
+                            Scalar::I32(1),
+                        ],
+                        r.stream.raw,
+                    )?;
+                    if self.capture_draft {
+                        // Emit parity-split physical DFly2 recall slots for the member's last row
+                        // after `mla_dsa_decode` has consumed `idx_cand_slots`/`idx_cand_lens`.
+                        let last_abs = m.row_start + n - 1;
+                        let pos_last = self
+                            .w
+                            .positions_i32
+                            .buffer
+                            .ptr
+                            .cast::<u8>()
+                            .wrapping_add(last_abs * 4)
+                            .cast();
+                        let pt_ptr = self
+                            .w
+                            .dsa_page_table
+                            .buffer
+                            .ptr
+                            .cast::<u8>()
+                            .wrapping_add(self.member_idx * self.ctx_pt_stride * 4)
+                            .cast();
+                        let dst_draft = self
+                            .ctx
+                            .draft_slots
+                            .buffer
+                            .ptr
+                            .cast::<u8>()
+                            .wrapping_add(self.member_idx * CANDIDATE_TOPK * 4)
+                            .cast();
+                        self.ctx_progs.indexer_merge_expand_owned.launch(
+                            &[
+                                self.ex_buf.scores,
+                                self.ex_buf.indices,
+                                pos_last,
+                                pt_ptr,
+                                r.shared.idx_cand_slots.buffer.ptr,
+                                r.shared.idx_cand_lens.buffer.ptr,
+                                dst_draft,
+                            ],
+                            &[
+                                Scalar::I32(1),
+                                Scalar::I32(self.ctx_pt_stride as i32),
+                                Scalar::I32(self.rank as i32),
+                                Scalar::I32(1),
+                            ],
+                            r.stream.raw,
+                        )?;
+                    }
+                    Ok(())
+                })
+            }
+
+            fn commit_blocks(&mut self) -> Result<()> {
+                let counts = self.plan.commit_counts[self.rank];
+                let member_base =
+                    self.member_idx * CONTEXT_COMMIT_PLANES * 3 * self.commit_limit * 8;
+                let list = |plane: usize, part: usize| -> Result<*const std::ffi::c_void> {
+                    let off = member_base + (plane * 3 + part) * self.commit_limit * 8;
+                    Ok(slice_buf(self.commit_buf, off, counts[plane].max(1) * 8)?
+                        .ptr
+                        .cast_const())
+                };
+                self.r.device.run(|| unsafe {
+                    if counts[0] > 0 {
+                        self.r.device.library.cuda_kv_cache_write_blocks_async(
+                            self.staging.kv.buffer.ptr,
+                            self.kv_pools[self.rank].ptr,
+                            list(0, 0)?,
+                            list(0, 1)?,
+                            list(0, 2)?,
+                            counts[0],
+                            self.r.stream.raw,
+                        )?;
+                    }
+                    if counts[1] > 0 {
+                        self.r.device.library.cuda_kv_cache_write_blocks_async(
+                            self.staging.index.buffer.ptr,
+                            self.idx_pools[self.rank].ptr,
+                            list(1, 0)?,
+                            list(1, 1)?,
+                            list(1, 2)?,
+                            counts[1],
+                            self.r.stream.raw,
+                        )?;
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        let mut all = Vec::with_capacity(2 * num_members);
         for rank in 0..2 {
             let r = &self.ranks[rank];
             let ctx_progs = r
@@ -3844,562 +4470,7 @@ impl<'a> Hy4Engine<'a> {
                     m.pos_start + m.row_len,
                     staging.pages
                 );
-                struct Bindings<'e, 'a> {
-                    r: &'e RankRuntime<'a>,
-                    ctx_progs: &'e super::programs::Hy4ContextPrograms<'a>,
-                    ctx: &'e ContextScratch<'a>,
-                    staging: &'e ContextStaging<'a>,
-                    w: &'e WaveScratch<'a>,
-                    gather_buf: CuteafdDeviceBuffer,
-                    commit_buf: CuteafdDeviceBuffer,
-                    ex_buf: context::SlotBuffers,
-                    kv_pools: [CuteafdDeviceBuffer; 2],
-                    idx_pools: [CuteafdDeviceBuffer; 2],
-                    p: &'e str,
-                    layer: usize,
-                    dsa_idx: usize,
-                    rank: usize,
-                    local_heads: usize,
-                    rows: usize,
-                    groups_per_page: usize,
-                    ctx_pt_stride: usize,
-                    gather_half: usize,
-                    commit_limit: usize,
-                    member_idx: usize,
-                    is_last_member: bool,
-                    capture_draft: bool,
-                    m: &'e ActiveMember,
-                    plan: GatheredMemberPlan,
-                }
-                impl GatheredKernels for Bindings<'_, '_> {
-                    fn gather(&mut self, owner: usize) -> Result<()> {
-                        let shard = self.plan.shards[owner];
-                        if shard == 0 {
-                            return Ok(());
-                        }
-                        let table_off = (self.member_idx * 2 + owner) * self.gather_half * 4;
-                        let table = slice_buf(self.gather_buf, table_off, shard * 4)?;
-                        self.r.device.run(|| unsafe {
-                            self.ctx_progs.paged_staging_gather_kv.launch(
-                                &[self.kv_pools[owner].ptr, table.ptr, self.staging.kv.buffer.ptr],
-                                &[
-                                    Scalar::I32((shard * PAGE_ROWS) as i32),
-                                    Scalar::I32(2),
-                                    Scalar::I32(owner as i32),
-                                ],
-                                self.r.stream.raw,
-                            )?;
-                            self.ctx_progs.paged_staging_gather_index.launch(
-                                &[self.idx_pools[owner].ptr, table.ptr, self.staging.index.buffer.ptr],
-                                &[
-                                    Scalar::I32((shard * self.groups_per_page) as i32),
-                                    Scalar::I32(2),
-                                    Scalar::I32(owner as i32),
-                                ],
-                                self.r.stream.raw,
-                            )
-                        })
-                    }
-
-                    fn produce(&mut self) -> Result<()> {
-                        let r = self.r;
-                        let m = self.m;
-                        let n = m.row_len;
-                        let s_n = [Scalar::I32(n as i32)];
-                        let inv_freq = r.weights.inv_freq_dsa.buffer.ptr;
-                        let (w_uk, _) = r.weights.kv_b_absorbed(self.layer, self.local_heads)?;
-                        let ip = format!("{}.self_attn.compressed_indexer", self.p);
-                        let q_a = slice_buf(r.shared.q_a.buffer, m.row_start * Q_LORA * 2, n * Q_LORA * 2)?;
-                        let kv_a = slice_buf(r.shared.kv_a.buffer, m.row_start * KV_A_DIM * 2, n * KV_A_DIM * 2)?;
-                        let slots = slice_buf(self.w.dsa_slots_i64.buffer, m.row_start * 8, n * 8)?;
-                        let pos64 = slice_buf(self.w.positions_i64.buffer, m.row_start * 24, n * 24)?;
-                        let q_resid = slice_buf(r.shared.q_resid.buffer, m.row_start * Q_LORA * 2, n * Q_LORA * 2)?;
-                        let q_raw = slice_buf(
-                            r.shared.q_raw.buffer,
-                            m.row_start * self.local_heads * 256 * 2,
-                            n * self.local_heads * 256 * 2,
-                        )?;
-                        let query = slice_buf(
-                            r.shared.query.buffer,
-                            m.row_start * self.local_heads * KV_A_DIM * 2,
-                            n * self.local_heads * KV_A_DIM * 2,
-                        )?;
-                        let y_slice = slice_buf(self.w.y.buffer, m.row_start * H * 2, n * H * 2)?;
-
-                        r.device.run(|| unsafe {
-                            r.programs.mla_rank_norm_pack_dsa.launch(
-                                &[
-                                    q_a.ptr,
-                                    kv_a.ptr,
-                                    r.weights.buf(&format!("{}.self_attn.q_a_layernorm.weight", self.p))?.ptr,
-                                    r.weights.buf(&format!("{}.self_attn.kv_a_layernorm.weight", self.p))?.ptr,
-                                    slots.ptr,
-                                    pos64.ptr,
-                                    inv_freq,
-                                    q_resid.ptr,
-                                    self.staging.kv.buffer.ptr,
-                                ],
-                                &s_n,
-                                r.stream.raw,
-                            )?;
-                            launch_proj_out(
-                                r,
-                                &format!("{}.self_attn.q_b_proj", self.p),
-                                &r.programs.proj_q_b_dsa,
-                                n,
-                                StepPhase::Prefill,
-                                q_resid,
-                                q_raw,
-                            )?;
-                            r.programs.mla_q_absorb_dsa.launch(
-                                &[q_raw.ptr, w_uk, pos64.ptr, inv_freq, query.ptr],
-                                &s_n,
-                                r.stream.raw,
-                            )?;
-
-                            // Pool completed 4-token groups into logical staging `staging.index`.
-                            let pending = r.cache.pending_counts.borrow()[m.slot][self.dsa_idx];
-                            ensure!(
-                                pending == m.pos_start % 4,
-                                "Hy4 DSA layer {} slot {} pending count {pending} != {}",
-                                self.layer,
-                                m.slot,
-                                m.pos_start % 4
-                            );
-                            let total_avail = pending + n;
-                            let complete = total_avail / 4;
-                            let new_pending = total_avail % 4;
-                            ensure!(
-                                complete == self.plan.complete_groups,
-                                "Hy4 gathered complete groups {complete} != staged {}",
-                                self.plan.complete_groups
-                            );
-                            let pending_buf = r.cache.pending_key_slot(m.slot, self.dsa_idx)?;
-                            let tok_src_base = m.row_start * IDX_DIM * 2;
-                            if complete > 0 {
-                                if pending > 0 {
-                                    let dst_p = slice_buf(r.shared.idx_group_tok.buffer, 0, pending * IDX_DIM * 2)?;
-                                    r.device.library.copy_d2d_async(
-                                        dst_p,
-                                        pending_buf,
-                                        pending * IDX_DIM * 2,
-                                        r.stream.raw,
-                                    )?;
-                                }
-                                let copy_from_cur = complete * 4 - pending;
-                                let dst_cur = slice_buf(
-                                    r.shared.idx_group_tok.buffer,
-                                    pending * IDX_DIM * 2,
-                                    copy_from_cur * IDX_DIM * 2,
-                                )?;
-                                let src_cur = slice_buf(
-                                    r.shared.idx_tk.buffer,
-                                    tok_src_base,
-                                    copy_from_cur * IDX_DIM * 2,
-                                )?;
-                                r.device.library.copy_d2d_async(
-                                    dst_cur,
-                                    src_cur,
-                                    copy_from_cur * IDX_DIM * 2,
-                                    r.stream.raw,
-                                )?;
-                                let g_pos = slice_buf(
-                                    self.w.idx_group_pos.buffer,
-                                    self.plan.group_start * 24,
-                                    complete * 24,
-                                )?;
-                                let g_slots = slice_buf(
-                                    self.w.idx_group_slots.buffer,
-                                    self.plan.group_start * 8,
-                                    complete * 8,
-                                )?;
-                                r.programs.indexer_pool_group.launch(
-                                    &[
-                                        r.shared.idx_group_tok.buffer.ptr,
-                                        r.weights.weight(&format!("{ip}.key_value_projection"))?.ptr,
-                                        r.weights.weight(&format!("{ip}.key_gate_projection"))?.ptr,
-                                        r.weights.buf(&format!("{ip}.intra_group_ape"))?.ptr,
-                                        r.weights.buf(&format!("{ip}.key_norm.weight"))?.ptr,
-                                        g_pos.ptr,
-                                        g_slots.ptr,
-                                        inv_freq,
-                                        self.staging.index.buffer.ptr,
-                                    ],
-                                    &[Scalar::I32(complete as i32)],
-                                    r.stream.raw,
-                                )?;
-                            }
-                            if new_pending > 0 {
-                                if complete == 0 {
-                                    let dst = slice_buf(pending_buf, pending * IDX_DIM * 2, n * IDX_DIM * 2)?;
-                                    let src = slice_buf(r.shared.idx_tk.buffer, tok_src_base, n * IDX_DIM * 2)?;
-                                    r.device.library.copy_d2d_async(dst, src, n * IDX_DIM * 2, r.stream.raw)?;
-                                } else {
-                                    let tail_off = tok_src_base + (complete * 4 - pending) * IDX_DIM * 2;
-                                    let src = slice_buf(r.shared.idx_tk.buffer, tail_off, new_pending * IDX_DIM * 2)?;
-                                    r.device.library.copy_d2d_async(
-                                        pending_buf,
-                                        src,
-                                        new_pending * IDX_DIM * 2,
-                                        r.stream.raw,
-                                    )?;
-                                }
-                            }
-                            r.cache.pending_counts.borrow_mut()[m.slot][self.dsa_idx] = new_pending;
-
-                            if m.pos_start + n > CANDIDATE_TOPK {
-                                r.programs.proj_indexer_wq_b.launch(
-                                    &[
-                                        q_resid.ptr,
-                                        r.weights.weight(&format!("{ip}.query_projection"))?.ptr,
-                                        r.shared.idx_q_raw.buffer.ptr,
-                                    ],
-                                    &s_n,
-                                    r.stream.raw,
-                                )?;
-                                r.programs.proj_indexer_weights.launch(
-                                    &[
-                                        y_slice.ptr,
-                                        r.weights.weight(&format!("{ip}.head_weight_projection"))?.ptr,
-                                        r.shared.idx_w_raw.buffer.ptr,
-                                    ],
-                                    &s_n,
-                                    r.stream.raw,
-                                )?;
-                                r.programs.indexer_query_rope.launch(
-                                    &[
-                                        r.shared.idx_q_raw.buffer.ptr,
-                                        r.shared.idx_w_raw.buffer.ptr,
-                                        pos64.ptr,
-                                        inv_freq,
-                                        r.shared.idx_q_rot.buffer.ptr,
-                                        r.shared.idx_w_out.buffer.ptr,
-                                    ],
-                                    &s_n,
-                                    r.stream.raw,
-                                )?;
-                            }
-                            Ok(())
-                        })
-                    }
-
-                    fn attention(&mut self) -> Result<()> {
-                        let r = self.r;
-                        let m = self.m;
-                        let n = m.row_len;
-                        let seq_end = m.pos_start + n;
-                        let need_score = seq_end > CANDIDATE_TOPK;
-                        let query = slice_buf(
-                            r.shared.query.buffer,
-                            m.row_start * self.local_heads * KV_A_DIM * 2,
-                            n * self.local_heads * KV_A_DIM * 2,
-                        )?;
-                        let attn_out = slice_buf(
-                            r.shared.attn_out.buffer,
-                            m.row_start * self.local_heads * 512 * 2,
-                            n * self.local_heads * 512 * 2,
-                        )?;
-                        let lse_out = slice_buf(
-                            r.shared.lse_out.buffer,
-                            m.row_start * self.local_heads * 4,
-                            n * self.local_heads * 4,
-                        )?;
-                        r.device.run(|| unsafe {
-                            if need_score {
-                                let max_groups = seq_end / 4;
-                                let tile_cap = (r.shared.idx_score_floats / max_groups.max(1)).max(1);
-                                for tile_start in (0..n).step_by(tile_cap) {
-                                    let tile_rows = (n - tile_start).min(tile_cap);
-                                    let abs_row = m.row_start + tile_start;
-                                    let q_rot_ptr = r
-                                        .shared
-                                        .idx_q_rot
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(tile_start * IDX_HEADS * IDX_DIM * 2)
-                                        .cast();
-                                    let w_out_ptr = r
-                                        .shared
-                                        .idx_w_out
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(tile_start * IDX_HEADS * 4)
-                                        .cast();
-                                    let lim_ptr = self
-                                        .w
-                                        .idx_limits
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(abs_row * 4)
-                                        .cast();
-                                    let pos_ptr = self
-                                        .w
-                                        .positions_i32
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(abs_row * 4)
-                                        .cast();
-                                    let slot_ptr = r
-                                        .shared
-                                        .idx_cand_slots
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(tile_start * CANDIDATE_TOPK * 4)
-                                        .cast();
-                                    let len_ptr = r
-                                        .shared
-                                        .idx_cand_lens
-                                        .buffer
-                                        .ptr
-                                        .cast::<u8>()
-                                        .wrapping_add(tile_start * 4)
-                                        .cast();
-                                    // `table_stride = 0`: every row reads shared `staging.identity_pt[0..]`.
-                                    r.programs.indexer_score_groups.launch(
-                                        &[
-                                            q_rot_ptr,
-                                            w_out_ptr,
-                                            self.staging.index.buffer.ptr,
-                                            self.staging.identity_pt.buffer.ptr,
-                                            lim_ptr,
-                                            r.shared.idx_scores.buffer.ptr,
-                                        ],
-                                        &[
-                                            Scalar::I32(tile_rows as i32),
-                                            Scalar::I32(max_groups as i32),
-                                            Scalar::I32(0),
-                                        ],
-                                        r.stream.raw,
-                                    )?;
-                                    r.programs.indexer_topk_expand.launch(
-                                        &[
-                                            r.shared.idx_scores.buffer.ptr,
-                                            pos_ptr,
-                                            self.staging.identity_pt.buffer.ptr,
-                                            slot_ptr,
-                                            len_ptr,
-                                        ],
-                                        &[
-                                            Scalar::I32(tile_rows as i32),
-                                            Scalar::I32(max_groups as i32),
-                                            Scalar::I32(0),
-                                        ],
-                                        r.stream.raw,
-                                    )?;
-                                    if self.capture_draft && tile_start + tile_rows == n {
-                                        let last_in_tile = tile_rows - 1;
-                                        let last_abs = m.row_start + n - 1;
-                                        let score_last = r
-                                            .shared
-                                            .idx_scores
-                                            .buffer
-                                            .ptr
-                                            .cast::<u8>()
-                                            .wrapping_add(last_in_tile * max_groups * 4)
-                                            .cast();
-                                        let pos_last = self
-                                            .w
-                                            .positions_i32
-                                            .buffer
-                                            .ptr
-                                            .cast::<u8>()
-                                            .wrapping_add(last_abs * 4)
-                                            .cast();
-                                        let lim_last = self
-                                            .w
-                                            .idx_limits
-                                            .buffer
-                                            .ptr
-                                            .cast::<u8>()
-                                            .wrapping_add(last_abs * 4)
-                                            .cast();
-                                        let half_bytes = GROUP_TOPK * 4;
-                                        self.ctx_progs.indexer_scored_topk.launch(
-                                            &[
-                                                score_last,
-                                                pos_last,
-                                                lim_last,
-                                                self.ex_buf.scores,
-                                                self.ex_buf.indices,
-                                            ],
-                                            &[
-                                                Scalar::I32(1),
-                                                Scalar::I32(max_groups as i32),
-                                                Scalar::I32(1),
-                                                Scalar::I32(0),
-                                            ],
-                                            r.stream.raw,
-                                        )?;
-                                        let dst_s_hi = CuteafdDeviceBuffer {
-                                            ptr: self.ex_buf.scores.cast::<u8>().wrapping_add(half_bytes).cast(),
-                                            bytes: half_bytes,
-                                            device_id: r.device.id,
-                                            flags: 0,
-                                        };
-                                        let dst_i_hi = CuteafdDeviceBuffer {
-                                            ptr: self.ex_buf.indices.cast::<u8>().wrapping_add(half_bytes).cast(),
-                                            bytes: half_bytes,
-                                            device_id: r.device.id,
-                                            flags: 0,
-                                        };
-                                        r.device.library.copy_d2d_async(
-                                            dst_s_hi,
-                                            self.staging.empty_cand_scores.buffer,
-                                            half_bytes,
-                                            r.stream.raw,
-                                        )?;
-                                        r.device.library.copy_d2d_async(
-                                            dst_i_hi,
-                                            self.staging.empty_cand_indices.buffer,
-                                            half_bytes,
-                                            r.stream.raw,
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                let pos_ptr = self
-                                    .w
-                                    .positions_i32
-                                    .buffer
-                                    .ptr
-                                    .cast::<u8>()
-                                    .wrapping_add(m.row_start * 4)
-                                    .cast();
-                                r.programs.indexer_topk_expand.launch(
-                                    &[
-                                        r.shared.idx_scores.buffer.ptr,
-                                        pos_ptr,
-                                        self.staging.identity_pt.buffer.ptr,
-                                        r.shared.idx_cand_slots.buffer.ptr,
-                                        r.shared.idx_cand_lens.buffer.ptr,
-                                    ],
-                                    &[Scalar::I32(n as i32), Scalar::I32(1), Scalar::I32(0)],
-                                    r.stream.raw,
-                                )?;
-                            }
-                            r.programs.mla_dsa_decode.launch(
-                                &[
-                                    query.ptr,
-                                    self.staging.kv.buffer.ptr,
-                                    r.shared.idx_cand_slots.buffer.ptr,
-                                    r.shared.idx_cand_lens.buffer.ptr,
-                                    self.w.dsa_cu_seqlens.buffer.ptr,
-                                    attn_out.ptr,
-                                    lse_out.ptr,
-                                    r.shared.attn_scratch.buffer.ptr,
-                                ],
-                                &[
-                                    Scalar::I32(n as i32),
-                                    Scalar::I32(n as i32),
-                                    Scalar::I64(CANDIDATE_TOPK as i64),
-                                    Scalar::I32(1),
-                                ],
-                                r.stream.raw,
-                            )?;
-                            if self.capture_draft {
-                                // Emit parity-split physical DFly2 recall slots for the member's last row
-                                // after `mla_dsa_decode` has consumed `idx_cand_slots`/`idx_cand_lens`.
-                                let last_abs = m.row_start + n - 1;
-                                let pos_last = self
-                                    .w
-                                    .positions_i32
-                                    .buffer
-                                    .ptr
-                                    .cast::<u8>()
-                                    .wrapping_add(last_abs * 4)
-                                    .cast();
-                                let pt_ptr = self
-                                    .w
-                                    .dsa_page_table
-                                    .buffer
-                                    .ptr
-                                    .cast::<u8>()
-                                    .wrapping_add(self.member_idx * self.ctx_pt_stride * 4)
-                                    .cast();
-                                let dst_draft = self
-                                    .ctx
-                                    .draft_slots
-                                    .buffer
-                                    .ptr
-                                    .cast::<u8>()
-                                    .wrapping_add(self.member_idx * CANDIDATE_TOPK * 4)
-                                    .cast();
-                                self.ctx_progs.indexer_merge_expand_owned.launch(
-                                    &[
-                                        self.ex_buf.scores,
-                                        self.ex_buf.indices,
-                                        pos_last,
-                                        pt_ptr,
-                                        r.shared.idx_cand_slots.buffer.ptr,
-                                        r.shared.idx_cand_lens.buffer.ptr,
-                                        dst_draft,
-                                    ],
-                                    &[
-                                        Scalar::I32(1),
-                                        Scalar::I32(self.ctx_pt_stride as i32),
-                                        Scalar::I32(self.rank as i32),
-                                        Scalar::I32(1),
-                                    ],
-                                    r.stream.raw,
-                                )?;
-                            }
-                            Ok(())
-                        })
-                    }
-
-                    fn commit(&mut self) -> Result<()> {
-                        let counts = self.plan.commit_counts[self.rank];
-                        let member_base =
-                            self.member_idx * CONTEXT_COMMIT_PLANES * 3 * self.commit_limit * 8;
-                        let list = |plane: usize, part: usize| -> Result<*const std::ffi::c_void> {
-                            let off = member_base + (plane * 3 + part) * self.commit_limit * 8;
-                            Ok(slice_buf(self.commit_buf, off, counts[plane].max(1) * 8)?
-                                .ptr
-                                .cast_const())
-                        };
-                        self.r.device.run(|| unsafe {
-                            if counts[0] > 0 {
-                                self.r.device.library.cuda_kv_cache_write_blocks_async(
-                                    self.staging.kv.buffer.ptr,
-                                    self.kv_pools[self.rank].ptr,
-                                    list(0, 0)?,
-                                    list(0, 1)?,
-                                    list(0, 2)?,
-                                    counts[0],
-                                    self.r.stream.raw,
-                                )?;
-                            }
-                            if counts[1] > 0 {
-                                self.r.device.library.cuda_kv_cache_write_blocks_async(
-                                    self.staging.index.buffer.ptr,
-                                    self.idx_pools[self.rank].ptr,
-                                    list(1, 0)?,
-                                    list(1, 1)?,
-                                    list(1, 2)?,
-                                    counts[1],
-                                    self.r.stream.raw,
-                                )?;
-                            }
-                            Ok(())
-                        })
-                    }
-
-                    fn output(&mut self) -> Result<()> {
-                        if !self.is_last_member {
-                            return Ok(());
-                        }
-                        self.r.device.run(|| {
-                            self.r.attn_out(self.p, self.layer, true, 2, self.local_heads, self.rows, StepPhase::Prefill)
-                        })
-                    }
-                }
-
-                let mut bindings = Bindings {
+                let bindings = Bindings {
                     r,
                     ctx_progs,
                     ctx,
@@ -4425,9 +4496,30 @@ impl<'a> Hy4Engine<'a> {
                     capture_draft,
                     m,
                     plan,
+                    wave_slot,
+                    bms: self.bms.as_deref().map(|ranks| (ranks, kv_rec_bytes, kv_page_bytes)),
                 };
-                gathered_prefill_with(&mut bindings)?;
+                all.push(bindings);
             }
+        }
+        match self.bms.as_deref().filter(|bms| bms.split()) {
+            // A BMS member in phases: both ranks gather it (each marking its gathers), then each
+            // produces, attends and commits; a seam owner's commit waits for its peer's gather (#483).
+            Some(_) => for member in 0..num_members {
+                for rank in 0..2 {
+                    let bindings = &mut all[rank * num_members + member];
+                    for owner in 0..2 { bindings.gather(owner)?; }
+                    bindings.r.bms.as_ref().context("Hy4-flash BMS rank without its BMS state")?.rank.finish_gather()?;
+                }
+                for rank in 0..2 {
+                    let bindings = &mut all[rank * num_members + member];
+                    bindings.produce()?;
+                    bindings.attention()?;
+                    bindings.commit()?;
+                    bindings.output()?;
+                }
+            },
+            None => for bindings in &mut all { gathered_prefill_with(bindings)?; },
         }
         Ok(())
     }

@@ -258,7 +258,9 @@ impl<'a> Hy4CacheRank<'a> {
         slice_buf(arena.buffer, slot * self.mark_bytes_per_slot, self.mark_bytes_per_slot)
     }
 
-    fn state_copy(&self, seq: usize, mark_slot: usize, len: usize, capture: bool) -> Result<()> {
+    /// `bms_live`: the open page's rows a capture keeps (`len`, or fewer on a ContextSplit rank
+    /// that does not own the open page, [`crate::shared::bms_kernels::rank_mark_live_len`]).
+    fn state_copy(&self, seq: usize, mark_slot: usize, len: usize, bms_live: usize, capture: bool) -> Result<()> {
         let mark = self.mark(mark_slot)?;
         let rec = self.formats.swa.record_bytes();
         let swa_mark_layer_bytes = (self.swa_ring.window as usize) * rec;
@@ -289,7 +291,7 @@ impl<'a> Hy4CacheRank<'a> {
             let saved = slice_buf(mark, offset, bytes)?;
             copies.push(if capture { (0, saved, live) } else { (0, live, saved) });
             if capture {
-                stale = segment.stale(len).map(|range| slice_buf(saved, range.start, range.len())).collect::<Result<_>>()?;
+                stale = segment.stale(bms_live).map(|range| slice_buf(saved, range.start, range.len())).collect::<Result<_>>()?;
             }
         }
         // SAFETY: disjoint active/mark regions fenced across all registered readers.
@@ -305,11 +307,17 @@ impl<'a> Hy4CacheRank<'a> {
     }
 
     pub(crate) fn capture(&self, seq: usize, mark_slot: usize, len: usize) -> Result<()> {
-        self.state_copy(seq, mark_slot, len, true)
+        self.state_copy(seq, mark_slot, len, len, true)
+    }
+
+    /// [`Self::capture`] on ContextSplit rank `rank` of a parity launch (#483).
+    pub(crate) fn capture_rank(&self, seq: usize, mark_slot: usize, len: usize, rank: usize, parity: bool) -> Result<()> {
+        let live = crate::shared::bms_kernels::rank_mark_live_len(len, rank, parity);
+        self.state_copy(seq, mark_slot, len, live, true)
     }
 
     pub(crate) fn restore(&self, mark_slot: usize, seq: usize, len: usize) -> Result<()> {
-        self.state_copy(seq, mark_slot, len, false)?;
+        self.state_copy(seq, mark_slot, len, len, false)?;
         self.pending_counts.borrow_mut()[seq].fill(len % 4);
         Ok(())
     }
@@ -750,8 +758,8 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
         if len != placement.len || len != placement.state_len {
             return Err("Hy4-flash snapshot frontier does not match committed causal state".into());
         }
-        for rank in &self.ranks {
-            rank.capture(placement.slot, slot.0 as usize, len)?;
+        for (index, rank) in self.ranks.iter().enumerate() {
+            rank.capture_rank(placement.slot, slot.0 as usize, len, index, self.parity)?;
         }
         Ok(())
     }

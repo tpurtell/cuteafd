@@ -331,13 +331,7 @@ impl ContextUnit {
     }
 }
 
-/// Only the parity owner of the open page has live staging rows after
-/// decode. Pass this effective length to shared BmsMarkSegment::stale (and
-/// eventually copy_open_page) when capturing: inactive ranks and aligned
-/// frontiers zero the entire mark segment.
-pub(crate) fn rank_mark_live_len(len: usize, rank: usize, parity: bool) -> usize {
-    if parity && len / PAGE % 2 != rank { len - len % PAGE } else { len }
-}
+pub(crate) use crate::shared::bms_kernels::rank_mark_live_len;
 
 /// Decode or verify metadata must fit one open page: the shared scheduler
 /// clamps proposal lengths, but direct golden/diagnostic callers must also

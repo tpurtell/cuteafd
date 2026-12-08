@@ -645,7 +645,12 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
             return Err("Hy4 snapshot frontier does not match committed length".into());
         }
         if self.ranks[0].bms.is_some() {
-            for rank in &self.ranks { rank.bms_mark_copy(placement.slot, slot.0 as usize, len, true)?; }
+            // A ContextSplit rank keeps the open page only when it owns it (#483): the peer's
+            // staging holds stale rows, so its segment is zeros.
+            for (index, rank) in self.ranks.iter().enumerate() {
+                let live = crate::shared::bms_kernels::rank_mark_live_len(len, index, self.parity);
+                rank.bms_mark_copy(placement.slot, slot.0 as usize, live, true)?;
+            }
         }
         Ok(())
     }

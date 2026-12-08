@@ -141,7 +141,7 @@ pub(crate) struct Hy4Backend<'a> {
     config: serde_json::Value,
     /// The engine's BMS seal launch (`MLA_KV_CACHE=i4m`, `i4m:i8`); the scheduler seals each
     /// page a host commit completes through it.
-    bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRank<'a>>>,
+    bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRanks<'a>>>,
 }
 
 impl<'a> Hy4Backend<'a> {

@@ -58,14 +58,6 @@ pub fn validate_kv_launch(
     if kv_format.int().is_none() {
         return Ok(());
     }
-    // BMS pages (#421) run on one GPU: ContextSplit's gathered prefill writes and attends a
-    // contiguous staging copy of the pages, which its seals do not cover yet.
-    if kv_format.is_bms() && gpus == 2 {
-        return Err(refused(
-            format!("Hy4 2-GPU MLA_KV_CACHE={kv_format} (BMS pages) needs ContextSplit gathered-prefill seals"),
-            "Use one GPU with BMS pages, or MLA_KV_CACHE=i4 or i4:i8 on two GPUs.",
-        ));
-    }
     if gpus == 2 {
         match attention {
             AttentionPlacement::Heads => {

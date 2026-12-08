@@ -537,6 +537,20 @@ impl Hy4Inputs {
                 "BMS staging-slot uploads", maximum),
             buffer(format!("hy4.cache.{gpu}.marks"), location, marks, Lifetime::TARGET, Category::Prefix,
                 "exact retained BMS open-page prefix marks", maximum),
+        ].into_iter().flatten().chain(self.gathered_seal_owners(gpu, &owners, maximum)?).collect())
+    }
+
+    /// A ContextSplit rank's second seal list, over its gathered-prefill staging (#483).
+    fn gathered_seal_owners(&self, gpu: usize, owners: &crate::families::hy4_bms::BmsOwners, maximum: u64)
+        -> Result<Vec<Component>, Refusal> {
+        use crate::families::hy4_bms::BmsOwners;
+        if !self.modes.iter().any(|m| *m == LayerMode::ContextSplit) { return Ok(Vec::new()); }
+        let bytes = owners.seal_bytes().map_err(refusal)?;
+        Ok([
+            buffer(BmsOwners::gathered_seal_list_id("hy4", gpu), Location::coordinator(gpu as u8), bytes, Lifetime::TARGET,
+                Category::Kv, cuteafd_core::KV_BMS_SEAL_LIST_OWNER, maximum),
+            buffer(BmsOwners::gathered_seal_upload_id("hy4", gpu), Location::PINNED, bytes, Lifetime::TARGET,
+                Category::Staging, "BMS seal list upload", maximum),
         ].into_iter().flatten().collect())
     }
 

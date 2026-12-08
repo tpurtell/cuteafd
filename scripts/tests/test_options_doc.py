@@ -458,7 +458,7 @@ def test_optional_levers_are_default_off_and_documented():
             elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
                 # Hy4-flash defaults to i8/i8; opt-in integer MLA records pair with SWA i8.
                 assert default == "family default"
-                assert ("`MLA_KV_CACHE=i8:i8`, `i4`, `i4:i8`, `i4m` or `i4m:i8` (BMS pages, one GPU) with "
+                assert ("`MLA_KV_CACHE=i8:i8`, `i4`, `i4:i8`, `i4m` or `i4m:i8` (BMS pages: one RTX, or two with ContextSplit) with "
                         "`SWA_KV_CACHE=i8`") in lever["enable"]
                 assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]
                 assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["i8", "bf16", "fp8"]

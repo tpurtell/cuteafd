@@ -50,12 +50,12 @@ family_kv_caches() {
     # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    # i4m and i4m:i8 are the opt-in BMS pages (one GPU).
+    # i4m and i4m:i8 are the opt-in BMS pages (one RTX, or two with ContextSplit).
     hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' ;;
     # The SWA-512 ring is an MLA record of its own: integer launches default to i8/i8 (and
     # pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; the ring's RoPE key follows
     # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16). The opt-in BMS pages
-    # (i4m, i4m:i8; one GPU) are DSA records only and pair with SWA_KV_CACHE=i8 likewise.
+    # (i4m, i4m:i8; one RTX or ContextSplit on two) are DSA records only and pair with SWA_KV_CACHE=i8 likewise.
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;
     qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' ;;

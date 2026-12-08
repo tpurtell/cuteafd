@@ -1514,7 +1514,7 @@ fn hy4_flash_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_pla
     Ok(())
 }
 
-/// BMS pages (#421): a 1- or 2-GPU plan stores i4m DSA pages only with their exported programs,
+/// BMS pages (#421, #483): a 1- or 2-GPU (ContextSplit) plan stores i4m DSA pages only with their exported programs,
 /// and charges each GPU the open-page staging as one named owner beside its writer and seal
 /// operands; the i4 plan of the same launch charges none of them.
 #[test]
@@ -1542,13 +1542,6 @@ fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
         for (plain, bms, ring) in [(I4, I4m, I8), (I4RopeI8, I4mRopeI8, I8RopeI8)] {
             let formats = KvFormats { dsa: bms, swa: ring };
             let programs = record_programs(formats, scope);
-            if gpus == 2 {
-                // Two GPUs wait for ContextSplit gathered-prefill seals, kernels or not.
-                let refused = plan(formats, &exported_manifest(&programs));
-                let hints = format!("{:?}", refused.hints);
-                assert!(!refused.placement_supported && hints.contains("gathered-prefill seals"), "{bms:?}: {hints}");
-                continue;
-            }
             // Today's builds export the i4 programs only: the BMS launch is refused.
             let today = exported_manifest(&record_programs(KvFormats { dsa: plain, swa: ring }, scope));
             let refused = plan(formats, &today);

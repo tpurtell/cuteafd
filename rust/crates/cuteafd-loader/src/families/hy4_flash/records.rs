@@ -93,10 +93,6 @@ impl KvFormats {
     /// record. Single-GPU (`whole`/`heads`) and 2-GPU `context` (ContextSplit, default) are
     /// qualified; 2-GPU `heads` remains allowed for BF16/FP8.
     pub fn check_attention_placement(self, gpus: usize, attention: crate::placement::AttentionPlacement) -> Result<()> {
-        // BMS pages (#421) run on one GPU: ContextSplit's gathered prefill attends a staging copy
-        // of the pages, which its seals do not cover yet.
-        ensure!(!(self.dsa.is_bms() && gpus == 2), "hy4_flash 2-GPU MLA_KV_CACHE={} (BMS pages) needs \
-            ContextSplit gathered-prefill seals; use one GPU, or MLA_KV_CACHE=i4 or i4:i8 on two GPUs", self.dsa);
         if self.has_int() && gpus == 2 && attention == crate::placement::AttentionPlacement::Heads {
             anyhow::bail!(
                 "hy4_flash integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) is not qualified with 2-GPU \
