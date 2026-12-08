@@ -86,7 +86,7 @@ fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
 fn bms_setup(args: &EngineArgs) -> bms::Setup {
     bms::Setup { gpus: 1 + usize::from(args.split_device.is_some()), decode_graphs: args.decode_graphs,
         graph_buckets_on: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
-        prefill_waves: usize::from(args.prefill_waves) }
+        prefill_waves: usize::from(args.prefill_waves), drafter: args.draft.is_some() || args.dspark }
 }
 
 /// A BMS launch (#419 stage 1) decodes graphless and prefills one unit at a time: an unset
@@ -1188,12 +1188,17 @@ mod draft_cli_tests {
             resolve_bms(&mut args);
             args
         };
-        let stage_one = bms::Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1 };
+        let stage_one = bms::Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1, drafter: false };
         assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m"])), stage_one);
         assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m:i8", "--decode-graphs", "true"])), stage_one);
         assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--prefill-waves", "2"])).prefill_waves, 2);
         assert!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--decode-graph-buckets", "on"])).graph_buckets_on);
         assert_eq!(bms_setup(&parse(&["--mla-kv-cache", "i4m", "--split-device", "1"])).gpus, 2);
+        // A drafter (DFlash2, ML4 mtp_dspark) is named for the gate to refuse (stage 2 aggregates taps).
+        for drafter in [&["--draft", "/drafter"][..], &["--dspark"][..]] {
+            let setup = bms_setup(&parse(&[&["--mla-kv-cache", "i4m"][..], drafter].concat()));
+            assert!(setup.drafter && setup.unsupported().unwrap().contains("SPECULATOR=off"), "{drafter:?}");
+        }
         // Every other record resolves as before.
         let fp8 = parse(&[]);
         assert!(fp8.decode_graphs && fp8.prefill_waves == 0);

@@ -47,7 +47,7 @@ fn resolve_bms(args: &mut EngineArgs) {
 fn bms_setup(args: &EngineArgs) -> super::glm5::bms::Setup {
     super::glm5::bms::Setup { gpus: 1 + usize::from(args.split_device.is_some()), decode_graphs: args.decode_graphs,
         graph_buckets_on: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
-        prefill_waves: args.prefill_waves }
+        prefill_waves: args.prefill_waves, drafter: args.draft.is_some() }
 }
 
 /// What GLM Flash's stage-1 BMS engine does not serve beyond [`super::glm5::bms::Setup`]: wide
@@ -698,6 +698,9 @@ mod draft_cli_tests {
         resolve_bms(&mut wide);
         assert_eq!(wide.prefill_waves, 2, "an explicit wave count stays for the gate to name");
         assert!(bms_setup(&wide).unsupported().is_some());
+        let mut drafted = parse(&["--mla-kv-cache", "i4m", "--draft", "/drafter"]);
+        resolve_bms(&mut drafted);
+        assert!(bms_setup(&drafted).unsupported().unwrap().contains("SPECULATOR=off"));
         let mut other = parse(&[]);
         resolve_bms(&mut other);
         assert!(other.decode_graphs && other.prefill_waves == 0, "other records resolve as before");

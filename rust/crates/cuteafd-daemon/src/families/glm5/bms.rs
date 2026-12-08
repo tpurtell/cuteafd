@@ -78,6 +78,9 @@ pub(crate) struct Setup {
     pub graph_buckets_on: bool,
     /// Prefill units in flight.
     pub prefill_waves: usize,
+    /// A drafter (GLM 5.3 DFlash2, ML4 `mtp_dspark`, GLM Flash dSpark or DFlash2) taps the
+    /// target's prefill rows.
+    pub drafter: bool,
 }
 
 impl Setup {
@@ -94,6 +97,13 @@ impl Setup {
                 set DECODE_GRAPHS=off and leave DECODE_GRAPH_BUCKETS off or auto")
         } else if self.prefill_waves != 1 {
             Some("its BMS engine prefills one unit at a time: set PREFILL_WAVES=1")
+        } else if self.drafter {
+            // A BMS prefill splits an outer chunk resuming mid-page into several engine steps,
+            // each rewriting the drafter's tap rows from zero, while serve updates the drafter
+            // once per outer chunk: earlier tap positions would be wrong until the taps are
+            // aggregated per BMS unit (#419 stage 2).
+            Some("its BMS engine serves without a drafter (prefill taps are not aggregated per BMS unit yet): \
+                set SPECULATOR=off")
         } else {
             None
         }
@@ -617,12 +627,13 @@ mod tests {
         require_programs("glm5", record, &exported(false), &programs).unwrap();
         // Every program exported: the stage-1 setup launches, every other setup is refused naming
         // what the engine does not serve (absent programs are still named first).
-        let stage_one = Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1 };
+        let stage_one = Setup { gpus: 1, decode_graphs: false, graph_buckets_on: false, prefill_waves: 1, drafter: false };
         require_launchable("glm5", record, &exported(false), &programs, Some(stage_one)).unwrap();
         for (setup, gap) in [(Setup { gpus: 2, ..stage_one }, "not a --split-device launch"),
             (Setup { decode_graphs: true, ..stage_one }, "set DECODE_GRAPHS=off"),
             (Setup { graph_buckets_on: true, ..stage_one }, "leave DECODE_GRAPH_BUCKETS off or auto"),
-            (Setup { prefill_waves: 2, ..stage_one }, "set PREFILL_WAVES=1")] {
+            (Setup { prefill_waves: 2, ..stage_one }, "set PREFILL_WAVES=1"),
+            (Setup { drafter: true, ..stage_one }, "set SPECULATOR=off")] {
             let error = require_launchable("glm5", record, &exported(false), &programs, Some(setup)).unwrap_err().to_string();
             assert!(error.contains("glm5 MLA_KV_CACHE=i4m:i8: this build exports the BMS programs, but its BMS engine")
                 && error.contains(gap), "{error}");
@@ -636,7 +647,7 @@ mod tests {
         assert!(error.contains("its engine does not stage, write or seal BMS latent pages yet"), "{error}");
         // Every other record launches whatever the setup.
         for &record in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
-            for setup in [Some(stage_one), Some(Setup { gpus: 2, decode_graphs: true, graph_buckets_on: true, prefill_waves: 4 }), None] {
+            for setup in [Some(stage_one), Some(Setup { gpus: 2, decode_graphs: true, graph_buckets_on: true, prefill_waves: 4, drafter: true }), None] {
                 require_launchable("glm5", record, &today, &[], setup).unwrap();
             }
         }

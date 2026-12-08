@@ -1684,11 +1684,18 @@ rows (`<prefix>_mla_bms_seal_from_<tag>`), and the seal list (`kv bms seal list`
 for the GQA families) is charged beside the staging. Every MLA family binds these three programs
 through one shared check of their operands, scalars and page geometry. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
 `layers` on two RTX), and Hy4 and Hy4-flash BMS run on one GPU. BMS launches never pack prefill
-calls, and a call resuming mid-page runs that page's rows as its own first unit. All of these
-families, GLM included, still refuse a BMS launch at engine startup when every program is
-exported, after naming any absent or mismatched one: GLM's engines do not launch the BMS writer
-and seals yet, and ERNIE's and Hy4's do not run the BMS latent pre-pass and attention readers,
-so either would serve pages nothing reads correctly. MiMo, Muse and MiniMax (`GQA_KV_CACHE`)
+calls, and a call resuming mid-page runs that page's rows as its own first unit. GLM 5.3 / ML4 and
+GLM Flash serve their BMS pages (unqualified until the #419 hardware gates pass) in one setup: one
+GPU holding every attention layer, decode without CUDA graphs (`DECODE_GRAPHS` is turned off;
+`DECODE_GRAPH_BUCKETS=on` is refused), `PREFILL_WAVES=1`, no drafter (`SPECULATOR=off`: prefill
+taps are not yet aggregated per BMS unit), `MAX_SEQUENCES` at most 64 (one open-page staging slot
+per request) and GLM Flash `DECODE_ROWS` at most 64; every other setup is refused at engine
+startup naming it, after any absent or mismatched program. Their fused record writers stage each
+request's open page and the two seals run around each latent layer's attention (ML4 seals a
+shared latent's final page after its last reader) and after every decode commit. ERNIE, Hy4 and
+Hy4-flash still refuse a BMS launch at engine startup when every program is exported, after
+naming any absent or mismatched one: their engines do not run the BMS latent pre-pass and
+attention readers, so they would serve pages nothing reads correctly. MiMo, Muse and MiniMax (`GQA_KV_CACHE`)
 size, admit and seal them (table below) and serve them once their build exports the BMS kernels:
 until then a launch naming one fails closed before any allocation, naming the programs
 `PROGRAMS.json` lacks. The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`

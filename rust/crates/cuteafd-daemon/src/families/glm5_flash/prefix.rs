@@ -1748,6 +1748,38 @@ mod rollback_tests {
         }
     }
 
+    /// Review #1362 nit: the 257-row case past the unit, explicitly. A fork at 257 rows shares the
+    /// whole first unit and copies a one-row tail of the source's second unit; on a recycled
+    /// destination unit full of poison, that copy writes the first page's one record, zeroes that
+    /// page's four headers and leaves every other byte as it was (the shared unit is untouched).
+    #[test]
+    fn bms_fork_at_257_rows_copies_a_one_row_second_unit_tail() {
+        let mut allocator = super::super::engine::Allocator::new(8 * 4, 2);
+        let source = allocator.admit(3 * super::UNIT_ROWS).unwrap();
+        let (fork, copy) = allocator.fork(&source, 257, 3 * super::UNIT_ROWS).unwrap();
+        let copy = copy.expect("a fork inside the second unit copies its tail");
+        assert_eq!(fork.units[0], source.units[0], "the whole first unit is shared");
+        assert_eq!((copy.from, copy.rows), (source.units[1], 1));
+        assert_eq!(copy.to, fork.units[1]);
+        let cfg = super::super::bms::tests_config();
+        let (record, page) = (cfg.record_bytes(), cfg.records_bytes(super::PAGE_ROWS));
+        let unit = super::UNIT_PAGES * page;
+        let (from, to) = (copy.from as usize, copy.to as usize);
+        let units = from.max(to) + 1;
+        let mut memory: Vec<u8> = (0..units * unit).map(|i| (i % 251) as u8 | 1).collect();
+        memory[to * unit..(to + 1) * unit].fill(0xEE);
+        let before = memory.clone();
+        apply(&mut memory, &super::record_tail_ops(record, page, from, to, copy.rows));
+        let dst = &memory[to * unit..(to + 1) * unit];
+        assert_eq!(&dst[..record], &before[from * unit..from * unit + record], "the one row's record");
+        assert!(dst[record..64 * record].iter().all(|&b| b == 0xEE), "rows past the copied row untouched");
+        assert!(dst[64 * record..page].iter().all(|&b| b == 0), "the open page's headers zeroed");
+        assert!(dst[page..].iter().all(|&b| b == 0xEE), "later pages of the unit untouched");
+        for other in (0..units).filter(|&u| u != to) {
+            assert_eq!(&memory[other * unit..(other + 1) * unit], &before[other * unit..(other + 1) * unit], "unit {other}");
+        }
+    }
+
     /// Without headers (`fp8`, `i8`, ...) a tail copy is the one copy of `rows` records it always was.
     #[test]
     fn headerless_tail_copies_stay_one_record_copy() {
