@@ -1670,7 +1670,7 @@ impl<'a> MimoEngine<'a> {
             self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
             self.step(&tables, tokens, if all_logits { t } else { 1 }, on_layer, forced, media, Some(placement.ring))?
         } else {
-            self.submit(|| self.step_units(placement, tokens, all_logits, media))?
+            self.step_units(placement, tokens, all_logits, media)?
         };
         placement.len += t;
         Ok(logits)
@@ -1683,7 +1683,7 @@ impl<'a> MimoEngine<'a> {
         let (t, start) = (tokens.len(), placement.len);
         ensure!(t > 0 && t <= self.prefill_capacity() && start + t <= self.max_context,
             "prefill of {t} rows at {start}");
-        self.submit(|| self.step_units_with(placement, tokens, false, Some(media), Some(scoring)))?;
+        self.step_units_with(placement, tokens, false, Some(media), Some(scoring))?;
         placement.len += t;
         Ok((self.weights.layers.len() == self.cfg.layers).then_some(crate::shared::probe::ScoreLogits::Recorded))
     }
@@ -1697,7 +1697,7 @@ impl<'a> MimoEngine<'a> {
             let (t, start) = (tokens.len(), placement.len);
             ensure!(t > 0 && t <= self.prefill_capacity() && start + t <= self.max_context,
                 "prefill of {t} rows at {start}");
-            self.submit(|| self.step_units_with(placement, tokens, false, None, Some(scoring)))?;
+            self.step_units_with(placement, tokens, false, None, Some(scoring))?;
             placement.len += t;
             return Ok((self.weights.layers.len() == self.cfg.layers)
                 .then_some(crate::shared::probe::ScoreLogits::Recorded));
@@ -1707,8 +1707,10 @@ impl<'a> MimoEngine<'a> {
             "teacher-forced prefill is one unit");
         let mut tables = placement.prefill_tables(t, self.max_context)?;
         self.bms_prefill_tables(&mut tables, placement, start..start + t, start + t)?;
+        // step owns its submission guard: keep its pure preflight outside the
+        // later diagnostic head's guard rather than nesting the submissions.
+        let output = self.step(&tables, tokens, 1, on_layer, forced, None, Some(placement.ring))?;
         self.submit(|| {
-            let output = self.step(&tables, tokens, 1, on_layer, forced, None, Some(placement.ring))?;
             if output.is_some() {
                 let workspace = self.workspace.borrow();
                 self.record_head(workspace.as_ref().context("MiMo scoring workspace")?, t, 0, scoring)?;
@@ -1764,30 +1766,34 @@ impl<'a> MimoEngine<'a> {
             let lists = tables.iter().map(|table| &table.seals).collect::<Vec<_>>();
             Ok::<_, anyhow::Error>((bms, bms.plan_prefill(tokens.len(), &[placement.ring], &lists)?))
         }).transpose()?;
-        self.graph_cycle_prefill();
-        self.prepare_scoring_prefill()?;
-        let owned = self.workspace.borrow();
-        let base = owned.as_ref().context("prefill workspace")?;
-        let peer_owned = self.peer.as_ref().map(|p| p.workspace.borrow());
-        let peer_base = peer_owned.as_ref().and_then(|p| p.as_ref());
-        let work = units.iter().map(|unit| base.unit_view(unit.slot, self.prefill_rows, self.cfg.hidden,
-            self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()?;
-        let peer_work = peer_base.map(|base| units.iter().map(|unit| base.unit_view(unit.slot,
-            self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()).transpose()?;
-        let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
-        self.prepare_tp2_route_step(&units.iter().map(|u| u.rows.len()).collect::<Vec<_>>())?;
-        let mut hooks = UnitHooks { engine: self, tokens, tables: &tables, work: &work,
-            peer_work: peer_work.as_deref(), media, all_logits, scoring, output: base, last: units.len() - 1, packed: None, prepared: prepared.as_ref(),
-        };
-        let result = run_prefill_units(&mut hooks, &units, waves);
-        self.unit_index.set(None);
-        result?;
-        self.finish_tp2_route_step()?;
-        self.graph_prefill_end()?;
-        drop(hooks);
-        if let Some(prepared) = prepared { prepared.finish()?; }
-        Ok((self.weights.layers.len() == self.cfg.layers).then(|| self.device_logits(base,
-            if all_logits { tokens.len() } else { 1 }, false)))
+        // Planning refusal is request-local: only start the terminal guard
+        // once every host table and rank plan has been accepted.
+        self.submit(|| {
+            self.graph_cycle_prefill();
+            self.prepare_scoring_prefill()?;
+            let owned = self.workspace.borrow();
+            let base = owned.as_ref().context("prefill workspace")?;
+            let peer_owned = self.peer.as_ref().map(|p| p.workspace.borrow());
+            let peer_base = peer_owned.as_ref().and_then(|p| p.as_ref());
+            let work = units.iter().map(|unit| base.unit_view(unit.slot, self.prefill_rows, self.cfg.hidden,
+                self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()?;
+            let peer_work = peer_base.map(|base| units.iter().map(|unit| base.unit_view(unit.slot,
+                self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk)).collect::<Result<Vec<_>>>()).transpose()?;
+            let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
+            self.prepare_tp2_route_step(&units.iter().map(|u| u.rows.len()).collect::<Vec<_>>())?;
+            let mut hooks = UnitHooks { engine: self, tokens, tables: &tables, work: &work,
+                peer_work: peer_work.as_deref(), media, all_logits, scoring, output: base, last: units.len() - 1, packed: None, prepared: prepared.as_ref(),
+            };
+            let result = run_prefill_units(&mut hooks, &units, waves);
+            self.unit_index.set(None);
+            result?;
+            self.finish_tp2_route_step()?;
+            self.graph_prefill_end()?;
+            drop(hooks);
+            if let Some(prepared) = prepared { prepared.finish()?; }
+            Ok((self.weights.layers.len() == self.cfg.layers).then(|| self.device_logits(base,
+                if all_logits { tokens.len() } else { 1 }, false)))
+        })
     }
 
     fn packed_program_inventory(&self) -> Vec<(String, crate::shared::prefill_packing::ProgramRows)> {
@@ -1881,6 +1887,30 @@ impl<'a> MimoEngine<'a> {
         ensure!(self.bms.is_none() || crate::shared::bms_seal::packable(&chunks),
             "MiMo packed BMS members {chunks:?} are not each one legal BMS unit");
         let segments = crate::shared::prefill_packing::plan(&chunks, &self.packed_limits())?;
+        // The immutable CPU member plan (including RoPE and seal bounds) must
+        // be accepted before entering the terminal submission guard. Device
+        // workspace views are attached only once that guard begins.
+        let mut members = sequences.iter().zip(&segments).map(|((p, tokens), &segment)| {
+            // Each member is its own prefill call, launched on its own: one BMS unit.
+            let mut tables = p.prefill_tables(tokens.len(), self.max_context)?;
+            self.bms_prefill_tables(&mut tables, p, p.len..p.len + tokens.len(), p.len + tokens.len())?;
+            let mut rope = vec![0; self.prefill_rows * (8 + 2 * self.cfg.rope_dim * 4)];
+            self.rope.fill(&tables.positions, self.prefill_rows, self.max_context, &mut rope)?;
+            Ok(PackedMember { segment, tables, views: Vec::new(), rope })
+        }).collect::<Result<Vec<_>>>()?;
+        validate_packed_members(&members, &chunks)?;
+        let tokens = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect::<Vec<_>>();
+        // Begin's upload is harmless; each attention segment replaces it on its consumer stream.
+        let tables = [members[0].tables.clone()];
+        let units = [Unit { index: 0, sequence: 0, rows: 0..tokens.len(), layers: 0..self.cfg.layers,
+            slot: 0, barrier: false, segments: segments.iter().enumerate().map(|(sequence, s)| UnitSegment {
+                sequence, rows: s.first..s.end_row(), tokens: s.start..s.start + s.rows,
+                prompt_end: false, snapshot: false, head: true }).collect() }];
+        let planned = self.bms.as_ref().map(|bms| {
+            let lists = members.iter().map(|member| &member.tables.seals).collect::<Vec<_>>();
+            let slots = sequences.iter().map(|(placement, _)| placement.ring).collect::<Vec<_>>();
+            Ok::<_, anyhow::Error>((bms, bms.plan_prefill(tokens.len(), &slots, &lists)?))
+        }).transpose()?;
         self.submit(|| {
             self.graph_cycle_prefill();
             self.prepare_scoring_prefill()?;
@@ -1890,30 +1920,12 @@ impl<'a> MimoEngine<'a> {
             let work = [base.unit_view(0, self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk)?];
             let peer_work = peer_owned.as_ref().and_then(|p| p.as_ref()).map(|base|
                 base.unit_view(0, self.prefill_rows, self.cfg.hidden, self.cfg.rope_dim, self.cfg.topk).map(|w| [w])).transpose()?;
-            let members = sequences.iter().zip(&segments).map(|((p, tokens), &segment)| {
-                // Each member is its own prefill call, launched on its own: one BMS unit.
-                let mut tables = p.prefill_tables(tokens.len(), self.max_context)?;
-                self.bms_prefill_tables(&mut tables, p, p.len..p.len + tokens.len(), p.len + tokens.len())?;
-                let mut rope = vec![0; self.prefill_rows * (8 + 2 * self.cfg.rope_dim * 4)];
-                self.rope.fill(&tables.positions, self.prefill_rows, self.max_context, &mut rope)?;
-                let views = std::iter::once(&work[0]).chain(peer_work.as_ref().map(|w| &w[0]))
+            for member in &mut members {
+                let segment = member.segment;
+                member.views = std::iter::once(&work[0]).chain(peer_work.as_ref().map(|w| &w[0]))
                     .map(|w| w.member_view(segment.first, segment.rows, self.cfg.hidden, self.cfg.topk))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(PackedMember { segment, tables, views, rope })
-            }).collect::<Result<Vec<_>>>()?;
-            validate_packed_members(&members, &sequences.iter().map(|(p, tokens)| (p.len, tokens.len())).collect::<Vec<_>>())?;
-            let tokens = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect::<Vec<_>>();
-            // Begin's upload is harmless; each attention segment replaces it on its consumer stream.
-            let tables = [members[0].tables.clone()];
-            let units = [Unit { index: 0, sequence: 0, rows: 0..tokens.len(), layers: 0..self.cfg.layers,
-                slot: 0, barrier: false, segments: segments.iter().enumerate().map(|(sequence, s)| UnitSegment {
-                    sequence, rows: s.first..s.end_row(), tokens: s.start..s.start + s.rows,
-                    prompt_end: false, snapshot: false, head: true }).collect() }];
-            let planned = self.bms.as_ref().map(|bms| {
-                let lists = members.iter().map(|member| &member.tables.seals).collect::<Vec<_>>();
-                let slots = sequences.iter().map(|(placement, _)| placement.ring).collect::<Vec<_>>();
-                Ok::<_, anyhow::Error>((bms, bms.plan_prefill(tokens.len(), &slots, &lists)?))
-            }).transpose()?;
+            }
             let prepared = planned.map(|(bms, plan)| bms.issue(plan)).transpose()?;
             self.prepare_tp2_route_step(&[tokens.len()])?;
             let mut hooks = UnitHooks { engine: self, tokens: &tokens, tables: &tables, work: &work,
@@ -1924,13 +1936,15 @@ impl<'a> MimoEngine<'a> {
             result?;
             self.finish_tp2_route_step()?;
             self.graph_prefill_end()?;
+            // Every rank's attention, FFN and route producer has been issued.
+            // The following heads/callbacks consume result rows, not seal banks.
+            drop(hooks);
+            if let Some(prepared) = prepared { prepared.finish()?; }
             for (placement, tokens) in sequences.iter_mut() { placement.len += tokens.len(); }
             let outcomes = crate::shared::prefill_packing::finish_members(sequences.len(), |i| {
                 self.launch_head(&work[0], segments[i].end_row(), 1, false)?;
                 Ok(self.device_logits(&work[0], 1, false))
             }, on_logits)?;
-            drop(hooks);
-            if let Some(prepared) = prepared { prepared.finish()?; }
             Ok((segments, outcomes))
         })
     }
@@ -1993,8 +2007,10 @@ impl<'a> MimoEngine<'a> {
             })();
             match result {
                 Ok(result) => {
-                    self.graph_end_of_step()?;
+                    // step_inner and finish_tp2_route_step completed host issue;
+                    // graph bookkeeping no longer needs the prepared lists.
                     if let Some(prepared) = prepared { prepared.finish()?; }
+                    self.graph_end_of_step()?;
                     Ok(result)
                 }
                 Err(error) => { self.graph_abandon(); Err(error) }
@@ -3653,7 +3669,7 @@ mod tests {
         let source = include_str!("engine.rs");
         let entry = source.split_once("    pub(crate) fn prefill_streamed_scoring(").unwrap().1
             .split_once("\n    }").unwrap().0;
-        assert!(entry.contains("self.submit(|| self.step_units_with("));
+        assert!(entry.contains("self.step_units_with(") && !entry.contains("self.submit(||"));
         let units = source.split_once("    fn step_units_with(").unwrap().1
             .split_once("\n    }").unwrap().0;
         assert!(units.contains("sequence_units(tokens.len(), self.prefill_rows, waves,"));
@@ -3663,6 +3679,73 @@ mod tests {
         let head = source.split_once("    fn record_head(").unwrap().1.split_once("\n    }").unwrap().0;
         assert!(head.contains("head_spans(rows, w.logits_rows.min(DECODE_ROWS))"));
         assert!(head.find("self.launch_head(").unwrap() < head.find("scoring.record(").unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_preflight_refusal_stays_outside_terminal_submission() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::{experts::rtx::pair, prefill_packing};
+        // A real packed plan fixture; malformed sequence positions are refused
+        // before the terminal guard, so the same guard remains usable for the
+        // corrected request. The test has no device or queue operands.
+        let chunks = [(0, 64), (64, 64)];
+        let placements = [MimoPlacement { pages: vec![8, 9], ring: 0, len: 0 },
+            MimoPlacement { pages: vec![10, 11], ring: 1, len: 64 }];
+        let segments = prefill_packing::plan(&chunks, &prefill_packing::Limits {
+            rows: 128, chunk_rows: 128, max_context: 256, taps: None })?;
+        let mut members = placements.iter().zip(segments).map(|(p, segment)| Ok(PackedMember {
+            tables: p.prefill_tables(segment.rows, 256)?, segment, views: Vec::new(), rope: Vec::new(),
+        })).collect::<Result<Vec<_>>>()?;
+        let terminal = Cell::new(false);
+        let submitted = Cell::new(0);
+        let guarded = |members: &[PackedMember<'_>]| -> Result<()> {
+            validate_packed_members(members, &chunks)?;
+            pair::submit(|| { ensure!(!terminal.get(), "terminal"); Ok(()) },
+                || { terminal.set(true); Ok(()) }, || { submitted.set(submitted.get() + 1); Ok(()) })
+        };
+        let first = members[0].tables.positions[0];
+        members[0].tables.positions[0] = 1;
+        assert!(guarded(&members).is_err());
+        assert!(!terminal.get());
+        assert_eq!(submitted.get(), 0);
+        members[0].tables.positions[0] = first;
+        guarded(&members)?;
+        assert!(!terminal.get());
+        assert_eq!(submitted.get(), 1);
+
+        // Tie the fixture's boundary to all production paths: neither the
+        // outer public entry nor the CPU plan itself starts a guarded body.
+        let source = include_str!("engine.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let method = |name: &str| source.split_once(name).unwrap().1.split_once("\n    }\n").unwrap().0;
+        for route in ["    fn step_units_with(", "    pub(crate) fn prefill_packed(", "    fn step(&self, tables: &StepTables"] {
+            let m = method(route);
+            let preflight = m.find("bms.plan_prefill(").unwrap();
+            let guarded = m.find("self.submit(|| {").unwrap();
+            let upload = m.find("bms.issue(plan)").unwrap();
+            assert!(preflight < guarded && guarded < upload, "{route}");
+            assert!(upload < m.find("self.prepare_tp2_route_step(").unwrap(), "{route}");
+        }
+        for route in ["    pub fn prefill_media_device(", "    pub(crate) fn prefill_streamed_scoring("] {
+            assert!(!method(route).contains("self.submit(||"), "{route}");
+        }
+        let consumer = method("    pub(crate) fn prefill_consumer(");
+        assert!(consumer.find("self.step_units_with(").unwrap() < consumer.find("self.submit(||").unwrap());
+        assert!(consumer.find("self.step(&tables").unwrap() < consumer.find("self.submit(||").unwrap());
+        let packed = method("    pub(crate) fn prefill_packed(");
+        assert!(packed.find("validate_packed_members(").unwrap() < packed.find("self.submit(||").unwrap());
+        assert!(packed.find("self.finish_tp2_route_step()").unwrap() < packed.find("prepared.finish()").unwrap());
+        assert!(packed.find("prepared.finish()").unwrap() < packed.find("prefill_packing::finish_members(").unwrap());
+        // Serving wrappers must not reintroduce an encompassing terminal
+        // guard around those engine entries. Their later device consumers
+        // remain guarded, including separate cold-replay partial-append work.
+        let serving = include_str!("serve.rs");
+        let group = serving.split_once("fn prefill_group(").unwrap().1.split_once("\nfn prefill_one(").unwrap().0;
+        assert!(group.find("engine.prefill_packed(").unwrap() < group.find("engine.submit(||").unwrap());
+        let single = serving.split_once("fn prefill_one(").unwrap().1.split_once("\nfn complete_prefill_chunk(").unwrap().0;
+        assert!(!single.contains("isolated_phases(&engine.profile, || engine.submit"));
+        let ordinary = single.split_once("engine.prefill_media_device(").unwrap().1;
+        assert!(ordinary.contains("engine.submit(|| consume_prefill_chunk("));
         Ok(())
     }
 
