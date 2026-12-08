@@ -232,3 +232,13 @@ def test_record_store_reads_an_index_with_unaligned_offsets(tmp_path):
     (directory / "index.json").write_text(json.dumps([entry]))
     _, values = next(j.RecordStore.load(directory, verify=True).records())
     assert torch.equal(values["ids"], first) and torch.equal(values["hidden"], second)
+
+
+def test_record_store_keeps_a_record_of_only_empty_tensors(tmp_path):
+    store = j.RecordStore(tmp_path / "e", durable=True)
+    store.append(dict(ids=torch.empty(0, dtype=torch.int64), hidden=torch.empty(0, 3)))
+    store.append(dict(ids=torch.arange(2)))
+    store.complete()
+    loaded = list(j.RecordStore.load(tmp_path / "e", verify=True).records())
+    assert loaded[0][1]["ids"].shape == (0,) and loaded[0][1]["hidden"].shape == (0, 3)
+    assert torch.equal(loaded[1][1]["ids"], torch.arange(2))
