@@ -77,7 +77,8 @@ pub(super) fn propose(sequences: &mut [DraftSeq<'_, Placement, Request>], timing
         let predictions = run(&members)?;
         ensure!(predictions.len() == group.len(), "ERNIE draft result inventory");
         for ((index, _), p) in group.iter().zip(predictions) {
-            let depth = sequences[*index].depth;
+            // An invalid tail is never verified: the member keeps its valid prefix (#492).
+            let depth = sequences[*index].depth.min(p.valid);
             proposals[*index].extend_from_slice(&p.ids[..depth]);
             scores[*index].extend_from_slice(&p.probabilities[..depth]);
         }
@@ -299,7 +300,7 @@ mod tests {
         let mut timing = DraftTiming::default();
         let ids = propose(&mut inputs, &mut timing, 1024, 64, |members| {
             assert!(members.len() <= MEMBERS);
-            Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH] }).collect())
+            Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH], valid: WIDTH }).collect())
         })?;
         assert!(ids[0].is_empty() && inputs[0].seq.scores().is_none());
         for (i,result) in ids.iter().enumerate().skip(1) {
@@ -324,12 +325,42 @@ mod tests {
         let mut timing = DraftTiming::default();
         let ids = propose(&mut inputs, &mut timing, 1024, 64, |members| {
             assert_eq!(members.len(), 16);
-            Ok(members.iter().map(|m| Prediction { ids: [m.anchor; WIDTH], probabilities: [0.75; WIDTH] }).collect())
+            Ok(members.iter().map(|m| Prediction { ids: [m.anchor; WIDTH], probabilities: [0.75; WIDTH], valid: WIDTH }).collect())
         })?;
         assert_eq!(timing.steps, 1);
         for (i, result) in ids.iter().enumerate() {
             assert_eq!(result, &vec![100 + placements[i].slot as u32; inputs[i].depth]);
         }
+        Ok(())
+    }
+
+    /// #492: a NaN-poisoned member (non-finite probabilities from NaN taps, or a
+    /// corrupt id) proposes only its valid prefix; its wave neighbours keep
+    /// their full proposals and nothing fails.
+    #[test]
+    fn ernie_invalid_member_proposal_keeps_valid_prefix_without_failing_the_wave() -> Result<()> {
+        let placements = (0..4).map(|slot| Placement { slot, len: 128, state_len: 128, pending: false, units: Vec::new() })
+            .collect::<Vec<_>>();
+        let mut requests = placements.iter().map(|p| Request { end: p.len, anchor: Some(10 + p.slot as u32), scores: Vec::new() })
+            .collect::<Vec<_>>();
+        let mut inputs = requests.iter_mut().zip(&placements).map(|(seq, placement)| DraftSeq { placement, seq, depth: WIDTH })
+            .collect::<Vec<_>>();
+        let mut timing = DraftTiming::default();
+        let ids = propose(&mut inputs, &mut timing, 1024, 64, |members| Ok(members.iter().map(|m| {
+            let mut row = Prediction { ids: [m.anchor; WIDTH], probabilities: [0.5; WIDTH], valid: WIDTH };
+            match m.slot {
+                1 => row.probabilities = [f32::NAN; WIDTH],
+                2 => row.probabilities[3] = f32::NAN,
+                3 => row.ids[1] = u32::MAX,
+                _ => {}
+            }
+            wave::tests::validated_for_test(row, m.slot)
+        }).collect()))?;
+        assert_eq!(ids[0], vec![10; WIDTH]);
+        assert!(ids[1].is_empty() && inputs[1].seq.scores().is_none(), "an all-NaN member verifies its anchor only");
+        assert_eq!(ids[2], vec![12; 3]);
+        assert_eq!(inputs[2].seq.scores().unwrap(), &[0.5; 3]);
+        assert_eq!(ids[3], vec![13; 1]);
         Ok(())
     }
 

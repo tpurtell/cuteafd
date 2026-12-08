@@ -8,9 +8,14 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::dspark::{DraftWindow, MEMBERS, WIDTH}};
 use cuteafd_loader::families::ernie55_flash::{fit::{DraftRank, DRAFT_EXPERT_ROWS as ROWS, WAVE_INPUT_BYTES}, execution::PairTransportAdmission};
 
+/// ERNIE 5.5 Flash vocabulary: target embedding rows and dSpark head rows.
+const VOCAB: usize = 201216;
+
 #[derive(Clone, Copy)]
 pub(super) struct Member { pub slot: usize, pub end: u64, pub anchor: u32 }
-pub(super) struct Prediction { pub ids: [u32; WIDTH], pub probabilities: [f32; WIDTH] }
+/// One member's proposal. `valid` leading positions have in-vocabulary ids and
+/// finite probabilities; the scheduler never verifies past them (#492).
+pub(super) struct Prediction { pub ids: [u32; WIDTH], pub probabilities: [f32; WIDTH], pub valid: usize }
 
 struct PackedWave {
     tokens: [u32; ROWS],
@@ -20,11 +25,11 @@ struct PackedWave {
 }
 impl PackedWave {
     fn new(members: &[Member], noise: u32, phase_rows: usize) -> Result<Self> {
-        ensure!(noise < 201216 && (1..=1048576).contains(&phase_rows), "ERNIE wave model geometry");
+        ensure!((noise as usize) < VOCAB && (1..=1048576).contains(&phase_rows), "ERNIE wave model geometry");
         let slots = members.iter().map(|m| (m.slot, m.end)).collect::<Vec<_>>();
         let mut out = Self { tokens: [noise; ROWS], positions: [0; ROWS], windows: DraftWindow::wave(&slots)?, anchors: [-1; MEMBERS] };
         for (i, m) in members.iter().enumerate() {
-            ensure!(m.anchor < 201216 && m.end.checked_add(WIDTH as u64).is_some_and(|end| end <= phase_rows as u64),
+            ensure!((m.anchor as usize) < VOCAB && m.end.checked_add(WIDTH as u64).is_some_and(|end| end <= phase_rows as u64),
                 "ERNIE proposal anchor or absolute position exceeds admission");
             out.tokens[i * WIDTH] = m.anchor;
             out.anchors[i] = m.anchor as i32;
@@ -106,15 +111,14 @@ impl<'a> WaveIo<'a> {
             let first = m * (WIDTH + 1) * 4;
             let anchor = u32::from_ne_bytes(tokens[first..first + 4].try_into()?);
             ensure!(anchor == member.anchor, "ERNIE proposal anchor changed");
-            let mut row = Prediction { ids: [0; WIDTH], probabilities: [0.; WIDTH] };
+            let mut row = Prediction { ids: [0; WIDTH], probabilities: [0.; WIDTH], valid: 0 };
             for i in 0..WIDTH {
                 let at = first + (i + 1) * 4;
                 row.ids[i] = u32::from_ne_bytes(tokens[at..at + 4].try_into()?);
                 let at = (m * WIDTH + i) * 4;
                 row.probabilities[i] = f32::from_ne_bytes(scores[at..at + 4].try_into()?);
-                ensure!(row.ids[i] < 201216 && (0.0..=1.0).contains(&row.probabilities[i]), "invalid ERNIE proposal output");
             }
-            out.push(row);
+            out.push(validated(row, member.slot));
         }
         Ok(out)
     }
@@ -128,6 +132,14 @@ impl Drop for WaveIo<'_> {
             );
         }
     }
+}
+/// A non-finite drafter state (NaN taps from the target) or a corrupt id
+/// costs that member its speculation from the first bad position; the wave's
+/// device work completed, so it never fails the wave or stops the scheduler.
+fn validated(mut row: Prediction, slot: usize) -> Prediction {
+    row.valid = crate::shared::draft::valid_proposal_len(&row.ids, VOCAB, Some(&row.probabilities));
+    if row.valid < WIDTH { crate::shared::draft::note_invalid_proposal("ernie55_flash", slot, row.valid, WIDTH); }
+    row
 }
 fn check_frontiers(ctx: &DraftContext<'_>, members: &[Member]) -> Result<()> {
     for member in members { ensure!(ctx.frontier(member.slot)?.unwrap_or(0) == member.end, "ERNIE stale proposal frontier"); }
@@ -232,8 +244,28 @@ pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::families::ernie55_flash) fn validated_for_test(row: Prediction, slot: usize) -> Prediction {
+        validated(row, slot)
+    }
+
+    #[test]
+    fn ernie_invalid_proposal_output_is_a_member_value_not_a_wave_error() {
+        let row = |ids: [u32; WIDTH], probabilities: [f32; WIDTH]| validated(Prediction { ids, probabilities, valid: 0 }, 0).valid;
+        assert_eq!(row([7; WIDTH], [0.5; WIDTH]), WIDTH);
+        assert_eq!(row([7; WIDTH], [f32::NAN; WIDTH]), 0);
+        let mut ids = [7; WIDTH];
+        ids[2] = VOCAB as u32;
+        assert_eq!(row(ids, [0.5; WIDTH]), 2);
+        let mut probabilities = [0.5; WIDTH];
+        probabilities[5] = 1.0 + f32::EPSILON;
+        assert_eq!(row([7; WIDTH], probabilities), 5);
+        // The wave reports values; it has no proposal-output error left to stop the scheduler with.
+        let source = include_str!("wave.rs");
+        assert!(!source.contains(&["invalid ERNIE ", "proposal output"].concat()));
+    }
     #[test]
     fn ernie_fixed_proposal_wave_packs_noise_and_absolute_positions() -> Result<()> {
         let cfg = ErnieConfig::from_hf(&serde_json::from_str(include_str!(

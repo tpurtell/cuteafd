@@ -1634,23 +1634,25 @@ impl<'a> Drafter<'a> {
         let mut ids = vec![0u8; depth * count * 4];
         let bytes = ids.len();
         s0.copy_d2h(&mut ids, slice_buf(r0.b("greedy_ids"), 0, bytes)?)?;
-        members
+        // A token outside the vocabulary (a non-finite draft row) ends that member's
+        // proposal; the target verifies its valid prefix and serving continues (#492).
+        Ok(members
             .iter()
             .enumerate()
             .map(|(member, m)| {
-                (0..m.depth)
+                let tokens: Vec<u32> = (0..m.depth)
                     .map(|step| {
                         let off = (step * count + member) * 4;
-                        let token = u32::from_le_bytes(ids[off..off + 4].try_into().unwrap());
-                        ensure!(
-                            (token as usize) < 120_832,
-                            "DFly2 invalid draft token {token}"
-                        );
-                        Ok(token)
+                        u32::from_le_bytes(ids[off..off + 4].try_into().unwrap())
                     })
-                    .collect()
+                    .collect();
+                let valid = crate::shared::draft::valid_proposal_len(&tokens, 120_832, None);
+                if valid < tokens.len() {
+                    crate::shared::draft::note_invalid_proposal("hy4_flash", m.slot, valid, tokens.len());
+                }
+                tokens[..valid].to_vec()
             })
-            .collect()
+            .collect())
     }
 }
 

@@ -1482,7 +1482,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 let first = match first {
                     Ok(first) => first,
                     Err(error) => {
+                        // The client hears why (a non-finite retained row), never a bare EOF.
                         tracing::warn!("{error:#}");
+                        let _ = p.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
                         release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                         continue;
                     }
@@ -1737,6 +1739,15 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             }
         }
     };
+    // A drafted id outside the vocabulary is a bad value, not a scheduler fault:
+    // that sequence verifies only the proposal before it (#492).
+    for (a, tokens) in active.iter().zip(proposals.iter_mut()) {
+        let valid = crate::shared::draft::valid_proposal_len(tokens, geometry.vocab_size, None);
+        if valid < tokens.len() {
+            crate::shared::draft::note_invalid_proposal(geometry.family, a.placement.slot().max(0) as usize, valid, tokens.len());
+            tokens.truncate(valid);
+        }
+    }
     let trace_neural = trace.as_ref().map(|_| proposals.clone());
     let trace_copy = trace.as_ref().map(|_| active.iter().zip(&proposals).map(|(a, p)|
         crate::shared::draft::copy::trace_window(&a.history, p.len() + crate::shared::draft::copy::COPY_EXTENSION))
@@ -2567,6 +2578,8 @@ mod probed_decode_tests {
         sealer: Option<crate::shared::bms_seal::RecordingSealer>,
         /// Every served step's sequences: first row, rows, and pages sealed when it ran.
         rounds: RefCell<Vec<(usize, usize, usize)>>,
+        /// This slot's drafts carry an id outside the vocabulary from their second position.
+        poison: Cell<Option<i32>>,
     }
 
     /// Row logits: greedy argmax `(slot + position) % VOCAB`, every row distinct.
@@ -2647,8 +2660,9 @@ mod probed_decode_tests {
         /// Drafts the target's own greedy continuation, so every draft is accepted.
         fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>)
             -> Result<Vec<Vec<u32>>> {
-            Ok(sequences.iter().map(|seq| (0..seq.depth)
-                .map(|k| ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32).collect()).collect())
+            Ok(sequences.iter().map(|seq| (0..seq.depth).map(|k| if k > 0 && self.poison.get() == Some(seq.placement.slot) {
+                VOCAB as u32 + k as u32 } else { ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32 })
+                .collect()).collect())
         }
         fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
         fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
@@ -2683,7 +2697,7 @@ mod probed_decode_tests {
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
-            sealer: None, rounds: RefCell::default() };
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         for (pass, failed) in [
             (Err(anyhow::anyhow!("head failure after target advance")), true),
@@ -2752,7 +2766,7 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
         let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
-            sealer: None, rounds: RefCell::default() };
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
         let family = Family::default();
@@ -2806,6 +2820,60 @@ mod probed_decode_tests {
         Ok(())
     }
 
+    /// #492: a drafter that proposes ids outside the vocabulary (a NaN draft row) costs
+    /// its sequence the invalid tail of that proposal only. The round still serves, the
+    /// scheduler keeps running, and the generated tokens are the clean run's.
+    #[test]
+    fn invalid_draft_ids_truncate_the_proposal_and_never_stop_the_round() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut generated = Vec::new();
+        for poison in [None, Some(0)] {
+            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+                profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+                sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
+            let geometry = engine.geometry();
+            let family = Family::default();
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+                entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+            let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+            let (mut request, mut receive) = request(&dir, 0, None);
+            request.job.max_tokens = 40;
+            let mut active = vec![request];
+            let mut policy = Some(Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3,
+                cuteafd_core::HeadScore::None));
+            let lanes = crate::shared::serve::lanes::LaneSet::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+                stats: VerifyStats::new(geometry.decode_rows) };
+            let (mut free, mut trace) = (Vec::new(), None);
+            for _ in 0..100 {
+                let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+                    Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
+                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    .context("an invalid proposal must not fail the round")?;
+                if finished[0] { break; }
+            }
+            assert_eq!(active[0].generated, 40);
+            while let Ok(event) = receive.try_recv() { assert!(event.is_ok(), "no request failure"); }
+            let rounds = engine.rounds.take();
+            match poison {
+                None => assert!(rounds.iter().any(|&(_, rows, _)| rows == 4), "clean rounds speculate"),
+                // The anchor and the one valid draft before the bad id.
+                Some(_) => assert!(rounds.iter().all(|&(_, rows, _)| rows <= 2) && rounds.iter().any(|&(_, rows, _)| rows == 2)),
+            }
+            generated.push(active[0].history.clone());
+        }
+        assert_eq!(generated[0], generated[1], "truncation changes rounds, never tokens");
+        Ok(())
+    }
+
     /// RFC #402 C4/C5 through the shared round: over BMS pages every verify window ends in its
     /// anchor's page and sees the pages below it sealed, and each completed page is sealed once,
     /// at the commit that completed it. Without BMS pages nothing seals and windows cross page
@@ -2825,7 +2893,7 @@ mod probed_decode_tests {
         for bms in [false, true] {
             let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
-                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default() };
+                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             let geometry = engine.geometry();
             let family = Family::default();
             let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
@@ -2891,7 +2959,7 @@ mod probed_decode_tests {
         for bms in [false, true] {
             let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
-                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default() };
+                sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
                 (10, 4, vec![(10, 4, 0)])] {
                 let mut placement = Placed { len: start, slot: 3, pages: vec![40, 41, 42] };
@@ -2927,7 +2995,7 @@ mod probed_decode_tests {
         let library = fixture.load()?;
         let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
-            sealer: Some(RecordingSealer::default()), rounds: RefCell::default() };
+            sealer: Some(RecordingSealer::default()), rounds: RefCell::default(), poison: Cell::new(None) };
         let rows = [1u32; 8];
         // (start, length the placement was left at, kept): a verify of 60..68 rejected after
         // three rows; a poisoned member at 62..70; a member at 63 whose one kept row fills page 0.

@@ -6,6 +6,8 @@ pub(crate) struct StagedChunks {
     library: Arc<NativeLibrary>,
     before: Vec<(i32, usize)>,
     costs: Vec<u64>,
+    /// Each held slab's own measured pin charge, parallel to `buffers` until sealing.
+    charges: VecDeque<Vec<u64>>,
     pub(super) buffers: VecDeque<CuteafdHostBuffer>,
     pub(super) chunk_bytes: usize,
     pub(super) mapping: Option<HostMapping>,
@@ -17,7 +19,7 @@ impl StagedChunks {
         let before = devices.iter().map(|&id| {
             Device { library: &library, id }.run(|| Ok((id, library.cuda_physical_memory_info()?.0)))
         }).collect::<Result<_>>()?;
-        Ok(Self { library, before, costs: vec![0; devices.len()], buffers: VecDeque::new(), chunk_bytes: 0, mapping: None })
+        Ok(Self { library, before, costs: vec![0; devices.len()], charges: VecDeque::new(), buffers: VecDeque::new(), chunk_bytes: 0, mapping: None })
     }
 
     pub(crate) fn bytes(&self) -> u64 { (self.buffers.len() * self.chunk_bytes) as u64 }
@@ -38,7 +40,8 @@ impl StagedChunks {
             let buffer = self.buffers.back_mut().context("missing staged prefix backing")?;
             self.library.free_host_buffer(buffer)?;
             self.buffers.pop_back();
-            self.update_costs(before, false)?;
+            let charge = self.charges.pop_back().context("missing staged prefix charge")?;
+            self.release_costs(before, &charge)?;
         }
         self.chunk_bytes = chunk_bytes;
         Ok(())
@@ -51,10 +54,14 @@ impl StagedChunks {
         ensure!(self.mapping.is_none() && chunk_bytes > 0 && count >= self.buffers.len(), "invalid staged prefix growth");
         let mut costs = Vec::new();
         while self.buffers.len() < count {
-            let before = self.free_bytes()?;
-            let buffer = self.library.alloc_host_buffer(chunk_bytes, Tag::prefix("shared/prefix-host"))?;
+            let (buffer, charge) = measured_pin(|| self.free_bytes(),
+                || library.alloc_host_buffer(chunk_bytes, Tag::prefix("shared/prefix-host")),
+                |mut buffer| library.free_host_buffer(&mut buffer))?;
+            for (cost, &charge) in self.costs.iter_mut().zip(&charge) {
+                *cost = cost.checked_add(charge).context("prefix mapping size overflow")?;
+            }
             self.buffers.push_back(buffer);
-            self.update_costs(before, true)?;
+            self.charges.push_back(charge);
             costs.push((self.bytes(), self.costs.clone()));
         }
         if costs.is_empty() { costs.push((self.bytes(), self.costs.clone())); }
@@ -67,19 +74,24 @@ impl StagedChunks {
         }).collect()
     }
 
-    /// Bracket each individual native pin/free. CUDA reports device-wide free
+    /// Bracket each individual native free. CUDA reports device-wide free
     /// memory, so exclude time spent solving, host admission, and other slabs.
-    /// Unexpected opposite-direction movement cannot establish this cost.
-    fn update_costs(&mut self, before: Vec<usize>, allocating: bool) -> Result<()> {
+    /// Another owner allocating between the samples makes free fall, which
+    /// cannot price this release: the slab then returns its own measured pin
+    /// charge instead.
+    fn release_costs(&mut self, before: Vec<usize>, charge: &[u64]) -> Result<()> {
         let after = self.free_bytes()?;
-        for ((cost, before), after) in self.costs.iter_mut().zip(before).zip(after) {
-            *cost = if allocating {
-                let change = before.checked_sub(after).context("device free increased during prefix pin")?;
-                cost.checked_add(u64::try_from(change)?).context("prefix mapping size overflow")?
-            } else {
-                let change = after.checked_sub(before).context("device free decreased during prefix unpin")?;
-                cost.checked_sub(u64::try_from(change)?).context("released prefix mapping exceeds its owner")?
+        ensure!(charge.len() == self.costs.len(), "staged prefix charge differs in device count");
+        for (((cost, before), after), &charge) in self.costs.iter_mut().zip(before).zip(after).zip(charge) {
+            let change = match after.checked_sub(before) {
+                Some(change) => u64::try_from(change)?,
+                None => {
+                    tracing::warn!(before, after, charge,
+                        "device free decreased during prefix unpin (another owner allocated); releasing the slab's pin charge");
+                    charge
+                }
             };
+            *cost = cost.checked_sub(change).context("released prefix mapping exceeds its owner")?;
         }
         Ok(())
     }
@@ -96,6 +108,39 @@ impl StagedChunks {
         self.mapping = Some(HostMapping { before: self.before.clone(), owner: Some(owner) });
         Ok(())
     }
+}
+
+/// Native pins one attempt may retry before admission stops.
+const PIN_MEASUREMENTS: usize = 4;
+
+/// Pin one slab and price it from device-free samples bracketing that native
+/// pin alone. CUDA reports device-wide free memory, so another owner freeing
+/// device memory between the two samples (#492: ERNIE `HOST_CACHE_BYTES=auto`
+/// init) makes free rise, and that sample cannot price the pin. Such a pin is
+/// unpinned and measured afresh; only a sample in which no device's free rose
+/// is charged, so the accounting is never weakened to a guess or a zero.
+fn measured_pin<B>(mut sample: impl FnMut() -> Result<Vec<usize>>, mut pin: impl FnMut() -> Result<B>,
+    mut unpin: impl FnMut(B) -> Result<()>) -> Result<(B, Vec<u64>)> {
+    for attempt in 1..=PIN_MEASUREMENTS {
+        let before = sample()?;
+        let buffer = pin()?;
+        let after = match sample() {
+            Ok(after) => after,
+            Err(error) => { unpin(buffer)?; return Err(error); }
+        };
+        ensure!(before.len() == after.len(), "prefix pin samples differ in device count");
+        let charge = before.iter().zip(&after).map(|(&before, &after)| before.checked_sub(after).map(|c| c as u64))
+            .collect::<Option<Vec<_>>>();
+        match charge {
+            Some(charge) => return Ok((buffer, charge)),
+            None => {
+                tracing::warn!(attempt, ?before, ?after,
+                    "device free increased during prefix pin (another owner freed memory); measuring a fresh pin");
+                unpin(buffer)?;
+            }
+        }
+    }
+    anyhow::bail!("device free increased during prefix pin on {PIN_MEASUREMENTS} consecutive measurements")
 }
 
 impl Drop for StagedChunks {
@@ -123,5 +168,54 @@ impl CudaCopyEngine<'_> {
         self.staged_device = Some(Device { library: self.library, id: staged.before[0].0 });
         self.staged = Some(staged);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{measured_pin, PIN_MEASUREMENTS};
+    use anyhow::Result;
+    use std::cell::RefCell;
+
+    /// Replays device-free samples and records pins and unpins.
+    fn run(samples: Vec<Result<Vec<usize>>>) -> (Result<(u32, Vec<u64>)>, u32, Vec<u32>) {
+        let samples = RefCell::new(samples.into_iter());
+        let (pins, unpinned) = (RefCell::new(0), RefCell::new(Vec::new()));
+        let result = measured_pin(|| samples.borrow_mut().next().expect("sample"),
+            || { *pins.borrow_mut() += 1; Ok(*pins.borrow()) },
+            |pin| { unpinned.borrow_mut().push(pin); Ok(()) });
+        (result, pins.into_inner(), unpinned.into_inner())
+    }
+
+    #[test]
+    fn a_clean_bracket_charges_the_pin() {
+        let (result, pins, unpinned) = run(vec![Ok(vec![100, 50]), Ok(vec![90, 50])]);
+        assert_eq!(result.unwrap(), (1, vec![10, 0]));
+        assert_eq!((pins, unpinned), (1, vec![]));
+    }
+
+    /// #492: another owner freed device memory between the samples. That pin is
+    /// undone and a fresh one is measured; its clean bracket is the charge.
+    #[test]
+    fn a_concurrent_free_remeasures_a_fresh_pin() {
+        let (result, pins, unpinned) = run(vec![Ok(vec![100, 50]), Ok(vec![90, 70]), Ok(vec![90, 70]), Ok(vec![80, 69])]);
+        assert_eq!(result.unwrap(), (2, vec![10, 1]));
+        assert_eq!((pins, unpinned), (2, vec![1]));
+    }
+
+    #[test]
+    fn persistent_rising_free_stops_admission_with_nothing_pinned() {
+        let samples = (0..PIN_MEASUREMENTS).flat_map(|i| [Ok(vec![100 + 10 * i]), Ok(vec![105 + 10 * i])]).collect();
+        let (result, pins, unpinned) = run(samples);
+        assert!(result.unwrap_err().to_string().contains("device free increased during prefix pin"));
+        assert_eq!(pins as usize, PIN_MEASUREMENTS);
+        assert_eq!(unpinned, (1..=PIN_MEASUREMENTS as u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_failed_sample_after_the_pin_unpins_it() {
+        let (result, pins, unpinned) = run(vec![Ok(vec![100]), Err(anyhow::anyhow!("memory info"))]);
+        assert!(result.is_err());
+        assert_eq!((pins, unpinned), (1, vec![1]));
     }
 }
