@@ -215,7 +215,8 @@ def test_worklist_adds_only_variants_without_precision_alternates(exporter, monk
 
 def test_each_geometry_exports_its_own_records_by_default(exporter, monkeypatch, tmp_path):
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
-    glm, flash = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"), ("fp8", "bf16", "i8", "i4")
+    monkeypatch.setattr(exporter, "mla_bms_kernels", lambda: True)
+    glm, flash = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"), ("fp8", "bf16", "i8", "i4", "i4m")
     int_only = ("fp8", "i8", "i8:i8", "i4", "i4:i8")
     expected = {**dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), glm),
                 **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), flash),
@@ -234,9 +235,13 @@ def test_each_geometry_exports_its_own_records_by_default(exporter, monkeypatch,
     assert names(item for item in work if item[3].get("kv_cache", "fp8") == "fp8") == names(fp8)
     assert len({item[:2] for item in work}) == len(work) == len(fp8) + len(added)
     flash_records = {params["kv_cache"] for family, _, _, params, _ in added if family.startswith("glmf")}
-    assert flash_records == {"bf16", "i8", "i4"}
+    assert flash_records == {"bf16", "i8", "i4", "i4m"}
     assert {params["kv_cache"] for family, _, _, params, _ in added if family == "glm"} == {
-        "bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8"}
+        "bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8", "i4m:bf16", "i4m:i8"}
+    # A pin without the MLA BMS kernels exports none of the BMS records by default.
+    monkeypatch.setattr(exporter, "mla_bms_kernels", lambda: False)
+    without = exporter.geometry_kv_caches("families", list(expected), True)
+    assert without == {name: tuple(kv for kv in caches if not kv.startswith("i4m")) for name, caches in expected.items()}
 
 
 def test_both_builds_use_the_default_records():
@@ -255,6 +260,56 @@ def test_spellings_and_refusals(exporter, monkeypatch):
             exporter.mla_kv_caches("i8,i8:i8", ["glm", geometry], False)
     with pytest.raises(SystemExit, match="takes fp8"):
         exporter.mla_kv_caches("fp16", ["glm"], False)
+    monkeypatch.setattr(exporter, "mla_bms_kernels", lambda: True)
+    assert exporter.mla_kv_caches("i4m:bf16,i4m:i8", ["glm"], False) == ("fp8", "i4m", "i4m:i8")
+    with pytest.raises(SystemExit, match="NoPE"):
+        exporter.mla_kv_caches("i4m:i8", ["glmf"], False)
+    monkeypatch.setattr(exporter, "mla_bms_kernels", lambda: False)
+    with pytest.raises(SystemExit, match="MLA BMS kernels"):
+        exporter.mla_kv_caches("i4m", ["glm"], False)
+
+
+# The BMS pages (#419): per record the K2 writers and readers at the BMS tag (NoPE ``_kvi4m`` in
+# both launches), and the shared open-page writer and two seals per page geometry under the
+# family's own prefix, exactly the names ``glm5/bms.rs`` ``page_programs`` binds.
+BMS_ROPE = {"i4m": ("i4m", "i4m:bf16"), "i4m:i8": ("i4m_i8", "i4m:i8")}
+BMS = ("fp8", "i4m", "i4m:i8")
+
+
+def bms_stems(stems, kv_caches, rope):
+    return {tagged(stem, BMS_ROPE[kv][0] if is_rope(stem, rope) else "i4m")
+            for kv in kv_caches if kv != "fp8" for stem in stems}
+
+
+def seal_stems(tags, nope=False):
+    stems = {f"mla_bms_{s}_kv{t}" for s in ("open_write", "seal", "seal_from") for t in tags}
+    return stems | ({f"mla_bms_{s}_nope_kvi4m" for s in ("open_write", "seal", "seal_from")} if nope else set())
+
+
+def test_bms_records_export_writers_readers_and_seals(exporter, sparkinfer):
+    seals = {"glm": seal_stems(("i4m", "i4m_i8")), "ml4": seal_stems(("i4m", "i4m_i8"), nope=True),
+             "glmf": seal_stems(("i4m",))}
+    for family, (programs, dependent, rope) in listings(exporter, sparkinfer).items():
+        kv_caches = ("fp8", "i4m") if family.startswith("glmf") else BMS
+        default, full = programs(("fp8",)), programs(kv_caches)
+        assert [(s, op, p) for s, op, p, _ in fp8_entries(full)] == [(s, op, p) for s, op, p, _ in default], family
+        added = {stem for stem, *_ in full} - {stem for stem, *_ in default}
+        # GLM Flash's wide (128-row) decode never takes BMS pages: a BMS step verifies at most 64.
+        expected = set() if family == "glmf_wide" else bms_stems(dependent, kv_caches, rope)
+        assert added == expected | seals.get(family, set()), family
+    by_stem = lambda entries: {stem: (op, params, thunk) for stem, op, params, thunk in entries}
+    ml4 = by_stem(exporter.ml4_programs(sparkinfer.ml4.ML4, DECODE, PREFILL, CONTEXT, BMS))
+    assert ml4[f"rank_pack_nope_kvi4m_m{DECODE}"][1]["kv_cache"] == "i4m"
+    assert ml4[f"rank_pack_kvi4m_i8_m{DECODE}"][1]["kv_cache"] == "i4m:i8"
+    assert ml4["mla_bms_seal_nope_kvi4m"][1] == {"kv_cache": "i4m", "rope": False}
+    assert ml4["mla_bms_seal_from_kvi4m_i8"][2].keywords == {"rope_fmt": "i8", "name": "ml4_mla_bms_seal_from_kvi4m_i8"}
+    glmf = by_stem(exporter.glmf_programs(sparkinfer.GLMF, DECODE, PREFILL, CONTEXT, ("fp8", "i4m")))
+    assert glmf["mla_bms_open_write_kvi4m"][2].keywords == {"rope_fmt": None, "name": "glmf_mla_bms_open_write_kvi4m"}
+    glm = by_stem(exporter.glm_programs(sparkinfer.GLM53, DECODE, PREFILL, CONTEXT, BMS))
+    assert glm[f"sparse_mla_decode_kvi4m_m{DECODE}"][1]["kv_cache"] == "i4m:bf16"
+    # No BMS record, no seal.
+    assert not any(stem.startswith("mla_bms") for stem in by_stem(exporter.glm_programs(
+        sparkinfer.GLM53, DECODE, PREFILL, CONTEXT, ALL)))
 
 
 

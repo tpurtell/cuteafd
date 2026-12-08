@@ -463,15 +463,17 @@ def test_optional_levers_are_default_off_and_documented():
                 assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["i8", "bf16", "fp8"]
             elif key == "MLA_KV_CACHE" and lever["families"] == ["GLM 5.3 / ML4"]:
                 assert default == "family default"
-                assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
-                assert kv_caches("glm5")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
+                assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`, or the opt-in BMS pages `i4m`, `i4m:i8`" \
+                    in lever["enable"]
+                assert kv_caches("glm5")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]
             elif key == "MLA_KV_CACHE":
                 # GLM Flash, Kimi K3, and Hy4 serve opt-in MLA records today.
                 assert lever["families"] == ["GLM Flash", "Kimi K3", "Hy4"]
                 assert default == "family default"
                 assert "`MLA_KV_CACHE=bf16`, `i8` or `i4`" in lever["enable"]
                 assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
-                assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4"]
+                assert "or the opt-in BMS pages `i4m`" in lever["enable"]
+                assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4", "i4m"]
                 assert kv_caches("kimi_k3")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
                 assert kv_caches("hy4")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
             elif key == "DRAFT_KV_CACHE" and lever["families"] == ["GLM 5.3 / ML4"]:

@@ -555,19 +555,27 @@ def mla_kv_variants(entries, kv_caches, rope: bool):
 def mla_bms_seal_programs(prefix: str, kv_caches, *, rope: bool, nope: bool = False):
     """The shared MLA BMS programs of each BMS record of ``kv_caches`` (``mla_bms.py``): the
     open-page writer, the staging seal and the launch-row seal per latent page geometry, exactly
-    the names the daemon binds (``glm5/bms.rs`` ``page_programs``): ``{prefix}_mla_bms_{stem}{tag}``
-    for RoPE (``rope``) or NoPE owners, and ``{prefix}_mla_bms_{stem}_nope_kvi4m`` for the NoPE
-    owners of a family that has both (``nope``, ML4). None without a BMS record."""
+    the names the daemon binds (``glm5/bms.rs`` ``page_programs``): ``mla_bms_{stem}{tag}`` for
+    RoPE (``rope``) or NoPE owners, and ``mla_bms_{stem}_nope_kvi4m`` for the NoPE owners of a
+    family with both (``nope``, ML4). Params carry the canonical ``kv_cache`` of the page. None
+    without a BMS record."""
     records = [kv for kv in kv_caches if kv in MLA_BMS_KV_CACHES]
     if not records:
         return []
     from b12x.integration.cuteafd.mla_bms import mla_bms_seal_inventory
-    fmts = list(dict.fromkeys(MLA_KV_FORMATS[kv][0][1].split(":")[1] if rope else None for kv in records))
+    # (rope_fmt, NoPE suffix, canonical kv_cache) per page geometry, in first-use order.
+    pages = list(dict.fromkeys((MLA_KV_FORMATS[kv][0][1].split(":")[1], "", MLA_KV_FORMATS[kv][0][1]) if rope
+                               else (None, "", "i4m") for kv in records))
     if nope:
-        fmts.append(None)
-    items = mla_bms_seal_inventory(prefix, rope_fmts=fmts, mixed_nope=nope, include_bms=True)
-    return [(name.removeprefix(f"{prefix}_"), name.removeprefix(f"{prefix}_mla_bms_").split("_kv")[0].removesuffix("_nope"),
-             {"kv_cache": name.rsplit("_kv", 1)[1]}, thunk) for name, (_, thunk) in items.items()]
+        pages.append((None, "_nope", "i4m"))
+    out = []
+    for rope_fmt, suffix, kernel in pages:
+        items = mla_bms_seal_inventory(prefix, rope_fmts=[rope_fmt], mixed_nope=bool(suffix), include_bms=True)
+        for name, (_, thunk) in items.items():
+            stem = name.removeprefix(f"{prefix}_")
+            op = stem.removeprefix("mla_bms_").split(f"{suffix}_kv")[0]
+            out.append((stem, f"mla_bms_{op}", {"kv_cache": kernel, **({"rope": False} if suffix else {})}, thunk))
+    return out
 
 
 def minimax_sparse_programs(decode_rows: int, prefill_rows: int, max_context: int, *, wide_decode_rows: int = 128):
