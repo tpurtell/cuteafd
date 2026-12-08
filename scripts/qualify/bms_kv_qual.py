@@ -1616,6 +1616,8 @@ def _build_g8_refusal_checks(
                 f"BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got 128)",
                 f"DECODE_ROWS of at most {KV_BMS_SEAL_ROWS}",
                 "does not support DECODE_ROWS > 64",
+                # Step-5 caps decode/verify rows at 64 for every KV format, before any BMS check.
+                *(["unsupported --decode-rows=128 for step5 (supported up to 64)"] if spec.family == "step5" else []),
             ],
             live_launch=live_fail_closed,
         )

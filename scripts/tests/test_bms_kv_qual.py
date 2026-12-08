@@ -649,6 +649,24 @@ def test_g8_exactness_invariance_and_exact_refusal_matching(tmp_path: Path):
     assert mod.compare_greedy_outputs(ref, diff_txt)["text_exact"] is False
 
 
+def test_step5_decode_rows_refusal_accepts_its_launcher_message(tmp_path: Path):
+    """#417: Step-5 caps decode/verify rows at 64 for every KV format, so a BMS launch with
+    DECODE_ROWS=128 is refused by that cap (the real launcher message on hardware); other
+    families do not accept the Step-5 wording."""
+    mod = load_module()
+    message = ("Error: unsupported --decode-rows=128 for step5 (supported up to 64): Step-5 decode runtime "
+               "currently caps verify rows at 64 (pending Step-5 port, #2184)")
+    patterns = {}
+    for family in ("step5", "qwen4_moe"):
+        checks = mod._build_g8_refusal_checks(
+            repo_root=ROOT, config_path=str(tmp_path / "cfg"), wip_slot="claude-g8",
+            spec=mod.resolve_family_spec(family), primary_bms="i4m", nonce_seed="seed-g8",
+            live_fail_closed=False)
+        patterns[family] = {c.case_id: c for c in checks}["refuse_decode_rows_gt_64"].expected_error_patterns
+    assert mod.evaluate_fail_closed_output(1, message, patterns["step5"])["passed"] is True
+    assert mod.evaluate_fail_closed_output(1, message, patterns["qwen4_moe"])["passed"] is False
+
+
 def test_g9_hostcache_metrics_detects_zero_spill_errors_and_page_mark_leaks():
     """G9 HostCache metrics must fail closed on zero spill/restore, nonzero errors, or idle page/mark leaks."""
     mod = load_module()
