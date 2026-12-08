@@ -15,7 +15,7 @@ impl<'a> CompressorWave<'_, 'a> {
             && self.replica.is_none(), "source replica requires an unused wave");
         replica.validate_owner(&state.index)?;
         ensure!(state.layer==self.weights.layer && state.index.kv_values.buffer.device_id==self.kv_values().device_id
-            && std::ptr::eq(state.index.kv_values.library,self.stream().library), "source replica producer differs");
+            && std::ptr::eq(state.index.kv_values.device.library,self.stream().library), "source replica producer differs");
         let source=crate::shared::memory::device::Device { library:self.stream().library,id:self.kv_values().device_id };
         let publication=crate::shared::memory::peer_publication::PeerPublication::new(source,replica.device())?;
         self.replica=Some((replica,publication)); Ok(())

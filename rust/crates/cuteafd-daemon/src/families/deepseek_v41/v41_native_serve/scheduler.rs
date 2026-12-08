@@ -201,16 +201,11 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
 /// cache configuration or allocation failure must fail startup, not leave a
 /// healthy-looking front door whose worker has already exited.
 ///
-/// # Safety
-/// Every raw `CuteafdDeviceBuffer` returned by `requests.cache().source_buffers()` is registered
-/// with `HostTier::build` without a Rust lifetime tie to `requests`. The caller MUST guarantee:
-/// 1. `requests` stays live and its `BackboneCache` source allocations remain allocated until
-///    after the returned `PrefixCache<'a>` (`V41Cache<'a>`) has been dropped (including past any
-///    unproven terminal DMA quiescence drain on `RemoteArenaCopyEngine::drop`), and
-/// 2. `V41Cache<'a>` drops its `cache` field (`HostCopyEngine<'a>`) before `arenas` (enforced by
-///    `V41Cache` field declaration order in `v41_native_serve/prefix.rs`), while `arenas.owners()`
-///    are additionally retained inside the copy engine via `Rc<Allocation<'a>>`.
-pub(super) unsafe fn prepare_prefix_cache<'a>(
+/// Every registered source-cache plane (`requests.cache().source_buffer_owners()`) and mark arena
+/// (`arenas.owners()`) is passed as a strong `Rc<Allocation<'a>>` so both `CudaCopyEngine` and
+/// `RemoteArenaCopyEngine` retain backing ownership through normal drop and quarantine them on
+/// unproven DMA drain or failed QP teardown even if `requests` unwinds and drops first.
+pub(super) fn prepare_prefix_cache<'a>(
     lib: &'a std::sync::Arc<NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
     requests: &Requests<'a>,
@@ -259,17 +254,13 @@ pub(super) unsafe fn prepare_prefix_cache<'a>(
             tracing::warn!(conversations_50k, desired = args.concurrency + 4,
                 "host prefix quota holds fewer 50K conversations than concurrency plus four");
         }
-        let source_buffers = requests.cache().source_buffers();
-        let owners = arenas.owners();
+        let mut owners = requests.cache().source_buffer_owners();
+        owners.extend(arenas.owners());
         let spark_spec = if spark_kv {
             let grant = admitted
                 .spark_kv_grant
                 .context("HOST_CACHE_PLACEMENT=spark missing remote-arena/kv grant")?;
-            let gpu_ids: Vec<i32> = source_buffers
-                .iter()
-                .map(|b| b.device_id)
-                .chain(owners.iter().map(|o| o.buffer.device_id))
-                .collect();
+            let gpu_ids: Vec<i32> = owners.iter().map(|o| o.buffer.device_id).collect();
             Some(crate::shared::prefix::SparkKvTierSpec {
                 library: std::sync::Arc::clone(lib),
                 peers: args.peers.clone(),
@@ -286,22 +277,15 @@ pub(super) unsafe fn prepare_prefix_cache<'a>(
         } else {
             cuteafd_core::remote_arena::HostCachePlacementMode::Local
         };
-        // SAFETY:
-        // - Every raw buffer in `source_buffers` is owned by `requests.cache()` and every `owners`
-        //   handle is an `Rc<Allocation<'a>>` cloned into `HostCopyEngine` (and `V41Cache` declares
-        //   `cache` before `arenas`, so the engine drops before `arenas`).
-        // - By this function's `# Safety` contract (upheld by both serving workers in
-        //   `v41_native_serve.rs` and `v41_native_serve/distributed.rs`, which declare `requests`
-        //   earlier and move `prefixes` by value into `scheduler::serve`), the returned
-        //   `PrefixCache` is dropped strictly before `requests`.
-        // - On drop, `RemoteArenaCopyEngine::drop` runs the terminal DMA quiescence drain and
-        //   destroys QPs before deregistering device MRs; if the drain cannot prove quiescence,
-        //   `requests` remains live until `scheduler::serve` unwinds past the retained leak.
+        // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena is
+        // passed as a strong `Rc<Allocation<'a>>` in `owners`, which both `CudaCopyEngine` and
+        // `RemoteArenaCopyEngine` retain through normal drop and quarantine (`mem::forget`) on
+        // unproven DMA quiescence or failed QP teardown even if `requests` drops on error unwind.
         let engine = unsafe {
             crate::shared::prefix::HostTier::build(
                 placement_mode,
                 lib.as_ref(),
-                &source_buffers,
+                &[],
                 owners,
                 Vec::new(),
                 spark_spec,

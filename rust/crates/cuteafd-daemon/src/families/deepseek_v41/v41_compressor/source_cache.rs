@@ -5,6 +5,7 @@
 //! so appends only publish rows inside bound pages: no allocation, copy-on-write or reservation
 //! happens inside a decode round. Rows past a slot's committed length are its own; shared pages
 //! hold only rows below every sharer's length.
+use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::{DeviceAllocation, HostAllocation};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Kv};
@@ -47,10 +48,10 @@ const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 pub(crate) struct SourceCache<'a> {
-    pub packed: DeviceAllocation<'a>,
-    pub scales: DeviceAllocation<'a>,
-    pub kv_values: DeviceAllocation<'a>,
-    pub kv_scales: DeviceAllocation<'a>,
+    pub packed: Rc<Allocation<'a>>,
+    pub scales: Rc<Allocation<'a>>,
+    pub kv_values: Rc<Allocation<'a>>,
+    pub kv_scales: Rc<Allocation<'a>>,
     pub capacity: usize,
     page_table: DeviceAllocation<'a>,
     lengths: DeviceAllocation<'a>,
@@ -184,20 +185,24 @@ impl<'a> SourceCache<'a> {
         let lengths = DeviceAllocation::new(library, slots * 8, Tag::kv("v41/compressed-cache"))?;
         library.copy_h2d(lengths.buffer, &vec![0; slots * 8])?;
         let rows = pages * PAGE_ROWS;
+        let device = Device {
+            library,
+            id: library.cuda_get_device()?,
+        };
+        let tag = Tag::kv("v41/compressed-cache");
         let (packed, scales, kv_values, kv_scales) = if dmabuf {
-            let tag = Tag::kv("v41/compressed-cache");
             (
-                DeviceAllocation::dmabuf_exportable(library, rows * 64, tag)?,
-                DeviceAllocation::dmabuf_exportable(library, rows * 4, tag)?,
-                DeviceAllocation::dmabuf_exportable(library, rows * KV_VALUES, tag)?,
-                DeviceAllocation::dmabuf_exportable(library, rows * KV_SCALES, tag)?,
+                Rc::new(Allocation::dmabuf_exportable(device, rows * 64, tag)?),
+                Rc::new(Allocation::dmabuf_exportable(device, rows * 4, tag)?),
+                Rc::new(Allocation::dmabuf_exportable(device, rows * KV_VALUES, tag)?),
+                Rc::new(Allocation::dmabuf_exportable(device, rows * KV_SCALES, tag)?),
             )
         } else {
             (
-                DeviceAllocation::new(library, rows * 64, Tag::kv("v41/compressed-cache"))?,
-                DeviceAllocation::new(library, rows * 4, Tag::kv("v41/compressed-cache"))?,
-                DeviceAllocation::attention_plane(library, rows, KV_VALUES, "compressed cache values", Tag::kv("v41/compressed-cache"))?,
-                DeviceAllocation::attention_plane(library, rows, KV_SCALES, "compressed cache scales", Tag::kv("v41/compressed-cache"))?,
+                Rc::new(Allocation::new(device, rows * 64, tag)?),
+                Rc::new(Allocation::new(device, rows * 4, tag)?),
+                Rc::new(Allocation::attention_plane(device, rows, KV_VALUES, "compressed cache values", tag)?),
+                Rc::new(Allocation::attention_plane(device, rows, KV_SCALES, "compressed cache scales", tag)?),
             )
         };
         Ok(Self {
@@ -219,6 +224,16 @@ impl<'a> SourceCache<'a> {
     /// Physical pages of this source.
     pub fn page_count(&self) -> usize {
         self.capacity / PAGE_ROWS
+    }
+    /// Strong device-allocation owners of the four page-pool planes (`packed`, `scales`,
+    /// `kv_values`, `kv_scales`) in the exact order registered with the host prefix copy engine.
+    pub fn buffer_owners(&self) -> [Rc<Allocation<'a>>; 4] {
+        [
+            Rc::clone(&self.packed),
+            Rc::clone(&self.scales),
+            Rc::clone(&self.kv_values),
+            Rc::clone(&self.kv_scales),
+        ]
     }
     pub fn view(&self, slot: usize, rows: usize) -> IndexCacheView<'_> {
         IndexCacheView {

@@ -375,8 +375,20 @@ impl<'a> BackboneCache<'a> {
         }
         Ok(())
     }
-    /// Every source's page buffers (packed index, index scales, KV values, KV scales), for the
-    /// host tier's copy engine to register.
+    /// Strong device-allocation owners for every source's page buffers (`packed`, `scales`,
+    /// `kv_values`, `kv_scales`), kept alive inside the host tier's copy engine through normal
+    /// drop and failed-drain / failed-QP-teardown quarantine.
+    pub fn source_buffer_owners(
+        &self,
+    ) -> Vec<std::rc::Rc<crate::shared::memory::device::Allocation<'a>>> {
+        self.sources
+            .iter()
+            .flat_map(|source| source.source_cache().buffer_owners())
+            .collect()
+    }
+    /// Every source's page buffers (packed index, index scales, KV values, KV scales), matching
+    /// [`Self::source_buffer_owners`].
+    #[cfg(test)]
     pub fn source_buffers(&self) -> Vec<CuteafdDeviceBuffer> {
         self.sources.iter().flat_map(|source| {
             let cache = source.source_cache();

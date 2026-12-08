@@ -348,6 +348,101 @@ pub fn read_len_frame<T: for<'de> Deserialize<'de>>(
     Ok(serde_json::from_slice(&payload)?)
 }
 
+fn remaining_until(deadline: Instant) -> Result<Duration, RemoteArenaControlError> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(RemoteArenaControlError::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "RemoteArena control cleanup deadline expired",
+        ))),
+    }
+}
+
+fn socket_timeout_until(deadline: Instant) -> Result<Duration, RemoteArenaControlError> {
+    // Clamp strictly positive sub-microsecond remainders to 1 us so `setsockopt` can never round
+    // down to a zero `timeval` (which Linux treats as an infinite socket timeout).
+    Ok(remaining_until(deadline)?.max(Duration::from_micros(1)))
+}
+
+fn write_all_until(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> Result<(), RemoteArenaControlError> {
+    while !buf.is_empty() {
+        let rem = socket_timeout_until(deadline)?;
+        stream.set_write_timeout(Some(rem))?;
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(RemoteArenaControlError::Io(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole control frame before EOF",
+                )));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(RemoteArenaControlError::Io(err)),
+        }
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+fn read_exact_until(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), RemoteArenaControlError> {
+    while !buf.is_empty() {
+        let rem = socket_timeout_until(deadline)?;
+        stream.set_read_timeout(Some(rem))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(RemoteArenaControlError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading control frame",
+                )));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(RemoteArenaControlError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn write_len_frame_until<T: Serialize>(
+    stream: &mut TcpStream,
+    msg: &T,
+    deadline: Instant,
+) -> Result<(), RemoteArenaControlError> {
+    let payload = serde_json::to_vec(msg)?;
+    if payload.is_empty() || payload.len() > MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES {
+        return Err(RemoteArenaControlError::InvalidFrameLength {
+            bytes: payload.len(),
+        });
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    write_all_until(stream, &frame, deadline)
+}
+
+fn read_len_frame_until<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<T, RemoteArenaControlError> {
+    let mut len_buf = [0u8; 4];
+    read_exact_until(stream, &mut len_buf, deadline)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES {
+        return Err(RemoteArenaControlError::InvalidFrameLength { bytes: len });
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_until(stream, &mut payload, deadline)?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
 fn negotiate_read_depth(
     local_caps: CuteafdRemoteArenaCaps,
     peer_caps: WireArenaCaps,
@@ -1874,6 +1969,7 @@ pub struct RemoteArenaClusterClient<D: RemoteArenaInitiatorDriver> {
     window_per_qp: u32,
     timeout: Duration,
     release_in_progress_deadline: Option<Duration>,
+    post_commit_release_deadline: Option<Duration>,
 }
 
 impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
@@ -1884,6 +1980,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             window_per_qp: REMOTE_ARENA_DEFAULT_WINDOW,
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
             release_in_progress_deadline: None,
+            post_commit_release_deadline: None,
         }
     }
 
@@ -1898,6 +1995,19 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     pub fn with_release_in_progress_deadline(mut self, deadline: Duration) -> Self {
         self.release_in_progress_deadline = Some(deadline);
         self
+    }
+
+    /// Overrides the end-to-end wall-clock cleanup deadline used by error-path aborts and
+    /// partial-commit `Abort` + `RemoteArenaRelease` rollbacks (defaults to
+    /// [`POST_COMMIT_RELEASE_DEADLINE`] = 5 s).
+    pub fn with_post_commit_release_deadline(mut self, deadline: Duration) -> Self {
+        self.post_commit_release_deadline = Some(deadline);
+        self
+    }
+
+    fn rollback_deadline(&self) -> Duration {
+        self.post_commit_release_deadline
+            .unwrap_or(POST_COMMIT_RELEASE_DEADLINE)
     }
 
     pub fn with_qp_geometry(mut self, qps_per_set: u32, window_per_qp: u32) -> Self {
@@ -1981,16 +2091,28 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         self.release_owner_with_deadline(peers, owner, reason, deadline)
     }
 
-    /// Like [`Self::release_owner`], but bounds BOTH per-attempt connect/I/O AND typed
-    /// [`RemoteArenaControlResponse::OwnerInProgress`] retries per peer to a single wall-clock
-    /// `deadline_budget` (used by error-path rollbacks so an unreachable Spark cannot stall
-    /// teardown for the full control timeout).
+    /// Like [`Self::release_owner`], but bounds the entire end-to-end cluster release (connect,
+    /// write, response header/payload reads, and typed
+    /// [`RemoteArenaControlResponse::OwnerInProgress`] retries across every peer in parallel) to
+    /// one single absolute wall-clock `deadline_budget` (used by error-path rollbacks so slow or
+    /// unreachable Sparks cannot stall teardown past the cleanup budget).
     pub fn release_owner_with_deadline(
         &self,
         peers: &[SparkControlPeer],
         owner: RemoteArenaOwner,
         reason: &str,
         deadline_budget: Duration,
+    ) -> Result<(), RemoteArenaControlError> {
+        let deadline = Instant::now() + deadline_budget;
+        self.release_owner_until(peers, owner, reason, deadline)
+    }
+
+    fn release_owner_until(
+        &self,
+        peers: &[SparkControlPeer],
+        owner: RemoteArenaOwner,
+        reason: &str,
+        deadline: Instant,
     ) -> Result<(), RemoteArenaControlError> {
         if peers.is_empty() {
             return Ok(());
@@ -1999,7 +2121,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             let mut handles = Vec::with_capacity(peers.len());
             for &peer in peers {
                 handles.push(scope.spawn(move || {
-                    self.release_one_peer_with_deadline(peer, owner, reason, deadline_budget)
+                    self.release_one_peer_until(peer, owner, reason, deadline)
                 }));
             }
             handles
@@ -2030,33 +2152,53 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
     }
 
-    fn release_one_peer_with_deadline(
+    fn release_one_peer_until(
         &self,
         peer: SparkControlPeer,
         owner: RemoteArenaOwner,
         reason: &str,
-        deadline_budget: Duration,
+        deadline: Instant,
     ) -> Result<(), RemoteArenaControlError> {
-        let deadline = Instant::now() + deadline_budget;
+        let mut saw_in_progress = false;
+        let in_progress_timeout_err = || {
+            RemoteArenaControlError::UnexpectedResponse(format!(
+                "rank {} RemoteArenaRelease({owner:?}) timed out waiting for in-progress handshake",
+                peer.rank
+            ))
+        };
+        let map_deadline_err = |err: RemoteArenaControlError, saw_in_progress: bool| {
+            if saw_in_progress
+                && matches!(
+                    &err,
+                    RemoteArenaControlError::Io(io_err)
+                        if matches!(io_err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                )
+            {
+                in_progress_timeout_err()
+            } else {
+                err
+            }
+        };
+        let req = RemoteArenaControlRequest::RemoteArenaRelease {
+            protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+            worker_session_id: peer.worker_session_id,
+            expected_rank: peer.rank,
+            owner,
+            reason: reason.to_owned(),
+        };
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let io_timeout = remaining
-                .min(deadline_budget)
-                .max(Duration::from_millis(1));
-            let mut stream = TcpStream::connect_timeout(&peer.addr, io_timeout)?;
-            configure_control_stream(&stream, io_timeout)?;
-            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC)?;
-            write_len_frame(
-                &mut stream,
-                &RemoteArenaControlRequest::RemoteArenaRelease {
-                    protocol_version: REMOTE_ARENA_CONTROL_VERSION,
-                    worker_session_id: peer.worker_session_id,
-                    expected_rank: peer.rank,
-                    owner,
-                    reason: reason.to_owned(),
-                },
-            )?;
-            match read_len_frame::<RemoteArenaControlResponse>(&mut stream)? {
+            let connect_rem = remaining_until(deadline)
+                .map_err(|err| map_deadline_err(err, saw_in_progress))?;
+            let mut stream = TcpStream::connect_timeout(&peer.addr, connect_rem)
+                .map_err(|err| map_deadline_err(err.into(), saw_in_progress))?;
+            stream.set_nodelay(true)?;
+            write_all_until(&mut stream, &REMOTE_ARENA_CONTROL_MAGIC, deadline)
+                .map_err(|err| map_deadline_err(err, saw_in_progress))?;
+            write_len_frame_until(&mut stream, &req, deadline)
+                .map_err(|err| map_deadline_err(err, saw_in_progress))?;
+            match read_len_frame_until::<RemoteArenaControlResponse>(&mut stream, deadline)
+                .map_err(|err| map_deadline_err(err, saw_in_progress))?
+            {
                 RemoteArenaControlResponse::RemoteArenaReleaseAck {
                     worker_session_id,
                     rank,
@@ -2076,12 +2218,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     && rank == peer.rank
                     && resp_owner == owner =>
                 {
+                    saw_in_progress = true;
                     let now = Instant::now();
                     if now >= deadline {
-                        return Err(RemoteArenaControlError::UnexpectedResponse(format!(
-                            "rank {} RemoteArenaRelease({owner:?}) timed out waiting for in-progress handshake",
-                            peer.rank
-                        )));
+                        return Err(in_progress_timeout_err());
                     }
                     let sleep_for = (deadline - now).min(RELEASE_IN_PROGRESS_POLL_INTERVAL);
                     std::thread::sleep(sleep_for);
@@ -2176,7 +2316,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
 
         if !errors.is_empty() {
             let reason = errors.join("; ");
-            Self::abort_serving_transitions(staged, &reason);
+            Self::abort_serving_transitions_until(
+                staged,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
         }
 
@@ -2210,7 +2354,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             }
         }
         if let Some(reason) = connect_err {
-            Self::abort_serving_transitions(staged, &reason);
+            Self::abort_serving_transitions_until(
+                staged,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
         }
 
@@ -2244,7 +2392,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
         if let Some(reason) = engine_err {
             drop(built_engines);
-            Self::abort_serving_transitions(staged, &reason);
+            Self::abort_serving_transitions_until(
+                staged,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::ServingTransitionFailed(reason));
         }
 
@@ -2282,18 +2434,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 let failed_peer = entry.peer;
                 let reason = format!("rank {} CommitServing failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
-                Self::abort_serving_transitions(remaining, &reason);
                 drop(attached);
                 drop(decode_engine);
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) = self.release_owner_with_deadline(
-                    &committed_peers,
-                    RemoteArenaOwner::Engram,
-                    &reason,
-                    POST_COMMIT_RELEASE_DEADLINE,
-                ) {
+                if let Err(release_err) =
+                    self.rollback_partial_serving_commit(remaining, &committed_peers, &reason)
+                {
                     tracing::error!(
                         owner = ?RemoteArenaOwner::Engram,
                         %release_err,
@@ -2392,7 +2540,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             }
             abort @ RemoteArenaDecision::Abort { .. } => {
                 let reason = format!("{abort:?}");
-                Self::abort_start_ranks(staged, owner, &reason);
+                Self::abort_start_ranks_until(
+                    staged,
+                    owner,
+                    &reason,
+                    Instant::now() + self.rollback_deadline(),
+                );
                 Err(RemoteArenaControlError::TwoPhaseAborted {
                     owner,
                     detail: reason,
@@ -2535,13 +2688,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 ..
             } => {
                 if worker_session_id != peer.worker_session_id {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner,
                             reason: "worker_session_id mismatch in RemoteArenaReady".into(),
                         },
+                        Instant::now() + self.rollback_deadline(),
                     );
                     return Phase1RankResult::Failed {
                         rank: peer.rank,
@@ -2554,13 +2708,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     };
                 }
                 if mr_generation == 0 {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner,
                             reason: "RemoteArenaReady reported invalid mr_generation 0".into(),
                         },
+                        Instant::now() + self.rollback_deadline(),
                     );
                     return Phase1RankResult::Failed {
                         rank: peer.rank,
@@ -2658,13 +2813,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 ..
             } => {
                 if worker_session_id != peer.worker_session_id || rank != peer.rank {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner: RemoteArenaOwner::Engram,
                             reason: "identity mismatch in EngramServingReady".into(),
                         },
+                        Instant::now() + self.rollback_deadline(),
                     );
                     return Err((
                         peer,
@@ -2676,13 +2832,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 // Reject omitted / zero `mr_generation` outright and enforce strict monotonicity
                 // against the fill `mr_generation` (without rejecting legal HCA `rkey` value reuse).
                 if mr_generation == 0 {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner: RemoteArenaOwner::Engram,
                             reason: "EngramServingReady reported invalid mr_generation 0".into(),
                         },
+                        Instant::now() + self.rollback_deadline(),
                     );
                     return Err((
                         peer,
@@ -2690,7 +2847,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     ));
                 }
                 if previous_mr_generation == 0 || mr_generation <= previous_mr_generation {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
@@ -2699,6 +2856,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                                 "serving mr_generation ({mr_generation}) did not advance past fill mr_generation ({previous_mr_generation})"
                             ),
                         },
+                        Instant::now() + self.rollback_deadline(),
                     );
                     return Err((
                         peer,
@@ -2759,7 +2917,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             }
         }
         if let Some(reason) = connect_err {
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Kv, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Kv,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Kv,
                 detail: reason,
@@ -2785,7 +2948,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
         if let Some(reason) = engine_err {
             drop(built_engines);
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Kv, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Kv,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Kv,
                 detail: reason,
@@ -2801,16 +2969,15 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 let failed_peer = entry.peer;
                 let reason = format!("rank {} Commit(Kv) failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
-                Self::abort_start_ranks(remaining, RemoteArenaOwner::Kv, &reason);
                 drop(attached);
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) = self.release_owner_with_deadline(
+                if let Err(release_err) = self.rollback_partial_start_commit(
+                    remaining,
                     &committed_peers,
                     RemoteArenaOwner::Kv,
                     &reason,
-                    POST_COMMIT_RELEASE_DEADLINE,
                 ) {
                     tracing::error!(
                         owner = ?RemoteArenaOwner::Kv,
@@ -2873,7 +3040,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             }
         }
         if let Some(reason) = connect_err {
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Engram,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Engram,
                 detail: reason,
@@ -2897,7 +3069,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
         if let Some(reason) = engine_err {
             drop(built_engines);
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Engram,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Engram,
                 detail: reason,
@@ -2914,16 +3091,15 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 let failed_peer = entry.peer;
                 let reason = format!("rank {} Commit(Engram/Fill) failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
-                Self::abort_start_ranks(remaining, RemoteArenaOwner::Engram, &reason);
                 drop(attached);
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) = self.release_owner_with_deadline(
+                if let Err(release_err) = self.rollback_partial_start_commit(
+                    remaining,
                     &committed_peers,
                     RemoteArenaOwner::Engram,
                     &reason,
-                    POST_COMMIT_RELEASE_DEADLINE,
                 ) {
                     tracing::error!(
                         owner = ?RemoteArenaOwner::Engram,
@@ -3006,7 +3182,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             }
         }
         if let Some(reason) = connect_err {
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Engram,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Engram,
                 detail: reason,
@@ -3046,7 +3227,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
         if let Some(reason) = engine_err {
             drop(built_engines);
-            Self::abort_start_ranks(staged, RemoteArenaOwner::Engram, &reason);
+            Self::abort_start_ranks_until(
+                staged,
+                RemoteArenaOwner::Engram,
+                &reason,
+                Instant::now() + self.rollback_deadline(),
+            );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
                 owner: RemoteArenaOwner::Engram,
                 detail: reason,
@@ -3064,17 +3250,16 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 let reason =
                     format!("rank {} Commit(Engram/Serving) failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
-                Self::abort_start_ranks(remaining, RemoteArenaOwner::Engram, &reason);
                 drop(attached);
                 drop(decode_engine);
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) = self.release_owner_with_deadline(
+                if let Err(release_err) = self.rollback_partial_start_commit(
+                    remaining,
                     &committed_peers,
                     RemoteArenaOwner::Engram,
                     &reason,
-                    POST_COMMIT_RELEASE_DEADLINE,
                 ) {
                     tracing::error!(
                         owner = ?RemoteArenaOwner::Engram,
@@ -3131,46 +3316,100 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
     }
 
-    fn abort_start_ranks(
+    /// Runs uncommitted `Abort`s and committed `RemoteArenaRelease`s concurrently under ONE
+    /// absolute end-to-end cleanup deadline (`Instant::now() + self.rollback_deadline()`).
+    fn rollback_partial_start_commit(
+        &self,
+        remaining: Vec<StagedStartRank<D::Backend>>,
+        committed_peers: &[SparkControlPeer],
+        owner: RemoteArenaOwner,
+        reason: &str,
+    ) -> Result<(), RemoteArenaControlError> {
+        let deadline = Instant::now() + self.rollback_deadline();
+        std::thread::scope(|scope| {
+            let abort_handle = scope.spawn(|| {
+                Self::abort_start_ranks_until(remaining, owner, reason, deadline);
+            });
+            let release_res = self.release_owner_until(committed_peers, owner, reason, deadline);
+            let _ = abort_handle.join();
+            release_res
+        })
+    }
+
+    /// Runs uncommitted `CommitServing` `Abort`s and committed `RemoteArenaRelease`s concurrently
+    /// under ONE absolute end-to-end cleanup deadline (`Instant::now() + self.rollback_deadline()`).
+    fn rollback_partial_serving_commit(
+        &self,
+        remaining: Vec<StagedServingTransition<D::Backend>>,
+        committed_peers: &[SparkControlPeer],
+        reason: &str,
+    ) -> Result<(), RemoteArenaControlError> {
+        let deadline = Instant::now() + self.rollback_deadline();
+        std::thread::scope(|scope| {
+            let abort_handle = scope.spawn(|| {
+                Self::abort_serving_transitions_until(remaining, reason, deadline);
+            });
+            let release_res = self.release_owner_until(
+                committed_peers,
+                RemoteArenaOwner::Engram,
+                reason,
+                deadline,
+            );
+            let _ = abort_handle.join();
+            release_res
+        })
+    }
+
+    fn abort_start_ranks_until(
         staged: Vec<StagedStartRank<D::Backend>>,
         owner: RemoteArenaOwner,
         reason: &str,
+        deadline: Instant,
     ) {
+        if staged.is_empty() {
+            return;
+        }
         std::thread::scope(|scope| {
             for mut entry in staged {
                 scope.spawn(move || {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut entry.stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: entry.peer.worker_session_id,
                             owner,
                             reason: reason.to_owned(),
                         },
+                        deadline,
                     );
                     let _: Result<RemoteArenaControlResponse, _> =
-                        read_len_frame(&mut entry.stream);
+                        read_len_frame_until(&mut entry.stream, deadline);
                 });
             }
         });
     }
 
-    fn abort_serving_transitions(
+    fn abort_serving_transitions_until(
         staged: Vec<StagedServingTransition<D::Backend>>,
         reason: &str,
+        deadline: Instant,
     ) {
+        if staged.is_empty() {
+            return;
+        }
         std::thread::scope(|scope| {
             for mut entry in staged {
                 scope.spawn(move || {
-                    let _ = write_len_frame(
+                    let _ = write_len_frame_until(
                         &mut entry.stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: entry.peer.worker_session_id,
                             owner: RemoteArenaOwner::Engram,
                             reason: reason.to_owned(),
                         },
+                        deadline,
                     );
                     let _: Result<RemoteArenaControlResponse, _> =
-                        read_len_frame(&mut entry.stream);
+                        read_len_frame_until(&mut entry.stream, deadline);
                 });
             }
         });
@@ -5524,5 +5763,478 @@ mod tests {
             "release_owner must never retry on untyped Error text matching"
         );
         drop(s0);
+    }
+
+    /// Review #1305 Finding 2: `release_owner_with_deadline` MUST enforce ONE single absolute
+    /// wall-clock deadline end-to-end across connect, write, response header/payload reads,
+    /// slow-drip reads, and multiple peers in parallel (never separate per-op or per-rank timers).
+    #[test]
+    fn release_owner_with_deadline_enforces_single_end_to_end_budget_across_slow_multi_phase_peers()
+    {
+        use std::sync::atomic::AtomicBool;
+
+        let fabric = MockControlFabric::new();
+        let initiator = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(60));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let wait_until_stopped = |flag: &Arc<AtomicBool>| {
+            let max_wait = Instant::now() + Duration::from_secs(5);
+            while !flag.load(Ordering::Acquire) && Instant::now() < max_wait {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Peer 0: reads request, waits 80 ms, sends 4-byte length=64, then drips 1 byte every
+        // 60 ms (>1.2 s total if SO_RCVTIMEO reset per read!).
+        let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let stop0 = Arc::clone(&stop);
+        let t0 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = l0.accept() {
+                let _ = configure_control_stream(&stream, Duration::from_secs(2));
+                let mut magic = [0u8; 4];
+                let _ = stream.read_exact(&mut magic);
+                let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
+                std::thread::sleep(Duration::from_millis(80));
+                if stream.write_all(&64u32.to_be_bytes()).is_ok() {
+                    for _ in 0..20 {
+                        if stop0.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                        if stream.write_all(&[b' ']).is_err() {
+                            break;
+                        }
+                    }
+                }
+                wait_until_stopped(&stop0);
+            }
+        });
+
+        // Peer 1: reads request, waits 120 ms, sends 4-byte length=64, then stalls before payload
+        // (would take 120ms + 250ms = 370ms+ if header & payload got separate timeouts).
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let stop1 = Arc::clone(&stop);
+        let t1 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = l1.accept() {
+                let _ = configure_control_stream(&stream, Duration::from_secs(2));
+                let mut magic = [0u8; 4];
+                let _ = stream.read_exact(&mut magic);
+                let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = stream.write_all(&64u32.to_be_bytes());
+                wait_until_stopped(&stop1);
+            }
+        });
+
+        // Peer 2: accepts and hangs silently without ever replying.
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let stop2 = Arc::clone(&stop);
+        let t2 = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = l2.accept() {
+                wait_until_stopped(&stop2);
+            }
+        });
+
+        let peers = [
+            SparkControlPeer {
+                rank: 0,
+                addr: a0,
+                worker_session_id: 8900,
+            },
+            SparkControlPeer {
+                rank: 1,
+                addr: a1,
+                worker_session_id: 8901,
+            },
+            SparkControlPeer {
+                rank: 2,
+                addr: a2,
+                worker_session_id: 8902,
+            },
+        ];
+
+        let budget = Duration::from_millis(250);
+        let started = Instant::now();
+        let err = client
+            .release_owner_with_deadline(&peers, RemoteArenaOwner::Kv, "e2e deadline test", budget)
+            .err()
+            .expect("3 hung/slow peers must time out under end-to-end deadline");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        t0.join().unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.contains("rank 0"), "missing rank 0 error: {msg}");
+        assert!(msg.contains("rank 1"), "missing rank 1 error: {msg}");
+        assert!(msg.contains("rank 2"), "missing rank 2 error: {msg}");
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(600),
+            "3 slow/multi-phase peers must finish within one 250ms end-to-end budget (elapsed={elapsed:?})"
+        );
+    }
+
+    /// Review #1305 Finding 2: partial-commit rollback (`attach_kv` AND
+    /// `finish_engram_fill_and_attach_serving`) MUST bound BOTH uncommitted `Abort` and committed
+    /// `RemoteArenaRelease` to ONE single end-to-end cleanup deadline (never stalling for the
+    /// 60 s Phase-1 socket timeout on `Abort` or chaining `Abort` + `Release` sequentially).
+    #[test]
+    fn partial_commit_rollback_bounds_abort_and_release_to_single_end_to_end_deadline() {
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let initiator = fabric.initiator_driver();
+        let budget = Duration::from_millis(250);
+        // Deliberately use a 60 s control timeout so any leaked Phase-1 timeout on `Abort` would
+        // immediately blow past the 700 ms assertion!
+        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
+            .with_timeout(Duration::from_secs(60))
+            .with_post_commit_release_deadline(budget);
+
+        let wait_until_stopped = |flag: &Arc<AtomicBool>| {
+            let max_wait = Instant::now() + Duration::from_secs(5);
+            while !flag.load(Ordering::Acquire) && Instant::now() < max_wait {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // --- Part 1: `attach_kv` partial Commit rollback ---
+        {
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                9000,
+                fabric.responder_driver(0, false),
+                None,
+            )));
+            let stop = Arc::new(AtomicBool::new(false));
+            let rank2_aborted = Arc::new(AtomicBool::new(false));
+
+            // Rank 1: stages cleanly, rejects Commit with Error, then hangs silently on Release.
+            let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a1 = l1.local_addr().unwrap();
+            let stop1 = Arc::clone(&stop);
+            let t1 = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = l1.accept() {
+                    let mut magic = [0u8; 4];
+                    if stream.read_exact(&mut magic).is_ok() {
+                        if let Ok(RemoteArenaControlRequest::RemoteArenaStart {
+                            worker_session_id,
+                            expected_rank,
+                            owner,
+                            arena_bytes,
+                            qp_sets,
+                            ..
+                        }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                        {
+                            let n_qps = qp_sets.kv.as_ref().map_or(1, Vec::len);
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::RemoteArenaReady {
+                                    worker_session_id,
+                                    rank: expected_rank,
+                                    owner,
+                                    arena_bytes,
+                                    registration_bytes: 4096,
+                                    rkey: 0xfeed_0001,
+                                    mr_generation: 1,
+                                    rdma_device: "mlx5_fault".into(),
+                                    rdma_port: 1,
+                                    gid_index: 3,
+                                    mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                    caps: WireArenaCaps::from(MockControlFabric::new().initiator_driver().caps()),
+                                    negotiated_depth: 16,
+                                    qp_sets: ReadyQpSets {
+                                        kv: Some(dummy_wire_qps(n_qps)),
+                                        ..Default::default()
+                                    },
+                                },
+                            );
+                            let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::Error {
+                                    message: "injected rank 1 Commit failure".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+                // Connection 2: accept RemoteArenaRelease and hang silently until test finishes!
+                if let Ok((_rel_stream, _)) = l1.accept() {
+                    wait_until_stopped(&stop1);
+                }
+            });
+
+            // Rank 2: stages cleanly, receives Abort, records it, then hangs silently (no Aborted!).
+            let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a2 = l2.local_addr().unwrap();
+            let stop2 = Arc::clone(&stop);
+            let aborted2 = Arc::clone(&rank2_aborted);
+            let t2 = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = l2.accept() {
+                    let mut magic = [0u8; 4];
+                    if stream.read_exact(&mut magic).is_ok() {
+                        if let Ok(RemoteArenaControlRequest::RemoteArenaStart {
+                            worker_session_id,
+                            expected_rank,
+                            owner,
+                            arena_bytes,
+                            qp_sets,
+                            ..
+                        }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                        {
+                            let n_qps = qp_sets.kv.as_ref().map_or(1, Vec::len);
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::RemoteArenaReady {
+                                    worker_session_id,
+                                    rank: expected_rank,
+                                    owner,
+                                    arena_bytes,
+                                    registration_bytes: 4096,
+                                    rkey: 0xfeed_0002,
+                                    mr_generation: 1,
+                                    rdma_device: "mlx5_hang".into(),
+                                    rdma_port: 1,
+                                    gid_index: 3,
+                                    mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                    caps: WireArenaCaps::from(MockControlFabric::new().initiator_driver().caps()),
+                                    negotiated_depth: 16,
+                                    qp_sets: ReadyQpSets {
+                                        kv: Some(dummy_wire_qps(n_qps)),
+                                        ..Default::default()
+                                    },
+                                },
+                            );
+                            if matches!(
+                                read_len_frame::<RemoteArenaControlRequest>(&mut stream),
+                                Ok(RemoteArenaControlRequest::Abort { .. })
+                            ) {
+                                aborted2.store(true, Ordering::Release);
+                            }
+                            // Intentionally never write `Aborted` — tests bounded Abort deadline!
+                            wait_until_stopped(&stop2);
+                        }
+                    }
+                }
+            });
+
+            let peers = [
+                SparkControlPeer {
+                    rank: 0,
+                    addr: s0.addr,
+                    worker_session_id: 9000,
+                },
+                SparkControlPeer {
+                    rank: 1,
+                    addr: a1,
+                    worker_session_id: 9001,
+                },
+                SparkControlPeer {
+                    rank: 2,
+                    addr: a2,
+                    worker_session_id: 9002,
+                },
+            ];
+
+            let started = Instant::now();
+            let err = client
+                .attach_kv(&peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+                .err()
+                .expect("partial Commit(Kv) failure must return Err");
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Release);
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(err.to_string().contains("Commit(Kv) failed"), "{err}");
+            assert!(
+                rank2_aborted.load(Ordering::Acquire),
+                "uncommitted rank 2 must receive Abort during rollback"
+            );
+            assert!(
+                !s0.host.has_committed_kv(),
+                "healthy committed rank 0 must be released cleanly despite hung rank 1 and rank 2"
+            );
+            assert_eq!(fabric.live_remote_mr_count(), 0);
+            assert_eq!(fabric.live_responder_qp_sets(), 0);
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
+                "partial-commit Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
+            );
+            drop(s0);
+        }
+
+        // --- Part 2: `finish_engram_fill_and_attach_serving` partial CommitServing rollback ---
+        {
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                9100,
+                fabric.responder_driver(0, false),
+                None,
+            )));
+            let peer0 = SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 9100,
+            };
+            let fill = client
+                .attach_engram_fill(&[peer0], REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+                .expect("rank 0 fill attach must succeed");
+            let fill_gen = fill[0].mr_generation;
+            drop(fill);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let rank2_aborted = Arc::new(AtomicBool::new(false));
+
+            // Rank 1: returns EngramServingReady, rejects CommitServing, hangs on Release.
+            let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a1 = l1.local_addr().unwrap();
+            let stop1 = Arc::clone(&stop);
+            let t1 = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = l1.accept() {
+                    let mut magic = [0u8; 4];
+                    if stream.read_exact(&mut magic).is_ok() {
+                        if let Ok(RemoteArenaControlRequest::EngramFillComplete {
+                            worker_session_id,
+                            expected_rank,
+                            engram_decode,
+                            engram_prefill,
+                            ..
+                        }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                        {
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::EngramServingReady {
+                                    worker_session_id,
+                                    rank: expected_rank,
+                                    serving_rkey: 0xbeef_0001,
+                                    mr_generation: fill_gen + 1,
+                                    registration_bytes: 4096,
+                                    rdma_device: "mlx5_fault".into(),
+                                    rdma_port: 1,
+                                    gid_index: 3,
+                                    mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                    caps: WireArenaCaps::from(MockControlFabric::new().initiator_driver().caps()),
+                                    negotiated_depth: 16,
+                                    engram_decode: dummy_wire_qps(engram_decode.len()),
+                                    engram_prefill: dummy_wire_qps(engram_prefill.len()),
+                                },
+                            );
+                            let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::Error {
+                                    message: "injected rank 1 CommitServing failure".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Ok((_rel_stream, _)) = l1.accept() {
+                    wait_until_stopped(&stop1);
+                }
+            });
+
+            // Rank 2: returns EngramServingReady, receives Abort, hangs silently (no Aborted!).
+            let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a2 = l2.local_addr().unwrap();
+            let stop2 = Arc::clone(&stop);
+            let aborted2 = Arc::clone(&rank2_aborted);
+            let t2 = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = l2.accept() {
+                    let mut magic = [0u8; 4];
+                    if stream.read_exact(&mut magic).is_ok() {
+                        if let Ok(RemoteArenaControlRequest::EngramFillComplete {
+                            worker_session_id,
+                            expected_rank,
+                            engram_decode,
+                            engram_prefill,
+                            ..
+                        }) = read_len_frame::<RemoteArenaControlRequest>(&mut stream)
+                        {
+                            let _ = write_len_frame(
+                                &mut stream,
+                                &RemoteArenaControlResponse::EngramServingReady {
+                                    worker_session_id,
+                                    rank: expected_rank,
+                                    serving_rkey: 0xbeef_0002,
+                                    mr_generation: fill_gen + 1,
+                                    registration_bytes: 4096,
+                                    rdma_device: "mlx5_hang".into(),
+                                    rdma_port: 1,
+                                    gid_index: 3,
+                                    mtu: cuteafd_ffi::remote_arena::CUTEAFD_REMOTE_ARENA_MTU_4096,
+                                    caps: WireArenaCaps::from(MockControlFabric::new().initiator_driver().caps()),
+                                    negotiated_depth: 16,
+                                    engram_decode: dummy_wire_qps(engram_decode.len()),
+                                    engram_prefill: dummy_wire_qps(engram_prefill.len()),
+                                },
+                            );
+                            if matches!(
+                                read_len_frame::<RemoteArenaControlRequest>(&mut stream),
+                                Ok(RemoteArenaControlRequest::Abort { .. })
+                            ) {
+                                aborted2.store(true, Ordering::Release);
+                            }
+                            wait_until_stopped(&stop2);
+                        }
+                    }
+                }
+            });
+
+            let peers = [
+                peer0,
+                SparkControlPeer {
+                    rank: 1,
+                    addr: a1,
+                    worker_session_id: 9101,
+                },
+                SparkControlPeer {
+                    rank: 2,
+                    addr: a2,
+                    worker_session_id: 9102,
+                },
+            ];
+
+            let started = Instant::now();
+            let err = client
+                .finish_engram_fill_and_attach_serving(
+                    &peers,
+                    REMOTE_ARENA_THP_BYTES,
+                    &[fill_gen, fill_gen, fill_gen],
+                    EngineConfig::default(),
+                )
+                .err()
+                .expect("partial CommitServing failure must return Err");
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Release);
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(err.to_string().contains("CommitServing failed"), "{err}");
+            assert!(
+                rank2_aborted.load(Ordering::Acquire),
+                "uncommitted rank 2 must receive Abort during CommitServing rollback"
+            );
+            assert!(
+                !s0.host.has_committed_engram(),
+                "healthy committed rank 0 must release its Engram arena cleanly"
+            );
+            assert_eq!(fabric.live_remote_mr_count(), 0);
+            assert_eq!(fabric.live_responder_qp_sets(), 0);
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
+                "partial CommitServing Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
+            );
+            drop(s0);
+        }
     }
 }

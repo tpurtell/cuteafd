@@ -287,9 +287,11 @@ impl HostTier {
     ///   KV arenas on any post-commit error (zero leaks).
     ///
     /// # Safety
-    /// Every raw buffer in `buffers` must remain valid and allocated on its GPU for the entire
-    /// lifetime of the returned [`HostCopyEngine`] (including past any unproven `#408` drain);
-    /// `owners` and `retained` are kept alive internally by the engine.
+    /// Under `Auto` / `Local`, every raw buffer in `buffers` must remain valid and allocated on
+    /// its GPU for the entire lifetime of the returned [`HostCopyEngine`]; `owners` and `retained`
+    /// are kept alive internally by the engine. Under `Spark`, `buffers` MUST be empty (enforced
+    /// fail-closed at runtime) so every registered GPU buffer has a strong owner retained through
+    /// unproven DMA drain or failed QP teardown.
     pub(crate) unsafe fn build<'a>(
         placement: HostCachePlacementMode,
         library: &'a NativeLibrary,
@@ -315,6 +317,10 @@ impl HostTier {
                 }
             }
             HostCachePlacementMode::Spark => {
+                ensure!(
+                    buffers.is_empty(),
+                    "HOST_CACHE_PLACEMENT=spark requires owned snapshot allocations (`owners` or `retained`), not unowned raw buffers"
+                );
                 let spec = spark.context(
                     "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
                 )?;
@@ -329,8 +335,8 @@ impl HostTier {
 
                 // Validate disjoint Regions & strict 4 KiB dma-buf alignment on EVERY snapshot
                 // buffer BEFORE opening probes, local MRs, or any Spark remote arena.
-                let mut all_buffers: Vec<CuteafdDeviceBuffer> = buffers.to_vec();
-                all_buffers.extend(owners.iter().map(|owner| owner.buffer));
+                let mut all_buffers: Vec<CuteafdDeviceBuffer> =
+                    owners.iter().map(|owner| owner.buffer).collect();
                 for owner in &retained {
                     all_buffers.extend(owner.snapshot_buffers()?);
                 }
@@ -364,17 +370,13 @@ impl HostTier {
                 // Pre-register every coordinator GPU dma-buf MR BEFORE committing Spark KV arenas
                 // so a local registration error never leaves Spark arenas pinned. If `attach_kv`
                 // fails, `prereg` drops and deregisters every local MR automatically.
-                // SAFETY: caller upholds raw `buffers` lifetime precondition for the returned engine.
-                let prereg = unsafe {
-                    RemoteArenaCopyEngine::register_native_device_regions(
-                        library,
-                        Arc::clone(&ctx),
-                        buffers,
-                        owners,
-                        retained,
-                        REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
-                    )?
-                };
+                let prereg = RemoteArenaCopyEngine::register_native_device_regions(
+                    library,
+                    Arc::clone(&ctx),
+                    owners,
+                    retained,
+                    REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
+                )?;
 
                 let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(ctx));
                 let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
@@ -837,5 +839,34 @@ mod tests {
         drop(s1);
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
+    }
+
+    #[test]
+    fn host_tier_spark_refuses_unowned_raw_buffers_fail_closed() -> Result<()> {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let raw_buf = CuteafdDeviceBuffer {
+            ptr: REMOTE_ARENA_DMABUF_ALIGN as *mut std::ffi::c_void,
+            bytes: REMOTE_ARENA_DMABUF_ALIGN,
+            device_id: 0,
+            ..Default::default()
+        };
+        let err = unsafe {
+            HostTier::build(
+                HostCachePlacementMode::Spark,
+                &library,
+                &[raw_buf],
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        }
+        .err()
+        .expect("Spark HostTier::build must reject unowned raw buffers");
+        assert!(
+            format!("{err:#}").contains("not unowned raw buffers"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
     }
 }
