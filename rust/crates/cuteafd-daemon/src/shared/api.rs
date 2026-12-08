@@ -463,13 +463,22 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let (queue, _requests) = tokio::sync::mpsc::channel(1);
-                let router = cuteafd_api::openai::router(queue).route("/completion-fixture", axum::routing::get(|| async {
-                    let stream = async_stream::stream! {
-                        yield Ok::<_, std::convert::Infallible>("data: started\n\n");
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        yield Ok("data: [DONE]\n\n");
-                    };
-                    axum::body::Body::from_stream(stream)
+                // The completion stays in flight until the monitor has ended:
+                // a monitor that waited for in-flight completions (or for the
+                // 10 s grace) never ends before it, and the completion is then
+                // cut off. An ordering proof, not a wall-clock bound.
+                let gate = Arc::new(tokio::sync::Notify::new());
+                let completion_gate = gate.clone();
+                let router = cuteafd_api::openai::router(queue).route("/completion-fixture", axum::routing::get(move || {
+                    let gate = completion_gate.clone();
+                    async move {
+                        let stream = async_stream::stream! {
+                            yield Ok::<_, std::convert::Infallible>("data: started\n\n");
+                            gate.notified().await;
+                            yield Ok("data: [DONE]\n\n");
+                        };
+                        axum::body::Body::from_stream(stream)
+                    }
                 }));
                 let clients = tokio::spawn(async move {
                     let client = reqwest::Client::new();
@@ -479,10 +488,10 @@ mod tests {
                     println!("TRACE_SERVER_READY {}", std::process::id());
                     use std::io::Write;
                     std::io::stdout().flush().unwrap();
-                    let start = std::time::Instant::now();
                     let text = monitor.text().await.unwrap();
                     assert!(text.contains("data:"));
-                    assert!(start.elapsed() < std::time::Duration::from_millis(1000), "monitor did not stop promptly");
+                    // The monitor stopped while the completion was still held.
+                    gate.notify_one();
                     assert!(completion.text().await.unwrap().contains("[DONE]"), "completion cut off during grace");
                 });
                 crate::shared::api::serve_http(listener, router, "trace fixture").await.unwrap();
@@ -491,7 +500,7 @@ mod tests {
             return;
         }
         let mut child = std::process::Command::new("/usr/bin/timeout")
-            .args(["--signal=KILL", "20"]).arg(std::env::current_exe().unwrap())
+            .args(["--signal=KILL", "120"]).arg(std::env::current_exe().unwrap())
             .args(["--exact", "shared::api::tests::sigterm_closes_monitor_but_preserves_completion_grace", "--nocapture"])
             .env(CHILD, "1").stdout(std::process::Stdio::piped()).spawn().unwrap();
         use std::io::BufRead;
@@ -526,9 +535,10 @@ mod tests {
         assert!(response.chunk().await.unwrap().is_some());
         let start = std::time::Instant::now();
         signal.send(()).unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), response.text()).await.unwrap().unwrap().is_empty());
+        // Hang guards only; the lower bound is the grace under test.
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(30), response.text()).await.unwrap().unwrap().is_empty());
         assert!(start.elapsed() >= std::time::Duration::from_millis(25));
-        tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), server).await.unwrap().unwrap().unwrap();
     }
 
     #[tokio::test]

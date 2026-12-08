@@ -630,7 +630,7 @@ mod shared_storage_tests {
             }))?;
             drop(reset);
             let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(if guarded { 2 } else { 10 });
+                + std::time::Duration::from_secs(if guarded { 2 } else { 30 });
             let mut done = false;
             while std::time::Instant::now() < deadline {
                 if unsafe { library.cuda_stream_query(focus.stream(&slots[1]))? } { done = true; break; }

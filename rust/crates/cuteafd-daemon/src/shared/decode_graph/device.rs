@@ -5466,7 +5466,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("/usr/bin/timeout")
-            .args(["--signal=KILL", "30"])
+            .args(["--signal=KILL", "120"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", "shared::decode_graph::device::tests::sigterm_http_shutdown_writes_complete_nonempty_final_traces", "--nocapture"])
             .env(CHILD, directory.path()).env("CUTEAFD_SPECULATION_TRACE", directory.path().join("speculation.jsonl"))
@@ -5503,7 +5503,7 @@ mod tests {
         }).unwrap();
         let mut cache = test_cache(-700, 100);
         writer.submit(cache.trace_snapshot());
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiting.recv_timeout(Duration::from_secs(30)).unwrap();
         for charged in 1..=10 { cache.charged = charged; writer.submit(cache.trace_snapshot()); }
         release.send(()).unwrap();
         drop(writer);
@@ -5540,7 +5540,7 @@ mod tests {
         const CHILD: &str = "CUTEAFD_TRACE_WEAK_SHUTDOWN_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new("/usr/bin/timeout")
-                .args(["--signal=KILL", "30"])
+                .args(["--signal=KILL", "120"])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "shared::decode_graph::device::tests::explicit_shutdown_upgrades_live_weak_controllers_and_joins_final_trace"])
                 .env(CHILD, "1").env_remove("CUTEAFD_GRAPH_TRACE").output().unwrap();

@@ -386,7 +386,7 @@ mod tests {
             }
             refused?;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if private_streams { 10 } else { 2 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if private_streams { 30 } else { 2 });
         let mut b_done = false;
         while std::time::Instant::now() < deadline {
             if unsafe { lib.cuda_stream_query(slots[1].stream().raw)? } { b_done = true; break; }

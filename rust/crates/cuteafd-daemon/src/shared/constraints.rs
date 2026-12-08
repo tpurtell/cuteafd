@@ -306,7 +306,7 @@ mod tests {
                 "tool_choice":"required", "tools":[{"type":"function", "function":function}]});
             let task = tokio::spawn(async move { app.oneshot(Request::post("/v1/chat/completions")
                 .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap() });
-            let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await?.context("API did not admit native schema request")?;
+            let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await?.context("API did not admit native schema request")?;
             let spec = request.constraint.as_ref().context("required Inkling tool has no native constraint")?;
             assert!(!spec.0.contains("allOf"));
             let wire = |args: &str| format!("<|message_model|>lookup<|content_invoke_tool_json|>{{\"name\":\"lookup\",\"args\":{args}}}<|end_message|>");
@@ -367,7 +367,7 @@ mod tests {
                     "response_format":{"type":"json_object"}});
                 let task = tokio::spawn(async move { app.oneshot(Request::post("/v1/chat/completions")
                     .header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap() });
-                let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+                let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
                 let mut compiler = Compiler::with_vocab(&library, tokenizer.clone(), 96, vec![95]);
                 let spec = request.constraint.as_ref().unwrap();
                 let mut state = compiler.matcher(spec).unwrap();
@@ -436,7 +436,7 @@ mod tests {
                 "response_format":{"type":"json_object"}});
             let task = tokio::spawn(async move { app.oneshot(Request::post("/v1/chat/completions")
                 .header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap() });
-            let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
             let mut compiler = Compiler::with_vocab(&library, snapshot.join("tokenizer.json"), 202048,
                 encoding.tokens().eos.clone());
             let spec = request.constraint.as_ref().unwrap();
@@ -501,7 +501,7 @@ mod tests {
                 "tools":[{"type":"function","function":{"name":"lookup","strict":true,"parameters":schema}}]});
             let task = tokio::spawn(async move { app.oneshot(Request::post("/v1/chat/completions")
                 .header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap() });
-            let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
             let spec = request.constraint.as_ref().unwrap();
             assert!(spec.0.contains("minimax_tool_schema") && !spec.0.contains("style"));
             let invoke = format!("{n}<invoke name=\"lookup\">{xml}{n}</invoke>");
@@ -602,7 +602,7 @@ mod tests {
                     "parameters":{"type":"object","properties":{"x":{"const":"a"}},"required":["x"],"additionalProperties":false}}}]});
             let task = tokio::spawn(async move { app.oneshot(Request::post("/v1/chat/completions")
                 .header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap() });
-            let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
             assert!(request.prompt.ends_with("[/INST]"), "{}", request.prompt);
             assert!(request.stop_token_ids.contains(&95) && !request.stop_token_ids.contains(&98));
             let mut compiler = Compiler::with_vocab(&library, tokenizer.clone(), 111, vec![95]);

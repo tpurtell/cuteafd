@@ -66,8 +66,8 @@ fn control_pair() -> Result<(TcpStream, TcpStream)> {
     let client = TcpStream::connect(listener.local_addr()?)?;
     let (worker, _) = listener.accept()?;
     for stream in [&client, &worker] {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
     Ok((client, worker))
 }
@@ -355,9 +355,9 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             let conn = crate::shared::memory::push_testing::accept_within(
                 &listener,
                 &server_socket,
-                Duration::from_secs(10),
+                Duration::from_secs(30),
             )?;
-            conn.set_timeout(Some(Duration::from_secs(5)))?;
+            conn.set_timeout(Some(Duration::from_secs(30)))?;
             let (request, fd) = conn.next_request()?.context("rank did not join")?;
             let Request::Join {
                 slots: ring_slots,

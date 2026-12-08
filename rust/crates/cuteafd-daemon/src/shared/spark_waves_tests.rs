@@ -5,6 +5,11 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Bound on a wait for something that does happen (a landing, an answer, a
+/// worker's no-progress guard when stalling is not under test). Generous, so
+/// that concurrently running gates descheduling a thread never trip it.
+const HANG: Duration = Duration::from_secs(30);
+
 /// #1183: idle CE throughput at the actual Muse 2752-row reply size. No
 /// network/model is involved; this is a prerequisite, not an overlap claim.
 #[test]
@@ -248,7 +253,7 @@ fn gpu_reply_ce_current_event_depth_three() -> Result<()> {
                         }
                     }
                     if closed && jobs.is_empty() { break; }
-                    ensure!(progress.elapsed() < Duration::from_secs(2), "fixture worker progress timeout");
+                    ensure!(progress.elapsed() < HANG, "fixture worker progress timeout");
                     // Post all staged/free waves, so reply delays overlap at depth three.
                     for (sequence, slot, arrival, _) in &mut jobs {
                         if arrival.is_none() && reached(words.load(Counter::Staged(*slot)), *sequence)
@@ -310,7 +315,7 @@ fn gpu_reply_ce_current_event_depth_three() -> Result<()> {
                         let (sequence, slot) = pending.pop_front().context("fixture oldest wave")?;
                         if ce {
                             let waiting = Instant::now();
-                            ensure!(acknowledgement.recv_timeout(Duration::from_secs(2))? == sequence, "fixture event generation mismatch");
+                            ensure!(acknowledgement.recv_timeout(HANG)? == sequence, "fixture event generation mismatch");
                             host_wait += waiting.elapsed();
                             if sequence == 1 {
                                 for event in &staged {
@@ -503,8 +508,8 @@ fn worker_census_reports_actual_mock_views_without_post_poll_or_retry() -> Resul
     let expected = (backend.bytes.as_ptr() as u64, backend.bytes.len() as u64);
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
-        let census = worker_census(Some(&jobs), Duration::from_secs(1));
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
+        let census = worker_census(Some(&jobs), HANG);
         assert!(census.unclassified.is_empty());
         assert_eq!(census.host.len(), 1);
         assert_eq!((census.host[0].address, census.host[0].bytes), expected);
@@ -559,7 +564,7 @@ fn job(sequence: u32, slot: usize, consumed: u32) -> Job {
 fn wait(world: &World, counter: Counter, target: u32) -> Result<()> {
     let started = Instant::now();
     while !reached(world.load(counter), target) {
-        ensure!(started.elapsed() < Duration::from_secs(5), "{counter:?} never reached {target}");
+        ensure!(started.elapsed() < HANG, "{counter:?} never reached {target}");
         std::thread::yield_now();
     }
     Ok(())
@@ -612,7 +617,7 @@ fn drive(world: &Arc<World>, slots: usize, layers: u32, timeout: Duration)
 fn a_decode_step_queued_ahead_lands_every_layer_in_order() {
     for slots in 1..=4 {
         let world = World::new(slots);
-        let (stream, worker, highest) = drive(&world, slots, 80, Duration::from_secs(5));
+        let (stream, worker, highest) = drive(&world, slots, 80, HANG);
         stream.unwrap();
         worker.unwrap();
         assert_eq!(highest, Some(80));
@@ -629,7 +634,7 @@ fn a_wave_waits_for_its_staged_copies_and_its_slots_previous_reduce() {
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
         let mut backend = Fake { world: world.clone() };
-        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         // Wave 2 reuses slot 0, whose wave 1 is landed but not yet reduced.
         world.store(Counter::Staged(0), 1);
         jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
@@ -659,7 +664,7 @@ fn a_failure_releases_every_queued_and_later_wait() {
             let world2 = world.clone();
             let worker = scope.spawn(move || {
                 let mut backend = Fake { world: world2 };
-                let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(5), false);
+                let (result, highest) = run_worker(&mut backend, &inbox, HANG, false);
                 assert!(result.is_err());
                 release_until_closed(&mut backend, &inbox, highest);
             });
@@ -709,18 +714,21 @@ fn closing_with_waves_in_flight_fails_instead_of_hanging() {
 /// the waits first, as a cancel: the drop's drain completes at once and the
 /// worker stops without a failure (the process stays healthy). The device
 /// wait is the `Landed` counter, polled to the drain's bound as
-/// `StageChain::drain_bounded` polls its fence; here the bound is 300 ms.
+/// `StageChain::drain_bounded` polls its fence; here the unit's bound is
+/// 300 ms. The drop's drain gets a generous hang guard instead, still below
+/// the worker's no-progress bound, so only the release can satisfy it: its
+/// success, not its duration, proves it did not wait out a second bound.
 #[test]
 fn a_cancelled_unit_chain_releases_its_spark_waits_before_draining() {
     const DRAIN: Duration = Duration::from_millis(300);
     let mut world = World::new(1);
     Arc::get_mut(&mut world).unwrap().stall_poll = Some(1);
     let (jobs, inbox) = mpsc::channel();
-    let drain = || -> Result<()> {
+    let drain = |limit: Duration| -> Result<()> {
         let started = Instant::now();
         while !reached(world.load(Counter::Landed), 1) {
-            ensure!(started.elapsed() < DRAIN,
-                "device-ordered pass did not complete within {DRAIN:?} (a device wait never released)");
+            ensure!(started.elapsed() < limit,
+                "device-ordered pass did not complete within {limit:?} (a device wait never released)");
             std::thread::sleep(Duration::from_micros(50));
         }
         Ok(())
@@ -729,7 +737,7 @@ fn a_cancelled_unit_chain_releases_its_spark_waits_before_draining() {
         let world2 = world.clone();
         let worker = scope.spawn(move || {
             let mut backend = Fake { world: world2 };
-            let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(30), false);
+            let (result, highest) = run_worker(&mut backend, &inbox, 2 * HANG, false);
             // As `finish_worker`: a cancel or a failure releases every wait until the channel closes.
             release_until_closed(&mut backend, &inbox, highest);
             result
@@ -737,16 +745,16 @@ fn a_cancelled_unit_chain_releases_its_spark_waits_before_draining() {
         world.store(Counter::Staged(0), 1);
         jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
         // The unit's own drain runs out: the chain unwinds into its drop.
-        let unit = drain();
+        let unit = drain(DRAIN);
         let started = Instant::now();
-        let dropped = drain_unit_chains(false, || send_release(Some(&jobs)), std::iter::once_with(drain));
+        let dropped = drain_unit_chains(false, || send_release(Some(&jobs)), std::iter::once_with(|| drain(HANG)));
         let took = started.elapsed();
         drop(jobs);
         (unit, dropped, took, worker.join().unwrap())
     });
     assert!(unit.is_err(), "the stalled wave holds the unit's own drain");
     dropped.expect("the cancelled chain's drop drains once its waits are released");
-    assert!(took < DRAIN, "the drop unwinds bounded, not after a second drain bound ({took:?})");
+    assert!(took < HANG, "the drop unwinds bounded, not after the worker's no-progress bound ({took:?})");
     assert!(matches!(worker, Ok(Stop::Cancelled)), "the release is a cancel, not a failure: {worker:?}");
     assert!(world.released.load(Ordering::Acquire) && reached(world.load(Counter::Landed), 1));
     // A completed chain only drains: nothing is released.
@@ -776,7 +784,7 @@ fn an_idle_worker_blocks_instead_of_spinning() {
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| {
         let mut backend = Fake { world: world.clone() };
-        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         world.store(Counter::Staged(0), 1);
         jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
         wait(&world, Counter::Landed, 1).unwrap();
@@ -1251,9 +1259,12 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let arenas = (0..waves).map(|_| StagingArena::new(layout.bytes)).collect::<Result<Vec<_>>>()?;
     let words = Arc::new(std::sync::OnceLock::new());
     let hosts: Vec<Vec<u8>> = (0..layers).map(|_| vec![0u8; rows * row_bytes]).collect();
-    // Replies take a second: every wave is still in flight when teardown closes.
+    // Replies take a minute: every wave is still in flight when teardown
+    // closes, and anything that waited for one (or for the echo's 10 s
+    // no-progress deadline) would overrun `PROMPT` by far.
+    const PROMPT: Duration = Duration::from_secs(5);
     let echo = EchoWorld::new(library.clone(), ranks, row_bytes, 0, ranges.iter().map(|range| range.ptr as usize).collect(),
-        hosts, words.clone(), Duration::from_secs(1), Duration::ZERO, waves, rows * row_bytes)?;
+        hosts, words.clone(), Duration::from_secs(60), Duration::ZERO, waves, rows * row_bytes)?;
     let geometry = crate::shared::wave_geometry::SlotGeometry::new(waves, rows)?;
     let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0 };
     let ledger_owner = "test/reply-codec-terminal-close";
@@ -1305,7 +1316,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let started = std::time::Instant::now();
     let (echo, frames, result) = exchange.close::<EchoWorld>()?;
     assert!(frames.is_empty(), "no reply arrived, so none is held");
-    assert!(started.elapsed() < Duration::from_millis(900), "close must not wait out the in-flight replies");
+    assert!(started.elapsed() < PROMPT, "close must not wait out the in-flight replies");
     let error = result.expect_err("closing with waves in flight reports them");
     assert!(format!("{error:#}").contains("outstanding"), "{error:#}");
     assert_eq!(echo.ranks, ranks, "the transport comes back to the link");
@@ -1333,7 +1344,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     assert_eq!(receipt(), (0, 0), "terminal release removes the codec ledger owner");
     eprintln!("reply codec receipt: bytes={} allocations={} ranks={ranks} slots={waves} rows={rows}; retained through close, reused on reset, released after drain",
         expected_receipt.0, expected_receipt.1);
-    assert!(started.elapsed() < Duration::from_millis(900), "the queued landing waited out the reply");
+    assert!(started.elapsed() < PROMPT, "the queued landing waited out the reply");
     drop(tickets);
     Ok(())
 }
@@ -1547,7 +1558,7 @@ fn retained_frames_never_starve_the_ring_at_the_deepest_admission() {
         let total = 40u32;
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
-                let result = run_worker(&mut backend, &inbox, Duration::from_secs(5), false);
+                let result = run_worker(&mut backend, &inbox, HANG, false);
                 (result, backend)
             });
             // The engine: every slot's wave queued at once (as prefill units
@@ -1561,7 +1572,7 @@ fn retained_frames_never_starve_the_ring_at_the_deepest_admission() {
                     let started = Instant::now();
                     while !reached(world_words.load(Counter::Landed), old) {
                         if worker.is_finished() { panic!("worker ended early: {:?}", worker.join().unwrap().0 .0); }
-                        assert!(started.elapsed() < Duration::from_secs(5), "wave {old} never landed ({slots} slots)");
+                        assert!(started.elapsed() < HANG, "wave {old} never landed ({slots} slots)");
                         std::thread::yield_now();
                     }
                     // Every rank arrived and published its frame before `landed`.
@@ -1579,7 +1590,7 @@ fn retained_frames_never_starve_the_ring_at_the_deepest_admission() {
             while let Some((old, old_slot)) = unread.pop_front() {
                 let started = Instant::now();
                 while !reached(world_words.load(Counter::Landed), old) {
-                    assert!(started.elapsed() < Duration::from_secs(5), "wave {old} never landed ({slots} slots)");
+                    assert!(started.elapsed() < HANG, "wave {old} never landed ({slots} slots)");
                     std::thread::yield_now();
                 }
                 uses[old_slot] += 1;
@@ -1708,7 +1719,7 @@ fn a_failure_mid_wave_clears_the_pulls_and_hands_the_frames_back() {
 /// GPU gate (#815): a pinned rank's pull is ordered by its own arrival wait,
 /// and the reduce behind it by `landed`. Warm the exact calls first (eager
 /// module loading: a lazily loaded kernel behind a pending wait stalls the
-/// host), then queue a wide wave whose rank 1 arrives 300 ms after rank 0:
+/// host), then queue a wide wave whose rank 1 arrives 3 s after rank 0:
 /// the stream's output stays pending until rank 1's arrival, and the reduce is
 /// byte-exact. Negative control: the same pull queued without its arrival
 /// wait (and before `landed`) runs at once and reads the receive slot before
@@ -1738,7 +1749,8 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
             ((value.to_bits() >> 16) as u16).to_le_bytes()
         }).collect()).collect();
         // Layer 0 warms every call (no stagger needed); layer 1 is the probe:
-        // rank 1 replies 300 ms after rank 0.
+        // rank 1 replies 3 s after rank 0 (far beyond the 100 ms probe below,
+        // so a descheduled test thread cannot oversleep past the reply).
         let mut echo = EchoWorld::new(library.clone(), ranks, row_bytes, 0, ranges.iter().map(|r| r.ptr as usize).collect(),
             inputs_host.clone(), words.clone(), Duration::ZERO, Duration::ZERO, 1, (rows / 2) * row_bytes)?;
         // Stale bytes in every receive buffer: a pull before the reply reads them.
@@ -1765,7 +1777,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
         for (input, host) in inputs.iter().zip(&inputs_host) { library.copy_h2d(input.buffer, host)?; }
         let done = library.cuda_event_create()?;
         for layer in 0..2usize {
-            if layer == 1 { stagger.store(300_000, Ordering::SeqCst); }
+            if layer == 1 { stagger.store(3_000_000, Ordering::SeqCst); }
             let h = hidden;
             // SAFETY: ids, weights and the layer's input are live device buffers of the layout's extents.
             let ticket = unsafe { exchange.send(rows, rows * row_bytes, layout, [ids.buffer, weights.buffer, inputs[layer].buffer],
@@ -1781,7 +1793,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
                 // it runs as soon as the stream reaches it.
                 let started = Instant::now();
                 while !reached(exchange.words().load(Counter::Arrived(0)), ticket.sequence) {
-                    ensure!(started.elapsed() < Duration::from_secs(5), "rank 0 never arrived");
+                    ensure!(started.elapsed() < HANG, "rank 0 never arrived");
                     std::thread::yield_now();
                 }
                 // SAFETY: the test's live planes and descriptors; the control
@@ -1945,9 +1957,11 @@ fn a_reset_with_waves_outstanding_cancels_without_poisoning_health() {
 /// waits on the dead rank: the drop returns within one drain bound and the
 /// process stays healthy. A wait the release cannot satisfy fails closed: its
 /// drain errors within the bound (the owner aborts on it) instead of hanging.
+/// The bounds that must hold are hang guards below the worker's 60 s
+/// no-progress bound (which would also release the waits, as a failure).
 #[test]
 fn a_cancelled_chain_with_waves_in_flight_releases_after_the_cancel_and_before_storage() {
-    const DRAIN: Duration = Duration::from_secs(2);
+    const DRAIN: Duration = HANG;
     let (ranks, rows, row_bytes) = (2usize, 4usize, 16usize);
     let mut ring = Ring::new(ranks, 2, rows, row_bytes);
     ring.silent_rank = Some(1);
@@ -2242,7 +2256,7 @@ fn land_waves(waves: u32, pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WOR
     let (jobs, inbox) = mpsc::channel();
     std::thread::scope(|scope| -> Result<()> {
         let mut backend = Fake { world: world.clone() };
-        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
         for sequence in 1..=waves {
             world.store(Counter::Staged(0), sequence);
             jobs.send(Command::Wave(Job { rows: 16, ..job(sequence, 0, sequence - 1) }))

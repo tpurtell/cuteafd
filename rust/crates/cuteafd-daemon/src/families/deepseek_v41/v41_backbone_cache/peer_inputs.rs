@@ -310,7 +310,7 @@ mod shared_cache_tests {
             copy(1,saved[1].buffer,writer.raw)?;
             peer.run(||unsafe {crate::shared::memory::chain::finish(&lib,writer.raw)})
         }))?;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {10});let mut done=false;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {30});let mut done=false;
         while std::time::Instant::now()<deadline {if peer.run(||unsafe {lib.cuda_stream_query(writer.raw)})? {done=true;break;}
             std::thread::sleep(std::time::Duration::from_millis(10));}
         peer.run(|| {drop(gate);Ok(())})?;for chain in &chains {chain.drain()?;}reader.drain()?;

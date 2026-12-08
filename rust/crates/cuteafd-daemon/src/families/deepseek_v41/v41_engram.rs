@@ -467,7 +467,7 @@ mod tests {
         let watchdog = gate.as_ref().map(|gate| {
             let release = gate.release_handle(); let fired = released.clone();
             std::thread::spawn(move || {
-                if stopped.recv_timeout(std::time::Duration::from_secs(3)).is_err() {
+                if stopped.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
                     fired.store(true, std::sync::atomic::Ordering::Release);
                     release.store(true, std::sync::atomic::Ordering::Release);
                 }

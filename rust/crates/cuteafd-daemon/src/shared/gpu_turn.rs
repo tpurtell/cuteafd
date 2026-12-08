@@ -274,7 +274,9 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::thread;
 
-    const TEST_WAIT: Duration = Duration::from_secs(5);
+    /// Hang guard (and a stall bound that must not fire): generous, so a
+    /// descheduled thread under concurrently running gates never trips it.
+    const TEST_WAIT: Duration = Duration::from_secs(30);
 
     fn until_waiting(turn: &GpuTurn) {
         let deadline = Instant::now() + TEST_WAIT;

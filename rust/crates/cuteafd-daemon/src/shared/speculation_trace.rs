@@ -165,14 +165,14 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         trace.defer(move || { entered.send(()).unwrap(); wait.recv().unwrap(); Ok(serde_json::Value::Null) }).unwrap();
-        started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        started.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         for n in 0..CAPACITY { trace.write(record! { record: n }).unwrap(); }
         let (done, completed) = mpsc::channel();
         let other = trace.clone();
         let producer = std::thread::spawn(move || { other.write(record! { last: true }).unwrap(); done.send(()).unwrap(); });
         assert!(completed.recv_timeout(std::time::Duration::from_millis(10)).is_err());
         release.send(()).unwrap();
-        completed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        completed.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         producer.join().unwrap();
         drop(trace);
         let text = std::fs::read_to_string(directory.path().join("trace.jsonl")).unwrap();

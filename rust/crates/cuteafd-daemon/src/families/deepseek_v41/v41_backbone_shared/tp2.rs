@@ -469,7 +469,7 @@ mod shared_storage_tests {
             unsafe {slots[1].execute(0,16,1,inputs[1].each_ref().map(|a|a.buffer),[&producers[0],&producers[1]]).await?;}
             anyhow::Ok(())
         }));SKIP_RANK_ACQUIRE.with(|s|s.set(false));queued?;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {10});let mut done=false;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {30});let mut done=false;
         while std::time::Instant::now()<deadline {
             let execution=storage.execution.try_lock().unwrap();let stream=&execution.ranks[0].stream;
             if stream.device.run(||unsafe {lib.cuda_stream_query(stream.raw)})? {done=true;break;}

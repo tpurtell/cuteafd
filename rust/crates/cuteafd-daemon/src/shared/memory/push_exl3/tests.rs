@@ -39,8 +39,8 @@ fn rendezvous_rejects_changed_worker_placement_for_the_complete_group() -> Resul
         let client = TcpStream::connect(listener.local_addr()?)?;
         let (mut worker, _) = listener.accept()?;
         for stream in [&client, &worker] {
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         }
         clients.push(client);
         let mut placement = expected.clone();

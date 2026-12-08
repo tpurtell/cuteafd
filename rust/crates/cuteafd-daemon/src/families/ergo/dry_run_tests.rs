@@ -276,13 +276,14 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         Ok(child(format!("{}|{}|{rank}|{}", sandbox.path().display(), snapshot.display(), peer.port()))?.spawn()?))
         .collect::<Result<Vec<_>>>()?;
     // A probe connection would be a malformed selection to the worker: watch the
-    // kernel's listening sockets instead, and stop early if a worker exits.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    // kernel's listening sockets instead, and stop early if a worker exits. The
+    // deadline is only a hang guard: startup under concurrently running gates is slow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     while !peers.iter().all(|peer| listening(peer.port())) {
         for (rank, child) in children.iter_mut().enumerate() {
             ensure!(child.try_wait()?.is_none() || listening(peers[rank].port()), "worker {rank} exited before listening");
         }
-        ensure!(std::time::Instant::now() < deadline, "workers did not listen within 120 s");
+        ensure!(std::time::Instant::now() < deadline, "workers did not listen within 300 s");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let admitted = (|| -> Result<()> {

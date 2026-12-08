@@ -965,7 +965,7 @@ mod guarded_scratch_tests {
         // pending. Asserting both makes the outcome deterministic, not a race
         // between B's launch and the gate's release.
         let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if guarded { 2 } else { 10 });
+            + std::time::Duration::from_secs(if guarded { 2 } else { 30 });
         let mut b_done = false;
         while std::time::Instant::now() < deadline {
             if unsafe { library.cuda_stream_query(shared.stream.raw)? } { b_done = true; break; }

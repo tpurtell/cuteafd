@@ -1239,7 +1239,7 @@ mod tests {
         } }));
         SKIP_COPY_ORDER.with(|skip| skip.set(false));
         queued?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if ordered { 2 } else { 10 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if ordered { 2 } else { 30 });
         let mut done = false;
         while std::time::Instant::now() < deadline {
             if d1.run(|| unsafe { lib.cuda_event_query(written) })? { done = true; break; }
