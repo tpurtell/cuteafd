@@ -31,10 +31,11 @@ impl Projection {
             ensure!(u32::from_le_bytes(marker) == *expected, "unsupported EXL3 codebook marker {name}");
         }
         read += catalog.read_projection_once(&self.name, destination)?;
-        if [".suh", ".svh", ".fitq_srow"].iter().any(|suffix| self.name.ends_with(suffix)) {
-            ensure!(destination.chunks_exact(2)
-                .all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00),
-                "non-finite EXL3 rotation in {}", self.name);
+        let finite = |values: &[u8]| values.chunks_exact(2).all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00);
+        if [".suh", ".svh"].iter().any(|suffix| self.name.ends_with(suffix)) {
+            ensure!(finite(destination), "non-finite EXL3 rotation in {}", self.name);
+        } else if self.name.ends_with(".fitq_srow") {
+            ensure!(finite(destination), "non-finite EXL3 FITQ row scale in {}", self.name);
         }
         Ok(read)
     }
