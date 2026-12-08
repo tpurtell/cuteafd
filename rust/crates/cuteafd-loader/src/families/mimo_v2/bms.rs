@@ -11,8 +11,8 @@ use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsStaging, Gqa
 /// Resolve the external MiMo prefill call span independently of unit/wave sizing.
 /// The planner and engine bind the same checked value: no implicit unit override.
 pub fn prefill_span_rows(rows: usize, unit_rows: usize) -> anyhow::Result<usize> {
-    anyhow::ensure!(rows >= unit_rows && rows <= 16384 && rows % KV_BMS_SEAL_ROWS == 0,
-        "MiMo prefill span must be page-aligned, at least one unit, and at most 16384 rows");
+    anyhow::ensure!(rows > 0 && rows >= unit_rows && rows <= 16384 && rows % KV_BMS_SEAL_ROWS == 0,
+        "MiMo prefill span must be positive, page-aligned, at least one unit, and at most 16384 rows");
     Ok(rows)
 }
 
@@ -142,6 +142,7 @@ mod tests {
         assert!(MimoSealBanks::new(usize::MAX, 64).is_err());
         assert_eq!(prefill_span_rows(6144, 1024).unwrap(), 6144);
         assert!(prefill_span_rows(64, 128).is_err());
+        assert!(prefill_span_rows(0, 0).is_err());
     }
 
     #[test]

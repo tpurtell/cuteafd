@@ -1304,6 +1304,31 @@ mod tests {
     }
 
     #[test]
+    fn prepared_bms_finish_closes_only_complete_producer_issue() {
+        let state = Cell::new(PreparedState::Idle);
+        let terminal = Cell::new(false);
+        let submit = |complete: bool| -> Result<()> {
+            crate::shared::experts::rtx::pair::submit(|| Ok(()),
+                || { terminal.set(true); Ok(()) }, || {
+                    let issue = PreparedIssue::begin(&state)?;
+                    ensure!(complete, "producer phase incomplete");
+                    issue.finish()?;
+                    // A subsequent consumer/head error is still terminal to
+                    // the engine, but the completed seal scope is closed.
+                    anyhow::bail!("consumer phase refused")
+                })
+        };
+        assert!(submit(true).is_err());
+        assert!(terminal.get());
+        assert_eq!(state.get(), PreparedState::Idle);
+        terminal.set(false);
+        assert!(submit(false).is_err());
+        assert!(terminal.get());
+        assert_eq!(state.get(), PreparedState::Poisoned);
+        assert!(PreparedIssue::begin(&state).is_err());
+    }
+
+    #[test]
     fn absent_kernels_refuse_with_every_missing_name() {
         let names = vec!["muse_qk_norm_nope_full_kv_i4m".to_owned(), seal_name("muse", "_kv_i4m")];
         let error = require_exported("muse_spark", "GQA_KV_CACHE", "i4m", &names, |_| false).unwrap_err();

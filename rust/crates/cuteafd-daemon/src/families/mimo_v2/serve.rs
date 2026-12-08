@@ -1591,7 +1591,7 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.done).collect::<Vec<_>>();
     cuteafd_transport::route_log::step(|| group.iter().zip(&counts)
         .map(|(p, &count)| (p.ticket.id(), count as u32)).collect());
-    let (result, phases) = isolated_phases(&engine.profile, || engine.submit(|| {
+    let (result, phases) = isolated_phases(&engine.profile, || {
         let observer = group.iter().zip(&ends).any(|(p, &end)| p.job.probe.is_some() && end == p.tokens.len())
             .then(PrefillUnitObserver::begin);
         let mut sequences = Vec::new();
@@ -1628,18 +1628,24 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
                 }
             }
         }
+        // prefill_packed guards its own issue and logit callbacks; its CPU
+        // preflight can refuse without closing the engine. Guard subsequent
+        // device work separately, after the packed prefill has succeeded.
         if let Some(drafter) = &engine.drafter {
-            // Every placement advanced, including clients that left during execution.
-            // Cancellation can park it, so its draft state must advance as well.
-            for (p, s) in group.iter().zip(&segments) {
-                if let Some(slot) = p.slot {
-                    drafter.update(&(0..s.tap_rows).map(|r| ContextRow { tap_row: s.tap_offset + r, slot,
-                        position: s.start + s.rows - s.tap_rows + r }).collect::<Vec<_>>())?;
+            engine.submit(|| {
+                // Every placement advanced, including clients that left during execution.
+                // Cancellation can park it, so its draft state must advance as well.
+                for (p, s) in group.iter().zip(&segments) {
+                    if let Some(slot) = p.slot {
+                        drafter.update(&(0..s.tap_rows).map(|r| ContextRow { tap_row: s.tap_offset + r, slot,
+                            position: s.start + s.rows - s.tap_rows + r }).collect::<Vec<_>>())?;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(outcomes)
-    }));
+    });
     let elapsed = timer.elapsed().as_secs_f64();
     for (((p, &end), &count), share) in group.iter_mut().zip(&ends).zip(&counts)
         .zip(crate::shared::prefill_packing::row_shares(&counts)) {
@@ -1672,7 +1678,7 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     let count = end - p.done;
     let retain = cache.enabled() && !probe::cold(&p.job.probe);
     cuteafd_transport::route_log::step(|| vec![(p.ticket.id(), count as u32)]);
-    let (result, phases) = isolated_phases(&engine.profile, || engine.submit(|| -> Result<()> {
+    let (result, phases) = isolated_phases(&engine.profile, || -> Result<()> {
         let start = p.placement.len;
         let decode = p.job.probe.as_ref().and_then(|probe| probe.spec.cold_steps.get(p.chunks))
             .is_some_and(|step| step.decode);
@@ -1680,22 +1686,28 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
         let logits = if decode {
             // A decode-shaped cold replay commits every row and seals the BMS pages it completed;
             // over BMS pages one launch per page piece, sealed before the next stages its rows.
-            let mut logits = None;
-            for piece in crate::shared::bms_seal::append_pieces(start..start + count, engine.bms_pages()) {
-                let tokens = &p.tokens[p.done + piece.start - start..p.done + piece.end - start];
-                logits = engine.verify_media_device(&mut [(&mut p.placement, piece.len())], tokens, None, Some(&p.media))?;
-                engine.seal_committed(&[(&p.placement, piece.start)])?;
-            }
-            logits
+            // Cold replay can have already issued earlier pieces: retain
+            // its existing outer guard for a partial append failure.
+            engine.submit(|| {
+                let mut logits = None;
+                for piece in crate::shared::bms_seal::append_pieces(start..start + count, engine.bms_pages()) {
+                    let tokens = &p.tokens[p.done + piece.start - start..p.done + piece.end - start];
+                    logits = engine.verify_media_device(&mut [(&mut p.placement, piece.len())], tokens, None, Some(&p.media))?;
+                    engine.seal_committed(&[(&p.placement, piece.start)])?;
+                }
+                Ok(logits)
+            })?
         } else {
             engine.prefill_media_device(&mut p.placement, &p.tokens[p.done..end], false, None, None, Some(&p.media))?
         };
-        consume_prefill_chunk(engine, selector, p, start, end, logits, retain)?;
+        // The ordinary prefill guards its issue itself; only guard the head
+        // consumer after its pure host preflight and device phase succeed.
+        engine.submit(|| consume_prefill_chunk(engine, selector, p, start, end, logits, retain))?;
         if let Some(units) = observer.and_then(PrefillUnitObserver::finish) {
             probe::prefill_units(&p.job.probe, units);
         }
         Ok(())
-    }));
+    });
     p.done += count;
     add_phases(&mut p.phases, phases);
     p.busy += timer.elapsed().as_secs_f64();
