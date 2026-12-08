@@ -759,6 +759,11 @@ struct StepTables {
     /// Complete extension ends, not the current unit/chunk ends (one per sequence).
     draft_ends: Vec<usize>,
     draft_chunk: Option<std::ops::Range<usize>>,
+    /// BMS latent pages only (empty otherwise): each row's open-page staging slot, its request's
+    /// KDA slot, or -1 for a prefill row its unit seals from the launch rows.
+    bms_slots: Vec<i32>,
+    /// BMS latent pages only: a prefill unit's seals around each MLA layer's attention.
+    bms_seals: Option<crate::shared::bms_seal::PrefillSealer>,
 }
 
 /// A prefill step's sequence units (its pool table: one unit per pool page); empty for decode.
@@ -806,6 +811,7 @@ impl StepTables {
                 out.cache_lengths.reserve(extra);
                 out.page_table.reserve(extra * out.page_stride);
                 out.pool_table.reserve(extra * out.pool_stride);
+                if !out.bms_slots.is_empty() { out.bms_slots.reserve(extra); }
             },
             |out, _row, mask| {
                 out.positions.push(mask.position);
@@ -816,6 +822,8 @@ impl StepTables {
                 out.cache_lengths.push(mask.cache_length);
                 out.page_table.extend(std::iter::repeat_n(0, out.page_stride));
                 out.pool_table.extend(std::iter::repeat_n(0, out.pool_stride));
+                // A padded row stages nothing.
+                if !out.bms_slots.is_empty() { out.bms_slots.push(-1); }
             },
         )
     }
@@ -1418,6 +1426,9 @@ pub(crate) struct PagedLayer {
     pub records: cuteafd_ffi::CuteafdDeviceBuffer,
     /// One row's record in `records` ([`GlmNextConfig::record_bytes`]).
     pub record_bytes: usize,
+    /// One 64-row MLA page in `records` ([`GlmNextConfig::records_bytes`] of 64 rows): its records,
+    /// then on BMS pages (`i4m`) its four block headers.
+    pub page_bytes: usize,
     pub keys: Option<cuteafd_ffi::CuteafdDeviceBuffer>,
     pub pools: cuteafd_ffi::CuteafdDeviceBuffer,
 }
@@ -1735,6 +1746,9 @@ pub(crate) struct GlmfEngine<'a> {
     /// The serving loop's token selector when start-up made it before the KV pool.
     selector: RefCell<Option<TokenSelector<'a>>>,
     pub(super) admitted_host: Option<cuteafd_hostcache::config::Config>,
+    /// BMS latent pages (`MLA_KV_CACHE=i4m`; #419 stage 1): staging, launch rows, seal list and seal
+    /// programs, bound by [`Self::bind_bms`]. None on every other record.
+    bms: Option<super::bms::GlmfBms<'a>>,
 }
 
 /// Which prefill projections run W8A8 block-FP8 GEMMs (E4M3 activations per
@@ -1993,7 +2007,7 @@ impl<'a> GlmfEngine<'a> {
             fp8_prefill: Fp8Prefill::default(), kda_fp32_partials: false,
             kda_output_shard: false, mark_slots: 0,
             kda_prefill_expanded: false, kda_state, l2: None, target_head: TargetHeadRoute::Tensor, embedding,
-            selector: RefCell::new(None), admitted_host: None })
+            selector: RefCell::new(None), admitted_host: None, bms: None })
     }
 
     /// Own every ordinary text/media workspace before readiness: both ranks' decode workspaces and
@@ -2050,6 +2064,59 @@ impl<'a> GlmfEngine<'a> {
 
     pub(crate) fn decode_buckets_active(&self) -> bool {
         self.decode_buckets_active.get()
+    }
+
+    /// Allocate and bind a BMS launch's pages (#419 stage 1), after every attachment and the
+    /// decode-graph switch: one GPU holding every MLA layer, graphless, one prefill unit at a
+    /// time, decode steps of at most 64 rows. The launch gate (`select_launch`) refused every
+    /// other setup before anything was allocated; these checks keep the engine to it. Nothing for
+    /// another record.
+    pub(crate) fn bind_bms(&mut self) -> Result<()> {
+        if !self.cfg.kv_cache.is_bms() { return Ok(()); }
+        ensure!(self.bms.is_none(), "GLM Flash BMS pages bound twice");
+        ensure!(self.peer.is_none() && self.context_mode.is_none() && self.context.is_none() && self.layer_execution.is_none()
+            && self.tp2.is_none(), "GLM Flash BMS pages are served by one GPU holding every MLA layer \
+            (no --split-device: no head split, layers or context placement, no TP2 experts)");
+        ensure!(!self.use_graphs && !self.graphs_ready.get() && !self.decode_buckets_active(),
+            "GLM Flash BMS pages decode without CUDA graphs (DECODE_GRAPHS=off)");
+        ensure!(self.prefill_waves == 1, "GLM Flash BMS pages prefill one unit at a time (PREFILL_WAVES=1), not {}",
+            self.prefill_waves);
+        ensure!(self.decode_rows == DECODE_ROWS, "GLM Flash BMS pages decode at most {DECODE_ROWS} rows a step (no wide \
+            {WIDE_DECODE_ROWS}-row BMS writer): DECODE_ROWS of at most {DECODE_ROWS}");
+        ensure!(!self.weights.layers.iter().any(native::is_native), "EXLR8 GLM Flash stores fp8 latent records, not {}",
+            self.cfg.kv_cache);
+        let holds: Vec<bool> = self.weights.layers.iter().map(|layer| layer.attention == GlmNextAttention::Mla
+            && layer.attention_share.present()).collect();
+        ensure!(self.weights.layers.iter().all(|layer| layer.attention != GlmNextAttention::Mla || layer.attention_share.present()),
+            "GLM Flash BMS pages need every MLA layer on this GPU");
+        let pools: Vec<Option<cuteafd_ffi::CuteafdDeviceBuffer>> = self.caches.kv.iter().map(|kv| kv.as_ref().map(|kv| kv.buffer))
+            .collect();
+        let device = crate::shared::memory::device::Device { library: self.library, id: self.device };
+        self.bms = Some(super::bms::GlmfBms::new(device, self.stream, self.programs, &self.cfg, &holds, &pools, self.slots,
+            self.decode_rows, self.prefill_rows, self.prefill_waves)?);
+        Ok(())
+    }
+
+    /// Whether the latent pages are BMS pages.
+    pub(crate) fn bms_pages(&self) -> bool { self.cfg.kv_cache.is_bms() }
+
+    /// Seal, on the engine stream, every BMS page the host commits `(placement, length before)`
+    /// completed (each placement's committed length now): after a decode round's accept loop and
+    /// after each teacher-forced or replayed append piece, before the next step, the drafter
+    /// commit, any prefix capture or fork and any release. Nothing without BMS pages.
+    pub(crate) fn seal_committed(&self, commits: &[(&GlmfPlacement, usize)]) -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let pages = commits.iter().map(|(placement, _)| super::bms::page_ids(&placement.pages)).collect::<Result<Vec<_>>>()?;
+        let commits = commits.iter().zip(&pages).map(|(&(placement, before), pages)| Ok((usize::try_from(placement.slot)
+            .context("GLM Flash BMS commit of a sequence without a KDA slot")?, &pages[..], before, placement.len)))
+            .collect::<Result<Vec<_>>>()?;
+        bms.seal_commits(commits)
+    }
+
+    /// The open-page segment every prefix mark of this engine carries (None without BMS pages):
+    /// the last region of [`Self::slot_regions_on`].
+    pub(crate) fn bms_mark_segment(&self) -> Option<cuteafd_core::BmsMarkSegment> {
+        self.bms.as_ref().map(super::bms::GlmfBms::mark_segment)
     }
 
     pub(super) fn active_live_rows(&self, rank: usize) -> *const u32 {
@@ -2903,7 +2970,8 @@ impl<'a> GlmfEngine<'a> {
     fn warm_mla_prefill_width(&self, rank: usize, heads: usize) -> Result<()> {
         let tag = Tag::workspace("glmf/mla-warmup");
         let q = self.alloc(heads * self.cfg.kv_lora_rank * 2, tag)?;
-        let kv = self.alloc(PAGE_ROWS * self.cfg.record_bytes(), tag)?;
+        // One whole MLA page at the pool's page stride (a BMS page holds its headers too).
+        let kv = self.alloc(self.cfg.records_bytes(PAGE_ROWS), tag)?;
         let indices = self.alloc(SPARSE_TOPK * 4, tag)?;
         self.library.copy_h2d(indices.buffer, &vec![0xFFu8; SPARSE_TOPK * 4])?;
         let lengths = self.alloc(4, tag)?;
@@ -3100,7 +3168,8 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Every KDA layer's recurrent and conv state regions of `slot`, then (compact index cache)
-    /// every MLA layer's index tail (rank 0's under a head split).
+    /// every MLA layer's index tail (rank 0's under a head split), then over BMS pages the slot's
+    /// open-page staging.
     pub(crate) fn slot_regions(&self, slot: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         self.slot_regions_on(0, slot)
     }
@@ -3121,6 +3190,11 @@ impl<'a> GlmfEngine<'a> {
                     ..pool.buffer
                 });
             }
+        }
+        // BMS pages: the slot's open-page staging (every MLA layer's 64 rows) rides with its KDA
+        // state, last: zeroed and copied with it and carried by every prefix mark (review I2).
+        if let Some(staging) = self.bms.as_ref().filter(|_| rank == 0).and_then(|bms| bms.slot_staging(slot).ok()) {
+            out.push(staging);
         }
         out
     }
@@ -3153,7 +3227,8 @@ impl<'a> GlmfEngine<'a> {
     pub(crate) fn paged_buffers_on(&self, rank: usize) -> Vec<PagedLayer> {
         let caches = self.caches_of(rank);
         caches.kv.iter().zip(&caches.index).filter_map(|(kv, index)| match (kv, index) {
-            (Some(kv), Some(index)) => Some(PagedLayer { records: kv.buffer, record_bytes: self.cfg.record_bytes(), keys: index.keys.as_ref().map(|k| k.buffer),
+            (Some(kv), Some(index)) => Some(PagedLayer { records: kv.buffer, record_bytes: self.cfg.record_bytes(),
+                page_bytes: self.cfg.records_bytes(PAGE_ROWS), keys: index.keys.as_ref().map(|k| k.buffer),
                 pools: index.pools.buffer }),
             _ => None,
         }).collect()
@@ -3725,11 +3800,23 @@ impl<'a> GlmfEngine<'a> {
         // Planned points are chunk ends today. A future nonzero capture_reach
         // may put a point inside this chunk; retaining extra context is safe.
         let end = end.max(start + t);
-        // Cuts preserve MLA page alignment and recurrent state order.
-        let cuts = if on_layer.is_some() || forced.is_some() {
+        // Cuts preserve MLA page alignment and recurrent state order. Over BMS pages a call
+        // resuming inside a page finishes that page in its own first unit, one unit at a time.
+        let cuts = if self.bms.is_some() {
+            ensure!(waves == 1, "GLM Flash BMS pages prefill one unit at a time, not {waves} waves");
+            let cuts = super::bms::prefill_cuts(start, t, self.prefill_rows)?;
+            ensure!(on_layer.is_none() && forced.is_none() || cuts.len() == 1, "layer diagnostics take one admitted unit \
+                (over BMS pages, one that does not resume inside a page it then crosses)");
+            cuts
+        } else if on_layer.is_some() || forced.is_some() {
             ensure!(t <= self.prefill_rows, "layer diagnostics take one admitted unit");
             vec![t]
         } else { self.prefill_cuts(t)? };
+        // Over BMS pages each unit's writers stage into the request's KDA slot and its seals run
+        // around each MLA layer's attention; the call (not the drafter's extension) ends at `start + t`.
+        let bms_pages = self.bms.as_ref().map(|_| super::bms::page_ids(&placement.pages)).transpose()?;
+        let bms_slot = usize::try_from(placement.slot).ok().filter(|_| bms_pages.is_some());
+        ensure!(bms_pages.is_none() || bms_slot.is_some(), "GLM Flash BMS prefill of a sequence without a KDA slot");
         ensure!(t > 0 && cuts.iter().all(|&n| n <= self.prefill_rows) && start + t <= self.max_context,
             "prefill of {t} rows at {start} exceeds {} rows per lane or the context", self.prefill_rows);
         if start == 0 {
@@ -3742,6 +3829,10 @@ impl<'a> GlmfEngine<'a> {
                 pool_table: self.columns(&placement.pool_pages, self.table_pool_pages),
                 draft_ends: vec![end], ..Default::default() };
             self.rows(placement, start + first..start + first + n, 0, &mut tables)?;
+            if let (Some(pages), Some(slot)) = (&bms_pages, bms_slot) {
+                let (slots, seals) = super::bms::prefill_unit(slot, pages, start + first..start + first + n, start + t)?;
+                (tables.bms_slots, tables.bms_seals) = (slots, Some(seals));
+            }
             // Every unit fills the same tail tap chunk; judge the complete
             // producer shape, never an individual unit's contribution to it.
             let tail_start = start + t.saturating_sub(crate::shared::speculation::dflash::TAP_ROWS);
@@ -3858,8 +3949,9 @@ impl<'a> GlmfEngine<'a> {
 
     /// Whether a packed prefill can run at all: one GPU and every layer resident.
     /// TP2 needs sequence-aware context tables and peer hooks first (#1865).
+    /// BMS launches never pack (each request prefills alone, #419 stage 1).
     pub(crate) fn packs_prefill(&self) -> bool {
-        self.peer.is_none() && self.weights.layers.len() == self.cfg.layers
+        self.peer.is_none() && self.weights.layers.len() == self.cfg.layers && self.bms.is_none()
     }
 
     /// One prefill pass over the next chunk of each of `sequences` (`packing`): their rows back to
@@ -3881,7 +3973,7 @@ impl<'a> GlmfEngine<'a> {
         -> Result<(Vec<packing::Segment>, Vec<Result<()>>)> {
         ensure!(ends.len() == sequences.len() && sequences.iter().zip(ends)
             .all(|((placement, tokens), &end)| end >= placement.len + tokens.len()), "draft packed ends differ");
-        ensure!(self.packs_prefill(), "a packed prefill runs on one GPU with every layer");
+        ensure!(self.packs_prefill(), "a packed prefill runs on one GPU with every layer, never over BMS pages");
         let _program_inventory = self.packed_programs.enter(|| self.packed_program_inventory())?;
         let chunks: Vec<(usize, usize)> = sequences.iter().map(|(p, tokens)| (p.len, tokens.len())).collect();
         let segments = packing::plan(&chunks, &self.packed_limits())?;
@@ -4029,6 +4121,10 @@ impl<'a> GlmfEngine<'a> {
         let mut tables = StepTables { decode: true, eager: eager || media.is_some() || trace.is_some() || on_layer.is_some(),
             page_stride, pool_stride, spec, ..Default::default() };
         for (placement, count) in sequences.iter() {
+            // Over BMS pages a step's rows stay in the page its first row opens (RFC #402 C5): a
+            // later page's row would restage a row of the open page before it seals.
+            ensure!(self.bms.is_none() || (placement.slot >= 0 && *count <= cuteafd_core::max_verify_drafts(placement.len) + 1),
+                "GLM Flash BMS decode of {count} rows at {} in KDA slot {} crosses a page end", placement.len, placement.slot);
             if placement.len == 0 {
                 self.start(placement)?;
             }
@@ -4044,6 +4140,9 @@ impl<'a> GlmfEngine<'a> {
             }
         }
         tables.pool_width = tables.pool_width.next_power_of_two().min(pool_stride);
+        // Over BMS pages every decode and verify row stages in its request's KDA slot; the caller
+        // seals the pages its host commit completes ([`Self::seal_committed`]).
+        if self.bms.is_some() { tables.bms_slots = tables.kda_slots.clone(); }
         if spec {
             // The commit that follows reads this step's records.
             self.records.recorded();
@@ -4073,8 +4172,18 @@ impl<'a> GlmfEngine<'a> {
         pages[..pages.len().min(columns)].to_vec()
     }
 
-    /// Writes a step's tables into `w` (on the current device).
+    /// Writes a step's tables into `w` (on the current device), and over BMS pages the writers'
+    /// staging slots into the BMS step table beside them.
     fn put_tables(&self, w: &Workspace<'_>, tables: &StepTables) -> Result<()> {
+        match &self.bms {
+            Some(bms) => {
+                ensure!(tables.bms_slots.len() == tables.positions.len(),
+                    "GLM Flash BMS step of {} rows with {} staging slots", tables.positions.len(), tables.bms_slots.len());
+                ensure!(tables.decode != tables.bms_seals.is_some(), "GLM Flash BMS prefill tables without their seals");
+                bms.put_slots(self.library, &tables.bms_slots, tables.decode, tables.positions.len())?;
+            }
+            None => ensure!(tables.bms_slots.is_empty() && tables.bms_seals.is_none(), "BMS tables without BMS pages"),
+        }
         self.put(&w.positions, &tables.positions)?;
         self.put(&w.kv_slots, &tables.kv_slots)?;
         self.put(&w.kda_slots, &tables.kda_slots)?;
@@ -4916,16 +5025,21 @@ impl<'a> GlmfEngine<'a> {
     fn mla_producer(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, rows: Scalar, cap: &str,
         decode: bool) -> Result<()> {
         let cache = self.caches_of(rank).kv[index].as_ref().context("MLA layer without a record pool")?.buffer;
-        self.mla_producer_into(rank, w, layer, rows, cap, decode, cache)
+        self.mla_producer_into(rank, w, index, layer, rows, cap, decode, cache)
     }
 
+    /// Layer `index`'s latent records and absorbed query; over BMS pages the fused writer also
+    /// stages each row's latent ([`Self::bms_writer`]).
     #[allow(clippy::too_many_arguments)]
-    fn mla_producer_into(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, rows: Scalar, cap: &str,
+    fn mla_producer_into(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, rows: Scalar, cap: &str,
         decode: bool, cache: cuteafd_ffi::CuteafdDeviceBuffer) -> Result<()> {
-        if native::is_native(layer) { return self.native_mla_producer(rank, w, layer, rows, cap, cache); }
+        if native::is_native(layer) {
+            ensure!(self.bms.is_none(), "EXLR8 GLM Flash stores fp8 latent records, not {}", self.cfg.kv_cache);
+            return self.native_mla_producer(rank, w, layer, rows, cap, cache);
+        }
         let cache = cache.ptr;
         if core::stage_attention(layer) {
-            return self.core_mla_producer(rank, w, layer, rows, cap, cache);
+            return self.core_mla_producer(rank, w, index, layer, rows, cap, cache, decode);
         }
         // FP8-only weights: decode rows up to `fp8_rows` on the GEMV; prefill W8A8 or W8A16.
         let fp8 = decode || self.fp8_prefill.mla;
@@ -4935,7 +5049,32 @@ impl<'a> GlmfEngine<'a> {
             ("w_q_b_fp8", layer.ptr("w_q_b_fp8")?), ("w_q_b_scale", layer.ptr("w_q_b_scale")?)];
         pointers.extend([("w_uk", layer.ptr("w_uk")?), ("kv_cache", cache), ("query", w.query.buffer.ptr),
             ("q_resid", w.q_resid.buffer.ptr), ("scratch", w.scratch.buffer.ptr)]);
-        self.run_on(rank, layer.attention_share.split(), &format!("mla_producer_{cap}"), &pointers, &self.fp8_scalars(rows, decode, fp8))
+        let mut scalars = self.fp8_scalars(rows, decode, fp8);
+        self.bms_writer(index, decode, &mut pointers, &mut scalars)?;
+        self.run_on(rank, layer.attention_share.split(), &format!("mla_producer_{cap}"), &pointers, &scalars)
+    }
+
+    /// Append a BMS launch's writer operands for model layer `index`
+    /// ([`super::bms::GlmfBms::writer`]): its staging, staging slots and launch rows after the K1
+    /// pointers (`run_on` and `core_stage` add a live twin's `live_rows_ptr` after them), its two
+    /// strides after the K1 scalars. Nothing without BMS pages.
+    pub(super) fn bms_writer(&self, index: usize, decode: bool, pointers: &mut Vec<(&str, *mut c_void)>,
+        scalars: &mut Vec<Scalar>) -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()) };
+        let (operands, strides) = bms.writer(index, !decode)?;
+        pointers.extend(operands);
+        scalars.extend(strides);
+        Ok(())
+    }
+
+    /// Model layer `index`'s BMS prefill seals of the unit `tables` runs, `before` its attention
+    /// or after it; nothing without BMS pages or in a decode step.
+    fn seal_bms(&self, index: usize, tables: &StepTables, before: bool) -> Result<()> {
+        match (&self.bms, &tables.bms_seals) {
+            (Some(bms), Some(seals)) => bms.seal_prefill(index, seals, before),
+            (Some(_), None) => { ensure!(tables.decode, "GLM Flash BMS prefill without its seals"); Ok(()) }
+            (None, _) => Ok(()),
+        }
     }
 
     /// One sequence part's DSA index producer on `rank` (per-token keys, or the compact cache's
@@ -5021,7 +5160,7 @@ impl<'a> GlmfEngine<'a> {
         let mode = if tables.decode { "decode" } else { "prefill" };
         let decode = tables.decode;
         let split = layer.attention_share.split();
-        self.mla_producer_into(rank, w, layer, rows, cap, decode, cache)?;
+        self.mla_producer_into(rank, w, index, layer, rows, cap, decode, cache)?;
         let (cache, pool_cache) = (cache.ptr, pool_buffer.ptr);
         if let Some(dir) = trace {
             let qkv_width = self.cfg.q_lora_rank + self.cfg.kv_lora_rank;
@@ -5080,6 +5219,9 @@ impl<'a> GlmfEngine<'a> {
         if rank == 0 && tables.decode && self.context.is_none() {
             self.dump_selection(w, index, tables)?;
         }
+        // BMS: the pages this prefill unit completes seal before the layer's attention (Flash's
+        // MLA layers each own their latent: the layer is its bank's only reader).
+        self.seal_bms(index, tables, true)?;
         if let Some(dir) = trace {
             for (name, buffer, bytes) in [("mla_indices.bin", &w.indices, t * SPARSE_TOPK * 4),
                 ("mla_lengths.bin", &w.lengths, t * 4)] {
@@ -5111,6 +5253,8 @@ impl<'a> GlmfEngine<'a> {
                 ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr), ("out", w.latent.buffer.ptr),
                 ("scratch", w.scratch.buffer.ptr)], scalars)?;
         }
+        // BMS: the call's final page seals once the layer's attention has read it open.
+        self.seal_bms(index, tables, false)?;
         if let Some(dir) = trace {
             std::fs::write(dir.join("mla_latent.bin"), self.download(&w.latent,
                 t * heads * self.cfg.kv_lora_rank * 2)?)?;

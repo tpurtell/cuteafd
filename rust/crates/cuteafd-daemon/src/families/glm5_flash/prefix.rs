@@ -33,7 +33,17 @@
 //! the state behind the placement until its kept rows are committed), so `capture_reach` is 0.
 //!
 //! Restores are exact frontiers only (`ReuseRule::EXACT`): recurrent state exists at the
-//! points it was captured and nowhere else. The DFlash2 drafter is not captured: a restored
+//! points it was captured and nowhere else.
+//!
+//! BMS latent pages (`MLA_KV_CACHE=i4m`, #419, review I2): a 64-row MLA page holds its 64
+//! records then four 272 B block headers ([`PagedLayer::page_bytes`]), so a unit's records span
+//! four such pages, and every unit copy and host range walks them at that stride: a tail copy
+//! copies each complete (sealed) page whole and the open page's records, and zeroes the open
+//! page's headers on the (possibly recycled) destination ([`record_tail_ops`]). The open page's
+//! BF16 staging rides with the KDA state as the last slot region (`slot_regions_on`), so every
+//! mark carries it; a capture zero-fills its rows past `len % 64` in every MLA layer
+//! ([`stale_mark_ranges`]), so one prefix always yields the same mark bytes, and a restore copies
+//! it back into the destination's KDA slot. The DFlash2 drafter is not captured: a restored
 //! sequence drafts cold with `valid_from` at the restore point.
 //!
 //! Every copy is enqueued on the engine stream, in order with the forward passes, and `drain`
@@ -157,7 +167,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .flat_map(|rank| engine.paged_buffers_on(rank).into_iter().map(move |buffers| (rank, buffers))).collect();
         let units = engine.local_units();
         for (_, layer) in &paged {
-            ensure!(layer.records.bytes >= units * UNIT_ROWS * layer.record_bytes
+            ensure!(layer.records.bytes >= units * UNIT_PAGES * layer.page_bytes
                 && layer.keys.is_none_or(|keys| keys.bytes >= units * UNIT_ROWS * KEY_BYTES)
                 && layer.pools.bytes >= units * POOL_PAGE_BYTES, "MLA cache buffers smaller than the units");
         }
@@ -165,7 +175,8 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .map(|rank| engine.slot_regions_on(rank, 0).iter().map(|r| r.bytes).sum()).collect();
         let mark_bytes = parts.iter().sum();
         let page_bytes = paged.iter().filter(|(rank, _)| !(engine.context_kv() || engine.replicated_kv()) || *rank == 0)
-            .map(|(_, layer)| UNIT_ROWS * (layer.record_bytes + layer.keys.map_or(0, |_| KEY_BYTES)) + POOL_PAGE_BYTES).sum::<usize>()
+            .map(|(_, layer)| UNIT_PAGES * layer.page_bytes + UNIT_ROWS * layer.keys.map_or(0, |_| KEY_BYTES) + POOL_PAGE_BYTES)
+            .sum::<usize>()
             + (0..engine.ranks()).filter(|&rank| !(engine.context_kv() || engine.replicated_kv()) || rank == 0)
                 .map(|rank| engine.pool_mark_unit(rank, 0).map(|b| b.map_or(0, |b| b.bytes)))
                 .collect::<Result<Vec<_>>>()?.into_iter().sum::<usize>();
@@ -293,8 +304,9 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
     }
 
     /// Copy every KDA slot region of slot `kda` into the pool mark in `pages`, or back, on each
-    /// rank's stream: one batch of copies per rank.
-    fn move_mark_pages(&self, pages: &[u32], kda: i32, capture: bool) -> Result<()> {
+    /// rank's stream: one batch of copies per rank. A capture at `len` then zero-fills the BMS
+    /// open page's stale staging rows in the mark.
+    fn move_mark_pages(&self, pages: &[u32], kda: i32, len: usize, capture: bool) -> Result<()> {
         ensure!(kda >= 0 && (kda as usize) < self.engine.slots, "KDA slot {kda} of {}", self.engine.slots);
         for rank in 0..self.engine.ranks() {
             let regions: Vec<Span> = self.engine.slot_regions_on(rank, kda as usize).iter()
@@ -307,8 +319,36 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             ensure!(copies.iter().map(|c| c.bytes).sum::<usize>() == regions.iter().map(|&(_, b)| b).sum::<usize>(),
                 "the pool mark does not cover the KDA state");
             self.copy_batch(rank, template, &copies)?;
+            if capture {
+                // BMS pages: the open page's stale staging rows read as zero in the mark.
+                let part = regions.iter().map(|&(_, bytes)| bytes).sum();
+                let stale: Vec<Span> = self.stale_ranges(rank, part, len)?.into_iter()
+                    .flat_map(|range| runs_of(&runs, range)).collect();
+                self.zero(rank, &stale.iter().map(|&(addr, bytes)| CuteafdDeviceBuffer { ptr: addr as *mut c_void, bytes,
+                    ..template }).collect::<Vec<_>>())?;
+            }
         }
         Ok(())
+    }
+
+    /// The byte ranges of rank `rank`'s mark part (`part` bytes) a capture at `len` zero-fills
+    /// ([`stale_mark_ranges`]): the BMS open-page segment's stale rows, on the rank holding it.
+    fn stale_ranges(&self, rank: usize, part: usize, len: usize) -> Result<Vec<std::ops::Range<usize>>> {
+        stale_mark_ranges(self.engine.bms_mark_segment().filter(|_| rank == 0), part, len)
+    }
+
+    /// Zero `views` on rank `rank`'s prefix copy stream, after the copies queued before.
+    fn zero(&self, rank: usize, views: &[CuteafdDeviceBuffer]) -> Result<()> {
+        if views.is_empty() { return Ok(()); }
+        self.copies.ordered(rank, |stream| {
+            for &view in views {
+                // SAFETY: every view lies inside a live engine allocation of that rank (a mark's
+                // arena part or units, or a unit's record pages); the copy stream is fenced against
+                // every forward pass and drained before the storage changes hands.
+                unsafe { self.engine.library.cuda_zero_bytes_async(view, view.bytes, stream)? };
+            }
+            Ok(())
+        })
     }
 
     /// `copies` on rank `rank`'s prefix copy stream (`template`: one of that rank's buffers).
@@ -364,10 +404,12 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
         }).collect()
     }
 
-    /// Copy every KDA layer's state of KDA slot `kda` to or from mark `slot` (each rank its heads).
-    fn move_mark(&self, slot: MarkSlot, kda: i32, capture: bool) -> Result<()> {
+    /// Copy every KDA layer's state of KDA slot `kda` to or from mark `slot` (each rank its heads),
+    /// with the BMS open page's staging; a capture at `len` zero-fills its stale rows in the mark.
+    fn move_mark(&self, slot: MarkSlot, kda: i32, len: usize, capture: bool) -> Result<()> {
         ensure!(kda >= 0 && (kda as usize) < self.engine.slots, "KDA slot {kda} of {}", self.engine.slots);
         let mut copies = Copies::new();
+        let mut stale = Vec::new();
         for (rank, part) in self.mark_parts(slot)? {
             let mut offset = 0;
             for region in self.engine.slot_regions_on(rank, kda as usize) {
@@ -375,8 +417,17 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
                 copies.push(if capture { (rank, mark, region) } else { (rank, region, mark) });
                 offset += region.bytes;
             }
+            if capture {
+                for range in self.stale_ranges(rank, offset, len)? {
+                    stale.push((rank, view(part, range.start, range.len())?));
+                }
+            }
         }
-        self.submit(&copies)
+        self.submit(&copies)?;
+        for rank in 0..self.engine.ranks() {
+            self.zero(rank, &stale.iter().filter(|(owner, _)| *owner == rank).map(|&(_, view)| view).collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
 
     /// Mark `slot`'s bytes, rank by rank (checks).
@@ -442,9 +493,14 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         placement.kda_len.min(placement.len)
     }
 
+    /// A BMS open page is rewritten when it seals, so capture and fork copy it (RFC #402 C6).
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.engine.bms_pages() { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
+
     fn capture(&self, slot: MarkSlot, placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> {
         capture_point(placement, len)?;
-        Ok(self.move_mark(slot, placement.slot, true)?)
+        Ok(self.move_mark(slot, placement.slot, len, true)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmfPlacement, len: usize) -> Result<(), BoxError> {
@@ -453,7 +509,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         };
         restore_point(placement, len)?;
         self.engine.map_pools(placement)?;
-        self.move_mark(slot, placement.slot, false)?;
+        self.move_mark(slot, placement.slot, len, false)?;
         placement.len = len;
         placement.kda_len = len;
         Ok(())
@@ -461,13 +517,13 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
 
     fn capture_pages(&self, pages: &[u32], placement: &GlmfPlacement, len: usize) -> Result<(), BoxError> {
         capture_point(placement, len)?;
-        Ok(self.move_mark_pages(pages, placement.slot, true)?)
+        Ok(self.move_mark_pages(pages, placement.slot, len, true)?)
     }
 
     fn restore_pages(&self, pages: &[u32], placement: &mut GlmfPlacement, len: usize) -> Result<(), BoxError> {
         restore_point(placement, len)?;
         self.engine.map_pools(placement)?;
-        self.move_mark_pages(pages, placement.slot, false)?;
+        self.move_mark_pages(pages, placement.slot, len, false)?;
         placement.len = len;
         placement.kda_len = len;
         Ok(())
@@ -484,11 +540,20 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         }
         let copy = TailCopy { from, to, ..copy };
         let mut copies = Copies::new();
+        let mut zeros = Vec::new();
         for &(rank, layer) in self.paged.iter().filter(|(rank, _)| !self.parity() || *rank == from_rank) {
             let pool_keys = layer.pools;
-            for (buffer, row) in std::iter::once((layer.records, layer.record_bytes)).chain(layer.keys.map(|k| (k, KEY_BYTES))) {
-                copies.push((rank, view(buffer, copy.to as usize * rows * row, copy.rows * row)?,
-                    view(buffer, copy.from as usize * rows * row, copy.rows * row)?));
+            // The records walk 64-row pages (a BMS page's headers follow its records).
+            for op in record_tail_ops(layer.record_bytes, layer.page_bytes, copy.from as usize, copy.to as usize, copy.rows) {
+                match op {
+                    TailOp::Copy { dst, src, bytes } => copies.push((rank, view(layer.records, dst, bytes)?,
+                        view(layer.records, src, bytes)?)),
+                    TailOp::Zero { dst, bytes } => zeros.push((rank, view(layer.records, dst, bytes)?)),
+                }
+            }
+            if let Some(keys) = layer.keys {
+                copies.push((rank, view(keys, copy.to as usize * rows * KEY_BYTES, copy.rows * KEY_BYTES)?,
+                    view(keys, copy.from as usize * rows * KEY_BYTES, copy.rows * KEY_BYTES)?));
             }
             // The complete pools: their E4M3 keys, then their scales.
             if pools > 0 {
@@ -499,7 +564,11 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
                     view(pool_keys, from + POOL_SCALES, pools * 4)?));
             }
         }
-        Ok(self.submit(&copies)?)
+        self.submit(&copies)?;
+        for rank in 0..self.engine.ranks() {
+            self.zero(rank, &zeros.iter().filter(|(owner, _)| *owner == rank).map(|&(_, view)| view).collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
 
     fn drain(&self) -> Result<(), BoxError> {
@@ -577,8 +646,10 @@ fn unit_layers(paged: &[(usize, PagedLayer)], rank: usize, unit: u32) -> Result<
     let unit = unit as usize;
     let rows = UNIT_PAGES * PAGE_ROWS;
     paged.iter().filter(|(r, _)| *r == rank).map(|(_, layer)| Ok(PagedLayer {
-        records: view(layer.records, unit * rows * layer.record_bytes, rows * layer.record_bytes)?,
+        // Four 64-row pages: on BMS pages each one's records, then its headers.
+        records: view(layer.records, unit * UNIT_PAGES * layer.page_bytes, UNIT_PAGES * layer.page_bytes)?,
         record_bytes: layer.record_bytes,
+        page_bytes: layer.page_bytes,
         keys: layer.keys.map(|keys| view(keys, unit * rows * KEY_BYTES, rows * KEY_BYTES)).transpose()?,
         pools: view(layer.pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?,
     })).collect()
@@ -598,6 +669,66 @@ fn replica_ranges(left: &[CuteafdDeviceBuffer], right: &[CuteafdDeviceBuffer]) -
         (DeviceRange { addr: src.ptr as u64, bytes: src.bytes },
             DeviceRange { addr: dst.ptr as u64, bytes: dst.bytes })
     }).collect()
+}
+
+/// One byte operation of a unit tail copy inside one MLA layer's record buffer (offsets from the
+/// buffer's start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailOp {
+    Copy { dst: usize, src: usize, bytes: usize },
+    Zero { dst: usize, bytes: usize },
+}
+
+/// The record operations of a tail copy of `rows` rows (at most a unit's) from unit `from` to
+/// unit `to` of one MLA layer whose rows take `record` B and whose 64-row pages take `page` B
+/// (records, then on BMS pages their headers): every complete page whole, the open page's
+/// records, and on BMS pages a zero fill of the open page's headers on the destination (a
+/// recycled unit's bytes there are another page's). Without headers this is one copy of `rows`
+/// records.
+fn record_tail_ops(record: usize, page: usize, from: usize, to: usize, rows: usize) -> Vec<TailOp> {
+    let unit = UNIT_PAGES * page;
+    let (full, open) = (rows / PAGE_ROWS, rows % PAGE_ROWS);
+    let headers = page - PAGE_ROWS * record;
+    let mut ops = Vec::new();
+    let mut copy = |at: usize, bytes: usize| match ops.last_mut() {
+        Some(TailOp::Copy { dst, bytes: run, .. }) if *dst + *run == to * unit + at => *run += bytes,
+        _ => ops.push(TailOp::Copy { dst: to * unit + at, src: from * unit + at, bytes }),
+    };
+    if full > 0 { copy(0, full * page); }
+    if open > 0 { copy(full * page, open * record); }
+    if open > 0 && headers > 0 { ops.push(TailOp::Zero { dst: to * unit + full * page + PAGE_ROWS * record, bytes: headers }); }
+    ops
+}
+
+/// The byte ranges of a unit's record pages (`record` B rows in `page` B pages) its first `rows`
+/// rows determine: every complete page whole (records and headers), then the open page's records.
+fn live_record_ranges(record: usize, page: usize, rows: usize) -> Vec<std::ops::Range<usize>> {
+    let (full, open) = (rows / PAGE_ROWS, rows % PAGE_ROWS);
+    let mut ranges = Vec::new();
+    if full > 0 { ranges.push(0..full * page); }
+    if open > 0 { ranges.push(full * page..full * page + open * record); }
+    ranges
+}
+
+/// The ranges of a mark part of `part` bytes a capture at `len` zero-fills: the stale rows of the
+/// BMS open-page segment (`segment`, the part's last bytes; [`cuteafd_core::BmsMarkSegment::stale`]).
+/// None without BMS pages.
+fn stale_mark_ranges(segment: Option<cuteafd_core::BmsMarkSegment>, part: usize, len: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let Some(segment) = segment else { return Ok(Vec::new()) };
+    let offset = part.checked_sub(segment.bytes()).context("a mark part without its BMS open-page segment")?;
+    Ok(segment.stale(len).map(|range| offset + range.start..offset + range.end).collect())
+}
+
+/// The device spans of `runs` (concatenated) that bytes `range` of their concatenation occupy.
+fn runs_of(runs: &[Span], range: std::ops::Range<usize>) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(addr, bytes) in runs {
+        let (start, end) = (range.start.max(at), range.end.min(at + bytes));
+        if start < end { out.push((addr + start - at, end - start)); }
+        at += bytes;
+    }
+    out
 }
 
 /// A device byte range: address, bytes.
@@ -738,7 +869,10 @@ pub(super) fn paged_rows(family: &GlmfPrefix<'_, '_>, placement: &GlmfPlacement,
         for rank in (0..family.engine.ranks()).filter(|&rank| !family.parity() || rank == owner) {
             let unit = if family.parity() { local } else { unit };
             for layer in family.unit_layers_on(rank, unit)? {
-                out.extend_from_slice(&download(family.engine, rank, layer.records)?[..rows * layer.record_bytes]);
+                let records = download(family.engine, rank, layer.records)?;
+                for range in live_record_ranges(layer.record_bytes, layer.page_bytes, rows) {
+                    out.extend_from_slice(&records[range]);
+                }
                 if let Some(keys) = layer.keys {
                     out.extend_from_slice(&download(family.engine, rank, keys)?[..rows * KEY_BYTES]);
                 }
@@ -774,8 +908,10 @@ pub(crate) fn upload_check(engine: &GlmfEngine<'_>, tokens: &[u32], chunk: usize
         }
         let prefill = (engine.slot_state(placement.slot)?, paged_rows(&family, &placement, placement.len)?);
         for token in tokens.iter().cycle().take(31) {
+            let before = placement.len;
             engine.verify_device(&mut [(&mut placement, 1)], &[*token], false)?
                 .context("upload check decode logits")?;
+            engine.seal_committed(&[(&placement, before)])?;
             if barrier { engine.synchronize()?; }
         }
         let replay = (engine.slot_state(placement.slot)?, paged_rows(&family, &placement, placement.len)?);
@@ -891,10 +1027,12 @@ pub(crate) fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n
     let mut decode_equal = next_a == next_b;
     let (mut decode_bad_a, mut decode_bad_b) = (0, 0);
     for step in 1..=decode {
+        let (before_a, before_b) = (a.len, b.len);
         let la = engine.verify(&mut [(&mut a, 1)], &[next_a], None)
             .with_context(|| phase(&format!("A's decode step {step}")))?.context("decode logits")?;
         let lb = engine.verify(&mut [(&mut b, 1)], &[next_b], None)
             .with_context(|| phase(&format!("B's decode step {step}")))?.context("decode logits")?;
+        engine.seal_committed(&[(&a, before_a), (&b, before_b)])?;
         decode_equal &= la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
         (decode_bad_a, decode_bad_b) = (decode_bad_a + nonfinite(&la), decode_bad_b + nonfinite(&lb));
         (next_a, next_b) = (argmax(&la), argmax(&lb));
@@ -979,6 +1117,7 @@ mod tests {
         let paged = (0..2).map(|rank| (rank, super::PagedLayer {
             records: buffer(rank, 0, sizes[0] * 2),
             record_bytes,
+            page_bytes: super::PAGE_ROWS * record_bytes,
             keys: Some(buffer(rank, sizes[0] * 2, sizes[1] * 2)),
             pools: buffer(rank, (sizes[0] + sizes[1]) * 2, sizes[2] * 2),
         })).collect::<Vec<_>>();
@@ -1551,5 +1690,115 @@ mod rollback_tests {
         let engine = include_str!("engine.rs");
         assert!(body(engine, "pub fn new(units: Vec<u32>, slot: i32)")
             .contains("len: 0, kda_len: 0"), "the cold build starts every request at zero rows");
+    }
+
+    /// Apply a unit tail copy's planned operations to a host image of one MLA layer's records.
+    fn apply(memory: &mut [u8], ops: &[super::TailOp]) {
+        for &op in ops {
+            match op {
+                super::TailOp::Copy { dst, src, bytes } => memory.copy_within(src..src + bytes, dst),
+                super::TailOp::Zero { dst, bytes } => memory[dst..dst + bytes].fill(0),
+            }
+        }
+    }
+
+    /// Review I2 on BMS pages (288 B NoPE `i4m` records, four 272 B headers a page): a tail copy
+    /// of `rows` rows into a recycled unit full of poison leaves every complete page byte-exact
+    /// (records and headers), the open page's records exact, its headers zero (never the poison
+    /// another page left), every byte past the open page's records untouched, and the source unit
+    /// unchanged; at 63/64/65, 127/128/129 and 255/256/257 rows (257 asks one row past the unit:
+    /// the prefix cache never does, and it stays out of the planner's range).
+    #[test]
+    fn bms_tail_copies_keep_sealed_pages_and_never_leak_poison_headers() {
+        let cfg = super::super::bms::tests_config();
+        let (record, page) = (cfg.record_bytes(), cfg.records_bytes(super::PAGE_ROWS));
+        assert_eq!((record, page), (288, 64 * 288 + 4 * 272));
+        let unit = super::UNIT_PAGES * page;
+        for rows in [63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            let rows_in_unit = rows.min(super::UNIT_ROWS);
+            // Three units: 0 the source, 2 the recycled destination, 1 between (never touched).
+            let mut memory: Vec<u8> = (0..3 * unit).map(|i| (i % 251) as u8 | 1).collect();
+            memory[2 * unit..].fill(0xEE);
+            memory[unit..2 * unit].fill(0x5A);
+            let source = memory[..unit].to_vec();
+            let ops = super::record_tail_ops(record, page, 0, 2, rows_in_unit);
+            apply(&mut memory, &ops);
+            assert_eq!(&memory[..unit], &source[..], "{rows}: the source unit changed");
+            assert!(memory[unit..2 * unit].iter().all(|&b| b == 0x5A), "{rows}: a copy left its unit");
+            let dst = &memory[2 * unit..];
+            let (full, open) = (rows_in_unit / 64, rows_in_unit % 64);
+            assert_eq!(&dst[..full * page], &source[..full * page], "{rows}: sealed pages differ");
+            let open_at = full * page;
+            if open > 0 {
+                assert_eq!(&dst[open_at..open_at + open * record], &source[open_at..open_at + open * record], "{rows}: open records");
+                assert!(dst[open_at + open * record..open_at + 64 * record].iter().all(|&b| b == 0xEE),
+                    "{rows}: rows past the open page's records stay as they were");
+                assert!(dst[open_at + 64 * record..open_at + page].iter().all(|&b| b == 0), "{rows}: open page headers not zeroed");
+                assert!(dst[open_at + page..].iter().all(|&b| b == 0xEE), "{rows}: pages past the open page touched");
+            } else {
+                assert!(dst[open_at..].iter().all(|&b| b == 0xEE), "{rows}: pages past the last sealed page touched");
+            }
+            // Complete pages copy as one contiguous run (records and headers together).
+            let copies: Vec<_> = ops.iter().filter(|op| matches!(op, super::TailOp::Copy { .. })).collect();
+            assert_eq!(copies.len(), 1, "{rows}: {ops:?}");
+            // The host image of the same rows: complete pages whole, then the open page's records.
+            let live: Vec<u8> = super::live_record_ranges(record, page, rows_in_unit).into_iter()
+                .flat_map(|range| source[range].to_vec()).collect();
+            assert_eq!(live.len(), full * page + open * record, "{rows}");
+        }
+    }
+
+    /// Without headers (`fp8`, `i8`, ...) a tail copy is the one copy of `rows` records it always was.
+    #[test]
+    fn headerless_tail_copies_stay_one_record_copy() {
+        for record in [528, 544, 1024, 288] {
+            for rows in [1, 63, 64, 65, 200, 256] {
+                assert_eq!(super::record_tail_ops(record, 64 * record, 3, 7, rows),
+                    [super::TailOp::Copy { dst: 7 * 256 * record, src: 3 * 256 * record, bytes: rows * record }]);
+                assert_eq!(super::live_record_ranges(record, 64 * record, rows).into_iter().map(|r| r.len()).sum::<usize>(),
+                    rows * record);
+            }
+        }
+    }
+
+    /// Review I2: a capture at `len` zero-fills exactly the open page's stale staging rows of each
+    /// MLA layer at the end of the mark part, through the pool-mark runs that hold it; restored, a
+    /// mark of the same prefix is the same bytes whatever the stale rows held.
+    #[test]
+    fn bms_marks_zero_their_stale_staging_rows() {
+        use cuteafd_core::BmsMarkSegment;
+        let segment = BmsMarkSegment { layers: 3, channels: 4 };
+        let (row, layer) = (4 * 2, 64 * 4 * 2);
+        assert_eq!(segment.bytes(), 3 * layer);
+        let kda = 1000;
+        let part = kda + segment.bytes();
+        assert!(super::stale_mark_ranges(None, part, 10).unwrap().is_empty());
+        assert!(super::stale_mark_ranges(Some(segment), segment.bytes() - 1, 10).is_err());
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            let stale = super::stale_mark_ranges(Some(segment), part, len).unwrap();
+            let live = (len % 64) * row;
+            assert_eq!(stale, (0..3).filter(|_| live < layer).map(|l| kda + l * layer + live..kda + (l + 1) * layer)
+                .collect::<Vec<_>>(), "{len}");
+            // Two staging images that differ only in stale rows give one mark.
+            let capture = |fill: u8| -> Vec<u8> {
+                let mut mark: Vec<u8> = (0..part).map(|i| (i % 13) as u8).collect();
+                for range in &stale { mark[range.clone()].fill(fill); }
+                // A pool mark spreads the part over runs; zero through them.
+                let runs: Vec<super::Span> = vec![(10_000, 300), (50_000, part - 300)];
+                let mut device = vec![0u8; 60_000 + part];
+                let mut at = 0;
+                for &(addr, bytes) in &runs { device[addr..addr + bytes].copy_from_slice(&mark[at..at + bytes]); at += bytes; }
+                for range in stale.iter().cloned() {
+                    for (addr, bytes) in super::runs_of(&runs, range) { device[addr..addr + bytes].fill(0); }
+                }
+                runs.iter().flat_map(|&(addr, bytes)| device[addr..addr + bytes].to_vec()).collect()
+            };
+            let (a, b) = (capture(0x77), capture(0x11));
+            assert_eq!(a, b, "{len}: stale rows leak into the mark");
+            assert!(stale.iter().all(|range| a[range.clone()].iter().all(|&byte| byte == 0)), "{len}");
+            assert_eq!(&a[..kda], &(0..kda).map(|i| (i % 13) as u8).collect::<Vec<_>>()[..], "{len}: KDA state changed");
+        }
+        assert_eq!(super::runs_of(&[(100, 10), (200, 10)], 5..15), [(105, 5), (200, 5)]);
+        assert!(super::runs_of(&[(100, 10)], 10..10).is_empty());
     }
 }

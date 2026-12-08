@@ -523,17 +523,22 @@ impl<'a> GlmfEngine<'a> {
             rows*self.cfg.hidden*2,w.x.buffer.device_id);
         self.core_linear(rank,w,layer,"self_attn.o_proj",out,destination,rows,0,cap)
     }
-    pub(super) fn core_mla_producer(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, count: Scalar,
-        cap: &str, cache: *mut c_void) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn core_mla_producer(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, count: Scalar,
+        cap: &str, cache: *mut c_void, decode: bool) -> Result<()> {
         let rows = rows(count)?;
         let s = &w.core.as_ref().context("Flash K6 MLA slot")?.scratch;
         let (q,k,scratch) = (s.stage("q")?,s.stage("k")?,s.stage("scratch")?);
         self.core_linear(rank,w,layer,"self_attn.q_a_proj",w.x.buffer,q,rows,0,cap)?;
         self.core_linear(rank,w,layer,"self_attn.kv_a_proj_with_mqa",w.x.buffer,k,rows,0,cap)?;
-        // Every rank writes the same MLA latent record, independent of its query heads.
-        self.core_stage(rank,false,&format!("rank_norm_{cap}"),&[("q_a",q.ptr),("kv_a",k.ptr),
+        // Every rank writes the same MLA latent record, independent of its query heads; over BMS
+        // pages the fused writer also stages each row's latent.
+        let mut norm = vec![("q_a",q.ptr),("kv_a",k.ptr),
             ("q_a_norm",layer.ptr("q_a_norm")?),("kv_a_norm",layer.ptr("kv_a_norm")?),
-            ("kv_slots",w.kv_slots.buffer.ptr),("q_resid",w.q_resid.buffer.ptr),("kv_cache",cache),("scratch",scratch.ptr)],&[count])?;
+            ("kv_slots",w.kv_slots.buffer.ptr),("q_resid",w.q_resid.buffer.ptr),("kv_cache",cache),("scratch",scratch.ptr)];
+        let mut scalars = vec![count];
+        self.bms_writer(index, decode, &mut norm, &mut scalars)?;
+        self.core_stage(rank,false,&format!("rank_norm_{cap}"),&norm,&scalars)?;
         self.core_linear(rank,w,layer,"self_attn.q_b_proj",w.q_resid.buffer,q,rows,0,cap)?;
         self.core_stage(rank,layer.attention_share.split(),&format!("absorb_{cap}"),&[("a",q.ptr),
             ("w",layer.ptr("w_uk")?),("out",w.query.buffer.ptr)],&[count])

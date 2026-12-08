@@ -169,7 +169,9 @@ pub(super) fn resolve_decode_rows(engine_args: &mut super::EngineArgs, max_seque
     let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
         "glm5_flash",
         cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
-            requested: engine_args.decode_rows.as_option(),
+            // BMS pages (#419 stage 1) have no wide-decode writer: an unset value resolves to 64.
+            requested: engine_args.decode_rows.as_option().or_else(|| engine_args.mla_kv_cache.is_bms()
+                .then_some(super::engine::DECODE_ROWS as u32)),
             concurrency: max_sequences as u64,
             decode_lanes: 1,
             rtx_gpus: 1 + usize::from(engine_args.split_device.is_some()),
@@ -1064,7 +1066,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let mut placement = admitted.placement;
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, engine.prefill_capacity(),
-                    verify_rows, probe::verify_rows(&job.probe), true, false, &mut placement,
+                    verify_rows, probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if rows > 1 {
@@ -1077,12 +1079,16 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                     },
                     |placement, chunk| {
                         offer()?;
-                        if request_media.spans().is_empty() {
-                            engine.verify_device(&mut [(placement, chunk.len())], chunk, false)?
+                        // Teacher-forced rows are committed: seal the BMS pages each piece completed.
+                        let start = placement.len;
+                        let logits = if request_media.spans().is_empty() {
+                            engine.verify_device(&mut [(&mut *placement, chunk.len())], chunk, false)?
                         } else {
-                            engine.verify_media_device(&mut [(placement, chunk.len())], chunk, &request_media)?
+                            engine.verify_media_device(&mut [(&mut *placement, chunk.len())], chunk, &request_media)?
                         }
-                        .context("scoring needs every layer")
+                        .context("scoring needs every layer")?;
+                        engine.seal_committed(&[(&*placement, start)])?;
+                        Ok(logits)
                     });
                 if let Err(stall) = turn.check() {
                     let error = anyhow::Error::from(stall);
@@ -1636,6 +1642,12 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     lane.stats.drafted_tokens += verified.iter().map(|r| r.0.saturating_sub(1) as u64).sum::<u64>();
     lane.stats.accepted_drafts += verified.iter().map(|r| r.1.saturating_sub(1) as u64).sum::<u64>();
     lane.emit_s += timer.elapsed().as_secs_f64();
+    // Over BMS pages, seal every page this round's host commits completed (at most one per
+    // request: the verify clamp), on the engine stream before the drafter commit, the next step,
+    // a turn snapshot or any release.
+    if bms {
+        engine.seal_committed(&active.iter().zip(&starts).map(|(a, &start)| (&a.placement, start)).collect::<Vec<_>>())?;
+    }
     let timer = Instant::now();
     lanes::commit(&mut Commit { engine, drafter, spec, commits: &commits, context: &context, kept: &kept,
         active: &mut *active }).await?;
@@ -1725,11 +1737,23 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
         let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
         let logits = if cold_replay_decode(&p.job.probe, p.chunks) {
             // Text replay must use serving's captured/fused decode, not eager scoring arithmetic.
-            if p.media.spans().is_empty() {
-                engine.verify_device(&mut [(&mut p.placement, chunk.len())], chunk, false)?
-            } else {
-                engine.verify_media_device(&mut [(&mut p.placement, chunk.len())], chunk, &p.media)?
+            // Over BMS pages the replayed rows run as pieces that each end in the page their first
+            // row opens, each sealed after its commit.
+            let pieces: Vec<_> = crate::shared::bms_seal::append_pieces(start..start + chunk.len(), engine.bms_pages()).collect();
+            anyhow::ensure!(pieces.len() == 1 || end != p.tokens.len(),
+                "a BMS cold replay's last decode step of {} rows at {start} crosses a page end", chunk.len());
+            let mut logits = None;
+            for piece in pieces {
+                let rows = &chunk[piece.start - start..piece.end - start];
+                let before = p.placement.len;
+                logits = if p.media.spans().is_empty() {
+                    engine.verify_device(&mut [(&mut p.placement, rows.len())], rows, false)?
+                } else {
+                    engine.verify_media_device(&mut [(&mut p.placement, rows.len())], rows, &p.media)?
+                };
+                engine.seal_committed(&[(&p.placement, before)])?;
             }
+            logits
         } else {
             engine.prefill_draft_chunk(&mut p.placement, chunk, Some(&p.media), draft_end)?
         };
