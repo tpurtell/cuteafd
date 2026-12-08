@@ -558,10 +558,14 @@ impl GlmModel {
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
         let exl3 = if self.id == "glm5" { 4..=5 } else { 3..=4 };
-        // Fail closed: never run FITQ expert tiles through the MCG/MUL1 routed-expert programs.
-        require(!matches!(operand.exl3_codebook(), Some((_, crate::formats::exl3_storage::Exl3Codebook::Fitq))), || format!(
-            "{} {stem}: EXL3 FITQ routed experts are not supported (the w4a16 routed-expert kernels \
-             have no FITQ decode; FITQ runs only on the dense trellis_linear core)", self.id))?;
+        // FITQ expert tiles run only on GLM Flash's own t4/t6 programs (exl3-glmf-k46-fitq),
+        // never through the MCG/MUL1 routed-expert programs.
+        if let Some((bits, crate::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+            require(self.id == "glm5_flash", || format!(
+                "{} {stem}: EXL3 FITQ routed experts are not supported (FITQ routed experts run on GLM 5.3 Flash only)", self.id))?;
+            return require(matches!(bits, 4 | 6), || format!(
+                "{stem}: EXL3 FITQ routed experts run K4 or K6 (the t4/t6 tiers), found K{bits}"));
+        }
         require(operand.is_fp8_block(128, &[ScaleEncoding::F32, ScaleEncoding::Bf16])
             || operand.exl3_routed().is_some_and(|(bits, _)| exl3.contains(&bits))
             || self.id == "glm5" && matches!(operand.encoding, crate::plan::format::Encoding::Exlr8 { bits: 2..=4 })
@@ -681,6 +685,16 @@ impl FamilyModel for GlmModel {
                 package: format!("{}:nvfp4", self.geometry()),
                 block: 16,
                 spark_worlds: spark_worlds(&format!("{}:nvfp4", self.geometry()), moe.intermediate),
+                local,
+            });
+        }
+        if let Some((_, crate::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+            if self.id != "glm5_flash" { return None; }
+            let package = format!("{}:exl3-k46-fitq", self.geometry());
+            return Some(ExpertContract {
+                spark_worlds: spark_worlds(&package, moe.intermediate),
+                package,
+                block: 128,
                 local,
             });
         }

@@ -7,7 +7,8 @@ use cuteafd_loader::{
 };
 
 pub(crate) struct ValidationLayout {
-    entries: Vec<(String, cuteafd_loader::Exl3Codebook)>,
+    /// Each trellis job's codebook marker tensor and the four bytes it must hold.
+    entries: Vec<(String, u32)>,
     base: u64,
 }
 impl ValidationLayout {
@@ -18,13 +19,9 @@ impl ValidationLayout {
     ) -> Result<Self> {
         let entries = residencies
             .iter()
-            .flat_map(|r| r.loads.iter().map(move |load| (r.codebook, load)))
-            .filter_map(|(codebook, load)| {
-                load.tensor
-                    .strip_suffix(".trellis")
-                    .map(|prefix| (format!("{prefix}.{}", codebook.marker()), codebook))
-            })
-            .collect::<Vec<_>>();
+            .flat_map(|r| r.loads.iter().map(move |load| r.trellis_marker(load)))
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>>>()?;
         let bytes = entries
             .len()
             .checked_mul(4)
@@ -68,11 +65,10 @@ impl ValidationLayout {
             image.len() == self.bytes(),
             "EXL3 validation image length mismatch"
         );
-        for ((name, codebook), bytes) in self.entries.iter().zip(image.chunks_exact(4)) {
+        for ((name, expected), bytes) in self.entries.iter().zip(image.chunks_exact(4)) {
             ensure!(
-                u32::from_le_bytes(bytes.try_into().unwrap()) == codebook.multiplier(),
-                "unsupported EXL3 {} multiplier for {name}",
-                codebook.marker().to_ascii_uppercase()
+                u32::from_le_bytes(bytes.try_into().unwrap()) == *expected,
+                "unsupported EXL3 codebook marker {name}"
             );
         }
         Ok(())
@@ -85,7 +81,7 @@ mod tests {
     #[test]
     fn validation_image_is_exact_and_semantic_not_a_checksum() -> Result<()> {
         let layout = ValidationLayout {
-            entries: vec![("projection.mcg".into(), cuteafd_loader::Exl3Codebook::Mcg)],
+            entries: vec![("projection.mcg".into(), cuteafd_loader::Exl3Codebook::Mcg.multiplier())],
             base: 4096,
         };
         assert!(layout.validate(&[0; 4]).is_err());
@@ -95,11 +91,20 @@ mod tests {
         assert_eq!(layout.base(), 4096);
 
         let mul1_layout = ValidationLayout {
-            entries: vec![("projection.mul1".into(), cuteafd_loader::Exl3Codebook::Mul1)],
+            entries: vec![("projection.mul1".into(), cuteafd_loader::Exl3Codebook::Mul1.multiplier())],
             base: 8192,
         };
         assert!(mul1_layout.validate(&0xcbac1fedu32.to_le_bytes()).is_err());
         mul1_layout.validate(&0x83dcd12du32.to_le_bytes())?;
+
+        // FITQ markers hold the projection's tier width, not a multiplier.
+        let fitq_layout = ValidationLayout {
+            entries: vec![("projection.fitq".into(), cuteafd_loader::Exl3Codebook::Fitq.marker_value(6))],
+            base: 0,
+        };
+        assert!(fitq_layout.validate(&4u32.to_le_bytes()).is_err());
+        assert!(fitq_layout.validate(&0u32.to_le_bytes()).is_err());
+        fitq_layout.validate(&6u32.to_le_bytes())?;
         Ok(())
     }
 }

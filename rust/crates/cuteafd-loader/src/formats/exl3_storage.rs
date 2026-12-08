@@ -103,8 +103,8 @@ impl Exl3Codebook {
         let stem = self.package_name(family, tiers);
         if self == Self::Fitq {
             return format!(
-                "EXL3 FITQ routed experts are not supported ({stem}/{layout} missing: the w4a16 \
-                 routed-expert kernels have no FITQ decode; refusing fallback to MCG or MUL1)"
+                "EXL3 FITQ routed-expert programs are not exported ({stem}/{layout} missing; \
+                 refusing fallback to MCG or MUL1; export and install {stem} with --codebook fitq)"
             );
         }
         if self == Self::Mul1 {
@@ -139,9 +139,12 @@ pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "f
 /// `model.safetensors` header, with no fallback between the two modes.
 ///
 /// Returns `Ok(None)` only when zero routed EXL3 tensors exist (e.g. a native
-/// BF16/FP8 checkpoint). Fails closed on mixed `.mcg`/`.mul1` markers, missing
-/// markers (`3inst` or `.trellis` without `.mcg`/`.mul1`), duplicate markers on
-/// one stem, orphan companions without `.trellis`, or header/index disagreement.
+/// BF16/FP8 checkpoint). Fails closed on mixed `.mcg`/`.mul1`/`.fitq` markers,
+/// missing markers (`3inst` or `.trellis` without a marker), duplicate markers
+/// on one stem, a `.fitq` without its `.fitq_srow` (or the reverse), orphan
+/// companions without `.trellis`, or header/index disagreement. A FITQ result
+/// is a checkpoint fact; families without FITQ expert kernels refuse it
+/// ([`refuse_routed_fitq`]).
 pub fn classify_routed_exl3_codebook(
     checkpoint: &crate::plan::Checkpoint,
     family: &str,
@@ -150,9 +153,8 @@ pub fn classify_routed_exl3_codebook(
     #[derive(Default)]
     struct StemState {
         trellis: bool,
-        mcg: bool,
-        mul1: bool,
-        companion: bool,
+        markers: Vec<Exl3Codebook>,
+        srow: bool,
     }
 
     let mut stems = BTreeMap::<String, StemState>::new();
@@ -172,16 +174,16 @@ pub fn classify_routed_exl3_codebook(
         }
         match suffix {
             "3inst" => anyhow::bail!("{name}: unsupported {family} routed EXL3 3INST codebook marker"),
-            "fitq" | "fitq_srow" => anyhow::bail!(
-                "{name}: unsupported {family} routed EXL3 FITQ codebook (the w4a16 routed-expert kernels have no FITQ decode)"),
             "su" | "sv" => anyhow::bail!("{name}: unsupported {family} packed EXL3 sign bitfield"),
-            "trellis" | "mcg" | "mul1" | "suh" | "svh" => {
+            "trellis" | "mcg" | "mul1" | "fitq" | "fitq_srow" | "suh" | "svh" => {
                 let entry = stems.entry(stem.to_owned()).or_default();
                 match suffix {
                     "trellis" => entry.trellis = true,
-                    "mcg" => entry.mcg = true,
-                    "mul1" => entry.mul1 = true,
-                    _ => entry.companion = true,
+                    "fitq_srow" => entry.srow = true,
+                    marker => if let Some(codebook) = Exl3Codebook::from_marker(marker) {
+                        // Headers and the index may both name one marker.
+                        if !entry.markers.contains(&codebook) { entry.markers.push(codebook); }
+                    },
                 }
             }
             _ => {}
@@ -197,35 +199,48 @@ pub fn classify_routed_exl3_codebook(
     }
 
     let mut resolved: Option<(String, Exl3Codebook)> = None;
-    for (stem, state) in stems {
-        anyhow::ensure!(
-            !(state.mcg && state.mul1),
-            "{stem}: {family} routed EXL3 projection carries both .mcg and .mul1 markers"
-        );
+    for (stem, mut state) in stems {
+        state.markers.sort();
+        if let [first, second, ..] = state.markers.as_slice() {
+            anyhow::bail!("{stem}: {family} routed EXL3 projection carries both .{} and .{} markers",
+                first.marker(), second.marker());
+        }
         anyhow::ensure!(
             state.trellis,
             "{stem}: {family} routed EXL3 companion without .trellis"
         );
-        let codebook = match (state.mcg, state.mul1) {
-            (true, false) => Exl3Codebook::Mcg,
-            (false, true) => Exl3Codebook::Mul1,
-            (false, false) => anyhow::bail!(
-                "{stem}.trellis: {family} routed EXL3 projection lacks a .mcg or .mul1 marker"
-            ),
-            (true, true) => unreachable!(),
+        let Some(&codebook) = state.markers.first() else {
+            anyhow::bail!("{stem}.trellis: {family} routed EXL3 projection lacks a .mcg, .mul1 or .fitq marker");
         };
+        anyhow::ensure!(
+            state.srow == (codebook == Exl3Codebook::Fitq),
+            "{stem}: {family} routed EXL3 {}",
+            if state.srow { "row scale .fitq_srow without a .fitq marker" } else { "FITQ projection lacks its .fitq_srow row scale" }
+        );
         if let Some((first_stem, first_codebook)) = &resolved {
-            anyhow::ensure!(
-                *first_codebook == codebook,
-                "{stem}.{}: {family} routed experts mix MCG and MUL1 codebooks (conflicts with {first_stem}.{})",
-                codebook.marker(),
-                first_codebook.marker()
-            );
+            if *first_codebook != codebook {
+                let (low, high) = ((*first_codebook).min(codebook), (*first_codebook).max(codebook));
+                anyhow::bail!(
+                    "{stem}.{}: {family} routed experts mix {} and {} codebooks (conflicts with {first_stem}.{})",
+                    codebook.marker(),
+                    low.marker().to_ascii_uppercase(),
+                    high.marker().to_ascii_uppercase(),
+                    first_codebook.marker()
+                );
+            }
         } else {
             resolved = Some((stem, codebook));
         }
     }
     Ok(resolved.map(|(_, codebook)| codebook))
+}
+
+/// Pass a classified routed codebook through unless it is FITQ: only GLM 5.3
+/// Flash has FITQ routed-expert programs (the `exl3-glmf-k46-fitq` package).
+pub fn refuse_routed_fitq(family: &str, codebook: Option<Exl3Codebook>) -> anyhow::Result<Option<Exl3Codebook>> {
+    anyhow::ensure!(codebook != Some(Exl3Codebook::Fitq),
+        "unsupported {family} routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)");
+    Ok(codebook)
 }
 
 /// Where a checkpoint's EXL3 storage map came from.
@@ -859,6 +874,62 @@ mod tests {
         }
     }
 
+    /// An index-only checkpoint naming `names` (the classifier reads names alone).
+    fn indexed(names: &[String]) -> crate::plan::Checkpoint {
+        crate::plan::Checkpoint { view: None, snapshot: Default::default(), config: Value::Null, quantize_config: None,
+            weight_map: names.iter().map(|n| (n.clone(), "model.safetensors".into())).collect(), tensors: Vec::new(),
+            missing_shards: Vec::new(), shard_bytes: 0 }
+    }
+
+    /// Routed members of `experts` x gate/up/down projections with `suffixes`.
+    fn routed_names(prefix: &str, experts: usize, suffixes: &[&str]) -> Vec<String> {
+        (0..experts).flat_map(|e| ["w1", "w3", "w2"].into_iter().flat_map(move |p|
+            suffixes.iter().map(move |s| format!("{prefix}.{e}.{p}.{s}")))).collect()
+    }
+
+    #[test]
+    fn routed_classification_accepts_uniform_fitq_and_rejects_mixed_or_incomplete_markers() {
+        let routed = |name: &str| name.contains(".experts.");
+        let classify = |names: &[String]| classify_routed_exl3_codebook(&indexed(names), "Test", routed);
+        let fitq = routed_names("layers.1.experts", 4, &["trellis", "suh", "svh", "fitq", "fitq_srow"]);
+        assert_eq!(classify(&fitq).unwrap(), Some(Exl3Codebook::Fitq));
+        for (marker, codebook) in [("mcg", Exl3Codebook::Mcg), ("mul1", Exl3Codebook::Mul1)] {
+            assert_eq!(classify(&routed_names("layers.1.experts", 4, &["trellis", "suh", "svh", marker])).unwrap(),
+                Some(codebook));
+        }
+        assert_eq!(classify(&[]).unwrap(), None);
+        let without = |names: &[String], name: &str| names.iter().filter(|n| *n != name).cloned().collect::<Vec<_>>();
+        let replace = |names: &[String], from: &str, to: &str| names.iter()
+            .map(|n| if n == from { to.to_owned() } else { n.clone() }).collect::<Vec<_>>();
+        let mut both = fitq.clone();
+        both.push("layers.1.experts.0.w1.mcg".into());
+        let mut mcg_with_srow = routed_names("layers.1.experts", 1, &["trellis", "suh", "svh", "mcg"]);
+        mcg_with_srow.push("layers.1.experts.0.w2.fitq_srow".into());
+        for (names, text) in [
+            (without(&fitq, "layers.1.experts.2.w3.fitq_srow"), "layers.1.experts.2.w3: Test routed EXL3 FITQ projection lacks its .fitq_srow"),
+            (without(&fitq, "layers.1.experts.1.w2.fitq"), "lacks a .mcg, .mul1 or .fitq marker"),
+            (both, "carries both .mcg and .fitq markers"),
+            (without(&replace(&fitq, "layers.1.experts.3.w2.fitq", "layers.1.experts.3.w2.mul1"),
+                "layers.1.experts.3.w2.fitq_srow"), "mix MUL1 and FITQ codebooks"),
+            (mcg_with_srow, "row scale .fitq_srow without a .fitq marker"),
+            (without(&fitq, "layers.1.experts.0.w1.trellis"), "companion without .trellis"),
+        ] {
+            let error = classify(&names).unwrap_err().to_string();
+            assert!(error.contains(text), "{error}");
+        }
+        let mixed = replace(&routed_names("layers.1.experts", 2, &["trellis", "suh", "svh", "mcg"]),
+            "layers.1.experts.1.w2.mcg", "layers.1.experts.1.w2.mul1");
+        assert!(classify(&mixed).unwrap_err().to_string().contains("mix MCG and MUL1 codebooks"));
+        // Families without FITQ expert programs refuse the classified codebook.
+        assert!(refuse_routed_fitq("Test", Some(Exl3Codebook::Fitq)).unwrap_err().to_string()
+            .contains("Test routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)"));
+        assert_eq!(refuse_routed_fitq("Test", Some(Exl3Codebook::Mul1)).unwrap(), Some(Exl3Codebook::Mul1));
+        let kimi = routed_names("language_model.model.layers.1.block_sparse_moe.experts", 2,
+            &["trellis", "suh", "svh", "fitq", "fitq_srow"]);
+        let error = crate::plan::families::kimi::classify_routed_codebook(&indexed(&kimi)).unwrap_err().to_string();
+        assert!(error.contains("Kimi K3 routed EXL3 FITQ codebook"), "{error}");
+    }
+
     /// One MC-FITQ projection: the EXL3 members, a `.fitq` marker and `fitq_srow`.
     fn fitq_projection(stem: &str, n: usize, k: usize, bits: usize) -> Vec<SafetensorsTensorMetadata> {
         let mut headers = projection(stem, n, k, bits, &[]);
@@ -890,7 +961,9 @@ mod tests {
         }
         assert_eq!(Exl3Codebook::Fitq.native_name(5), "fitq");
         assert_eq!(Exl3Codebook::Fitq.package_name("glm", &[3, 4]), "exl3-glm-k34-fitq");
-        assert!(Exl3Codebook::Fitq.missing_package_detail("glm", &[3, 4], "rtx-tp2", &[]).contains("no FITQ decode"));
+        let detail = Exl3Codebook::Fitq.missing_package_detail("glmf", &[4, 6], "rtx-tp2", &[]);
+        assert!(detail.ends_with("export and install exl3-glmf-k46-fitq with --codebook fitq)"), "{detail}");
+        assert!(!detail.contains("decode"), "{detail}");
         assert!(Exl3Codebook::Fitq.check_aot_manifest(&serde_json::json!({"codebook": "mul1"})).is_err());
         assert!(Exl3Codebook::Mul1.check_aot_manifest(&serde_json::json!({"codebook": "fitq"})).is_err());
 

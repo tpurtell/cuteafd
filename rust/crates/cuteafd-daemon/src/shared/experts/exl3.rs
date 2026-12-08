@@ -7,15 +7,11 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::{OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 use std::ffi::c_void;
 
-const GATED_JOBS_PER_EXPERT: usize = 9;
-const UNGATED_JOBS_PER_EXPERT: usize = 6;
-
+/// Gate/up/down (or up/down) projections, each with `loads_per_projection`
+/// jobs: trellis, suh, svh, plus FITQ's fitq_srow.
 fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
-    if plan.buffers.iter().any(|buffer| buffer.name == "gate_suh") {
-        GATED_JOBS_PER_EXPERT
-    } else {
-        UNGATED_JOBS_PER_EXPERT
-    }
+    let projections = if plan.buffers.iter().any(|buffer| buffer.name == "gate_suh") { 3 } else { 2 };
+    projections * plan.loads_per_projection()
 }
 use cuteafd_loader::EXL3_READ_BANKS as BANKS;
 pub(crate) mod execution;
@@ -81,6 +77,13 @@ pub(crate) fn read_export_manifest_bytes(
                 anyhow::bail!(
                     "EXL3 MUL1 routed-expert programs are not exported at {} \
                      (export and install {pkg_name} with --codebook mul1)",
+                    path.display()
+                );
+            }
+            if required_codebook == Some(cuteafd_loader::Exl3Codebook::Fitq) {
+                anyhow::bail!(
+                    "EXL3 FITQ routed-expert programs are not exported at {} \
+                     (export with --codebook fitq; refusing fallback to MCG or MUL1)",
                     path.display()
                 );
             }
@@ -422,8 +425,10 @@ impl<'a> Exl3Weights<'a> {
                             && weights[0][index].layout.codebook == weights[1][index].layout.codebook
                             && weights[0][index].layout.loads.len() == weights[1][index].layout.loads.len(),
                             "paired EXL3 projection mismatch");
-                        let projection = Projection::new(catalog, name.clone(),
-                            weights[0][index].layout.codebook, offset,
+                        let marker = weights[0][index].layout.trellis_marker(&weights[0][index].layout.loads[job])?;
+                        ensure!(marker == weights[1][index].layout.trellis_marker(&weights[1][index].layout.loads[job])?,
+                            "paired EXL3 codebook marker mismatch");
+                        let projection = Projection::new(catalog, name.clone(), marker, offset,
                             [catalog.exl3_tensor_slice(name, 2, 0)?, catalog.exl3_tensor_slice(name, 2, 1)?])?;
                         offset += projection.bytes;
                         Ok(projection)
