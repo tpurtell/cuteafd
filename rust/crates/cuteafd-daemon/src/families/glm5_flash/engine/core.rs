@@ -661,7 +661,7 @@ mod tests {
         let mut entries = Vec::new();
         let mut policies = Vec::new();
         for bits in [6usize, 8] {
-            for book in ["mcg", "mul1"] {
+            for book in ["mcg", "mul1", Exl3Codebook::Fitq.native_name(bits)] {
                 let shape = format!("glmf_test_k{bits}_{book}");
                 let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
                 policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
@@ -741,6 +741,16 @@ mod tests {
             assert!(mcg_proj.core(1, input.buffer, &mul1_w, &scratch, std::ptr::null_mut()).is_err());
             assert!(mul1_proj.core_into(1, input.buffer, &mcg_w, &scratch, accum.buffer, std::ptr::null_mut()).is_err());
             assert!(mcg_proj.core_into(1, input.buffer, &mul1_w, &scratch, accum.buffer, std::ptr::null_mut()).is_err());
+
+            // FITQ weights select only their own width-bound program, and it refuses other codebooks.
+            let fitq_key = key(&CoreWeights { codebook: Exl3Codebook::Fitq, ..make_weights(bits, Exl3Codebook::Mcg)? });
+            assert_eq!(fitq_key.3, Exl3Codebook::Fitq.native_name(bits));
+            let fitq_proj = Projection::load_geometry_bits(&dual_programs,
+                fitq_key.0, fitq_key.1, fitq_key.2, fitq_key.4, fitq_key.3, rows, TrellisDType::Bf16)?;
+            assert_eq!(fitq_proj.program.policy().codebook, fitq_key.3);
+            assert!(fitq_proj.core(1, input.buffer, &mul1_w, &scratch, std::ptr::null_mut()).is_err());
+            assert!(Projection::load_geometry_bits(&mcg_only,
+                fitq_key.0, fitq_key.1, fitq_key.2, fitq_key.4, fitq_key.3, rows, TrellisDType::Bf16).is_err());
 
             // Missing mul1 policy in PROGRAMS.json must fail closed, never fall back to mcg.
             assert!(Projection::load_geometry_bits(&mcg_only,

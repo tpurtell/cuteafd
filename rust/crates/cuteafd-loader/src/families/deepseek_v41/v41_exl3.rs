@@ -94,6 +94,9 @@ impl V41Exl3Projection {
                 vec![self.output_features],
                 self.output_features * 2,
             ),
+            "fitq" | "fitq_srow" => anyhow::bail!(
+                "{}: EXL3 FITQ routed experts are not supported (the w4a16 routed-expert kernels have no FITQ decode)",
+                tensor.name),
             marker if marker == self.codebook.marker() => (DType::I32, vec![], 4),
             _ => anyhow::bail!("unexpected EXL3 tensor {}", tensor.name),
         };

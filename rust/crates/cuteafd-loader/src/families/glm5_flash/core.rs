@@ -1134,7 +1134,7 @@ mod tests {
         use super::super::core_admission::CoreCharges;
         use crate::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook, trellis_core::CoreWeightLayout};
 
-        for (bits, code) in [(6usize, "fitq_t6"), (8, "fitq_plain8")] {
+        for (bits, code) in [(4usize, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")] {
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;

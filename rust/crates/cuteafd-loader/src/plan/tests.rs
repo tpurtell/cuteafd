@@ -3093,6 +3093,23 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     assert!(missing_msg.contains("only MCG package exl3-glmf-k34 is installed"), "{missing_msg}");
     assert!(missing_msg.contains("refusing fallback to MCG"), "{missing_msg}");
     assert!(missing_msg.contains("--codebook mul1"), "{missing_msg}");
+
+    // FITQ routed experts fail closed in every query: no routed-expert kernel decodes FITQ,
+    // so the plan is not executable and no expert package is ever synthesized for them.
+    let fitq_tensors: Vec<_> = tensors.iter().flat_map(|(name, dtype, shape)| {
+        if !name.contains(".mlp.experts.") { return vec![(name.clone(), dtype.clone(), shape.clone())]; }
+        if let Some(stem) = name.strip_suffix(".mcg") { return vec![(format!("{stem}.fitq"), dtype.clone(), vec![])]; }
+        let mut members = vec![(name.clone(), dtype.clone(), shape.clone())];
+        if let Some(stem) = name.strip_suffix(".svh") { members.push((format!("{stem}.fitq_srow"), dtype.clone(), shape.clone())); }
+        members
+    }).collect();
+    let mut fitq = config.clone();
+    fitq["quantization_config"]["codebook"] = json!("fitq");
+    let fitq_report = plan(snapshot(fitq, &fitq_tensors).path(), &quant_options(4)).unwrap();
+    assert!(!fitq_report.executable(), "{}", render(&fitq_report));
+    assert!(fitq_report.experts.is_none(), "{:?}", fitq_report.experts.as_ref().map(|e| &e.package));
+    let reason = &rejected(&fitq_report, Component::RoutedExpert)[0];
+    assert!(reason.contains("FITQ"), "{reason}");
     let mul1_root = share.join("exl3/exl3-glmf-k34-mul1/rtx-tp1/m1");
     std::fs::create_dir_all(&mul1_root).unwrap();
     // Missing "codebook": "mul1" in v41_exl3.json fails closed.

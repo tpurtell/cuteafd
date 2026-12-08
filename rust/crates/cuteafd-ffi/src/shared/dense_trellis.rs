@@ -183,6 +183,8 @@ pub struct DenseTrellis<'a> {
     unfused_live: UnfusedLive<'a>,
     geometry: DenseTrellisGeometry, workspace: DenseTrellisWorkspace, ctas: i32,
     static_prefill: bool,
+    /// Bytes the core program reads after the payload tiles (FITQ row scales).
+    payload_tail: usize,
 }
 
 impl<'a> DenseTrellis<'a> {
@@ -224,6 +226,7 @@ impl<'a> DenseTrellis<'a> {
             fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None },
             geometry, workspace, ctas, static_prefill: false,
+            payload_tail: fitq_row_scale_bytes(codebook, geometry),
         })
     }
 
@@ -267,9 +270,14 @@ impl<'a> DenseTrellis<'a> {
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
         Ok(Self { input, core, output, fused: None, fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None }, geometry, workspace, ctas,
-            static_prefill: true })
+            static_prefill: true, payload_tail: 0 })
     }
 
+    /// The payload operand's extent: the native tiles, then a FITQ program's F16 row scales.
+    pub fn payload_bytes(&self) -> usize {
+        let g = self.geometry;
+        g.input * g.output * g.bits / 8 + self.payload_tail
+    }
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
     pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
     /// Whether the non-fused live core (input + core `_live` twins, #309) is bound.
@@ -453,7 +461,7 @@ impl<'a> DenseTrellis<'a> {
         buffers("input_live", &[("input", input, rows*k*g.input_dtype.bytes()), ("suh", suh, k*2),
             ("rotated", rotated, rows*k*2), ("scales", scales, self.workspace.block_scales)])?;
         disjoint(&[input, suh, rotated, scales])?;
-        buffers("core_live", &[("pointer_table", pointer_table, 8), ("payload", payload, g.input*g.output*g.bits/8),
+        buffers("core_live", &[("pointer_table", pointer_table, 8), ("payload", payload, self.payload_bytes()),
             ("scales", scales, self.workspace.block_scales),
             ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
             ("accumulator", accumulator, rows*g.output*4)])?;
@@ -519,7 +527,7 @@ impl<'a> DenseTrellis<'a> {
         let g = self.geometry;
         if self.static_prefill {
             buffers("static core", &[("pointer_table", pointer_table, 8),
-                ("payload", payload, g.input*g.output*g.bits/8),
+                ("payload", payload, self.payload_bytes()),
                 ("scales", scales, self.workspace.block_scales),
                 ("accumulator", accumulator, rows*g.output*4)])?;
             disjoint(&[pointer_table, payload, scales, accumulator])?;
@@ -528,7 +536,7 @@ impl<'a> DenseTrellis<'a> {
                 &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?; }
             return Ok(());
         }
-        buffers("core", &[("pointer_table", pointer_table, 8), ("payload", payload, g.input*g.output*g.bits/8),
+        buffers("core", &[("pointer_table", pointer_table, 8), ("payload", payload, self.payload_bytes()),
             ("scales", scales, self.workspace.block_scales), ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
             ("accumulator", accumulator, rows*g.output*4)])?;
         disjoint(&[pointer_table, payload, scales, partial, accumulator])?;
@@ -612,6 +620,11 @@ fn thresholds_from_specs(
 /// payload operand is the native tiles followed by the F16 row scales.
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
     matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6", 6) | ("fitq_plain8", 8))
+}
+
+/// A FITQ core program reads one F16 row scale per output after its tiles.
+fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry) -> usize {
+    if fitq_codebook(codebook, g.bits) { 2 * g.output } else { 0 }
 }
 
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
@@ -1269,6 +1282,28 @@ mod tests {
         assert!(bad.workspace().is_err());
     }
     #[test]
+    fn fitq_programs_require_their_row_scales_after_the_tiles() {
+        for (codebook, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_plain8", 8)] {
+            let g = DenseTrellisGeometry { bits, ..geometry() };
+            assert_eq!(fitq_row_scale_bytes(codebook, g), 2 * g.output);
+            let mut s = specs(g);
+            s[1].geometry["codebook"] = json!(codebook);
+            validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
+            // A FITQ code at another width is no codebook at all.
+            let other = DenseTrellisGeometry { bits: if bits == 6 { 8 } else { 6 }, ..g };
+            assert_eq!(fitq_row_scale_bytes(codebook, other), 0);
+            let mut s = specs(other);
+            s[1].geometry["codebook"] = json!(codebook);
+            assert!(validate_manifest([&s[0], &s[1], &s[2]], other, codebook, other.workspace().unwrap()).is_err());
+        }
+        for codebook in ["mcg", "mul1", "e4m3", "f16"] {
+            for bits in [4, 6, 8] {
+                assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }), 0);
+            }
+        }
+    }
+
+    #[test]
     fn rotated_dtype_is_validated_between_input_and_core() {
         let g = geometry();
         for dtype in ["f16", "bf16"] {
@@ -1733,7 +1768,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         if self.native.static_prefill {
             buffers("static dispatch core", &[("input", b.input,rows*p.input*2),
                 ("suh", b.suh,p.input*2), ("rotated", b.rotated,rows*p.input*2),
-                ("pointer_table", b.pointer_table,8), ("payload", b.payload,p.input*p.output*p.bits/8),
+                ("pointer_table", b.pointer_table,8), ("payload", b.payload,self.native.payload_bytes()),
                 ("scales", b.scales,p.input/128*2), ("accumulator", b.accumulator,rows*p.output*4)])?;
             disjoint(&[b.input,b.suh,b.rotated,b.pointer_table,b.payload,b.scales,b.accumulator])?;
             self.native.input(rows,b.input,b.suh,b.rotated,b.scales,stream)?;
@@ -1741,7 +1776,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         }
         buffers("dispatch core", &[("input", b.input,rows*p.input*2),("suh", b.suh,p.input*2),
             ("rotated", b.rotated,rows*p.input*2),("pointer_table", b.pointer_table,8),
-            ("payload", b.payload,p.input*p.output*p.bits/8),("scales", b.scales,p.input/128*2),
+            ("payload", b.payload,self.native.payload_bytes()),("scales", b.scales,p.input/128*2),
             ("partial", b.partial,rows.min(TRELLIS_PARTIAL_ROWS)*p.input.div_ceil(1024)*p.output*4),
             ("accumulator", b.accumulator,rows*p.output*4)])?;
         disjoint(&[b.input,b.suh,b.rotated,b.pointer_table,b.payload,b.scales,b.partial,b.accumulator])?;
@@ -2044,6 +2079,8 @@ pub struct GroupedMember { pub payload: Buffer, pub suh: Buffer, pub svh: Buffer
 pub struct GroupedTrellis<'a> {
     input: Program<'a>, core: Program<'a>, output: Program<'a>,
     k: usize, n: usize, bits: usize, ctas: i32,
+    /// Bytes each member's payload operand must hold.
+    payload_bytes: usize,
 }
 impl<'a> GroupedTrellis<'a> {
     /// Resolved before capture beside the member's standalone dispatch.
@@ -2074,7 +2111,9 @@ impl<'a> GroupedTrellis<'a> {
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
         Ok(Self { input: programs.program(&grouped.native_input, GROUPED_INPUT)?,
             core: programs.program(&grouped.native, GROUPED_CORE)?,
-            output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?, k, n, bits: base.bits, ctas })
+            output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?, k, n, bits: base.bits, ctas,
+            // A FITQ member's payload is its tiles followed by its F16 row scales.
+            payload_bytes: if fitq_codebook(&base.codebook, base.bits) { k*n*base.bits/8 + 2*n } else { k*n*6/8 } })
     }
 
     pub fn bits(&self) -> usize { self.bits }
@@ -2093,7 +2132,7 @@ impl<'a> GroupedTrellis<'a> {
         let mut checked = vec![("input", input, rows*k*2), ("rotated", rotated, w.rotated), ("pointer_table", pointer_table, w.pointer_table),
             ("scales", scales, w.block_scales), ("partial", partial, w.partial), ("accumulator", accumulator, w.accumulator)];
         for m in &members {
-            checked.extend([("member payload", m.payload, k*n*6/8), ("member suh", m.suh, k*2),
+            checked.extend([("member payload", m.payload, self.payload_bytes), ("member suh", m.suh, k*2),
                 ("member svh", m.svh, n*2), ("member output", m.output, rows*n*2)]);
         }
         buffers("grouped", &checked)?;
