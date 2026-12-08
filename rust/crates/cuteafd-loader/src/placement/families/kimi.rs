@@ -140,15 +140,24 @@ pub struct ExpertProfile {
 /// Retained routed-expert halves per routed layer for TP2.
 pub fn tp2_arenas(counts: &[usize], workspace: [u64; 2], halves: &[[Bytes2; 2]])
     -> Result<Vec<Arena>, Refusal> {
+    // Preserve caller order (including sparse or descending counts) and the
+    // per-rank checked arithmetic. Extend each rank only to its next requested
+    // prefix, retaining the resident sum and staging maximum.
+    let mut prefixes = [vec![(workspace[0], 0u64)], vec![(workspace[1], 0u64)]];
     counts.iter().map(|&count| {
         if count > halves.len() {
             return Err(invalid("arena count exceeds the routed inventory"));
         }
         let mut arena = Arena { count, peak: vec![0; 2], resident: vec![0; 2], weights: vec![0; 2] };
         for gpu in 0..2 {
-            let resident = halves[..count].iter().try_fold(workspace[gpu], |sum, pair|
-                sum.checked_add(pair[gpu].resident).ok_or(Refusal::Overflow("Kimi TP2 expert arena")))?;
-            let staging = halves[..count].iter().map(|pair| pair[gpu].staging).max().unwrap_or(0);
+            let prefix = &mut prefixes[gpu];
+            while prefix.len() <= count {
+                let part = halves[prefix.len() - 1][gpu];
+                let (resident, staging) = prefix[prefix.len() - 1];
+                prefix.push((resident.checked_add(part.resident)
+                    .ok_or(Refusal::Overflow("Kimi TP2 expert arena"))?, staging.max(part.staging)));
+            }
+            let (resident, staging) = prefix[count];
             arena.resident[gpu] = resident;
             arena.peak[gpu] = resident.checked_add(staging)
                 .ok_or(Refusal::Overflow("Kimi TP2 expert staging"))?;
@@ -162,19 +171,23 @@ pub fn tp2_arenas(counts: &[usize], workspace: [u64; 2], halves: &[[Bytes2; 2]])
 /// Whole-layer arenas: parts load in order into the same workspace.
 pub fn whole_arenas(counts: &[usize], workspace: u64, parts: &[Bytes2])
     -> Result<Vec<Arena>, Refusal> {
+    let mut prefixes = vec![(workspace, workspace)];
     counts.iter().map(|&count| {
         if count > parts.len() {
             return Err(invalid("arena count exceeds the routed inventory"));
         }
-        let (mut resident, mut peak) = (workspace, workspace);
-        for part in &parts[..count] {
+        while prefixes.len() <= count {
+            let part = parts[prefixes.len() - 1];
+            let (mut resident, mut peak) = prefixes[prefixes.len() - 1];
             peak = peak.max(resident
                 .checked_add(part.resident)
                 .and_then(|n| n.checked_add(part.staging))
                 .ok_or(Refusal::Overflow("Kimi expert arena"))?);
             resident = resident.checked_add(part.resident)
                 .ok_or(Refusal::Overflow("Kimi expert arena"))?;
+            prefixes.push((resident, peak));
         }
+        let (resident, peak) = prefixes[count];
         Ok(Arena { count, peak: vec![peak], resident: vec![resident], weights: vec![resident - workspace] })
     }).collect()
 }
@@ -1153,6 +1166,37 @@ pub fn request(context: impl Into<crate::placement::planner::Context>, pool: Opt
 mod tests {
     use super::*;
     use crate::placement::FfnMode;
+
+    #[test]
+    fn cached_expert_prefixes_match_individual_counts() {
+        let halves = (0..8u64).map(|i| [
+            Bytes2 { resident: 5 + i, staging: 11 - i },
+            Bytes2 { resident: 13 - i, staging: i * 3 },
+        ]).collect::<Vec<_>>();
+        let counts = [0, 3, 1, 8, 5, 3, 0, 7];
+        let workspace = [17, 29];
+        let parts = halves.iter().map(|pair| pair[0]).collect::<Vec<_>>();
+        for order in [&counts[..], &[8, 0, 9, 1][..], &[0, 1, 2][..], &[0, 1, 8, 99][..], &[][..]] {
+            for workspace in [workspace, [u64::MAX, 0], [0, u64::MAX - 20], [u64::MAX - 70, 1]] {
+                let tp2_expected = order.iter().map(|&count|
+                    tp2_arenas(&[count], workspace, &halves).map(|mut arenas| arenas.remove(0)))
+                    .collect::<Result<Vec<_>, _>>();
+                assert_eq!(tp2_arenas(order, workspace, &halves), tp2_expected);
+                let whole_expected = order.iter().map(|&count|
+                    whole_arenas(&[count], workspace[0], &parts).map(|mut arenas| arenas.remove(0)))
+                    .collect::<Result<Vec<_>, _>>();
+                assert_eq!(whole_arenas(order, workspace[0], &parts), whole_expected);
+            }
+        }
+        let arena = tp2_arenas(&[3, 1], workspace, &halves).unwrap().remove(0);
+        assert_eq!(arena.resident, vec![35, 65]);
+        assert_eq!(arena.peak, vec![46, 71]);
+        assert_eq!(arena.weights, vec![18, 36]);
+        let arena = whole_arenas(&[3, 1], workspace[0], &parts).unwrap().remove(0);
+        assert_eq!(arena.resident, vec![35]);
+        assert_eq!(arena.peak, vec![44]);
+        assert_eq!(arena.weights, vec![18]);
+    }
 
     #[test]
     fn trellis_staging_follows_the_selected_target_rank() -> anyhow::Result<()> {

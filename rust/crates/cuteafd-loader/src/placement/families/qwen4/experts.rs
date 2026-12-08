@@ -102,8 +102,8 @@ impl QwenExperts {
                 (0..layers).map(|layer| {
                     let name = if gpus == 1 { format!("BackboneFull {{ layer: {layer} }}.0") }
                         else { format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0") };
-                    Ok((name, exl3.residency(crate::V41Exl3Layer::Backbone(layer), gpus, rank)?
-                        .device_arena_layout()?.1))
+                    Ok(vec![(name, exl3.residency(crate::V41Exl3Layer::Backbone(layer), gpus, rank)?
+                        .device_arena_layout()?.1)])
                 }).collect::<anyhow::Result<Vec<_>>>()?
             } else {
                 let tensors = catalog.fp8().context("Qwen native experts unavailable")?.for_coordinator();
@@ -118,8 +118,12 @@ impl QwenExperts {
                         PlanLifetime::RESIDENT, Category::Experts, format!("expert {name}")));
                 }
                 }
-                fp8_expert_regions(&tensors, &(0..layers).collect::<Vec<_>>(), gpus, rank,
-                    if gpus == 1 { Slicing::Padded } else { Slicing::Blocks(128) })?
+                // Each layer's immutable native plane inventory is independent
+                // of the selected prefix. Resolve it once, before expanding
+                // the distinct candidate arena layouts and their canonical IDs.
+                let slicing = if gpus == 1 { Slicing::Padded } else { Slicing::Blocks(128) };
+                (0..layers).map(|layer| fp8_expert_regions(&tensors, &[layer], gpus, rank, slicing))
+                    .collect::<anyhow::Result<Vec<_>>>()?
             };
             regions.push(layer_regions);
             workspace.extend(allocations);
@@ -144,9 +148,7 @@ impl QwenExperts {
             let selected = (0..count).collect::<Vec<_>>();
             let arenas = if count == 0 { Vec::new() } else {
                 (0..gpus).map(|rank| {
-                    let selected_regions = if catalog.exl3().is_some() { regions[rank][..count].to_vec() }
-                        else { fp8_expert_regions(&catalog.fp8().unwrap().for_coordinator(), &selected,
-                            gpus, rank, if gpus == 1 { Slicing::Padded } else { Slicing::Blocks(128) })? };
+                    let selected_regions = regions[rank][..count].iter().flatten().cloned().collect::<Vec<_>>();
                     Ok((rank, WeightArenaLayout::new(expert_weight_arena_id(
                         if catalog.exl3().is_some() { "exl3" } else { "fp8" }, rank as i32, &selected_regions)?, selected_regions)?))
                 }).collect::<anyhow::Result<Vec<_>>>()?
@@ -263,5 +265,52 @@ impl QwenExperts {
     pub fn selected(&self, layers: &[usize]) -> Result<&ExpertCandidate, Refusal> {
         self.candidates.iter().find(|candidate| candidate.layers == layers)
             .ok_or_else(|| Refusal::InvalidFact("Qwen admitted an undeclared routed prefix".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::fp8_experts::Slicing;
+    use crate::plan::testing::{nvfp4, qwen4_config, write_snapshot};
+    use crate::serving_capacity::{expert_weight_arena_id, fp8_expert_regions};
+
+    #[test]
+    fn native_prefixes_match_individually_resolved_arenas() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let layers = 4;
+        let mut config = qwen4_config(layers);
+        config["quantization_config"] = serde_json::json!({"quant_method": "modelopt", "quant_algo": "NVFP4",
+            "config_groups": {"group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}}}});
+        let mut tensors = Vec::new();
+        for layer in 0..layers {
+            for expert in 0..512 {
+                for (projection, n, k) in [("gate_proj", 640, 2560), ("up_proj", 640, 2560), ("down_proj", 2560, 640)] {
+                    tensors.extend(nvfp4(&format!("model.language_model.layers.{layer}.mlp.experts.{expert}.{projection}"), n, k));
+                }
+            }
+        }
+        write_snapshot(root.path(), &config, &tensors, None);
+        let catalog = crate::read_expert_catalog(root.path())?;
+        let tensors = catalog.fp8().unwrap().for_coordinator();
+        for gpus in 1..=2 {
+            let experts = QwenExperts::headers(&catalog, layers, gpus)?;
+            assert_eq!(experts.candidates.len(), layers + 1);
+            assert!(experts.candidates[0].arenas.is_empty());
+            for count in 1..=layers {
+                let candidate = &experts.candidates[count];
+                assert_eq!(candidate.arenas.len(), gpus);
+                assert_eq!(candidate.layers, (0..count).collect::<Vec<_>>());
+                let slicing = if gpus == 1 { Slicing::Padded } else { Slicing::Blocks(128) };
+                for rank in 0..gpus {
+                    // The old path resolved each candidate independently.
+                    let regions = fp8_expert_regions(&tensors, &candidate.layers, gpus, rank, slicing)?;
+                    let expected = WeightArenaLayout::new(expert_weight_arena_id("fp8", rank as i32, &regions)?, regions)?;
+                    assert_eq!(candidate.arenas[rank], (rank, expected));
+                    assert_eq!(candidate.backend_bytes[rank], candidate.arenas[rank].1.bytes() as u64);
+                }
+            }
+        }
+        Ok(())
     }
 }
