@@ -33,6 +33,8 @@ pub enum BmsError {
     StraddlingUnit { start: usize, end: usize },
     #[error("BMS KV pages need DECODE_ROWS of at most {KV_BMS_SEAL_ROWS} (got {0})")]
     DecodeRows(usize),
+    #[error("BMS prepared seal banks require positive slots and rows (got {slots} slots, {rows} rows)")]
+    PreparedExtent { slots: usize, rows: usize },
     #[error("BMS open-page staging of {slots} slots x {layers} layers x {channels} channels overflows")]
     Overflow { slots: usize, layers: usize, channels: usize },
 }
@@ -155,6 +157,41 @@ pub const KV_BMS_SEAL_UPLOAD_OWNER: &str = "kv bms seal list upload";
 /// and page id), in the staging or launch-row pair of arrays, never both.
 pub const KV_BMS_PREPARED_SEAL_ENTRY_BYTES: usize = 2 * std::mem::size_of::<i32>();
 
+
+/// Exact two disjoint prepared-list banks in one retained device allocation.
+/// The caller must enforce its actual whole-issue row bound: at most one
+/// resumed page per slot plus the complete pages of the bounded prefill;
+/// commit closes at most one page per slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BmsPreparedSealBanks {
+    pub prefill_bytes: u64,
+    pub commit_bytes: u64,
+}
+
+impl BmsPreparedSealBanks {
+    pub fn new(slots: usize, rows: usize) -> Result<Self, BmsError> {
+        if slots == 0 || rows == 0 { return Err(BmsError::PreparedExtent { slots, rows }); }
+        let overflow = || BmsError::Overflow { slots, layers: 1, channels: rows };
+        let bytes = |entries: usize| entries.checked_mul(KV_BMS_PREPARED_SEAL_ENTRY_BYTES)
+            .and_then(|n| u64::try_from(n).ok()).ok_or_else(overflow);
+        let banks = Self {
+            prefill_bytes: bytes(slots.checked_add(rows / KV_BMS_SEAL_ROWS).ok_or_else(overflow)?)?,
+            commit_bytes: bytes(slots)?,
+        };
+        banks.bytes()?;
+        Ok(banks)
+    }
+
+    /// Exact combined device allocation and aggregate pinned mirrors per rank.
+    pub fn bytes(self) -> Result<u64, BmsError> {
+        self.prefill_bytes.checked_add(self.commit_bytes)
+            .ok_or(BmsError::Overflow { slots: usize::MAX, layers: 1, channels: 2 })
+    }
+
+    pub fn owner(self) -> Result<ReserveComponent, BmsError> {
+        Ok(ReserveComponent { name: KV_BMS_SEAL_LIST_OWNER.into(), bytes: self.bytes()? })
+    }
+}
 
 /// Bytes one seal-list entry reserves, GQA and MLA alike: four `i32` arrays of `entries` each,
 /// the staging seals' `source_slots` and `page_ids` and the launch-row seals' `token_starts` and

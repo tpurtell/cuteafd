@@ -30,7 +30,7 @@ pub use bms::{
     require_split_resume_sync as require_bms_split_resume_sync, BmsSplitResumeNotSynced, MlaBmsAbiError, MlaBmsNames,
     MlaBmsProgram, MlaSealOwner, committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_stages,
     prefill_unit_end, require_exported as require_bms_exported, seal_abi as bms_seal_abi, seal_entry_matches as bms_seal_entry_matches, seal_from_name as bms_seal_from_name, seal_name as bms_seal_name, seal_names as bms_seal_names, seal_scalar_kinds as bms_seal_scalar_kinds, seal_page,
-    write_frontier as bms_write_frontier, BmsError, BmsEngineNotWired, BmsKernelsNotExported, BmsLaunchRows, BmsMarkSegment, BmsSealList,
+    write_frontier as bms_write_frontier, BmsError, BmsEngineNotWired, BmsKernelsNotExported, BmsLaunchRows, BmsMarkSegment, BmsPreparedSealBanks, BmsSealList,
     BmsStaging, PrefillSeals, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_ENTRY_BYTES,
     KV_BMS_SEAL_FROM_MODE, KV_BMS_SEAL_FROM_POINTERS, KV_BMS_SEAL_FROM_SCALARS, KV_BMS_SEAL_FROM_STEM, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER, KV_BMS_PREPARED_SEAL_ENTRY_BYTES, KV_BMS_SEAL_MODE, KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_SCALARS, KV_BMS_SEAL_STEM, KV_BMS_STAGING_OWNER, KV_BMS_STAGING_SLOTS_OWNER, KV_BMS_WRITER_POINTERS,
     KV_BMS_MLA_OPEN_WRITE_POINTERS, KV_BMS_MLA_OPEN_WRITE_SCALARS, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SEAL_FROM_POINTERS,

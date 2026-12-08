@@ -503,3 +503,19 @@ fn context_split_resumes_inside_a_page_need_the_page_synchronization() {
     }
     for start in [0, 64, 4096] { assert_eq!(require_split_resume_sync("kimi_k3", bms, true, false, start), Ok(())); }
 }
+
+
+#[test]
+fn prepared_seal_banks_charge_two_compact_disjoint_extents() {
+    let banks = BmsPreparedSealBanks::new(3, 129).unwrap();
+    assert_eq!(banks.prefill_bytes, 40);
+    assert_eq!(banks.commit_bytes, 24);
+    assert_eq!(banks.bytes().unwrap(), 64);
+    assert_eq!(banks.owner().unwrap().bytes, 64);
+    let narrow = BmsPreparedSealBanks::new(1, 16384).unwrap();
+    assert_eq!(narrow.prefill_bytes, 2056);
+    assert_eq!(narrow.commit_bytes, 8);
+    assert!(BmsPreparedSealBanks::new(0, 64).is_err());
+    assert!(BmsPreparedSealBanks::new(1, 0).is_err());
+    assert!(BmsPreparedSealBanks::new(usize::MAX, 64).is_err());
+}

@@ -32,13 +32,8 @@ impl MimoSealBanks {
             return Err(CacheGeometryError::Unsupported { family: "mimo_v2",
                 what: "prepared BMS seal banks require positive request slots and an admitted prefill span" });
         }
-        let bytes = |count: usize| count.checked_mul(cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES)
-            .and_then(|n| u64::try_from(n).ok())
-            .ok_or(CacheGeometryError::Overflow("MiMo prepared BMS seal bank"));
-        let entries = slots.checked_add(span / KV_BMS_SEAL_ROWS)
-            .ok_or(CacheGeometryError::Overflow("MiMo prepared BMS seal bank"))?;
-        let banks = Self { prefill_bytes: bytes(entries)?, commit_bytes: bytes(slots)? };
-        banks.bytes()?;
+        let shared = cuteafd_core::BmsPreparedSealBanks::new(slots, span).map_err(overflow)?;
+        let banks = Self { prefill_bytes: shared.prefill_bytes, commit_bytes: shared.commit_bytes };
         Ok(banks)
     }
 
