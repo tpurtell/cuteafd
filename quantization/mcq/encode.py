@@ -304,7 +304,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codec, contract, workers,
             done.put((index, results))
         except BaseException as error:
             if lease is not None:
-                lease.release()
+                # Copies queued before the failure may still read the leased buffer.
+                lease.release(after=h2d_event(device))
             failure.append(error)
             stop.set()
             done.put(None)

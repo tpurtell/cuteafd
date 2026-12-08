@@ -136,7 +136,8 @@ def test_the_edge_rolls_and_only_two_boundaries_ever_exist(tmp_path):
     assert torch.equal(next(journal.edge().records("hidden"))[1]["hidden"], rows(2))
 
 
-def test_a_damaged_edge_is_detected_when_read_after_a_restart(tmp_path):
+@pytest.mark.parametrize("keys", [(), ("hidden",), ("ids",)])
+def test_a_damaged_edge_is_detected_when_read_after_a_restart(tmp_path, keys):
     journal = open_journal(tmp_path)
     seal_layer(journal, "a", {}, 1)
     journal.close()
@@ -145,7 +146,17 @@ def test_a_damaged_edge_is_detected_when_read_after_a_restart(tmp_path):
     data[7] ^= 1
     segment.write_bytes(data)
     with pytest.raises(j.JournalCorrupt):
-        list(open_journal(tmp_path).edge().records())
+        list(open_journal(tmp_path).edge().records(*keys))
+
+
+def test_a_checked_read_of_selected_keys_returns_only_those_keys(tmp_path):
+    journal = open_journal(tmp_path)
+    seal_layer(journal, "a", {}, 1)
+    journal.close()
+    resumed = open_journal(tmp_path)
+    assert resumed.resumed
+    _, record = next(resumed.edge().records("ids"))
+    assert list(record) == ["ids"] and torch.equal(record["ids"], torch.arange(3))
 
 
 def test_record_store_keeps_order_dtypes_and_segments(tmp_path):

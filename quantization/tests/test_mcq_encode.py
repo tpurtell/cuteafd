@@ -129,11 +129,14 @@ def test_two_width_streams_are_bit_exact_with_serial():
 class Leases:
     """A prefetcher stand-in that records what was taken and released."""
     def __init__(self, tensors):
-        self.tensors, self.taken, self.released = tensors, [], []
+        self.tensors, self.taken, self.released, self.events = tensors, [], [], {}
 
     def take(self, unit_id):
         self.taken.append(unit_id)
-        return SimpleNamespace(tensors=self.tensors, release=lambda after=None: self.released.append(unit_id))
+        return SimpleNamespace(tensors=self.tensors, release=lambda after=None: (
+            self.released.append(unit_id), self.events.__setitem__(unit_id, after)))
+
+    events = None
 
 
 def routed_layer():
@@ -196,3 +199,26 @@ def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
     with pytest.raises(ValueError, match="different number of expert groups"):
         encode.fit_groups(bank, spec, math, units[:-1], Leases(tensors), codec=synthetic.Codec(), contract=None,
                           workers=1, commit=None, reducer=None, device="cpu")
+
+
+def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypatch):
+    """Copies queued before the failure may still read the buffer: the release carries their event."""
+    bank, math, tensors, spec, units = routed_layer()
+    events = []
+    monkeypatch.setattr(calibrate, "h2d_event", lambda device: events.append(object()) or events[-1])
+    original = math.weights
+
+    def weights(leased, expert):
+        if expert == 1:                       # expert 0 of group 0 is already queued for the device
+            raise RuntimeError("bad expert tensor")
+        return original(leased, expert)
+    math.weights = weights
+    leases = Leases(tensors)
+    with pytest.raises(RuntimeError, match="bad expert tensor"):
+        encode.fit_groups(bank, spec, math, units, leases, codec=synthetic.Codec(), workers=1,
+                          contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                                             min_expert_rows=64),
+                          commit=lambda group, results: {}, reducer=bank.reducer(), device="cpu")
+    # A group dispatched before the failure was seen may also be taken; every lease is returned once.
+    assert leases.released[0] == "g0" and sorted(leases.released) == leases.taken
+    assert leases.events["g0"] is events[0] and all(leases.events[unit] in events for unit in leases.released)
