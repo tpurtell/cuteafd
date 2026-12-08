@@ -36,6 +36,7 @@ def write_sample_config(
     spark_count: int = 2,
     rtx_gpus: int = 1,
     api_key_file: Path | None = None,
+    instance: str | None = None,
 ) -> Path:
     lines = [
         f"MODEL_ID={model_id}",
@@ -47,6 +48,8 @@ def write_sample_config(
         "EXPERT_PORT=19441",
         "HOST_CACHE_BYTES=4GiB",
     ]
+    if instance is not None:
+        lines.append(f"INSTANCE={instance}")
     if api_key_file is not None:
         lines.append(f"API_KEY_FILE={api_key_file}")
     for i in range(spark_count):
@@ -122,6 +125,11 @@ def make_fidelity_verdict_payload(
     reasons: list[str] | None = None,
     include_prefill: bool = False,
     prefill_pass: bool = True,
+    kv_format: str | None = None,
+    kv_setting_name: str = "gqa-kv-cache",
+    model_id: str | None = None,
+    model_revision: str | None = None,
+    tier: str | None = None,
 ) -> dict[str, Any]:
     dec_verdict = {
         "pass": passed,
@@ -153,9 +161,19 @@ def make_fidelity_verdict_payload(
         "label": "standard-v2",
     }
     payload: dict[str, Any] = {
-        "tier": "standard" if include_prefill else "quick",
+        "tier": tier if tier is not None else ("standard" if include_prefill else "quick"),
         "verdict": dec_verdict,
     }
+    if model_id is not None:
+        payload["checkpoint"] = model_id
+    if model_revision is not None:
+        payload["model_revision"] = model_revision
+    if kv_format is not None:
+        payload["kv_format"] = kv_format
+        payload["settings"] = {
+            "model": model_id or "org/Test-Model",
+            "settings": [{"name": kv_setting_name, "value": kv_format}],
+        }
     if include_prefill:
         pf_verdict = dict(dec_verdict)
         pf_verdict["pass"] = prefill_pass
@@ -889,10 +907,20 @@ class MockServeState:
         self.active_kv_format = "fp8"
         self.active_is_bms = False
         self.active_speculator = "off"
+        self.spec_active_drafting = True
         self.g11_diverge_text = False
         self.thermal_fail_500 = False
+        self.thermal_omit_now_s = False
+        self.thermal_paths: list[str] = []
+        self.early_host_restore_only = False
+        self.force_prompt_tokens: int | None = None
+        self.sse_mode = "normal"  # "normal" | "truncate_no_done" | "missing_usage" | "no_finish_reason"
         self.host_stores = 0
         self.host_restores = 0
+        self.drafted_tokens = 0
+        self.verified_drafts = 0
+        self.accepted_drafts = 0
+        self.draft_verify_passes = 0
         self.lock = threading.Lock()
 
 
@@ -937,9 +965,19 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                     is_bms = state.active_is_bms
                     stores = state.host_stores
                     restores = state.host_restores
+                    drafted = state.drafted_tokens
+                    verified = state.verified_drafts
+                    accepted = state.accepted_drafts
+                    passes = state.draft_verify_passes
                 pages = 8192 if is_bms else 4096
                 self._send_json(
                     {
+                        "totals": {
+                            "drafted_tokens": drafted,
+                            "verified_drafts": verified,
+                            "accepted_drafts": accepted,
+                            "draft_verify_passes": passes,
+                        },
                         "prefix_cache": {
                             "pages": pages,
                             "pages_free": pages - 32,
@@ -972,11 +1010,18 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                 )
                 return
             if self.path.startswith("/v1/thermal"):
-                if state.thermal_fail_500:
+                with state.lock:
+                    state.thermal_paths.append(self.path)
+                    fail_500 = state.thermal_fail_500
+                    omit_now = state.thermal_omit_now_s
+                if fail_500:
                     self.send_response(500)
                     self.end_headers()
                     return
-                self._send_json(make_clean_thermal_payload())
+                payload = make_clean_thermal_payload()
+                if omit_now:
+                    payload.pop("now_s", None)
+                self._send_json(payload)
                 return
             self.send_response(404)
             self.end_headers()
@@ -997,26 +1042,61 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
             with state.lock:
                 is_bms = state.active_is_bms
                 diverge = state.g11_diverge_text and is_bms
+                spec_mode = state.active_speculator
+                spec_drafting = state.spec_active_drafting
+                early_only = state.early_host_restore_only
+                forced_pt = state.force_prompt_tokens
+                sse_mode = state.sse_mode
                 if "g9-bms-filler" in prompt_blob:
                     state.host_stores += 1
+                    if early_only and state.host_restores == 0:
+                        # Simulate an earlier restore during fillers before stats_post_evict.
+                        state.host_restores += 1
                 hit_tokens = 0
                 if "g9-bms-target" in prompt_blob and state.host_stores > 0:
-                    state.host_restores += 1
                     hit_tokens = 1800
+                    if not early_only:
+                        state.host_restores += 1
+                spec_usage = None
+                if spec_mode != "off" and spec_drafting:
+                    state.drafted_tokens += 4
+                    state.verified_drafts += 4
+                    state.accepted_drafts += 3
+                    state.draft_verify_passes += 1
+                    spec_usage = {"request_id": digest, "proposed": 4, "accepted": 3, "cycles": 1}
+
+            if forced_pt is not None:
+                ptok = forced_pt
+            elif "g9-bms-target" in prompt_blob:
+                ptok = 2048
+            elif "[bms-boundary-" in prompt_blob and messages:
+                ptok = len(str(messages[0].get("content") or "").split())
+            else:
+                ptok = 128
 
             text = f"deterministic-reply-{digest}" + ("-bms-diverged" if diverge else "")
+            usage_obj: dict[str, Any] = {
+                "prompt_tokens": ptok,
+                "completion_tokens": 5,
+                "prompt_cache_hit_tokens": hit_tokens,
+            }
+            if spec_usage is not None:
+                usage_obj["speculation"] = spec_usage
+
+            finish_val = None if sse_mode == "no_finish_reason" else "stop"
+            ev2: dict[str, Any] = {
+                "choices": [{"delta": {"content": text[12:]}, "finish_reason": finish_val, "token_ids": [4, 5]}],
+            }
+            if sse_mode != "missing_usage":
+                ev2["usage"] = usage_obj
+
             events = [
                 {"choices": [{"delta": {"content": text[:12]}, "finish_reason": None, "token_ids": [1, 2, 3]}]},
-                {
-                    "choices": [{"delta": {"content": text[12:]}, "finish_reason": "stop", "token_ids": [4, 5]}],
-                    "usage": {
-                        "prompt_tokens": 2048 if "g9-bms-target" in prompt_blob else 128,
-                        "completion_tokens": 5,
-                        "prompt_cache_hit_tokens": hit_tokens,
-                    },
-                },
+                ev2,
             ]
-            chunks = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+            chunks = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events)
+            if sse_mode != "truncate_no_done":
+                chunks += "data: [DONE]\n\n"
             raw = chunks.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -1100,6 +1180,10 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
                     gen_top1=0.986 if is_cand else 0.990,
                     gen_kl=0.011 if is_cand else 0.007,
                     include_prefill=True,
+                    kv_format="i4m" if is_cand else "i8",
+                    model_id="org/Muse-Spark-Test",
+                    model_revision="0123456789abcdef0123456789abcdef01234567",
+                    tier="standard-v2",
                 )
                 out_path.write_text(json.dumps(fid, indent=2), encoding="utf-8")
                 return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
@@ -1153,11 +1237,18 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         assert results["teardown_ok"] is True
         assert results["interrupted"] is False
         assert results["stages"]["g8-invariance"]["verdict"] == "PASS"
+        assert results["stages"]["g8-invariance"]["spec_decode_parity"] == "PASS"
         assert results["stages"]["g8-invariance"]["spec_vs_decode_tested"] is True
         assert results["stages"]["g8-invariance"]["spec_vs_decode_ok"] is True
         assert results["stages"]["g9-prefix-host"]["verdict"] == "PASS"
         assert results["stages"]["g10-fidelity-memory"]["verdict"] == "PASS"
-        assert len(results["stages"]["g10-fidelity-memory"]["golden_boundaries"]) == 4
+        g10_bounds = results["stages"]["g10-fidelity-memory"]["golden_boundaries"]
+        assert len(g10_bounds) == 4
+        assert all(b["mode"] == "http-n1-vs-batch" for b in g10_bounds)
+        assert all(b["n1_prompt_tokens"] == b["prompt_len"] for b in g10_bounds)
+        assert all(b["batch_prompt_tokens"] == b["prompt_len"] for b in g10_bounds)
+        assert all(b["n1_mode"]["width"] == 1 and b["batch_mode"]["width"] == 4 for b in g10_bounds)
+        assert all(b["n1_mode"]["arm_id"] != b["batch_mode"]["arm_id"] for b in g10_bounds)
         assert results["stages"]["g11-matched-ab"]["verdict"] == "PASS"
         assert results["stages"]["g11-matched-ab"]["comparisons"][0]["like_for_like"] is True
         assert results["stages"]["g11-matched-ab"]["comparisons"][0]["ratios"]["kv_capacity_headroom_ratio"] == 2.0
@@ -1432,6 +1523,7 @@ def test_g8_spec_vs_decode_divergence_fails_g8_verdict(tmp_path: Path):
                         )
                 with state.lock:
                     state.active_is_bms = True
+                    state.active_speculator = "auto" if "SPECULATOR=auto" in joined else "off"
                     # Force divergence ONLY when the speculator arm runs.
                     state.g11_diverge_text = "SPECULATOR=auto" in joined
                 return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
@@ -1464,6 +1556,8 @@ def test_g8_spec_vs_decode_divergence_fails_g8_verdict(tmp_path: Path):
         g8 = results["stages"]["g8-invariance"]
         assert g8["widths_ok"] is True
         assert g8["refusals_ok"] is True
+        assert g8["spec_decode_parity"] == "FAIL"
+        assert g8["spec_checks"][0]["speculation_active"] is True
         assert g8["spec_vs_decode_tested"] is True
         assert g8["spec_vs_decode_ok"] is False
         assert g8["verdict"] == "FAIL"
@@ -1475,7 +1569,1038 @@ def test_g8_spec_vs_decode_divergence_fails_g8_verdict(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 8. Privacy & legacy cache path hygiene
+# 8. Review #1311 (I1-I8) targeted regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_i1_g9_requires_post_evict_to_after_host_restore_delta(tmp_path: Path):
+    """I1: Earlier restore before eviction followed by a pure device-cache replay (delta == 0) must FAIL G9."""
+    mod = load_module()
+    before = {"host_cache": {"stores_completed": 0, "store_bytes": 0, "host_hits": 0, "restores": 0, "restore_bytes": 0}}
+    post_evict_with_prior_restore = {
+        "host_cache": {
+            "stores_completed": 2,
+            "store_bytes": 16 << 20,
+            "store_latency_sum_ns": 4_000_000,
+            "stores_failed": 0,
+            "store_drain_timeouts": 0,
+            "device_evictions": 2,
+            "host_hits": 1,
+            "restores": 1,
+            "restore_bytes": 8 << 20,
+            "restore_latency_sum_ns": 2_000_000,
+            "restore_failures": 0,
+            "restore_timeouts": 0,
+        },
+    }
+    after_device_only_replay = {
+        "host_cache": dict(post_evict_with_prior_restore["host_cache"]),
+        "prefix_cache": {
+            "pages": 1024,
+            "pages_free": 1000,
+            "pages_retained": 24,
+            "entries_prompt": 1,
+            "entries_turn": 0,
+            "mark_family": True,
+            "marks_in_use": 1,
+            "marks_on_host": 0,
+        },
+    }
+    # Whole-workload restore delta is 1, but post_evict -> after delta is 0 -> MUST FAIL!
+    res_zero = mod.compute_hostcache_metrics(
+        before, after_device_only_replay, post_evict_stats=post_evict_with_prior_restore
+    )
+    assert res_zero["ok"] is False
+    assert res_zero["post_evict_checked"] is True
+    assert res_zero["post_evict_host_hits"] == 0
+    assert res_zero["post_evict_restores"] == 0
+    assert any("post-eviction host restore delta" in v for v in res_zero["violations"])
+
+    # Positive host_hits delta without restores delta -> MUST FAIL!
+    hits_only = json.loads(json.dumps(after_device_only_replay))
+    hits_only["host_cache"]["host_hits"] = 2
+    assert mod.compute_hostcache_metrics(before, hits_only, post_evict_stats=post_evict_with_prior_restore)["ok"] is False
+
+    # Positive restores delta without host_hits delta -> MUST FAIL!
+    restores_only = json.loads(json.dumps(after_device_only_replay))
+    restores_only["host_cache"]["restores"] = 2
+    restores_only["host_cache"]["restore_bytes"] = 16 << 20
+    assert (
+        mod.compute_hostcache_metrics(before, restores_only, post_evict_stats=post_evict_with_prior_restore)["ok"]
+        is False
+    )
+
+    # Positive post_evict -> after host_hits AND restores AND restore_bytes -> PASS!
+    genuine_restore = json.loads(json.dumps(after_device_only_replay))
+    genuine_restore["host_cache"]["host_hits"] = 2
+    genuine_restore["host_cache"]["restores"] = 2
+    genuine_restore["host_cache"]["restore_bytes"] = 16 << 20
+    genuine_restore["host_cache"]["restore_latency_sum_ns"] = 4_000_000
+    res_ok = mod.compute_hostcache_metrics(before, genuine_restore, post_evict_stats=post_evict_with_prior_restore)
+    assert res_ok["ok"] is True
+    assert res_ok["post_evict_host_hits"] == 1
+    assert res_ok["post_evict_restores"] == 1
+
+    # End-to-end mocked G9 stage where an earlier restore runs before post_evict and final replay hits device cache.
+    state = MockServeState(api_key="")
+    state.early_host_restore_only = True
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+        out_dir = tmp_path / "g9-i1-fail"
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = True
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-g9-i1",
+                "--stages",
+                "g9-prefix-host",
+                "--g9-prefix-chars",
+                "512",
+                "--g9-eviction-fillers",
+                "2",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "g9-i1-seed",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="g9-i1", env={}, repo_root=ROOT)
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+        g9 = results["stages"]["g9-prefix-host"]
+        assert g9["verdict"] == "FAIL"
+        hc_arm = g9["arms"]["g9-i4m-hostcache"]["host_cache"]
+        assert hc_arm["restores"] >= 1
+        assert hc_arm["post_evict_restores"] == 0
+        assert hc_arm["post_evict_host_hits"] == 0
+        assert hc_arm["ok"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i2_thermal_zero_coverage_and_missing_now_s_mark_confounded(tmp_path: Path):
+    """I2: Zero/incomplete thermal coverage or missing start now_s must mark CONFOUNDED without unbounded fallback."""
+    mod = load_module()
+
+    # 1. Zero covered_s and zero reason_covered_s with zero throttle map -> CONFOUNDED (never clean).
+    zero_cov = make_clean_thermal_payload()
+    zero_cov["window"]["gpus"][0]["interval"]["covered_s"] = 0.0
+    zero_cov["window"]["gpus"][0]["interval"]["reason_covered_s"] = 0.0
+    ev_zero = mod.evaluate_thermal_window(zero_cov)
+    assert ev_zero["confounded"] is True
+    assert any("missing_or_zero_coverage" in r for r in ev_zero["reasons"])
+    assert any("missing_or_zero_reason_coverage" in r for r in ev_zero["reasons"])
+
+    # 2. Empty throttle map even with positive coverage -> CONFOUNDED.
+    empty_map = make_clean_thermal_payload()
+    empty_map["window"]["gpus"][0]["interval"]["throttle_s"] = {}
+    ev_empty = mod.evaluate_thermal_window(empty_map)
+    assert ev_empty["confounded"] is True
+    assert any("throttle_reasons_unknown" in r for r in ev_empty["reasons"])
+
+    # 3. Partial sample coverage (2s of 10s timed window) -> CONFOUNDED.
+    partial_cov = make_clean_thermal_payload()
+    partial_cov["window"]["gpus"][0]["interval"]["covered_s"] = 2.0
+    partial_cov["window"]["gpus"][0]["interval"]["reason_covered_s"] = 2.0
+    ev_partial = mod.evaluate_thermal_window(partial_cov)
+    assert ev_partial["confounded"] is True
+    assert any("incomplete_sample_coverage" in r for r in ev_partial["reasons"])
+
+    # 4. Missing reason_covered_s field -> CONFOUNDED (must not silently copy covered_s).
+    missing_rcov = make_clean_thermal_payload()
+    del missing_rcov["window"]["gpus"][0]["interval"]["reason_covered_s"]
+    ev_mrcov = mod.evaluate_thermal_window(missing_rcov)
+    assert ev_mrcov["confounded"] is True
+    assert any("missing_or_zero_reason_coverage" in r for r in ev_mrcov["reasons"])
+
+    # 5. Live G11 run where thermal_start omits now_s -> CONFOUNDED directly, NO unbounded end query.
+    state = MockServeState(api_key="")
+    state.thermal_omit_now_s = True
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+        out_dir = tmp_path / "g11-i2-missing-now"
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = "GQA_KV_CACHE=i4m" in " ".join(cmd_list)
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-g11-i2",
+                "--stages",
+                "g11-matched-ab",
+                "--g11-prompts",
+                "2",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "g11-i2-seed",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="g11-i2", env={}, repo_root=ROOT)
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+        g11 = results["stages"]["g11-matched-ab"]
+        assert g11["verdict"] == "CONFOUNDED"
+        assert results["overall_verdict"] == "CONFOUNDED"
+        # Exactly 2 arms -> exactly 2 start queries (never a second unbounded end query per arm!).
+        assert state.thermal_paths == ["/v1/thermal", "/v1/thermal"]
+        for arm_rec in g11["arms"].values():
+            assert arm_rec["thermal"]["confounded"] is True
+            assert any("missing_or_invalid_thermal_start_now_s" in r for r in arm_rec["thermal"]["reasons"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i3_sse_truncation_and_missing_usage_fail_cleanly(tmp_path: Path):
+    """I3: Truncated SSE (missing [DONE]), missing finish_reason, or missing usage must raise RuntimeError."""
+    mod = load_module()
+    state = MockServeState(api_key="")
+    srv, port = start_mock_server(state)
+    try:
+        client = mod.ServeHttpClient(f"http://127.0.0.1:{port}")
+
+        # 1. Truncated SSE before data: [DONE] raises cleanly.
+        state.sse_mode = "truncate_no_done"
+        with pytest.raises(RuntimeError, match=r"\[DONE\]"):
+            client.chat_completion_greedy(
+                model="org/Test", messages=[{"role": "user", "content": "hi"}], max_tokens=8
+            )
+
+        # 2. Missing finish_reason before [DONE] raises cleanly.
+        state.sse_mode = "no_finish_reason"
+        with pytest.raises(RuntimeError, match="finish_reason"):
+            client.chat_completion_greedy(
+                model="org/Test", messages=[{"role": "user", "content": "hi"}], max_tokens=8
+            )
+
+        # 3. Missing usage raises cleanly so G11 can never pass with missing throughput ratios.
+        state.sse_mode = "missing_usage"
+        with pytest.raises(RuntimeError, match="usage"):
+            client.chat_completion_greedy(
+                model="org/Test", messages=[{"role": "user", "content": "hi"}], max_tokens=8
+            )
+
+        # 4. Two identically truncated replies in G11 fail the stage rather than passing exactness/throughput.
+        state.sse_mode = "truncate_no_done"
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+        out_dir = tmp_path / "g11-i3-trunc"
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = "GQA_KV_CACHE=i4m" in " ".join(cmd_list)
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-g11-i3",
+                "--stages",
+                "g11-matched-ab",
+                "--g11-prompts",
+                "1",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "g11-i3-seed",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="g11-i3", env={}, repo_root=ROOT)
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+        assert results["stages"]["g11-matched-ab"]["verdict"] == "FAIL"
+        assert results["overall_verdict"] == "FAIL"
+        assert "[DONE]" in results["stages"]["g11-matched-ab"]["error"]["message"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i4_instance_override_uses_effective_config_for_stop_launch_and_refusals(tmp_path: Path):
+    """I4: --instance override must synthesize one effective config used by pre-launch stop, launch, teardown, and refusals."""
+    mod = load_module()
+    state = MockServeState(api_key="")
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(
+            tmp_path,
+            model_id="org/Qwen4-MoE-Test",
+            port=port,
+            spark_count=1,
+            rtx_gpus=1,
+            instance="prod-unrelated",
+        )
+        out_dir = tmp_path / "i4-effective-cfg"
+        seen_stop_cfgs: list[dict[str, str]] = []
+        seen_launch_cfgs: list[dict[str, str]] = []
+        seen_cfg_paths: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith(("stop.sh", "run.sh")):
+                cfg_idx = cmd_list.index("--config") + 1
+                used_cfg_path = Path(cmd_list[cfg_idx])
+                seen_cfg_paths.append(str(used_cfg_path))
+                parsed_cfg = mod.parse_config_file(used_cfg_path)
+                if cmd_list[0].endswith("stop.sh"):
+                    seen_stop_cfgs.append(parsed_cfg)
+                    return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
+                seen_launch_cfgs.append(parsed_cfg)
+                if "GQA_KV_CACHE=i4mr" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "GQA_KV_CACHE=i4mr is not a qwen4_moe KV cache format\n"
+                    )
+                if "GQA_KV_CACHE=i8:i4mr" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "GQA_KV_CACHE=i8:i4mr is not a qwen4_moe KV cache format\n"
+                    )
+                if "SPECULATOR=mtp" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "qwen4_moe BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off\n"
+                    )
+                if "DECODE_ROWS=128" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "BMS KV pages need DECODE_ROWS of at most 64 (got 128)\n"
+                    )
+                with state.lock:
+                    state.active_is_bms = True
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args(
+            [
+                "--family",
+                "qwen4_moe",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-i4",
+                "--instance",
+                "custom-inst",
+                "--hosts",
+                "spark-custom",
+                "--peer-ips",
+                "192.0.2.77",
+                "--stages",
+                "g8-invariance",
+                "--batch-widths",
+                "1,4",
+                "--g8-prompts",
+                "1",
+                "--max-tokens",
+                "8",
+                "--live-fail-closed",
+                "--nonce-seed",
+                "i4-seed",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="i4-sess", env={}, repo_root=ROOT)
+        # Building the plan alone (as in --dry-run) must not create output_dir.
+        assert not out_dir.exists()
+        assert plan.effective_config_path != str(cfg)
+        assert plan.effective_config_text is not None
+        assert "INSTANCE=custom-inst" in plan.effective_config_text
+        assert "prod-unrelated" not in plan.effective_config_text
+
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+        assert results["overall_verdict"] == "PASS"
+        # Pre-launch stop, arm teardown stop, and live refusal teardown stops all ran.
+        assert len(seen_stop_cfgs) >= 4
+        assert len(seen_launch_cfgs) >= 5
+        # Original source config was NEVER passed to stop.sh or run.sh!
+        assert all(p == plan.effective_config_path for p in seen_cfg_paths)
+        assert str(cfg) not in seen_cfg_paths
+        for parsed in (*seen_stop_cfgs, *seen_launch_cfgs):
+            assert parsed.get("INSTANCE") == "custom-inst"
+            assert parsed.get("SPARK_0_HOST") == "spark-custom"
+            assert parsed.get("SPARK_0_LANE_A") == "192.0.2.77"
+            assert parsed.get("SPARK_COUNT") == "1"
+        sealed = verify_sha256sums(out_dir)
+        assert "effective.config" in sealed
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i5_explicit_locks_cannot_weaken_inferred_topology_locks(tmp_path: Path):
+    """I5: Explicit --locks must fail closed whenever it omits any GPU/Spark lock required by effective topology."""
+    mod = load_module()
+    cfg_2gpu_sparks = write_sample_config(
+        tmp_path, model_id="org/Qwen4-MoE-Test", spark_count=2, rtx_gpus=2
+    )
+    spec_q4 = mod.resolve_family_spec("qwen4_moe")
+    topo_2gpu = mod.extract_topology(cfg_2gpu_sparks, mod.parse_config_file(cfg_2gpu_sparks))
+    assert mod.infer_required_locks(topo_2gpu, spec_q4) == ["sparks", "gpu0", "gpu1"]
+
+    # Explicit --locks gpu0 omits sparks and gpu1 -> MUST FAIL CLOSED!
+    with pytest.raises(ValueError, match=r"omits required hardware lock"):
+        mod.compute_required_locks(topo_2gpu, spec_q4, "gpu0")
+
+    # Explicit --locks sparks,gpu0 omits gpu1 -> MUST FAIL CLOSED!
+    with pytest.raises(ValueError, match="gpu1"):
+        mod.compute_required_locks(topo_2gpu, spec_q4, "sparks,gpu0")
+
+    # Exact match (any order) or superset -> ACCEPTED and canonicalized.
+    assert mod.compute_required_locks(topo_2gpu, spec_q4, "gpu1,gpu0,sparks") == ["sparks", "gpu0", "gpu1"]
+
+    # CLI exits 2 when --locks weakens inferred locks.
+    rc_weak = mod.main(
+        [
+            "--family",
+            "qwen4_moe",
+            "--config",
+            str(cfg_2gpu_sparks),
+            "--wip",
+            "agy-i5",
+            "--locks",
+            "gpu0",
+            "--nonce-seed",
+            "i5-seed",
+            "--output-dir",
+            str(tmp_path / "out-weak"),
+            "--dry-run",
+        ]
+    )
+    assert rc_weak == 2
+
+    # Host/peer-IP overrides adding Sparks to a 0-Spark config MUST require sparks lock!
+    cfg_0spark = tmp_path / "zero-spark.config"
+    cfg_0spark.write_text(
+        "\n".join(
+            [
+                "MODEL_ID=org/Qwen4-MoE-Test",
+                "RTX_GPUS=1",
+                "COORDINATOR_GPUS=0",
+                "SPARK_COUNT=0",
+                "ADDR=127.0.0.1:8000",
+                "EXPERT_PORT=19441",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_override_weak = mod.main(
+        [
+            "--family",
+            "qwen4_moe",
+            "--config",
+            str(cfg_0spark),
+            "--wip",
+            "agy-i5-ov",
+            "--hosts",
+            "spark-a,spark-b",
+            "--peer-ips",
+            "192.0.2.10,192.0.2.11",
+            "--locks",
+            "gpu0",
+            "--nonce-seed",
+            "i5-ov-seed",
+            "--output-dir",
+            str(tmp_path / "out-ov-weak"),
+            "--dry-run",
+        ]
+    )
+    assert rc_override_weak == 2
+
+    # Disabling Sparks via --hosts "" drops sparks from effective topology so --locks gpu0,gpu1 passes.
+    args_no_sparks = mod.build_parser().parse_args(
+        [
+            "--family",
+            "qwen4_moe",
+            "--config",
+            str(cfg_2gpu_sparks),
+            "--wip",
+            "agy-i5-nospark",
+            "--hosts",
+            "",
+            "--locks",
+            "gpu0,gpu1",
+            "--nonce-seed",
+            "i5-ns-seed",
+            "--output-dir",
+            str(tmp_path / "out-ns"),
+        ]
+    )
+    plan_ns = mod.build_bms_qual_plan(args_no_sparks, session_id="i5-ns", env={}, repo_root=ROOT)
+    assert plan_ns.required_locks == ["gpu0", "gpu1"]
+    assert plan_ns.effective_config_text is not None
+    assert "SPARK_COUNT=0" in plan_ns.effective_config_text
+
+
+def test_i6_g10_golden_requires_distinct_n1_vs_batch_and_exact_prompt_tokens(tmp_path: Path):
+    """I6: Identical single-mode calls or wrong usage.prompt_tokens must fail G10 golden boundary checks."""
+    mod = load_module()
+
+    base_rec = {
+        "id": "boundary_64",
+        "prompt_sha256": "abc123",
+        "content": "same",
+        "reasoning_content": "",
+        "finish_reason": "stop",
+        "prompt_tokens": 64,
+        "completion_tokens": 4,
+    }
+    n1_mode = {"mode": "n1_exact_ref", "arm_id": "g10-bms-i4m-n1-ref", "width": 1}
+    batch_mode = {"mode": "batched_n", "arm_id": "g10-bms-i4m", "width": 4}
+
+    # 1. Identical single-mode calls (same mode / width=1 on both sides) MUST FAIL!
+    ev_same_mode = mod.evaluate_golden_boundary_check(
+        target_prompt_len=64,
+        n1_record=base_rec,
+        batch_record=dict(base_rec),
+        n1_mode=n1_mode,
+        batch_mode=dict(n1_mode),
+    )
+    assert ev_same_mode["passed"] is False
+    assert any("identical_or_non_batched_golden_mode" in v for v in ev_same_mode["violations"])
+
+    # 2. Wrong prompt_tokens (e.g. 128 when boundary is 64) MUST FAIL!
+    ev_wrong_pt = mod.evaluate_golden_boundary_check(
+        target_prompt_len=64,
+        n1_record={**base_rec, "prompt_tokens": 128},
+        batch_record={**base_rec, "prompt_tokens": 128},
+        n1_mode=n1_mode,
+        batch_mode=batch_mode,
+    )
+    assert ev_wrong_pt["passed"] is False
+    assert any("n1_prompt_tokens_mismatch" in v for v in ev_wrong_pt["violations"])
+    assert any("batch_prompt_tokens_mismatch" in v for v in ev_wrong_pt["violations"])
+
+    # 3. Distinct N=1 vs N=4 modes + exact prompt_tokens == 64 + exact match -> PASS!
+    ev_ok = mod.evaluate_golden_boundary_check(
+        target_prompt_len=64,
+        n1_record=base_rec,
+        batch_record=dict(base_rec),
+        n1_mode=n1_mode,
+        batch_mode=batch_mode,
+    )
+    assert ev_ok["passed"] is True
+
+    # 4. --golden-command missing {prompt_len} fails closed.
+    cfg_dummy = write_sample_config(tmp_path)
+    with pytest.raises(ValueError, match=r"\{prompt_len\}"):
+        args_bad_gcmd = mod.build_parser().parse_args(
+            [
+                "--family",
+                "qwen4_moe",
+                "--config",
+                str(cfg_dummy),
+                "--wip",
+                "agy-i6-cmd",
+                "--stages",
+                "g10-fidelity-memory",
+                "--golden-command",
+                "echo fixed-length",
+                "--nonce-seed",
+                "i6-cmd-seed",
+                "--output-dir",
+                str(tmp_path / "out-bad-cmd"),
+            ]
+        )
+        mod.build_bms_qual_plan(args_bad_gcmd, session_id="i6-bad", env={}, repo_root=ROOT)
+
+    # 5. Live mocked G10 run where server returns constant prompt_tokens=128 fails G10 on 64/65/8192!
+    state = MockServeState(api_key="")
+    state.force_prompt_tokens = 128
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+        out_dir = tmp_path / "g10-i6-wrong-pt"
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = "GQA_KV_CACHE=i4m" in joined
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            if cmd_list[0] == "cuteafd" and cmd_list[1:3] == ["fidelity", "run"]:
+                out_path = Path(cmd_list[cmd_list.index("--out") + 1])
+                is_cand = "bms" in cmd_list[cmd_list.index("--arm") + 1]
+                fid = make_fidelity_verdict_payload(
+                    passed=True,
+                    include_prefill=True,
+                    kv_format="i4m" if is_cand else "i8",
+                    model_id="org/Muse-Spark-Test",
+                    model_revision="0123456789abcdef0123456789abcdef01234567",
+                    tier="standard-v2",
+                )
+                out_path.write_text(json.dumps(fid), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-g10-i6",
+                "--stages",
+                "g10-fidelity-memory",
+                "--golden-prompt-lens",
+                "64,65,128",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "g10-i6-seed",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="g10-i6", env={}, repo_root=ROOT)
+        results = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)
+        g10 = results["stages"]["g10-fidelity-memory"]
+        assert g10["verdict"] == "FAIL"
+        assert g10["comparisons"][0]["golden_boundaries_ok"] is False
+        by_len = {b["prompt_len"]: b for b in g10["golden_boundaries"]}
+        assert by_len[64]["passed"] is False
+        assert by_len[65]["passed"] is False
+        assert by_len[128]["passed"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i7_per_format_fidelity_binding_and_metadata_validation(tmp_path: Path):
+    """I7: Sharing one fidelity artifact across formats or mismatched format/model/revision/tier must fail closed."""
+    mod = load_module()
+    model_id = "org/Muse-Spark-Test"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+
+    base_file = tmp_path / "fid-i8.json"
+    cand1_file = tmp_path / "fid-i4m.json"
+    cand2_file = tmp_path / "fid-i8_i4m.json"
+    base_file.write_text(
+        json.dumps(
+            make_fidelity_verdict_payload(
+                passed=True, include_prefill=True, kv_format="i8", model_id=model_id, model_revision=rev, tier="standard-v2"
+            )
+        ),
+        encoding="utf-8",
+    )
+    cand1_file.write_text(
+        json.dumps(
+            make_fidelity_verdict_payload(
+                passed=True, include_prefill=True, kv_format="i4m", model_id=model_id, model_revision=rev, tier="standard-v2"
+            )
+        ),
+        encoding="utf-8",
+    )
+    cand2_file.write_text(
+        json.dumps(
+            make_fidelity_verdict_payload(
+                passed=True, include_prefill=True, kv_format="i8:i4m", model_id=model_id, model_revision=rev, tier="standard"
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Bare --fidelity-candidate-json path refused when >1 BMS format is qualified!
+    with pytest.raises(ValueError, match="bare --fidelity-candidate-json path is refused"):
+        mod.parse_fidelity_artifact_bindings(
+            baseline_format="i8",
+            bms_formats=["i4m", "i8:i4m"],
+            candidate_json_raw=[str(cand1_file)],
+        )
+
+    # 2. Bare --fidelity-json file path always refused!
+    with pytest.raises(ValueError, match="bare --fidelity-json file path is refused"):
+        mod.parse_fidelity_artifact_bindings(
+            baseline_format="i8",
+            bms_formats=["i4m"],
+            fidelity_json_raw=[str(cand1_file)],
+        )
+
+    # 3. Reusing the exact same file for two formats via <format>=<path> refused!
+    with pytest.raises(ValueError, match="fidelity artifact reuse refused"):
+        mod.parse_fidelity_artifact_bindings(
+            baseline_format="i8",
+            bms_formats=["i4m", "i8:i4m"],
+            fidelity_json_raw=[f"i4m={cand1_file}", f"i8:i4m={cand1_file}"],
+        )
+
+    # 4. Partial candidate bindings (missing second format) refused!
+    with pytest.raises(ValueError, match="missing artifact"):
+        mod.parse_fidelity_artifact_bindings(
+            baseline_format="i8",
+            bms_formats=["i4m", "i8:i4m"],
+            fidelity_json_raw=[f"i4m={cand1_file}"],
+        )
+
+    # 5. Metadata validator rejects wrong kv_format, wrong model, wrong revision, wrong tier, and missing metadata!
+    good_payload = json.loads(cand1_file.read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="kv_format mismatch"):
+        mod.validate_fidelity_artifact_metadata(
+            good_payload,
+            expected_kv_format="i8:i4m",
+            expected_kv_key="GQA_KV_CACHE",
+            expected_model_id=model_id,
+            expected_model_revision=rev,
+            expected_tier="standard",
+        )
+    with pytest.raises(ValueError, match="model mismatch"):
+        mod.validate_fidelity_artifact_metadata(
+            good_payload,
+            expected_kv_format="i4m",
+            expected_kv_key="GQA_KV_CACHE",
+            expected_model_id="org/Other-Model",
+            expected_model_revision=rev,
+            expected_tier="standard",
+        )
+    with pytest.raises(ValueError, match="revision mismatch"):
+        mod.validate_fidelity_artifact_metadata(
+            good_payload,
+            expected_kv_format="i4m",
+            expected_kv_key="GQA_KV_CACHE",
+            expected_model_id=model_id,
+            expected_model_revision="ffffffffffffffffffffffffffffffffffffffff",
+            expected_tier="standard",
+        )
+    with pytest.raises(ValueError, match="tier mismatch"):
+        mod.validate_fidelity_artifact_metadata(
+            good_payload,
+            expected_kv_format="i4m",
+            expected_kv_key="GQA_KV_CACHE",
+            expected_model_id=model_id,
+            expected_model_revision=rev,
+            expected_tier="full",
+        )
+    bare_verdict = make_fidelity_verdict_payload(passed=True, include_prefill=True)
+    with pytest.raises(ValueError, match="missing kv_format"):
+        mod.validate_fidelity_artifact_metadata(
+            bare_verdict,
+            expected_kv_format="i4m",
+            expected_kv_key="GQA_KV_CACHE",
+            expected_model_id=model_id,
+            expected_model_revision=rev,
+            expected_tier="standard",
+            strict_required=True,
+        )
+
+    # 6. End-to-end G10 run with valid per-format --fidelity-json bindings across 2 BMS formats succeeds,
+    #    and swapping wrong format metadata into cand2 fails G10 cleanly!
+    state = MockServeState(api_key="")
+    srv, port = start_mock_server(state)
+    try:
+        cfg = write_sample_config(tmp_path, model_id=model_id, port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith("run.sh"):
+                with state.lock:
+                    state.active_is_bms = ("GQA_KV_CACHE=i4m" in joined) or ("GQA_KV_CACHE=i8:i4m" in joined)
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        args_ok = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-i7-ok",
+                "--bms-format",
+                "i4m,i8:i4m",
+                "--stages",
+                "g10-fidelity-memory",
+                "--golden-prompt-lens",
+                "64,65",
+                "--fidelity-json",
+                f"i8={base_file}",
+                "--fidelity-json",
+                f"i4m={cand1_file}",
+                "--fidelity-json",
+                f"i8:i4m={cand2_file}",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "i7-ok-seed",
+                "--output-dir",
+                str(tmp_path / "g10-i7-ok"),
+            ]
+        )
+        plan_ok = mod.build_bms_qual_plan(args_ok, session_id="i7-ok", env={}, repo_root=ROOT)
+        res_ok = mod.run_qualification(plan_ok, repo_root=ROOT, run_subprocess=fake_run)
+        assert res_ok["stages"]["g10-fidelity-memory"]["verdict"] == "PASS"
+        assert len(res_ok["stages"]["g10-fidelity-memory"]["comparisons"]) == 2
+
+        # Now copy cand1 (kv_format="i4m") into a separate file bound to i8:i4m -> metadata mismatch MUST FAIL!
+        spoofed_file = tmp_path / "fid-spoofed-i8_i4m.json"
+        spoofed_file.write_text(cand1_file.read_text(encoding="utf-8"), encoding="utf-8")
+        args_bad = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-i7-bad",
+                "--bms-format",
+                "i4m,i8:i4m",
+                "--stages",
+                "g10-fidelity-memory",
+                "--golden-prompt-lens",
+                "64",
+                "--fidelity-json",
+                f"i8={base_file}",
+                "--fidelity-json",
+                f"i4m={cand1_file}",
+                "--fidelity-json",
+                f"i8:i4m={spoofed_file}",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "i7-bad-seed",
+                "--output-dir",
+                str(tmp_path / "g10-i7-bad"),
+            ]
+        )
+        plan_bad = mod.build_bms_qual_plan(args_bad, session_id="i7-bad", env={}, repo_root=ROOT)
+        res_bad = mod.run_qualification(plan_bad, repo_root=ROOT, run_subprocess=fake_run)
+        assert res_bad["stages"]["g10-fidelity-memory"]["verdict"] == "FAIL"
+        assert "kv_format mismatch" in res_bad["stages"]["g10-fidelity-memory"]["error"]["message"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_i8_g8_spec_decode_parity_empty_off_inactive_and_active(tmp_path: Path):
+    """I8: Empty comparison list never passes; off -> UNTESTED; auto with 0 drafted -> INACTIVE_SPECULATION; drafted>0 -> PASS."""
+    mod = load_module()
+
+    # 1. Direct helper: empty comparison list NEVER awards PASS!
+    empty_default = mod.evaluate_g8_spec_parity([])
+    assert empty_default["spec_decode_parity"] != "PASS"
+    assert empty_default["spec_vs_decode_ok"] is False
+    assert empty_default["blocks_stage"] is True
+
+    empty_planned = mod.evaluate_g8_spec_parity([], spec_arms_planned=1)
+    assert empty_planned["spec_decode_parity"] == "FAIL"
+    assert empty_planned["spec_vs_decode_ok"] is False
+    assert empty_planned["blocks_stage"] is True
+
+    empty_off = mod.evaluate_g8_spec_parity([], spec_arms_planned=0)
+    assert empty_off["spec_decode_parity"] == "UNTESTED"
+    assert empty_off["spec_vs_decode_tested"] is False
+    assert empty_off["spec_vs_decode_ok"] is False
+
+    # 2. Family defaulting to SPECULATOR=off (qwen4_moe) -> spec_decode_parity == "UNTESTED" (never PASS!).
+    state = MockServeState(api_key="")
+    srv, port = start_mock_server(state)
+    try:
+        cfg_q4 = write_sample_config(tmp_path, model_id="org/Qwen4-MoE-Test", port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run_q4(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith("run.sh"):
+                if "--dry-run" in cmd_list:
+                    if "GQA_KV_CACHE=i4mr" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "GQA_KV_CACHE=i4mr is not a qwen4_moe KV cache format\n"
+                        )
+                    if "GQA_KV_CACHE=i8:i4mr" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "GQA_KV_CACHE=i8:i4mr is not a qwen4_moe KV cache format\n"
+                        )
+                    if "SPECULATOR=mtp" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "qwen4_moe BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off\n"
+                        )
+                    if "DECODE_ROWS=128" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "BMS KV pages need DECODE_ROWS of at most 64 (got 128)\n"
+                        )
+                with state.lock:
+                    state.active_is_bms = True
+                    state.active_speculator = "off"
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        out_off = tmp_path / "g8-i8-off"
+        args_off = mod.build_parser().parse_args(
+            [
+                "--family",
+                "qwen4_moe",
+                "--config",
+                str(cfg_q4),
+                "--wip",
+                "agy-i8-off",
+                "--stages",
+                "g8-invariance",
+                "--batch-widths",
+                "1,4",
+                "--g8-prompts",
+                "2",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "i8-off-seed",
+                "--output-dir",
+                str(out_off),
+            ]
+        )
+        plan_off = mod.build_bms_qual_plan(args_off, session_id="i8-off", env={}, repo_root=ROOT)
+        res_off = mod.run_qualification(plan_off, repo_root=ROOT, run_subprocess=fake_run_q4)
+        g8_off = res_off["stages"]["g8-invariance"]
+        assert g8_off["spec_decode_parity"] == "UNTESTED"
+        assert g8_off["spec_vs_decode_tested"] is False
+        assert g8_off["spec_vs_decode_ok"] is False
+        assert "UNTESTED" in (out_off / "REPORT.md").read_text(encoding="utf-8")
+
+        # 3. Active SPECULATOR=auto family (muse_spark) with drafted_tokens == 0 -> INACTIVE_SPECULATION & FAIL!
+        cfg_ms = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
+
+        def fake_run_ms(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            joined = " ".join(cmd_list)
+            if cmd_list[0].endswith("run.sh"):
+                if "--dry-run" in cmd_list:
+                    if "GQA_KV_CACHE=i4mr" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "GQA_KV_CACHE=i4mr is not a muse_spark KV cache format\n"
+                        )
+                    if "GQA_KV_CACHE=i8:i4mr" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "GQA_KV_CACHE=i8:i4mr is not a muse_spark KV cache format\n"
+                        )
+                    if "SWA_KV_CACHE=i4m" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "SWA_KV_CACHE=i4m is not a muse_spark windowed KV cache format\n"
+                        )
+                    if "DRAFT_KV_CACHE=i4m" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "DRAFT_KV_CACHE=i4m is not a muse_spark KV cache format\n"
+                        )
+                    if "DECODE_ROWS=128" in joined:
+                        return subprocess.CompletedProcess(
+                            cmd_list, 1, "", "BMS KV pages need DECODE_ROWS of at most 64 (got 128)\n"
+                        )
+                with state.lock:
+                    state.active_is_bms = True
+                    state.active_speculator = "auto" if "SPECULATOR=auto" in joined else "off"
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        state.spec_active_drafting = False
+        out_inactive = tmp_path / "g8-i8-inactive"
+        args_inact = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg_ms),
+                "--wip",
+                "agy-i8-inact",
+                "--stages",
+                "g8-invariance",
+                "--batch-widths",
+                "1,4",
+                "--g8-prompts",
+                "2",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "i8-inact-seed",
+                "--output-dir",
+                str(out_inactive),
+            ]
+        )
+        plan_inact = mod.build_bms_qual_plan(args_inact, session_id="i8-inact", env={}, repo_root=ROOT)
+        res_inact = mod.run_qualification(plan_inact, repo_root=ROOT, run_subprocess=fake_run_ms)
+        g8_inact = res_inact["stages"]["g8-invariance"]
+        assert g8_inact["spec_decode_parity"] == "INACTIVE_SPECULATION"
+        assert g8_inact["spec_vs_decode_tested"] is True
+        assert g8_inact["spec_vs_decode_ok"] is False
+        assert g8_inact["spec_checks"][0]["speculation_active"] is False
+        assert g8_inact["spec_checks"][0]["speculation_activity"]["drafted_tokens"] == 0
+        assert g8_inact["verdict"] == "FAIL"
+        assert res_inact["overall_verdict"] == "FAIL"
+
+        # 4. Active SPECULATOR=auto with drafted_tokens > 0 + exact match -> PASS!
+        state.spec_active_drafting = True
+        out_active = tmp_path / "g8-i8-active"
+        args_act = mod.build_parser().parse_args(
+            [
+                "--family",
+                "muse_spark",
+                "--config",
+                str(cfg_ms),
+                "--wip",
+                "agy-i8-act",
+                "--stages",
+                "g8-invariance",
+                "--batch-widths",
+                "1,4",
+                "--g8-prompts",
+                "2",
+                "--max-tokens",
+                "8",
+                "--nonce-seed",
+                "i8-act-seed",
+                "--output-dir",
+                str(out_active),
+            ]
+        )
+        plan_act = mod.build_bms_qual_plan(args_act, session_id="i8-act", env={}, repo_root=ROOT)
+        res_act = mod.run_qualification(plan_act, repo_root=ROOT, run_subprocess=fake_run_ms)
+        g8_act = res_act["stages"]["g8-invariance"]
+        assert g8_act["spec_decode_parity"] == "PASS"
+        assert g8_act["spec_vs_decode_tested"] is True
+        assert g8_act["spec_vs_decode_ok"] is True
+        assert g8_act["spec_checks"][0]["speculation_active"] is True
+        assert g8_act["spec_checks"][0]["speculation_activity"]["drafted_tokens"] > 0
+        assert g8_act["verdict"] == "PASS"
+        assert res_act["overall_verdict"] == "PASS"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Privacy & legacy cache path hygiene
 # ---------------------------------------------------------------------------
 
 

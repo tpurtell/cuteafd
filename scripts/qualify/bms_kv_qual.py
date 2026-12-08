@@ -80,6 +80,7 @@ VALID_SCORING_POLICIES: tuple[str, ...] = (
 
 KV_BMS_SEAL_ROWS = 64
 KV_BMS_BLOCK_ROWS = 16
+THERMAL_COVERAGE_TOLERANCE_S = 0.005
 KV_BMS_STAGING_OWNER = "kv bms open pages"
 KV_BMS_LAUNCH_ROWS_OWNER = "kv bms launch rows"
 KV_BMS_SEAL_LIST_OWNER = "kv bms seal list"
@@ -115,6 +116,7 @@ SSH_COMMON_OPTS: tuple[str, ...] = (
 )
 
 PRIOR_ARTIFACTS: tuple[str, ...] = (
+    "effective.config",
     "manifest.json",
     "results.json",
     "g8-invariance.json",
@@ -172,6 +174,7 @@ class FamilyKvSpec:
     golden_family: str | None = None
     rtx_only: bool = False
     supports_prefill_waves: bool = True
+    supports_exact_prefill_packing: bool = True
 
 
 # Data-driven family registry matching `scripts/lib/family-keys.sh` and `docs/options.md`.
@@ -537,6 +540,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family=None,
+        supports_exact_prefill_packing=False,
     ),
 }
 
@@ -655,7 +659,8 @@ class GoldenBoundarySpec:
     prompt_len: int
     bms_format: str
     command: list[str] | None
-    mode: str  # "command" or "http-boundary"
+    mode: str  # "command" or "http-n1-vs-batch"
+    batch_n: int = 4
 
 
 @dataclass(frozen=True)
@@ -689,6 +694,10 @@ class BmsQualPlan:
     g10_arms: list[ArmSpec]
     g10_golden_checks: list[GoldenBoundarySpec]
     g11_arms: list[ArmSpec]
+    effective_config_path: str = ""
+    effective_config_text: str | None = None
+    inferred_locks: list[str] = field(default_factory=list)
+    golden_batch_n: int = 4
     max_tokens: int = 64
     g8_prompt_count: int = 3
     g9_prefix_chars: int = 12000
@@ -699,7 +708,7 @@ class BmsQualPlan:
     g11_prompt_count: int = 4
     cuteafd_bin: str = "cuteafd"
     fidelity_baseline_json: str | None = None
-    fidelity_candidate_json: str | None = None
+    fidelity_candidate_json_map: dict[str, str] = field(default_factory=dict)
     strict_like_for_like: bool = False
     ready_timeout_s: float = 900.0
     request_timeout_s: float = 300.0
@@ -871,8 +880,12 @@ def normalize_base_url(addr: str) -> str:
     return f"http://{host}:{port}"
 
 
-def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
-    """Resolves coordinator CUDA device ordinals from COORDINATOR_GPUS / RTX_GPUS."""
+def parse_coordinator_gpus(
+    coord_gpus_raw: str,
+    rtx_gpus_raw: str,
+    coordinator_split_raw: str = "",
+) -> list[int]:
+    """Resolves coordinator CUDA device ordinals from COORDINATOR_GPUS / RTX_GPUS / COORDINATOR_SPLIT."""
     cleaned = coord_gpus_raw.strip()
     if cleaned:
         out: list[int] = []
@@ -887,6 +900,9 @@ def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
     rtx = rtx_gpus_raw.strip()
     if rtx.isdigit() and int(rtx) > 0:
         return list(range(int(rtx)))
+    split = coordinator_split_raw.strip().lower()
+    if split in ("heads", "context", "tp2"):
+        return [0, 1]
     return [0]
 
 
@@ -919,7 +935,11 @@ def extract_topology(
         raise ValueError(f"invalid INSTANCE {instance!r}; expected [A-Za-z0-9_.-]")
 
     rtx_gpus = (config.get("RTX_GPUS") or "auto").strip()
-    coordinator_gpus = parse_coordinator_gpus(config.get("COORDINATOR_GPUS", ""), rtx_gpus)
+    coordinator_gpus = parse_coordinator_gpus(
+        config.get("COORDINATOR_GPUS", ""),
+        rtx_gpus,
+        config.get("COORDINATOR_SPLIT", ""),
+    )
 
     indexed_hosts: list[tuple[int, str]] = []
     lane_map: dict[str, str] = {}
@@ -939,7 +959,13 @@ def extract_topology(
         if len(set(spark_hosts)) != len(spark_hosts):
             raise ValueError(f"duplicate Spark host in --hosts: {spark_hosts}")
     else:
-        spark_hosts = [h for _, h in indexed_hosts]
+        spark_hosts_cfg = config.get("SPARK_HOSTS", "").strip()
+        if spark_hosts_cfg:
+            spark_hosts = [h.strip() for h in spark_hosts_cfg.split(",") if h.strip()]
+            if len(set(spark_hosts)) != len(spark_hosts):
+                raise ValueError(f"duplicate Spark host in SPARK_HOSTS: {spark_hosts}")
+        else:
+            spark_hosts = [h for _, h in indexed_hosts]
         spark_count_raw = config.get("SPARK_COUNT", "").strip()
         if spark_count_raw.isdigit():
             requested = int(spark_count_raw)
@@ -1001,39 +1027,332 @@ def git_provenance(repo_root: Path = REPO_ROOT) -> tuple[str, bool]:
         return "unknown", False
 
 
-def compute_required_locks(
-    topology: ClusterTopology,
-    spec: FamilyKvSpec,
-    explicit_locks_csv: str | None = None,
-) -> list[str]:
-    """Computes PeerSwarm hardware locks in canonical acquisition order."""
-    if explicit_locks_csv is not None:
-        raw_locks = [tok.strip() for tok in explicit_locks_csv.split(",") if tok.strip()]
-        if not raw_locks:
-            raise ValueError("--locks cannot be empty when specified")
-    else:
-        raw_locks = []
-        if topology.spark_count > 0 and not spec.rtx_only:
-            raw_locks.append("sparks")
-        for gpu_idx in topology.coordinator_gpus:
-            raw_locks.append(f"gpu{gpu_idx}")
+def _format_config_value(value: str) -> str:
+    """Formats one KEY=VALUE entry safely for scripts/lib/release-common.sh config loading."""
+    if any(ch.isspace() for ch in value) or "#" in value:
+        escaped = value.replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
 
-    deduped = list(dict.fromkeys(raw_locks))
+
+def synthesize_effective_config(
+    config_path: Path,
+    config: Mapping[str, str],
+    topology: ClusterTopology,
+    output_dir: Path,
+    *,
+    model_id_override: str | None = None,
+    model_revision_override: str | None = None,
+    instance_override: str | None = None,
+    hosts_override: str | None = None,
+    peer_ips_override: str | None = None,
+    api_key_file_override: str | None = None,
+) -> tuple[str, str | None]:
+    """Synthesizes one effective config file incorporating all CLI topology/instance overrides.
+
+    When no overrides are supplied, returns `(str(config_path), None)` so the source config is used
+    verbatim. When any override is supplied, returns `(str(output_dir / 'effective.config'), text)`
+    so pre-launch `stop.sh`, `run.sh`, teardown `stop.sh`, and live refusal checks all target the
+    exact same effective `INSTANCE` and Spark host/peer-IP topology (never stopping an unrelated
+    deployment from the original config).
+    """
+    has_override = any(
+        val is not None
+        for val in (
+            model_id_override,
+            model_revision_override,
+            instance_override,
+            hosts_override,
+            peer_ips_override,
+            api_key_file_override,
+        )
+    )
+    if not has_override:
+        return str(config_path), None
+
+    effective: dict[str, str] = dict(config)
+    if model_id_override is not None:
+        effective["MODEL_ID"] = topology.model_id
+    if model_revision_override is not None:
+        if topology.model_revision:
+            effective["MODEL_REVISION"] = topology.model_revision
+        else:
+            effective.pop("MODEL_REVISION", None)
+    if instance_override is not None:
+        if topology.instance:
+            effective["INSTANCE"] = topology.instance
+        else:
+            effective.pop("INSTANCE", None)
+    if api_key_file_override is not None:
+        if topology.api_key_file:
+            effective["API_KEY_FILE"] = topology.api_key_file
+        else:
+            effective.pop("API_KEY_FILE", None)
+
+    if hosts_override is not None or peer_ips_override is not None:
+        lane_b_by_host: dict[str, str] = {}
+        for key, value in config.items():
+            m = re.fullmatch(r"SPARK_(\d+)_HOST", key)
+            if m and value.strip():
+                idx = int(m.group(1))
+                lb = config.get(f"SPARK_{idx}_LANE_B", "").strip()
+                if lb:
+                    lane_b_by_host[value.strip()] = lb
+
+        for key in list(effective):
+            if key in ("SPARK_HOSTS", "SPARK_COUNT") or re.fullmatch(r"SPARK_\d+_(?:HOST|LANE_A|LANE_B)", key):
+                effective.pop(key, None)
+
+        effective["SPARK_COUNT"] = str(len(topology.spark_hosts))
+        if topology.spark_hosts:
+            all_have_lane_a = all(h in topology.spark_lane_a for h in topology.spark_hosts)
+            if all_have_lane_a:
+                for idx, host in enumerate(topology.spark_hosts):
+                    effective[f"SPARK_{idx}_HOST"] = host
+                    effective[f"SPARK_{idx}_LANE_A"] = topology.spark_lane_a[host]
+                    if peer_ips_override is None and host in lane_b_by_host:
+                        effective[f"SPARK_{idx}_LANE_B"] = lane_b_by_host[host]
+            else:
+                effective["SPARK_HOSTS"] = ",".join(topology.spark_hosts)
+                for idx, host in enumerate(topology.spark_hosts):
+                    if host in topology.spark_lane_a:
+                        effective[f"SPARK_{idx}_HOST"] = host
+                        effective[f"SPARK_{idx}_LANE_A"] = topology.spark_lane_a[host]
+
+    lines = ["# Synthesized effective configuration for BMS B5 qualification"]
+    for key in sorted(effective):
+        val = effective[key]
+        lines.append(f"{key}={_format_config_value(val)}")
+    rendered = "\n".join(lines) + "\n"
+    eff_path = (output_dir if output_dir.is_absolute() else output_dir.resolve()) / "effective.config"
+    return str(eff_path), rendered
+
+
+def ensure_effective_config_written(plan: BmsQualPlan) -> Path | None:
+    """Materializes synthesized effective.config atomically before any stop/launch command runs."""
+    if plan.effective_config_text is None:
+        return None
+    target = Path(plan.effective_config_path)
+    _atomic_write_text(target, plan.effective_config_text)
+    return target
+
+
+def _load_peerswarm_resource_module() -> Any | None:
     try:
         hw_dir = str(REPO_ROOT / "scripts" / "hw")
         if hw_dir not in sys.path:
             sys.path.insert(0, hw_dir)
         import peerswarm_resource as pr  # type: ignore[import-not-found]
 
-        if all(lock in pr.ORDER for lock in deduped):
-            return list(pr.canonical(deduped))
+        return pr
     except Exception:
-        pass
+        return None
 
+
+def _canonicalize_locks(locks: Sequence[str]) -> list[str]:
+    deduped = list(dict.fromkeys(locks))
+    pr = _load_peerswarm_resource_module()
+    if pr is not None:
+        try:
+            if all(lock in pr.ORDER for lock in deduped):
+                return list(pr.canonical(deduped))
+        except Exception:
+            pass
     priority = ("sparks", "gpu0", "gpu1")
     ordered = [lock for lock in priority if lock in deduped]
     ordered.extend(lock for lock in deduped if lock not in priority)
     return ordered
+
+
+def infer_required_locks(topology: ClusterTopology, spec: FamilyKvSpec) -> list[str]:
+    """Infers minimum required PeerSwarm hardware locks from the effective launcher topology."""
+    raw_locks: list[str] = []
+    if topology.spark_count > 0 and not spec.rtx_only:
+        pr = _load_peerswarm_resource_module()
+        non_host_locks = {"sparks", "gpu0", "gpu1", "build", "cpu-gate"}
+        dedicated_host_locks = (
+            {name for name in pr.ORDER if name not in non_host_locks and not name.endswith("-build")}
+            if pr is not None and hasattr(pr, "ORDER")
+            else set()
+        )
+        for host in topology.spark_hosts:
+            if host in dedicated_host_locks:
+                raw_locks.append(host)
+            else:
+                raw_locks.append("sparks")
+    for gpu_idx in topology.coordinator_gpus:
+        raw_locks.append(f"gpu{gpu_idx}")
+    return _canonicalize_locks(raw_locks)
+
+
+def compute_required_locks(
+    topology: ClusterTopology,
+    spec: FamilyKvSpec,
+    explicit_locks_csv: str | None = None,
+) -> list[str]:
+    """Computes PeerSwarm hardware locks in canonical order; explicit --locks may only equal or widen inferred locks."""
+    inferred = infer_required_locks(topology, spec)
+    if explicit_locks_csv is None:
+        return inferred
+
+    raw_locks = [tok.strip() for tok in explicit_locks_csv.split(",") if tok.strip()]
+    if not raw_locks:
+        raise ValueError("--locks cannot be empty when specified")
+
+    explicit_set = set(raw_locks)
+    missing_required = [lock for lock in inferred if lock not in explicit_set]
+    if missing_required:
+        raise ValueError(
+            f"--locks {raw_locks!r} omits required hardware lock(s) {missing_required} "
+            f"inferred from effective topology (required: {inferred}); "
+            "explicit --locks may only equal or be a superset of inferred topology locks"
+        )
+
+    return _canonicalize_locks(raw_locks)
+
+
+def _resolve_fidelity_dir_file(directory: Path, *, kv_format: str, role: str) -> Path:
+    """Resolves one per-format fidelity artifact inside a directory mapping or fails closed."""
+    safe_fmt = kv_format.replace(":", "_")
+    arm_prefix = f"fidelity-g10-baseline-{safe_fmt}.json" if role == "baseline" else f"fidelity-g10-bms-{safe_fmt}.json"
+    candidates = [
+        directory / arm_prefix,
+        directory / f"{safe_fmt}.json",
+        directory / f"{kv_format}.json",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"missing fidelity artifact for {role} format {kv_format!r} in directory {directory}; "
+        f"expected one of {[c.name for c in candidates]}"
+    )
+
+
+def parse_fidelity_artifact_bindings(
+    *,
+    baseline_format: str,
+    bms_formats: Sequence[str],
+    baseline_json_raw: str | None = None,
+    candidate_json_raw: Sequence[str] | None = None,
+    fidelity_json_raw: Sequence[str] | None = None,
+) -> tuple[str | None, dict[str, str]]:
+    """Parses per-format precomputed fidelity JSON bindings, refusing shared reuse across formats."""
+    allowed_all = {baseline_format, *bms_formats}
+    candidate_set = set(bms_formats)
+    bindings: dict[str, str] = {}
+
+    def _bind(fmt: str, path_str: str, source_flag: str) -> None:
+        cleaned_fmt = fmt.strip()
+        cleaned_path = path_str.strip()
+        if not cleaned_fmt or not cleaned_path:
+            raise ValueError(f"{source_flag} requires non-empty <format>=<path>, got {fmt!r}={path_str!r}")
+        if cleaned_fmt in bindings:
+            raise ValueError(f"duplicate fidelity artifact binding for format {cleaned_fmt!r} via {source_flag}")
+        bindings[cleaned_fmt] = cleaned_path
+
+    if baseline_json_raw is not None and baseline_json_raw.strip():
+        raw = baseline_json_raw.strip()
+        if "=" in raw:
+            fmt, pstr = raw.split("=", 1)
+            if fmt.strip() != baseline_format:
+                raise ValueError(
+                    f"--fidelity-baseline-json format {fmt.strip()!r} does not match baseline format {baseline_format!r}"
+                )
+            _bind(baseline_format, pstr, "--fidelity-baseline-json")
+        else:
+            p = Path(raw)
+            if p.is_dir():
+                _bind(
+                    baseline_format,
+                    str(_resolve_fidelity_dir_file(p, kv_format=baseline_format, role="baseline")),
+                    "--fidelity-baseline-json",
+                )
+            else:
+                _bind(baseline_format, raw, "--fidelity-baseline-json")
+
+    for entry in candidate_json_raw or ():
+        raw = entry.strip()
+        if not raw:
+            continue
+        if "=" in raw:
+            fmt, pstr = raw.split("=", 1)
+            if fmt.strip() not in candidate_set:
+                raise ValueError(
+                    f"--fidelity-candidate-json format {fmt.strip()!r} is not in candidate --bms-format {list(bms_formats)}"
+                )
+            _bind(fmt.strip(), pstr, "--fidelity-candidate-json")
+        else:
+            p = Path(raw)
+            if p.is_dir():
+                for fmt in bms_formats:
+                    _bind(
+                        fmt,
+                        str(_resolve_fidelity_dir_file(p, kv_format=fmt, role="candidate")),
+                        "--fidelity-candidate-json",
+                    )
+            else:
+                if len(bms_formats) > 1:
+                    raise ValueError(
+                        "bare --fidelity-candidate-json path is refused when qualifying multiple candidate formats "
+                        f"({list(bms_formats)}); pass repeatable --fidelity-candidate-json <format>=<path> or "
+                        "--fidelity-json <format>=<path> for each format"
+                    )
+                _bind(bms_formats[0], raw, "--fidelity-candidate-json")
+
+    for entry in fidelity_json_raw or ():
+        raw = entry.strip()
+        if not raw:
+            continue
+        if "=" in raw:
+            fmt, pstr = raw.split("=", 1)
+            if fmt.strip() not in allowed_all:
+                raise ValueError(
+                    f"--fidelity-json format {fmt.strip()!r} is not qualified in this run (expected one of {sorted(allowed_all)})"
+                )
+            _bind(fmt.strip(), pstr, "--fidelity-json")
+        else:
+            p = Path(raw)
+            if p.is_dir():
+                if baseline_format not in bindings:
+                    _bind(
+                        baseline_format,
+                        str(_resolve_fidelity_dir_file(p, kv_format=baseline_format, role="baseline")),
+                        "--fidelity-json",
+                    )
+                for fmt in bms_formats:
+                    if fmt not in bindings:
+                        _bind(
+                            fmt,
+                            str(_resolve_fidelity_dir_file(p, kv_format=fmt, role="candidate")),
+                            "--fidelity-json",
+                        )
+            else:
+                raise ValueError(
+                    "bare --fidelity-json file path is refused because G10 qualifies multiple formats; "
+                    "pass repeatable --fidelity-json <format>=<path> or a directory of per-format artifacts"
+                )
+
+    bound_candidates = {fmt: bindings[fmt] for fmt in bms_formats if fmt in bindings}
+    if bound_candidates and len(bound_candidates) != len(bms_formats):
+        missing = [fmt for fmt in bms_formats if fmt not in bound_candidates]
+        raise ValueError(
+            f"incomplete per-format candidate fidelity bindings: missing artifact(s) for {missing}; "
+            "every qualified BMS format must have its own fidelity artifact"
+        )
+
+    # Refuse aliasing one file across two distinct formats (baseline vs candidate, or candidate A vs B).
+    seen_resolved: dict[Path, str] = {}
+    for fmt, pstr in bindings.items():
+        resolved = Path(pstr).expanduser().resolve()
+        if resolved in seen_resolved:
+            other = seen_resolved[resolved]
+            raise ValueError(
+                f"fidelity artifact reuse refused: formats {other!r} and {fmt!r} both reference {resolved}"
+            )
+        seen_resolved[resolved] = fmt
+
+    return bindings.get(baseline_format), bound_candidates
 
 
 def check_enclosing_lease(required_locks: Sequence[str], env: Mapping[str, str] | None = None) -> None:
@@ -1299,7 +1618,6 @@ def _make_launch_and_stop(
     set_pairs: Sequence[tuple[str, str]],
     extra_env: Mapping[str, str],
     ready_timeout_s: float,
-    explicit_instance_or_hosts: bool = False,
 ) -> tuple[list[str], list[str], dict[str, str], list[list[str]]]:
     launch_cmd = [
         str(repo_root / "run.sh"),
@@ -1323,20 +1641,11 @@ def _make_launch_and_stop(
         "--config",
         config_path,
     ]
-    fallback_cleanups: list[list[str]] = []
-    if explicit_instance_or_hosts:
-        coord = f"cuteafd-coordinator-{topology.instance}" if topology.instance else "cuteafd-coordinator"
-        fallback_cleanups.append(["docker", "rm", "-f", coord])
-        for host in topology.spark_hosts:
-            worker = f"cuteafd-spark-expert-{host}-{topology.expert_port}"
-            fallback_cleanups.append(
-                [*SSH_COMMON_OPTS, host, f"docker rm -f {shlex.quote(worker)} >/dev/null 2>&1 || true"]
-            )
     env = {
         "CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS": str(max(30, int(ready_timeout_s))),
         **extra_env,
     }
-    return launch_cmd, stop_cmd, env, fallback_cleanups
+    return launch_cmd, stop_cmd, env, []
 
 
 def build_bms_qual_plan(
@@ -1354,6 +1663,7 @@ def build_bms_qual_plan(
     baseline_format = resolve_baseline_format(args.baseline_format, spec)
     batch_widths = parse_batch_widths(args.batch_widths)
     golden_prompt_lens = parse_golden_prompt_lens(args.golden_prompt_lens)
+    golden_batch_n = int(getattr(args, "golden_batch_n", 4))
 
     if args.fidelity_tier not in VALID_FIDELITY_TIERS:
         raise ValueError(
@@ -1373,12 +1683,32 @@ def build_bms_qual_plan(
         raise ValueError(f"--g9-eviction-fillers must be >= 1, got {args.g9_eviction_fillers}")
     if args.g11_prompts < 1:
         raise ValueError(f"--g11-prompts must be >= 1, got {args.g11_prompts}")
+    if golden_batch_n < 2 or golden_batch_n > KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"--golden-batch-n must be in 2..={KV_BMS_SEAL_ROWS} for distinct N=1 vs N>1 golden checks, got {golden_batch_n}"
+        )
+    if args.golden_command and "{prompt_len}" not in args.golden_command:
+        raise ValueError("--golden-command template must include {prompt_len} so every boundary length is exercised")
     if not (0.0 <= args.max_throttle_fraction <= 1.0):
         raise ValueError(f"--max-throttle-fraction must be in [0.0, 1.0], got {args.max_throttle_fraction}")
     if args.memory_leak_tolerance_bytes < 0:
         raise ValueError(f"--memory-leak-tolerance-bytes must be >= 0, got {args.memory_leak_tolerance_bytes}")
     if getattr(args, "live_fail_closed", False) and getattr(args, "dry_run_fail_closed", False):
         raise ValueError("--live-fail-closed and --dry-run-fail-closed are mutually exclusive")
+
+    raw_cand_fid = getattr(args, "fidelity_candidate_json", None)
+    if isinstance(raw_cand_fid, str):
+        raw_cand_fid = [raw_cand_fid]
+    raw_fid_json = getattr(args, "fidelity_json", None)
+    if isinstance(raw_fid_json, str):
+        raw_fid_json = [raw_fid_json]
+    fidelity_baseline_json, fidelity_candidate_json_map = parse_fidelity_artifact_bindings(
+        baseline_format=baseline_format,
+        bms_formats=bms_formats,
+        baseline_json_raw=getattr(args, "fidelity_baseline_json", None),
+        candidate_json_raw=raw_cand_fid,
+        fidelity_json_raw=raw_fid_json,
+    )
 
     nonce_seed = resolve_nonce_seed(args.nonce_seed, env=env)
     config_path = Path(args.config)
@@ -1396,6 +1726,18 @@ def build_bms_qual_plan(
         peer_ips_override=args.peer_ips,
         api_key_file_override=args.api_key_file,
     )
+    effective_config_path, effective_config_text = synthesize_effective_config(
+        config_path,
+        config,
+        topology,
+        Path(args.output_dir),
+        model_id_override=args.model_id,
+        model_revision_override=args.model_revision,
+        instance_override=args.instance,
+        hosts_override=args.hosts,
+        peer_ips_override=args.peer_ips,
+        api_key_file_override=args.api_key_file,
+    )
 
     host_cache_bytes = validate_host_cache_bytes(
         args.host_cache_bytes,
@@ -1403,7 +1745,6 @@ def build_bms_qual_plan(
     )
 
     interleave = not args.no_interleave
-    explicit_override = (args.instance is not None) or (args.hosts is not None)
     g8_speculator = (
         args.g8_speculator.strip() if args.g8_speculator is not None else spec.default_g8_speculator
     )
@@ -1437,13 +1778,12 @@ def build_bms_qual_plan(
             ]
             dec_cmd, dec_stop, dec_env, dec_fb = _make_launch_and_stop(
                 repo_root=repo_root,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 wip_slot=args.wip,
                 topology=topology,
                 set_pairs=dec_pairs,
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": g8_seed},
                 ready_timeout_s=args.ready_timeout_s,
-                explicit_instance_or_hosts=explicit_override,
             )
             g8_arms.append(
                 ArmSpec(
@@ -1459,7 +1799,7 @@ def build_bms_qual_plan(
                     decode_rows=KV_BMS_SEAL_ROWS,
                     host_cache_bytes=None,
                     nonce_seed=g8_seed,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     launch_command=dec_cmd,
                     stop_command=dec_stop,
                     launch_env=dec_env,
@@ -1475,13 +1815,12 @@ def build_bms_qual_plan(
                 ]
                 sp_cmd, sp_stop, sp_env, sp_fb = _make_launch_and_stop(
                     repo_root=repo_root,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     wip_slot=args.wip,
                     topology=topology,
                     set_pairs=spec_pairs,
                     extra_env={"CUTEAFD_BENCH_NONCE_SEED": g8_seed},
                     ready_timeout_s=args.ready_timeout_s,
-                    explicit_instance_or_hosts=explicit_override,
                 )
                 g8_arms.append(
                     ArmSpec(
@@ -1497,7 +1836,7 @@ def build_bms_qual_plan(
                         decode_rows=KV_BMS_SEAL_ROWS,
                         host_cache_bytes=None,
                         nonce_seed=g8_seed,
-                        config_path=str(config_path),
+                        config_path=effective_config_path,
                         launch_command=sp_cmd,
                         stop_command=sp_stop,
                         launch_env=sp_env,
@@ -1507,7 +1846,7 @@ def build_bms_qual_plan(
                 )
         g8_refusal_checks = _build_g8_refusal_checks(
             repo_root=repo_root,
-            config_path=str(config_path),
+            config_path=effective_config_path,
             wip_slot=args.wip,
             spec=spec,
             primary_bms=bms_formats[0],
@@ -1528,19 +1867,18 @@ def build_bms_qual_plan(
                     ("SPECULATOR", "off"),
                     ("PREFIX_CACHE_ENTRIES", "0"),
                     ("HOST_CACHE_BYTES", "0"),
-                    ("PREFILL_PACKING", "exact"),
+                    ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
                 ]
                 if spec.supports_prefill_waves:
                     ref_pairs.append(("PREFILL_WAVES", "1"))
                 ref_cmd, ref_stop, ref_env, ref_fb = _make_launch_and_stop(
                     repo_root=repo_root,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     wip_slot=args.wip,
                     topology=topology,
                     set_pairs=ref_pairs,
                     extra_env={"CUTEAFD_BENCH_NONCE_SEED": g9_seed},
                     ready_timeout_s=args.ready_timeout_s,
-                    explicit_instance_or_hosts=explicit_override,
                 )
                 g9_arms.append(
                     ArmSpec(
@@ -1556,7 +1894,7 @@ def build_bms_qual_plan(
                         decode_rows=KV_BMS_SEAL_ROWS,
                         host_cache_bytes="0",
                         nonce_seed=g9_seed,
-                        config_path=str(config_path),
+                        config_path=effective_config_path,
                         launch_command=ref_cmd,
                         stop_command=ref_stop,
                         launch_env=ref_env,
@@ -1576,13 +1914,12 @@ def build_bms_qual_plan(
                 hc_pairs.append(("PREFIX_CACHE_ENTRIES", str(args.g9_prefix_entries)))
             hc_cmd, hc_stop, hc_env, hc_fb = _make_launch_and_stop(
                 repo_root=repo_root,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 wip_slot=args.wip,
                 topology=topology,
                 set_pairs=hc_pairs,
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": g9_seed},
                 ready_timeout_s=args.ready_timeout_s,
-                explicit_instance_or_hosts=explicit_override,
             )
             g9_arms.append(
                 ArmSpec(
@@ -1598,7 +1935,7 @@ def build_bms_qual_plan(
                     decode_rows=KV_BMS_SEAL_ROWS,
                     host_cache_bytes=host_cache_bytes,
                     nonce_seed=g9_seed,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     launch_command=hc_cmd,
                     stop_command=hc_stop,
                     launch_env=hc_env,
@@ -1615,13 +1952,12 @@ def build_bms_qual_plan(
         base_pairs = [*_kv_launch_pairs(spec, baseline_format), ("SPECULATOR", "off")]
         b_cmd, b_stop, b_env, b_fb = _make_launch_and_stop(
             repo_root=repo_root,
-            config_path=str(config_path),
+            config_path=effective_config_path,
             wip_slot=args.wip,
             topology=topology,
             set_pairs=base_pairs,
             extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
             ready_timeout_s=args.ready_timeout_s,
-            explicit_instance_or_hosts=explicit_override,
         )
         g10_arms.append(
             ArmSpec(
@@ -1637,7 +1973,7 @@ def build_bms_qual_plan(
                 decode_rows=None,
                 host_cache_bytes=None,
                 nonce_seed=g10_seed,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 launch_command=b_cmd,
                 stop_command=b_stop,
                 launch_env=b_env,
@@ -1647,6 +1983,48 @@ def build_bms_qual_plan(
         )
         for bms_fmt in bms_formats:
             safe_fmt = bms_fmt.replace(":", "_")
+            if not args.golden_command:
+                n1_pairs: list[tuple[str, str]] = [
+                    *_kv_launch_pairs(spec, bms_fmt),
+                    ("SPECULATOR", "off"),
+                    ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
+                    ("CONCURRENCY", "1"),
+                    ("PREFIX_CACHE_ENTRIES", "0"),
+                    ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
+                ]
+                if spec.supports_prefill_waves:
+                    n1_pairs.append(("PREFILL_WAVES", "1"))
+                n1_cmd, n1_stop, n1_env, n1_fb = _make_launch_and_stop(
+                    repo_root=repo_root,
+                    config_path=effective_config_path,
+                    wip_slot=args.wip,
+                    topology=topology,
+                    set_pairs=n1_pairs,
+                    extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
+                    ready_timeout_s=args.ready_timeout_s,
+                )
+                g10_arms.append(
+                    ArmSpec(
+                        stage="g10-fidelity-memory",
+                        pair_index=0,
+                        arm_id=f"g10-bms-{safe_fmt}-n1-ref",
+                        role="golden_n1_ref",
+                        label=f"{spec.kv_key}={bms_fmt} (G10 N=1 cold exact-prefill golden ref)",
+                        kv_key=spec.kv_key,
+                        kv_format=bms_fmt,
+                        is_bms=True,
+                        speculator="off",
+                        decode_rows=KV_BMS_SEAL_ROWS,
+                        host_cache_bytes=None,
+                        nonce_seed=g10_seed,
+                        config_path=effective_config_path,
+                        launch_command=n1_cmd,
+                        stop_command=n1_stop,
+                        launch_env=n1_env,
+                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        fallback_cleanup_commands=n1_fb,
+                    )
+                )
             cand_pairs = [
                 *_kv_launch_pairs(spec, bms_fmt),
                 ("SPECULATOR", "off"),
@@ -1654,13 +2032,12 @@ def build_bms_qual_plan(
             ]
             c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
                 repo_root=repo_root,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 wip_slot=args.wip,
                 topology=topology,
                 set_pairs=cand_pairs,
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": g10_seed},
                 ready_timeout_s=args.ready_timeout_s,
-                explicit_instance_or_hosts=explicit_override,
             )
             g10_arms.append(
                 ArmSpec(
@@ -1668,7 +2045,7 @@ def build_bms_qual_plan(
                     pair_index=0,
                     arm_id=f"g10-bms-{safe_fmt}",
                     role="candidate",
-                    label=f"{spec.kv_key}={bms_fmt} (BMS fidelity + memory)",
+                    label=f"{spec.kv_key}={bms_fmt} (BMS fidelity + memory + N={golden_batch_n} batch golden)",
                     kv_key=spec.kv_key,
                     kv_format=bms_fmt,
                     is_bms=True,
@@ -1676,7 +2053,7 @@ def build_bms_qual_plan(
                     decode_rows=KV_BMS_SEAL_ROWS,
                     host_cache_bytes=None,
                     nonce_seed=g10_seed,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     launch_command=c_cmd,
                     stop_command=c_stop,
                     launch_env=c_env,
@@ -1693,6 +2070,7 @@ def build_bms_qual_plan(
                             kv_flag=spec.golden_kv_flag,
                             family=spec.golden_family or spec.canonical_family,
                             wip_slot=args.wip,
+                            config_path=effective_config_path,
                         )
                     )
                     g10_golden_checks.append(
@@ -1701,6 +2079,7 @@ def build_bms_qual_plan(
                             bms_format=bms_fmt,
                             command=rendered,
                             mode="command",
+                            batch_n=golden_batch_n,
                         )
                     )
                 else:
@@ -1709,7 +2088,8 @@ def build_bms_qual_plan(
                             prompt_len=plen,
                             bms_format=bms_fmt,
                             command=None,
-                            mode="http-boundary",
+                            mode="http-n1-vs-batch",
+                            batch_n=golden_batch_n,
                         )
                     )
 
@@ -1724,13 +2104,12 @@ def build_bms_qual_plan(
             base_pairs.append(("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)))
             b_cmd, b_stop, b_env, b_fb = _make_launch_and_stop(
                 repo_root=repo_root,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 wip_slot=args.wip,
                 topology=topology,
                 set_pairs=base_pairs,
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": pseed},
                 ready_timeout_s=args.ready_timeout_s,
-                explicit_instance_or_hosts=explicit_override,
             )
             base_arm = ArmSpec(
                 stage="g11-matched-ab",
@@ -1745,7 +2124,7 @@ def build_bms_qual_plan(
                 decode_rows=KV_BMS_SEAL_ROWS,
                 host_cache_bytes=None,
                 nonce_seed=pseed,
-                config_path=str(config_path),
+                config_path=effective_config_path,
                 launch_command=b_cmd,
                 stop_command=b_stop,
                 launch_env=b_env,
@@ -1761,13 +2140,12 @@ def build_bms_qual_plan(
                 cand_pairs.append(("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)))
                 c_cmd, c_stop, c_env, c_fb = _make_launch_and_stop(
                     repo_root=repo_root,
-                    config_path=str(config_path),
+                    config_path=effective_config_path,
                     wip_slot=args.wip,
                     topology=topology,
                     set_pairs=cand_pairs,
                     extra_env={"CUTEAFD_BENCH_NONCE_SEED": pseed},
                     ready_timeout_s=args.ready_timeout_s,
-                    explicit_instance_or_hosts=explicit_override,
                 )
                 cand_arms.append(
                     ArmSpec(
@@ -1783,7 +2161,7 @@ def build_bms_qual_plan(
                         decode_rows=KV_BMS_SEAL_ROWS,
                         host_cache_bytes=None,
                         nonce_seed=pseed,
-                        config_path=str(config_path),
+                        config_path=effective_config_path,
                         launch_command=c_cmd,
                         stop_command=c_stop,
                         launch_env=c_env,
@@ -1798,6 +2176,7 @@ def build_bms_qual_plan(
                 g11_arms.append(base_arm)
                 g11_arms.extend(cand_arms)
 
+    inferred_locks = infer_required_locks(topology, spec)
     required_locks = compute_required_locks(topology, spec, args.locks)
     self_argv = [
         "python3",
@@ -1825,6 +2204,12 @@ def build_bms_qual_plan(
     ]
     if args.exclusive:
         self_argv.append("--exclusive")
+    if args.instance is not None:
+        self_argv += ["--instance", args.instance]
+    if args.hosts is not None:
+        self_argv += ["--hosts", args.hosts]
+    if args.peer_ips is not None:
+        self_argv += ["--peer-ips", args.peer_ips]
     if args.locks:
         self_argv += ["--locks", args.locks]
     if getattr(args, "live_fail_closed", False):
@@ -1877,6 +2262,10 @@ def build_bms_qual_plan(
         g10_arms=g10_arms,
         g10_golden_checks=g10_golden_checks,
         g11_arms=g11_arms,
+        effective_config_path=effective_config_path,
+        effective_config_text=effective_config_text,
+        inferred_locks=inferred_locks,
+        golden_batch_n=golden_batch_n,
         max_tokens=args.max_tokens,
         g8_prompt_count=args.g8_prompts,
         g9_prefix_chars=args.g9_prefix_chars,
@@ -1886,8 +2275,8 @@ def build_bms_qual_plan(
         g9_use_chunk1_ref=use_chunk1_ref,
         g11_prompt_count=args.g11_prompts,
         cuteafd_bin=args.cuteafd_bin,
-        fidelity_baseline_json=args.fidelity_baseline_json,
-        fidelity_candidate_json=args.fidelity_candidate_json,
+        fidelity_baseline_json=fidelity_baseline_json,
+        fidelity_candidate_json_map=fidelity_candidate_json_map,
         strict_like_for_like=bool(args.strict_like_for_like),
         ready_timeout_s=args.ready_timeout_s,
         request_timeout_s=args.request_timeout_s,
@@ -1980,20 +2369,164 @@ def build_g9_workload(pair_seed: str, prefix_chars: int, eviction_fillers: int) 
     }
 
 
-def build_boundary_prompt(seed: str, prompt_len: int) -> dict[str, Any]:
-    """Builds a deterministic prompt scaled to exercise a target R2 prefill boundary (64/65/128/8192)."""
+_BOUNDARY_SINGLE_TOKEN_WORDS: tuple[str, ...] = (
+    "the",
+    "of",
+    "to",
+    "in",
+    "for",
+    "on",
+    "with",
+    "at",
+    "by",
+    "from",
+)
+
+
+def build_boundary_prompt(seed: str, prompt_len: int, *, filler_tokens: int | None = None) -> dict[str, Any]:
+    """Builds a deterministic prompt targeting an exact R2 prefill boundary (64/65/128/8192)."""
     nonce = hashlib.sha256(f"{seed}:boundary:{prompt_len}".encode("utf-8")).hexdigest()[:12]
-    # Approximate ~1 word/token padding deterministic text tailored to target boundary length.
     header = f"[bms-boundary-{prompt_len}:{nonce}]"
-    words_needed = max(8, prompt_len - 4)
-    tokens = [f"tok{i % 251}" for i in range(words_needed)]
-    prompt_text = f"{header} " + " ".join(tokens) + " -> summarize next step in one line."
+    suffix = "summarize."
+    if prompt_len <= 1 and filler_tokens is None:
+        prompt_text = header
+        used_filler = 0
+    else:
+        used_filler = max(0, (prompt_len - 2) if filler_tokens is None else int(filler_tokens))
+        words = _BOUNDARY_SINGLE_TOKEN_WORDS
+        nwords = len(words)
+        tokens = [words[i % nwords] for i in range(used_filler)]
+        prompt_text = " ".join([header, *tokens, suffix]) if tokens else f"{header} {suffix}"
     return {
         "id": f"boundary_{prompt_len}",
         "prompt_len": prompt_len,
+        "filler_tokens": used_filler,
         "nonce": nonce,
         "prompt": prompt_text,
         "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+    }
+
+
+def calibrate_boundary_prompt(
+    client: ServeHttpClient,
+    served_model: str,
+    seed: str,
+    prompt_len: int,
+    *,
+    max_calibration_steps: int = 16,
+) -> tuple[dict[str, Any], bool, int, int]:
+    """Finds a deterministic prompt whose server-reported `usage.prompt_tokens` equals `prompt_len`.
+
+    Returns `(prompt_spec, matched_exact, observed_prompt_tokens, attempts)`. Fails closed cleanly
+    (returning `matched_exact=False`) if the tokenizer/server cannot hit exact `prompt_len`.
+    """
+    lo = 0
+    hi: int | None = None
+    cur_filler = max(0, prompt_len - 2) if prompt_len > 1 else 0
+    seen: dict[int, int] = {}
+    last_bp = build_boundary_prompt(seed, prompt_len, filler_tokens=cur_filler)
+    last_pt = 0
+    attempts = 0
+
+    for _ in range(max(1, max_calibration_steps)):
+        bp = build_boundary_prompt(seed, prompt_len, filler_tokens=cur_filler)
+        reply = client.chat_completion_greedy(
+            model=served_model,
+            messages=[{"role": "user", "content": bp["prompt"]}],
+            max_tokens=1,
+        )
+        attempts += 1
+        actual_pt = int(reply["prompt_tokens"])
+        last_bp = bp
+        last_pt = actual_pt
+        seen[cur_filler] = actual_pt
+        if actual_pt == prompt_len:
+            return bp, True, actual_pt, attempts
+
+        if actual_pt > prompt_len:
+            hi = cur_filler - 1
+            if hi < lo:
+                break
+            if lo in seen and seen[lo] == actual_pt:
+                break
+            next_filler = max(lo, cur_filler - (actual_pt - prompt_len))
+            if next_filler == cur_filler or next_filler in seen:
+                next_filler = (lo + hi) // 2
+        else:
+            prev_lo = lo
+            lo = cur_filler + 1
+            if hi is not None and lo > hi:
+                break
+            # Detect non-responsive / constant prompt_tokens server early.
+            if any(f < cur_filler and pt == actual_pt for f, pt in seen.items()):
+                break
+            if hi is not None:
+                next_filler = (lo + hi) // 2
+            else:
+                step = max(1, prompt_len - actual_pt)
+                next_filler = cur_filler + step
+                if next_filler > max(prompt_len * 8, 65536):
+                    break
+            if next_filler == cur_filler and prev_lo == cur_filler:
+                break
+
+        if next_filler in seen or next_filler < 0:
+            break
+        cur_filler = next_filler
+
+    return last_bp, False, last_pt, attempts
+
+
+def evaluate_golden_boundary_check(
+    *,
+    target_prompt_len: int,
+    n1_record: Mapping[str, Any],
+    batch_record: Mapping[str, Any],
+    n1_mode: Mapping[str, Any],
+    batch_mode: Mapping[str, Any],
+    intra_batch_diverged: bool = False,
+) -> dict[str, Any]:
+    """Validates a G10 golden `N=1` vs `N > 1` boundary check with strict exact `prompt_tokens`."""
+    violations: list[str] = []
+
+    n1_width = n1_mode.get("width")
+    batch_width = batch_mode.get("width")
+    n1_arm = n1_mode.get("arm_id")
+    batch_arm = batch_mode.get("arm_id")
+    if (
+        dict(n1_mode) == dict(batch_mode)
+        or n1_width != 1
+        or not (isinstance(batch_width, int) and not isinstance(batch_width, bool) and batch_width >= 2)
+        or (n1_arm is not None and batch_arm is not None and n1_arm == batch_arm and n1_mode.get("mode") == batch_mode.get("mode"))
+    ):
+        violations.append(
+            f"identical_or_non_batched_golden_mode(n1={dict(n1_mode)}, batch={dict(batch_mode)})"
+        )
+
+    n1_pt = n1_record.get("prompt_tokens")
+    batch_pt = batch_record.get("prompt_tokens")
+    if not (isinstance(n1_pt, int) and not isinstance(n1_pt, bool) and n1_pt == target_prompt_len):
+        violations.append(f"n1_prompt_tokens_mismatch(expected={target_prompt_len},got={n1_pt!r})")
+    if not (isinstance(batch_pt, int) and not isinstance(batch_pt, bool) and batch_pt == target_prompt_len):
+        violations.append(f"batch_prompt_tokens_mismatch(expected={target_prompt_len},got={batch_pt!r})")
+
+    if intra_batch_diverged:
+        violations.append("intra_batch_diverged")
+
+    cmp_res = compare_greedy_outputs([n1_record], [batch_record])
+    if not cmp_res["text_exact"]:
+        violations.append(f"n1_vs_batch_output_mismatch({cmp_res.get('confound_reason')})")
+
+    return {
+        "target_prompt_len": target_prompt_len,
+        "n1_prompt_tokens": n1_pt,
+        "batch_prompt_tokens": batch_pt,
+        "n1_mode": dict(n1_mode),
+        "batch_mode": dict(batch_mode),
+        "intra_batch_diverged": bool(intra_batch_diverged),
+        "comparison": cmp_res,
+        "violations": violations,
+        "passed": len(violations) == 0,
     }
 
 
@@ -2244,6 +2777,113 @@ def parse_generated_row_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
             "or `context`-row substitution (AGENTS.md)"
         )
     raise ValueError("fidelity payload missing generated-row fidelity.rs verdict()")
+
+
+def _extract_fidelity_setting(payload: Mapping[str, Any], names: Sequence[str]) -> str | None:
+    """Extracts a string metadata field across top-level, server, metadata, and CuteAFD Run.settings shapes."""
+    lower_names = {n.lower() for n in names}
+    for container in (
+        payload,
+        payload.get("metadata"),
+        payload.get("arm_metadata"),
+        payload.get("server"),
+        payload.get("settings"),
+    ):
+        if not isinstance(container, Mapping):
+            continue
+        for k, v in container.items():
+            if isinstance(k, str) and k.lower() in lower_names and isinstance(v, str) and v.strip():
+                return v.strip()
+        nested = container.get("settings")
+        if isinstance(nested, list):
+            for entry in nested:
+                if not isinstance(entry, Mapping):
+                    continue
+                ename = entry.get("name")
+                eval_v = entry.get("value")
+                if isinstance(ename, str) and ename.lower() in lower_names and isinstance(eval_v, str) and eval_v.strip():
+                    return eval_v.strip()
+    return None
+
+
+def validate_fidelity_artifact_metadata(
+    payload: Mapping[str, Any],
+    *,
+    expected_kv_format: str,
+    expected_kv_key: str,
+    expected_model_id: str,
+    expected_model_revision: str,
+    expected_tier: str,
+    strict_required: bool = True,
+    source_label: str = "fidelity artifact",
+) -> dict[str, Any]:
+    """Validates recorded `kv_format`/`format`, `model`/`revision`, and `tier` against the qualified arm."""
+    kv_lower = expected_kv_key.lower()
+    kv_dash = kv_lower.replace("_", "-")
+    recorded_format = _extract_fidelity_setting(
+        payload,
+        ("kv_format", "kv-format", "format", expected_kv_key, kv_lower, kv_dash),
+    )
+    recorded_model = _extract_fidelity_setting(payload, ("model", "model_id", "checkpoint"))
+    recorded_revision = _extract_fidelity_setting(payload, ("revision", "model_revision"))
+    if recorded_revision is None:
+        snapshot = _extract_fidelity_setting(payload, ("snapshot",))
+        if snapshot and "/snapshots/" in snapshot:
+            tail = snapshot.rsplit("/snapshots/", 1)[1].strip("/").split("/", 1)[0]
+            if tail:
+                recorded_revision = tail
+    recorded_tier = _extract_fidelity_setting(payload, ("tier",))
+
+    errors: list[str] = []
+    if recorded_format is None:
+        if strict_required:
+            errors.append(
+                f"missing kv_format/format metadata (expected {expected_kv_format!r} / {expected_kv_key})"
+            )
+    elif recorded_format.lower() != expected_kv_format.strip().lower():
+        errors.append(
+            f"kv_format mismatch: artifact records {recorded_format!r}, expected {expected_kv_format!r}"
+        )
+
+    if recorded_model is None:
+        if strict_required:
+            errors.append(f"missing model/checkpoint metadata (expected {expected_model_id!r})")
+    elif recorded_model != expected_model_id.strip():
+        errors.append(f"model mismatch: artifact records {recorded_model!r}, expected {expected_model_id!r}")
+
+    if expected_model_revision.strip():
+        if recorded_revision is None:
+            if strict_required:
+                errors.append(
+                    f"missing revision/model_revision metadata (topology pins {expected_model_revision!r})"
+                )
+        elif recorded_revision != expected_model_revision.strip():
+            errors.append(
+                f"revision mismatch: artifact records {recorded_revision!r}, expected {expected_model_revision!r}"
+            )
+
+    allowed_tiers = {
+        "standard": {"standard", "standard-v2"},
+        "quick": {"quick"},
+        "full": {"full"},
+    }.get(expected_tier.strip().lower(), {expected_tier.strip().lower()})
+    if recorded_tier is None:
+        if strict_required:
+            errors.append(f"missing tier metadata (expected {expected_tier!r})")
+    elif recorded_tier.lower() not in allowed_tiers:
+        errors.append(
+            f"tier mismatch: artifact records {recorded_tier!r}, expected {expected_tier!r} (allowed={sorted(allowed_tiers)})"
+        )
+
+    if errors:
+        raise ValueError(f"{source_label} metadata validation failed: {'; '.join(errors)}")
+
+    return {
+        "kv_format": recorded_format,
+        "model": recorded_model,
+        "revision": recorded_revision,
+        "tier": recorded_tier,
+    }
 
 
 def compare_generated_fidelity(
@@ -2620,9 +3260,13 @@ def evaluate_thermal_window(
 
     seconds = window.get("seconds")
     window_s = float(seconds) if _is_finite_number(seconds) else 0.0
+    if window_s <= 0.0:
+        reasons.append(f"thermal_window_nonpositive_duration({seconds!r})")
     gpus = window.get("gpus")
     if not isinstance(gpus, list) or not gpus:
         reasons.append("thermal_window_has_no_gpus")
+
+    known_throttle_keys = ("any", "sw_power_cap", "sw_thermal", "hw_thermal", "hw_power_brake")
 
     for gpu in (gpus if isinstance(gpus, list) else []):
         if not isinstance(gpu, Mapping):
@@ -2632,7 +3276,7 @@ def evaluate_thermal_window(
         interval = gpu.get("interval") if isinstance(gpu.get("interval"), Mapping) else {}
         throttle_s = interval.get("throttle_s") if isinstance(interval.get("throttle_s"), Mapping) else gpu.get("throttle_s")
         covered_s = interval.get("covered_s", gpu.get("covered_s"))
-        reason_covered_s = interval.get("reason_covered_s", covered_s)
+        reason_covered_s = interval.get("reason_covered_s") if "reason_covered_s" in interval else gpu.get("reason_covered_s")
 
         sw_power_cap = 0.0
         sw_thermal = 0.0
@@ -2641,7 +3285,7 @@ def evaluate_thermal_window(
         any_throttle = 0.0
         throttle_unknown = False
 
-        if not isinstance(throttle_s, Mapping):
+        if not isinstance(throttle_s, Mapping) or not any(k in throttle_s for k in known_throttle_keys):
             throttle_unknown = True
             reasons.append(f"gpu{idx}:throttle_reasons_unknown")
         else:
@@ -2655,15 +3299,29 @@ def evaluate_thermal_window(
                 else max(sw_power_cap, sw_thermal, hw_thermal, hw_power_brake)
             )
 
-        if isinstance(covered_s, (int, float)) and isinstance(reason_covered_s, (int, float)):
-            if covered_s > 0 and reason_covered_s + 1e-6 < covered_s:
+        covered_f = float(covered_s) if _is_finite_number(covered_s) else 0.0
+        reason_f = float(reason_covered_s) if _is_finite_number(reason_covered_s) else 0.0
+
+        if not _is_finite_number(covered_s) or covered_f <= 0.0:
+            throttle_unknown = True
+            reasons.append(f"gpu{idx}:missing_or_zero_coverage({covered_s!r})")
+        elif window_s > 0.0 and covered_f + THERMAL_COVERAGE_TOLERANCE_S < window_s:
+            throttle_unknown = True
+            reasons.append(f"gpu{idx}:incomplete_sample_coverage({covered_f:.3f}s/{window_s:.3f}s)")
+
+        if not _is_finite_number(reason_covered_s) or reason_f <= 0.0:
+            throttle_unknown = True
+            reasons.append(f"gpu{idx}:missing_or_zero_reason_coverage({reason_covered_s!r})")
+        else:
+            needed_s = max(window_s, covered_f)
+            if needed_s > 0.0 and reason_f + THERMAL_COVERAGE_TOLERANCE_S < needed_s:
                 throttle_unknown = True
-                reasons.append(f"gpu{idx}:incomplete_reason_coverage({reason_covered_s:.3f}s/{covered_s:.3f}s)")
+                reasons.append(f"gpu{idx}:incomplete_reason_coverage({reason_f:.3f}s/{needed_s:.3f}s)")
 
         thermal_slowdown_s = sw_thermal + hw_thermal
         power_cap_s = sw_power_cap + hw_power_brake
-        denom = float(covered_s) if isinstance(covered_s, (int, float)) and covered_s > 0 else window_s
-        throttle_frac = (any_throttle / denom) if denom > 0 else 0.0
+        denom = reason_f if reason_f > 0.0 else (covered_f if covered_f > 0.0 else window_s)
+        throttle_frac = (any_throttle / denom) if denom > 0.0 else 0.0
 
         if thermal_slowdown_s > 0.0:
             reasons.append(f"gpu{idx}:thermal_slowdown({thermal_slowdown_s:.3f}s)")
@@ -2723,8 +3381,15 @@ def evaluate_thermal_window(
 def compute_hostcache_metrics(
     before_stats: Mapping[str, Any],
     after_stats: Mapping[str, Any],
+    *,
+    post_evict_stats: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Computes HostCache spill/restore deltas, zero-error checks, and idle page/mark conservation."""
+    """Computes HostCache spill/restore deltas, zero-error checks, and idle page/mark conservation.
+
+    When `post_evict_stats` is supplied, requires strictly positive `host_hits`, `restores`, and
+    `restore_bytes` specifically across `post_evict_stats -> after_stats` (the final target replay),
+    while retaining whole-workload (`before_stats -> after_stats`) spill and zero-error checks.
+    """
     b_hc = before_stats.get("host_cache") if isinstance(before_stats.get("host_cache"), Mapping) else {}
     a_hc = after_stats.get("host_cache") if isinstance(after_stats.get("host_cache"), Mapping) else {}
     a_pc = after_stats.get("prefix_cache") if isinstance(after_stats.get("prefix_cache"), Mapping) else {}
@@ -2764,6 +3429,32 @@ def compute_hostcache_metrics(
         violations.append(
             f"expected nonzero host-tier restore (restores={restores}, restore_bytes={restore_bytes}, host_hits={host_hits})"
         )
+
+    post_evict_host_hits: int | None = None
+    post_evict_restores: int | None = None
+    post_evict_restore_bytes: int | None = None
+    post_evict_restore_mean_ms: float | None = None
+    post_evict_restore_gbps: float | None = None
+    if post_evict_stats is not None:
+        pe_hc = post_evict_stats.get("host_cache") if isinstance(post_evict_stats.get("host_cache"), Mapping) else {}
+        if not pe_hc:
+            violations.append("missing post_evict host_cache telemetry in /v1/stats")
+        else:
+            post_evict_host_hits = int(a_hc.get("host_hits") or 0) - int(pe_hc.get("host_hits") or 0)
+            post_evict_restores = int(a_hc.get("restores") or 0) - int(pe_hc.get("restores") or 0)
+            post_evict_restore_bytes = int(a_hc.get("restore_bytes") or 0) - int(pe_hc.get("restore_bytes") or 0)
+            pe_lat_ns = int(a_hc.get("restore_latency_sum_ns") or 0) - int(pe_hc.get("restore_latency_sum_ns") or 0)
+            if post_evict_restores > 0 and pe_lat_ns >= 0:
+                post_evict_restore_mean_ms = round(pe_lat_ns / post_evict_restores / 1e6, 3)
+            if pe_lat_ns > 0 and post_evict_restore_bytes > 0:
+                post_evict_restore_gbps = round(post_evict_restore_bytes / pe_lat_ns, 3)
+            if post_evict_host_hits <= 0 or post_evict_restores <= 0 or post_evict_restore_bytes <= 0:
+                violations.append(
+                    "expected strictly positive post-eviction host restore delta across stats_post_evict -> stats_after "
+                    f"(host_hits_delta={post_evict_host_hits}, restores_delta={post_evict_restores}, "
+                    f"restore_bytes_delta={post_evict_restore_bytes})"
+                )
+
     if stores_failed != 0:
         violations.append(f"nonzero host stores_failed={stores_failed}")
     if store_drain_timeouts != 0:
@@ -2814,6 +3505,12 @@ def compute_hostcache_metrics(
         "restore_latency_sum_ns": restore_latency_ns,
         "restore_mean_ms": round(restore_mean_ms, 3) if restore_mean_ms is not None else None,
         "restore_gbps": round(restore_gbps, 3) if restore_gbps is not None else None,
+        "post_evict_checked": post_evict_stats is not None,
+        "post_evict_host_hits": post_evict_host_hits,
+        "post_evict_restores": post_evict_restores,
+        "post_evict_restore_bytes": post_evict_restore_bytes,
+        "post_evict_restore_mean_ms": post_evict_restore_mean_ms,
+        "post_evict_restore_gbps": post_evict_restore_gbps,
         "restore_failures": restore_failures,
         "restore_timeouts": restore_timeouts,
         "resident_snapshots": a_hc.get("resident_snapshots"),
@@ -2821,6 +3518,116 @@ def compute_hostcache_metrics(
         "quota_bytes": a_hc.get("quota_bytes"),
         "pages_conserved": pages_conserved,
         "marks_conserved": marks_conserved,
+    }
+
+
+def _extract_stats_spec_counter(stats: Mapping[str, Any] | None, key: str) -> int | None:
+    if not isinstance(stats, Mapping):
+        return None
+    for section_key in ("totals", "speculation", "verify"):
+        sec = stats.get(section_key)
+        if isinstance(sec, Mapping) and _is_nonneg_int(sec.get(key)):
+            return int(sec[key])
+    if _is_nonneg_int(stats.get(key)):
+        return int(stats[key])
+    return None
+
+
+def extract_speculation_activity(
+    stats_before: Mapping[str, Any] | None,
+    stats_after: Mapping[str, Any] | None,
+    prompt_records: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Extracts active speculation evidence from `/v1/stats` deltas and per-response `usage.speculation`."""
+    def _delta(key: str) -> int | None:
+        after_v = _extract_stats_spec_counter(stats_after, key)
+        if after_v is None:
+            return None
+        before_v = _extract_stats_spec_counter(stats_before, key)
+        return after_v - (0 if before_v is None else before_v)
+
+    stats_drafted = _delta("drafted_tokens")
+    stats_verified = _delta("verified_drafts")
+    stats_accepted = _delta("accepted_drafts")
+    stats_passes = _delta("draft_verify_passes")
+
+    resp_proposed = 0
+    resp_accepted = 0
+    resp_cycles = 0
+    resp_telemetry_count = 0
+    for rec in prompt_records:
+        spec_obj = rec.get("speculation")
+        if isinstance(spec_obj, Mapping):
+            resp_telemetry_count += 1
+            if _is_nonneg_int(spec_obj.get("proposed")):
+                resp_proposed += int(spec_obj["proposed"])
+            if _is_nonneg_int(spec_obj.get("accepted")):
+                resp_accepted += int(spec_obj["accepted"])
+            if _is_nonneg_int(spec_obj.get("cycles")):
+                resp_cycles += int(spec_obj["cycles"])
+
+    drafted_tokens = max(stats_drafted or 0, resp_proposed)
+    has_drafted = drafted_tokens > 0
+
+    verify_reported = (stats_verified is not None) or (stats_passes is not None) or (resp_telemetry_count > 0)
+    verified_count = max(stats_verified or 0, stats_passes or 0, resp_cycles)
+    has_verified = (verified_count > 0) if verify_reported else has_drafted
+    active = bool(has_drafted and has_verified)
+
+    return {
+        "active": active,
+        "drafted_tokens": drafted_tokens,
+        "verified_drafts": stats_verified,
+        "accepted_drafts": max(stats_accepted or 0, resp_accepted) if (stats_accepted is not None or resp_telemetry_count > 0) else None,
+        "draft_verify_passes": stats_passes,
+        "stats_drafted_tokens_delta": stats_drafted,
+        "response_proposed_tokens": resp_proposed,
+        "response_accepted_tokens": resp_accepted,
+        "response_cycles": resp_cycles,
+        "response_telemetry_records": resp_telemetry_count,
+    }
+
+
+def evaluate_g8_spec_parity(
+    spec_checks: Sequence[Mapping[str, Any]],
+    *,
+    spec_arms_planned: int | None = None,
+) -> dict[str, Any]:
+    """Evaluates G8 `spec == decode` parity; never awards PASS on an empty list or inactive speculation."""
+    if not spec_checks:
+        if spec_arms_planned == 0:
+            return {
+                "spec_decode_parity": "UNTESTED",
+                "spec_vs_decode_tested": False,
+                "spec_vs_decode_ok": False,
+                "blocks_stage": False,
+            }
+        return {
+            "spec_decode_parity": "UNTESTED" if spec_arms_planned is None else "FAIL",
+            "spec_vs_decode_tested": False,
+            "spec_vs_decode_ok": False,
+            "blocks_stage": True,
+        }
+
+    missing_planned = spec_arms_planned is not None and len(spec_checks) < spec_arms_planned
+    any_inactive = any(not bool(c.get("speculation_active", False)) for c in spec_checks)
+    any_diverged = any(not bool((c.get("comparison") or {}).get("text_exact", False)) for c in spec_checks)
+    all_passed = (not missing_planned) and all(bool(c.get("passed", False)) for c in spec_checks)
+
+    if any_diverged or missing_planned:
+        status = "FAIL"
+    elif any_inactive:
+        status = "INACTIVE_SPECULATION"
+    elif all_passed:
+        status = "PASS"
+    else:
+        status = "FAIL"
+
+    return {
+        "spec_decode_parity": status,
+        "spec_vs_decode_tested": True,
+        "spec_vs_decode_ok": status == "PASS",
+        "blocks_stage": status != "PASS",
     }
 
 
@@ -3079,27 +3886,40 @@ class ServeHttpClient:
             if "application/json" in ctype:
                 body = json.loads(resp.read().decode("utf-8"))
                 t_end = time.monotonic()
-                choice = (body.get("choices") or [{}])[0]
+                if not isinstance(body, Mapping):
+                    raise RuntimeError("JSON completion response must be an object")
+                choices = body.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+                    raise RuntimeError("JSON completion response missing choices[0]")
+                choice = choices[0]
                 msg = choice.get("message") or {}
                 content = str(msg.get("content") or "")
                 reasoning = str(msg.get("reasoning_content") or "")
-                finish_reason = choice.get("finish_reason")
-                usage = dict(body.get("usage") or {})
+                raw_fr = choice.get("finish_reason")
+                if not isinstance(raw_fr, str) or not raw_fr.strip():
+                    raise RuntimeError(f"JSON completion response missing terminal finish_reason (got {raw_fr!r})")
+                finish_reason = raw_fr.strip()
+                raw_usage = body.get("usage")
+                usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
                 if isinstance(choice.get("token_ids"), list):
                     token_ids = list(choice["token_ids"])
                 total_s = max(t_end - t_start, 1e-9)
                 ttft_s = float(body.get("ttft_s", total_s * 0.5))
                 decode_s = float(body.get("decode_s", max(total_s - ttft_s, 1e-9)))
             else:
+                saw_done = False
+                saw_event = False
                 for raw_line in resp:
-                    if not raw_line.startswith(b"data: "):
+                    if not raw_line.startswith(b"data:"):
                         continue
-                    chunk = raw_line[6:].strip()
+                    chunk = raw_line[5:].strip()
                     if chunk == b"[DONE]":
+                        saw_done = True
                         break
                     event = json.loads(chunk.decode("utf-8"))
                     if event.get("error"):
                         raise RuntimeError(f"SSE stream error: {event['error']}")
+                    saw_event = True
                     if isinstance(event.get("usage"), Mapping):
                         usage = dict(event["usage"])
                     for choice in event.get("choices") or ():
@@ -3117,15 +3937,35 @@ class ServeHttpClient:
                         if isinstance(choice.get("token_ids"), list):
                             token_ids = (token_ids or []) + list(choice["token_ids"])
                 t_end = time.monotonic()
+                if not saw_done:
+                    raise RuntimeError(
+                        "SSE stream truncated before terminal data: [DONE] marker "
+                        f"(finish_reason={finish_reason!r}, content_chars={sum(len(p) for p in content_parts)})"
+                    )
+                if not saw_event:
+                    raise RuntimeError("SSE stream reached [DONE] with no completion events")
+                if not isinstance(finish_reason, str) or not finish_reason.strip():
+                    raise RuntimeError(
+                        f"SSE stream reached [DONE] without terminal finish_reason (got {finish_reason!r})"
+                    )
                 content = "".join(content_parts)
                 reasoning = "".join(reasoning_parts)
                 total_s = max(t_end - t_start, 1e-9)
                 ttft_s = max((t_first - t_start) if t_first is not None else total_s, 1e-9)
                 decode_s = max((t_end - t_first) if t_first is not None else total_s, 1e-9)
 
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
-        hit_tokens = int(usage.get("prompt_cache_hit_tokens") or 0)
+        if not usage:
+            raise RuntimeError("completion response missing required usage object (prompt_tokens, completion_tokens)")
+        raw_pt = usage.get("prompt_tokens")
+        raw_ct = usage.get("completion_tokens")
+        if not (isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt > 0):
+            raise RuntimeError(f"completion usage missing valid positive integer prompt_tokens (got {raw_pt!r})")
+        if not (isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct > 0):
+            raise RuntimeError(f"completion usage missing valid positive integer completion_tokens (got {raw_ct!r})")
+        prompt_tokens = int(raw_pt)
+        completion_tokens = int(raw_ct)
+        raw_hit = usage.get("prompt_cache_hit_tokens", 0)
+        hit_tokens = int(raw_hit) if _is_nonneg_int(raw_hit) else 0
         rec: dict[str, Any] = {
             "content": content,
             "reasoning_content": reasoning,
@@ -3137,6 +3977,8 @@ class ServeHttpClient:
             "decode_s": round(decode_s, 6),
             "total_s": round(total_s, 6),
         }
+        if isinstance(usage.get("speculation"), Mapping):
+            rec["speculation"] = dict(usage["speculation"])
         if token_ids is not None:
             rec["token_ids"] = token_ids
         return rec
@@ -3399,6 +4241,8 @@ def _run_concurrent_width(
                     or other.get("reasoning_content") != first.get("reasoning_content")
                     or other.get("token_ids") != first.get("token_ids")
                     or other.get("finish_reason") != first.get("finish_reason")
+                    or other.get("prompt_tokens") != first.get("prompt_tokens")
+                    or other.get("completion_tokens") != first.get("completion_tokens")
                 )
             ),
             None,
@@ -3426,6 +4270,7 @@ def run_g8_invariance_stage(
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Executes G8: batch-width invariance (1/4/16/64), spec == decode exactness, and fail-closed refusals."""
+    ensure_effective_config_written(plan)
     td_start = len(tracker.events)
     g8_seed = plan.pair_seeds["g8-invariance"][0]
     prompts = build_greedy_prompts(g8_seed, "g8", plan.g8_prompt_count)
@@ -3433,7 +4278,8 @@ def run_g8_invariance_stage(
     width_checks: list[dict[str, Any]] = []
     spec_checks: list[dict[str, Any]] = []
     refusal_results: list[dict[str, Any]] = []
-    stop_cmd = [str(repo_root / "stop.sh"), "--config", plan.topology.config_path]
+    effective_cfg = plan.effective_config_path or plan.topology.config_path
+    stop_cmd = [str(repo_root / "stop.sh"), "--config", effective_cfg]
 
     try:
         # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
@@ -3487,6 +4333,7 @@ def run_g8_invariance_stage(
                         "by_width": by_width,
                     }
                 else:
+                    spec_stats_before = client.get_stats()
                     spec_records = _run_concurrent_width(
                         client,
                         served_model,
@@ -3494,12 +4341,19 @@ def run_g8_invariance_stage(
                         width=1,
                         max_tokens=plan.max_tokens,
                     )
+                    spec_stats_after = client.get_stats()
+                    spec_activity = extract_speculation_activity(
+                        spec_stats_before,
+                        spec_stats_after,
+                        spec_records,
+                    )
                     arm_receipts[arm.arm_id] = {
                         "arm": asdict(arm),
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "memory_before": mem_before,
                         "prompts": spec_records,
+                        "speculation_activity": spec_activity,
                     }
             finally:
                 tracker.teardown_all()
@@ -3512,14 +4366,29 @@ def run_g8_invariance_stage(
             if dec_id in arm_receipts and sp_id in arm_receipts:
                 dec_records = arm_receipts[dec_id]["by_width"]["1"]
                 sp_records = arm_receipts[sp_id]["prompts"]
+                spec_activity = arm_receipts[sp_id].get("speculation_activity") or {
+                    "active": False,
+                    "drafted_tokens": 0,
+                }
+                spec_active = bool(spec_activity.get("active", False))
                 cmp_res = compare_greedy_outputs(dec_records, sp_records)
+                text_exact = bool(cmp_res["text_exact"])
+                if not text_exact:
+                    check_status = "FAIL"
+                elif not spec_active:
+                    check_status = "INACTIVE_SPECULATION"
+                else:
+                    check_status = "PASS"
                 spec_checks.append(
                     {
                         "bms_format": bms_fmt,
                         "decode_arm_id": dec_id,
                         "spec_arm_id": sp_id,
                         "comparison": cmp_res,
-                        "passed": bool(cmp_res["text_exact"]),
+                        "speculation_active": spec_active,
+                        "speculation_activity": spec_activity,
+                        "status": check_status,
+                        "passed": check_status == "PASS",
                     }
                 )
 
@@ -3589,17 +4458,23 @@ def run_g8_invariance_stage(
     teardown_ok = all(ev.get("ok", False) for ev in stage_teardown)
     mem_ok = all(rec["memory_before"]["ok"] for rec in arm_receipts.values())
     widths_ok = bool(width_checks) and all(c["passed"] for c in width_checks)
-    specs_ok = all(c["passed"] for c in spec_checks)
+    planned_spec_arms = sum(1 for a in plan.g8_arms if a.role == "spec_cand")
+    spec_parity = evaluate_g8_spec_parity(spec_checks, spec_arms_planned=planned_spec_arms)
     refusals_ok = bool(refusal_results) and all(c["passed"] for c in refusal_results)
-    verdict = "PASS" if (widths_ok and specs_ok and refusals_ok and mem_ok and teardown_ok) else "FAIL"
+    verdict = (
+        "PASS"
+        if (widths_ok and (not spec_parity["blocks_stage"]) and refusals_ok and mem_ok and teardown_ok)
+        else "FAIL"
+    )
 
     return {
         "stage": "g8-invariance",
         "verdict": verdict,
         "batch_widths": list(plan.batch_widths),
         "widths_ok": widths_ok,
-        "spec_vs_decode_ok": specs_ok,
-        "spec_vs_decode_tested": len(spec_checks) > 0,
+        "spec_decode_parity": spec_parity["spec_decode_parity"],
+        "spec_vs_decode_ok": spec_parity["spec_vs_decode_ok"],
+        "spec_vs_decode_tested": spec_parity["spec_vs_decode_tested"],
         "refusals_ok": refusals_ok,
         "memory_ok": mem_ok,
         "teardown_ok": teardown_ok,
@@ -3619,6 +4494,7 @@ def run_g9_prefix_host_stage(
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Executes G9: Exact Prefix-Cache Restore + Host Offload (`HOST_CACHE_BYTES > 0`)."""
+    ensure_effective_config_written(plan)
     td_start = len(tracker.events)
     g9_seed = plan.pair_seeds["g9-prefix-host"][0]
     workload = build_g9_workload(g9_seed, plan.g9_prefix_chars, plan.g9_eviction_fillers)
@@ -3726,7 +4602,11 @@ def run_g9_prefix_host_stage(
                 }
 
                 stats_after = client.get_stats()
-                hc_metrics = compute_hostcache_metrics(stats_before, stats_after)
+                hc_metrics = compute_hostcache_metrics(
+                    stats_before,
+                    stats_after,
+                    post_evict_stats=stats_post_evict,
+                )
                 device_exact = compare_greedy_outputs([seed_record], [device_repeat_record])
                 host_exact = compare_greedy_outputs([seed_record], [restore_record])
 
@@ -3822,12 +4702,26 @@ def _invoke_fidelity_for_arm(
     output_dir: Path,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
-    """Obtains and strictly parses generated-row `fidelity.rs` `verdict()` for one G10 arm."""
-    precomputed = plan.fidelity_baseline_json if arm.role == "baseline" else plan.fidelity_candidate_json
+    """Obtains, validates metadata, and strictly parses generated-row `fidelity.rs` `verdict()` for one G10 arm."""
+    precomputed = (
+        plan.fidelity_baseline_json
+        if arm.role == "baseline"
+        else plan.fidelity_candidate_json_map.get(arm.kv_format)
+    )
     if precomputed:
         raw_payload = json.loads(Path(precomputed).read_text(encoding="utf-8"))
+        meta = validate_fidelity_artifact_metadata(
+            raw_payload,
+            expected_kv_format=arm.kv_format,
+            expected_kv_key=arm.kv_key,
+            expected_model_id=plan.topology.model_id,
+            expected_model_revision=plan.topology.model_revision,
+            expected_tier=plan.fidelity_tier,
+            strict_required=True,
+            source_label=f"precomputed fidelity artifact {precomputed} ({arm.arm_id})",
+        )
         parsed = parse_generated_row_verdict(raw_payload)
-        return {"source": str(precomputed), "parsed": parsed}
+        return {"source": str(precomputed), "metadata": meta, "parsed": parsed}
 
     fid_out = output_dir / f"fidelity-{arm.arm_id}.json"
     cmd = [
@@ -3860,13 +4754,29 @@ def _invoke_fidelity_for_arm(
     if not fid_out.is_file():
         raise FileNotFoundError(f"fidelity command did not write expected output file {fid_out}")
     raw_payload = json.loads(fid_out.read_text(encoding="utf-8"))
+    meta = validate_fidelity_artifact_metadata(
+        raw_payload,
+        expected_kv_format=arm.kv_format,
+        expected_kv_key=arm.kv_key,
+        expected_model_id=plan.topology.model_id,
+        expected_model_revision=plan.topology.model_revision,
+        expected_tier=plan.fidelity_tier,
+        strict_required=False,
+        source_label=f"live fidelity artifact {fid_out} ({arm.arm_id})",
+    )
     parsed = parse_generated_row_verdict(raw_payload)
     # Fail closed if the binary returned non-zero even if JSON claimed pass.
     if proc.returncode != 0 and parsed["pass"]:
         raise RuntimeError(
             f"fidelity command exited rc={proc.returncode} while JSON reported pass=True for {arm.arm_id}"
         )
-    return {"source": str(fid_out), "command": cmd, "returncode": proc.returncode, "parsed": parsed}
+    return {
+        "source": str(fid_out),
+        "command": cmd,
+        "returncode": proc.returncode,
+        "metadata": meta,
+        "parsed": parsed,
+    }
 
 
 def run_g10_fidelity_memory_stage(
@@ -3878,10 +4788,12 @@ def run_g10_fidelity_memory_stage(
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Executes G10: Generated-row `fidelity.rs` `verdict()`, Golden N=1 vs N boundaries, and `/v1/memory` reconcile."""
+    ensure_effective_config_written(plan)
     td_start = len(tracker.events)
     g10_seed = plan.pair_seeds["g10-fidelity-memory"][0]
     arm_receipts: dict[str, dict[str, Any]] = {}
     golden_results: list[dict[str, Any]] = []
+    n1_boundaries: dict[str, dict[int, dict[str, Any]]] = {}
 
     try:
         for arm in plan.g10_arms:
@@ -3898,6 +4810,73 @@ def run_g10_fidelity_memory_stage(
                     client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners,
                 )
+
+                if arm.role == "golden_n1_ref":
+                    fmt_map = n1_boundaries.setdefault(arm.kv_format, {})
+                    n1_mode_meta = {
+                        "mode": "n1_exact_ref",
+                        "arm_id": arm.arm_id,
+                        "width": 1,
+                        "concurrency": 1,
+                        "prefix_cache_entries": 0,
+                        "prefill_packing": (
+                            "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
+                        ),
+                    }
+                    for chk in plan.g10_golden_checks:
+                        if chk.bms_format != arm.kv_format or chk.mode != "http-n1-vs-batch":
+                            continue
+                        bp, cal_matched, cal_pt, cal_attempts = calibrate_boundary_prompt(
+                            client,
+                            served_model,
+                            g10_seed,
+                            chk.prompt_len,
+                        )
+                        r_n1 = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": bp["prompt"]}],
+                            max_tokens=min(32, plan.max_tokens),
+                        )
+                        rec_n1 = {
+                            "id": bp["id"],
+                            "nonce": bp["nonce"],
+                            "prompt_sha256": bp["prompt_sha256"],
+                            **r_n1,
+                        }
+                        fmt_map[chk.prompt_len] = {
+                            "prompt": bp,
+                            "record": rec_n1,
+                            "mode_meta": n1_mode_meta,
+                            "calibration_matched": cal_matched,
+                            "calibration_prompt_tokens": cal_pt,
+                            "calibration_attempts": cal_attempts,
+                        }
+                    mem_after = audit_bms_memory_ledger(
+                        client.get_memory_snapshot(),
+                        require_bms_owners=arm.expected_bms_owners,
+                    )
+                    leak_audit = check_bms_memory_leak(
+                        mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
+                    )
+                    arm_receipts[arm.arm_id] = {
+                        "arm": asdict(arm),
+                        "served_model": served_model,
+                        "ready_s": ready_s,
+                        "n1_boundaries": {
+                            str(k): {
+                                "prompt_len": k,
+                                "observed_prompt_tokens": v["record"]["prompt_tokens"],
+                                "calibration_matched": v["calibration_matched"],
+                                "calibration_attempts": v["calibration_attempts"],
+                            }
+                            for k, v in fmt_map.items()
+                        },
+                        "memory_before": mem_before,
+                        "memory_after": mem_after,
+                        "memory_leak": leak_audit,
+                    }
+                    continue
+
                 fidelity_res = _invoke_fidelity_for_arm(
                     plan, arm, output_dir=output_dir, run_subprocess=run_subprocess
                 )
@@ -3932,28 +4911,49 @@ def run_g10_fidelity_memory_stage(
                                 }
                             )
                         else:
-                            # Live HTTP boundary determinism probe at exact R2 prefill boundary length.
-                            bp = build_boundary_prompt(g10_seed, chk.prompt_len)
-                            r1 = client.chat_completion_greedy(
-                                model=served_model,
-                                messages=[{"role": "user", "content": bp["prompt"]}],
+                            n1_entry = n1_boundaries.get(arm.kv_format, {}).get(chk.prompt_len)
+                            if n1_entry is None:
+                                golden_results.append(
+                                    {
+                                        "bms_format": chk.bms_format,
+                                        "prompt_len": chk.prompt_len,
+                                        "mode": "http-n1-vs-batch",
+                                        "violations": ["missing_n1_golden_reference_arm"],
+                                        "passed": False,
+                                    }
+                                )
+                                continue
+                            bp = n1_entry["prompt"]
+                            batch_records = _run_concurrent_width(
+                                client,
+                                served_model,
+                                [bp],
+                                width=chk.batch_n,
                                 max_tokens=min(32, plan.max_tokens),
                             )
-                            r2 = client.chat_completion_greedy(
-                                model=served_model,
-                                messages=[{"role": "user", "content": bp["prompt"]}],
-                                max_tokens=min(32, plan.max_tokens),
+                            batch_rec = batch_records[0]
+                            batch_mode_meta = {
+                                "mode": "batched_n",
+                                "arm_id": arm.arm_id,
+                                "width": chk.batch_n,
+                                "prefill_packing": "default",
+                            }
+                            eval_res = evaluate_golden_boundary_check(
+                                target_prompt_len=chk.prompt_len,
+                                n1_record=n1_entry["record"],
+                                batch_record=batch_rec,
+                                n1_mode=n1_entry["mode_meta"],
+                                batch_mode=batch_mode_meta,
+                                intra_batch_diverged=bool(batch_rec.get("intra_batch_diverged")),
                             )
-                            rec1 = {"id": bp["id"], "prompt_sha256": bp["prompt_sha256"], **r1}
-                            rec2 = {"id": bp["id"], "prompt_sha256": bp["prompt_sha256"], **r2}
-                            cmp_res = compare_greedy_outputs([rec1], [rec2])
                             golden_results.append(
                                 {
                                     "bms_format": chk.bms_format,
                                     "prompt_len": chk.prompt_len,
-                                    "mode": "http-boundary",
-                                    "comparison": cmp_res,
-                                    "passed": bool(cmp_res["text_exact"]),
+                                    "mode": "http-n1-vs-batch",
+                                    "calibration_matched": n1_entry["calibration_matched"],
+                                    "calibration_attempts": n1_entry["calibration_attempts"],
+                                    **eval_res,
                                 }
                             )
 
@@ -3982,15 +4982,22 @@ def run_g10_fidelity_memory_stage(
     base_rec = arm_receipts[base_arm_id]
     comparisons: list[dict[str, Any]] = []
     for bms_fmt in plan.bms_formats:
-        cand_id = f"g10-bms-{bms_fmt.replace(':', '_')}"
+        safe_fmt = bms_fmt.replace(":", "_")
+        cand_id = f"g10-bms-{safe_fmt}"
+        n1_ref_id = f"g10-bms-{safe_fmt}-n1-ref"
         cand_rec = arm_receipts[cand_id]
+        n1_ref_rec = arm_receipts.get(n1_ref_id)
         fid_cmp = compare_generated_fidelity(
             base_rec["fidelity"]["parsed"],
             cand_rec["fidelity"]["parsed"],
         )
         fmt_golden = [g for g in golden_results if g["bms_format"] == bms_fmt]
         golden_ok = bool(fmt_golden) and all(g["passed"] for g in fmt_golden)
-        mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
+        mem_ok = bool(
+            base_rec["memory_leak"]["ok"]
+            and cand_rec["memory_leak"]["ok"]
+            and (n1_ref_rec["memory_leak"]["ok"] if n1_ref_rec is not None else True)
+        )
         fid_ok = bool(fid_cmp["candidate_pass"])
         verdict = "PASS" if (fid_ok and golden_ok and mem_ok) else "FAIL"
         comparisons.append(
@@ -3998,6 +5005,7 @@ def run_g10_fidelity_memory_stage(
                 "bms_format": bms_fmt,
                 "baseline_arm_id": base_arm_id,
                 "candidate_arm_id": cand_id,
+                "golden_n1_ref_arm_id": n1_ref_id if n1_ref_rec is not None else None,
                 "fidelity_comparison": fid_cmp,
                 "golden_boundaries_ok": golden_ok,
                 "memory_ok": mem_ok,
@@ -4031,6 +5039,7 @@ def run_g11_matched_ab_stage(
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Executes G11: Alternating AB/BA Matched Perf & VRAM Headroom Curve."""
+    ensure_effective_config_written(plan)
     td_start = len(tracker.events)
     arm_receipts: dict[str, dict[str, Any]] = {}
     prompts_by_pair: dict[int, list[dict[str, str]]] = {
@@ -4063,6 +5072,7 @@ def run_g11_matched_ab_stage(
 
                 thermal_start, thermal_start_err = safe_get_thermal(client)
                 t0 = thermal_start.get("now_s") if isinstance(thermal_start, Mapping) else None
+                t0_valid = _is_finite_number(t0) and float(t0) >= 0.0
                 load_before = sample_host_load()
 
                 prompt_records: list[dict[str, Any]] = []
@@ -4081,23 +5091,36 @@ def run_g11_matched_ab_stage(
                         }
                     )
 
-                thermal_end, thermal_end_err = safe_get_thermal(
-                    client,
-                    from_s=float(t0) if _is_finite_number(t0) else None,
-                )
                 load_after = sample_host_load()
-                thermal_audit = evaluate_thermal_window(
-                    thermal_end,
-                    max_throttle_fraction=plan.max_throttle_fraction,
-                    strict_zero_power_cap=plan.strict_zero_power_cap,
-                    host_load=load_after,
-                    max_host_load_ratio=plan.max_host_load_ratio,
-                    fetch_error=thermal_end_err,
-                )
-                if thermal_start_err:
-                    thermal_audit["start_fetch_error"] = thermal_start_err
-                    thermal_audit["confounded"] = True
-                    thermal_audit["reasons"].append(f"thermal_start_error({thermal_start_err})")
+                if thermal_start_err or not t0_valid:
+                    # Never fall back to an unbounded /v1/thermal query when start now_s is missing/invalid.
+                    start_reason = (
+                        f"thermal_start_error({thermal_start_err})"
+                        if thermal_start_err
+                        else f"missing_or_invalid_thermal_start_now_s({t0!r})"
+                    )
+                    thermal_audit = evaluate_thermal_window(
+                        None,
+                        max_throttle_fraction=plan.max_throttle_fraction,
+                        strict_zero_power_cap=plan.strict_zero_power_cap,
+                        host_load=load_after,
+                        max_host_load_ratio=plan.max_host_load_ratio,
+                        fetch_error=thermal_start_err or start_reason,
+                    )
+                    if thermal_start_err:
+                        thermal_audit["start_fetch_error"] = thermal_start_err
+                    if start_reason not in thermal_audit["reasons"]:
+                        thermal_audit["reasons"].append(start_reason)
+                else:
+                    thermal_end, thermal_end_err = safe_get_thermal(client, from_s=float(t0))
+                    thermal_audit = evaluate_thermal_window(
+                        thermal_end,
+                        max_throttle_fraction=plan.max_throttle_fraction,
+                        strict_zero_power_cap=plan.strict_zero_power_cap,
+                        host_load=load_after,
+                        max_host_load_ratio=plan.max_host_load_ratio,
+                        fetch_error=thermal_end_err,
+                    )
 
                 mem_after = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
@@ -4152,11 +5175,17 @@ def run_g11_matched_ab_stage(
             mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
             prompts_matched = bool(exactness["prompts_matched"])
             like_for_like = bool(exactness["text_exact"])
+            throughput_ok = (
+                ratios.get("decode_tok_s_ratio") is not None
+                and ratios.get("prefill_tok_s_ratio") is not None
+            )
 
             confound_reasons: list[str] = []
             notes: list[str] = []
             if not prompts_matched:
                 confound_reasons.append("prompt_hash_mismatch")
+            if not throughput_ok:
+                confound_reasons.append("missing_throughput_ratio")
             if not like_for_like and prompts_matched:
                 notes.append("generated_text_mismatch_not_like_for_like")
                 if plan.strict_like_for_like:
@@ -4168,7 +5197,7 @@ def run_g11_matched_ab_stage(
             if plan.host_role_provenance.indicative_only:
                 notes.append("host_role=correctness-indicative (timings indicative only; not formal A/B perf claims)")
 
-            if not prompts_matched or not mem_ok:
+            if not prompts_matched or not mem_ok or not throughput_ok:
                 verdict = "FAIL"
             elif thermal_confounded or (plan.strict_like_for_like and not like_for_like):
                 verdict = "CONFOUNDED"
@@ -4185,6 +5214,7 @@ def run_g11_matched_ab_stage(
                     "candidate_arm_id": cand_id,
                     "prompts_matched": prompts_matched,
                     "like_for_like": like_for_like,
+                    "throughput_ok": throughput_ok,
                     "not_like_for_like_warning": None
                     if like_for_like
                     else "Generated output text differs between BMS and baseline; decode tok/s is NOT like-for-like.",
@@ -4353,22 +5383,32 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     f"{'PASS' if not wc['intra_batch_diverged'] else 'FAIL'} | "
                     f"{'PASS' if wc['passed'] else 'FAIL'} |"
                 )
+            parity_status = g8.get("spec_decode_parity") or ("PASS" if g8.get("spec_vs_decode_ok") else "UNTESTED")
+            lines.extend(
+                [
+                    "",
+                    f"### G8 `spec == decode` Bitwise Invariance (`{parity_status}`)",
+                ]
+            )
             if g8.get("spec_checks"):
                 lines.extend(
                     [
                         "",
-                        "### G8 `spec == decode` Bitwise Invariance",
-                        "",
-                        "| BMS Format | Prompts | Exact Match | Verdict |",
-                        "|---|---:|---|---|",
+                        "| BMS Format | Prompts | Drafted Tokens | Active Speculation | Exact Match | Status |",
+                        "|---|---:|---:|---|---|---|",
                     ]
                 )
                 for sc in g8["spec_checks"]:
+                    act = sc.get("speculation_activity") or {}
                     lines.append(
                         f"| `{sc['bms_format']}` | {sc['comparison']['prompts_checked']} | "
+                        f"{act.get('drafted_tokens', 0)} | "
+                        f"{'YES' if sc.get('speculation_active') else 'NO'} | "
                         f"{'PASS' if sc['comparison']['text_exact'] else 'FAIL'} | "
-                        f"{'PASS' if sc['passed'] else 'FAIL'} |"
+                        f"`{sc.get('status', 'PASS' if sc['passed'] else 'FAIL')}` |"
                     )
+            else:
+                lines.extend(["", f"- `spec == decode` parity: `{parity_status}` (no speculative arm exercised)."])
             lines.extend(
                 [
                     "",
@@ -4438,14 +5478,16 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         "",
                         "### G10 Golden `N=1` vs `N` Prefill Boundaries",
                         "",
-                        "| BMS Format | Prompt Length | Mode | Verdict |",
-                        "|---|---:|---|---|",
+                        "| BMS Format | Target Tokens | N=1 Tokens | Batch (N) Tokens | Mode | Verdict |",
+                        "|---|---:|---:|---:|---|---|",
                     ]
                 )
                 for bchk in boundaries:
                     lines.append(
-                        f"| `{bchk['bms_format']}` | {bchk['prompt_len']} | `{bchk['mode']}` | "
-                        f"{'PASS' if bchk['passed'] else 'FAIL'} |"
+                        f"| `{bchk['bms_format']}` | {bchk['prompt_len']} | "
+                        f"{_fmt(bchk.get('n1_prompt_tokens'))} | "
+                        f"{_fmt(bchk.get('batch_prompt_tokens'))} | "
+                        f"`{bchk['mode']}` | {'PASS' if bchk['passed'] else 'FAIL'} |"
                     )
 
     if "g11-matched-ab" in stages_data:
@@ -4502,6 +5544,11 @@ def run_qualification(
     output_dir.mkdir(parents=True, exist_ok=True)
     invalidate_prior_artifacts(output_dir)
 
+    written_files = ["manifest.json"]
+    eff_written = ensure_effective_config_written(plan)
+    if eff_written is not None and eff_written.parent.resolve() == output_dir.resolve():
+        written_files.append(eff_written.name)
+
     gpu_inv = query_gpu_inventory(run_subprocess=run_subprocess)
     manifest = {
         **asdict(plan),
@@ -4518,7 +5565,6 @@ def run_qualification(
     )
     tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
     stage_results: dict[str, Any] = {}
-    written_files = ["manifest.json"]
     interrupted = False
 
     try:
@@ -4682,9 +5728,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated G10 golden N=1 vs N prompt boundary lengths (default: 64,65,128,8192)",
     )
     parser.add_argument(
+        "--golden-batch-n",
+        type=int,
+        default=4,
+        help="Batched N > 1 concurrency for G10 HTTP N=1 vs N golden boundary checks (default: 4, range 2..=64)",
+    )
+    parser.add_argument(
         "--golden-command",
         default=None,
-        help="Optional shell command template for G10 golden N=1 vs N boundary checks ({prompt_len}, {bms_format}, {kv_flag}, {family}, {wip_slot})",
+        help="Optional shell command template for G10 golden N=1 vs N boundary checks ({prompt_len}, {bms_format}, {kv_flag}, {family}, {wip_slot}, {config_path})",
     )
     parser.add_argument(
         "--fidelity-tier",
@@ -4694,14 +5746,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cuteafd-bin", default="cuteafd", help="Path to cuteafd binary for G10 fidelity scoring")
     parser.add_argument(
+        "--fidelity-json",
+        action="append",
+        default=None,
+        help="Repeatable per-format fidelity.rs verdict artifact binding (`<format>=<path>` or directory mapping); bare file path refused",
+    )
+    parser.add_argument(
         "--fidelity-baseline-json",
         default=None,
-        help="Optional pre-generated baseline fidelity.rs verdict JSON for G10 offline/reuse scoring",
+        help="Optional pre-generated baseline fidelity.rs verdict JSON (`<path>` or `<format>=<path>`) for G10 scoring",
     )
     parser.add_argument(
         "--fidelity-candidate-json",
+        action="append",
         default=None,
-        help="Optional pre-generated candidate BMS fidelity.rs verdict JSON for G10 offline/reuse scoring",
+        help="Repeatable per-format candidate BMS fidelity.rs verdict JSON (`<format>=<path>` or directory; bare path refused when >1 BMS format)",
     )
     parser.add_argument("--g11-prompts", type=int, default=4, help="Number of deterministic greedy prompts per G11 arm")
     parser.add_argument("--max-tokens", type=int, default=64, help="Max greedy generated tokens per prompt (default: 64)")
