@@ -170,6 +170,11 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook):
     return packed, {"hessian_weighted_relative_error": 1e-4 / bits}, {"hessian_rows": raw["count"]}
 
 
+def quantize_projections(items, **kwargs):
+    """The fork's batched entry point: the same bytes as one call per projection, in order."""
+    return [quantize_projection(weight, raw, **kwargs) for weight, raw in items]
+
+
 def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="mul1"):
     trellis, svh = packed["trellis"].cpu(), packed["svh"].cpu()
     bits, inputs, stored = trellis.shape[-1] // 16, trellis.shape[0] * 16, trellis.shape[1] * 16
@@ -199,7 +204,8 @@ class Codebook:
 def install(set_attribute=setattr):
     """Encode with the stand-in; every other fork module stays the pinned one."""
     real = fork.fork_module
-    stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection),
+    stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
+                                                quantize_projections=quantize_projections),
              "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct)}
     set_attribute(fork, "fork_module", lambda name: stubs.get(name) or real(name))
     set_attribute(fork, "codebook", Codebook)
