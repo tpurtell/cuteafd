@@ -36,7 +36,12 @@ def stub_fork(monkeypatch, errors=None):
     def reconstruct_core_projection(packed, shape, *, device, dtype, codebook):
         return (packed["trellis"].float() / 8).to(dtype).reshape(shape)
 
-    modules = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection),
+    def quantize_projections(items, **kwargs):
+        calls.append(("batch", len(items)))
+        return [quantize_projection(weight, raw, **kwargs) for weight, raw in items]
+
+    modules = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
+                                                  quantize_projections=quantize_projections),
                "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct_core_projection)}
     monkeypatch.setattr(fork, "fork_module", lambda name: modules[name])
     monkeypatch.setattr(fork, "codebook", lambda name: SimpleNamespace(
@@ -222,3 +227,67 @@ def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypa
     # A group dispatched before the failure was seen may also be taken; every lease is returned once.
     assert leases.released[0] == "g0" and sorted(leases.released) == leases.taken
     assert leases.events["g0"] is events[0] and all(leases.events[unit] in events for unit in leases.released)
+
+
+class Batched(synthetic.Codec):
+    """The synthetic codec with a batched entry point that records each call's size."""
+    def __init__(self):
+        self.calls = []
+
+    def encode_many(self, items, bits, device):
+        self.calls.append(len(items))
+        return [self.encode(weight, raw, bits, device) for weight, raw in items]
+
+
+def fit_layer_packed(codec, workers):
+    committed = {}
+    def commit(group, results):
+        committed[group] = {expert: fitted for expert, fitted in results}
+        return {}
+    combined, order, _ = fit_layer(workers, codec=codec, commit=commit)
+    return combined, order, committed
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_batched_expert_encode_matches_one_by_one(workers):
+    one, order, packed = fit_layer_packed(synthetic.Codec(), 1)
+    codec = Batched()
+    batched, batched_order, batched_packed = fit_layer_packed(codec, workers)
+    assert batched_order == order and torch.equal(batched, one)
+    assert batched_packed.keys() == packed.keys()
+    for group, experts in packed.items():
+        for expert, (parts, metrics, witnesses) in experts.items():
+            other_parts, other_metrics, other_witnesses = batched_packed[group][expert]
+            assert other_parts.keys() == parts.keys() and other_metrics == metrics and other_witnesses == witnesses
+            for part, tensors in parts.items():
+                assert all(torch.equal(tensors[key], other_parts[part][key]) for key in tensors)
+    # One stage of a 4-expert group is 4 projections here: one call each, never above the batch size.
+    assert codec.calls and all(2 <= size <= encode.ENCODE_BATCH for size in codec.calls)
+
+
+def test_expert_batches_are_split_at_the_batch_size(monkeypatch):
+    monkeypatch.setattr(encode, "ENCODE_BATCH", 3)
+    codec = Batched()
+    weight = torch.randn(4, 128, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    raw = raw_hessian(128)
+    items = [(f"m{index}", weight, raw) for index in range(7)]
+    results = encode.encode_experts(items, "cpu", codec=codec, minimum=1)
+    assert codec.calls == [3, 3]                                     # the lone tail encodes alone
+    alone = [encode.encode_expert(name, w, r, "cpu", codec=synthetic.Codec(), minimum=1) for name, w, r in items]
+    for result, single in zip(results, alone):
+        assert result.metrics == single.metrics and torch.equal(result.reconstruction, single.reconstruction)
+        assert all(torch.equal(result.packed[4][key], single.packed[4][key]) for key in single.packed[4])
+    with pytest.raises(ValueError, match="at least 512 effective rows"):
+        encode.encode_experts(items, "cpu", codec=codec, minimum=512)
+
+
+def test_fork_codec_batches_through_the_fork(monkeypatch):
+    calls = stub_fork(monkeypatch)
+    codec = encode.ForkCodec("fitq")
+    weight = torch.randn(8, 128, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    raw = raw_hessian(128)
+    many = codec.encode_many([(weight, raw), (weight, raw)], 4, "cpu")
+    assert calls[0] == ("batch", 2) and [call[:5] for call in calls[1:]] == [(4, 787, .025, "cpu", "fitq")] * 2
+    one = codec.encode(weight, raw, 4, "cpu")
+    for packed, record in many:
+        assert record == one[1] and all(torch.equal(packed[key], one[0][key]) for key in one[0])
