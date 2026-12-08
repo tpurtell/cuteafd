@@ -25,7 +25,9 @@ use cuteafd_loader::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    fs::{self, File, Permissions},
     ops::Range,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -41,46 +43,172 @@ fn path(name: &str) -> Result<PathBuf> {
         .into())
 }
 
+fn env(name: &str) -> Result<String> {
+    std::env::var(name).with_context(|| format!("required qualification variable {name}"))
+}
+
+fn digest_spelling(expected: &str, hex_digits: usize) -> Result<String> {
+    ensure!(
+        expected.len() == hex_digits && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "qualification expected digest must contain {hex_digits} hexadecimal digits"
+    );
+    Ok(expected.to_ascii_lowercase())
+}
+
+fn digest_env(name: &str, hex_digits: usize) -> Result<String> {
+    digest_spelling(&env(name)?, hex_digits).with_context(|| format!("invalid {name}"))
+}
+
 fn check_digest(path: &Path, expected: &str) -> Result<()> {
-    let mut file = std::fs::File::open(path)?;
+    let expected = digest_spelling(expected, 64)?;
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hash = Sha256::new();
     std::io::copy(&mut file, &mut hash)?;
     ensure!(
         format!("{:x}", hash.finalize()) == expected,
-        "qualification role digest mismatch: {}",
+        "qualification digest mismatch: {}",
         path.display()
     );
     Ok(())
+}
+
+fn read_pinned_json(path: &Path, expected: &str) -> Result<serde_json::Value> {
+    let expected = digest_spelling(expected, 64)?;
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == expected,
+        "qualification digest mismatch: {}",
+        path.display()
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Stage an isolated, read-only copy in the authorized private scratch root.
+/// The TempDir's lifetime covers library use and its empty sibling namespace
+/// also excludes host-ISA redirection to a different installed DSO.
+struct PrivateRole {
+    _directory: tempfile::TempDir,
+    library: PathBuf,
+}
+
+impl PrivateRole {
+    fn stage() -> Result<Self> {
+        let source = path("LFM3_BMS_NATIVE_LIB")?;
+        let expected = digest_env("LFM3_BMS_NATIVE_SHA256", 64)?;
+        let directory = tempfile::Builder::new()
+            .prefix("lfm3-bms-role-")
+            .tempdir_in(path("LFM3_BMS_ROLE_SCRATCH")?)?;
+        let library = directory.path().join("libcuteafd_native.so");
+        {
+            let mut input = File::open(&source)?;
+            let mut output = File::create_new(&library)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            output.set_permissions(Permissions::from_mode(0o400))?;
+        }
+        // Hash the private read-only copy, not the original pathname.
+        check_digest(&library, &expected)?;
+        ensure!(
+            cuteafd_ffi::host_isa::native_library(&library) == library,
+            "private role unexpectedly selected a different native variant"
+        );
+        Ok(Self {
+            _directory: directory,
+            library,
+        })
+    }
 }
 
 struct Fixtures {
     checkpoint: Checkpoint,
     manifest: serde_json::Value,
     tokens: Vec<u32>,
+    vocab: usize,
 }
 
 impl Fixtures {
     fn open() -> Result<Self> {
-        let manifest = path("LFM3_TEST_PROGRAMS")?;
-        check_digest(&manifest, &std::env::var("LFM3_BMS_MANIFEST_SHA256")?)?;
-        let manifest = programs::manifest(&manifest)?;
+        let manifest_path = path("LFM3_TEST_PROGRAMS")?;
+        // Read pinned JSON once; selected inventory validates its actual ABI.
+        let manifest =
+            read_pinned_json(&manifest_path, &digest_env("LFM3_BMS_MANIFEST_SHA256", 64)?)?;
         ensure!(
-            manifest["sparkinfer_revision"] == std::env::var("LFM3_BMS_PIN")?,
+            manifest["sparkinfer_revision"] == digest_env("LFM3_BMS_PIN", 40)?,
             "qualification pin mismatch"
         );
-        let snapshot = path("LFM3_TEST_SNAPSHOT")?;
-        let checkpoint = Checkpoint::open(&snapshot)?;
-        let windows: serde_json::Value =
-            serde_json::from_reader(std::fs::File::open(path("LFM3_BMS_WINDOWS")?)?)?;
+
+        let snapshot = fs::canonicalize(path("LFM3_TEST_SNAPSHOT")?)?;
+        let revision = digest_env("LFM3_BMS_SNAPSHOT_REVISION", 40)?;
+        let expected_suffix = PathBuf::from("models--LiquidAI--LFM3-1.7B-NVFP4")
+            .join("snapshots")
+            .join(&revision);
         ensure!(
-            windows["family"] == "lfm3" && windows["checkpoint"] == "LiquidAI/LFM3-1.7B",
-            "qualification requires the real LFM3 vendor window"
+            snapshot.ends_with(expected_suffix),
+            "qualification requires pinned LFM3 NVFP4 HF snapshot"
+        );
+        let config = read_pinned_json(
+            &snapshot.join("config.json"),
+            &digest_env("LFM3_BMS_CONFIG_SHA256", 64)?,
+        )?;
+        ensure!(
+            config["model_type"] == "lfm3"
+                && config["quantization_config"]["quant_algo"] == "NVFP4",
+            "qualification target config is not the published LFM3 NVFP4 variant"
+        );
+        check_digest(
+            &snapshot.join("model.safetensors"),
+            &digest_env("LFM3_BMS_CHECKPOINT_SHA256", 64)?,
+        )?;
+        let checkpoint = Checkpoint::open(&snapshot)?;
+        ensure!(
+            checkpoint.config == config && checkpoint.missing_shards.is_empty(),
+            "qualification checkpoint configuration or inventory differs"
+        );
+        let vocab = Config::parse(&checkpoint)?.vocab_size;
+
+        let windows = read_pinned_json(
+            &path("LFM3_BMS_WINDOWS")?,
+            &digest_env("LFM3_BMS_WINDOWS_SHA256", 64)?,
+        )?;
+        let reference = &windows["reference_snapshot"];
+        ensure!(
+            windows["family"] == "lfm3"
+                && windows["checkpoint"] == "LiquidAI/LFM3-1.7B"
+                && reference["checkpoint"] == windows["checkpoint"]
+                && reference["snapshot_revision"] == digest_env("LFM3_BMS_REFERENCE_REVISION", 40)?
+                && reference["config_sha256"]
+                    == digest_env("LFM3_BMS_REFERENCE_CONFIG_SHA256", 64)?,
+            "qualification requires the pinned LFM3 vendor reference window"
+        );
+        // The published target's declared base model must be this reference,
+        // not another checkpoint that merely shares a tokenizer.
+        let card = fs::read_to_string(snapshot.join("README.md"))?;
+        let expected_base = format!(
+            "base_model: {}",
+            windows["checkpoint"]
+                .as_str()
+                .context("missing checkpoint name")?
+        );
+        ensure!(
+            card.lines().next() == Some("---"),
+            "invalid model card front matter"
+        );
+        ensure!(
+            card.lines()
+                .skip(1)
+                .take_while(|line| *line != "---")
+                .any(|line| line.trim() == expected_base),
+            "qualification target does not declare the pinned reference as its base model"
         );
         let tokenizer = windows["tokenizer_sha256"]
             .as_str()
             .context("missing tokenizer digest")?;
+        ensure!(
+            reference["tokenizer_sha256"] == tokenizer,
+            "reference window tokenizer identities differ"
+        );
         check_digest(&snapshot.join("tokenizer.json"), tokenizer)?;
-        let id = std::env::var("LFM3_BMS_WINDOW")?;
+        let id = env("LFM3_BMS_WINDOW")?;
         let window = windows["windows"]
             .as_array()
             .context("missing windows")?
@@ -89,13 +217,14 @@ impl Fixtures {
             .context("unknown LFM3 qualification window")?;
         let tokens: Vec<u32> = serde_json::from_value(window["tokens"].clone())?;
         ensure!(
-            tokens.len() > CONTEXT && tokens.iter().all(|&t| t < 128000),
+            tokens.len() > CONTEXT && tokens.iter().all(|&t| (t as usize) < vocab),
             "qualification needs a real window covering the 8192 boundary and continuation"
         );
         Ok(Self {
             checkpoint,
             manifest,
             tokens,
+            vocab,
         })
     }
 
@@ -221,6 +350,33 @@ fn solve(
 #[ignore = "requires real checkpoint, linked manifest and vendor fidelity window; CPU only"]
 fn bms_qualification_dry_run() -> Result<()> {
     let fixtures = Fixtures::open()?;
+    // Verify the copied linked artifact without loading or executing it.
+    let _role = PrivateRole::stage()?;
+    // Exercise the actual shared seal planner on real token slices.
+    for frontier in [64, 65, 128, CONTEXT] {
+        let mut start = 0;
+        let mut packed = Vec::new();
+        let mut sealed = Vec::new();
+        while start < frontier {
+            let end = cuteafd_core::prefill_unit_end(start, frontier, ROWS)?;
+            let seals = cuteafd_core::prefill_seals(start..end, frontier)?;
+            packed.extend_from_slice(&fixtures.tokens[start..end]);
+            sealed.extend(seals.before);
+            sealed.extend(seals.after);
+            start = end;
+        }
+        assert_eq!(packed, fixtures.tokens[..frontier]);
+        assert_eq!(sealed, (0..frontier / 64).collect::<Vec<_>>());
+        let resume = cuteafd_core::prefill_unit_end(frontier, frontier + 1, ROWS)?;
+        assert_eq!(resume, frontier + 1);
+        let next = cuteafd_core::prefill_seals(frontier..resume, resume)?;
+        assert!(next.is_empty());
+        println!(
+            "dry-run real frontier {frontier}: {} sealed pages; next token {}",
+            sealed.len(),
+            fixtures.tokens[frontier]
+        );
+    }
     for world in [1, 2] {
         for full in ["i4m", "i8:i4m"] {
             let (formats, inv) = fixtures.inventory(world, full)?;
@@ -234,9 +390,6 @@ fn bms_qualification_dry_run() -> Result<()> {
             assert_eq!(capacity.pages, SLOTS * CONTEXT / 64);
             assert_eq!(plan.served_context(), CONTEXT as u64);
             assert_eq!(admission.ranks.len(), world);
-            for frontier in [64, 65, 128, CONTEXT] {
-                assert!(fixtures.tokens.get(..frontier).is_some());
-            }
             let mut denied = samples;
             denied[world - 1].0 = 256 << 20;
             assert!(solve(&fixtures, formats, &denied, host, inv.scratch_bytes, None).is_err());
@@ -291,19 +444,25 @@ fn append(
 fn bms_qualification_native_prefix_probe() -> Result<()> {
     // No driver load until all fixture, authorization, and role-digest checks pass.
     ensure!(
-        std::env::var("LFM3_BMS_PHYSICAL")?.as_str() == "authorized",
+        env("LFM3_BMS_PHYSICAL")?.as_str() == "authorized",
         "physical qualification not authorized"
     );
     let f = Fixtures::open()?;
-    let devices = std::env::var("LFM3_BMS_DEVICES")?
+    let devices = env("LFM3_BMS_DEVICES")?
         .split(',')
         .map(str::parse::<i32>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let (formats, inv) = f.inventory(devices.len(), &std::env::var("LFM3_BMS_FULL")?)?;
-    let lib_path = path("LFM3_BMS_NATIVE_LIB")?;
-    check_digest(&lib_path, &std::env::var("LFM3_BMS_NATIVE_SHA256")?)?;
-    // SAFETY: verified private linked-role artifact explicitly selected by the operator.
-    let library = unsafe { NativeLibrary::load(&lib_path) }?;
+    let (formats, inv) = f.inventory(devices.len(), &env("LFM3_BMS_FULL")?)?;
+    let role = PrivateRole::stage()?;
+    // SAFETY: operator selected the trusted, ABI-compatible native build by
+    // digest; the same verified read-only private copy is loaded. NativeLibrary
+    // checks bootstrap symbols/geometry, and program binding verifies the
+    // selected manifest contracts/symbols before any rank launch.
+    let library = unsafe { NativeLibrary::load(&role.library) }?;
+    ensure!(
+        library.loaded_path() == role.library,
+        "native role path drift"
+    );
     let programs = library
         .programs()?
         .with_manifest_value(f.manifest.clone())?;
@@ -404,7 +563,7 @@ fn bms_qualification_native_prefix_probe() -> Result<()> {
         Some(0..rows.len()),
     )?;
     ensure!(
-        direct.len() == rows.len() * 128000
+        direct.len() == rows.len() * f.vocab
             && direct
                 .iter()
                 .zip(&resumed)
