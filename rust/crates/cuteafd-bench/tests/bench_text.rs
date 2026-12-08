@@ -7,10 +7,11 @@
 //! (`src/context.rs`: `listen: OnceLock<SocketAddr>`, set once by `seal()`), and the
 //! runner drives the run started here at that sealed address (`src/runner.rs`).
 #[path = "all/common/mod.rs"] mod common;
-use common::fast_signalled_gated_engine;
+use common::fast_rearmable_gated_engine;
 use cuteafd_api::openai::{auth::ApiKey, router_with_console, ConsoleHub, NativeLimits, NativeRequest};
 use cuteafd_bench::store::Store;
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -29,7 +30,7 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runs_allow_console_text_and_clear_it_on_finish_and_cancel() {
     let (queue, receive) = mpsc::channel::<NativeRequest>(16);
-    let (first_arrived, release_first) = fast_signalled_gated_engine(receive);
+    let (first_arrived, release_first, arm) = fast_rearmable_gated_engine(receive);
     // The server as launched without --console-text: text off by default.
     let hub = ConsoleHub::new(false);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
@@ -60,24 +61,30 @@ async fn runs_allow_console_text_and_clear_it_on_finish_and_cancel() {
         };
         // A run that is cancelled: text is allowed while it holds the server
         // and cleared once the cancel lands.
+        arm.store(true, Ordering::SeqCst);
         let id = start();
-        first_arrived.recv_timeout(Duration::from_secs(60)).unwrap();
+        first_arrived.recv_timeout(Duration::from_secs(300)).unwrap();
         assert!(hub.text_enabled(), "a run must allow console text");
         agent.post(&format!("{base}/v1/bench/runs/{id}/cancel")).set("Authorization", "Bearer integration-test-key").call().unwrap();
         let _ = release_first.send(());
-        assert!(wait_until(Duration::from_secs(30), || !hub.text_enabled()), "text stayed on after cancel");
+        assert!(wait_until(Duration::from_secs(300), || !hub.text_enabled()), "text stayed on after cancel");
         let report = status(&id);
         assert_eq!(report["status"], "cancelled", "{report:#}");
         // A run that finishes clears it the same way.
+        // Its first request is held too, so the run is provably still in flight
+        // when text is checked, then released to finish.
+        arm.store(true, Ordering::SeqCst);
         let id = start();
+        first_arrived.recv_timeout(Duration::from_secs(300)).unwrap();
         assert!(hub.text_enabled(), "a run must allow console text");
-        let finished = wait_until(Duration::from_secs(120), || {
+        let _ = release_first.send(());
+        let finished = wait_until(Duration::from_secs(300), || {
             !matches!(status(&id)["status"].as_str(), Some("running"))
         });
         assert!(finished, "the run did not finish");
         let report = status(&id);
         assert_eq!(report["status"], "done", "{report:#}");
-        assert!(wait_until(Duration::from_secs(30), || !hub.text_enabled()),
+        assert!(wait_until(Duration::from_secs(300), || !hub.text_enabled()),
             "text stayed on after the run finished");
     }).await.unwrap();
 }

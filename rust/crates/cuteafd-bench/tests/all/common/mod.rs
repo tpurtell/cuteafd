@@ -2,6 +2,8 @@
 //! real OpenAI router that streams 2 ms tokens and answers benchmark probes
 //! with fake rows.
 use cuteafd_api::openai::{InferenceChunk, InferenceFinishReason, NativeRequest, PromptUsage};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -64,6 +66,33 @@ pub fn fast_signalled_gated_engine(
     let (release_tx, first_request) = std::sync::mpsc::channel();
     fake_engine_with_timing(receive, Duration::ZERO, 8, Some(first_request), Some(arrived_tx));
     (arrived_rx, release_tx)
+}
+
+/// A fast worker whose next request is held on demand: `arm.store(true)` before a run
+/// starts holds that run's first request (signalled on the returned receiver) until a
+/// unit is sent on the returned sender. Every run can then be observed in flight with
+/// no timing assumption, however long the test thread is descheduled.
+#[allow(dead_code)]
+pub fn fast_rearmable_gated_engine(
+    mut receive: mpsc::Receiver<NativeRequest>,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let arm = Arc::new(AtomicBool::new(false));
+    let (inner_tx, inner_rx) = mpsc::channel::<NativeRequest>(16);
+    fake_engine_with_timing(inner_rx, Duration::ZERO, 8, None, None);
+    let armed = arm.clone();
+    std::thread::spawn(move || {
+        while let Some(job) = receive.blocking_recv() {
+            if armed.swap(false, Ordering::SeqCst) {
+                let _ = arrived_tx.send(());
+                // Dropping the test sender on panic also releases the worker.
+                if release_rx.recv().is_err() { return; }
+            }
+            if inner_tx.blocking_send(job).is_err() { return; }
+        }
+    });
+    (arrived_rx, release_tx, arm)
 }
 
 fn fake_engine_with_timing(
