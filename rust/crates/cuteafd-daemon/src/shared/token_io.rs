@@ -352,10 +352,10 @@ impl<'a> TokenEmbedding<'a> {
             && storage.buffer.flags & cuteafd_ffi::CUTEAFD_HOST_BUFFER_FLAG_PINNED != 0
             && storage.buffer.flags & cuteafd_ffi::CUTEAFD_HOST_BUFFER_FLAG_MAPPED != 0,
             "host embedding backing differs from admitted pinned bytes");
-        let physical: Vec<_> = ranks.iter().map(|d| d.id).collect();
-        let devices = CoordinatorDevices::new(&physical)?;
         ensure!(!ranks.is_empty() && ranks.iter().all(|d| std::ptr::eq(d.library, self.library)),
             "host embedding alias verification requires admitted coordinator devices");
+        let physical: Vec<_> = ranks.iter().map(|d| d.id).collect();
+        let devices = CoordinatorDevices::new(&physical)?;
         let mut census = crate::shared::memory::receipts::Census::default();
         census.owners(vec![self.table_receipt(devices, receipt_prefix, receipt_name)?]);
         ensure!(census.receipts.len() == 1
