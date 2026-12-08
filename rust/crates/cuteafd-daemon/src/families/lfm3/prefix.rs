@@ -6,7 +6,7 @@ use crate::shared::{
     prefix::{view, PrefixCopies, Reader},
     qwen::scheduler,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{
     BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy,
 };
