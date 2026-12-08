@@ -269,6 +269,10 @@ fn packed_program_inventory(split: bool, formats: Step5KvFormats) -> Vec<(String
         ("pack_int_kv_plane_i8", PackedRows), ("pack_int_kv_plane_i4", PackedRows),
         ("swa_attention_kv_i8", SequenceLocal), ("csa_attention_kv_i8", SequenceLocal),
         ("csa_attention_kv_i8_i4", SequenceLocal), ("csa_attention_kv_i4", SequenceLocal),
+        // BMS CSA pages (#417): their readers and seals run per member (a BMS launch never packs).
+        ("csa_attention_kv_i4m", SequenceLocal), ("csa_attention_kv_i8_i4m", SequenceLocal),
+        ("bms_seal_kv_i4m", SequenceLocal), ("bms_seal_from_kv_i4m", SequenceLocal),
+        ("bms_seal_kv_i8_i4m", SequenceLocal), ("bms_seal_from_kv_i8_i4m", SequenceLocal),
     ];
     std::iter::once("step5").chain(split.then_some("step52")).flat_map(|namespace|
         PACKED_PROGRAM_ROLES.iter().chain(&candidate_roles)
@@ -1499,6 +1503,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// #417: a BMS CSA launch loads its reader and both seals (and the readers' `*_live` twins);
+    /// each has an explicit sequence-local role, so the inventory check passes for exactly them.
+    #[test]
+    fn bms_csa_programs_have_sequence_local_roles() {
+        use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::SequenceLocal};
+        use cuteafd_core::GqaPlaneServingLayout::{Fp8, I4m, I8I4m};
+        for (full, tag, planes) in [(I4m, "i4m", &["i4"][..]), (I8I4m, "i8_i4m", &["i8", "i4"][..])] {
+            let formats = Step5KvFormats { full, sliding: Fp8 };
+            let owned = packed_program_inventory(false, formats);
+            let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
+            let bms = [format!("step5_csa_attention_kv_{tag}"), format!("step5_bms_seal_kv_{tag}"),
+                format!("step5_bms_seal_from_kv_{tag}")];
+            for name in &bms {
+                assert_eq!(inventory.iter().find(|(n, _)| n == name).map(|(_, role)| *role), Some(SequenceLocal), "{name}");
+            }
+            let base = PACKED_PROGRAM_ROLES.iter().map(|(suffix, _)| format!("step5_{suffix}"));
+            let writers = planes.iter().map(|code| format!("step5_pack_int_kv_plane_{code}"));
+            let twin = format!("step5_csa_attention_kv_{tag}_live");
+            let loaded = base.chain(writers).chain(bms.iter().cloned()).chain([twin]).collect::<Vec<_>>();
+            let loaded = loaded.iter().map(String::as_str).filter(|name| formats.program_enabled(name)).collect::<Vec<_>>();
+            assert!(validate_program_inventory(packed_required(&loaded), &inventory).is_ok(), "{tag}");
+        }
     }
 
     #[test]
