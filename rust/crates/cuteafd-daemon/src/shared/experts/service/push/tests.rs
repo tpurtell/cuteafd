@@ -224,7 +224,8 @@ fn spark_exl3_ring_to_shared_owner_is_mount_exact_and_drops_before_retry() -> Re
             }
             expected.push(image);
         }
-        let socket = root.path().join(if fail { "failed.sock" } else { "good.sock" }).to_string_lossy().into_owned();
+        let sockets = crate::shared::experts::service::short_socket_dir()?;
+        let socket = sockets.path().join(if fail { "failed.sock" } else { "good.sock" }).to_string_lossy().into_owned();
         let listener = Listener::bind(&socket)?;
         let sources = checked.plan.files.iter().map(|name| std::fs::read(root.path().join(name)))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -322,7 +323,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
 
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::shared::experts::service::short_socket_dir()?;
     let slot_bytes = 4096usize;
     let slots = 4usize;
 

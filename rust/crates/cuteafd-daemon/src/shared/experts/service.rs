@@ -687,6 +687,14 @@ fn log_spark_memory_if_enabled(
     }
 }
 
+/// A test's Unix socket directory: a short unique name under `/tmp`, removed when the guard
+/// drops. A socket path must fit `sockaddr_un.sun_path` (108 bytes), which a deep TMPDIR (the CPU
+/// gate's, which grows with its task slug) or a fixture directory can exceed.
+#[cfg(test)]
+pub(crate) fn short_socket_dir() -> anyhow::Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new().prefix("cs").tempdir_in("/tmp")?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

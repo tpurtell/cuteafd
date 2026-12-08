@@ -69,7 +69,8 @@ fn exlr8_ring_commit_corruption_and_failure_drain_before_mount() -> Result<()> {
         if !packer.is_empty() {
             packed.push(packer.finish().0);
         }
-        let socket = root
+        let sockets = crate::shared::experts::service::short_socket_dir()?;
+        let socket = sockets
             .path()
             .join(format!("native-{outcome}.sock"))
             .to_string_lossy()

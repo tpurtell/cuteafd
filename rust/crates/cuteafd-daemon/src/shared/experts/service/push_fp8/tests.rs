@@ -82,7 +82,8 @@ fn native_ring_commit_failure_and_scalar_rejection_drop_before_mount_barrier() -
         if !packer.is_empty() {
             packed.push(packer.finish().0);
         }
-        let socket = root
+        let sockets = crate::shared::experts::service::short_socket_dir()?;
+        let socket = sockets
             .path()
             .join(format!("native-{outcome}.sock"))
             .to_string_lossy()

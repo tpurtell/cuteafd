@@ -123,7 +123,8 @@ fn native_planes_ring_exact_commit_and_failed_transactions_drain_before_mount() 
                 }
             }
             if !packer.is_empty() { packed.push(packer.finish().0); }
-            let socket = root.path().join("n.sock").to_string_lossy().into_owned();
+            let sockets = crate::shared::experts::service::short_socket_dir()?;
+            let socket = sockets.path().join("n.sock").to_string_lossy().into_owned();
             let listener = Listener::bind(&socket)?;
             let control = std::net::TcpListener::bind("127.0.0.1:0")?;
             let mut worker = TcpStream::connect(control.local_addr()?)?;
