@@ -315,3 +315,18 @@ def test_the_identity_pins_the_transformers_source_the_adapter_executes(adapter,
     monkeypatch.setattr(modeling_glm5_next, "__file__", str(copy))
     with pytest.raises(ValueError, match="not imported from the pinned Transformers source"):
         adapter.pins()
+
+
+def test_the_dsa_witness_joins_consecutive_windows_of_one_heldout_record():
+    """A windowed corpus caps every record at its window, below index_topk + index_kpool on the real
+    model; the witness then joins consecutive windows of one source record, never across sources."""
+    def window(source, index, start, count):
+        return dict(id=f"{source}/w{index:02d}", input_ids=list(range(start, start + count)))
+    records = [dict(id="agentic-1", input_ids=list(range(900))),
+               window("lc-a", 0, 0, 2048), window("lc-a", 1, 2048, 3),
+               window("lc-b", 0, 10_000, 2048), window("lc-b", 1, 12_048, 2048)]
+    joined = glm5_flash._joined_windows(records, 2052)
+    assert joined == list(range(10_000, 14_096))
+    assert glm5_flash._joined_windows(records[:3], 2052) is None
+    skipped = [window("lc-c", 0, 0, 2048), window("lc-c", 2, 4096, 2048)]
+    assert glm5_flash._joined_windows(skipped, 2052) is None

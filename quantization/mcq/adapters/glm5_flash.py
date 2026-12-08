@@ -50,6 +50,26 @@ ORIGINAL_CORE_DTYPE = "BF16"
 flash = fork_module("utils.glm5_flash_core")
 
 
+def _joined_windows(records, cutoff):
+    """The first run of consecutive windows (``<source>/wNN``, NN counting up) of one windowed
+    held-out record reaching ``cutoff`` tokens, joined. Windows tile the rendered source with no gap
+    or overlap, so the run is a real held-out prompt prefix; a windowed corpus has no single record
+    longer than its 2,048-token window."""
+    run, previous = [], None
+    for record in records:
+        source, marker, window = record["id"].rpartition("/w")
+        key = (source, int(window)) if marker and source and window.isdigit() else None
+        if key is None:
+            run, previous = [], None
+            continue
+        if previous is None or key != (previous[0], previous[1] + 1):
+            run = []
+        run, previous = run + list(record["input_ids"]), key
+        if len(run) >= cutoff:
+            return run
+    return None
+
+
 class _LeaseSource(flash.GlmFlashBF16Source):
     """The fork's block materialization, reading one lease's tensors instead of shards."""
 
@@ -531,6 +551,8 @@ class Adapter:
         cutoff = self.config["index_topk"] + self.config["index_kpool"]
         rows = [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
         witness = next((record["input_ids"] for record in records if len(record["input_ids"]) >= cutoff), None)
+        if witness is None:
+            witness = _joined_windows(records, cutoff)
         if witness is None:
             raise ValueError(f"no held-out record reaches the {cutoff}-token DSA witness length")
         return [*rows, torch.tensor(witness[-cutoff:])]
