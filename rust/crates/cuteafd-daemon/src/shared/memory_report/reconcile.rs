@@ -4,7 +4,17 @@ use super::*;
 use crate::shared::placement::preweight::PreweightRankWitness;
 use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommittedSparkRemoteArena {
+    arena_bytes: u64,
+    registration_bytes: u64,
+    token: u64,
+}
+
+static REMOTE_ARENA_TELEMETRY_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 fn records() -> &'static Mutex<Value> {
     static RECORDS: OnceLock<Mutex<Value>> = OnceLock::new();
@@ -18,6 +28,292 @@ fn records() -> &'static Mutex<Value> {
 fn workers() -> &'static Mutex<BTreeMap<u32, Value>> {
     static WORKERS: OnceLock<Mutex<BTreeMap<u32, Value>>> = OnceLock::new();
     WORKERS.get_or_init(Default::default)
+}
+
+/// Committed post-`RACT` Spark RemoteArena allocations indexed by `(rank, owner)`.
+///
+/// Kept separate from `workers()` (which captures pre-`RACT` `ModelAdmissionResponse` snapshots
+/// before `HostTier::build` or Remote Engram runs `b"RACT"`) so post-`RACT` commits and
+/// releases merge cleanly into `provenance.owner_ledger.runtime.detail.allocations` with zero
+/// double-counting and without disturbing the pre-`RACT` `delta_vs_measured` interval.
+fn remote_arenas(
+) -> &'static Mutex<BTreeMap<(u32, cuteafd_core::remote_arena::RemoteArenaOwner), CommittedSparkRemoteArena>> {
+    static REMOTE_ARENAS: OnceLock<
+        Mutex<BTreeMap<(u32, cuteafd_core::remote_arena::RemoteArenaOwner), CommittedSparkRemoteArena>>,
+    > = OnceLock::new();
+    REMOTE_ARENAS.get_or_init(Default::default)
+}
+
+/// RAII handle keeping committed post-`RACT` Spark RemoteArena allocations visible in
+/// `memory_reconciliation` until the owning coordinator session/engine releases or drops.
+pub(crate) struct RemoteArenaTelemetryGuard {
+    owner: cuteafd_core::remote_arena::RemoteArenaOwner,
+    ranks: Vec<u32>,
+    token: u64,
+}
+
+impl Drop for RemoteArenaTelemetryGuard {
+    fn drop(&mut self) {
+        let mut removed = false;
+        {
+            let mut map = remote_arenas().lock().unwrap_or_else(|e| e.into_inner());
+            for &rank in &self.ranks {
+                if map
+                    .get(&(rank, self.owner))
+                    .is_some_and(|entry| entry.token == self.token)
+                {
+                    map.remove(&(rank, self.owner));
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            sync_records_remote_arenas();
+        }
+    }
+}
+
+/// Records committed post-`RACT` per-Spark arena and registration metadata bytes for `owner`
+/// (`remote-arena/kv` or `remote-arena/engram`, plus `remote-arena/registration`) into
+/// `memory_reconciliation` and returns an RAII guard that removes them cleanly on drop/release.
+pub(crate) fn record_spark_remote_arena(
+    owner: cuteafd_core::remote_arena::RemoteArenaOwner,
+    ranks: &[(u32, u64, u64)],
+) -> RemoteArenaTelemetryGuard {
+    let token = REMOTE_ARENA_TELEMETRY_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut tracked_ranks = Vec::with_capacity(ranks.len());
+    {
+        let mut map = remote_arenas().lock().unwrap_or_else(|e| e.into_inner());
+        for &(rank, arena_bytes, registration_bytes) in ranks {
+            if arena_bytes == 0 && registration_bytes == 0 {
+                continue;
+            }
+            map.insert(
+                (rank, owner),
+                CommittedSparkRemoteArena {
+                    arena_bytes,
+                    registration_bytes,
+                    token,
+                },
+            );
+            tracked_ranks.push(rank);
+        }
+    }
+    sync_records_remote_arenas();
+    RemoteArenaTelemetryGuard {
+        owner,
+        ranks: tracked_ranks,
+        token,
+    }
+}
+
+fn aggregate_remote_arenas_by_rank(
+    map: &BTreeMap<(u32, cuteafd_core::remote_arena::RemoteArenaOwner), CommittedSparkRemoteArena>,
+) -> BTreeMap<u32, (cuteafd_core::remote_arena::RemoteArenaAccounting, u64)> {
+    use cuteafd_core::remote_arena::RemoteArenaAccounting;
+    let mut out: BTreeMap<u32, (RemoteArenaAccounting, u64)> = BTreeMap::new();
+    for (&(rank, owner), &entry) in map {
+        let (acct, reg_allocs) = out.entry(rank).or_default();
+        let piece = RemoteArenaAccounting::for_arena(owner, entry.arena_bytes, entry.registration_bytes);
+        acct.add_assign(piece);
+        if entry.registration_bytes > 0 {
+            *reg_allocs = reg_allocs.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn snapshot_remote_arenas_by_rank(
+) -> BTreeMap<u32, (cuteafd_core::remote_arena::RemoteArenaAccounting, u64)> {
+    let map = remote_arenas().lock().unwrap_or_else(|e| e.into_inner());
+    aggregate_remote_arenas_by_rank(&map)
+}
+
+#[cfg(test)]
+pub(crate) fn test_remote_arena_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_remote_arenas_for_test(
+) -> BTreeMap<u32, (cuteafd_core::remote_arena::RemoteArenaAccounting, u64)> {
+    snapshot_remote_arenas_by_rank()
+}
+
+#[cfg(test)]
+pub(crate) fn capture_with_current_remote_arenas_for_test(
+    stage: &str,
+    inputs: &Value,
+    worker_samples: &BTreeMap<u32, Value>,
+    sample_device: &impl Fn(i32) -> anyhow::Result<Option<(usize, usize, usize)>>,
+    graph_charge: &impl Fn(i32, Option<(usize, usize, usize)>) -> Option<(u64, u64)>,
+) -> Option<Value> {
+    let remote_arena_samples = snapshot_remote_arenas_by_rank();
+    capture_with_remote_arenas(
+        stage,
+        inputs,
+        worker_samples,
+        &remote_arena_samples,
+        sample_device,
+        graph_charge,
+    )
+}
+
+fn is_remote_arena_owner_scope(scope: &str) -> bool {
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+    matches!(
+        scope,
+        OWNER_REMOTE_ARENA_KV | OWNER_REMOTE_ARENA_ENGRAM | OWNER_REMOTE_ARENA_REGISTRATION
+    )
+}
+
+/// Merges committed post-`RACT` per-Spark `RemoteArenaAccounting` into
+/// `owner_ledger.runtime.detail.allocations` with zero double-counting and clean removal on
+/// teardown.
+fn merge_remote_arena_allocations_in_value(
+    owner_ledger: &mut Value,
+    rank: u32,
+    remote_arena: Option<(cuteafd_core::remote_arena::RemoteArenaAccounting, u64)>,
+) {
+    use cuteafd_core::expert_geometry::SparkAllocationTerm;
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let active = remote_arena.filter(|(acct, _)| acct.total_bytes() > 0);
+    if active.is_none() {
+        // On release/teardown, strip any previously merged `remote-arena/*` terms without
+        // fabricating synthetic fields on minimal non-RemoteArena worker ledgers.
+        if let Some(allocs) = owner_ledger
+            .get_mut("runtime")
+            .and_then(|v| v.get_mut("detail"))
+            .and_then(|v| v.get_mut("allocations"))
+            .and_then(Value::as_array_mut)
+        {
+            allocs.retain(|item| {
+                !item
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_remote_arena_owner_scope)
+            });
+        }
+        return;
+    }
+
+    let (acct, reg_allocs) = active.expect("checked Some above");
+    debug_assert_eq!(acct.other_bytes(), 0);
+    if !owner_ledger.is_object() {
+        *owner_ledger = json!({
+            "rank": rank,
+            "runtime": { "detail": { "allocations": [] } }
+        });
+    }
+    let ledger = owner_ledger.as_object_mut().expect("initialized object");
+    let runtime = ledger
+        .entry("runtime")
+        .or_insert_with(|| json!({}));
+    if !runtime.is_object() {
+        *runtime = json!({});
+    }
+    let detail = runtime
+        .as_object_mut()
+        .expect("runtime object")
+        .entry("detail")
+        .or_insert_with(|| json!({}));
+    if !detail.is_object() {
+        *detail = json!({});
+    }
+    let allocs_val = detail
+        .as_object_mut()
+        .expect("detail object")
+        .entry("allocations")
+        .or_insert_with(|| json!([]));
+    if !allocs_val.is_array() {
+        *allocs_val = json!([]);
+    }
+    let allocs = allocs_val.as_array_mut().expect("allocations array");
+    allocs.retain(|item| {
+        !item
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(is_remote_arena_owner_scope)
+    });
+
+    if acct.kv_bytes > 0 {
+        allocs.push(json!(SparkAllocationTerm {
+            space: "pinned".into(),
+            scope: OWNER_REMOTE_ARENA_KV.into(),
+            tensor: None,
+            format: None,
+            bytes: acct.kv_bytes,
+            allocations: 1,
+            method: "committed post-RACT Spark RemoteArena arena bytes".into(),
+        }));
+    }
+    if acct.engram_bytes > 0 {
+        allocs.push(json!(SparkAllocationTerm {
+            space: "pinned".into(),
+            scope: OWNER_REMOTE_ARENA_ENGRAM.into(),
+            tensor: None,
+            format: None,
+            bytes: acct.engram_bytes,
+            allocations: 1,
+            method: "committed post-RACT Spark RemoteArena arena bytes".into(),
+        }));
+    }
+    if acct.registration_bytes > 0 {
+        allocs.push(json!(SparkAllocationTerm {
+            space: "pinned".into(),
+            scope: OWNER_REMOTE_ARENA_REGISTRATION.into(),
+            tensor: None,
+            format: None,
+            bytes: acct.registration_bytes,
+            allocations: reg_allocs.max(1),
+            method: "committed post-RACT Spark RemoteArena RDMA registration metadata (RemoteArenaAccounting)".into(),
+        }));
+    }
+}
+
+fn sync_snapshot_remote_arenas(
+    snapshot: &mut Value,
+    by_rank: &BTreeMap<u32, (cuteafd_core::remote_arena::RemoteArenaAccounting, u64)>,
+) {
+    for stage in ["ready", "first_request"] {
+        let Some(rows) = snapshot
+            .get_mut(stage)
+            .and_then(|s| s.get_mut("devices"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for row in rows {
+            let rank = row
+                .get("rank")
+                .and_then(Value::as_u64)
+                .and_then(|r| u32::try_from(r).ok())
+                .or_else(|| {
+                    row.get("device")
+                        .and_then(Value::as_str)
+                        .and_then(|d| d.strip_prefix("spark"))
+                        .and_then(|n| n.trim_start_matches('.').parse::<u32>().ok())
+                });
+            let Some(rank) = rank else { continue };
+            let Some(prov) = row.get_mut("provenance").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let ledger = prov.entry("owner_ledger").or_insert(Value::Null);
+            merge_remote_arena_allocations_in_value(ledger, rank, by_rank.get(&rank).copied());
+        }
+    }
+}
+
+fn sync_records_remote_arenas() {
+    let by_rank = snapshot_remote_arenas_by_rank();
+    let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
+    sync_snapshot_remote_arenas(&mut guard, &by_rank);
 }
 
 fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
@@ -115,8 +411,15 @@ fn observed_row(device: &str, sample: Option<(usize, usize, usize)>,
     record
 }
 
-fn spark_row(id: &str, stage: &str, worker: Option<&Value>,
-    fallback: &cuteafd_core::memory_policy::DeviceBreakdown, provenance: &Value) -> Value {
+fn spark_row(
+    id: &str,
+    rank: u32,
+    stage: &str,
+    worker: Option<&Value>,
+    fallback: &cuteafd_core::memory_policy::DeviceBreakdown,
+    provenance: &Value,
+    remote_arena: Option<(cuteafd_core::remote_arena::RemoteArenaAccounting, u64)>,
+) -> Value {
     let admission = worker.and_then(|value| value.get("admission_sample"));
     let baseline = worker.and_then(|value|
         value["physical_sample"]["baseline_allocatable_free_bytes"].as_u64());
@@ -148,10 +451,15 @@ fn spark_row(id: &str, stage: &str, worker: Option<&Value>,
     if let Some(owners) = owners.as_mut() {
         owners.workspace_bytes = owners.workspace_bytes.saturating_sub(future_rings);
     }
+    let mut owner_ledger = worker
+        .and_then(|value| value.get("owner_ledger"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    merge_remote_arena_allocations_in_value(&mut owner_ledger, rank, remote_arena);
     let mut record = row(id, measured, owners.as_ref().unwrap_or(fallback), None,
         json!({"coordinator": provenance,
             "worker": worker.and_then(|value| value.get("physical_sample")),
-            "owner_ledger": worker.and_then(|value| value.get("owner_ledger"))}), reason);
+            "owner_ledger": owner_ledger}), reason);
     record["measurement_method"] = "launch-relative pre-weight allocatable free minus retained-owner allocatable free; GB10 MemAvailable/cgroup-bounded".into();
     record["absolute_allocatable_used_bytes"] = json!(absolute);
     record["baseline_allocatable_free_bytes"] = json!(baseline);
@@ -209,8 +517,9 @@ pub(crate) fn capture(stage: &str) {
         return;
     }
     let worker_samples = workers().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let remote_arena_samples = snapshot_remote_arenas_by_rank();
     let graph_samples = crate::shared::decode_graph::device::snapshots();
-    let Some(value) = capture_with(stage, &inputs, &worker_samples,
+    let Some(value) = capture_with_remote_arenas(stage, &inputs, &worker_samples, &remote_arena_samples,
         &memory_ledger::fault::device_memory_observer,
         &|device, sample| sample.and_then(|(free, total, _)| {
             crate::shared::decode_graph::device::refreshed_arena(device, free as u64, total as u64)
@@ -222,6 +531,7 @@ pub(crate) fn capture(stage: &str) {
         let mut guard = records().lock().unwrap_or_else(|e| e.into_inner());
         record_stage(&mut guard, stage, value, &inputs)
     };
+    sync_records_remote_arenas();
     if let Some(report) = qualification {
         if !report.passed {
             tracing::warn!(
@@ -392,9 +702,21 @@ pub(crate) fn capture_and_qualify_with(
     record_stage(snapshot, stage, value, inputs)
 }
 
+#[cfg(test)]
 fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Value>,
     sample_device: &impl Fn(i32) -> anyhow::Result<Option<(usize, usize, usize)>>,
     graph_charge: &impl Fn(i32, Option<(usize, usize, usize)>) -> Option<(u64, u64)>) -> Option<Value> {
+    capture_with_remote_arenas(stage, inputs, worker_samples, &BTreeMap::new(), sample_device, graph_charge)
+}
+
+fn capture_with_remote_arenas(
+    stage: &str,
+    inputs: &Value,
+    worker_samples: &BTreeMap<u32, Value>,
+    remote_arena_samples: &BTreeMap<u32, (cuteafd_core::remote_arena::RemoteArenaAccounting, u64)>,
+    sample_device: &impl Fn(i32) -> anyhow::Result<Option<(usize, usize, usize)>>,
+    graph_charge: &impl Fn(i32, Option<(usize, usize, usize)>) -> Option<(u64, u64)>,
+) -> Option<Value> {
     let devices: &[Value] = match admitted_devices(inputs) {
         Some(devices) => devices.as_slice(),
         None if has_spark_preweight_opt_in(inputs) => &[],
@@ -418,7 +740,15 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
             rows.push(observed_row(id, sample, &owners, graph_arena, identity,
                 sample_error.as_deref().or_else(|| sample.is_none().then_some("no active CUDA primary context sample"))));
         } else if let Some(rank) = id.strip_prefix("spark").and_then(|n| n.trim_start_matches('.').parse::<u32>().ok()) {
-            let mut record = spark_row(id, stage, worker_samples.get(&rank), &owners, provenance);
+            let mut record = spark_row(
+                id,
+                rank,
+                stage,
+                worker_samples.get(&rank),
+                &owners,
+                provenance,
+                remote_arena_samples.get(&rank).copied(),
+            );
             record["rank"] = rank.into();
             rows.push(record);
         }
@@ -1315,7 +1645,7 @@ mod tests {
             "admission_sample": {"total_bytes": 100_000, "free_bytes": 19_300},
             "physical_sample": {"cuda_used_bytes": 95_000,
                 "baseline_allocatable_free_bytes": 20_000, "endpoint_rings_allocated": false}});
-        let sample = spark_row("spark0", "ready", Some(&worker), &owners, &json!({}));
+        let sample = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert_eq!(sample["raw_used_bytes"], 95_000);
         assert_eq!(sample["absolute_allocatable_used_bytes"], 80_700);
         assert_eq!(sample["measured_bytes"], 700);
@@ -1326,25 +1656,25 @@ mod tests {
         assert_eq!(sample["drift_flag_eligible"], false);
         assert!(sample["drift_flag_unavailable_reason"].as_str().unwrap().contains("#1568"));
         worker["admission_sample"]["free_bytes"] = json!(18_000);
-        let unresolved = spark_row("spark0", "ready", Some(&worker), &owners, &json!({}));
+        let unresolved = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert_eq!(unresolved["delta_vs_measured"], 1_300);
         assert!(unresolved["beyond_half_padding"].is_null());
         assert_eq!(unresolved["drift_flag_eligible"], false);
         worker["admission_sample"]["free_bytes"] = json!(20_100);
-        let reclaimed = spark_row("spark0", "ready", Some(&worker), &owners, &json!({}));
+        let reclaimed = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert_eq!(reclaimed["measured_bytes"], -100);
         worker["physical_sample"]["baseline_allocatable_free_bytes"] = Value::Null;
-        let missing = spark_row("spark0", "ready", Some(&worker), &owners, &json!({}));
+        let missing = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert!(missing["measured_bytes"].is_null());
         assert!(missing["delta_vs_measured"].is_null());
         assert!(missing["beyond_half_padding"].is_null());
         assert!(missing["unavailable_reason"].as_str().unwrap().contains("pre-weight"));
-        let post = spark_row("spark0", "first_request", Some(&worker), &owners, &json!({}));
+        let post = spark_row("spark0", 0, "first_request", Some(&worker), &owners, &json!({}), None);
         assert!(post["raw_used_bytes"].is_null());
         assert!(post["absolute_allocatable_used_bytes"].is_null());
         assert!(post["delta_vs_measured"].is_null());
         assert!(post["unavailable_reason"].as_str().unwrap().contains("#1631"));
-        let no_ledger = spark_row("spark0", "ready", None, &owners, &json!({}));
+        let no_ledger = spark_row("spark0", 0, "ready", None, &owners, &json!({}), None);
         assert!(no_ledger["charged_bytes"].is_null());
     }
 
@@ -2543,6 +2873,276 @@ mod tests {
             assert!(!bad_report.passed, "{label} must fail closed");
             assert!(bad_report.violations.iter().any(|v| v.contains("devices")), "{label}: {:?}", bad_report.violations);
             assert_eq!(bad_snap["qualification"]["passed"], false);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn post_ract_spark_remote_arena_owners_merge_single_counted_and_clean_up_on_release() -> Result<()> {
+        use cuteafd_core::expert_geometry::{SparkAllocationTerm, SparkRuntimeDetail};
+        use cuteafd_core::memory_policy::DeviceBreakdown;
+        use cuteafd_core::remote_arena::{
+            RemoteArenaAccounting, RemoteArenaOwner, OWNER_REMOTE_ARENA_ENGRAM,
+            OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+        };
+        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory};
+
+        let make_worker = |rank: u32| -> Value {
+            let report = ModelAdmissionResponse {
+                rank,
+                resident_bytes: 60u64 << 30,
+                slices: vec![],
+                runtime: SparkRuntimeInventory {
+                    sample: RuntimeSample {
+                        device: 0,
+                        total_bytes: 128u64 << 30,
+                        free_bytes: 66u64 << 30,
+                        context_bytes: 0,
+                        module_bytes: 0,
+                        sms: 48,
+                        arch: "sm_121".into(),
+                        driver: "test".into(),
+                    },
+                    workspace_bytes: 512u64 << 20,
+                    pinned_workspace_bytes: 0,
+                    detail: SparkRuntimeDetail {
+                        allocations: vec![SparkAllocationTerm {
+                            space: "device".into(),
+                            scope: "experts/weights".into(),
+                            tensor: None,
+                            format: None,
+                            bytes: 60u64 << 30,
+                            allocations: 1,
+                            method: "fixture".into(),
+                        }],
+                        ..Default::default()
+                    },
+                },
+                mapped_ring_bytes: 0,
+                host_exchange_bytes: 0,
+                row_indices_bytes: 0,
+            };
+            json!({
+                "admission_sample": report.runtime.sample,
+                "owners": spark_owners(&report),
+                "owner_ledger": report,
+                "physical_sample": {
+                    "baseline_allocatable_free_bytes": 126u64 << 30,
+                    "cuda_used_bytes": 62u64 << 30,
+                    "endpoint_rings_allocated": false,
+                }
+            })
+        };
+
+        let rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: 96u64 << 30,
+            weights_bytes: 32u64 << 30,
+            workspace_bytes: 2u64 << 30,
+            kv_bytes: 48u64 << 30,
+            other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![],
+        };
+        let spark_fallback = |rank: u32| DeviceBreakdown {
+            device: format!("spark{rank}"),
+            cap_bytes: 128u64 << 30,
+            weights_bytes: 60u64 << 30,
+            workspace_bytes: 512u64 << 20,
+            kv_bytes: 0,
+            other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![],
+        };
+        let inputs = json!({
+            "memory_reconciliation_provenance": {
+                "schema_version": 1,
+                "family": "deepseek_v41",
+                "devices": [{"device": 0}],
+            },
+            "device.rtx0": rtx_owners,
+            "device.spark0": spark_fallback(0),
+            "device.spark1": spark_fallback(1),
+        });
+        let mut worker_map = BTreeMap::new();
+        worker_map.insert(0, make_worker(0));
+        worker_map.insert(1, make_worker(1));
+
+        let kv_bytes: u64 = 715_128_832; // 341 * 2 MiB
+        let kv_reg: u64 = 49_152;
+        let engram_bytes: u64 = 3_963_617_280; // 1890 * 2 MiB
+        let engram_reg: u64 = 262_144;
+
+        // 1. Pure capture_with_remote_arenas: both KV and Engram active simultaneously must
+        //    emit single-counted remote-arena/kv, remote-arena/engram, and aggregated
+        //    remote-arena/registration with zero other_bytes and preserved pre-RACT delta.
+        let mut combined_map = BTreeMap::new();
+        for rank in 0u32..2 {
+            let mut acct = RemoteArenaAccounting::for_arena(RemoteArenaOwner::Kv, kv_bytes, kv_reg);
+            acct.add_assign(RemoteArenaAccounting::for_arena(
+                RemoteArenaOwner::Engram,
+                engram_bytes,
+                engram_reg,
+            ));
+            assert_eq!(acct.other_bytes(), 0);
+            combined_map.insert(rank, (acct, 2u64));
+        }
+
+        let extract_remote_scopes = |stage_val: &Value, device: &str| -> BTreeMap<String, Vec<u64>> {
+            let row = stage_val["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["device"] == device)
+                .unwrap();
+            assert_eq!(row["owners"]["other_bytes"], 0);
+            let allocs = row["provenance"]["owner_ledger"]["runtime"]["detail"]["allocations"]
+                .as_array()
+                .unwrap();
+            let mut by_scope: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for item in allocs {
+                let scope = item["scope"].as_str().unwrap();
+                if scope.starts_with("remote-arena/") {
+                    assert_eq!(item["space"], "pinned");
+                    by_scope
+                        .entry(scope.to_owned())
+                        .or_default()
+                        .push(item["bytes"].as_u64().unwrap());
+                }
+            }
+            by_scope
+        };
+
+        for stage in ["ready", "first_request"] {
+            let captured = capture_with_remote_arenas(
+                stage,
+                &inputs,
+                &worker_map,
+                &combined_map,
+                &|_| Ok(Some((14u64 as usize, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0)),
+            )
+            .expect("captured stage");
+            for rank in 0..2 {
+                let dev = format!("spark{rank}");
+                let scopes = extract_remote_scopes(&captured, &dev);
+                assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), Some(&vec![kv_bytes]));
+                assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), Some(&vec![engram_bytes]));
+                assert_eq!(
+                    scopes.get(OWNER_REMOTE_ARENA_REGISTRATION),
+                    Some(&vec![kv_reg + engram_reg])
+                );
+            }
+        }
+
+        // 2. End-to-end RAII guard lifecycle using dedicated test ranks (60, 61) serialized by
+        //    `test_remote_arena_lock()` so parallel tests on global state can never interfere.
+        let _telemetry_lock = test_remote_arena_lock();
+        let mut rank60_workers = BTreeMap::new();
+        rank60_workers.insert(60, make_worker(60));
+        rank60_workers.insert(61, make_worker(61));
+        let rank60_inputs = json!({
+            "memory_reconciliation_provenance": {
+                "schema_version": 1,
+                "family": "deepseek_v41",
+                "devices": [{"device": 0}],
+            },
+            "device.rtx0": rtx_owners,
+            "device.spark60": spark_fallback(60),
+            "device.spark61": spark_fallback(61),
+        });
+        let mut local_snap = json!({
+            "schema_version": 1,
+            "ready": capture_with_remote_arenas(
+                "ready",
+                &rank60_inputs,
+                &rank60_workers,
+                &BTreeMap::new(),
+                &|_| Ok(Some((14u64 as usize, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0)),
+            ).unwrap(),
+            "first_request": null,
+            "qualification": null,
+        });
+        assert!(extract_remote_scopes(&local_snap["ready"], "spark60").is_empty());
+
+        let kv_guard = record_spark_remote_arena(
+            RemoteArenaOwner::Kv,
+            &[(60, kv_bytes, kv_reg), (61, kv_bytes, kv_reg)],
+        );
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        for rank in 60u32..62 {
+            let scopes = extract_remote_scopes(&local_snap["ready"], &format!("spark{rank}"));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), Some(&vec![kv_bytes]));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), None);
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_REGISTRATION), Some(&vec![kv_reg]));
+        }
+
+        let engram_guard = record_spark_remote_arena(
+            RemoteArenaOwner::Engram,
+            &[(60, engram_bytes, engram_reg), (61, engram_bytes, engram_reg)],
+        );
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        for rank in 60u32..62 {
+            let scopes = extract_remote_scopes(&local_snap["ready"], &format!("spark{rank}"));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), Some(&vec![kv_bytes]));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), Some(&vec![engram_bytes]));
+            assert_eq!(
+                scopes.get(OWNER_REMOTE_ARENA_REGISTRATION),
+                Some(&vec![kv_reg + engram_reg])
+            );
+        }
+
+        // Also prove capture_with_current_remote_arenas_for_test picks up both live guards
+        // identically on both ready and first_request without double-counting.
+        let live_ready = capture_with_current_remote_arenas_for_test(
+            "ready",
+            &rank60_inputs,
+            &rank60_workers,
+            &|_| Ok(Some((14u64 as usize, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((0, 0)),
+        )
+        .unwrap();
+        for rank in 60u32..62 {
+            let scopes = extract_remote_scopes(&live_ready, &format!("spark{rank}"));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), Some(&vec![kv_bytes]));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), Some(&vec![engram_bytes]));
+            assert_eq!(
+                scopes.get(OWNER_REMOTE_ARENA_REGISTRATION),
+                Some(&vec![kv_reg + engram_reg])
+            );
+        }
+
+        // Releasing KV drops remote-arena/kv and reduces registration cleanly to engram_reg alone.
+        drop(kv_guard);
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        for rank in 60u32..62 {
+            let scopes = extract_remote_scopes(&local_snap["ready"], &format!("spark{rank}"));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_KV), None);
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), Some(&vec![engram_bytes]));
+            assert_eq!(scopes.get(OWNER_REMOTE_ARENA_REGISTRATION), Some(&vec![engram_reg]));
+        }
+
+        // Releasing Engram clears all remote-arena/* entries cleanly while retaining non-RA scopes.
+        drop(engram_guard);
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        for rank in 60u32..62 {
+            let dev = format!("spark{rank}");
+            assert!(extract_remote_scopes(&local_snap["ready"], &dev).is_empty());
+            let row = local_snap["ready"]["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["device"] == dev)
+                .unwrap();
+            let allocs = row["provenance"]["owner_ledger"]["runtime"]["detail"]["allocations"]
+                .as_array()
+                .unwrap();
+            assert!(
+                allocs.iter().any(|a| a["scope"] == "experts/weights"),
+                "pre-existing worker allocations must be preserved on RemoteArena release"
+            );
         }
 
         Ok(())

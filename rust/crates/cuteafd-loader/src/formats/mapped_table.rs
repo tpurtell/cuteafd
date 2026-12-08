@@ -362,18 +362,22 @@ impl Drop for MappedRows {
 }
 
 /// A preloaded table's (or `RowCache`'s) bytes in private anonymous memory, with
-/// opt-in strict 2 MiB THP backing (`ThpHostArena`, RFC #425 R2 §4c, I6).
+/// opt-in best-effort 2 MiB THP backing (`ThpHostArena`, RFC #425 R2 §4c, I6).
 ///
 /// The plain `new` path keeps standard anonymous `mmap` (zero overhead for non-RDMA
 /// tables); `new_thp` / `new_thp_with_system` rounds the backing up to 2 MiB and
-/// allocates through `ThpHostArena` (no 4 KiB fallback, guard-isolated VMA, named
-/// `memory_ledger` accounting) for RDMA-registered RowCache landings.
+/// allocates through `ThpHostArena::allocate_best_effort_with_system` (guard-isolated
+/// `MADV_DONTFORK` VMA, best-effort `MADV_HUGEPAGE`/`MADV_COLLAPSE` with clean 4 KiB
+/// fallback on fragmented coordinator hosts, named `memory_ledger` accounting) for
+/// RDMA-registered RowCache landings.
 pub(crate) struct ResidentBytes {
     base: NonNull<u8>,
     len: usize,
     backing_len: usize,
-    /// Present only for opt-in 2 MiB THP backings; hot-path pointer reads use `base`/`len`
-    /// directly without locking.
+    /// True iff `thp_arena` certified 100% 2 MiB THP backing (lock-free diagnostic query).
+    thp_backed: bool,
+    /// Present only for opt-in RDMA-registered arena backings; hot-path pointer reads use
+    /// `base`/`len` directly without locking.
     thp_arena: Option<Mutex<cuteafd_ffi::thp_arena::ThpHostArena>>,
 }
 
@@ -404,15 +408,17 @@ impl ResidentBytes {
             }
             return Err(invalid("table preload mapping returned a null address"));
         };
-        Ok(Self { base, len, backing_len: len, thp_arena: None })
+        Ok(Self { base, len, backing_len: len, thp_backed: false, thp_arena: None })
     }
 
-    /// Opt-in strict 2 MiB THP backing for RDMA-registered RowCache storage (RFC §4c, I6).
+    /// Opt-in best-effort 2 MiB THP backing for RDMA-registered coordinator RowCache storage
+    /// (RFC §4c, I6), falling back cleanly to 4 KiB base pages when `MADV_COLLAPSE` hits `ENOMEM`
+    /// on a fragmented coordinator host.
     pub(crate) fn new_thp(len: usize, tag: cuteafd_ffi::memory_ledger::Tag) -> Result<Self> {
         Self::new_thp_with_system(len, tag, &cuteafd_ffi::thp_arena::LinuxThpSystem)
     }
 
-    /// Opt-in strict 2 MiB THP backing with an injectable [`ThpSystem`] probe for CPU tests.
+    /// Opt-in best-effort 2 MiB THP backing with an injectable [`ThpSystem`] probe for CPU tests.
     pub(crate) fn new_thp_with_system(
         len: usize,
         tag: cuteafd_ffi::memory_ledger::Tag,
@@ -429,15 +435,19 @@ impl ResidentBytes {
             len.checked_add(thp - rem)
                 .ok_or_else(|| invalid("THP resident backing size overflow"))?
         };
-        let arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_with_system(tag, aligned, sys)
-            .map_err(|err| invalid(format!("strict 2 MiB THP backing refused: {err}")))?;
+        let arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_best_effort_with_system(
+            tag, aligned, sys,
+        )
+        .map_err(|err| invalid(format!("RDMA RowCache host backing refused: {err}")))?;
         let base = NonNull::new(arena.as_ptr() as *mut u8)
             .ok_or_else(|| invalid("THP host arena returned null base"))?;
         let backing_len = arena.len();
+        let thp_backed = arena.is_thp_backed();
         Ok(Self {
             base,
             len,
             backing_len,
+            thp_backed,
             thp_arena: Some(Mutex::new(arena)),
         })
     }
@@ -447,6 +457,10 @@ impl ResidentBytes {
     }
 
     pub(crate) fn is_thp(&self) -> bool {
+        self.thp_backed
+    }
+
+    pub(crate) fn is_arena_backed(&self) -> bool {
         self.thp_arena.is_some()
     }
 

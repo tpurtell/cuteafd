@@ -2787,3 +2787,39 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
 
 
+@pytest.mark.parametrize(
+    ("extra_keys", "expected_error"),
+    [
+        (
+            "SPARK_COUNT=0\nVISION=spark\nENGRAM_PLACEMENT=spark\nENGRAM_WARM=off\n",
+            "ENGRAM_PLACEMENT=spark requires at least one Spark rank",
+        ),
+        (
+            "SPARK_COUNT=0\nVISION=spark\nHOST_CACHE_PLACEMENT=spark\nHOST_CACHE_BYTES=4GiB\n",
+            "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer",
+        ),
+        (
+            "SPARK_COUNT=0\nVISION=spark\nENGRAM_PLACEMENT=spark\nENGRAM_WARM=on\n",
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on",
+        ),
+    ],
+)
+def test_v41_spark_placement_fails_closed_before_vision_and_planner_when_spark_count_zero(
+    tmp_path: Path,
+    extra_keys: str,
+    expected_error: str,
+) -> None:
+    """Fix #407 G4: SPARK_COUNT=0 + VISION=spark must fail closed with the exact placement refusal ahead of planner/vision."""
+    result = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        extra_keys,
+        extra_args=("--wip", "v41-zero-sparks"),
+    )
+    assert result.returncode == 2, result.stderr
+    assert expected_error in result.stderr, result.stderr
+    assert "docker run" not in result.stderr, result.stderr
+
+
+

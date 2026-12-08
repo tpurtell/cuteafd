@@ -128,8 +128,10 @@ impl RowCache {
         Ok(Self::from_backing(width, capacity, shares, bytes, stats))
     }
 
-    /// Opt-in strict 2 MiB THP-backed `RowCache` for RDMA-registered Remote Engram landings
-    /// (RFC #425 R2 §4c, I6). Refuses cleanly if 2 MiB THP is unavailable (no 4 KiB fallback).
+    /// Opt-in best-effort 2 MiB THP-backed `RowCache` for RDMA-registered coordinator Remote
+    /// Engram landings (RFC #425 R2 §4c, I6). Uses `MADV_HUGEPAGE` + best-effort `MADV_COLLAPSE`
+    /// with clean 4 KiB fallback on fragmented hosts while preserving 2 MiB alignment,
+    /// `MADV_DONTFORK`, `RLIMIT_MEMLOCK` admission, and exact `memory_ledger` accounting.
     pub fn with_thp_backing(
         width: usize,
         capacity: usize,
@@ -142,7 +144,7 @@ impl RowCache {
         Ok(Self::from_backing(width, capacity, shares, bytes, stats))
     }
 
-    /// Opt-in strict 2 MiB THP-backed `RowCache` with an injectable [`ThpSystem`] probe for
+    /// Opt-in best-effort 2 MiB THP-backed `RowCache` with an injectable [`ThpSystem`] probe for
     /// deterministic CPU tests.
     pub fn with_thp_backing_system(
         width: usize,
@@ -211,18 +213,22 @@ impl RowCache {
             "hash_index_backing_bytes": null,
             "physical_commit_bytes": null,
             "thp_backed": self.bytes.is_thp(),
+            "rdma_arena_backed": self.bytes.is_arena_backed(),
         })
     }
 
     pub fn width(&self) -> usize { self.width }
     /// Base pointer of the contiguous slot backing (`base + slot * width`), for RDMA MR registration.
     pub fn backing_ptr(&self) -> *mut u8 { self.bytes.as_mut_ptr_raw() }
-    /// Total allocated byte extent of the slot backing (2 MiB-aligned when THP-backed).
+    /// Total allocated byte extent of the slot backing (2 MiB-aligned when arena-backed).
     pub fn backing_bytes(&self) -> usize { self.bytes.backing_len() }
     /// Logical byte extent (`capacity * width`).
     pub fn logical_bytes(&self) -> usize { self.bytes.len() }
-    /// True when constructed with strict 2 MiB THP backing (`ThpHostArena`).
+    /// True when backed by certified 100% 2 MiB transparent huge pages (`ThpHostArena`).
     pub fn is_thp(&self) -> bool { self.bytes.is_thp() }
+    /// True when backed by a guard-isolated `MADV_DONTFORK` `ThpHostArena` (either certified
+    /// 2 MiB THP or clean 4 KiB fallback on a fragmented coordinator host).
+    pub fn is_rdma_arena_backed(&self) -> bool { self.bytes.is_arena_backed() }
     /// Updates `ThpHostArena` MR registration accounting when the backing is registered/deregistered.
     pub fn set_mr_registered(&self, registered: bool) { self.bytes.set_mr_registered(registered); }
     /// Byte offset of `slot` from [`Self::backing_ptr`].
@@ -937,17 +943,22 @@ mod tests {
     }
 
     #[test]
-    fn thp_backing_opt_in_enforces_strict_2mib_alignment_and_refuses_4kib_fallback() {
-        use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
+    fn thp_backing_opt_in_falls_back_cleanly_on_enomem_while_strict_spark_arena_fails_closed() {
+        use cuteafd_core::remote_arena::{RemoteArenaOwner, REMOTE_ARENA_THP_BYTES};
+        use cuteafd_ffi::memory_ledger::{self, Space};
+        use cuteafd_ffi::thp_arena::{ThpArenaError, ThpHostArena, ThpSystem};
         use std::ffi::c_void;
 
         struct MockThp {
             enabled: String,
+            huge_smaps: bool,
+            collapse_err: Option<String>,
+            memlock: Option<u64>,
         }
         impl ThpSystem for MockThp {
             fn base_page_size(&self) -> std::result::Result<usize, ThpArenaError> { Ok(4096) }
             fn read_thp_enabled(&self) -> std::result::Result<String, ThpArenaError> { Ok(self.enabled.clone()) }
-            fn read_hpage_pmd_size(&self) -> std::result::Result<u64, ThpArenaError> { Ok(2 * 1024 * 1024) }
+            fn read_hpage_pmd_size(&self) -> std::result::Result<u64, ThpArenaError> { Ok(REMOTE_ARENA_THP_BYTES as u64) }
             fn read_meminfo(&self) -> std::result::Result<String, ThpArenaError> {
                 Ok("MemTotal: 196608000 kB\nMemFree: 100000000 kB\nMemAvailable: 120000000 kB\nInactive(file): 30000000 kB\nCommitLimit: 200000000 kB\nCommitted_AS: 1000000 kB\n".into())
             }
@@ -955,29 +966,119 @@ mod tests {
                 Ok("Node 0, zone Normal\n  pages free 10000\n        low 100\n        high 200\n".into())
             }
             fn read_overcommit_memory(&self) -> std::result::Result<i32, ThpArenaError> { Ok(0) }
-            fn memlock_limit_bytes(&self) -> std::result::Result<Option<u64>, ThpArenaError> { Ok(None) }
+            fn memlock_limit_bytes(&self) -> std::result::Result<Option<u64>, ThpArenaError> { Ok(self.memlock) }
             fn read_self_smaps(&self) -> std::result::Result<String, ThpArenaError> { Ok(String::new()) }
             fn read_self_smaps_for(&self, start: usize, bytes: usize) -> std::result::Result<String, ThpArenaError> {
                 let kib = bytes / 1024;
-                Ok(format!("{start:x}-{:x} rw-p 00000000 00:00 0\nSize: {kib} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: {kib} kB\nAnonHugePages: {kib} kB\nVmFlags: rd wr mr mw me ac hg\n", start + bytes))
+                let huge_kib = if self.huge_smaps { kib } else { 0 };
+                Ok(format!("{start:x}-{:x} rw-p 00000000 00:00 0\nSize: {kib} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: {kib} kB\nAnonHugePages: {huge_kib} kB\nVmFlags: rd wr mr mw me ac hg\n", start + bytes))
             }
-            unsafe fn collapse_huge_pages(&self, _: *mut c_void, _: usize) -> std::result::Result<(), ThpArenaError> { Ok(()) }
+            unsafe fn collapse_huge_pages(&self, _: *mut c_void, _: usize) -> std::result::Result<(), ThpArenaError> {
+                if let Some(detail) = &self.collapse_err {
+                    return Err(ThpArenaError::SyscallFailed {
+                        op: "madvise(MADV_COLLAPSE)",
+                        detail: detail.clone(),
+                    });
+                }
+                Ok(())
+            }
         }
 
         let tag = cuteafd_core::remote_arena::engram_row_cache_owner_tag();
-        // THP disabled -> fails closed (no 4 KiB fallback!).
-        let disabled = MockThp { enabled: "always madvise [never]\n".into() };
-        assert!(RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &disabled).is_err());
 
-        // Healthy THP -> allocates strict 2 MiB-aligned backing.
-        let healthy = MockThp { enabled: "always [madvise] never\n".into() };
+        // 1. Healthy THP -> allocates certified 2 MiB THP-backed RowCache.
+        let healthy = MockThp {
+            enabled: "always [madvise] never\n".into(),
+            huge_smaps: true,
+            collapse_err: None,
+            memlock: None,
+        };
         let cache = RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &healthy).unwrap();
         assert!(cache.is_thp());
-        assert_eq!(cache.backing_ptr() as usize % cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES, 0);
-        assert_eq!(cache.backing_bytes(), cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES);
+        assert!(cache.is_rdma_arena_backed());
+        assert_eq!(cache.backing_ptr() as usize % REMOTE_ARENA_THP_BYTES, 0);
+        assert_eq!(cache.backing_bytes(), REMOTE_ARENA_THP_BYTES);
         assert_eq!(cache.logical_bytes(), 64 * 264);
+        assert_eq!(memory_ledger::tag_of(cache.backing_ptr() as usize), Some(tag));
         cache.set_mr_registered(true);
         cache.set_mr_registered(false);
+        drop(cache);
+
+        // 2. Fragmented coordinator host (MADV_COLLAPSE ENOMEM, 0% AnonHugePages):
+        //    - Strict Spark RemoteArena MUST still fail closed!
+        //    - Coordinator RowCache MUST fall back cleanly to 4 KiB pages with exact ledger charge!
+        let fragmented = MockThp {
+            enabled: "always [madvise] never\n".into(),
+            huge_smaps: false,
+            collapse_err: Some("Cannot allocate memory (os error 12)".into()),
+            memlock: None,
+        };
+        assert!(
+            ThpHostArena::allocate_with_system(RemoteArenaOwner::Engram.tag(), REMOTE_ARENA_THP_BYTES, &fragmented).is_err(),
+            "strict Spark remote arena must still fail closed on MADV_COLLAPSE ENOMEM"
+        );
+        let fallback = RowCache::with_thp_backing_system(
+            264,
+            64,
+            [32, 32],
+            Arc::new(TableStats::default()),
+            tag,
+            &fragmented,
+        )
+        .expect("coordinator RowCache must fall back cleanly to 4 KiB pages on THP ENOMEM");
+        assert!(!fallback.is_thp());
+        assert!(fallback.is_rdma_arena_backed());
+        assert_eq!(fallback.backing_ptr() as usize % REMOTE_ARENA_THP_BYTES, 0);
+        assert_eq!(fallback.backing_bytes(), REMOTE_ARENA_THP_BYTES);
+        assert_eq!(fallback.logical_bytes(), 64 * 264);
+        let ptr = fallback.backing_ptr() as usize;
+        assert_eq!(memory_ledger::tag_of(ptr), Some(tag));
+        let rec = memory_ledger::allocations()
+            .into_iter()
+            .find(|r| r.address == ptr)
+            .expect("RowCache 4 KiB fallback backing must be recorded in memory_ledger");
+        assert_eq!(rec.key.space, Space::Pinned);
+        assert_eq!(rec.key.tag, tag);
+        assert_eq!(rec.bytes, REMOTE_ARENA_THP_BYTES);
+        let diag = fallback.diagnostic_backing_extents();
+        assert_eq!(diag["thp_backed"], false);
+        assert_eq!(diag["rdma_arena_backed"], true);
+        assert_eq!(diag["anonymous_mmap_extent_bytes"], REMOTE_ARENA_THP_BYTES);
+        // Verify row publish/read works normally on the 4 KiB fallback backing.
+        let (mut pins, lookups) = fallback.acquire(&[77], RowClass::Decode);
+        let Lookup::Fill(slot) = lookups[0] else { panic!("expected Fill") };
+        let payload = vec![0xABu8; 264];
+        pins.publish(slot, &[&payload]).unwrap();
+        assert_eq!(pins.row(slot), payload.as_slice());
+        drop(pins);
+        drop(fallback);
+        assert_eq!(memory_ledger::tag_of(ptr), None);
+
+        // 3. THP disabled ([never]): RowCache still falls back cleanly; strict Spark arena fails.
+        let disabled = MockThp {
+            enabled: "always madvise [never]\n".into(),
+            huge_smaps: false,
+            collapse_err: None,
+            memlock: None,
+        };
+        assert!(ThpHostArena::allocate_with_system(RemoteArenaOwner::Kv.tag(), REMOTE_ARENA_THP_BYTES, &disabled).is_err());
+        let disabled_cache = RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &disabled)
+            .expect("RowCache must fall back cleanly when THP is [never]");
+        assert!(!disabled_cache.is_thp());
+        assert!(disabled_cache.is_rdma_arena_backed());
+        drop(disabled_cache);
+
+        // 4. Insufficient RLIMIT_MEMLOCK STILL fails closed for RowCache too.
+        let low_memlock = MockThp {
+            enabled: "always [madvise] never\n".into(),
+            huge_smaps: true,
+            collapse_err: None,
+            memlock: Some(1024 * 1024),
+        };
+        assert!(
+            RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &low_memlock).is_err(),
+            "RowCache must still fail closed on insufficient RLIMIT_MEMLOCK"
+        );
     }
 
     /// Regression test for Review #1233 [IMPORTANT #3]:

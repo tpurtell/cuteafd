@@ -179,8 +179,9 @@ pub type SparkEngramReaderFactory<'a> = Box<
     dyn FnOnce(&[EngramTable; 2]) -> Result<[Arc<dyn crate::SparkEngramReader>; 2]> + 'a,
 >;
 
-/// Shared table-placement, local preload, RowCache installation (strict 2 MiB THP for Spark),
-/// and Spark reader wiring used by [`EngramPipeline::new_admitted_with_placement`].
+/// Shared table-placement, local preload, RowCache installation (best-effort 2 MiB THP with clean
+/// 4 KiB fallback on fragmented coordinator hosts), and Spark reader wiring used by
+/// [`EngramPipeline::new_admitted_with_placement`].
 ///
 /// Fails closed if `spark_reader_factory.is_some()` disagrees with
 /// `engram_placement.resolved == ResolvedEngramPlacement::Spark`, or if any constructed reader
@@ -297,8 +298,9 @@ impl EngramPipeline {
     }
 
     /// Consume the admitted table placement and resolved `ENGRAM_PLACEMENT` decision,
-    /// installing strict 2 MiB THP [`RowCache`](crate::formats::mapped_table::row_cache::RowCache)s
-    /// and constructing/attaching Spark RemoteArena readers via `spark_reader_factory` when
+    /// installing best-effort 2 MiB THP [`RowCache`](crate::formats::mapped_table::row_cache::RowCache)s
+    /// (with clean 4 KiB fallback on fragmented coordinator hosts) and constructing/attaching Spark
+    /// RemoteArena readers via `spark_reader_factory` when
     /// `engram_placement.resolved == ResolvedEngramPlacement::Spark` (RFC #425 R2 §§ 4b, 4c, 5).
     ///
     /// Fails closed if `spark_reader_factory.is_some()` disagrees with
@@ -956,7 +958,7 @@ mod wait_tests {
         let err = configure_engram_tables_with_placement(
             make_tables()?,
             shape,
-            full_preload,
+            full_preload.clone(),
             &spark_decision,
             Some(Box::new(move |tables| {
                 Ok([
@@ -969,6 +971,60 @@ mod wait_tests {
         .err()
         .expect("reader targeting a foreign RowCache must fail closed");
         assert!(err.to_string().contains("RowCache identity mismatch"), "{err:#}");
+
+        // 6. Fragmented coordinator host where MADV_COLLAPSE returns ENOMEM: Spark Engram
+        //    table configuration MUST fall back cleanly to 4 KiB pages (never aborting startup!)
+        //    while preserving 2 MiB-aligned RDMA arena RowCache backing and reader identity.
+        struct FragmentedThp;
+        impl ThpSystem for FragmentedThp {
+            fn base_page_size(&self) -> std::result::Result<usize, ThpArenaError> { Ok(4096) }
+            fn read_thp_enabled(&self) -> std::result::Result<String, ThpArenaError> { Ok("always [madvise] never\n".into()) }
+            fn read_hpage_pmd_size(&self) -> std::result::Result<u64, ThpArenaError> { Ok(REMOTE_ARENA_THP_BYTES as u64) }
+            fn read_meminfo(&self) -> std::result::Result<String, ThpArenaError> {
+                Ok("MemTotal: 196608000 kB\nMemFree: 100000000 kB\nMemAvailable: 120000000 kB\nInactive(file): 30000000 kB\nCommitLimit: 200000000 kB\nCommitted_AS: 1000000 kB\n".into())
+            }
+            fn read_zoneinfo(&self) -> std::result::Result<String, ThpArenaError> {
+                Ok("Node 0, zone Normal\n  pages free 10000\n        low 100\n        high 200\n".into())
+            }
+            fn read_overcommit_memory(&self) -> std::result::Result<i32, ThpArenaError> { Ok(0) }
+            fn memlock_limit_bytes(&self) -> std::result::Result<Option<u64>, ThpArenaError> { Ok(None) }
+            fn read_self_smaps(&self) -> std::result::Result<String, ThpArenaError> { Ok(String::new()) }
+            fn read_self_smaps_for(&self, start: usize, bytes: usize) -> std::result::Result<String, ThpArenaError> {
+                let kib = bytes / 1024;
+                Ok(format!("{start:x}-{:x} rw-p 00000000 00:00 0\nSize: {kib} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: {kib} kB\nAnonHugePages: 0 kB\nVmFlags: rd wr mr mw me ac hg\n", start + bytes))
+            }
+            unsafe fn collapse_huge_pages(&self, _: *mut c_void, _: usize) -> std::result::Result<(), ThpArenaError> {
+                Err(ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    detail: "Cannot allocate memory (os error 12)".into(),
+                })
+            }
+        }
+        let (frag_tables, frag_placement) = configure_engram_tables_with_placement(
+            make_tables()?,
+            shape,
+            full_preload,
+            &spark_decision,
+            Some(Box::new(move |tables| {
+                for table in tables {
+                    assert!(table.cache().is_rdma_arena_backed());
+                    assert!(!table.cache().is_thp());
+                    assert_eq!(table.cache().backing_ptr() as usize % REMOTE_ARENA_THP_BYTES, 0);
+                }
+                Ok([
+                    Arc::new(StubReader { cache: Arc::clone(tables[0].cache()) }) as Arc<dyn SparkEngramReader>,
+                    Arc::new(StubReader { cache: Arc::clone(tables[1].cache()) }) as Arc<dyn SparkEngramReader>,
+                ])
+            })),
+            Some(&FragmentedThp),
+        )?;
+        assert_eq!(frag_placement.preloaded, 0);
+        for table in &frag_tables {
+            assert!(table.is_spark_backed());
+            assert!(table.cache().is_rdma_arena_backed());
+            assert!(!table.cache().is_thp());
+            assert!(Arc::ptr_eq(table.spark_reader().unwrap().cache(), table.cache()));
+        }
         Ok(())
     }
 }

@@ -182,6 +182,41 @@ pub(crate) struct SparkEngramServingSession<B: RemoteArenaBackend + 'static = Na
     decode_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
     prefill_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
     wait_timeout: Duration,
+    telemetry_guard: Arc<crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard>,
+}
+
+/// Thin [`SparkEngramReader`] wrapper retaining the committed post-`RACT` Spark
+/// `remote-arena/engram` + `remote-arena/registration` reconciliation telemetry guard for the
+/// lifetime of the serving `EngramPipeline`.
+struct TrackedSparkEngramReader {
+    inner: Arc<dyn SparkEngramReader>,
+    _telemetry: Arc<crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard>,
+}
+
+impl SparkEngramReader for TrackedSparkEngramReader {
+    fn start_read(
+        &self,
+        cached_rows: &[u64],
+        cached_slots: &[u32],
+        hold: Option<cuteafd_loader::formats::mapped_table::row_cache::DmaHold>,
+        uncached_rows: &[u64],
+        priority: cuteafd_loader::formats::mapped_table::ReadPriority,
+    ) -> Result<Box<dyn cuteafd_loader::SparkEngramRead>> {
+        self.inner
+            .start_read(cached_rows, cached_slots, hold, uncached_rows, priority)
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn scratch_bytes_per_lane(&self) -> usize {
+        self.inner.scratch_bytes_per_lane()
+    }
+
+    fn cache(&self) -> &Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache> {
+        self.inner.cache()
+    }
 }
 
 impl SparkEngramServingSession<NativeRemoteArenaBackend> {
@@ -280,6 +315,23 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             }
         };
 
+        let committed_ranks: Vec<(u32, u64, u64)> = serving_ranks
+            .iter()
+            .map(|r| -> Result<(u32, u64, u64)> {
+                Ok((
+                    u32::try_from(r.rank).context("Spark rank exceeds u32")?,
+                    r.arena_bytes,
+                    r.registration_bytes,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let telemetry_guard = Arc::new(
+            crate::shared::memory_report::reconcile::record_spark_remote_arena(
+                RemoteArenaOwner::Engram,
+                &committed_ranks,
+            ),
+        );
+
         let mut serving_rkeys = Vec::with_capacity(serving_ranks.len());
         let mut decode_engines = Vec::with_capacity(serving_ranks.len());
         let mut prefill_engines = Vec::with_capacity(serving_ranks.len());
@@ -297,6 +349,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             decode_engines,
             prefill_engines,
             wait_timeout: ENGRAM_RUNTIME_READ_TIMEOUT,
+            telemetry_guard,
         })
     }
 
@@ -497,6 +550,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             decode_engines,
             prefill_engines,
             wait_timeout,
+            telemetry_guard,
         } = self;
 
         Box::new(move |tables: &[EngramTable; 2]| -> Result<[Arc<dyn SparkEngramReader>; 2]> {
@@ -575,7 +629,10 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
                     wait_timeout,
                 )
                 .with_context(|| format!("building RemoteEngramLayerReader for layer {layer}"))?;
-                readers.push(reader as Arc<dyn SparkEngramReader>);
+                readers.push(Arc::new(TrackedSparkEngramReader {
+                    inner: reader as Arc<dyn SparkEngramReader>,
+                    _telemetry: Arc::clone(&telemetry_guard),
+                }));
             }
             let [r0, r1]: [Arc<dyn SparkEngramReader>; 2] = readers
                 .try_into()
@@ -632,6 +689,7 @@ mod tests {
 
     #[test]
     fn spark_engram_session_wires_sparknest_push_and_rdma_fill_through_pipeline_tables() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let tmp = tempfile::tempdir().unwrap();
         let col_rows = 1200u64;
         let layer_cols = [col_rows, col_rows];
@@ -916,6 +974,7 @@ mod tests {
     /// succeeds cleanly.
     #[test]
     fn coordinator_rdma_fill_failure_after_attach_releases_committed_fill_arenas_with_zero_leaks() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let tmp = tempfile::tempdir().unwrap();
         let col_rows = 1200u64;
         let layer_cols = [col_rows, col_rows];
@@ -1028,6 +1087,7 @@ mod tests {
     /// arenas permanently and never stalls teardown past 5 s.
     #[test]
     fn coordinator_rdma_fill_panic_unwind_releases_committed_fill_arenas_bounded() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let col_rows = 1200u64;
         let layer_cols = [col_rows, col_rows];
         let col_map = EngramColumnMap::from_layer_columns(
@@ -1086,5 +1146,128 @@ mod tests {
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         drop(s0);
+    }
+
+    #[test]
+    fn spark_engram_serving_commit_records_reconciliation_owners_through_pipeline_lifetime() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let col_rows = 1200u64;
+        let layer_cols = [col_rows, col_rows];
+        let total_rows = col_rows * 2;
+        let col_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            2,
+        )
+        .unwrap();
+        let per_rank_bytes = col_map.per_rank_arena_bytes() as usize;
+        let shape = EngramStagingShape::new(64, 1, 1).unwrap();
+        let decision = EngramPlacementDecision {
+            requested: EngramPlacementMode::Spark,
+            resolved: ResolvedEngramPlacement::Spark,
+            reason: "test explicit spark".into(),
+        };
+
+        let fabric = MockControlFabric::new();
+        let t0_src = make_fp8_table(tmp.path(), "tel_l0", total_rows, 0x31);
+        let t1_src = make_fp8_table(tmp.path(), "tel_l1", total_rows, 0x73);
+        let mut prepop = [
+            ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                per_rank_bytes,
+                &SyntheticThpSystem,
+            )
+            .unwrap(),
+            ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                per_rank_bytes,
+                &SyntheticThpSystem,
+            )
+            .unwrap(),
+        ];
+        let refs = [&t0_src, &t1_src];
+        for col in col_map.all_columns() {
+            let base = col.remote_base_offset as usize;
+            let len = col.byte_len as usize;
+            refs[col.layer]
+                .pack_row_range(
+                    col.row_start,
+                    col.row_count as usize,
+                    &mut prepop[col.rank].as_mut_slice()[base..base + len],
+                    false,
+                )
+                .unwrap();
+        }
+        let [p0, p1] = prepop;
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            8100,
+            fabric.responder_driver(0, false),
+            Some(p0),
+        )));
+        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            8101,
+            fabric.responder_driver(1, false),
+            Some(p1),
+        )));
+        let initiator = fabric.initiator_driver();
+        let peers = vec![
+            SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 8100 },
+            SparkControlPeer { rank: 1, addr: s1.addr, worker_session_id: 8101 },
+        ];
+
+        let session = SparkEngramServingSession::attach_with_driver(
+            Arc::clone(&initiator),
+            Arc::clone(&initiator),
+            None,
+            &peers,
+            CompletedEngramAdmission::SparkNestPushed {
+                column_map: col_map.clone(),
+            },
+            || anyhow::bail!("SparkNestPushed must not open fill tables"),
+            Duration::from_secs(5),
+        )
+        .expect("SparkNestPushed ENGRAM_SERVING attach must succeed");
+
+        let assert_live = || {
+            let live = crate::shared::memory_report::reconcile::snapshot_remote_arenas_for_test();
+            for rank in [0u32, 1u32] {
+                let (acct, reg_allocs) = live
+                    .get(&rank)
+                    .copied()
+                    .unwrap_or_else(|| panic!("missing post-RACT Engram telemetry for spark{rank}"));
+                assert_eq!(acct.kv_bytes, 0);
+                assert_eq!(acct.engram_bytes, per_rank_bytes as u64);
+                assert!(acct.registration_bytes > 0);
+                assert_eq!(acct.other_bytes(), 0);
+                assert_eq!(reg_allocs, 1);
+            }
+        };
+        assert_live();
+
+        // Transfer ownership through into_reader_factory -> wired EngramTables (consuming session).
+        // Telemetry MUST stay live for the entire lifetime of the wired EngramTables!
+        let table_bytes = 2 * total_rows * ENGRAM_FP8_ROW_BYTES as u64;
+        let placement = MappedPlacement::resolve(2, 0, 0, table_bytes, table_bytes).admit_tables(table_bytes);
+        let (wired_tables, _) = configure_engram_tables_with_placement(
+            [t0_src, t1_src],
+            shape,
+            placement,
+            &decision,
+            Some(session.into_reader_factory(shape)),
+            Some(&SyntheticThpSystem),
+        )
+        .expect("wiring Spark Engram tables through reader factory must succeed");
+        assert_live();
+
+        // Dropping the wired EngramTables retires post-RACT Engram reconciliation owners cleanly.
+        drop(wired_tables);
+        let after = crate::shared::memory_report::reconcile::snapshot_remote_arenas_for_test();
+        assert!(!after.contains_key(&0));
+        assert!(!after.contains_key(&1));
+        drop(s0);
+        drop(s1);
     }
 }

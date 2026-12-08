@@ -2459,6 +2459,98 @@ def test_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Path)
     assert reparsed2.dry_run is False
 
 
+def test_g4_missing_peer_checks_force_vision_off_and_launcher_refuses_spark_count_zero_with_vision_spark(
+    tmp_path: Path,
+):
+    """Fix #407 G4: harness passes VISION=off on SPARK_COUNT=0 checks AND real launcher refuses even with VISION=spark."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path)
+    cfg = write_sample_config(tmp_path)
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "VISION=spark\n", encoding="utf-8")
+    parser = mod.build_parser()
+    args = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-g4-vision",
+            "--stages",
+            "g4-hygiene",
+            "--nonce-seed",
+            "seed-g4-vision",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--dry-run",
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="g4-vision-1", env={}, repo_root=fake_repo)
+    by_id = {c.case_id: c for c in plan.g4_checks}
+    for case_id in ("engram_spark_missing_peers", "host_cache_spark_missing_peers"):
+        cmd = by_id[case_id].command
+        pairs = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--set"]
+        assert "SPARK_COUNT=0" in pairs, f"{case_id}: missing SPARK_COUNT=0 in {pairs}"
+        assert "VISION=off" in pairs, f"{case_id}: missing VISION=off in {pairs}"
+
+    # Exercise real `scripts/launch/run-family.sh` (`launch_deepseek_v41`) directly through bash
+    # with a config containing `VISION=spark` + `SPARK_0_HOST` + `SPARK_COUNT=0` (and WITHOUT
+    # VISION=off) to prove launcher validation itself fails closed with the exact placement refusal!
+    real_repo = SCRIPT.resolve().parents[2]
+    fake_cfg = tmp_path / "real-v41-vision.config"
+    fake_cfg.write_text(
+        "\n".join(
+            [
+                "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170",
+                "VISION=spark",
+                "RTX_GPUS=1",
+                "SPARK_COUNT=2",
+                "SPARK_0_HOST=spark-a",
+                "SPARK_1_HOST=spark-b",
+                "SPARK_0_LANE_A=198.51.100.1",
+                "SPARK_1_LANE_A=198.51.100.2",
+                "COORDINATOR_DOCKER_DEV=cuteafd-coordinator-dev",
+                "COORDINATOR_DOCKER_INFERENCE=ghcr.io/example/cuteafd-coordinator:v4.1.2",
+                "SPARK_EXPERT_DOCKER_DEV=cuteafd-spark-expert-dev",
+                "SPARK_EXPERT_DOCKER_INFERENCE=ghcr.io/example/cuteafd-spark-expert:v4.1.2",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for case_id, extra_sets, patterns in [
+        (
+            "engram_spark_missing_peers",
+            ["--set", "SPARK_COUNT=0", "--set", "ENGRAM_PLACEMENT=spark", "--set", "ENGRAM_WARM=off"],
+            mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS,
+        ),
+        (
+            "host_cache_spark_missing_peers",
+            ["--set", "SPARK_COUNT=0", "--set", "HOST_CACHE_PLACEMENT=spark", "--set", "HOST_CACHE_BYTES=4GiB"],
+            mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
+        ),
+    ]:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(real_repo / "run.sh"),
+                "--config",
+                str(fake_cfg),
+                "--dry-run",
+                *extra_sets,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        assert proc.returncode == 2, f"{case_id}: expected rc=2, got {proc.returncode}: {combined}"
+        ev = mod.evaluate_fail_closed_output(proc.returncode, combined, patterns)
+        assert ev["passed"] is True, f"{case_id}: fail-closed check failed ({ev}): {combined}"
+        assert ev["matched_pattern"] is not None
+
+
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
     """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths."""
     legacy_cache_needle = "".join((".ca", "che/cu", "teafd"))

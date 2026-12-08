@@ -139,7 +139,8 @@ impl EngramTable {
         self.cache = RowCache::with_capacity(self.cache.width(), capacity, shares, self.weights.shared_stats())?;
         Ok(())
     }
-    /// Replace the row cache with an opt-in strict 2 MiB THP-backed [`RowCache`] for RDMA landings.
+    /// Replace the row cache with an opt-in best-effort 2 MiB THP-backed [`RowCache`] for
+    /// coordinator RDMA landings (falls back cleanly to 4 KiB pages on fragmented hosts).
     pub fn set_cache_with_thp(
         &mut self,
         capacity: usize,
@@ -153,7 +154,7 @@ impl EngramTable {
         self.cache = RowCache::with_thp_backing(self.cache.width(), capacity, shares, self.weights.shared_stats(), tag)?;
         Ok(())
     }
-    /// Replace the row cache with an opt-in strict 2 MiB THP-backed [`RowCache`] using an
+    /// Replace the row cache with an opt-in best-effort 2 MiB THP-backed [`RowCache`] using an
     /// injectable [`ThpSystem`] probe for deterministic CPU tests.
     pub fn set_cache_with_thp_system(
         &mut self,

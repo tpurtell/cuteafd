@@ -631,6 +631,8 @@ release_validate_tp2_options
 # (forwarded to `serve-native --host-cache-placement` below; all non-V4.1 families reject spark).
 v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
+[[ "$v41_host_cache_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
+  release_die "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -685,6 +687,8 @@ v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
   release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+[[ "$v41_engram_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
+  release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
 case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2" ;; esac
 [[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == all || "$RTX_EXPERT_LAYERS" =~ ^[0-9]+$ ]] ||
   release_die "DeepSeek V4.1 RTX_EXPERT_LAYERS must be auto, all or a non-negative layer count"

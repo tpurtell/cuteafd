@@ -174,6 +174,9 @@ pub(crate) struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemote
     /// Keeps the parent `NativeArenaContext` (or test fabric) alive strictly past QP destroy and
     /// MR deregistration in `Drop` (forgotten if DMA quiescence is unproven).
     context_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Keeps committed post-`RACT` Spark `remote-arena/kv` + `remote-arena/registration` owners
+    /// visible in `memory_reconciliation` until this engine tears down cleanly.
+    telemetry_guard: Option<crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard>,
 }
 
 /// Pre-validated and GPUDirect dma-buf MR-registered coordinator device buffers ready to attach to
@@ -386,7 +389,15 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             retained,
             mr_cleanup: None,
             context_guard: None,
+            telemetry_guard: None,
         })
+    }
+
+    pub(crate) fn set_telemetry_guard(
+        &mut self,
+        guard: crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard,
+    ) {
+        self.telemetry_guard = Some(guard);
     }
 
     pub(crate) fn num_ranks(&self) -> usize {
@@ -877,6 +888,9 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             if let Some(guard) = self.context_guard.take() {
                 std::mem::forget(guard);
             }
+            if let Some(guard) = self.telemetry_guard.take() {
+                std::mem::forget(guard);
+            }
             tracing::error!(
                 "RemoteArenaCopyEngine DMA quiescence unproven on drop; retaining device owners and MRs"
             );
@@ -899,6 +913,9 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             if let Some(guard) = self.context_guard.take() {
                 std::mem::forget(guard);
             }
+            if let Some(guard) = self.telemetry_guard.take() {
+                std::mem::forget(guard);
+            }
             return;
         }
         if let Some(cleanup) = self.mr_cleanup.take() {
@@ -911,6 +928,7 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
         }
         // Drop `ranks` (dropping their `Arc<NativeArenaContext>`) BEFORE dropping `context_guard`.
         self.ranks.clear();
+        drop(self.telemetry_guard.take());
         drop(self.context_guard.take());
     }
 }

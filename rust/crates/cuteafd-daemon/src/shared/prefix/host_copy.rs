@@ -388,6 +388,16 @@ impl HostTier {
                     )
                     .context("two-phase Spark remote-arena/kv attachment failed")?;
 
+                let committed_ranks: Vec<(u32, u64, u64)> = attached
+                    .iter()
+                    .map(|r| -> Result<(u32, u64, u64)> {
+                        Ok((
+                            u32::try_from(r.rank).context("Spark rank exceeds u32")?,
+                            r.arena_bytes,
+                            r.registration_bytes,
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
                 let ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>> = attached
                     .into_iter()
                     .map(|r| RemoteRankEndpoint {
@@ -398,7 +408,7 @@ impl HostTier {
                     })
                     .collect();
                 let rank_count = ranks.len();
-                let remote = match RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks) {
+                let mut remote = match RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks) {
                     Ok(engine) => engine,
                     Err(err) => {
                         // Every initiator QP set inside `ranks` has already been dropped on error;
@@ -420,6 +430,12 @@ impl HostTier {
                         return Err(err);
                     }
                 };
+                remote.set_telemetry_guard(
+                    crate::shared::memory_report::reconcile::record_spark_remote_arena(
+                        RemoteArenaOwner::Kv,
+                        &committed_ranks,
+                    ),
+                );
                 tracing::info!(
                     ranks = rank_count,
                     per_rank_arena_bytes = spec.per_rank_arena_bytes,
@@ -500,6 +516,16 @@ impl HostTier {
         let attached = client
             .attach_kv(control_peers, per_rank_arena_bytes, EngineConfig::default())
             .context("two-phase Spark remote-arena/kv attachment failed")?;
+        let committed_ranks: Vec<(u32, u64, u64)> = attached
+            .iter()
+            .map(|r| -> Result<(u32, u64, u64)> {
+                Ok((
+                    u32::try_from(r.rank).context("Spark rank exceeds u32")?,
+                    r.arena_bytes,
+                    r.registration_bytes,
+                ))
+            })
+            .collect::<Result<_>>()?;
         let mut ranks: Vec<RemoteRankEndpoint<D::Backend>> = attached
             .into_iter()
             .map(|r| RemoteRankEndpoint {
@@ -514,7 +540,15 @@ impl HostTier {
             RemoteArenaCopyEngine::from_registered(device_regions, Vec::new(), Vec::new(), ranks)
         })();
         match assembled {
-            Ok(engine) => Ok(engine),
+            Ok(mut engine) => {
+                engine.set_telemetry_guard(
+                    crate::shared::memory_report::reconcile::record_spark_remote_arena(
+                        RemoteArenaOwner::Kv,
+                        &committed_ranks,
+                    ),
+                );
+                Ok(engine)
+            }
             Err(err) => {
                 if let Err(release_err) = client.release_owner_with_deadline(
                     control_peers,
@@ -572,6 +606,7 @@ mod tests {
     #[test]
     fn host_tier_spark_fails_closed_on_unusable_probe_or_spark_refusal_and_roundtrips_when_healthy()
     {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fabric = MockControlFabric::new();
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
@@ -730,6 +765,7 @@ mod tests {
     /// leak and a subsequent retry succeeds cleanly.
     #[test]
     fn host_tier_spark_validates_regions_before_attach_and_releases_on_post_commit_failure() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fabric = MockControlFabric::new();
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
@@ -868,5 +904,68 @@ mod tests {
             "unexpected error: {err:#}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn host_tier_spark_kv_commit_records_reconciliation_owners_and_clears_on_drop() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7201,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            1,
+            7202,
+            fabric.responder_driver(1, false),
+            None,
+        )));
+        let initiator = fabric.initiator_driver();
+        let peers = vec![
+            SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 7201 },
+            SparkControlPeer { rank: 1, addr: s1.addr, worker_session_id: 7202 },
+        ];
+        let dev_region = RegisteredDeviceRegion {
+            buffer: CuteafdDeviceBuffer {
+                ptr: 0x30_0000 as *mut std::ffi::c_void,
+                bytes: 256 * 1024,
+                device_id: 0,
+                flags: 0,
+            },
+            read_landing_region: 1,
+            write_source_region: 1,
+        };
+        let ok_probes = vec![make_probe(0, true, 100)];
+        let engine = HostTier::build_spark_with_probe_and_driver(
+            &ok_probes,
+            &peers,
+            2 * REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        )
+        .expect("Spark HostTier KV commit must succeed");
+
+        let live = crate::shared::memory_report::reconcile::snapshot_remote_arenas_for_test();
+        for rank in [0u32, 1u32] {
+            let (acct, reg_allocs) = live
+                .get(&rank)
+                .copied()
+                .unwrap_or_else(|| panic!("missing post-RACT KV telemetry for spark{rank}"));
+            assert_eq!(acct.kv_bytes, (2 * REMOTE_ARENA_THP_BYTES) as u64);
+            assert_eq!(acct.engram_bytes, 0);
+            assert!(acct.registration_bytes > 0);
+            assert_eq!(acct.other_bytes(), 0);
+            assert_eq!(reg_allocs, 1);
+        }
+
+        // Dropping the engine retires its post-RACT KV reconciliation owners cleanly.
+        drop(engine);
+        let after = crate::shared::memory_report::reconcile::snapshot_remote_arenas_for_test();
+        assert!(!after.contains_key(&0));
+        assert!(!after.contains_key(&1));
+        drop(s0);
+        drop(s1);
     }
 }

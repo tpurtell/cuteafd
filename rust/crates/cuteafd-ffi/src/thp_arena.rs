@@ -563,6 +563,23 @@ pub fn parse_proc_status_pinned_bytes(status: &str) -> Result<u64, ThpArenaError
         .saturating_mul(1024))
 }
 
+/// Allocation policy for [`ThpHostArena`].
+///
+/// - [`Self::Strict`]: mandatory 100% 2 MiB THP backing (`MADV_COLLAPSE` + `/proc/self/smaps`
+///   certification; zero 4 KiB fallback). Required for large Spark RemoteArenas
+///   (`remote-arena/kv`, `remote-arena/engram`) where NIC MTT compactness is mandatory.
+/// - [`Self::BestEffort`]: requests 2 MiB THP (`MADV_HUGEPAGE`, optional `MADV_COLLAPSE` when
+///   THP is enabled), and falls back cleanly to resident 4 KiB base pages on fragmented hosts
+///   (e.g. `MADV_COLLAPSE` `ENOMEM`, partial `AnonHugePages`, or THP `[never]`) while still
+///   enforcing 2 MiB guard-isolated alignment, `MADV_DONTFORK`, `MemAvailable`/`CommitLimit`/
+///   `RLIMIT_MEMLOCK` admission, deterministic base-page fault-in, and exact `memory_ledger` +
+///   `UNREGISTERED_THP_BYTES` accounting. Used for the coordinator's small pinned `RowCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThpAllocationPolicy {
+    Strict,
+    BestEffort,
+}
+
 /// Checks THP availability, R2 memory/zoneinfo/overcommit headroom, and `RLIMIT_MEMLOCK`
 /// without mapping any memory. Serialized under [`THP_ADMISSION_LOCK`].
 pub fn check_thp_admission(
@@ -570,13 +587,15 @@ pub fn check_thp_admission(
     sys: &dyn ThpSystem,
 ) -> Result<ThpAdmissionReport, ThpArenaError> {
     let _admission_guard = thp_admission_lock();
-    check_thp_admission_locked(bytes, sys)
+    let (report, _) = check_thp_admission_locked(bytes, sys, ThpAllocationPolicy::Strict)?;
+    Ok(report)
 }
 
 fn check_thp_admission_locked(
     bytes: usize,
     sys: &dyn ThpSystem,
-) -> Result<ThpAdmissionReport, ThpArenaError> {
+    policy: ThpAllocationPolicy,
+) -> Result<(ThpAdmissionReport, bool), ThpArenaError> {
     if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
         return Err(ThpArenaError::InvalidSize { bytes });
     }
@@ -587,16 +606,48 @@ fn check_thp_admission_locked(
         });
     }
 
-    let enabled = sys.read_thp_enabled()?;
-    verify_thp_enabled_mode(&enabled)?;
-    let pmd_size = sys.read_hpage_pmd_size()?;
-    if pmd_size != REMOTE_ARENA_THP_BYTES as u64 {
-        return Err(ThpArenaError::ThpUnavailable {
-            detail: format!(
-                "host hpage_pmd_size is {pmd_size} B, required 2 MiB ({REMOTE_ARENA_THP_BYTES} B)"
-            ),
-        });
-    }
+    let thp_usable = match policy {
+        ThpAllocationPolicy::Strict => {
+            let enabled = sys.read_thp_enabled()?;
+            verify_thp_enabled_mode(&enabled)?;
+            let pmd_size = sys.read_hpage_pmd_size()?;
+            if pmd_size != REMOTE_ARENA_THP_BYTES as u64 {
+                return Err(ThpArenaError::ThpUnavailable {
+                    detail: format!(
+                        "host hpage_pmd_size is {pmd_size} B, required 2 MiB ({REMOTE_ARENA_THP_BYTES} B)"
+                    ),
+                });
+            }
+            true
+        }
+        ThpAllocationPolicy::BestEffort => {
+            match sys
+                .read_thp_enabled()
+                .and_then(|enabled| verify_thp_enabled_mode(&enabled))
+                .and_then(|()| {
+                    let pmd_size = sys.read_hpage_pmd_size()?;
+                    if pmd_size == REMOTE_ARENA_THP_BYTES as u64 {
+                        Ok(())
+                    } else {
+                        Err(ThpArenaError::ThpUnavailable {
+                            detail: format!(
+                                "host hpage_pmd_size is {pmd_size} B, expected 2 MiB ({REMOTE_ARENA_THP_BYTES} B)"
+                            ),
+                        })
+                    }
+                }) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        bytes,
+                        error = %err,
+                        "2 MiB THP unavailable for best-effort host arena; proceeding with 4 KiB base pages"
+                    );
+                    false
+                }
+            }
+        }
+    };
 
     let mem = parse_meminfo(&sys.read_meminfo()?)?;
     let overcommit = sys.read_overcommit_memory()?;
@@ -622,7 +673,11 @@ fn check_thp_admission_locked(
     let zone_high_low_bytes = watermark_pages.saturating_mul(base_u64);
     // R2 memory.hpp:153: one PTE (8 B) + one pin descriptor (8 B) per base page.
     let page_metadata_bytes = (arena_u64 / base_u64).saturating_mul(16);
-    let collapse_scratch_bytes = REMOTE_ARENA_THP_BYTES as u64;
+    let collapse_scratch_bytes = if thp_usable {
+        REMOTE_ARENA_THP_BYTES as u64
+    } else {
+        0
+    };
     let required_bytes = arena_u64
         .saturating_add(zone_high_low_bytes)
         .saturating_add(page_metadata_bytes)
@@ -684,35 +739,27 @@ fn check_thp_admission_locked(
             },
         )?;
 
-    Ok(ThpAdmissionReport {
-        arena_bytes: arena_u64,
-        base_page_bytes: base_u64,
-        mem_available_bytes,
-        mem_free_plus_inactive_file_bytes,
-        admissible_bytes,
-        zone_high_low_bytes,
-        page_metadata_bytes,
-        collapse_scratch_bytes,
-        required_bytes,
-        overcommit_mode: overcommit,
-        commit_available_bytes,
-        already_pinned_bytes,
-        registration_estimate_bytes,
-    })
+    Ok((
+        ThpAdmissionReport {
+            arena_bytes: arena_u64,
+            base_page_bytes: base_u64,
+            mem_available_bytes,
+            mem_free_plus_inactive_file_bytes,
+            admissible_bytes,
+            zone_high_low_bytes,
+            page_metadata_bytes,
+            collapse_scratch_bytes,
+            required_bytes,
+            overcommit_mode: overcommit,
+            commit_available_bytes,
+            already_pinned_bytes,
+            registration_estimate_bytes,
+        },
+        thp_usable,
+    ))
 }
 
-/// Parses `/proc/self/smaps` and certifies that the isolated VMA `[start, start + bytes)` is
-/// 100% resident and 100% backed by 2 MiB transparent huge pages (`AnonHugePages == bytes/1024`,
-/// `Rss == bytes/1024`, no `nh` VmFlag). Rejects partial THP or 4 KiB fallback.
-pub fn verify_smaps_thp(
-    smaps: &str,
-    start: usize,
-    bytes: usize,
-) -> Result<SmapsVmaCheck, ThpArenaError> {
-    if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
-        return Err(ThpArenaError::InvalidSize { bytes });
-    }
-    let expected_kib = (bytes / 1024) as u64;
+fn parse_smaps_vma_fields(smaps: &str, start: usize, bytes: usize) -> Option<SmapsVmaCheck> {
     let mut found = false;
     let mut rss_kib = 0u64;
     let mut anon_huge_kib = 0u64;
@@ -748,28 +795,48 @@ pub fn verify_smaps_thp(
         }
     }
 
-    if !found {
-        return Err(ThpArenaError::SmapsVerificationFailed {
-            detail: format!(
-                "isolated VMA [{start:#x}, {:#x}) ({bytes} B) not found in /proc/self/smaps",
-                start + bytes
-            ),
-        });
-    }
-    if nohuge_flag || rss_kib != expected_kib || anon_huge_kib != expected_kib {
-        return Err(ThpArenaError::SmapsVerificationFailed {
-            detail: format!(
-                "VMA [{start:#x}, +{bytes}) is not 100% 2 MiB THP backed: expected_kib={expected_kib}, rss_kib={rss_kib}, anon_huge_kib={anon_huge_kib}, kernel_page_kib={kernel_page_kib}, mmu_page_kib={mmu_page_kib}, nohuge={nohuge_flag}"
-            ),
-        });
-    }
-    Ok(SmapsVmaCheck {
+    found.then_some(SmapsVmaCheck {
         rss_kib,
         anon_huge_kib,
         kernel_page_kib,
         mmu_page_kib,
         nohuge_flag,
     })
+}
+
+/// Parses `/proc/self/smaps` and certifies that the isolated VMA `[start, start + bytes)` is
+/// 100% resident and 100% backed by 2 MiB transparent huge pages (`AnonHugePages == bytes/1024`,
+/// `Rss == bytes/1024`, no `nh` VmFlag). Rejects partial THP or 4 KiB fallback.
+pub fn verify_smaps_thp(
+    smaps: &str,
+    start: usize,
+    bytes: usize,
+) -> Result<SmapsVmaCheck, ThpArenaError> {
+    if bytes == 0 || bytes % REMOTE_ARENA_THP_BYTES != 0 {
+        return Err(ThpArenaError::InvalidSize { bytes });
+    }
+    let expected_kib = (bytes / 1024) as u64;
+    let Some(check) = parse_smaps_vma_fields(smaps, start, bytes) else {
+        return Err(ThpArenaError::SmapsVerificationFailed {
+            detail: format!(
+                "isolated VMA [{start:#x}, {:#x}) ({bytes} B) not found in /proc/self/smaps",
+                start + bytes
+            ),
+        });
+    };
+    if check.nohuge_flag || check.rss_kib != expected_kib || check.anon_huge_kib != expected_kib {
+        return Err(ThpArenaError::SmapsVerificationFailed {
+            detail: format!(
+                "VMA [{start:#x}, +{bytes}) is not 100% 2 MiB THP backed: expected_kib={expected_kib}, rss_kib={}, anon_huge_kib={}, kernel_page_kib={}, mmu_page_kib={}, nohuge={}",
+                check.rss_kib,
+                check.anon_huge_kib,
+                check.kernel_page_kib,
+                check.mmu_page_kib,
+                check.nohuge_flag,
+            ),
+        });
+    }
+    Ok(check)
 }
 
 fn parse_smaps_header_range(line: &str) -> Option<(usize, usize)> {
@@ -820,8 +887,14 @@ impl Drop for RawMmapGuard {
     }
 }
 
-/// Strictly 2 MiB THP-backed, guard-isolated anonymous host arena recorded in `memory_ledger`
-/// under `Space::Pinned` with an explicit owner tag (`remote-arena/kv` or `remote-arena/engram`).
+/// Guard-isolated 2 MiB-aligned anonymous host arena recorded in `memory_ledger` under
+/// `Space::Pinned` with an explicit owner tag (`remote-arena/kv`, `remote-arena/engram`, or
+/// `v41/engram-row-cache`).
+///
+/// Spark remote arenas use [`Self::allocate`] / [`Self::allocate_with_system`] (strict 100%
+/// 2 MiB THP, fail-closed on `MADV_COLLAPSE` failure). Small coordinator RDMA landings (such as
+/// `RowCache`) may use [`Self::allocate_best_effort`] / [`Self::allocate_best_effort_with_system`]
+/// so fragmented coordinator hosts fall back cleanly to 4 KiB base pages without aborting startup.
 pub struct ThpHostArena {
     reservation: NonNull<c_void>,
     reservation_bytes: usize,
@@ -830,6 +903,7 @@ pub struct ThpHostArena {
     tag: Tag,
     admission: ThpAdmissionReport,
     smaps: SmapsVmaCheck,
+    thp_backed: bool,
     mr_registered: bool,
 }
 
@@ -869,6 +943,35 @@ impl ThpHostArena {
         Self::allocate_with_system_inner(tag, bytes, sys, || {}, || {})
     }
 
+    /// Allocates a best-effort 2 MiB THP host arena (`MADV_HUGEPAGE` + best-effort
+    /// `MADV_COLLAPSE`, clean 4 KiB fallback on fragmented hosts) on the current Linux host.
+    ///
+    /// Enforces identical 2 MiB guard-isolated alignment, `MADV_DONTFORK`, `MemAvailable`/
+    /// `CommitLimit`/`RLIMIT_MEMLOCK` admission, base-page fault-in, and exact `memory_ledger`
+    /// accounting as [`Self::allocate`], while never aborting startup when a fragmented
+    /// coordinator host returns `ENOMEM` from `MADV_COLLAPSE`.
+    #[track_caller]
+    pub fn allocate_best_effort(tag: Tag, bytes: usize) -> Result<Self, ThpArenaError> {
+        Self::allocate_best_effort_with_system(tag, bytes, &LinuxThpSystem)
+    }
+
+    /// Allocates a best-effort 2 MiB THP host arena with an injectable [`ThpSystem`] probe.
+    #[track_caller]
+    pub fn allocate_best_effort_with_system(
+        tag: Tag,
+        bytes: usize,
+        sys: &dyn ThpSystem,
+    ) -> Result<Self, ThpArenaError> {
+        Self::allocate_with_policy_inner(
+            tag,
+            bytes,
+            sys,
+            ThpAllocationPolicy::BestEffort,
+            || {},
+            || {},
+        )
+    }
+
     #[track_caller]
     fn allocate_with_system_inner(
         tag: Tag,
@@ -877,9 +980,34 @@ impl ThpHostArena {
         before_fault_in: impl FnOnce(),
         after_fault_in: impl FnOnce(),
     ) -> Result<Self, ThpArenaError> {
-        let (admission, reservation_guard, arena_in_flight_guard, collapse_scratch_guard) = {
+        Self::allocate_with_policy_inner(
+            tag,
+            bytes,
+            sys,
+            ThpAllocationPolicy::Strict,
+            before_fault_in,
+            after_fault_in,
+        )
+    }
+
+    #[track_caller]
+    fn allocate_with_policy_inner(
+        tag: Tag,
+        bytes: usize,
+        sys: &dyn ThpSystem,
+        policy: ThpAllocationPolicy,
+        before_fault_in: impl FnOnce(),
+        after_fault_in: impl FnOnce(),
+    ) -> Result<Self, ThpArenaError> {
+        let (
+            admission,
+            mut thp_usable,
+            reservation_guard,
+            arena_in_flight_guard,
+            collapse_scratch_guard,
+        ) = {
             let _admission_guard = thp_admission_lock();
-            let admission = check_thp_admission_locked(bytes, sys)?;
+            let (admission, thp_usable) = check_thp_admission_locked(bytes, sys, policy)?;
             let collapse_scratch = admission.collapse_scratch_bytes;
             UNREGISTERED_THP_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
             IN_FLIGHT_THP_RESERVATION_BYTES.fetch_add(
@@ -888,6 +1016,7 @@ impl ThpHostArena {
             );
             (
                 admission,
+                thp_usable,
                 UnregisteredReservationGuard {
                     bytes: bytes as u64,
                     armed: true,
@@ -960,12 +1089,28 @@ impl ThpHostArena {
             });
         }
 
-        // SAFETY: `[data_ptr, data_ptr + bytes)` is a live RW mapping owned exclusively by us.
-        if unsafe { libc::madvise(data_ptr, bytes, libc::MADV_HUGEPAGE) } != 0 {
-            return Err(ThpArenaError::SyscallFailed {
-                op: "madvise(MADV_HUGEPAGE)",
-                detail: io::Error::last_os_error().to_string(),
-            });
+        if thp_usable {
+            // SAFETY: `[data_ptr, data_ptr + bytes)` is a live RW mapping owned exclusively by us.
+            if unsafe { libc::madvise(data_ptr, bytes, libc::MADV_HUGEPAGE) } != 0 {
+                let err = io::Error::last_os_error();
+                match policy {
+                    ThpAllocationPolicy::Strict => {
+                        return Err(ThpArenaError::SyscallFailed {
+                            op: "madvise(MADV_HUGEPAGE)",
+                            detail: err.to_string(),
+                        });
+                    }
+                    ThpAllocationPolicy::BestEffort => {
+                        tracing::warn!(
+                            tag = tag.owner,
+                            bytes,
+                            error = %err,
+                            "best-effort madvise(MADV_HUGEPAGE) failed; continuing with 4 KiB base pages"
+                        );
+                        thp_usable = false;
+                    }
+                }
+            }
         }
 
         before_fault_in();
@@ -992,23 +1137,94 @@ impl ThpHostArena {
         // compaction headroom.
         drop(arena_in_flight_guard);
 
-        // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
-        // already produced 100% 2 MiB PMDs we avoid redundant compaction; otherwise invoke
-        // MADV_COLLAPSE synchronously and re-certify via smaps (zero 4 KiB fallback).
-        let smaps = match sys
-            .read_self_smaps_for(inner_addr, bytes)
-            .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
-        {
-            Ok(check) => {
-                drop(collapse_scratch_guard);
-                check
+        let fallback_smaps = |sys: &dyn ThpSystem| -> SmapsVmaCheck {
+            sys.read_self_smaps_for(inner_addr, bytes)
+                .ok()
+                .and_then(|text| parse_smaps_vma_fields(&text, inner_addr, bytes))
+                .unwrap_or(SmapsVmaCheck {
+                    rss_kib: (bytes / 1024) as u64,
+                    anon_huge_kib: 0,
+                    kernel_page_kib: (base_page / 1024) as u64,
+                    mmu_page_kib: (base_page / 1024) as u64,
+                    nohuge_flag: false,
+                })
+        };
+
+        let (smaps, thp_backed) = match policy {
+            ThpAllocationPolicy::Strict => {
+                // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
+                // already produced 100% 2 MiB PMDs we avoid redundant compaction; otherwise invoke
+                // MADV_COLLAPSE synchronously and re-certify via smaps (zero 4 KiB fallback).
+                let check = match sys
+                    .read_self_smaps_for(inner_addr, bytes)
+                    .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
+                {
+                    Ok(check) => {
+                        drop(collapse_scratch_guard);
+                        check
+                    }
+                    Err(_) => {
+                        // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW anonymous VMA.
+                        unsafe { sys.collapse_huge_pages(data_ptr, bytes)? };
+                        drop(collapse_scratch_guard);
+                        let smaps_text = sys.read_self_smaps_for(inner_addr, bytes)?;
+                        verify_smaps_thp(&smaps_text, inner_addr, bytes)?
+                    }
+                };
+                (check, true)
             }
-            Err(_) => {
-                // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW anonymous VMA.
-                unsafe { sys.collapse_huge_pages(data_ptr, bytes)? };
-                drop(collapse_scratch_guard);
-                let smaps_text = sys.read_self_smaps_for(inner_addr, bytes)?;
-                verify_smaps_thp(&smaps_text, inner_addr, bytes)?
+            ThpAllocationPolicy::BestEffort => {
+                if !thp_usable {
+                    drop(collapse_scratch_guard);
+                    (fallback_smaps(sys), false)
+                } else {
+                    match sys
+                        .read_self_smaps_for(inner_addr, bytes)
+                        .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
+                    {
+                        Ok(check) => {
+                            drop(collapse_scratch_guard);
+                            (check, true)
+                        }
+                        Err(_) => {
+                            // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW anonymous VMA.
+                            let collapse_res = unsafe { sys.collapse_huge_pages(data_ptr, bytes) };
+                            drop(collapse_scratch_guard);
+                            match collapse_res {
+                                Ok(()) => match sys
+                                    .read_self_smaps_for(inner_addr, bytes)
+                                    .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
+                                {
+                                    Ok(check) => (check, true),
+                                    Err(err) => {
+                                        let check = fallback_smaps(sys);
+                                        tracing::warn!(
+                                            tag = tag.owner,
+                                            bytes,
+                                            anon_huge_kib = check.anon_huge_kib,
+                                            rss_kib = check.rss_kib,
+                                            error = %err,
+                                            "best-effort 2 MiB THP collapse did not reach 100% huge pages; continuing with resident 4 KiB/mixed pages"
+                                        );
+                                        (check, false)
+                                    }
+                                },
+                                Err(err) => {
+                                    let check = fallback_smaps(sys);
+                                    tracing::warn!(
+                                        tag = tag.owner,
+                                        bytes,
+                                        anon_huge_kib = check.anon_huge_kib,
+                                        rss_kib = check.rss_kib,
+                                        error = %err,
+                                        "best-effort madvise(MADV_COLLAPSE) failed on fragmented host; falling back cleanly to 4 KiB base pages"
+                                    );
+                                    (check, false)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
 
@@ -1027,6 +1243,7 @@ impl ThpHostArena {
             tag,
             admission,
             smaps,
+            thp_backed,
             mr_registered: false,
         })
     }
@@ -1071,6 +1288,15 @@ impl ThpHostArena {
 
     pub fn smaps_check(&self) -> SmapsVmaCheck {
         self.smaps
+    }
+
+    /// Returns `true` iff `/proc/self/smaps` certified 100% 2 MiB THP backing.
+    ///
+    /// Always `true` for strict Spark RemoteArenas (`allocate` / `allocate_with_system`), and
+    /// `false` when [`Self::allocate_best_effort`] fell back to 4 KiB/mixed base pages on a
+    /// fragmented coordinator host.
+    pub fn is_thp_backed(&self) -> bool {
+        self.thp_backed
     }
 
     /// Returns `true` while an active RDMA MR (`ibv_reg_mr`) pins this arena in kernel `VmPin`.
@@ -2295,5 +2521,97 @@ VmFlags: rd wr mr mw me ac hg\n",
                 assert_eq!(unregistered_thp_bytes(), 0, "refusal {err} leaked unregistered THP bytes");
             }
         }
+    }
+
+    #[test]
+    fn best_effort_falls_back_cleanly_on_collapse_enomem_while_strict_fails_closed() {
+        let _ledger = memory_ledger::test_guard();
+        let bytes = 2 * REMOTE_ARENA_THP_BYTES; // 4 MiB
+        let spark_tag = RemoteArenaOwner::Engram.tag();
+        let row_cache_tag = cuteafd_core::remote_arena::engram_row_cache_owner_tag();
+
+        // Simulate a fragmented coordinator host: ample MemAvailable (136.7 GiB), THP [madvise],
+        // 0% AnonHugePages in smaps, and madvise(MADV_COLLAPSE) returning ENOMEM.
+        let mut fragmented = FakeThpSystem::healthy();
+        fragmented.smaps_override = Some(
+            "0-0 rw-p 00000000 00:00 0\nSize: 4096 kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: 4096 kB\nAnonHugePages: 0 kB\nVmFlags: rd wr mr mw me ac hg\n"
+                .into(),
+        );
+        fragmented.collapse_error = Some("Cannot allocate memory (os error 12)".into());
+
+        // 1. Strict Spark RemoteArena allocation MUST still fail closed with zero leaks.
+        let strict_err = ThpHostArena::allocate_with_system(spark_tag, bytes, &fragmented)
+            .err()
+            .expect("strict Spark RemoteArena must fail closed on MADV_COLLAPSE ENOMEM");
+        assert!(
+            matches!(
+                strict_err,
+                ThpArenaError::SyscallFailed {
+                    op: "madvise(MADV_COLLAPSE)",
+                    ..
+                }
+            ),
+            "unexpected strict error: {strict_err:?}"
+        );
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 2. Best-effort coordinator RowCache allocation MUST succeed cleanly on the exact same
+        //    fragmented host, keeping exact alignment, memory_ledger charge, and VmPin accounting.
+        let mut arena =
+            ThpHostArena::allocate_best_effort_with_system(row_cache_tag, bytes, &fragmented)
+                .expect("best-effort coordinator RowCache must fall back cleanly on ENOMEM");
+        let ptr = arena.as_ptr() as usize;
+        assert_eq!(ptr % REMOTE_ARENA_THP_BYTES, 0);
+        assert_eq!(arena.len(), bytes);
+        assert!(!arena.is_thp_backed());
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        assert_eq!(memory_ledger::tag_of(ptr), Some(row_cache_tag));
+        let ledger_bytes = memory_ledger::snapshot()
+            .rows
+            .iter()
+            .filter(|r| r.key.space == Space::Pinned && r.key.tag == row_cache_tag)
+            .map(|r| r.bytes)
+            .sum::<usize>();
+        assert_eq!(ledger_bytes, bytes);
+        // Verify full read/write + MR registration transition + clean drop release.
+        arena.as_mut_slice()[0] = 0x42;
+        arena.as_mut_slice()[bytes - 1] = 0x24;
+        assert_eq!(arena.as_slice()[0], 0x42);
+        assert_eq!(arena.as_slice()[bytes - 1], 0x24);
+        arena.set_mr_registered(true);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        arena.set_mr_registered(false);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        drop(arena);
+        assert_eq!(memory_ledger::tag_of(ptr), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+
+        // 3. THP disabled ([never]): best-effort still succeeds on 4 KiB pages while strict fails.
+        let mut disabled = FakeThpSystem::healthy();
+        disabled.enabled = "always madvise [never]\n".into();
+        assert!(matches!(
+            ThpHostArena::allocate_with_system(spark_tag, bytes, &disabled),
+            Err(ThpArenaError::ThpUnavailable { .. })
+        ));
+        let fallback_never =
+            ThpHostArena::allocate_best_effort_with_system(row_cache_tag, bytes, &disabled)
+                .expect("best-effort must succeed when THP is [never]");
+        assert!(!fallback_never.is_thp_backed());
+        assert_eq!(fallback_never.len(), bytes);
+        drop(fallback_never);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // 4. Insufficient RLIMIT_MEMLOCK / MemAvailable STILL fails closed even in best-effort mode.
+        let mut low_memlock = FakeThpSystem::healthy();
+        low_memlock.memlock = Some(REMOTE_ARENA_THP_BYTES as u64);
+        assert!(matches!(
+            ThpHostArena::allocate_best_effort_with_system(row_cache_tag, bytes, &low_memlock),
+            Err(ThpArenaError::MemlockInsufficient { .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
     }
 }
