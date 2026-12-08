@@ -31,8 +31,8 @@ use super::bms_seal::{BmsPageSealer, BmsSeal, SealSite, FROM_STAGING};
 use crate::shared::memory::device::Device;
 use crate::shared::prefix::PrefixCopies;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsEngineNotWired, BmsMarkSegment, BmsPageLayout, BmsStaging, MlaKvLayout, KV_BMS_PAGE_VERSION,
-    KV_BMS_SEAL_ROWS};
+use cuteafd_core::{BmsEngineNotWired, BmsMarkSegment, BmsPageLayout, BmsStaging, GqaBmsKvLayout, MlaKvLayout,
+    KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::cell::RefCell;
@@ -89,43 +89,109 @@ pub(crate) struct SealGeometry {
     pub channels: usize,
 }
 
-/// The `mode` of the staging seal export.
-pub(crate) const SEAL_MODE: &str = "staging";
-/// The `mode` of the launch-row seal export.
-pub(crate) const SEAL_FROM_MODE: &str = "launch_rows";
+pub(crate) use cuteafd_core::{KV_BMS_SEAL_FROM_MODE as SEAL_FROM_MODE, KV_BMS_SEAL_MODE as SEAL_MODE};
+
+/// How a family's BMS layer owns the pages its seals write; the one place a seal geometry and
+/// its planes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealOwner {
+    /// One `[K|V]` record per token whose page holds both header planes (Muse, MiMo): one
+    /// seal per layer over its `[K|V]` (`[V]` for `i8:i4m`) staging rows.
+    Rows { layout: GqaBmsKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
+    /// Independent K and V pools of `dim`-wide heads (MiniMax, Step-5 CSA): each plane with
+    /// means seals as a one-plane `i4m` (`i4mr`) page (`v_dim` 0), reading its `kv_heads x dim`
+    /// channels at its offset inside the `[K|V]` (`[V]`) staging rows. `named` is the format
+    /// the exports' geometry names (`gqa_bms_seal.py` `geometry_kv_format`): the plane's own
+    /// (MiniMax) or the pool's (Step-5).
+    Planes { layout: GqaBmsKvLayout, kv_heads: usize, dim: usize, named: GqaBmsKvLayout },
+}
+
+impl SealOwner {
+    /// BF16 channels of one staged (and launch) row (`C`).
+    pub(crate) const fn channels(self) -> usize {
+        match self {
+            Self::Rows { layout, kv_heads, k_dim, v_dim } => layout.channels(kv_heads, k_dim, v_dim),
+            Self::Planes { layout, kv_heads, dim, .. } => layout.channels(kv_heads, dim, dim),
+        }
+    }
+
+    /// The geometry both seal exports of this owner bake.
+    pub(crate) fn geometry(self) -> SealGeometry {
+        let channels = self.channels();
+        match self {
+            Self::Rows { layout, kv_heads, k_dim, v_dim } => SealGeometry { kv_format: layout.label(), kv_heads, k_dim, v_dim,
+                page: BmsPageLayout::gqa_rows(layout, kv_heads, k_dim, v_dim, KV_BMS_SEAL_ROWS), channels },
+            Self::Planes { layout, kv_heads, dim, named } => {
+                let [_, value] = BmsPageLayout::gqa_planes(layout, kv_heads, dim, KV_BMS_SEAL_ROWS);
+                SealGeometry { kv_format: named.label(), kv_heads, k_dim: dim, v_dim: 0, page: value, channels }
+            }
+        }
+    }
+
+    /// The first channel inside a staged row of each sealed plane, in pool order: the row
+    /// record; or the K plane (when the keys carry means), then the V plane.
+    pub(crate) fn plane_channels(self) -> Vec<usize> {
+        match self {
+            Self::Rows { .. } => vec![0],
+            Self::Planes { layout, kv_heads, dim, .. } =>
+                if layout.key_means() { vec![0, kv_heads * dim] } else { vec![0] },
+        }
+    }
+
+    /// One BMS layer's seal planes: its staging at slot 0, the launch rows, and the pool of each
+    /// sealed plane in [`Self::plane_channels`] order, every pool a whole number of pages.
+    pub(crate) fn layer_planes(self, staging: *mut c_void, rows: *mut c_void, pools: &[Buffer]) -> Result<Vec<SealPlane>> {
+        let channels = self.plane_channels();
+        ensure!(pools.len() == channels.len(), "BMS layer of {} sealed planes given {} pools", channels.len(), pools.len());
+        let stride = self.geometry().page.stride();
+        channels.iter().zip(pools).map(|(&channel, pool)| {
+            ensure!(pool.bytes % stride == 0, "BMS pool of {} B is not whole {stride} B pages", pool.bytes);
+            Ok(SealPlane { staging: staging.wrapping_byte_add(channel * 2), cache: pool.ptr,
+                pages: i64::try_from(pool.bytes / stride)?, rows: rows.wrapping_byte_add(channel * 2) })
+        }).collect()
+    }
+}
 
 impl SealGeometry {
     /// Whether an export's `geometry` describes exactly these pages and staging rows, for the
     /// seal of `mode` ([`SEAL_MODE`], [`SEAL_FROM_MODE`]).
     pub(crate) fn matches(&self, geometry: &serde_json::Value, mode: &str) -> bool {
         geometry["mode"] == mode
-            && geometry["kv_format"] == self.kv_format
+            && geometry["kv_format"] == self.kv_format && geometry["kv_cache"] == self.kv_format
             && geometry["kv_heads"] == self.kv_heads && geometry["k_dim"] == self.k_dim
             && geometry["v_dim"] == self.v_dim
-            && geometry["bms_version"] == KV_BMS_PAGE_VERSION
-            && geometry["page_rows"] == self.page.rows
+            && geometry["bms_version"] == KV_BMS_PAGE_VERSION && geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
+            && geometry["page_rows"] == self.page.rows && geometry["block_rows"] == cuteafd_core::KV_BMS_BLOCK_ROWS
             && geometry["record_bytes"] == self.page.record
             && geometry["header_bytes"] == self.page.header
             && geometry["page_stride_bytes"] == self.page.stride()
-            && geometry["staging_channels"] == self.channels
+            && geometry["staging_channels"] == self.channels && geometry["staging_row_bytes"] == self.channels * 2
     }
 }
 
-/// One plane geometry's two bound seal programs.
+/// One owner's two bound seal programs.
 pub(crate) struct SealPrograms<'a> {
+    pub owner: SealOwner,
     pub staging: BoundProgram<'a>,
     pub from_rows: BoundProgram<'a>,
 }
 
 /// Bind both seal programs of `prefix` and `suffix` on `device` (its modules load in that
-/// device's context) after checking their geometry.
+/// device's context) after checking their operands, scalars and geometry against the shared
+/// seal ABI and `owner`: the one binding every GQA family's seals take.
 pub(crate) fn bind_seals<'a>(device: Device<'a>, programs: &Programs<'a>, prefix: &str, suffix: &str,
-    geometry: SealGeometry) -> Result<SealPrograms<'a>> {
+    owner: SealOwner) -> Result<SealPrograms<'a>> {
+    let geometry = owner.geometry();
     let [staging, from_rows] = seal_names(prefix, suffix);
-    for (name, mode) in [(&staging, SEAL_MODE), (&from_rows, SEAL_FROM_MODE)] {
-        ensure!(geometry.matches(&programs.spec(name)?.geometry, mode), "{name}: BMS seal geometry differs from {geometry:?}");
+    for (name, from) in [(&staging, false), (&from_rows, true)] {
+        let spec = programs.spec(name)?;
+        ensure!(spec.scalar_kinds == cuteafd_core::bms_seal_scalar_kinds(from),
+            "{name}: BMS seal scalars {:?} differ from {:?}", String::from_utf8_lossy(&spec.scalar_kinds),
+            cuteafd_core::bms_seal_abi(from).1);
+        ensure!(geometry.matches(&spec.geometry, cuteafd_core::bms_seal_abi(from).2),
+            "{name}: BMS seal geometry differs from {geometry:?}");
     }
-    device.run(|| Ok(SealPrograms { staging: programs.bound(&staging, SEAL_POINTERS)?,
+    device.run(|| Ok(SealPrograms { owner, staging: programs.bound(&staging, SEAL_POINTERS)?,
         from_rows: programs.bound(&from_rows, SEAL_FROM_POINTERS)? }))
 }
 
@@ -152,12 +218,18 @@ pub(crate) fn encode(seals: &[BmsSeal], entries: usize) -> Result<(Vec<u8>, usiz
     Ok((bytes, staged, launched))
 }
 
-/// One plane of one BMS layer the seal programs write.
+/// One BMS layer's buffers its owner seals: its staging at slot 0, the packed launch rows and
+/// the pool of each sealed plane, in [`SealOwner::plane_channels`] order.
+#[derive(Debug, Clone)]
+pub(crate) struct SealLayer {
+    pub staging: *mut c_void,
+    pub rows: *mut c_void,
+    pub pools: Vec<Buffer>,
+}
+
+/// One plane of one BMS layer the seal programs write ([`SealOwner::layer_planes`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SealPlane {
-    /// Index of its [`SealPrograms`] in [`RankSealer::programs`] (a K and a V plane of other
-    /// dims are two exports).
-    pub program: usize,
     /// This layer's staging at the plane's first channel of slot 0.
     pub staging: *mut c_void,
     pub cache: *mut c_void,
@@ -172,31 +244,36 @@ pub(crate) struct SealPlane {
 pub(crate) struct RankSealer<'a> {
     device: Device<'a>,
     stream: *mut c_void,
-    programs: Vec<SealPrograms<'a>>,
+    programs: SealPrograms<'a>,
     /// The seal list: `entries x 16` B, reserved for ordered uploads on `stream`.
     list: Buffer,
     /// BF16 elements between request slots of one layer's staging.
     staging_slot_stride: i64,
-    /// Per BMS layer (the family's BMS layer order), its planes.
+    /// Per layer (the family's layer order), its planes: none for a layer without BMS pages.
     layers: Vec<Vec<SealPlane>>,
 }
 
 impl<'a> RankSealer<'a> {
     /// Reserve the list's ordered upload on `stream` (startup, before readiness).
     ///
+    /// Every layer's planes are its programs' owner's ([`SealOwner::layer_planes`]).
+    ///
     /// # Safety
-    /// `stream`, `list` and every plane's `staging`, `cache` and `rows` belong to `device` and
+    /// `stream`, `list` and every layer's `staging`, `rows` and pools belong to `device` and
     /// stay allocated, unmoved, for this sealer's lifetime (and that of any [`ProgramSealer`]
-    /// holding it). Each plane's views span the extents its programs' geometry
-    /// ([`SealGeometry`], checked by [`bind_seals`]) addresses: every request slot's staging at
-    /// `staging_slot_stride`, the widest launch's rows, and the plane's `pages` pool pages.
+    /// holding it). Each layer's buffers span the extents its programs' geometry (the owner's,
+    /// checked by [`bind_seals`]) addresses: every request slot's staging at
+    /// `staging_slot_stride`, the widest launch's `C`-channel rows, and each pool's whole pages.
     /// `programs` are bound on `device` ([`bind_seals`]).
-    pub(crate) unsafe fn new(device: Device<'a>, stream: *mut c_void, programs: Vec<SealPrograms<'a>>, list: Buffer,
-        staging_slot_stride: i64, layers: Vec<Vec<SealPlane>>) -> Result<Self> {
+    pub(crate) unsafe fn new(device: Device<'a>, stream: *mut c_void, programs: SealPrograms<'a>, list: Buffer,
+        staging_slot_stride: i64, layers: Vec<Option<SealLayer>>) -> Result<Self> {
         ensure!(!stream.is_null(), "BMS seals need a stream");
-        ensure!(staging_slot_stride >= 0 && staging_slot_stride % 8 == 0,
-            "BMS staging slot stride {staging_slot_stride} is not a non-negative multiple of 8 BF16");
-        ensure!(layers.iter().flatten().all(|plane| plane.program < programs.len()), "BMS seal plane without its programs");
+        // `gqa_bms_seal.py`: a non-negative multiple of 8 BF16, at least one slot's 64 `C`-channel rows.
+        ensure!(staging_slot_stride % 8 == 0 && staging_slot_stride >= (KV_BMS_SEAL_ROWS * programs.owner.channels()) as i64,
+            "BMS staging slot stride {staging_slot_stride} is not a multiple of 8 BF16 spanning one slot's {} rows",
+            KV_BMS_SEAL_ROWS);
+        let layers = layers.into_iter().map(|layer| layer.map_or(Ok(Vec::new()),
+            |layer| programs.owner.layer_planes(layer.staging, layer.rows, &layer.pools))).collect::<Result<Vec<_>>>()?;
         ensure!(layers.iter().flatten().all(|plane| plane.pages > 0 && !plane.staging.is_null()
             && !plane.cache.is_null() && !plane.rows.is_null()), "BMS seal plane without its pool, staging or launch rows");
         ensure!(list.bytes % cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES == 0 && list.bytes > 0, "BMS seal list of {} B", list.bytes);
@@ -247,8 +324,8 @@ impl BmsPageSealer for ProgramSealer<'_> {
                     unsafe { rank.device.library.copy_h2d_reserved(rank.list, &list, rank.stream)? };
                     uploaded[index] = Some(list.clone());
                 }
+                let programs = &rank.programs;
                 for plane in layers.iter().flatten() {
-                    let programs = &rank.programs[plane.program];
                     // SAFETY: `RankSealer::new`'s contract: the planes are views of this rank's
                     // pool, staging and launch rows at their programs' extents, live for the
                     // sealer's lifetime; the list was uploaded above on `stream`.
@@ -435,7 +512,6 @@ pub(crate) unsafe fn copy_open_page(copies: &PrefixCopies<'_>, library: &cuteafd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::GqaBmsKvLayout;
 
     /// ERNIE, Hy4 and Hy4-flash refuse BMS pages whatever the manifest exports, naming the gap;
     /// every other record passes.
@@ -513,19 +589,95 @@ mod tests {
         let geometry = SealGeometry { kv_format: "i4m", kv_heads: 8, k_dim: 128, v_dim: 128, page, channels: 2048 };
         // `gqa_bms_seal.py` `_bms_geometry_dict` of an 8 x 128 i4m page.
         let mut exported = serde_json::json!({ "kv_heads": 8, "k_dim": 128, "v_dim": 128, "kv_format": "i4m",
-            "bms_version": KV_BMS_PAGE_VERSION, "page_rows": 64, "block_rows": 16, "record_bytes": 1104,
-            "header_bytes": 1056, "page_stride_bytes": 74_880, "staging_channels": 2048, "mode": "staging" });
+            "kv_cache": "i4m", "bms_version": KV_BMS_PAGE_VERSION, "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "page_rows": 64, "block_rows": 16, "record_bytes": 1104, "header_bytes": 1056, "page_stride_bytes": 74_880,
+            "staging_channels": 2048, "staging_row_bytes": 4096, "mode": "staging" });
         assert!(geometry.matches(&exported, SEAL_MODE));
         assert!(!geometry.matches(&exported, SEAL_FROM_MODE), "the launch-row seal is its own export");
         // A 16 x 64 record has the same staging channels: the dims tell them apart.
         for (key, value) in [("kv_format", serde_json::json!("i4")), ("page_stride_bytes", serde_json::json!(70_656)),
             ("staging_channels", serde_json::json!(1024)), ("bms_version", serde_json::json!(2)),
             ("kv_heads", serde_json::json!(16)), ("k_dim", serde_json::json!(64)), ("v_dim", serde_json::json!(0)),
-            ("mode", serde_json::json!("from_kv"))] {
+            ("mode", serde_json::json!("from_kv")), ("kv_cache", serde_json::json!("i8:i4m")),
+            ("block_rows", serde_json::json!(64)), ("staging_row_bytes", serde_json::json!(2048)),
+            ("kv_bms_page_version", serde_json::json!(2))] {
             let saved = exported[key].clone();
             exported[key] = value;
             assert!(!geometry.matches(&exported, SEAL_MODE), "{key}");
             exported[key] = saved;
         }
+    }
+
+    /// Every Wave B GQA seal export (sparkinfer-glmrt dd15198a4f: Muse, MiMo, MiniMax, Step-5)
+    /// binds through the one shared ABI: its manifest operands and scalars are the shared lists
+    /// by name and type, in order, and the geometry it bakes is the one its family's
+    /// [`SealOwner`] derives.
+    #[test]
+    fn wave_b_seal_manifests_match_the_shared_abi_and_owner_geometry() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/gqa_bms_seal_programs_dd15198a.json")).unwrap();
+        let programs = manifest["programs"].as_array().unwrap();
+        assert_eq!(programs.len(), 36, "18 family geometries, two seal exports each");
+        let mut bound = 0;
+        for prefix in ["muse", "muse2", "mimof", "mimof2", "mimop", "mimop2", "minimax", "minimax_h2", "step5"] {
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+                let names = seal_names(prefix, layout.program_suffix());
+                for (from, name) in [(false, &names[0]), (true, &names[1])] {
+                    let entry = programs.iter().find(|entry| entry["name"] == name.as_str())
+                        .unwrap_or_else(|| panic!("{name} not exported"));
+                    let g = &entry["geometry"];
+                    let (kv_heads, k_dim) = (g["kv_heads"].as_u64().unwrap() as usize, g["k_dim"].as_u64().unwrap() as usize);
+                    let owner = if prefix.starts_with("minimax") {
+                        SealOwner::Planes { layout, kv_heads, dim: k_dim, named: GqaBmsKvLayout::I4m }
+                    } else if prefix == "step5" {
+                        SealOwner::Planes { layout, kv_heads, dim: k_dim, named: layout }
+                    } else {
+                        SealOwner::Rows { layout, kv_heads, k_dim, v_dim: g["v_dim"].as_u64().unwrap() as usize }
+                    };
+                    let (pointers, scalars, mode) = cuteafd_core::bms_seal_abi(from);
+                    assert_eq!(pointers, if from { SEAL_FROM_POINTERS } else { SEAL_POINTERS }, "{name}");
+                    let listed: Vec<_> = entry["pointers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+                    assert_eq!(listed, pointers, "{name}: pointers");
+                    let listed: Vec<_> = entry["scalars"].as_array().unwrap().iter()
+                        .map(|s| (s["name"].as_str().unwrap(), s["type"].as_str().unwrap())).collect();
+                    assert_eq!(listed, scalars, "{name}: scalars");
+                    assert!(cuteafd_core::bms_seal_entry_matches(from, entry), "{name}");
+                    assert!(!cuteafd_core::bms_seal_entry_matches(!from, entry), "{name}: the other seal's ABI");
+                    assert!(owner.geometry().matches(g, mode), "{name}: {:?} vs {g}", owner.geometry());
+                    assert!(!owner.geometry().matches(g, cuteafd_core::bms_seal_abi(!from).2), "{name}: mode");
+                    assert_eq!(entry["pointers"][1]["shape"], format!("[pages,{}]", owner.geometry().page.stride()), "{name}");
+                    let mut wrong = entry.clone();
+                    wrong["scalars"].as_array_mut().unwrap().swap(0, 1);
+                    assert!(!cuteafd_core::bms_seal_entry_matches(from, &wrong), "{name}: scalar order");
+                    let mut wrong = entry.clone();
+                    wrong["pointers"].as_array_mut().unwrap().swap(2, 3);
+                    assert!(!cuteafd_core::bms_seal_entry_matches(from, &wrong), "{name}: pointer order");
+                    bound += 1;
+                }
+            }
+        }
+        assert_eq!(bound, programs.len());
+    }
+
+    /// One owner's planes: a row owner seals its one `[K|V]` record at channel 0; a planar
+    /// owner seals K (when the keys carry means) then V at its `kv_heads x dim` channel, both
+    /// views offset inside the staging and launch rows; pools must be whole pages.
+    #[test]
+    fn owners_lay_out_their_planes_inside_the_staged_rows() {
+        let planar = SealOwner::Planes { layout: GqaBmsKvLayout::I4m, kv_heads: 4, dim: 128, named: GqaBmsKvLayout::I4m };
+        let stride = planar.geometry().page.stride();
+        let pool = |at: usize, pages: usize| Buffer { ptr: at as *mut c_void, bytes: pages * stride, device_id: 0, flags: 0 };
+        let planes = planar.layer_planes(0x1000 as *mut c_void, 0x9000 as *mut c_void, &[pool(10, 3), pool(20, 5)]).unwrap();
+        assert_eq!(planes.iter().map(|p| (p.staging as usize, p.rows as usize, p.cache as usize, p.pages)).collect::<Vec<_>>(),
+            [(0x1000, 0x9000, 10, 3), (0x1000 + 1024, 0x9000 + 1024, 20, 5)]);
+        let value_only = SealOwner::Planes { layout: GqaBmsKvLayout::I8I4m, kv_heads: 4, dim: 128, named: GqaBmsKvLayout::I4m };
+        assert_eq!((value_only.plane_channels(), value_only.channels()), (vec![0], 512));
+        assert!(value_only.layer_planes(0x1000 as *mut c_void, 0x9000 as *mut c_void, &[pool(10, 3), pool(20, 5)]).is_err());
+        let rows = SealOwner::Rows { layout: GqaBmsKvLayout::I4m, kv_heads: 4, k_dim: 192, v_dim: 128 };
+        let whole = Buffer { ptr: 10 as *mut c_void, bytes: 2 * rows.geometry().page.stride(), device_id: 0, flags: 0 };
+        let planes = rows.layer_planes(0x1000 as *mut c_void, 0x9000 as *mut c_void, &[whole]).unwrap();
+        assert_eq!((planes.len(), planes[0].staging as usize, planes[0].pages), (1, 0x1000, 2));
+        let torn = Buffer { bytes: whole.bytes + 16, ..whole };
+        assert!(rows.layer_planes(0x1000 as *mut c_void, 0x9000 as *mut c_void, &[torn]).is_err());
     }
 }

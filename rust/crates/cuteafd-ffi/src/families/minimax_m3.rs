@@ -40,25 +40,19 @@ fn bms_seal_layout(name: &str) -> Option<(GqaBmsKvLayout, bool)> {
     layout.bms().map(|layout| (layout, rows))
 }
 
-/// A seal export's ABI: from staging, [`BMS_SEAL_POINTERS`] with `int64` staging slot stride
-/// and pool pages and an `int32` count; from launch rows, [`BMS_SEAL_FROM_POINTERS`] with
-/// `int64` pool pages and an `int32` count. Its page and staging geometry is checked against
-/// the family's storage when bound.
+/// A seal export's ABI: the shared GQA seal ABI ([`cuteafd_core::bms_seal_entry_matches`]:
+/// operands, scalars and mode by name and type) over a one-plane 128-dim page of its own
+/// format (`v_dim` 0), read inside the `[K | V]` (`[V]`) staging rows. Its page and staging
+/// geometry is checked against the family's storage when bound.
 fn validate_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
     let (layout, rows) = bms_seal_layout(&spec.name).ok_or_else(|| invalid("unknown BMS seal program"))?;
-    let (pointers, kinds, types): (&[&str], &[u8], &[&str]) = if rows {
-        (&BMS_SEAL_FROM_POINTERS, b"li", &["int64", "int32"])
-    } else { (&BMS_SEAL_POINTERS, b"lli", &["int64", "int64", "int32"]) };
-    let scalars_match = entry["scalars"].as_array().is_some_and(|scalars| scalars.len() == types.len()
-        && scalars.iter().zip(types).all(|(scalar, kind)| scalar["type"] == *kind));
-    // Each sealed plane is a one-plane 128-dim page of its own format (`v_dim` 0), read inside
-    // the `[K | V]` (`[V]`) staging rows; the export's mode names its source.
+    let (pointers, _, mode) = cuteafd_core::bms_seal_abi(rows);
     let plane = if layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
     let g = &spec.geometry;
-    let one_plane = g["kv_format"] == plane.label() && g["k_dim"] == KV_HEAD_DIM && g["v_dim"] == 0
-        && g["mode"] == if rows { "launch_rows" } else { "staging" };
-    if !one_plane || spec.scalar_kinds != kinds || !spec.scratch.is_empty()
-        || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied()) || !scalars_match {
+    let one_plane = g["kv_format"] == plane.label() && g["k_dim"] == KV_HEAD_DIM && g["v_dim"] == 0 && g["mode"] == mode;
+    if !one_plane || spec.scalar_kinds != cuteafd_core::bms_seal_scalar_kinds(rows) || !spec.scratch.is_empty()
+        || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+        || !cuteafd_core::bms_seal_entry_matches(rows, entry) {
         return Err(invalid("BMS seal geometry, pointer or scalar contract"));
     }
     Ok(())
@@ -93,17 +87,6 @@ pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout), Bms(GqaBmsKvLayout)
 
 /// Components a 128-point RHT (`i4mr`, `i8:i4mr`) rotates must split into whole blocks.
 pub const RHT_BLOCK: usize = 128;
-
-/// Operands a BMS record writer takes after its K1 writer's: this layer's open-page
-/// staging, each row's staging slot (`-1`: not staged) and the launch's BF16 BMS rows
-/// (the daemon's `bms_kernels::WRITER_POINTERS`).
-pub const BMS_WRITER_POINTERS: [&str; 3] = ["staging", "staging_slots", "launch_rows"];
-
-/// Operands of the seal from open-page staging (the daemon's `bms_kernels::SEAL_POINTERS`).
-pub const BMS_SEAL_POINTERS: [&str; 4] = ["staging", "kv_cache", "source_slots", "page_ids"];
-
-/// Operands of the seal from a launch's rows (the daemon's `bms_kernels::SEAL_FROM_POINTERS`).
-pub const BMS_SEAL_FROM_POINTERS: [&str; 4] = ["launch_rows", "kv_cache", "token_starts", "page_ids"];
 
 /// The seal program's family prefix: whole layers (4 KV heads) or a TP2 heads rank (2).
 pub const fn bms_seal_prefix(heads: bool) -> &'static str { if heads { "minimax_h2" } else { "minimax" } }
@@ -1264,15 +1247,20 @@ mod tests {
         }
         // An i8:i4m geometry seals its V plane as a one-plane i4m page.
         let [staging, rows] = bms_seal_exports(true, I8I4m);
-        let staging_entry = json!({"scalars": [{"name": "staging_slot_stride", "type": "int64"},
-            {"name": "num_pages", "type": "int64"}, {"name": "count", "type": "int32"}]});
-        let rows_entry = json!({"scalars": [{"name": "num_pages", "type": "int64"}, {"name": "count", "type": "int32"}]});
-        for (name, pointers, kinds, entry, other, mode) in [
-            (staging, &BMS_SEAL_POINTERS[..], &b"lli"[..], &staging_entry, &rows_entry, "staging"),
-            (rows, &BMS_SEAL_FROM_POINTERS[..], &b"li"[..], &rows_entry, &staging_entry, "launch_rows")] {
-            let spec = ProgramSpec { name: name.clone(), pointers: pointers.iter().map(|&p| p.into()).collect(),
+        // Manifest entries as `gqa_bms_seal.py` exports them (sparkinfer-glmrt dd15198a4f).
+        let entry = |from: bool| {
+            let (pointers, scalars, mode) = cuteafd_core::bms_seal_abi(from);
+            json!({"pointers": pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "scalars": scalars.iter().map(|(name, kind)| json!({"name": name, "type": kind})).collect::<Vec<_>>(),
+                "geometry": {"kv_format": "i4m", "k_dim": 128, "v_dim": 0, "mode": mode}})
+        };
+        let (staging_entry, rows_entry) = (entry(false), entry(true));
+        for (name, kinds, entry, other) in [(staging, &b"lli"[..], &staging_entry, &rows_entry),
+            (rows, &b"li"[..], &rows_entry, &staging_entry)] {
+            let spec = ProgramSpec { name: name.clone(),
+                pointers: entry["pointers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().into()).collect(),
                 scalar_kinds: kinds.to_vec(), scratch: Default::default(), capacity_rows: 4096,
-                geometry: json!({"kv_format": "i4m", "k_dim": 128, "v_dim": 0, "mode": mode}) };
+                geometry: entry["geometry"].clone() };
             assert!(EntryValidator::Seal.validate(&spec, entry).is_ok(), "{name}");
             for (key, value) in [("kv_format", json!("i8:i4m")), ("v_dim", json!(128)), ("k_dim", json!(256)),
                 ("mode", json!("from_kv"))] {

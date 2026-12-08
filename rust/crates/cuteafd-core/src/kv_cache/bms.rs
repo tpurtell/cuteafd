@@ -228,6 +228,41 @@ pub fn seal_from_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_
 /// Both seal programs of a family prefix and BMS program suffix: staging, then launch rows.
 pub fn seal_names(prefix: &str, suffix: &str) -> [String; 2] { [seal_name(prefix, suffix), seal_from_name(prefix, suffix)] }
 
+/// The staging seal's scalars, `(name, type)` in launch order.
+pub const KV_BMS_SEAL_SCALARS: &[(&str, &str)] = &[("staging_slot_stride", "int64"), ("num_pages", "int64"), ("count", "int32")];
+
+/// The launch-row seal's scalars, `(name, type)` in launch order.
+pub const KV_BMS_SEAL_FROM_SCALARS: &[(&str, &str)] = &[("num_pages", "int64"), ("count", "int32")];
+
+/// The exported `geometry.mode` of the staging and the launch-row seal.
+pub const KV_BMS_SEAL_MODE: &str = "staging";
+pub const KV_BMS_SEAL_FROM_MODE: &str = "launch_rows";
+
+/// One seal export's ABI: its operands, scalars and `geometry.mode` (`from_rows`: the
+/// launch-row seal).
+pub const fn seal_abi(from_rows: bool) -> (&'static [&'static str], &'static [(&'static str, &'static str)], &'static str) {
+    if from_rows { (KV_BMS_SEAL_FROM_POINTERS, KV_BMS_SEAL_FROM_SCALARS, KV_BMS_SEAL_FROM_MODE) }
+    else { (KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_SCALARS, KV_BMS_SEAL_MODE) }
+}
+
+/// The native scalar kinds (`i32` `i`, `i64` `l`) of one seal export.
+pub fn seal_scalar_kinds(from_rows: bool) -> Vec<u8> {
+    seal_abi(from_rows).1.iter().map(|&(_, kind)| if kind == "int64" { b'l' } else { b'i' }).collect()
+}
+
+/// Whether a `PROGRAMS.json` entry is a seal export of this ABI: its pointers and scalars by
+/// name and type, in order, and its `geometry.mode` (the page and staging geometry is the
+/// binding family's to check).
+pub fn seal_entry_matches(from_rows: bool, entry: &serde_json::Value) -> bool {
+    let (pointers, scalars, mode) = seal_abi(from_rows);
+    let names = |list: &serde_json::Value| list.as_array().map(|items| items.iter()
+        .map(|item| item["name"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>());
+    names(&entry["pointers"]).is_some_and(|names| names.iter().map(String::as_str).eq(pointers.iter().copied()))
+        && entry["scalars"].as_array().is_some_and(|items| items.len() == scalars.len()
+            && items.iter().zip(scalars).all(|(item, &(name, kind))| item["name"] == name && item["type"] == kind))
+        && entry["geometry"]["mode"] == mode
+}
+
 /// A BMS layout this build cannot serve: the family's manifest lacks its kernels. `key` is the
 /// launch key that chose it (`GQA_KV_CACHE`, `MLA_KV_CACHE`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

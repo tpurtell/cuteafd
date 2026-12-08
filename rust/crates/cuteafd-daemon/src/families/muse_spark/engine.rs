@@ -9,7 +9,7 @@ use super::{core::CorePrograms, device::{RankDevice, RankPrograms, StepPlanes, T
 use crate::shared::memory::{device::{Allocation, DeviceOwner}, Tag};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::families::muse_spark::lane::{StepTables, BMS_STAGING_PLANE};
-use crate::shared::bms_kernels::{bind_seals, ProgramSealer, RankSealer, SealGeometry, SealPlane, SealPrograms};
+use crate::shared::bms_kernels::{bind_seals, ProgramSealer, RankSealer, SealLayer, SealOwner, SealPrograms};
 use crate::shared::{memory::device::Device, rope::{RotaryTables, Table}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
@@ -151,7 +151,8 @@ impl<'a> RankResources<'a> {
         let bound = device.run(|| RankPrograms::bind_with_formats(programs, ranks, built.cache.full_format, built.cache.sliding_format))?;
         let bms = cuteafd_loader::families::muse_spark::cache::MuseBmsPlan::new(cfg, &built.cache, usize::try_from(slots)?,
             decode_rows, unit_rows)?;
-        let seal = bms.map(|plan| bind_bms_seal(device, programs, cfg, &built.cache, plan)).transpose()?;
+        let seal = bms.map(|plan| bind_bms_seal(device, programs, &built.cache, seal_owner(cfg, &built.cache, plan)?))
+            .transpose()?;
         let core = CorePrograms::load(programs, device, built.projections.get(rank).context("Muse rank projections")?)?;
         let layers = load_rank(device, cfg, checkpoint, &built.layouts, rank, arena)?;
         let kv = RankKv::allocate(device, cfg, &built.cache, placement, rank, slots, decode_rows, unit_rows)?;
@@ -218,31 +219,32 @@ impl<'a> RankResources<'a> {
     }
 }
 
-/// The seal geometry one rank's BMS pages and staging have: the one export a rank's seal
-/// launches bind (every BMS layer's single K|V row plane shares it).
-pub(crate) fn seal_geometry(cfg: &MuseSparkConfig, cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
-    plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealGeometry> {
-    Ok(SealGeometry { kv_format: cache.full_format.label(), kv_heads: cfg.kv_heads / cache.ranks, k_dim: cfg.head_dim,
-        v_dim: cfg.head_dim, page: plan.page, channels: plan.channels })
+/// The seal owner one rank's BMS pages and staging have: one `[K|V]` row record of the rank's
+/// KV heads per token, so every BMS layer seals one row page with the one export pair the
+/// rank binds. Checked against the loader's plan.
+pub(crate) fn seal_owner(cfg: &MuseSparkConfig, cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
+    plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealOwner> {
+    let owner = SealOwner::Rows { layout: plan.layout, kv_heads: cfg.kv_heads / cache.ranks, k_dim: cfg.head_dim,
+        v_dim: cfg.head_dim };
+    let geometry = owner.geometry();
+    ensure!(geometry.page == plan.page && geometry.channels == plan.channels, "Muse BMS plan differs from its seal geometry");
+    Ok(owner)
 }
 
 /// Bind this rank's two seal programs after checking their exported geometry, before any
 /// allocation.
-fn bind_bms_seal<'a>(device: Device<'a>, programs: &'a Programs<'a>, cfg: &MuseSparkConfig,
-    cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
-    plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealPrograms<'a>> {
+fn bind_bms_seal<'a>(device: Device<'a>, programs: &'a Programs<'a>,
+    cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout, owner: SealOwner) -> Result<SealPrograms<'a>> {
     let bms = cache.full_format.bms_layout().context("Muse BMS plan without a BMS format")?;
-    bind_seals(device, programs, super::programs::prefix(cache.ranks)?, bms.program_suffix(), seal_geometry(cfg, cache, plan)?)
+    bind_seals(device, programs, super::programs::prefix(cache.ranks)?, bms.program_suffix(), owner)
 }
 
-/// The seal planes of every BMS layer of a rank, in BMS layer order: one K|V row plane each
-/// (the seal programs write a row page's records and both header planes) over its staging
-/// layer, its pool of `page_stride`-byte pages and the packed launch rows every layer reuses.
-pub(crate) fn seal_planes(layers: &[super::device::LayerKv], page_stride: usize) -> Result<Vec<Vec<SealPlane>>> {
+/// The seal layers of a rank, in BMS layer order: each BMS layer's staging, the packed launch
+/// rows every layer reuses and its one `[K|V]` row pool.
+pub(crate) fn seal_layers(layers: &[super::device::LayerKv]) -> Vec<Option<SealLayer>> {
     layers.iter().filter_map(|layer| match layer {
-        super::device::LayerKv::Paged { cache, bms: Some(bms) } => Some(i64::try_from(cache.bytes / page_stride)
-            .map(|pages| vec![SealPlane { program: 0, staging: bms.staging.ptr, cache: cache.ptr, pages, rows: bms.rows.ptr }])
-            .map_err(Into::into)),
+        super::device::LayerKv::Paged { cache, bms: Some(bms) } =>
+            Some(Some(SealLayer { staging: bms.staging.ptr, rows: bms.rows.ptr, pools: vec![*cache] })),
         _ => None,
     }).collect()
 }
@@ -256,8 +258,8 @@ fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealProgra
     // rank resources whose `bms_sealer` field drops before `kv`; each plane spans every slot's
     // staging, the widest launch's rows and its pool's whole pages; the programs were bound on
     // `device` after their geometry check.
-    let rank = unsafe { RankSealer::new(device, stream, vec![programs], bms.seal_list.buffer,
-        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_planes(&kv.layers, bms.plan.page.stride())?)? };
+    let rank = unsafe { RankSealer::new(device, stream, programs, bms.seal_list.buffer,
+        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_layers(&kv.layers))? };
     Ok(ProgramSealer::new(vec![rank]))
 }
 
@@ -425,25 +427,30 @@ mod bms_tests {
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         let cache = MuseCacheLayout::with_formats(&cfg, 2, I4m, I8)?;
         let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
-        let geometry = seal_geometry(&cfg, &cache, plan)?;
+        let owner = seal_owner(&cfg, &cache, plan)?;
+        let geometry = owner.geometry();
         assert_eq!((geometry.kv_format, geometry.page, geometry.channels), ("i4m", plan.page, 8 * 128));
         assert_eq!((geometry.kv_heads, geometry.k_dim, geometry.v_dim), (cfg.kv_heads / 2, 64, 64));
-        let buffer = |at: usize| Buffer { ptr: at as *mut c_void, bytes: 64, device_id: 0, flags: 0 };
+        let stride = plan.page.stride();
+        let buffer = |at: usize| Buffer { ptr: at as *mut c_void, bytes: 4 * stride, device_id: 0, flags: 0 };
         let layers = [super::super::device::LayerKv::Ring { ring: buffer(1) },
             super::super::device::LayerKv::Paged { cache: buffer(10), bms: Some(super::super::device::BmsLayer {
                 index: 0, staging: buffer(20), rows: buffer(30), layout: plan.staging }) },
             super::super::device::LayerKv::Paged { cache: buffer(11), bms: Some(super::super::device::BmsLayer {
                 index: 1, staging: buffer(21), rows: buffer(30), layout: plan.staging }) }];
-        let planes = seal_planes(&layers, 16)?;
+        let planes = seal_layers(&layers).into_iter().map(|layer| {
+            let layer = layer.context("every listed layer is a BMS layer")?;
+            owner.layer_planes(layer.staging, layer.rows, &layer.pools)
+        }).collect::<Result<Vec<_>>>()?;
         assert_eq!(planes.len(), 2);
         for (layer, (planes, (pool, staging))) in planes.iter().zip([(10, 20), (11, 21)]).enumerate() {
             assert_eq!(planes.len(), 1, "layer {layer}");
             let plane = planes[0];
-            assert_eq!((plane.program, plane.staging as usize, plane.cache as usize, plane.pages, plane.rows as usize),
-                (0, staging, pool, 4, 30), "every layer reuses the packed launch rows");
+            assert_eq!((plane.staging as usize, plane.cache as usize, plane.pages, plane.rows as usize),
+                (staging, pool, 4, 30), "every layer reuses the packed launch rows");
         }
         let k1 = [super::super::device::LayerKv::Paged { cache: buffer(10), bms: None }];
-        assert!(seal_planes(&k1, 16)?.is_empty());
+        assert!(seal_layers(&k1).is_empty());
         Ok(())
     }
 }

@@ -9,10 +9,10 @@
 //! after the host commit through the shared scheduler ([`Sealers`] as `Backend::bms_sealer`).
 use super::cache::{PageBank, PAGE_ROWS};
 use crate::shared::bms_kernels::{bind_seals, require_exported, ProgramSealer, RankSealer,
-    SealGeometry, SealPlane};
+    SealLayer, SealOwner};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsPageLayout, GqaBmsKvLayout};
+use cuteafd_core::{prefill_stages, prefill_unit_end, BmsKernelsNotExported, GqaBmsKvLayout};
 use cuteafd_ffi::{minimax_m3::{bms_seal_exports, bms_seal_prefix, forward::Kind, KvLayout, Mode, KV_HEAD_DIM},
     programs::Programs};
 use std::ops::Range;
@@ -124,6 +124,17 @@ fn sealed_planes(layout: GqaBmsKvLayout) -> Vec<&'static str> {
     layout.key_means().then_some("keys").into_iter().chain(["values"]).collect()
 }
 
+/// The seal owner of a rank's planar pages ([`SealOwner::Planes`]), checked against the
+/// loader's staging channels and plane offsets.
+fn seal_owner(plan: cuteafd_loader::families::minimax_m3::execution::MsaBms) -> Result<SealOwner> {
+    let named = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
+    let owner = SealOwner::Planes { layout: plan.layout, kv_heads: plan.kv_heads as usize, dim: KV_HEAD_DIM, named };
+    ensure!(owner.channels() == plan.channels()
+        && owner.plane_channels() == (0..plan.planes()).map(|plane| plan.plane_offset(plane)).collect::<Vec<_>>(),
+        "MiniMax BMS staging differs from its seal planes");
+    Ok(owner)
+}
+
 /// Every rank's seal launches: one [`ProgramSealer`] per rank (its prefill seals run in
 /// its own layer loop, on its stream), and all of them in rank order for commit seals.
 pub(crate) struct Sealers<'a> {
@@ -137,27 +148,18 @@ impl<'a> Sealers<'a> {
         for bank in banks {
             let bms = bank.bms.as_ref().context("MiniMax BMS seal over a bank without BMS pages")?;
             let plan = bms.plan;
-            let [key, value] = BmsPageLayout::gqa_planes(plan.layout, plan.kv_heads as usize, KV_HEAD_DIM, PAGE_ROWS);
-            ensure!(!plan.layout.key_means() || key == value, "MiniMax BMS K and V pages need one seal geometry");
             ensure!(bank.readers().iter().all(|reader| reader.raw == bank.stream.raw),
                 "MiniMax BMS seals launch on the bank's one stream");
             let staging = plan.staging()?;
-            // Every sealed plane is a one-plane `i4m` page (`gqa_bms_seal.py`, `v_dim=0`) of
-            // `Cp` channels, read at its offset inside each `[K | V]` (`[V]`) row of `C` channels
-            // of the row-major staging and launch rows (agy's locked MiniMax BMS ABI).
-            let plane = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
-            let geometry = SealGeometry { kv_format: plane.label(), kv_heads: plan.kv_heads as usize, k_dim: KV_HEAD_DIM,
-                v_dim: 0, page: value, channels: plan.channels() };
-            let program = bind_seals(bank.stream.device, programs, bms_seal_prefix(heads), plan.layout.program_suffix(), geometry)?;
+            // Planar pages on agy's locked MiniMax BMS ABI: every sealed plane is a one-plane
+            // `i4m` page read at its offset inside the row-major `[K | V]` (`[V]`) rows.
+            let owner = seal_owner(plan)?;
+            let program = bind_seals(bank.stream.device, programs, bms_seal_prefix(heads), plan.layout.program_suffix(), owner)?;
             let layers = bank.layers.clone().enumerate().map(|(local, layer)| {
                 let at = staging.offset(0, local).context("MiniMax BMS staging layer outside its owner")?;
-                sealed_planes(plan.layout).into_iter().enumerate().map(|(plane, pool)| {
-                    let channel = plan.plane_offset(plane) * 2;
-                    let cache = bank.plane(&format!("layer.{layer}.{pool}"))?;
-                    Ok(SealPlane { program: 0, staging: bms.staging().ptr.wrapping_byte_add(at + channel),
-                        cache: cache.ptr, pages: i64::try_from(cache.bytes / value.stride())?,
-                        rows: bms.launch_rows().ptr.wrapping_byte_add(channel) })
-                }).collect::<Result<Vec<_>>>()
+                let pools = sealed_planes(plan.layout).into_iter().map(|pool| bank.plane(&format!("layer.{layer}.{pool}")))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Some(SealLayer { staging: bms.staging().ptr.wrapping_byte_add(at), rows: bms.launch_rows().ptr, pools }))
             }).collect::<Result<Vec<_>>>()?;
             // SAFETY: the bank's stream, seal list, staging, launch rows and K/V planes are its
             // admitted owners on its device (`PageBank` checked each against admission), held by
@@ -165,7 +167,7 @@ impl<'a> Sealers<'a> {
             // its offset inside every `C`-channel row stay inside every slot's staging rows, the
             // widest launch's rows and its whole pool; the programs were bound on that device
             // after their geometry check.
-            let rank = unsafe { RankSealer::new(bank.stream.device, bank.stream.raw, vec![program], bms.seal_list(),
+            let rank = unsafe { RankSealer::new(bank.stream.device, bank.stream.raw, program, bms.seal_list(),
                 crate::shared::bms_kernels::staging_slot_stride(staging)?, layers)? };
             ranks.push(ProgramSealer::new(vec![rank]));
         }
@@ -263,10 +265,7 @@ mod tests {
 
     #[test]
     fn family_operand_lists_match_the_shared_bms_kernel_contract() {
-        use crate::shared::bms_kernels::{writer_pointers, SEAL_POINTERS, SEAL_FROM_POINTERS, WRITER_POINTERS};
-        assert_eq!(cuteafd_ffi::minimax_m3::BMS_WRITER_POINTERS, WRITER_POINTERS);
-        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_POINTERS, SEAL_POINTERS);
-        assert_eq!(cuteafd_ffi::minimax_m3::BMS_SEAL_FROM_POINTERS, SEAL_FROM_POINTERS);
+        use crate::shared::bms_kernels::writer_pointers;
         for kind in [Kind::KvPack, Kind::KvPackHeads] {
             let base = kind.pointer_names(KvLayout::Fp8);
             assert_eq!(base, ["k", "v", "slots", "key_cache", "value_cache"], "K1 writers keep their operands");

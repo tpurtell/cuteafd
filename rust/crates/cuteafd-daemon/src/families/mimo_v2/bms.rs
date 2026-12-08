@@ -6,8 +6,7 @@
 //! Only full-attention layers hold BMS pages; sliding rings and drafters never do. Every
 //! request slot is its SWA ring (`MimoPlacement::ring`), which also indexes the staging.
 use super::engine::{MimoPlacement, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, ProgramSealer,
-    RankSealer, SealGeometry, SealPlane};
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, ProgramSealer, RankSealer, SealLayer, SealOwner};
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
@@ -164,6 +163,17 @@ impl<'a> MimoBms<'a> {
     /// The staging geometry (the writers' strides, `bms_kernels::writer_scalars`).
     pub fn staging_layout(&self) -> BmsStaging { self.staging }
 
+    /// The seal owner of every rank's pages: one `[K|V]` row record of the rank's full-attention
+    /// heads per token. Checked against the loader's rank geometry.
+    pub fn seal_owner(&self) -> Result<SealOwner> {
+        let owner = SealOwner::Rows { layout: self.rank.layout, kv_heads: self.rank.kv_heads, k_dim: self.rank.k_dim,
+            v_dim: self.rank.v_dim };
+        let geometry = owner.geometry();
+        ensure!(geometry.page == self.rank.page && geometry.channels == self.rank.channels,
+            "MiMo BMS rank geometry differs from its seal geometry");
+        Ok(owner)
+    }
+
     /// The `staging_slot_stride` the staging seals take.
     pub fn staging_slot_stride(&self) -> Result<i64> { crate::shared::bms_kernels::staging_slot_stride(self.staging) }
 
@@ -172,19 +182,16 @@ impl<'a> MimoBms<'a> {
     pub fn bind(&mut self, programs: &Programs<'a>, families: &[&str], streams: &[*mut c_void]) -> Result<()> {
         ensure!(families.len() == self.storage.len() && streams.len() == self.storage.len(),
             "MiMo BMS seal binding needs one family and stream per rank");
-        let geometry = SealGeometry { kv_format: self.rank.layout.label(), kv_heads: self.rank.kv_heads,
-            k_dim: self.rank.k_dim, v_dim: self.rank.v_dim, page: self.rank.page, channels: self.rank.channels };
+        let owner = self.seal_owner()?;
         let mut sealers = Vec::with_capacity(self.storage.len());
         for ((storage, family), &stream) in self.storage.iter().zip(families).zip(streams) {
             let device = Device { library: programs.library(), id: storage.staging.buffer.device_id };
-            let program = bind_seals(device, programs, family, self.rank.layout.program_suffix(), geometry)?;
+            let program = bind_seals(device, programs, family, self.rank.layout.program_suffix(), owner)?;
+            // Row pages: one pool per layer, over the packed launch rows every layer reuses.
             let layers = storage.pools.iter().enumerate().map(|(layer, pool)| {
-                let pages = i64::try_from(pool.bytes / self.rank.page.stride())?;
                 let offset = self.staging.offset(0, layer).context("MiMo BMS layer past its staging")?;
-                // Row pages carry one header record per block: one plane at channel 0, over
-                // the packed launch rows every layer reuses.
-                Ok(vec![SealPlane { program: 0, staging: storage.staging.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
-                    cache: pool.ptr, pages, rows: storage.rows.buffer.ptr }])
+                Ok(Some(SealLayer { staging: storage.staging.buffer.ptr.wrapping_byte_add(offset),
+                    rows: storage.rows.buffer.ptr, pools: vec![*pool] }))
             }).collect::<Result<Vec<_>>>()?;
             // SAFETY: the stream is the rank's engine stream on `device`; the seal list, staging and
             // launch rows are this rank's `storage` (checked against admission in `allocate`) and
@@ -192,7 +199,7 @@ impl<'a> MimoBms<'a> {
             // `bms` (and these sealers within it) drops first; each plane spans every slot's
             // staging, the widest launch's rows and its whole pool; the programs were bound on
             // `device` after their geometry check.
-            let rank = unsafe { RankSealer::new(device, stream, vec![program], storage.list.buffer,
+            let rank = unsafe { RankSealer::new(device, stream, program, storage.list.buffer,
                 self.staging_slot_stride()?, layers)? };
             sealers.push(ProgramSealer::new(vec![rank]));
         }

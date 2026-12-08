@@ -1,5 +1,6 @@
 //! Checked launch contracts for the native MiniMax residual/router/KV producers.
-use super::{bytes, invalid, validate_buffers, KvLayout, Result, BMS_WRITER_POINTERS};
+use super::{bytes, invalid, validate_buffers, KvLayout, Result};
+use cuteafd_core::KV_BMS_WRITER_POINTERS as BMS_WRITER_POINTERS;
 #[cfg(test)]
 use super::kv_plane_record_bytes;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
@@ -40,10 +41,10 @@ impl Kind {
         }
     }
     /// Every operand of this kind's export over `layout`: a BMS writer appends
-    /// [`BMS_WRITER_POINTERS`] to its K1 writer's.
+    /// the shared GQA writer operands ([`cuteafd_core::KV_BMS_WRITER_POINTERS`]) to its K1 writer's.
     pub fn pointer_names(self, layout: KvLayout) -> Vec<&'static str> {
         let bms = self.kv_heads().is_some() && layout.bms().is_some();
-        self.names().iter().copied().chain(BMS_WRITER_POINTERS.into_iter().filter(|_| bms)).collect()
+        self.names().iter().copied().chain(BMS_WRITER_POINTERS.iter().copied().filter(|_| bms)).collect()
     }
 }
 
@@ -187,7 +188,7 @@ pub struct KvBatch {
     pub bms: Option<BmsWriterBatch>,
 }
 
-/// A BMS record writer's operands after its K1 writer's ([`BMS_WRITER_POINTERS`]), in agy's
+/// A BMS record writer's operands after its K1 writer's ([`cuteafd_core::KV_BMS_WRITER_POINTERS`]), in agy's
 /// locked MiniMax ABI: every buffer row-major with `[K | V]` rows of `C` BF16 channels
 /// (`[V]` for `i8:i4m`), like every GQA family's.
 #[derive(Clone, Copy)]
@@ -344,7 +345,7 @@ mod tests {
                 }
                 export.geometry["kv_format"] = record.label().into();
                 for field in ["scale_offset", "scale_stride"] { export.geometry.as_object_mut().unwrap().remove(field); }
-                assert_eq!(kind.pointer_names(layout)[5..], super::super::BMS_WRITER_POINTERS);
+                assert_eq!(kind.pointer_names(layout)[5..], *cuteafd_core::KV_BMS_WRITER_POINTERS);
                 let shapes = [format!("[rows,{heads},128]"), format!("[rows,{heads},128]"),
                     "[rows] (physical slots; negative skips writes)".into(),
                     format!("[pages,{}] BMS pages", k.stride()), format!("[pages,{}] BMS pages", v.stride()),

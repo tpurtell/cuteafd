@@ -127,9 +127,9 @@ pub use kv_cache::{
 };
 pub use kv_cache::{
     bms_mla_program_geometry, bms_mla_program_name, bms_mla_rope_fmt, bms_mla_scratch_slots,
-    bms_mla_seal_source, bms_mla_staging_slot, bms_seal_from_name, bms_seal_name, bms_seal_names, bms_write_frontier, committed_seals, max_verify_drafts, prefill_seal_rows,
+    bms_mla_seal_source, bms_mla_staging_slot, bms_seal_abi, bms_seal_entry_matches, bms_seal_from_name, bms_seal_name, bms_seal_names, bms_seal_scalar_kinds, bms_write_frontier, committed_seals, max_verify_drafts, prefill_seal_rows,
     prefill_seals, prefill_stages, prefill_unit_end, require_bms_exported, seal_page, BmsError, BmsEngineNotWired, BmsKernelsNotExported,
-    BmsLaunchRows, BmsMarkSegment, BmsSealList, KV_BMS_SEAL_FROM_POINTERS, KV_BMS_SEAL_FROM_STEM, KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_STEM, KV_BMS_WRITER_POINTERS,
+    BmsLaunchRows, BmsMarkSegment, BmsSealList, KV_BMS_SEAL_FROM_MODE, KV_BMS_SEAL_FROM_POINTERS, KV_BMS_SEAL_FROM_SCALARS, KV_BMS_SEAL_FROM_STEM, KV_BMS_SEAL_MODE, KV_BMS_SEAL_POINTERS, KV_BMS_SEAL_SCALARS, KV_BMS_SEAL_STEM, KV_BMS_WRITER_POINTERS,
     KV_BMS_MLA_OPEN_WRITE_POINTERS, KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SCALARS, KV_BMS_MLA_SEAL_ENTRY_BYTES,
     KV_BMS_MLA_SEAL_POINTERS, KV_BMS_MLA_SEAL_STEM,
     bms_block_mean, BmsHeaderPlane, BmsPageLayout, BmsStaging, GqaBmsHeader, GqaBmsKvLayout, PrefillSeals, SealKvI4,
