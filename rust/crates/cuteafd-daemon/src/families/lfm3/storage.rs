@@ -1,7 +1,7 @@
 //! Physical cache planes. Prefix marks use logical window order and preserve every recurrent byte.
 use super::bms::StoragePlan;
 use crate::shared::{
-    bms_kernels::{self, RankSealer, SealLayer, SealPrograms},
+    bms_kernels::{self, PreparedRankSealer, SealLayer, SealPrograms},
     memory::{
         device::{Allocation, Device, Stream},
         receipts::Inventory,
@@ -337,11 +337,21 @@ impl<'a> Cache<'a> {
                         usize::try_from(plan.launch_rows.bytes()?)?,
                         Tag::workspace("kv bms launch rows"),
                     )?,
-                    seal_list: Allocation::new(
-                        device,
-                        usize::try_from(plan.seal_list.bytes()?)?,
-                        Tag::workspace("kv bms seal list"),
-                    )?,
+                    seal_list: {
+                        let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+                        let allocation = Allocation::new(device, usize::try_from(plan.seal_list.bytes()?)?,
+                            Tag::workspace("kv bms seal list"))?;
+                        let snapshot = cuteafd_ffi::memory_ledger::snapshot();
+                        let bytes = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
+                            .get(cuteafd_core::KV_BMS_SEAL_LIST_OWNER).copied().unwrap_or(0);
+                        let count: usize = snapshot.rows.iter().filter(|row|
+                            row.key.space == cuteafd_ffi::memory_ledger::Space::Device
+                            && row.key.device == device.id && row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))
+                            .map(|row| row.allocations).sum();
+                        ensure!(bytes as u64 == plan.seal_list.bytes()? && count == 1,
+                            "LFM3 prepared seal list allocation differs from admission");
+                        allocation
+                    },
                 })
             })
             .transpose()?;
@@ -365,7 +375,7 @@ impl<'a> Cache<'a> {
         &self,
         stream: &Stream<'a>,
         programs: SealPrograms<'a>,
-    ) -> Result<RankSealer<'a>> {
+    ) -> Result<PreparedRankSealer<'a>> {
         let plan = self
             .layout
             .bms
@@ -392,13 +402,16 @@ impl<'a> Cache<'a> {
         }
         // SAFETY: owner/range checks above and the caller's lifetime contract.
         unsafe {
-            RankSealer::new(
+            PreparedRankSealer::new(
                 stream.device,
                 stream.raw,
                 programs,
-                bms.seal_list.buffer,
+                view(bms.seal_list.buffer, 0, usize::try_from(plan.seal_list.prefill_bytes)?)?,
+                view(bms.seal_list.buffer, usize::try_from(plan.seal_list.prefill_bytes)?,
+                     usize::try_from(plan.seal_list.commit_bytes)?)?,
                 bms_kernels::staging_slot_stride(plan.staging())?,
                 layers,
+                plan.launch_rows.rows,
             )
         }
     }

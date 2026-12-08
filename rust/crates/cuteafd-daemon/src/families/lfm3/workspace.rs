@@ -247,6 +247,30 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    /// Pure CPU validation of every private unit upload on this rank before
+    /// all-rank seal planning and any guarded device issue.
+    pub(super) fn validate_bms_uploads(&self, stream: &Stream<'a>, tables: &Tables,
+        tokens: &[u32], slots: &[i32], admitted_slots: usize) -> Result<()> {
+        let rows = tables.positions.len();
+        ensure!(rows > 0 && rows <= self.capacity && tokens.len() == rows
+            && tokens.iter().all(|&t| t < 128000)
+            && tables.positions.iter().all(|&p| p < self.context as i64)
+            && slots.len() == rows
+            && slots.iter().all(|&slot| slot == -1 || (slot >= 0 && (slot as usize) < admitted_slots)),
+            "invalid LFM3 BMS unit upload");
+        let stage = self.bms_staging_slots.context("LFM3 BMS staging slot view absent")?;
+        for (dst, count, bytes) in [(self.tokens, tokens.len(), 4),
+            (self.positions, tables.positions.len(), 8), (self.full_slots, tables.full_slots.len(), 8),
+            (self.ring_slots, tables.ring_slots.len(), 8), (self.step_slots, tables.step_slots.len(), 8),
+            (self.state_slots, tables.state_slots.len(), 4), (self.first, tables.first.len(), 4),
+            (self.pages, tables.pages.len(), 4), (stage, slots.len(), 4)] {
+            ensure!(dst.device_id == stream.device.id &&
+                count.checked_mul(bytes).is_some_and(|n| n <= dst.bytes),
+                "LFM3 BMS metadata exceeds its admitted upload backing");
+        }
+        Ok(())
+    }
+
     /// Immutable metadata for the candidate writer, on the same ordered
     /// stream as the full row table and rank sealer.
     pub(super) fn upload_bms_slots(

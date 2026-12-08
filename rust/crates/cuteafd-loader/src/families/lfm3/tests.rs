@@ -783,7 +783,10 @@ fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<(
                 assert_eq!(owner("bms_staging").after.bytes, r.full.staging.bytes()?);
                 assert_eq!(owner("bms_launch_rows").after.bytes, r.launch.bytes()?);
                 assert_eq!(owner("bms_seal_list").after.bytes, r.seals.bytes()?);
-                assert_eq!(owner("upload.bms_seal_list").after.bytes, r.seals.bytes()?);
+                assert_eq!(owner("upload.bms_seal_prefill").after.bytes, r.seals.prefill_bytes);
+                assert_eq!(owner("upload.bms_seal_commit").after.bytes, r.seals.commit_bytes);
+                assert_eq!(r.seals.prefill_bytes, 8 * (shape.slots + shape.rows / 64) as u64);
+                assert_eq!(r.seals.commit_bytes, 8 * shape.slots as u64);
                 assert_eq!(owner("upload.bms_staging_slots").after.bytes, (shape.rows * 4) as u64);
                 assert!(r.owners.iter().all(|c| c.after.id != format!("lfm3.r{rank}.bms_staging_slots")));
                 assert_eq!(candidate.host_geometry.page_bytes, (r.full.page_bytes * world) as u64);

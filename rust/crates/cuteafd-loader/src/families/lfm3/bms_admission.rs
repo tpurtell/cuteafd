@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
-    memory_layout::Category, prefix::HostCacheGeometry, BmsLaunchRows, BmsSealList,
+    memory_layout::Category, prefix::HostCacheGeometry, BmsLaunchRows, BmsPreparedSealBanks,
     GqaRowServingLayout, KvRecords, KvSplit, PrefixIdentity,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +45,7 @@ pub struct RankCandidate {
     pub mark_bytes: usize,
     pub workspace: WeightArenaLayout,
     pub launch: BmsLaunchRows,
-    pub seals: BmsSealList,
+    pub seals: BmsPreparedSealBanks,
     pub owners: Vec<OwnerChange>,
 }
 
@@ -164,7 +164,7 @@ impl CandidateAdmission {
                 rows: shape.rows,
                 channels: full.layout.channels,
             };
-            let seals = BmsSealList::new(shape.slots, shape.rows)?;
+            let seals = BmsPreparedSealBanks::new(shape.slots, shape.rows)?;
             let mut owners = Vec::new();
             change(
                 &mut owners,
@@ -248,7 +248,7 @@ impl CandidateAdmission {
                 ),
                 (
                     "bms_seal_list",
-                    seals.owner()?.bytes,
+                    seals.bytes()?,
                     cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
                     Category::Workspace,
                 ),
@@ -263,17 +263,14 @@ impl CandidateAdmission {
                     group,
                 )?;
             }
-            // r5 RankSealer::new reserves this entire destination once on
-            // the rank's stream, not once per layer or per seal mode.
-            change(
-                &mut owners,
-                id("upload.bms_seal_list"),
-                p::Location::PINNED,
-                None,
-                usize::try_from(seals.bytes()?)?,
-                Category::Staging,
-                "ordered H2D",
-            )?;
+            // A single device owner split into two separately reserved
+            // pinned mirrors. No per-layer or per-view reservation.
+            for (name, bytes) in [("upload.bms_seal_prefill", seals.prefill_bytes),
+                                  ("upload.bms_seal_commit", seals.commit_bytes)] {
+                change(&mut owners, id(name), p::Location::PINNED, None,
+                    usize::try_from(bytes)?, Category::Staging,
+                    cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)?;
+            }
             ranks.push(RankCandidate {
                 full,
                 active,

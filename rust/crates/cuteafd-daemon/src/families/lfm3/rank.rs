@@ -9,7 +9,8 @@ use super::{
     workspace::Workspace,
 };
 use crate::shared::{
-    bms_kernels::{self, ProgramSealer, SealPrograms},
+    bms_kernels::{self, PreparedRankSealer, SealPrograms},
+    bms_seal::BmsPageSealer,
     memory::device::Stream,
     prefix::view,
 };
@@ -98,7 +99,6 @@ pub struct Rank<'a> {
 /// RankSealer, so rank 0 can never seal rank 1 before rank 1's writer.
 pub(super) struct RankBms<'r, 'a> {
     rank: &'r Rank<'a>,
-    sealer: ProgramSealer<'a>,
     poisoned: bool,
 }
 
@@ -144,7 +144,7 @@ impl RankBmsStep<'_, '_, '_, '_> {
     /// Existing rank-local operator path, called once per model layer in order.
     /// The outer eager runner must complete reductions/FFN as usual, and
     /// cannot use CUDA graph capture around this private step.
-    pub fn operator_partial(&mut self, layer: usize, prev_ffn_sum: Option<B>) -> Result<()> {
+    pub fn operator_partial(&mut self, layer: usize, prev_ffn_sum: Option<B>, sealer: Option<&dyn BmsPageSealer>) -> Result<()> {
         ensure!(
             !self.failed && layer == self.next_layer,
             "LFM3 BMS operator submitted out of order"
@@ -153,7 +153,7 @@ impl RankBmsStep<'_, '_, '_, '_> {
             layer,
             self.step.tables(),
             prev_ffn_sum,
-            Some((self.step, &self.owner.sealer)),
+            Some((self.step, sealer)),
         ) {
             Ok(()) => {
                 self.next_layer += 1;
@@ -190,7 +190,7 @@ impl RankBmsStep<'_, '_, '_, '_> {
     /// target rows. No speculation, partial acceptance or captured seal.
     pub fn commit_decode(mut self, committed: &[(i32, usize)]) -> Result<()> {
         self.operators_complete()?;
-        self.step.commit_decode(committed, &self.owner.sealer)?;
+        self.step.validate_commit(committed)?;
         self.finished = true;
         Ok(())
     }
@@ -214,7 +214,7 @@ impl<'a> Rank<'a> {
     pub(super) unsafe fn prepare_bms_rank(
         &self,
         programs: SealPrograms<'a>,
-    ) -> Result<RankBms<'_, 'a>> {
+    ) -> Result<(RankBms<'_, 'a>, PreparedRankSealer<'a>)> {
         let plan = self
             .cache
             .layout
@@ -228,11 +228,10 @@ impl<'a> Rank<'a> {
         );
         // SAFETY: same rank's stable stream and admitted backings; caller drains before retirement.
         let sealer = unsafe { self.cache.rank_sealer(&self.stream, programs)? };
-        Ok(RankBms {
+        Ok((RankBms {
             rank: self,
-            sealer: ProgramSealer::new(vec![sealer]),
             poisoned: false,
-        })
+        }, sealer))
     }
 
     fn launch(&self, op: &Twin<'_>, operands: &[B], scalars: &[Scalar]) -> Result<()> {
@@ -380,7 +379,7 @@ impl<'a> Rank<'a> {
         index: usize,
         tables: &Tables,
         prev_ffn_sum: Option<B>,
-        bms: Option<(&PreparedStep<'_>, &ProgramSealer<'_>)>,
+        bms: Option<(&PreparedStep<'_>, Option<&dyn BmsPageSealer>)>,
     ) -> Result<()> {
         let w = &self.work;
         let p = &self.programs;
@@ -521,7 +520,7 @@ impl<'a> Rank<'a> {
                         self.launch(&att.qkvg_post, &operands, &scalars)?;
                         // Only the prefill interior seals run here. Both sealer and writer
                         // are on this rank's stream before any split attention reads.
-                        step.before_attention(sealer, index)?;
+                        if step.is_prefill() { step.before_attention(sealer.context("missing prepared LFM3 prefill sealer")?, index)?; }
                     } else {
                         self.launch(&att.qkvg_post, &base, &[count])?;
                     }
@@ -569,7 +568,7 @@ impl<'a> Rank<'a> {
                     }
                     if let Some((step, sealer)) = bms {
                         // Call-terminal page seals only after every split reader of this layer.
-                        step.after_attention(sealer, index)?;
+                        if step.is_prefill() { step.after_attention(sealer.context("missing prepared LFM3 prefill sealer")?, index)?; }
                     }
                 }
                 self.projection(&p.output, w.op, output.buffer, w.delta, rows)

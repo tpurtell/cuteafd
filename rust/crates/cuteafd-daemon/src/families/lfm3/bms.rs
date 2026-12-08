@@ -8,7 +8,7 @@ use crate::shared::{
     prefill_pipeline::UnitSegment,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsLaunchRows, BmsSealList, BmsStaging, GqaRowServingLayout, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{BmsLaunchRows, BmsPreparedSealBanks, BmsStaging, GqaRowServingLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader::families::lfm3::{cache::BmsFullPlan, Layer};
 use std::{collections::HashSet, ops::Range};
@@ -20,7 +20,7 @@ pub(super) struct StoragePlan {
     ordinal: Vec<Option<usize>>,
     pages: usize,
     pub launch_rows: BmsLaunchRows,
-    pub seal_list: BmsSealList,
+    pub seal_list: BmsPreparedSealBanks,
     pub mark_offset: usize,
     pub mark_bytes: usize,
 }
@@ -59,7 +59,7 @@ impl StoragePlan {
             channels: full.layout.channels,
         };
         launch_rows.bytes()?;
-        let seal_list = BmsSealList::new(full.staging.slots, launch_rows.rows)?;
+        let seal_list = BmsPreparedSealBanks::new(full.staging.slots, launch_rows.rows)?;
         seal_list.bytes()?;
         let (mark_offset, mark_bytes) = full.mark_extent(base_mark_bytes)?;
         Ok(Self {
@@ -398,6 +398,14 @@ impl<'a> PreparedStep<'a> {
         Ok(Self { tables, phase })
     }
 
+    pub fn prefill_seals(&self) -> Option<&PrefillSealer> {
+        match &self.phase { Phase::Prefill(plan) => Some(&plan.seals), _ => None }
+    }
+
+    pub fn commit_seals(&self) -> Option<&[BmsSeal]> {
+        match &self.phase { Phase::Decode(plan) => Some(&plan.commits), _ => None }
+    }
+
     pub fn tables(&self) -> &Tables {
         self.tables
     }
@@ -690,7 +698,9 @@ mod tests {
                     vec![32..32 + layer_bytes, 32 + layer_bytes..32 + 2 * layer_bytes]
                 );
                 assert_eq!(storage.launch_rows.owner()?.bytes as usize, 128 * row_bytes);
-                assert_eq!(storage.seal_list.owner()?.bytes, 80);
+                assert_eq!(storage.seal_list.prefill_bytes, 40);
+                assert_eq!(storage.seal_list.commit_bytes, 24);
+                assert_eq!(storage.seal_list.bytes()?, 64);
             }
         }
         Ok(())

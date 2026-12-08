@@ -14,7 +14,8 @@ use super::{
 };
 use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::{
-    bms_kernels::{bind_seals, SealOwner, SealPrograms},
+    bms_kernels::{bind_seals, PreparedProgramSealer, SealOwner, SealPrograms},
+    bms_seal::BmsPageSealer,
     decode_graph::{self, census::LaunchCoverage, device::Cycle},
     memory::{
         device::{Allocation, Device, Stream},
@@ -1132,6 +1133,7 @@ impl<'a> Engine<'a> {
 pub(super) struct BmsRunner<'e, 'a> {
     engine: &'e Engine<'a>,
     ranks: Vec<RankBms<'e, 'a>>,
+    sealer: PreparedProgramSealer<'a>,
 }
 
 impl<'e, 'a> BmsRunner<'e, 'a> {
@@ -1144,8 +1146,8 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                 && engine.ranks.iter().all(|r| r.programs.bms_full.is_some()),
             "LFM3 private eager runner needs exactly one BMS sealer per rank and no graph bank"
         );
-        let ranks = engine.execute(|| {
-            engine
+        let (ranks, sealer) = engine.execute(|| {
+            let (ranks, rank_sealers): (Vec<_>, Vec<_>) = engine
                 .ranks
                 .iter()
                 .zip(seals)
@@ -1154,9 +1156,24 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                     // before their retirement. The runner has no graph entry and drains every unit.
                     unsafe { rank.prepare_bms_rank(programs) }
                 })
-                .collect::<Result<Vec<_>>>()
+                .collect::<Result<Vec<_>>>()?.into_iter().unzip();
+            let sealer = PreparedProgramSealer::new(rank_sealers)?;
+            let expected_pinned = engine.ranks.iter().try_fold(0u64, |total, rank| {
+                let bytes = rank.cache.layout.bms.as_ref().context("missing LFM3 BMS cache")?.seal_list.bytes()?;
+                total.checked_add(bytes).context("LFM3 BMS pinned extent overflow")
+            })?;
+            let ledger = cuteafd_ffi::memory_ledger::snapshot();
+            let bytes = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
+                .get(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER).copied().unwrap_or(0);
+            let allocations: usize = ledger.rows.iter().filter(|row|
+                row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned &&
+                row.key.owner == Some(cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)
+            ).map(|row| row.allocations).sum();
+            ensure!(bytes as u64 == expected_pinned && allocations == ranks.len() * 2,
+                "LFM3 prepared seal pinned allocations differ from admission");
+            Ok((ranks, sealer))
         })?;
-        Ok(Self { engine, ranks })
+        Ok(Self { engine, ranks, sealer })
     }
 
     pub fn engine(&self) -> &Engine<'a> {
@@ -1203,7 +1220,24 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
         );
         // Validate decode frontiers before any upload/launch as well as at commit.
         prepared.validate_commit(committed)?;
+        for rank in &e.ranks {
+            rank.work.validate_bms_uploads(&rank.stream, prepared.tables(), tokens,
+                prepared.staging_slots(), rank.cache.layout.slots)?;
+        }
+        // The runner issues exactly one admitted packed unit (rows <= work
+        // capacity checked above) and drains before returning. No next unit
+        // can interleave its producers. Build every rank's plan on the CPU,
+        // before the engine's terminal guard; commit upload occurs only
+        // after all eager producers have issued successfully.
+        let (prefill_plan, commit_plan) = match (prepared.prefill_seals(), prepared.commit_seals()) {
+            (Some(seals), None) => (Some(self.sealer.plan_prefill(&[seals])?), None),
+            (None, Some(seals)) => (None, Some(self.sealer.plan_commit(seals)?)),
+            _ => anyhow::bail!("invalid LFM3 BMS issue phase"),
+        };
         e.execute(|| {
+            let scope = prefill_plan.map(|plan| self.sealer.issue(plan)).transpose()?;
+            let members = scope.as_ref().map(|scope| (0..e.ranks.len())
+                .map(|rank| scope.rank_member(rank, 0)).collect::<Result<Vec<_>>>()).transpose()?;
             let mut steps = self
                 .ranks
                 .iter_mut()
@@ -1228,8 +1262,9 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                 }
             };
             for layer in 0..layers {
-                for (rank, step) in e.ranks.iter().zip(&mut steps) {
-                    step.operator_partial(layer, (layer > 0).then_some(sum(rank)))?;
+                for (index, (rank, step)) in e.ranks.iter().zip(&mut steps).enumerate() {
+                    let member = members.as_ref().map(|m| &m[index] as &dyn BmsPageSealer);
+                    step.operator_partial(layer, (layer > 0).then_some(sum(rank)), member)?;
                 }
                 e.reduce(rows, false)?;
                 for rank in &e.ranks {
@@ -1245,6 +1280,13 @@ impl<'e, 'a> BmsRunner<'e, 'a> {
                 .transpose()?;
             // All eager target rows have been chosen for commit, and no
             // placement length or prefix publication has occurred yet.
+            drop(members);
+            if let Some(scope) = scope { scope.finish()?; }
+            if let Some(plan) = commit_plan {
+                let scope = self.sealer.issue(plan)?;
+                scope.seal_commit()?;
+                scope.finish()?;
+            }
             for step in steps {
                 if prepared.is_prefill() {
                     step.finish_prefill()?;
@@ -1885,5 +1927,24 @@ mod tests {
         assert_eq!(overwrite(&streams), None);
         // A single reused slot without the reverse barrier races the peer's add.
         assert!(overwrite(&reductions(count, || 0)).is_some());
+    }
+}
+
+
+#[cfg(test)]
+mod prepared_seal_boundary_tests {
+    #[test]
+    fn lfm3_prepared_seal_boundary_preflights_all_ranks_and_closes_before_publish() {
+        let source = include_str!("engine.rs");
+        let unit = source.split("pub fn run_unit(").nth(1).unwrap()
+            .split("impl Drop for Engine").next().unwrap();
+        let guarded = unit.find("e.execute(||").unwrap();
+        assert!(unit.find("validate_bms_uploads").unwrap() < guarded);
+        assert!(unit.find("plan_prefill").unwrap() < guarded);
+        assert!(unit.find("plan_commit").unwrap() < guarded);
+        assert!(unit.find("self.sealer.issue(plan)").unwrap() > guarded);
+        assert!(unit.find("scope.seal_commit()").unwrap() > unit.find("e.head_inner").unwrap());
+        assert!(unit.find("scope.finish()?").unwrap() < unit.find("e.drain_ranks()?").unwrap());
+        assert!(!include_str!("rank.rs").contains("ProgramSealer::new"));
     }
 }
