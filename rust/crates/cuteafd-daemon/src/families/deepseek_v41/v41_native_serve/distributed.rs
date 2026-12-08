@@ -411,12 +411,22 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let rank_budgets=std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize);
     tracing::info!(expert_layers,rank_peak_bytes=?rank_budgets,cache_bytes=?pool.cache_bytes,
         pool_tokens=pool.placement.pool_tokens,"shared dual RTX admission");
-    let spark_plan = admission::plan_sparks(&args, &catalog, expert_layers, capacity)?;
+    let spark_plan = admission::plan_sparks(
+        &args,
+        &catalog,
+        expert_layers,
+        capacity,
+        pool.host.spark_engram_active,
+    )?;
     // Coordinator ranks join only a pushing group, planned before membership:
     // a planning error leaves them out (the Sparks still push).
     let coordinator = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&args.snapshot)?.plan(|| {
-        ensure!(spark_plan.as_ref().is_none_or(|spark| spark.coordinator_pushes()),
-            "V4.1 Spark admission did not select required push");
+        ensure!(
+            spark_plan
+                .as_ref()
+                .is_none_or(|spark| !remote_experts || spark.coordinator_pushes()),
+            "V4.1 Spark admission did not select required push"
+        );
         let records = records.as_ref().context("V4.1 required dense push records")?;
         super::coordinator_push::plan(&args.snapshot, &catalog, devices, records, expert_layers, rank_budgets, draft_expert_bytes,
             expert_world)
@@ -481,7 +491,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let prefix_arenas = match &draft { Some(draft) => prefix_arenas.with_draft(draft.mark_device())?, None => prefix_arenas };
     memory_checkpoint("draft runtime and marks")?;
     let shared: [Rc<Vec<SharedWeights<'_>>>; 2] = shared_owned.map(Rc::new);
-    if let Some(pending) = spark_admission { pending.wait()?; }
+    if let Some(pending) = spark_admission {
+        super::complete_spark_engram_admission(pending, &catalog)?;
+    }
     let lane_set = crate::shared::serve::lanes::LaneSet::default();
     let timing = crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing();
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,

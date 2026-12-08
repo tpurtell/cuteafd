@@ -336,7 +336,8 @@ mod selection_tests {
 }
 
 fn run_empty_selection(listener: TcpListener, rank: usize,
-    installed: &cuteafd_transport::worker_selection::InstalledModelAdmission) -> Result<()> {
+    installed: &cuteafd_transport::worker_selection::InstalledModelAdmission,
+    _remote_engram: Option<super::push::PublishedRemoteEngramArena>) -> Result<()> {
     listener.set_nonblocking(false)?;
     for accepted in listener.incoming() {
         let mut stream = accepted?;
@@ -717,10 +718,32 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     return Err(error);
                 }
             };
+            let remote_engram = if let Some(engram) = installed
+                .selection()
+                .remote_engram()
+                .filter(|engram| engram.push_host_arena)
+            {
+                let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
+                    super::push::load_remote_engram_host_arena(&library, &config, engram, &mut stream)
+                });
+                match pushed {
+                    Ok(arena) => Some(arena),
+                    Err(error) => {
+                        let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
             installed.acknowledge(&mut stream)?;
             tracing::info!(rank = config.rank, world = config.world, layer_ids = ?installed.selection().layers(),
-                layers = 0, resident_bytes = 0, "native empty expert worker ready");
-            return run_empty_selection(listener, config.rank, &installed);
+                layers = 0, resident_bytes = 0,
+                remote_engram_bytes = remote_engram.as_ref().map_or(0, |a| a.arena_bytes()),
+                remote_engram_delivered_bytes = remote_engram.as_ref().map_or(0, |a| a.delivered_bytes()),
+                remote_engram_passes = remote_engram.as_ref().map_or(0, |a| a.passes_committed()),
+                "native empty expert worker ready");
+            return run_empty_selection(listener, config.rank, &installed, remote_engram);
         }
         (listener, stream, selection)
     };
@@ -918,11 +941,33 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 return Err(error);
             }
         };
+        let remote_engram = if let Some(engram) = installed
+            .selection()
+            .remote_engram()
+            .filter(|engram| engram.push_host_arena)
+        {
+            let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
+                super::push::load_remote_engram_host_arena(&library, &config, engram, &mut stream)
+            });
+            match pushed {
+                Ok(arena) => Some(arena),
+                Err(error) => {
+                    let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         installed.acknowledge(&mut stream)?;
         tracing::info!(rank = config.rank, world = config.world, layer_ids = ?weights.layer_ids()?, layers = weights.len(),
+            remote_engram_bytes = remote_engram.as_ref().map_or(0, |a| a.arena_bytes()),
+            remote_engram_delivered_bytes = remote_engram.as_ref().map_or(0, |a| a.delivered_bytes()),
+            remote_engram_passes = remote_engram.as_ref().map_or(0, |a| a.passes_committed()),
             selection_digest = %installed.selection().digest()?, "coordinator-selected worker weights ready");
-        installed
+        (installed, remote_engram)
     };
+    let (worker_selection, _remote_engram) = worker_selection;
     listener.set_nonblocking(true)?;
     let (admit, incoming) = mpsc::sync_channel(2);
     let stop = Arc::new(AtomicBool::new(false));

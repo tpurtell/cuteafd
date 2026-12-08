@@ -415,6 +415,11 @@ impl ExpectedCoverage {
     /// Returns `true` if any byte of `[start, start + bytes)` was already recorded in `coverage`.
     pub(crate) fn overlaps_coverage(&self, coverage: &Coverage, start: u64, bytes: u64) -> Result<bool> {
         ensure!(bytes > 0, "empty delivery fragment");
+        if let Some((packed, left)) = self.locate(start) {
+            if left >= bytes {
+                return coverage.overlaps(packed, bytes);
+            }
+        }
         let pieces = self.packed(start, bytes).context("fragment outside checked footprint")?;
         for (packed, length) in pieces {
             if coverage.overlaps(packed, length)? {
@@ -428,6 +433,12 @@ impl ExpectedCoverage {
     /// OR overlapping any previously recorded byte.
     pub(crate) fn record_disjoint(&self, coverage: &mut Coverage, start: u64, bytes: u64) -> Result<()> {
         ensure!(bytes > 0, "empty delivery fragment");
+        // Fast path: single packed run (avoids Vec allocation on every strided row field).
+        if let Some((packed, left)) = self.locate(start) {
+            if left >= bytes {
+                return coverage.insert_disjoint(packed, bytes);
+            }
+        }
         let pieces = self.packed(start, bytes).context("delivered fragment outside checked footprint")?;
         // Validate every packed sub-interval before mutating `coverage` so a rejected fragment
         // never leaves partial coverage behind.
@@ -438,7 +449,7 @@ impl ExpectedCoverage {
             );
         }
         for (packed, length) in pieces {
-            coverage.insert_disjoint(packed, length)?;
+            coverage.insert(packed, length)?;
         }
         Ok(())
     }
@@ -446,7 +457,6 @@ impl ExpectedCoverage {
     /// Returns `true` when every planned destination byte in `self` is provably disjoint from
     /// every planned destination byte in `other` (used to validate multi-pass host-arena pushes
     /// such as strided OG weights + scales targeting the same host arena).
-    #[allow(dead_code)]
     pub(crate) fn disjoint_from(&self, other: &Self) -> bool {
         fn shapes_disjoint(a: &Shape, b: &Shape, a_cov: &ExpectedCoverage, b_cov: &ExpectedCoverage) -> bool {
             let a_end = a.dst_base.saturating_add(a.dst_len);

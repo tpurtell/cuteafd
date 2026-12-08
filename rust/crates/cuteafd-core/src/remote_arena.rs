@@ -1049,6 +1049,9 @@ impl SparkRemoteArenaPlan {
 ///
 /// Every rank receives the same 2 MiB THP-aligned grant (`REMOTE_ARENA_STRIPE_BYTES`) so
 /// round-robin 2 MiB striping and two-phase commit/abort operate uniformly across all ranks.
+/// `kv_quota_bytes` is floored to whole uniform stripe sets (`num_ranks * REMOTE_ARENA_STRIPE_BYTES`)
+/// so `granted_cluster_bytes <= kv_quota_bytes` always holds and a sub-stripe-set quota grants `0`
+/// instead of over-reserving RAM that Engram could otherwise use.
 /// Both the arena backing (`remote-arena/kv`) and exact 2 MiB THP registration overhead
 /// (`remote-arena/registration`) are deducted from every rank's leftover bytes.
 pub fn plan_spark_kv_arena(
@@ -1076,8 +1079,11 @@ pub fn plan_spark_kv_arena(
     }
 
     let num_ranks = per_rank_leftover_bytes.len() as u64;
-    let total_stripes = kv_quota_bytes.div_ceil(stripe);
-    let target_per_rank_stripes = total_stripes.div_ceil(num_ranks);
+    // Floor the bounded quota to whole uniform stripe sets (`num_ranks * 2 MiB`) so granted
+    // backing NEVER exceeds `kv_quota_bytes` and sub-stripe-set quotas reserve zero bytes.
+    let stripe_set_bytes = u128::from(num_ranks) * u128::from(stripe);
+    let target_per_rank_stripes = u64::try_from(u128::from(kv_quota_bytes) / stripe_set_bytes)
+        .map_err(|_| RemoteArenaContractError::Overflow)?;
     let min_leftover = *per_rank_leftover_bytes.iter().min().expect("non-empty ranks");
 
     // Largest `stripes` in `0..=target_per_rank_stripes` whose exact arena + registration cost
@@ -1147,6 +1153,7 @@ pub fn plan_spark_kv_arena(
     let granted_cluster_bytes = per_rank_bytes
         .checked_mul(num_ranks)
         .ok_or(RemoteArenaContractError::Overflow)?;
+    debug_assert!(granted_cluster_bytes <= kv_quota_bytes);
 
     Ok(SparkKvPlan {
         requested_cluster_bytes: kv_quota_bytes,
@@ -1563,11 +1570,14 @@ mod tests {
             let leftovers = [40u64 << 30; 6];
             let plan = plan_spark_remote_arenas(&leftovers, kv_quota, &map, 4096).unwrap();
 
-            // KV reserved FIRST up to the bounded quota.
+            // KV reserved FIRST up to the bounded quota (floored to whole uniform stripe sets).
+            let stripe_set = 6 * REMOTE_ARENA_STRIPE_BYTES as u64;
+            let expected_kv_cluster = (kv_quota / stripe_set) * stripe_set;
             let kv_grant = plan.kv.per_rank_grant.expect("KV must be granted");
             assert_eq!(kv_grant.owner, RemoteArenaOwner::Kv);
             assert_eq!(kv_grant.bytes % REMOTE_ARENA_THP_BYTES, 0);
-            assert!(plan.kv.granted_cluster_bytes >= kv_quota);
+            assert!(plan.kv.granted_cluster_bytes <= kv_quota);
+            assert_eq!(plan.kv.granted_cluster_bytes, expected_kv_cluster);
             assert_eq!(plan.kv.per_rank_accounting.other_bytes(), 0);
             assert_eq!(plan.kv.per_rank_accounting.kv_bytes, kv_grant.bytes as u64);
             assert_eq!(plan.kv.per_rank_accounting.engram_bytes, 0);
@@ -1618,8 +1628,11 @@ mod tests {
         assert!(leftovers[3] > engram_req, "sanity: Engram would fit if KV were starved");
 
         let plan = plan_spark_remote_arenas(&leftovers, kv_quota, &map, 4096).unwrap();
+        let stripe_set = 6 * REMOTE_ARENA_STRIPE_BYTES as u64;
+        let expected_kv_cluster = (kv_quota / stripe_set) * stripe_set;
         let kv_grant = plan.kv.per_rank_grant.expect("KV must keep its full grant");
-        assert!(plan.kv.granted_cluster_bytes >= kv_quota);
+        assert!(plan.kv.granted_cluster_bytes <= kv_quota);
+        assert_eq!(plan.kv.granted_cluster_bytes, expected_kv_cluster);
         assert_eq!(plan.two_phase_grants(), vec![kv_grant]);
         assert!(!plan.engram_granted());
         match plan.engram {
@@ -1688,5 +1701,58 @@ mod tests {
             plan_spark_remote_arenas(&[40u64 << 30; 4], 32u64 << 30, &map, 4096),
             Err(RemoteArenaContractError::InvalidColumnLayout { .. })
         ));
+    }
+
+    #[test]
+    fn hostcache_kv_quota_floors_to_whole_uniform_stripe_sets_and_never_exceeds_quota() {
+        let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
+        let ranks = 6u64;
+        let stripe_set = ranks * stripe; // 12 MiB across 6 ranks
+
+        // 1. 32 GiB on 6 ranks: 16384 / 6 = 2730 whole stripes/rank (32 GiB - 8 MiB),
+        //    NOT 2731 stripes/rank (32 GiB + 4 MiB).
+        let quota_32g = 32u64 << 30;
+        let spacious = [40u64 << 30; 6];
+        let kv_32g = plan_spark_kv_arena(&spacious, quota_32g, 4096).unwrap();
+        let grant = kv_32g.per_rank_grant.expect("32 GiB / 6 ranks grants 2730 stripes/rank");
+        assert_eq!(grant.bytes as u64, 2730 * stripe);
+        assert_eq!(kv_32g.granted_cluster_bytes, 2730 * stripe_set);
+        assert_eq!(kv_32g.granted_cluster_bytes, quota_32g - 4 * stripe);
+        assert!(kv_32g.granted_cluster_bytes <= quota_32g);
+
+        // 2. Boundary where rounding up by +1 stripe/rank would have starved Engram, while
+        //    exact flooring preserves enough remaining RAM for Engram to fit cleanly!
+        let map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 6).unwrap();
+        let engram_cost = map.per_rank_accounting(4096).unwrap().total_bytes();
+        let exact_fit_leftover = kv_32g.per_rank_accounting.total_bytes() + engram_cost;
+        let exact_plan =
+            plan_spark_remote_arenas(&[exact_fit_leftover; 6], quota_32g, &map, 4096).unwrap();
+        assert_eq!(exact_plan.kv.granted_cluster_bytes, 2730 * stripe_set);
+        assert!(exact_plan.kv.granted_cluster_bytes <= quota_32g);
+        assert!(
+            exact_plan.engram_granted(),
+            "floored KV quota must leave exact room for Engram without over-reserving"
+        );
+        assert_eq!(exact_plan.per_rank_remaining_bytes, vec![0u64; 6]);
+
+        // 3. Quotas strictly smaller than one uniform stripe set (`< num_ranks * 2 MiB`) grant 0
+        //    and leave 100% of Spark RAM available for Engram.
+        for small_quota in [1u64, 4096, stripe / 2, stripe, stripe_set - 1] {
+            let plan = plan_spark_remote_arenas(&[engram_cost; 6], small_quota, &map, 4096).unwrap();
+            assert_eq!(plan.kv.per_rank_grant, None, "quota {small_quota} must grant 0");
+            assert_eq!(plan.kv.granted_cluster_bytes, 0);
+            assert!(plan.kv.granted_cluster_bytes <= small_quota);
+            assert_eq!(plan.kv.per_rank_remaining_bytes, vec![engram_cost; 6]);
+            assert!(
+                plan.engram_granted(),
+                "zero-stripe KV quota {small_quota} must leave full RAM for Engram"
+            );
+        }
+
+        // 4. Exact one uniform stripe set (`num_ranks * 2 MiB`) grants exactly 1 stripe/rank.
+        let one_set = plan_spark_kv_arena(&spacious, stripe_set, 4096).unwrap();
+        assert_eq!(one_set.per_rank_grant.unwrap().bytes as u64, stripe);
+        assert_eq!(one_set.granted_cluster_bytes, stripe_set);
+        assert!(one_set.granted_cluster_bytes <= stripe_set);
     }
 }

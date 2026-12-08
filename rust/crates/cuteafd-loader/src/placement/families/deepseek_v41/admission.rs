@@ -719,6 +719,10 @@ pub struct HostFacts {
     /// so admission and runtime placement can never disagree.
     pub engram_decision: cuteafd_core::remote_arena::EngramPlacementDecision,
     pub spark_engram_active: bool,
+    /// HostCache-first Spark RemoteArena admission plan (`remote-arena/kv` FIRST,
+    /// `remote-arena/engram` SECOND) when Spark ranks and per-rank leftover capacities were
+    /// supplied to startup admission (Decision #163 A2).
+    pub spark_remote_arena_plan: Option<cuteafd_core::remote_arena::SparkRemoteArenaPlan>,
 }
 
 /// Pure planner outcome for Spark-resident `remote-arena/engram` grant (RFC #425 R2 §2).
@@ -1004,20 +1008,98 @@ pub fn resolve_engram_placement(
     Ok(decision)
 }
 
+/// Computes per-rank leftover Spark RAM available for RemoteArena admission
+/// (`remote-arena/kv` FIRST, `remote-arena/engram` SECOND) after deducting routed expert
+/// residency for `spark_layers`, Spark runtime reserve, `SPARK_RESERVE`, and endpoint ring I/O.
+pub fn v41_spark_leftover_bytes(
+    catalog: &crate::OfficialV41Catalog,
+    spark_capacities: &[u64],
+    spark_layers: &[usize],
+    prefill_lanes: u64,
+    extra_per_rank_bytes: u64,
+) -> anyhow::Result<Vec<u64>> {
+    use anyhow::Context;
+    let world = spark_capacities.len();
+    if world == 0 {
+        return Ok(Vec::new());
+    }
+    let shape = catalog.routed_experts();
+    let spark_reserve = crate::placement::reserve::spark();
+    let working = crate::placement::SparkWorkingSet {
+        rtx_layers: Vec::new(),
+        spark_layers: spark_layers.to_vec(),
+        spark_ranks: world,
+        prefill_lanes,
+    };
+    let mut leftovers = Vec::with_capacity(world);
+    for (rank, &capacity) in spark_capacities.iter().enumerate() {
+        let resident_bytes = if spark_layers.is_empty() {
+            0
+        } else {
+            let layout = if catalog.exl3().is_some() {
+                crate::placement::SparkResidentLayout::Exl3 { world, rank }
+            } else if catalog.nvfp4().is_some() {
+                let width = shape.intermediate.div_ceil(world).div_ceil(128) * 128;
+                crate::placement::SparkResidentLayout::Nvfp4 {
+                    world,
+                    rank,
+                    stored_width: width,
+                }
+            } else {
+                crate::placement::SparkResidentLayout::Native { world, rank }
+            };
+            crate::placement::SparkAssignment::resident_from_catalog(
+                catalog, &working, rank, layout,
+            )
+            .with_context(|| format!("V4.1 Spark rank {rank} routed expert residency"))?
+            .resident_bytes
+        };
+        let runtime_reserve = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(resident_bytes)
+            .context("V4.1 Spark runtime reserve overflow")?;
+        let used = resident_bytes
+            .saturating_add(runtime_reserve)
+            .saturating_add(spark_reserve)
+            .saturating_add(extra_per_rank_bytes);
+        leftovers.push(capacity.saturating_sub(used));
+    }
+    Ok(leftovers)
+}
+
+/// Extracts the packed Engram `[weight|scale]` row width in bytes (`264` FP8 or `144` NVFP4)
+/// from V4.1 checkpoint tensor headers.
+pub fn engram_row_bytes_from_headers(
+    headers: &[&crate::SafetensorsTensorMetadata],
+) -> anyhow::Result<usize> {
+    use anyhow::{Context, ensure};
+    let table_headers = headers
+        .iter()
+        .copied()
+        .filter(|h| h.name.contains(".engram.embed.") && h.shape.len() == 2)
+        .collect::<Vec<_>>();
+    let first = table_headers
+        .first()
+        .context("V4.1 host contract requires Engram headers")?;
+    let stem = first.name.split_once(".engram.embed.").unwrap().0;
+    let row_bytes = if first.name.contains(".engram.embed.strided_") {
+        first.shape[1]
+    } else {
+        table_headers
+            .iter()
+            .filter(|h| h.name.starts_with(&format!("{stem}.engram.embed.")))
+            .map(|h| h.shape[1])
+            .sum::<usize>()
+    };
+    ensure!(row_bytes > 0, "V4.1 Engram row width is zero");
+    Ok(row_bytes)
+}
+
 impl HostFacts {
     pub fn mapped_placement(headers: &[&crate::SafetensorsTensorMetadata],
         shape: crate::EngramStagingShape, host_budget: u64, preload_cap: u64)
         -> anyhow::Result<crate::formats::mapped_preload::MappedPlacement> {
-        use anyhow::{Context, ensure};
+        let row_bytes = engram_row_bytes_from_headers(headers)?;
         let table_headers = headers.iter().copied().filter(|h| h.name.contains(".engram.embed.")
             && h.shape.len() == 2).collect::<Vec<_>>();
-        let first = table_headers.first().context("V4.1 host contract requires Engram headers")?;
-        let stem = first.name.split_once(".engram.embed.").unwrap().0;
-        let row_bytes = if first.name.contains(".engram.embed.strided_") { first.shape[1] } else {
-            table_headers.iter().filter(|h| h.name.starts_with(&format!("{stem}.engram.embed.")))
-                .map(|h| h.shape[1]).sum::<usize>()
-        };
-        ensure!(row_bytes > 0, "V4.1 Engram row width is zero");
         let scales = table_headers.iter().filter(|h| h.name.ends_with(".scale")).count();
         let scale_bytes = table_headers.iter().filter(|h| h.name.ends_with(".scale")).map(|h| h.byte_length).sum();
         let table_bytes = table_headers.iter().map(|h| h.byte_length).sum();
@@ -1062,9 +1144,63 @@ impl HostFacts {
         engram_warm: bool,
         spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
         unavailable_reason: Option<&str>) -> anyhow::Result<Self> {
+        Self::prepare_with_spark_plan(
+            config,
+            headers,
+            prefill,
+            decode_lanes,
+            gpus,
+            sparks,
+            context,
+            concurrency,
+            draft,
+            prefix,
+            prefix_enabled,
+            chunk,
+            host,
+            preload_cap,
+            preload_budget,
+            engram_placement,
+            engram_warm,
+            None,
+            spark_commit,
+            unavailable_reason,
+        )
+    }
+
+    /// Prepares V4.1 host facts jointly with HostCache-first Spark RemoteArena admission
+    /// (`remote-arena/kv` FIRST up to bounded `HOST_CACHE_BYTES`, `remote-arena/engram` SECOND
+    /// all-or-nothing from remaining Spark RAM; Decision #163 A2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_spark_plan(
+        config: &serde_json::Value,
+        headers: &[&crate::SafetensorsTensorMetadata],
+        prefill: PrefillShape,
+        decode_lanes: u8,
+        gpus: usize,
+        sparks: usize,
+        context: u64,
+        concurrency: u64,
+        draft: bool,
+        prefix: Option<u64>,
+        prefix_enabled: bool,
+        chunk: u64,
+        host: (u64, u64),
+        preload_cap: u64,
+        preload_budget: Option<u64>,
+        engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
+        engram_warm: bool,
+        spark_leftover_bytes: Option<&[u64]>,
+        spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+        unavailable_reason: Option<&str>,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context;
-        use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, EngramPlacementMode, ResolvedEngramPlacement,
+            REMOTE_ARENA_DMABUF_ALIGN,
+        };
         let shape = crate::EngramStagingShape::new(prefill.rows as usize, prefill.waves as usize, decode_lanes)?;
+        let row_bytes = engram_row_bytes_from_headers(headers)?;
         let effective_preload_cap = if engram_placement == EngramPlacementMode::Spark { 0 } else { preload_cap };
         let mut mapped = Self::mapped_placement(
             headers,
@@ -1072,24 +1208,6 @@ impl HostFacts {
             preload_budget.unwrap_or_else(|| host.1.saturating_sub(host.0 / 10)),
             effective_preload_cap,
         )?;
-        let engram_decision = resolve_engram_placement(
-            engram_placement,
-            engram_warm,
-            &mapped,
-            sparks,
-            spark_commit,
-            unavailable_reason,
-        )?;
-        let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
-        if spark_engram_active {
-            mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
-        }
-        let row_bytes = headers.iter().find(|h| h.name.contains(".engram.embed."))
-            .map(|h| if h.name.contains("strided_") { h.shape[1] } else {
-                headers.iter().filter(|other| other.name.split_once(".engram.embed.").map(|v| v.0)
-                    == h.name.split_once(".engram.embed.").map(|v| v.0) && other.shape.len() == 2)
-                    .map(|other| other.shape[1]).sum()
-            }).context("V4.1 host contract requires Engram headers")?;
         let prefix_bytes = resolve_v41_host_cache_quota(
             config,
             gpus,
@@ -1101,6 +1219,45 @@ impl HostFacts {
             host.0,
             chunk,
         )?;
+        let (spark_remote_arena_plan, engram_decision) = match spark_leftover_bytes {
+            Some(leftovers) if !leftovers.is_empty() => {
+                anyhow::ensure!(
+                    leftovers.len() == sparks,
+                    "Spark leftover rank count {} differs from spark_ranks {sparks}",
+                    leftovers.len()
+                );
+                let column_map = EngramColumnMap::for_v41(row_bytes, sparks)?;
+                let plan = plan_spark_remote_arenas(
+                    leftovers,
+                    prefix_bytes,
+                    &column_map,
+                    REMOTE_ARENA_DMABUF_ALIGN as u64,
+                )?;
+                let decision = resolve_engram_placement_for_spark_plan(
+                    engram_placement,
+                    engram_warm,
+                    &mapped,
+                    &plan,
+                    spark_commit,
+                )?;
+                (Some(plan), decision)
+            }
+            _ => {
+                let decision = resolve_engram_placement(
+                    engram_placement,
+                    engram_warm,
+                    &mapped,
+                    sparks,
+                    spark_commit,
+                    unavailable_reason,
+                )?;
+                (None, decision)
+            }
+        };
+        let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
+        if spark_engram_active {
+            mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
+        }
         let mut owners = Vec::new();
         let mut add = |name: &str, bytes: u64, pinned: bool, category| {
             if bytes > 0 { owners.push(Owner::host(category, name, bytes)
@@ -1174,6 +1331,7 @@ impl HostFacts {
             engram_placement,
             engram_decision,
             spark_engram_active,
+            spark_remote_arena_plan,
         })
     }
 }
@@ -2921,7 +3079,10 @@ mod measured_adoption_tests {
         )
         .unwrap();
         let tight_plan = plan_spark_remote_arenas(&tight, kv_32g, &fp8_map, 4096).unwrap();
-        assert!(tight_plan.kv.granted_cluster_bytes >= kv_32g, "HostCache must keep full grant");
+        let stripe_set = 6 * cuteafd_core::remote_arena::REMOTE_ARENA_STRIPE_BYTES as u64;
+        let expected_kv_32g = (kv_32g / stripe_set) * stripe_set;
+        assert!(tight_plan.kv.granted_cluster_bytes <= kv_32g, "HostCache must not exceed quota");
+        assert_eq!(tight_plan.kv.granted_cluster_bytes, expected_kv_32g, "HostCache must keep full floored grant");
         assert!(matches!(tight_plan.engram, SparkEngramPlan::Insufficient { .. }));
         assert_eq!(tight_plan.total_per_rank_accounting.other_bytes(), 0);
         assert_eq!(tight_plan.total_per_rank_accounting.engram_bytes, 0);

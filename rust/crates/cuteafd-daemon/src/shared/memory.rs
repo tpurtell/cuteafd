@@ -48,6 +48,8 @@ pub(crate) mod weight_views;
 pub(crate) mod push_consumer;
 #[path = "memory/push_host_arena.rs"]
 pub(crate) mod push_host_arena;
+#[path = "memory/push_engram.rs"]
+pub(crate) mod push_engram;
 #[path = "memory/push_initialize.rs"]
 pub(crate) mod push_initialize;
 #[path = "memory/push_exl3.rs"]

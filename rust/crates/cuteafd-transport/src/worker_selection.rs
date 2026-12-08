@@ -115,6 +115,17 @@ pub struct LayerRange {
     pub end: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEngramSelection {
+    /// Packed `[weight|scale]` row width in bytes (`264` FP8 or `144` NVFP4).
+    pub row_bytes: u32,
+    /// When `true`, Spark workers receive Remote Engram host-arena push pass(es)
+    /// over the control stream (`Interleaved` or paired `Weights` + `Scales`).
+    /// When `false`, Engram retains M2c coordinator one-sided `RDMA_WRITE` fill.
+    pub push_host_arena: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSelection {
@@ -128,6 +139,10 @@ pub struct WorkerSelection {
     /// process matches `expected_worker_sessions[rank]` before loading weights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_worker_sessions: Option<Vec<u64>>,
+    /// Optional Remote Engram Spark host-arena contract (Decision #163). Absent
+    /// when Remote Engram is inactive (preserving exact wire bytes for all other launches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_engram: Option<RemoteEngramSelection>,
 }
 
 /// The same immutable placement seal also fixes every persistent endpoint.
@@ -245,6 +260,7 @@ impl WorkerSelection {
             model: None,
             push_weights: false,
             expected_worker_sessions: None,
+            remote_engram: None,
         };
         selection.validate()?;
         Ok(selection)
@@ -259,6 +275,7 @@ impl WorkerSelection {
     pub fn model(&self) -> Option<&ModelAdmission> { self.model.as_ref() }
     pub fn push_weights(&self) -> bool { self.push_weights }
     pub fn expected_worker_sessions(&self) -> Option<&[u64]> { self.expected_worker_sessions.as_deref() }
+    pub fn remote_engram(&self) -> Option<RemoteEngramSelection> { self.remote_engram }
     pub fn with_push_weights(mut self) -> Self { self.push_weights = true; self }
     pub fn with_model(mut self, model: ModelAdmission) -> Result<Self> {
         self.model = Some(model);
@@ -267,6 +284,11 @@ impl WorkerSelection {
     }
     pub fn with_expected_worker_sessions(mut self, sessions: Vec<u64>) -> Result<Self> {
         self.expected_worker_sessions = Some(sessions);
+        self.validate()?;
+        Ok(self)
+    }
+    pub fn with_remote_engram(mut self, remote_engram: RemoteEngramSelection) -> Result<Self> {
+        self.remote_engram = Some(remote_engram);
         self.validate()?;
         Ok(self)
     }
@@ -317,6 +339,14 @@ impl WorkerSelection {
             ensure!(
                 sessions.iter().collect::<std::collections::BTreeSet<_>>().len() == sessions.len(),
                 "expected worker session IDs must be distinct across ranks"
+            );
+        }
+        if let Some(engram) = self.remote_engram {
+            let row_bytes = engram.row_bytes as usize;
+            ensure!(
+                row_bytes == cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES
+                    || row_bytes == cuteafd_core::remote_arena::ENGRAM_NVFP4_ROW_BYTES,
+                "invalid Remote Engram row width {row_bytes} in worker selection"
             );
         }
         Ok(())
@@ -1551,6 +1581,26 @@ impl PendingModelAdmission {
         for stream in &coordinator { self.cancel.register(stream)?; }
         streams.extend(coordinator);
         push::coordinate(&mut streams, prepare)
+    }
+
+    /// Drive one SparkNest host-arena push pass (e.g. Remote Engram `Interleaved`,
+    /// `Weights`, or `Scales` pass) across the admitted Spark rank streams.
+    pub fn push_host_arena_pass(
+        &mut self,
+        prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader::push_load::PushGroup>,
+    ) -> Result<cuteafd_core::push_outcome::Outcome> {
+        ensure!(
+            self.selection
+                .remote_engram()
+                .is_some_and(|engram| engram.push_host_arena),
+            "Remote Engram host-arena push pass was not admitted"
+        );
+        let mut streams = self
+            .streams
+            .iter()
+            .map(TcpStream::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        push::coordinate_outcome(&mut streams, prepare)
     }
 
     /// Await rank-ordered measurements and seal validated replies before links open.

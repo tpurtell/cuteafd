@@ -6,10 +6,6 @@ use super::{
     device::Device,
     weight_arena::{DeliveredArena, LoadingArena},
 };
-#[allow(unused_imports)]
-pub(crate) use super::push_host_arena::{
-    DeliveredHostArena, HostArenaBacking, HostArenaPushDestination,
-};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{event_waiters::EventWaiters, push_ring::RegisteredRing};
 use cuteafd_loader::push_load::{proto::Event, slot, Poll, PushRank};
@@ -36,6 +32,13 @@ pub(crate) trait PushDestination {
     /// Required on every `PushDestination` so wrappers and destinations cannot silently skip it.
     fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
+    /// Single-pass host-only fragment delivery for `device_bytes() == 0` destinations.
+    /// Destinations whose `copy_validation` already enforces full bounds, footprint, and
+    /// coverage verification override this to skip duplicating `check_fragment` per fragment.
+    fn deliver_host_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.check_fragment(offset, bytes.len() as u64)?;
+        self.copy_validation(offset, bytes)
+    }
     /// Called only after a fragment's copy completed, before its slot is released.
     fn copied(&mut self, offset: u64, bytes: u64) -> Result<()>;
     /// Rank Done observed and every copy drained.
@@ -222,8 +225,7 @@ pub(crate) fn consume<'a, A: PushDestination>(
                             let mut source = 0usize;
                             for (offset, bytes) in slot::Fragments::new(data, parsed) {
                                 let bytes = bytes as usize;
-                                arena.check_fragment(offset, bytes as u64)?;
-                                arena.copy_validation(offset, &data[source..source + bytes])?;
+                                arena.deliver_host_fragment(offset, &data[source..source + bytes])?;
                                 source += bytes;
                             }
                         }

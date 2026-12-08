@@ -6,7 +6,9 @@ use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ModelAdmissionResponse, SparkRings};
 use cuteafd_loader::placement::{SparkAssignment, SparkResidentLayout, SparkWorkingSet};
-use cuteafd_transport::{worker_selection::{ModelAdmission, WorkerIdentity, WorkerSelection}};
+use cuteafd_transport::worker_selection::{
+    ModelAdmission, RemoteEngramSelection, WorkerIdentity, WorkerSelection,
+};
 use std::{net::SocketAddr, time::Duration};
 
 const ADMISSION_TIMEOUT_ENV: &str = "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS";
@@ -28,6 +30,8 @@ pub(crate) struct SparkAdmission {
     push_manifest: Option<String>,
     /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
     qwen4moe: Option<std::ops::Range<usize>>,
+    /// Optional Remote Engram fill plan (SparkNest host-push or M2c RDMA_WRITE fallback).
+    engram_fill: Option<super::memory::push_engram::EngramFillCoordinatorPlan>,
     view: cuteafd_loader::plan::checkpoint::CheckpointView,
 }
 
@@ -148,7 +152,7 @@ impl SparkAdmission {
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
-            qwen4moe: None, view: view.clone() })
+            qwen4moe: None, engram_fill: None, view: view.clone() })
     }
 
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
@@ -185,7 +189,7 @@ impl SparkAdmission {
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
-            qwen4moe: layers, view: view.clone() })
+            qwen4moe: layers, engram_fill: None, view: view.clone() })
     }
 
     fn selection(view: &cuteafd_loader::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -211,6 +215,30 @@ impl SparkAdmission {
 
     pub(crate) fn with_expected_worker_sessions(mut self, sessions: Vec<u64>) -> Result<Self> {
         self.selection = self.selection.with_expected_worker_sessions(sessions)?;
+        Ok(self)
+    }
+
+    /// Attaches a Remote Engram fill plan to this Spark admission. When `plan` selected
+    /// SparkNest host-arena push, every Spark worker receives the paired/interleaved host-arena
+    /// passes during admission before acknowledging; otherwise M2c's coordinator `RDMA_WRITE`
+    /// fallback plan is returned from [`PendingSparkAdmission::wait_with_engram_plan`].
+    pub(crate) fn with_remote_engram(
+        mut self,
+        plan: super::memory::push_engram::EngramFillCoordinatorPlan,
+    ) -> Result<Self> {
+        ensure!(
+            plan.column_map.num_ranks() == self.assignments.len(),
+            "Remote Engram fill rank count {} differs from admitted Spark world {}",
+            plan.column_map.num_ranks(),
+            self.assignments.len()
+        );
+        let row_bytes = u32::try_from(plan.column_map.row_bytes())
+            .context("Remote Engram row width overflows u32")?;
+        self.selection = self.selection.with_remote_engram(RemoteEngramSelection {
+            row_bytes,
+            push_host_arena: plan.uses_sparknest_push(),
+        })?;
+        self.engram_fill = Some(plan);
         Ok(self)
     }
 
@@ -251,7 +279,7 @@ impl SparkAdmission {
 
     /// `coordinator`: in-process coordinator-GPU ranks joining the Spark push
     /// group (loopback streams in rank order, and their plan entries).
-    pub(crate) fn start_with(self, peers: &[SocketAddr],
+    pub(crate) fn start_with(mut self, peers: &[SocketAddr],
         coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>)
         -> Result<PendingSparkAdmission> {
         ensure!(coordinator.is_none() || self.pushes(),
@@ -263,7 +291,17 @@ impl SparkAdmission {
             .with_context(|| format!("Spark worker admission start failed (timeout {} s)", timeout.as_secs()))?;
         ensure!(coordinator.is_none() || self.qwen4moe.is_none(),
             "Qwen4 MoE coordinator sets push in their own group");
-        let pending = if let Some(snapshot) = self.push_snapshot.clone() {
+        let engram_push_plan = if self
+            .engram_fill
+            .as_ref()
+            .is_some_and(|plan| plan.uses_sparknest_push())
+        {
+            self.engram_fill.take()
+        } else {
+            None
+        };
+        let pending = if self.push_snapshot.is_some() || engram_push_plan.is_some() {
+            let snapshot = self.push_snapshot.clone();
             let qwen4moe = self.qwen4moe.clone();
             let assignments = self.assignments.clone();
             let layers = self.selection.layers();
@@ -276,27 +314,53 @@ impl SparkAdmission {
             };
             AdmissionWait::Push(PushAdmissionDriver { cancel, thread: Some(std::thread::spawn(move || {
                 let mut pending = pending;
-                pending.push_weights(streams, |offers| {
-                    if let Some(layers) = qwen4moe.clone() {
-                        return super::memory::push_qwen4moe::prepare(&snapshot, layers, &assignments, offers);
+                if let Some(snapshot) = snapshot {
+                    pending.push_weights(streams, |offers| {
+                        if let Some(layers) = qwen4moe.clone() {
+                            return super::memory::push_qwen4moe::prepare(&snapshot, layers, &assignments, offers);
+                        }
+                        let started = std::time::Instant::now();
+                        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+                        tracing::info!(elapsed_ms = started.elapsed().as_millis(),
+                            "Spark push admission catalog opened");
+                        if catalog.pmul1x().is_some() {
+                            super::memory::push_pmul1x::prepare(&cuteafd_loader::push_load::PushClient::default(),
+                                &snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
+                        } else if let Some(manifest) = manifest.as_deref() {
+                            super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
+                        } else if catalog.exl3().is_some() {
+                            super::memory::push_exl3::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
+                        } else if catalog.fp8().is_some() {
+                            super::memory::push_fp8::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
+                        } else {
+                            super::memory::push_native::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
+                        }
+                    })?;
+                }
+                if let Some(engram_plan) = engram_push_plan {
+                    let client = cuteafd_loader::push_load::PushClient::default();
+                    let exec = super::memory::push_engram::execute_engram_fill::<
+                        cuteafd_transport::remote_arena::NativeRemoteArenaBackend,
+                    >(
+                        &engram_plan,
+                        &client,
+                        |_kind, prepare| pending.push_host_arena_pass(prepare),
+                        &[],
+                        &mut [],
+                        None,
+                        timeout,
+                    )?;
+                    if let super::memory::push_engram::EngramFillExecutionReport::SparkNestPush(report) = exec {
+                        tracing::info!(
+                            encoding = ?report.encoding,
+                            interleaved = report.interleaved,
+                            passes = ?report.passes_committed,
+                            total_bytes = report.total_bytes,
+                            per_rank_bytes = ?report.per_rank_bytes,
+                            "Remote Engram SparkNest host-arena push committed across all Spark ranks"
+                        );
                     }
-                    let started = std::time::Instant::now();
-                    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-                    tracing::info!(elapsed_ms = started.elapsed().as_millis(),
-                        "Spark push admission catalog opened");
-                    if catalog.pmul1x().is_some() {
-                        super::memory::push_pmul1x::prepare(&cuteafd_loader::push_load::PushClient::default(),
-                            &snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
-                    } else if let Some(manifest) = manifest.as_deref() {
-                        super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
-                    } else if catalog.exl3().is_some() {
-                        super::memory::push_exl3::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
-                    } else if catalog.fp8().is_some() {
-                        super::memory::push_fp8::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
-                    } else {
-                        super::memory::push_native::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
-                    }
-                })?;
+                }
                 pending.wait()
             })) })
         } else {
@@ -342,6 +406,16 @@ pub(crate) struct PendingSparkAdmission {
 
 impl PendingSparkAdmission {
     pub(crate) fn wait(self) -> Result<()> {
+        self.wait_with_engram_plan().map(|_| ())
+    }
+
+    /// Waits for Spark admission reconciliation and returns any pending non-pushable
+    /// Remote Engram fill plan (`EngramFillRoute::CoordinatorRdmaWrite`) that still needs
+    /// M2c coordinator `RDMA_WRITE` execution. Returns `None` when Remote Engram is inactive
+    /// or was already filled via SparkNest host-arena push during admission.
+    pub(crate) fn wait_with_engram_plan(
+        mut self,
+    ) -> Result<Option<super::memory::push_engram::EngramFillCoordinatorPlan>> {
         let reports = match self.pending {
             AdmissionWait::Mount(pending) => pending.wait(),
             AdmissionWait::Push(driver) => driver.wait(),
@@ -354,7 +428,7 @@ impl PendingSparkAdmission {
                 workspace_bytes = report.runtime.workspace_bytes, ring_bytes = report.mapped_ring_bytes,
                 slices = ?report.slices, "Spark checkpoint assignment reconciled before transport connection");
         }
-        Ok(())
+        Ok(self.plan.engram_fill.take())
     }
 }
 

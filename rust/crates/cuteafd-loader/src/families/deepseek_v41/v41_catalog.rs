@@ -753,6 +753,11 @@ pub fn read_official_v41_spark_catalog(snapshot: &Path, rank: usize, world: usiz
         |name| name.starts_with("layers.") && name.contains(".ffn.experts."))
 }
 
+/// Official-format Engram-only header inventory, without opening expert or attention shards.
+pub fn read_official_v41_engram_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
+    read_official_v41_role_catalog(snapshot, "engram", |name| name.contains(".engram.embed."))
+}
+
 /// Ergo Spark worker inventory: opens only routed-expert shards (`ReadRole::Spark`)
 /// directly from `view`'s index so workers never touch or fail on coordinator shards.
 pub fn read_ergo_spark_catalog_view(

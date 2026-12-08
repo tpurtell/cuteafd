@@ -327,6 +327,53 @@ fn spark_transport(
 /// Background page-cache warm readers for `--engram-warm`.
 const ENGRAM_WARM_READERS: usize = 8;
 
+/// Finishes Spark worker admission and executes M2c's coordinator `RDMA_WRITE` Remote Engram
+/// fallback when a non-pushable snapshot selected `EngramFillRoute::CoordinatorRdmaWrite`.
+/// Pushable SparkNest checkpoints already ran and committed all host-arena push passes inside
+/// `PushAdmissionDriver` before Spark workers acknowledged admission.
+fn complete_spark_engram_admission(
+    pending: crate::shared::placement::PendingSparkAdmission,
+    catalog: &cuteafd_loader::OfficialV41Catalog,
+) -> Result<()> {
+    let Some(engram_plan) = pending.wait_with_engram_plan()? else {
+        return Ok(());
+    };
+    let tables = [
+        // SAFETY: checkpoint files remain immutable for the lifetime of the fill.
+        unsafe { catalog.map_engram(cuteafd_core::ENGRAM_LAYERS[0] as usize)? },
+        // SAFETY: checkpoint files remain immutable for the lifetime of the fill.
+        unsafe { catalog.map_engram(cuteafd_core::ENGRAM_LAYERS[1] as usize)? },
+    ];
+    let table_refs = [&tables[0], &tables[1]];
+    let exec = crate::shared::memory::push_engram::execute_engram_fill::<
+        cuteafd_transport::remote_arena::NativeRemoteArenaBackend,
+    >(
+        &engram_plan,
+        &cuteafd_loader::push_load::PushClient::default(),
+        |_kind, _prepare| {
+            anyhow::bail!("CoordinatorRdmaWrite Remote Engram fallback must not invoke SparkNest push")
+        },
+        &table_refs,
+        &mut [],
+        None,
+        Duration::from_secs(120),
+    )?;
+    if let crate::shared::memory::push_engram::EngramFillExecutionReport::CoordinatorRdmaWrite {
+        reason,
+        report,
+    } = exec
+    {
+        tracing::info!(
+            %reason,
+            total_bytes = report.total_bytes,
+            total_rows = report.total_rows,
+            per_rank_bytes = ?report.per_rank_bytes,
+            "Remote Engram filled via coordinator RDMA_WRITE fallback"
+        );
+    }
+    Ok(())
+}
+
 /// The Engram pipeline both V4.1 layouts serve: host staging for
 /// the prefill units and the decode lanes (admitted against host
 /// memory), the admitted scale or whole-table preload and, with
@@ -493,7 +540,11 @@ fn worker(
     );
     admission::startup_phase(&lib, "v41/weights:backbone,cache-producers,index,embedding", device_total)?;
     let attention_plan = attention_plan(&args)?;
-    let pipeline = engram_pipeline(&lib, &catalog, &args, &pool)?;
+    let pipeline = if !pool.host.spark_engram_active {
+        Some(engram_pipeline(&lib, &catalog, &args, &pool)?)
+    } else {
+        None
+    };
     let engram_weights = [0, 1]
         .map(|i| EngramLayerWeights::load_in(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena))
         .into_iter()
@@ -696,10 +747,20 @@ fn worker(
         per_slot * slots + per_decode * usize::from(lanes) + budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0)
     } else { 0 };
     ensure!(expected as u64 <= admitted_experts.peak_bytes, "runtime local owners exceed shared admission");
-    let spark_plan = admission::plan_sparks(&args, &catalog, local_layers, capacity)?;
+    let spark_plan = admission::plan_sparks(
+        &args,
+        &catalog,
+        local_layers,
+        capacity,
+        pool.host.spark_engram_active,
+    )?;
     let coordinator = push_policy.plan(|| {
-        ensure!(spark_plan.as_ref().is_none_or(|spark| spark.coordinator_pushes()),
-            "V4.1 Spark admission did not select required push");
+        ensure!(
+            spark_plan
+                .as_ref()
+                .is_none_or(|spark| !remote_experts || spark.coordinator_pushes()),
+            "V4.1 Spark admission did not select required push"
+        );
         coordinator_push::plan_whole(&args.snapshot, &catalog,
             crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
             records.as_ref().context("V4.1 required dense push records")?, &selected, expert_world)
@@ -708,7 +769,7 @@ fn worker(
         Some((planned, ranks)) => (Some(planned), ranks),
         None => (None, None),
     };
-    let spark_admission = spark_plan.map(|plan| plan.start_with(&args.peers, ranks)).transpose()?;
+    let mut spark_admission = spark_plan.map(|plan| plan.start_with(&args.peers, ranks)).transpose()?;
     let mut pushed = coordinator.map(|planned| planned.receive(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
         &catalog, &selected, resident_bytes)).transpose()?;
@@ -725,6 +786,15 @@ fn worker(
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    if pool.host.spark_engram_active {
+        if let Some(pending) = spark_admission.take() {
+            complete_spark_engram_admission(pending, &catalog)?;
+        }
+    }
+    let pipeline = match pipeline {
+        Some(pipeline) => pipeline,
+        None => engram_pipeline(&lib, &catalog, &args, &pool)?,
+    };
     let mut requests = Requests::new(&lib, pipeline, args.concurrency as usize, pool.pages, pool.cache_bytes[0])?;
     admission::startup_phase(&lib, "v41/kv", device_total)?;
     requests.use_engine_pages()?;
@@ -759,7 +829,9 @@ fn worker(
         tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
             "local RTX experts ready");
     }
-    if let Some(pending) = spark_admission { pending.wait()?; }
+    if let Some(pending) = spark_admission {
+        complete_spark_engram_admission(pending, &catalog)?;
+    }
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each
         // link's exchange worker using its admitted geometry.

@@ -7,7 +7,7 @@ mod modules;
 pub(super) mod routes;
 mod exlr8;
 mod pmul1x;
-mod push;
+pub(crate) mod push;
 mod push_fp8;
 mod push_native;
 mod push_exlr8;

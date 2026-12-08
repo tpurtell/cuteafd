@@ -19,13 +19,12 @@ use cuteafd_loader::push_load::builder::CheckedPlan;
 ///
 /// Supports both production 2 MiB THP arenas (`ThpHostArena`) and plain owned byte buffers
 /// (`Vec<u8>`) for deterministic CPU unit tests without requiring hugepages.
-#[allow(dead_code)]
 pub(crate) enum HostArenaBacking {
     Thp(ThpHostArena),
+    #[cfg(test)]
     Owned(Vec<u8>),
 }
 
-#[allow(dead_code)]
 impl HostArenaBacking {
     /// Wraps a strictly 2 MiB THP-backed host arena after checking base and length alignment.
     pub(crate) fn from_thp(arena: ThpHostArena) -> Result<Self> {
@@ -40,6 +39,7 @@ impl HostArenaBacking {
     }
 
     /// Wraps an owned host byte buffer (deterministic unit tests).
+    #[cfg(test)]
     pub(crate) fn from_owned(bytes: Vec<u8>) -> Self {
         Self::Owned(bytes)
     }
@@ -47,14 +47,17 @@ impl HostArenaBacking {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Thp(arena) => arena.len(),
+            #[cfg(test)]
             Self::Owned(buf) => buf.len(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_thp(&self) -> bool {
         matches!(self, Self::Thp(_))
     }
 
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Thp(arena) => arena.as_slice(),
@@ -65,10 +68,12 @@ impl HostArenaBacking {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Thp(arena) => arena.as_mut_slice(),
+            #[cfg(test)]
             Self::Owned(buf) => buf.as_mut_slice(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn into_thp(self) -> Result<ThpHostArena> {
         match self {
             Self::Thp(arena) => Ok(arena),
@@ -76,6 +81,7 @@ impl HostArenaBacking {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn into_vec(self) -> Result<Vec<u8>> {
         match self {
             Self::Owned(buf) => Ok(buf),
@@ -85,33 +91,23 @@ impl HostArenaBacking {
 }
 
 /// Completed, coverage-verified host arena returned by [`HostArenaPushDestination::done`].
-#[allow(dead_code)]
 pub(crate) struct DeliveredHostArena {
     backing: HostArenaBacking,
     delivered_bytes: u64,
-    expected: ExpectedCoverage,
 }
 
-#[allow(dead_code)]
 impl DeliveredHostArena {
-    pub(crate) fn backing(&self) -> &HostArenaBacking {
-        &self.backing
-    }
-
     pub(crate) fn into_backing(self) -> HostArenaBacking {
         self.backing
     }
 
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.backing.as_slice()
     }
 
     pub(crate) fn delivered_bytes(&self) -> u64 {
         self.delivered_bytes
-    }
-
-    pub(crate) fn expected(&self) -> &ExpectedCoverage {
-        &self.expected
     }
 }
 
@@ -149,7 +145,7 @@ impl<'a> HostArenaPushDestination<'a> {
     }
 
     /// Builds a [`HostArenaPushDestination`] directly from a checked SparkNest push plan for `rank`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn from_plan(
         device: Device<'a>,
         backing: HostArenaBacking,
@@ -196,10 +192,6 @@ impl PushDestination for HostArenaPushDestination<'_> {
             self.backing.len()
         );
         ensure!(
-            self.expected.contains(offset, bytes),
-            "host arena push fragment [{offset}, +{bytes}) outside checked footprint"
-        );
-        ensure!(
             !self.expected.overlaps_coverage(&self.coverage, offset, bytes)?,
             "overlapping host arena push fragment [{offset}, +{bytes})"
         );
@@ -215,8 +207,8 @@ impl PushDestination for HostArenaPushDestination<'_> {
     }
 
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        ensure!(!bytes.is_empty(), "empty host arena push fragment");
         let len_u64 = bytes.len() as u64;
-        self.check_fragment(offset, len_u64)?;
         let start = usize::try_from(offset).context("host arena push offset exceeds usize")?;
         let end = start
             .checked_add(bytes.len())
@@ -226,7 +218,8 @@ impl PushDestination for HostArenaPushDestination<'_> {
             .as_mut_slice()
             .get_mut(start..end)
             .context("host arena push fragment exceeds host arena backing")?;
-        // Record disjoint coverage before copying bytes so any error fails closed cleanly.
+        // Single disjoint footprint + overlap check & coverage record before copying bytes
+        // so standalone callers remain fully protected without duplicating preflight work.
         self.expected
             .record_disjoint(&mut self.coverage, offset, len_u64)?;
         super::load_timing::push(bytes.len(), || target.copy_from_slice(bytes));
@@ -235,6 +228,12 @@ impl PushDestination for HostArenaPushDestination<'_> {
             "host arena unique delivery exceeds checked plan"
         );
         Ok(())
+    }
+
+    fn deliver_host_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        // `copy_validation` performs bounds checking and a single disjoint coverage update
+        // before copying, so skip a redundant `check_fragment` preflight per strided field.
+        self.copy_validation(offset, bytes)
     }
 
     fn copied(&mut self, _offset: u64, _bytes: u64) -> Result<()> {
@@ -251,7 +250,6 @@ impl PushDestination for HostArenaPushDestination<'_> {
         Ok(DeliveredHostArena {
             backing: self.backing,
             delivered_bytes: self.expected.bytes(),
-            expected: self.expected,
         })
     }
 }
@@ -261,7 +259,6 @@ impl PushDestination for HostArenaPushDestination<'_> {
 /// - Every pass matches `arena_bytes` and fits within `[0, arena_bytes)`.
 /// - Every pair of passes writes strictly disjoint byte sets (zero cross-pass overlap).
 /// - The union of delivered bytes across all passes equals `expected_total_bytes`.
-#[allow(dead_code)]
 pub(crate) fn expected_coverages_for_passes(
     passes: &[&CheckedPlan],
     rank: u32,
@@ -769,6 +766,10 @@ Committed_AS:    10000000 kB\n"
         assert!(dest.copy_validation(512, &[1u8; 64]).is_err());
         // Zero-length fragment:
         assert!(dest.check_fragment(0, 0).is_err());
+        assert!(dest.copy_validation(0, &[]).is_err());
+        // Standalone `copy_validation` past arena backing also fails closed without mutating bytes:
+        assert!(dest.copy_validation(1000, &[0x99u8; 64]).is_err());
+        assert!(dest.backing.as_slice().iter().all(|&b| b == 0));
 
         // 2. Overlapping fragment inside a single pass fails closed (both exact duplicate and partial overlap).
         dest.copy_validation(0, &[0x11u8; 256])?;
@@ -780,6 +781,9 @@ Committed_AS:    10000000 kB\n"
             dest.copy_validation(128, &[0x22u8; 256]).is_err(),
             "partially overlapping fragment must be rejected"
         );
+        // Rejected overlapping write must not have modified either the covered or uncovered bytes:
+        assert!(dest.backing.as_slice()[..256].iter().all(|&b| b == 0x11));
+        assert!(dest.backing.as_slice()[256..].iter().all(|&b| b == 0));
 
         // 3. Incomplete coverage fails closed on `done()` (only 256 of 512 delivered).
         let err = dest
