@@ -32,6 +32,28 @@ impl crate::shared::bms_seal::BmsPageSealer for DenseBmsSealer<'_, '_> {
     }
 }
 
+/// Page-aligned maximum prefill unit width: `TAP_ROWS` when external dSpark taps
+/// are live, otherwise dense Qwen's native `PREFILL_ROWS` (`4096`) capacity.
+const fn prefill_unit_rows(has_drafter: bool) -> usize {
+    if has_drafter {
+        TAP_ROWS
+    } else {
+        cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS
+    }
+}
+
+/// Partition one dense prefill call into page-aligned units bounded by
+/// [`prefill_unit_rows`]. On BMS pages, a mid-page resume finishes its open
+/// page first before page-aligned units.
+fn prefill_call_units(
+    bms: bool,
+    has_drafter: bool,
+    start: usize,
+    tokens: usize,
+) -> Result<Vec<crate::shared::prefill_pipeline::Unit>> {
+    crate::shared::bms_seal::call_units(bms, start, tokens, prefill_unit_rows(has_drafter), 1, 1)
+}
+
 pub(crate) struct DenseBackend<'e, 'a> {
     pub engine: &'e RefCell<DenseEngine<'a>>,
     pub library: &'a NativeLibrary,
@@ -54,11 +76,9 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
         engine.bind_slot(placement.slot, &placement.units)?;
         let mut output = None;
         let mut written = 0usize;
-        // Each tap tile is consumed before the target reuses its residual plane.
-        let tile = if self.drafter.is_some() { TAP_ROWS } else { tokens.len() };
-        let units = crate::shared::bms_seal::call_units(
-            self.bms_sealer.is_some(), placement.len, tokens.len(), tile.max(64), 1, 1,
-        )?;
+        // Each tap tile is consumed before the target reuses its residual plane;
+        // without a drafter, cap units at the page-aligned native prefill capacity.
+        let units = prefill_call_units(self.bms_sealer.is_some(), self.drafter.is_some(), placement.len, tokens.len())?;
         let call_end = placement.len.checked_add(tokens.len()).context("dense prefill call_end overflow")?;
         let head_first = tokens.len() - logit_rows;
         for unit in units {
@@ -228,7 +248,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
     fn geometry(&self) -> scheduler::Geometry {
         let engine = self.engine.borrow();
         scheduler::Geometry { family: "qwen3_5", vocab_size: engine.cfg.vocab, max_context: engine.cfg.max_context,
-            slots: engine.slot_count(), prefill_rows: if self.drafter.is_some() { TAP_ROWS } else { 4096 }, decode_rows: engine.decode_rows() }
+            slots: engine.slot_count(), prefill_rows: prefill_unit_rows(self.drafter.is_some()), decode_rows: engine.decode_rows() }
     }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
@@ -794,7 +814,9 @@ mod tests {
         let source = include_str!("serve.rs");
         let prefill = source.split_once("    fn prefill_with(").unwrap().1
             .split_once("    /// Retained weight owners").unwrap().0;
-        assert!(prefill.contains("if self.drafter.is_some() { TAP_ROWS } else { tokens.len() }"));
+        assert!(prefill.contains("prefill_call_units(self.bms_sealer.is_some(), self.drafter.is_some(), placement.len, tokens.len())"));
+        assert_eq!(prefill_unit_rows(true), TAP_ROWS);
+        assert_eq!(prefill_unit_rows(false), cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS);
         assert!(prefill.contains("if direct { logit_rows } else { 0 }"));
         assert!(prefill.find("engine.prefill_tapped").unwrap() < prefill.find("engine.project_prefill_head_into").unwrap());
         assert!(prefill.find("engine.project_prefill_head_into").unwrap() < prefill.find("mtp.update_captured").unwrap());
@@ -849,6 +871,75 @@ mod tests {
             assert_eq!(projected_rows, (span - logit_rows..span).collect::<Vec<_>>());
             let last_len = units.last().unwrap().rows.len();
             assert_eq!(direct_used, logit_rows > 0 && logit_rows <= last_len);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_call_units_are_page_aligned_for_all_drafter_and_bms_modes() -> Result<()> {
+        const PAGE: usize = cuteafd_core::KV_BMS_SEAL_ROWS;
+        assert_eq!(prefill_unit_rows(false), cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS);
+        assert_eq!(prefill_unit_rows(true), TAP_ROWS);
+        assert_eq!(prefill_unit_rows(false) % PAGE, 0);
+        assert_eq!(prefill_unit_rows(true) % PAGE, 0);
+
+        for drafter in [false, true] {
+            let max_unit = prefill_unit_rows(drafter);
+            for bms in [false, true] {
+                for start in [0usize, 17, 64] {
+                    for tokens in [1usize, 64, 65, 86, 128, 129, 4096, 4097, 8192] {
+                        let units = prefill_call_units(bms, drafter, start, tokens)?;
+                        assert!(!units.is_empty(), "drafter={drafter} bms={bms} start={start} tokens={tokens}");
+                        let mut covered = 0usize;
+                        let call_end = start + tokens;
+                        let page_ids: Vec<u32> = (0..call_end.div_ceil(PAGE) as u32).collect();
+                        let mut sealed_pages = Vec::new();
+                        for (idx, unit) in units.iter().enumerate() {
+                            assert_eq!(unit.rows.start, covered, "non-contiguous unit at idx={idx}");
+                            assert!(!unit.rows.is_empty() && unit.rows.len() <= max_unit,
+                                "unit {:?} exceeds max_unit={max_unit}", unit.rows);
+                            covered = unit.rows.end;
+                            if bms {
+                                let abs = start + unit.rows.start..start + unit.rows.end;
+                                if idx + 1 < units.len() {
+                                    assert_eq!(abs.end % PAGE, 0,
+                                        "non-final BMS unit {abs:?} must end on a {PAGE}-token boundary");
+                                }
+                                let seals = cuteafd_core::prefill_seals(abs.clone(), call_end)?;
+                                sealed_pages.extend(seals.before);
+                                if let Some(after) = seals.after {
+                                    sealed_pages.push(after);
+                                }
+                                let _ = super::super::bms::unit_sealer(0, &page_ids, abs.clone(), call_end)?;
+                                let positions: Vec<i64> = abs.clone().map(|p| p as i64).collect();
+                                let slots = vec![0i32; positions.len()];
+                                let _ = super::super::bms::staging_slots(&positions, &slots, Some((&abs, call_end)))?;
+                            }
+                        }
+                        assert_eq!(covered, tokens, "units did not cover tokens={tokens}");
+                        assert_eq!(units.iter().map(|u| u.rows.len()).sum::<usize>(), tokens);
+
+                        let ranges: Vec<_> = units.iter().map(|u| u.rows.clone()).collect();
+                        if !bms {
+                            let expected: Vec<_> = (0..tokens)
+                                .step_by(max_unit)
+                                .map(|first| first..tokens.min(first + max_unit))
+                                .collect();
+                            assert_eq!(ranges, expected,
+                                "non-BMS chunking changed for drafter={drafter} start={start} tokens={tokens}");
+                        } else {
+                            if start % PAGE != 0 {
+                                let expected_first_end = call_end.min(start.next_multiple_of(PAGE)) - start;
+                                assert_eq!(ranges[0], 0..expected_first_end,
+                                    "mid-page BMS resume did not finish open page first for start={start} tokens={tokens}");
+                            }
+                            let expected_sealed: Vec<usize> = (start / PAGE..call_end / PAGE).collect();
+                            assert_eq!(sealed_pages, expected_sealed,
+                                "BMS sealed pages mismatch for drafter={drafter} start={start} tokens={tokens}");
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
