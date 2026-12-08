@@ -4,6 +4,8 @@
 mod media;
 mod bms;
 mod graph_census;
+#[cfg(test)]
+mod host_embedding_qualification;
 mod graph_spanning;
 pub(crate) mod engine;
 mod admission;
@@ -395,6 +397,23 @@ pub(super) fn validate_moe_startup_args(
     cfg: &Qwen4Config,
     mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
 ) -> Result<MoeStartupPlan> {
+    validate_moe_startup_args_for(args, cfg, mount_mode, MoeStartupMode::Public)
+}
+
+// This mode is not a CLI option, environment override, or serving capability.
+// Only the explicitly ignored, private qualification harness can construct it.
+#[derive(Clone, Copy)]
+enum MoeStartupMode {
+    Public,
+    #[cfg(test)]
+    GraphlessEmbeddingQualification,
+}
+
+fn validate_moe_startup_args_for(
+    args: &EngineArgs, cfg: &Qwen4Config,
+    mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
+    mode: MoeStartupMode,
+) -> Result<MoeStartupPlan> {
     use cuteafd_loader::plan::encoder::EncoderKind;
     use cuteafd_loader::placement::{
         attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
@@ -418,7 +437,13 @@ pub(super) fn validate_moe_startup_args(
     );
     let embedding_home = moe_plan::embedding_home(
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host);
-    moe_plan::require_qualified_embedding(embedding_home)?;
+    match mode {
+        MoeStartupMode::Public => moe_plan::require_qualified_embedding(embedding_home)?,
+        #[cfg(test)]
+        MoeStartupMode::GraphlessEmbeddingQualification => {
+            host_embedding_qualification::require_graphless(args)?;
+        }
+    }
     ensure!(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
         "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
@@ -1442,7 +1467,7 @@ impl Opened {
             self.cfg.architecture == Qwen4Architecture::Moe,
             "golden graph-census trial engine is restricted to qwen4_moe"
         );
-        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), body)
+        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), MoeStartupMode::Public, body)
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
@@ -1453,12 +1478,13 @@ impl Opened {
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
-        self.with_moe_engine_media_with_trial_cap(args, media, None, body)
+        self.with_moe_engine_media_with_trial_cap(args, media, None, MoeStartupMode::Public, body)
     }
 
     fn with_moe_engine_media_with_trial_cap<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
+        mode: MoeStartupMode,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         use crate::shared::{
             experts::rtx::push::PushPolicy,
@@ -1476,7 +1502,7 @@ impl Opened {
             PushPolicy::Required => MountMode::PushGroup,
             PushPolicy::Mount => MountMode::DirectMount,
         };
-        let mut plan = validate_moe_startup_args(args, &self.cfg, mount_mode)?;
+        let mut plan = validate_moe_startup_args_for(args, &self.cfg, mount_mode, mode)?;
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
@@ -1711,6 +1737,10 @@ impl Opened {
         };
         let solved = recipe.admit()?;
         let exec = recipe.execution(&solved)?;
+        #[cfg(test)]
+        if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
+            host_embedding_qualification::verify_admitted(&plan, &solved, &exec)?;
+        }
         ensure!(
             exec.encoder == plan.encoder,
             "Qwen4 MoE solved encoder {:?} differs from planned serving encoder {:?}",
@@ -1928,6 +1958,9 @@ impl Opened {
             // every admitted RTX context's alias of that same one backing.
             embedding.verify_pinned_table(devices, exec.embedding_bytes, "qwen.host", "embedding")?;
             weights::arena::verify_moe_pinned_core_arenas(&plan.devices, &model_weights, &exec.core_arenas)?;
+            #[cfg(test)]
+            tracing::info!(bytes = exec.embedding_bytes, devices = ?plan.devices, push_policy = ?push_policy,
+                "Qwen4 MoE qualification: pinned owner, portable aliases, committed landing and core arenas verified");
         }
         let (projections, head) = model_weights.check_single_residency(false, false)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
