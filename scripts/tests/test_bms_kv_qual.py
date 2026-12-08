@@ -949,6 +949,8 @@ class MockServeState:
         # G9 fillers before the device first spills to the host tier.
         self.evict_after_fillers = 0
         self.fillers_seen = 0
+        # G9 fillers report a quarter of their system prompt's characters as prompt tokens.
+        self.filler_tokens_by_length = False
         self.sse_mode = "normal"  # "normal" | "truncate_no_done" | "missing_usage" | "no_finish_reason"
         self.host_stores = 0
         self.host_restores = 0
@@ -1104,6 +1106,8 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
 
             if forced_pt is not None:
                 ptok = forced_pt
+            elif "g9-bms-filler" in prompt_blob and state.filler_tokens_by_length:
+                ptok = len(str(messages[0].get("content") or "")) // 4
             elif "g9-bms-target" in prompt_blob:
                 ptok = 2048
             elif "[bms-boundary-" in prompt_blob and messages:
@@ -1287,9 +1291,9 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         assert {c["width"] for c in results["stages"]["g8-invariance"]["width_checks"]} == {4, 12}
         assert results["stages"]["g9-prefix-host"]["verdict"] == "PASS"
         g9_hc = results["stages"]["g9-prefix-host"]["arms"]["g9-i4m-hostcache"]
-        # The mock evicts from the first filler, so the two requested fillers suffice.
+        # The mock spills on the first filler; fillers stop there so the target stays on the host.
         assert g9_hc["eviction"] == {
-            "admitted_pool_tokens": 300, "target_tokens": 375, "filler_tokens": 256, "fillers": 2, "evicted": True
+            "admitted_pool_tokens": 300, "target_tokens": 375, "filler_tokens": 128, "fillers": 1, "evicted": True
         }
         assert g9_hc["host_tier"] == {"exercised": True, "reason": None}
         assert results["stages"]["g10-fidelity-memory"]["verdict"] == "PASS"
@@ -2980,13 +2984,21 @@ def test_teardown_finishes_every_stop_before_a_signal_lands():
     assert [event["label"] for event in tracker.events] == ["stop:b", "stop:a"]
 
 
-@pytest.mark.parametrize("evict_after, fillers, verdict", [(2, 3, "PASS"), (99, 3, "FAIL")])
-def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(tmp_path: Path, evict_after, fillers, verdict):
+@pytest.mark.parametrize("evict_after, by_length, filler_chars, fillers, tokens, verdict", [
+    (2, False, 512, 3, 384, "PASS"),
+    (99, False, 512, 3, 384, "FAIL"),
+    # 1024 chars = 256 tokens; the second filler is sized to the 119 tokens left under 375.
+    (99, True, 1024, 2, 375, "FAIL"),
+])
+def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(
+    tmp_path: Path, evict_after, by_length, filler_chars, fillers, tokens, verdict
+):
     """Fillers continue past --g9-eviction-fillers until the device spills to the host tier; a
     server that never spills stops at 1.25x the admitted pool and fails G9 by name."""
     mod = load_module(launch_report=(16, 300))
     state = MockServeState(api_key="")
     state.evict_after_fillers = evict_after
+    state.filler_tokens_by_length = by_length
     srv, port = start_mock_server(state)
     try:
         cfg = write_sample_config(tmp_path, model_id="org/Muse-Spark-Test", port=port, spark_count=1, rtx_gpus=1)
@@ -3000,13 +3012,13 @@ def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(tmp_path: Pa
 
         args = mod.build_parser().parse_args([
             "--family", "muse_spark", "--config", str(cfg), "--wip", "g9-fill", "--stages", "g9-prefix-host",
-            "--g9-prefix-chars", "512", "--g9-filler-chars", "512", "--g9-eviction-fillers", "1",
+            "--g9-prefix-chars", "512", "--g9-filler-chars", str(filler_chars), "--g9-eviction-fillers", "1",
             "--g9-skip-chunk1-ref", "--max-tokens", "8", "--nonce-seed", "g9-fill", "--output-dir", str(tmp_path / "out"),
         ])
         plan = mod.build_bms_qual_plan(args, session_id="g9-fill", env={}, repo_root=ROOT)
         g9 = mod.run_qualification(plan, repo_root=ROOT, run_subprocess=fake_run)["stages"]["g9-prefix-host"]
         arm = g9["arms"]["g9-i4m-hostcache"]
-        assert arm["eviction"]["fillers"] == fillers
+        assert (arm["eviction"]["fillers"], arm["eviction"]["filler_tokens"]) == (fillers, tokens)
         assert g9["verdict"] == verdict
         comparison = g9["comparisons"][0]
         assert comparison["host_tier_exercised"] is (verdict == "PASS")
@@ -3015,3 +3027,14 @@ def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(tmp_path: Pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_g9_eviction_fillers_above_the_cap_are_refused(tmp_path: Path):
+    mod = load_module(launch_report=None)
+    args = mod.build_parser().parse_args([
+        "--family", "muse_spark", "--config", str(write_sample_config(tmp_path)), "--wip", "cap",
+        "--stages", "g9-prefix-host", "--g9-eviction-fillers", "4097", "--nonce-seed", "cap",
+        "--output-dir", str(tmp_path / "out"),
+    ])
+    with pytest.raises(ValueError, match="--g9-eviction-fillers must be <= 4096"):
+        mod.build_bms_qual_plan(args, session_id="cap", env={}, repo_root=ROOT)
