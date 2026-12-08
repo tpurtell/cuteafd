@@ -239,12 +239,22 @@ fn host_embedding_qualification_physical() -> Result<()> {
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
-    opened.with_moe_engine_media_with_trial_cap(&args.engine, || Ok(Default::default()), None,
+    let result = opened.with_moe_engine_media_with_trial_cap(&args.engine, || Ok(Default::default()), None,
         MoeStartupMode::GraphlessEmbeddingQualification, |engine| {
             ensure!(!engine.use_graphs && !engine.bucketed, "qualification engine enabled graphs");
+            engine.drain_state()?;
+            println!("qualification physical {}", crate::shared::memory_report::report("qualification-loaded"));
             crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
-            super::score_fidelity(&args, &opened, engine, &reference.windows, Some(&reference))
-        })
+            super::score_fidelity(&args, &opened, engine, &reference.windows, Some(&reference))?;
+            engine.prepare_serving_workspaces()?;
+            ensure!(engine.configure_graph_cache()?.iter().all(|&bytes| bytes == 0),
+                "graphless qualification configured a nonzero cache");
+            engine.drain_state()?;
+            println!("qualification physical {}", crate::shared::memory_report::report("qualification-drained"));
+            Ok(())
+        });
+    println!("qualification physical {}", crate::shared::memory_report::report("qualification-unwound"));
+    crate::shared::memory_report::finish(result)
 }
 
 #[test]
