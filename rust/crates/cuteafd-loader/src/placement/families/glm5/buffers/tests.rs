@@ -407,8 +407,15 @@ fn bms_records_charge_header_pages_and_their_named_owners() {
     assert_eq!((config.page_bytes(0), config.record_bytes(0)), (64 * 352 + 4 * 272, 352));
     // One owned latent layer, 64 decode slots, three 64-row prefill units in flight.
     let owners = target(0).bms_owners(&config).unwrap();
+    // The writers' staging-slot tables: one decode step's 64 rows and the 192 launch rows.
     assert_eq!(owners, [(cuteafd_core::KV_BMS_STAGING_OWNER, 64 * 64 * 512 * 2),
-        (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (64 + 3) * 16), (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 192 * 512 * 2)]);
+        (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (64 + 3) * 16), (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 192 * 512 * 2),
+        (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + 192) * 4)]);
+    // The engine allocates from the same charges.
+    let charges = GlmBmsCharges::new(1, target(0).prefill.map(|(shape, _)| shape)).unwrap();
+    assert_eq!(charges.owners().unwrap(), owners);
+    assert_eq!((charges.slot_rows, charges.launch.rows, charges.staging.layers), ([64, 192], 192, 1));
+    assert_eq!(GlmBmsCharges::new(2, None).unwrap().slot_rows, [64, 64], "no prefill: one decode step's launch rows");
     let facts = facts_for_config(&target(0), 32, &config);
     for (owner, bytes) in owners {
         let id = format!("glm.target.gpu.0.{owner}");
