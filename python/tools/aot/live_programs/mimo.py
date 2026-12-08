@@ -13,7 +13,9 @@ already in the worklist from ``export_b12x_dsv4_aot.mimo_programs`` for the
   the optional K3 cache formats;
 - never a prefill entry (``route`` or ``fp8_only`` prefill, the BF16 prefill
   ``o``), the E4M3 head (MTP, draft taps, the vocabulary head and greedy
-  selection run outside capture at exact rows), or a V2 / V2.6 Flash geometry.
+  selection run outside capture at exact rows), a BMS page writer or reader
+  (``kv`` ``i4m``/``i8:i4m``: BMS launches stay exact-row, so ``auto`` never
+  binds twins for them), or a V2 / V2.6 Flash geometry.
 
 A twin is the exact entry's own ``functools.partial`` with ``live_rows=True``
 (``qkv_post`` additionally compiled at the decode capacity: the exact entry is
@@ -34,6 +36,8 @@ from live_programs import LiveExportContext
 GEOMETRIES = ("mimop", "mimop2")
 LIVE_OPS = frozenset({"norm", "router_scores", "expert_input_quant", "qkv_projection", "qkv_post",
                       "attention", "o", "ffn"})
+# BMS page records (`GQA_KV_CACHE=i4m`, `i8:i4m`) have no live twins.
+BMS_KV = frozenset({"i4m", "i8:i4m"})
 
 
 def decode_entry(family: str, suffix: str, op: str, params: dict) -> bool:
@@ -41,6 +45,7 @@ def decode_entry(family: str, suffix: str, op: str, params: dict) -> bool:
     return (family in GEOMETRIES and op in LIVE_OPS and not params.get("live_rows")
             and not suffix.endswith("_live")
             and params.get("route") != "prefill" and params.get("fp8_only") != "prefill"
+            and params.get("kv") not in BMS_KV
             and not (op == "o" and params.get("fp8") is False))
 
 

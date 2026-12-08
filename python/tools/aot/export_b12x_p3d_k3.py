@@ -11,6 +11,8 @@ import _pinned_sparkinfer
 
 INTEGER_FORMATS = ("i8", "i8:i4", "i4")
 MINIMAX_FORMATS = (*INTEGER_FORMATS, "bf16")
+# Opt-in BMS page values of MiniMax's planes (`GQA_KV_CACHE=i4m`, `i8:i4m`).
+MINIMAX_BMS_FORMATS = ("i4m", "i8:i4m")
 FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38")
 
 
@@ -125,6 +127,7 @@ def programs(geometries, decode_rows, prefill_rows):
                             compile_inkling2_kv_pack_aot, params)
                         work[-1][3]["input_dtype"] = str(dtype).removeprefix("torch.")
         else:
+            from b12x.integration.cuteafd import minimax
             from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
             from b12x.integration.cuteafd.minimax_attention import compile_minimax_attention_aot
             for fmt in MINIMAX_FORMATS:
@@ -144,4 +147,35 @@ def programs(geometries, decode_rows, prefill_rows):
                             compile_minimax_attention_aot,
                             dict(max_rows=128, max_batch=128, mode="decode",
                                  query_heads=qh, kv_heads=kvh, kv_format=fmt))
+            work += minimax_bms_programs(minimax, compile_minimax_kv_pack_aot, compile_minimax_attention_aot,
+                                         decode_rows, prefill_rows)
+    return work
+
+
+def minimax_bms_programs(minimax, pack, attention, decode_rows, prefill_rows):
+    """Opt-in BMS pages (RFC #402): per value and rank geometry (whole layers of 4 KV heads, a
+    TP2 heads rank of 2), the plane writer, the decode and extend readers and both seals,
+    exactly the names the daemon binds (`minimax_m3/bms.rs` `program_names`). BMS caps
+    `DECODE_ROWS` at 64, so there is no `_m128` reader, and the RHT-128 values have no MiniMax
+    kernels. A pin without the MiniMax BMS kernels exports none of them; on a pin that has
+    them a missing seal is an export error."""
+    if not hasattr(minimax, "minimax_bms_seal_programs"):
+        return []
+    work = []
+    for qh, kvh, suffix in ((64, 4, ""), (32, 2, "_h32")):
+        pack_suffix, seal_prefix = ("_h2", "h2_") if kvh == 2 else ("", "")
+        seals = minimax.minimax_bms_seal_programs(heads=kvh)
+        for fmt in MINIMAX_BMS_FORMATS:
+            tag = fmt.replace(":", "_")
+            work.append(("minimax", f"kv_pack{pack_suffix}_kv_{tag}", "minimax_kv_pack",
+                         dict(heads=kvh, kv_format=fmt, max_rows=prefill_rows),
+                         partial(pack, heads=kvh, kv_format=fmt)))
+            for mode, rows in (("decode", decode_rows), ("extend", prefill_rows)):
+                params = dict(max_rows=rows, max_batch=decode_rows, mode=mode, query_heads=qh, kv_heads=kvh,
+                              kv_format=fmt)
+                work.append(("minimax", f"attention_{mode}{suffix}_kv_{tag}", "minimax_attention", params,
+                             partial(attention, **params)))
+            for stem in ("bms_seal", "bms_seal_from"):
+                name = f"{seal_prefix}{stem}_kv_{tag}"
+                work.append(("minimax", name, stem, dict(heads=kvh, kv_format=fmt), seals[f"minimax_{name}"]))
     return work

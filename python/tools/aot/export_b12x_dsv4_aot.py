@@ -1275,7 +1275,7 @@ def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context:
             if item[0].startswith(keep)]
 
 
-def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False):
+def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False, family="mimo"):
     """MiMo V2 programs, same (stem suffix, op, params, thunk) shape as ``programs``.
     Full-attention producers and attention retain BF16 and int8 ``_kvint8``.
     SWA additionally exports E4M3 ``_kvfp8`` with direct compact reads. QKV and
@@ -1286,7 +1286,8 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
     selected by ``fp8_rows``. ``o`` retains the older ABI for BF16 consumers.
     ``head_fp8`` takes the E4M3 head for up to 16 rows per launch. Thunks are
     ``functools.partial`` objects, so ``live_programs.mimo`` twins an entry by
-    adding ``live_rows=True`` to the exact call."""
+    adding ``live_rows=True`` to the exact call. ``family`` is the program prefix
+    (``mimop``, ``mimop2``, ...) the BMS seals are compiled under."""
     from b12x.integration.cuteafd import mimo_attention as attn
     from b12x.integration.cuteafd import mimo_ffn as ffn
     partial = functools.partial
@@ -1331,7 +1332,37 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
                         {"kind": kind, "max_rows": prefill_rows, "kv": kv},
                         partial(attn.compile_mimo_qkv_post_aot, g, kind=kind, max_rows=prefill_rows, kv=kv)))
     if p3c_k3_kv:
-        out += mimo_k3_kv_programs(g, decode_rows, prefill_rows)
+        out += mimo_k3_kv_programs(g, decode_rows, prefill_rows) + mimo_bms_kv_programs(g, decode_rows, prefill_rows, family)
+    return out
+
+
+# Opt-in BMS page values of MiMo's full attention (`GQA_KV_CACHE=i4m`, `i8:i4m`).
+MIMO_BMS_KV_FORMATS = ("i4m", "i8:i4m")
+
+
+def mimo_bms_kv_programs(g, decode_rows, prefill_rows, family):
+    """Opt-in BMS full-attention pages (RFC #402): per value, the record writer and both
+    readers under the value's tag, then the staging seal and the launch-row seal of the
+    geometry ``family`` (``{family}_bms_seal{tag}``, ``{family}_bms_seal_from{tag}``), exactly
+    the names the daemon binds (``mimo_v2/bms.rs`` ``program_names``). Sliding rings never take
+    BMS, and the RHT-128 values have no MiMo kernels. A pin without the MiMo BMS kernels exports
+    none of them; on a pin that has them a missing seal is an export error."""
+    from b12x.integration.cuteafd import mimo_attention as a
+    if not hasattr(a, "mimo_bms_seal_programs"):
+        return []
+    seals = a.mimo_bms_seal_programs(g, prefix=family)
+    out = []
+    for kv in MIMO_BMS_KV_FORMATS:
+        tag = "_kv_" + kv.replace(":", "_")
+        out.append((f"full_qkv_post{tag}", "qkv_post", {"kind": "full", "max_rows": prefill_rows, "kv": kv},
+                    functools.partial(a.compile_mimo_qkv_post_aot, g, kind="full", max_rows=prefill_rows, kv=kv)))
+        for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
+            out.append((f"full_attention{tag}_{route}_m{rows}", "attention",
+                        {"kind": "full", "route": route, "max_rows": rows, "kv": kv},
+                        functools.partial(a.compile_mimo_attention_aot, g, kind="full", route=route,
+                                          max_rows=rows, kv=kv)))
+        for stem in ("bms_seal", "bms_seal_from"):
+            out.append((stem + tag, stem, {"kind": "full", "kv": kv}, seals[f"{family}_{stem}{tag}"]))
     return out
 
 
@@ -1356,13 +1387,15 @@ def mimo_k3_kv_programs(g, decode_rows, prefill_rows):
     return out
 
 
-def mimo_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False):
+def mimo_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False,
+                             family="mimo2"):
     """One GPU's share of a two-GPU head split (``g`` the half geometry: half the query and
     KV heads, half the dense intermediate): the qkv producers, attention, o_proj (a partial
-    over its heads) and dense FFN (a partial over its intermediate); norms, router, expert
-    input and the LM head stay the whole model's programs."""
-    keep = ("o_m", "o_w8_m", "ffn_m", "full_qkv_", "swa_qkv_", "full_attention_", "swa_attention_")
-    return [item for item in mimo_programs(g, decode_rows, prefill_rows, max_context, p3c_k3_kv=p3c_k3_kv) if item[0].startswith(keep)]
+    over its heads), dense FFN (a partial over its intermediate) and the BMS seals of its
+    pages; norms, router, expert input and the LM head stay the whole model's programs."""
+    keep = ("o_m", "o_w8_m", "ffn_m", "full_qkv_", "swa_qkv_", "full_attention_", "swa_attention_", "bms_seal")
+    return [item for item in mimo_programs(g, decode_rows, prefill_rows, max_context, p3c_k3_kv=p3c_k3_kv, family=family)
+            if item[0].startswith(keep)]
 
 
 def compile_glmf_head_block_fp8(g, vocab=154880):
@@ -2981,7 +3014,8 @@ def build_worklist(args, props):
             family_work = (kimi_context_programs(args.decode_rows, extent) if name == "kimik3" else
                            context_split_programs(g, args.decode_rows, extent))
         elif name in ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"):
-            family_work = make(g, args.decode_rows, args.prefill_rows, extent, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))
+            family_work = make(g, args.decode_rows, args.prefill_rows, extent, p3c_k3_kv=getattr(args, "p3c_k3_kv", False),
+                               family=family)
         else:
             family_work = make(g, args.decode_rows, args.prefill_rows, extent)
         if args.context_split_only and name in ("glm", "glmf"):

@@ -237,3 +237,39 @@ def test_pin_2b_family_scoped_probe(modules, monkeypatch):
     m.require_p3d_k3(("minimax",))
     with pytest.raises(SystemExit, match="need the K3 kernels"):
         m.require_p3d_k3(("qwen35",))
+
+
+def test_minimax_bms_pages_export_only_on_a_pin_with_their_kernels(modules, monkeypatch):
+    """A pin with the MiniMax BMS kernels adds, per BMS value and rank geometry, the plane writer,
+    the decode and extend readers (no `_m128`: BMS caps DECODE_ROWS at 64) and both seals, exactly
+    the names the daemon binds (`minimax_m3/bms.rs` `program_names`); a pin without them adds none."""
+    m, exporter, _, _ = modules
+    before = m.programs(("minimax",), 64, 4096)
+    assert not any("i4m" in row[1] for row in before)
+
+    def seals(*, heads):
+        prefix = "minimax_h2" if heads == 2 else "minimax"
+        return {f"{prefix}_{stem}_kv_{tag}": (lambda stem=stem, tag=tag: (heads, stem, tag))
+                for tag in ("i4m", "i8_i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(sys.modules["b12x.integration.cuteafd.minimax"], "minimax_bms_seal_programs", seals,
+                        raising=False)
+    work = m.programs(("minimax",), 64, 4096)
+    assert [row[:4] for row in work[:len(before)]] == [row[:4] for row in before]
+    added = {exporter.program_stem(*row[:3]): row for row in work[len(before):]}
+    assert len(added) == len(work) - len(before)
+    expected = {}
+    for fmt in ("i4m", "i8:i4m"):
+        tag = fmt.replace(":", "_")
+        for heads, kv, suffix, pack, seal in ((64, 4, "", "", "minimax"), (32, 2, "_h32", "_h2", "minimax_h2")):
+            expected[f"minimax_kv_pack{pack}_kv_{tag}"] = (kv, fmt)
+            for mode, rows in (("decode", 64), ("extend", 4096)):
+                expected[f"minimax_attention_{mode}{suffix}_kv_{tag}"] = (rows, 64, mode, heads, kv, fmt)
+            for stem in ("bms_seal", "bms_seal_from"):
+                expected[f"{seal}_{stem}_kv_{tag}"] = (kv, stem, tag)
+    assert {name: row[-1]() for name, row in added.items()} == expected
+    assert all(row[0] == "minimax" for row in added.values())
+    assert not any(name.endswith("_m128") for name in added)
+    # Another family's selection never pulls them in.
+    assert [row[:4] for row in m.programs(("qwen4",), 64, 4096)] == [
+        row[:4] for row in m.programs(m.FAMILIES, 64, 4096) if row[0] == "qwen4"]

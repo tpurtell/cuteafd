@@ -2194,7 +2194,8 @@ if [[ $family == mimo_v2 ]]; then
   # PREFIX_PARTIAL=on: V4.1-style partial reuse (approximate; off = exact restores only).
   family_args+=(--prefix-partial "$(get PREFIX_PARTIAL off)")
   # GQA_KV_CACHE: i8 (the engine default: 8-bit full-attention records with FP32 scales per 32
-  # dims) or bf16. SWA_KV_CACHE selects the sliding and native-MTP rings separately. Unset omits
+  # dims) or another family_kv_caches value (the K1 records and the opt-in BMS pages i4m,
+  # i8:i4m). SWA_KV_CACHE selects the sliding and native-MTP rings separately. Unset omits
   # --gqa-kv-cache so the daemon default (i8) applies.
   release_kv_cache mimo_kv GQA_KV_CACHE
   [[ -z "$(get GQA_KV_CACHE)" ]] || family_args+=(--gqa-kv-cache "$mimo_kv")
