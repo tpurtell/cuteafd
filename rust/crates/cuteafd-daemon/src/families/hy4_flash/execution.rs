@@ -4099,15 +4099,17 @@ impl<'a> Hy4Engine<'a> {
             }
 
             fn commit(&mut self) -> Result<()> {
+                // BMS (#483, review #1379): the seam page's owner waits for the peer's KV and
+                // index gathers of the page before its commit blocks write index rows into it,
+                // then commits the page's rows and seals it.
+                let seam = match (self.bms, self.m.bms.as_ref().and_then(|plan| plan.seam.as_ref())) {
+                    (Some((ranks, record_bytes, page_bytes)), Some(seam)) if seam.owner == self.rank =>
+                        Some((ranks.seam_gathered(seam)?, record_bytes, page_bytes)),
+                    _ => None,
+                };
                 self.commit_blocks()?;
-                // BMS (#483): the seam page's owner commits its rows and seals it after the
-                // peer's gather.
-                if let (Some((ranks, record_bytes, page_bytes)), Some(seam)) =
-                    (self.bms, self.m.bms.as_ref().and_then(|plan| plan.seam.as_ref())) {
-                    if seam.owner == self.rank {
-                        ranks.commit_seam(self.dsa_idx, seam, self.staging.kv.buffer, self.kv_pools[self.rank],
-                            record_bytes, page_bytes)?;
-                    }
+                if let Some((gathered, record_bytes, page_bytes)) = seam {
+                    gathered.commit(self.dsa_idx, self.staging.kv.buffer, self.kv_pools[self.rank], record_bytes, page_bytes)?;
                 }
                 Ok(())
             }

@@ -91,7 +91,8 @@ impl KvFormats {
 
     /// Refuse 2-GPU `ATTENTION_PLACEMENT=heads` when either layer kind stores an integer KV
     /// record. Single-GPU (`whole`/`heads`) and 2-GPU `context` (ContextSplit, default) are
-    /// qualified; 2-GPU `heads` remains allowed for BF16/FP8.
+    /// qualified; 2-GPU `heads` remains allowed for BF16/FP8, and 2-GPU `layers` for every
+    /// record but BMS pages, whose two-GPU engine is ContextSplit only (#483).
     pub fn check_attention_placement(self, gpus: usize, attention: crate::placement::AttentionPlacement) -> Result<()> {
         if self.has_int() && gpus == 2 && attention == crate::placement::AttentionPlacement::Heads {
             anyhow::bail!(
@@ -101,6 +102,9 @@ impl KvFormats {
                 self.swa.format().content
             );
         }
+        ensure!(!(self.dsa.is_bms() && gpus == 2 && attention != crate::placement::AttentionPlacement::Context),
+            "hy4_flash 2-GPU MLA_KV_CACHE={} (BMS pages) runs ContextSplit only, not ATTENTION_PLACEMENT={attention}; \
+             use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU", self.dsa);
         Ok(())
     }
 
@@ -270,7 +274,14 @@ pub(crate) mod tests {
             // 1 GPU heads (whole) and 2 GPU context are always allowed.
             formats.check_attention_placement(1, Heads).unwrap();
             formats.check_attention_placement(2, Context).unwrap();
-            formats.check_attention_placement(2, Layers).unwrap();
+            // 2 GPU layers: every record but BMS pages, which run ContextSplit only (#483).
+            let layers = formats.check_attention_placement(2, Layers);
+            if formats.dsa.is_bms() {
+                let err = layers.unwrap_err().to_string();
+                assert!(err.contains("runs ContextSplit only, not ATTENTION_PLACEMENT=layers"), "{formats:?}: {err}");
+            } else {
+                layers.unwrap();
+            }
             // 2 GPU heads is refused iff either layer kind is integer; BF16/FP8 stay allowed.
             let res = formats.check_attention_placement(2, Heads);
             if formats.has_int() {

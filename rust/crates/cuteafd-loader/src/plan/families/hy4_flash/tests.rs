@@ -1565,6 +1565,53 @@ fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
             }
         }
     }
+
+    // Public admission on two GPUs (#483): BMS pages run ContextSplit only, so `context` admits
+    // them with each GPU's pool and gathered-prefill seal lists and both pinned uploads, and
+    // `layers` refuses them; the i4 records keep `layers`.
+    use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4_flash as hy4_place;
+    use crate::placement::planner::{Location, Operation, PrefillShape};
+    let catalog = crate::read_expert_catalog_view(&selected).unwrap();
+    let model = Model::open(&checkpoint).unwrap();
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let gather = |kv_format, swa_format, attention| admission::gather(&FactsRequest {
+        checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+        kv_format, swa_format, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
+        coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] }, attention,
+        spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
+        decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
+        sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+        prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true, expert_usage: false,
+        resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+    });
+    let scope = RecordScope { gpus: 2, context_split: true, draft_tp: None };
+    let layers = RecordScope { gpus: 2, context_split: false, draft_tp: None };
+    for (plain, bms, ring) in [(I4, I4m, I8), (I4RopeI8, I4mRopeI8, I8RopeI8)] {
+        let formats = KvFormats { dsa: bms, swa: ring };
+        let mut programs = record_programs(formats, scope);
+        programs.extend(record_programs(KvFormats { dsa: plain, swa: ring }, layers));
+        std::fs::write(&manifest, exported_manifest(&programs).to_string()).unwrap();
+        let refused = gather(bms, ring, AttentionPlacement::Layers).unwrap_err().what;
+        assert!(refused.contains("runs ContextSplit only, not ATTENTION_PLACEMENT=layers"), "{bms:?}: {refused}");
+        gather(plain, ring, AttentionPlacement::Layers).unwrap();
+        let inputs = gather(bms, ring, AttentionPlacement::Context).unwrap();
+        let request = hy4_place::request(inputs.context, None, crate::placement::Onboard::Auto, prefill,
+            Operation::Serving, inputs.resident_weight_limit, replies);
+        let admitted = inputs.admit(request).unwrap();
+        // 16 request slots and the 2048 / 64 pages a launch seals from its own rows, 16 B an
+        // entry: each GPU's pool list and gathered-prefill staging list, and four pinned uploads.
+        let list = (16 + 32) * 16;
+        for gpu in 0..2u8 {
+            let lists = admitted.solved.items(Location::coordinator(gpu)).unwrap().iter()
+                .filter(|item| item.group == cuteafd_core::KV_BMS_SEAL_LIST_OWNER).map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(lists, [2 * list], "gpu{gpu} {bms:?}");
+        }
+        let pinned = admitted.solved.items(Location::PINNED).unwrap();
+        assert_eq!(pinned.iter().filter(|item| item.group == "BMS seal list upload").map(|item| item.bytes).sum::<u64>(),
+            4 * list, "{bms:?}");
+    }
 }
 
 #[test]

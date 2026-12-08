@@ -1714,7 +1714,7 @@ latter adding ContextSplit's partial readers `<prefix>_mla_dsa_partial_<tag>_h*`
 none, so the launch refuses. Prefix marks carry each slot's staged open page (rows past the mark
 zeroed), so restores and host offload are exact. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
 `layers` on two RTX). Hy4 and Hy4-flash BMS on two RTX run ContextSplit (the default
-`ATTENTION_PLACEMENT`; `heads` is refused as for every integer record): each GPU holds and seals
+`ATTENTION_PLACEMENT`; `heads` and `layers` are refused): each GPU holds and seals
 its parity pages, a gathered prefill writes and seals a logical copy of the pages in each GPU's
 staging and commits the pages it opened whole, and a call resuming inside a page first copies that
 page's staged rows to the other GPU, whose gather of the page the owner waits for before it writes

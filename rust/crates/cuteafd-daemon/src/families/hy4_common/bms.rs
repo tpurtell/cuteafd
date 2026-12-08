@@ -333,19 +333,14 @@ impl<'a> BmsRanks<'a> {
         Ok(())
     }
 
-    /// The seam owner's commit of BMS layer `layer`'s seam page (after its attention, on its
-    /// stream): wait for the peer's gather of the member (its [`BmsRank::finish_gather`], enqueued
-    /// first), copy the unit's rows of the page from `staging` into `pool`, and, when the unit
-    /// completes the page, seal it there from the owner's open-page staging.
-    pub(crate) fn commit_seam(&self, layer: usize, seam: &Seam, staging: CuteafdDeviceBuffer, pool: CuteafdDeviceBuffer,
-        record_bytes: usize, page_bytes: usize) -> Result<()> {
+    /// The seam owner's wait (on its stream) for the peer's gather of the member (its
+    /// [`BmsRank::finish_gather`], enqueued first), before the owner's commit writes anything of
+    /// the seam page: the peer's KV and index gathers read the whole page, and the owner's index
+    /// commit and seam copy write into it (review #1379).
+    pub(crate) fn seam_gathered<'s>(&'s self, seam: &'s Seam) -> Result<SeamGathered<'s, 'a>> {
         let owner = self.rank(seam.owner)?;
         owner.after_peer_gather(self.rank(1 - seam.owner)?)?;
-        // SAFETY: the caller's layer staging and pool of the owner, whole pages of `page_bytes`;
-        // the owner's stream orders the copy after the member's writers and the peer's gather.
-        unsafe { commit_seam_rows(owner.device, owner.stream.raw, staging, pool, seam, record_bytes, page_bytes)? };
-        if let Some(seal) = seam.seal { owner.seal(SealSite::PrefillAfter { layer }, &[seal])?; }
-        Ok(())
+        Ok(SeamGathered { owner, seam })
     }
 
     /// ContextSplit rank `rank`.
@@ -354,6 +349,28 @@ impl<'a> BmsRanks<'a> {
     fn rank(&self, rank: usize) -> Result<&BmsRank<'a>> {
         ensure!(self.split(), "BMS seam pages belong to ContextSplit launches");
         self.ranks.get(rank).map(|rank| &**rank).with_context(|| format!("BMS rank {rank} missing"))
+    }
+}
+
+/// A seam page its peer has gathered ([`BmsRanks::seam_gathered`]): only then does the owner
+/// commit the page's rows and seal it.
+pub(crate) struct SeamGathered<'s, 'a> {
+    owner: &'s BmsRank<'a>,
+    seam: &'s Seam,
+}
+
+impl SeamGathered<'_, '_> {
+    /// The owner's commit of BMS layer `layer`'s seam page (after its attention and its commit
+    /// blocks, on its stream): copy the unit's rows of the page from `staging` into `pool` and,
+    /// when the unit completes the page, seal it there from the owner's open-page staging.
+    pub(crate) fn commit(self, layer: usize, staging: CuteafdDeviceBuffer, pool: CuteafdDeviceBuffer,
+        record_bytes: usize, page_bytes: usize) -> Result<()> {
+        let Self { owner, seam } = self;
+        // SAFETY: the caller's layer staging and pool of the owner, whole pages of `page_bytes`;
+        // the owner's stream orders the copy after the member's writers and the peer's gather.
+        unsafe { commit_seam_rows(owner.device, owner.stream.raw, staging, pool, seam, record_bytes, page_bytes)? };
+        if let Some(seal) = seam.seal { owner.seal(SealSite::PrefillAfter { layer }, &[seal])?; }
+        Ok(())
     }
 }
 
@@ -370,7 +387,7 @@ impl BmsPageSealer for BmsRanks<'_> {
 /// ranks read as history and also change. Its owner staged its earlier rows; the peer pulls them
 /// before the unit ([`BmsRanks::pull_seams`]) so both ranks can seal it in their staging; the
 /// owner commits only the unit's rows of it ([`Seam::rows`]) and, when the unit completes it,
-/// seals it in its pool, both after the peer's gather of it ([`BmsRanks::commit_seam`]).
+/// seals it in its pool, both after the peer's gather of it ([`BmsRanks::seam_gathered`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seam {
     pub slot: usize,
@@ -428,7 +445,7 @@ pub(crate) fn opened_pages(tokens: &Range<usize>) -> Range<usize> {
 /// The KV commit of the pages a gathered BMS member writing `tokens` opens ([`opened_pages`]):
 /// whole pages, records and headers, of `page_bytes` each (`rows_per_unit = 1`,
 /// [`crate::shared::peer_split::context::commit_blocks`]). Its seam page's rows are copied by
-/// their owner ([`BmsRanks::commit_seam`]).
+/// their owner ([`BmsRanks::seam_gathered`]).
 pub(crate) fn opened_commit_plane(tokens: Range<usize>, page_bytes: usize) -> crate::shared::peer_split::context::CommitPlane {
     let pages = opened_pages(&tokens);
     crate::shared::peer_split::context::CommitPlane { first: pages.start, rows: pages.len(), rows_per_unit: 1,
