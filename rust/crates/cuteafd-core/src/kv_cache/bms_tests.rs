@@ -348,44 +348,37 @@ fn seal_lists_cover_a_commit_and_a_prefill_launch() {
     assert!(BmsLaunchRows { rows: usize::MAX, channels: 2 }.bytes().is_err());
 }
 
-/// MLA BMS (sparkinfer `MlaBmsOpenWrite`, `MlaBmsSeal`): every written row is staged, a page a
-/// prefill launch seals from its own rows in that launch's scratch slot, and the seal reads
-/// back the slot the writer staged in.
+/// MLA BMS, Option (a): a writer stages exactly the rows a staging seal reads (the request's
+/// one slot), and every page a prefill unit seals from the launch's own rows is left unstaged.
 #[test]
-fn mla_writers_stage_every_row_and_seals_read_their_slot() {
+fn mla_writers_stage_only_the_rows_a_staging_seal_reads() {
     use crate::{MlaKvLayout, PhysicalKvLayout};
-    let request_slots = 16;
     for (start, end) in [(0, 8192), (100, 300), (100, 120), (0, 65), (0, 64), (64, 640)] {
         let mut from = start;
         let mut unit_ends = vec![prefill_unit_end(start, end, 2048).unwrap()];
         while *unit_ends.last().unwrap() < end { unit_ends.push(prefill_unit_end(*unit_ends.last().unwrap(), end, 2048).unwrap()); }
         for to in unit_ends {
             let unit = from..to;
-            // A one-member launch: the member's rows from launch row 0.
-            let slots: Vec<usize> = unit.clone().map(|p| mla_staging_slot(3, request_slots, p, Some((&unit, end, 0)))).collect();
-            assert!(slots.iter().all(|&slot| slot == 3 || (request_slots..request_slots + mla_scratch_slots(2048)).contains(&slot)));
+            let slots: Vec<Option<usize>> = unit.clone().map(|p| mla_staging_slot(3, p, Some((&unit, end)))).collect();
             let seals = prefill_seals(unit.clone(), end).unwrap();
+            let mut sealed = vec![false; unit.len()];
             for page in seals.before.clone().chain(seals.after) {
-                let start_row = prefill_seal_rows(page, &unit, end).map_or(-1, |row| row as i32);
-                let source = mla_seal_source(3, request_slots, start_row).unwrap();
-                // Every row of the page the unit wrote went to the slot its seal reads.
+                let from_rows = prefill_seal_rows(page, &unit, end);
                 for p in (page * 64).max(unit.start)..((page + 1) * 64).min(unit.end) {
-                    assert_eq!(slots[p - unit.start], source, "{unit:?} page {page} row {p}");
+                    // A page read from the launch rows is whole in the unit and never staged.
+                    assert_eq!(slots[p - unit.start], if from_rows.is_some() { None } else { Some(3) }, "{unit:?} page {page} row {p}");
+                    sealed[p - unit.start] = true;
                 }
+                if let Some(row) = from_rows { assert!(page * 64 >= unit.start && row + 64 <= unit.len(), "{unit:?} page {page}"); }
             }
-            // One page per scratch slot.
-            let mut scratch: Vec<(usize, usize)> = unit.clone().zip(&slots).filter(|(_, &s)| s != 3).map(|(p, &s)| (s, p / 64)).collect();
-            scratch.dedup();
-            let mut by_slot: Vec<usize> = scratch.iter().map(|&(s, _)| s).collect();
-            by_slot.dedup();
-            assert_eq!(by_slot.len(), scratch.len(), "{unit:?}");
+            // Rows of a page still open after the unit stay staged for the next writer.
+            for (row, slot) in slots.iter().enumerate().filter(|&(row, _)| !sealed[row]) { assert_eq!(*slot, Some(3), "{unit:?} row {row}"); }
             from = to;
         }
     }
     // Decode and verify rows stage in the request slot.
-    assert_eq!(mla_staging_slot(5, 16, 63, None), 5);
-    assert_eq!(mla_scratch_slots(4096), 64);
-    // The exports' page records: 27,712 / 23,616 B strides, BF16 or I8 RoPE.
+    assert_eq!(mla_staging_slot(5, 63, None), Some(5));
+    // The page fields every MLA BMS program records: 27,712 / 23,616 B strides, BF16 or I8 RoPE.
     assert_eq!(mla_program_geometry(MlaKvLayout::I4m).unwrap(),
         serde_json::json!({"page_rows": 64, "page_stride_bytes": 27_712, "rope_fmt": "bf16"}));
     assert_eq!(mla_program_geometry(MlaKvLayout::I4mRopeI8).unwrap()["rope_fmt"], "i8");
@@ -395,6 +388,118 @@ fn mla_writers_stage_every_row_and_seals_read_their_slot() {
         assert!(MlaKvLayout::I4m.require_program_record("x", &mla_program_geometry(MlaKvLayout::I4mRopeI8).unwrap()).is_err());
     }
     for &layout in MlaKvLayout::ALL { assert_eq!(mla_program_geometry(layout), None); }
-    assert_eq!(mla_program_name("hy4", KV_BMS_MLA_SEAL_STEM, MlaKvLayout::I4mRopeI8), "hy4_mla_bms_seal_i4m_i8");
-    assert_eq!(BmsSealList::new(16, 4096).unwrap().mla_owner().unwrap().bytes, 80 * 8);
+    // GQA and MLA seal lists cost the same 16 B an entry.
+    assert_eq!(BmsSealList::new(16, 4096).unwrap().owner().unwrap().bytes, 80 * 16);
+}
+
+/// One [`MlaSealOwner`] names, describes and checks the three Option (a) programs of each
+/// latent page geometry (sparkinfer `1a2dfed6` `mla_bms.py`).
+#[test]
+fn mla_seal_owners_name_and_describe_the_three_option_a_programs() {
+    use crate::{MlaKvLayout, PhysicalKvLayout};
+    use MlaBmsProgram::{OpenWrite, Seal, SealFrom};
+    for &layout in MlaKvLayout::ALL { assert_eq!(MlaSealOwner::new(layout, true), None, "{layout:?}"); }
+    let owner = |layout, rope| MlaSealOwner::new(layout, rope).unwrap();
+    let (bf16, i8, nope) = (owner(MlaKvLayout::I4m, true), owner(MlaKvLayout::I4mRopeI8, true), owner(MlaKvLayout::I4mRopeI8, false));
+    // The #411 page table: record, 272 B headers, stride.
+    assert_eq!([bf16, i8, nope].map(|o| (o.page().record, o.page().header, o.page().stride(), o.rope_fmt(), o.tag())),
+        [(416, 272, 27_712, Some("bf16"), "i4m"), (352, 272, 23_616, Some("i8"), "i4m_i8"), (288, 272, 19_520, None, "i4m")]);
+    assert_eq!(nope.page(), owner(MlaKvLayout::I4m, false).page(), "a NoPE page stores no RoPE key");
+    assert_eq!(bf16.names("glm", MlaBmsNames::Kv { mixed: false }),
+        ["glm_mla_bms_open_write_kvi4m", "glm_mla_bms_seal_kvi4m", "glm_mla_bms_seal_from_kvi4m"]);
+    assert_eq!(nope.names("ml4", MlaBmsNames::Kv { mixed: true }),
+        ["ml4_mla_bms_open_write_nope_kvi4m", "ml4_mla_bms_seal_nope_kvi4m", "ml4_mla_bms_seal_from_nope_kvi4m"]);
+    assert_eq!(nope.name("glmf", Seal, MlaBmsNames::Kv { mixed: false }), "glmf_mla_bms_seal_kvi4m");
+    assert_eq!(i8.names("hy4f2", MlaBmsNames::Tag),
+        ["hy4f2_mla_bms_open_write_i4m_i8", "hy4f2_mla_bms_seal_i4m_i8", "hy4f2_mla_bms_seal_from_i4m_i8"]);
+    // The writer and the staging seal take `lli`, the launch-row seal `li` and `token_starts`.
+    assert_eq!(MlaBmsProgram::ALL.map(|program| String::from_utf8(program.scalar_kinds()).unwrap()), ["lli", "lli", "li"]);
+    assert_eq!(OpenWrite.scalars(), [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("rows", "int32")]);
+    assert_eq!((Seal.scalars(), SealFrom.scalars()), (KV_BMS_SEAL_SCALARS, KV_BMS_SEAL_FROM_SCALARS));
+    assert_eq!(SealFrom.pointers(), ["launch_rows", "cache", "token_starts", "page_ids"]);
+    assert_eq!(MlaBmsProgram::ALL.map(MlaBmsProgram::mode), ["open_write", "staging", "launch_rows"]);
+    assert_eq!(i8.geometry(SealFrom), serde_json::json!({"kv_cache": "i4m:i8", "kv_cache_tag": "i4m_i8", "bms_version": 1,
+        "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16, "record_bytes": 352, "header_bytes": 272,
+        "page_stride_bytes": 23_616, "rope_fmt": "i8", "staging_channels": 512, "staging_row_bytes": 1024, "mode": "launch_rows"}));
+    assert_eq!((nope.geometry(Seal)["kv_cache"].clone(), nope.geometry(Seal)["rope_fmt"].clone()),
+        (serde_json::json!("i4m"), serde_json::Value::Null));
+    // An entry passes only as its own program for its own pages.
+    let entry = |owner: MlaSealOwner, program: MlaBmsProgram| serde_json::json!({"name": "p",
+        "pointers": program.pointers().iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+        "scalars": program.scalars().iter().map(|(name, kind)| serde_json::json!({"name": name, "type": kind})).collect::<Vec<_>>(),
+        "geometry": owner.geometry(program)});
+    for program in MlaBmsProgram::ALL {
+        for owner in [bf16, i8, nope] {
+            let exported = entry(owner, program);
+            assert_eq!(owner.check_entry(program, &exported), Ok(()));
+            for other in [bf16, i8, nope].into_iter().filter(|other| *other != owner) {
+                assert!(matches!(other.check_entry(program, &exported), Err(MlaBmsAbiError::Geometry { .. })), "{owner:?} as {other:?}");
+            }
+            for other in MlaBmsProgram::ALL.into_iter().filter(|other| *other != program) {
+                assert!(owner.check_entry(other, &exported).is_err(), "{program:?} as {other:?}");
+            }
+            // ERNIE's and Hy4's exports also name the record as `kv_format`.
+            let mut named = exported.clone();
+            named["geometry"]["kv_format"] = named["geometry"]["kv_cache"].clone();
+            assert_eq!(owner.check_entry(program, &named), Ok(()));
+            named["geometry"]["kv_format"] = "i4".into();
+            assert!(matches!(owner.check_entry(program, &named), Err(MlaBmsAbiError::Geometry { .. })));
+            for key in ["kv_cache", "kv_cache_tag", "bms_version", "kv_bms_page_version", "page_rows", "block_rows", "record_bytes",
+                "header_bytes", "page_stride_bytes", "rope_fmt", "staging_channels", "staging_row_bytes", "mode"] {
+                let mut wrong = exported.clone();
+                wrong["geometry"].as_object_mut().unwrap().remove(key);
+                assert!(matches!(owner.check_entry(program, &wrong), Err(MlaBmsAbiError::Geometry { .. })), "{program:?} without {key}");
+                wrong["geometry"][key] = 7.into();
+                assert!(matches!(owner.check_entry(program, &wrong), Err(MlaBmsAbiError::Geometry { .. })), "{program:?} {key}");
+            }
+            let mut wrong = exported.clone();
+            wrong["scalars"].as_array_mut().unwrap().swap(0, 1);
+            assert!(matches!(owner.check_entry(program, &wrong), Err(MlaBmsAbiError::Scalars { .. })));
+            let mut wrong = exported.clone();
+            wrong["pointers"].as_array_mut().unwrap().swap(2, 3);
+            assert!(matches!(owner.check_entry(program, &wrong), Err(MlaBmsAbiError::Pointers { .. })));
+        }
+    }
+    // The pre-Option (a) `li` writer and staging seal no longer bind.
+    let mut old = entry(i8, Seal);
+    old["scalars"] = serde_json::json!([{"name": "staging_slot_stride", "type": "int64"}, {"name": "count", "type": "int32"}]);
+    assert_eq!(i8.check_entry(Seal, &old).unwrap_err().to_string(), "p: BMS scalars differ from SparkInfer's mla_bms_seal \
+        ([(\"staging_slot_stride\", \"int64\"), (\"num_pages\", \"int64\"), (\"count\", \"int32\")])");
+}
+
+/// The host scalar rules of `mla_bms.py`: the writer may disable staging with stride 0, the
+/// staging seal only when it seals nothing; any other stride spans a whole 64 x 512 slot.
+#[test]
+fn mla_scalars_follow_the_exports_host_validators() {
+    use MlaBmsProgram::{OpenWrite, Seal, SealFrom};
+    assert_eq!(KV_BMS_MLA_SLOT_ELEMENTS, 32_768);
+    for (program, scalars, valid) in [(OpenWrite, &[0i64, 4, 64][..], true), (OpenWrite, &[32_768, 4, 0], true),
+        (OpenWrite, &[32_760, 4, 64], false), (OpenWrite, &[32_772, 4, 64], false), (OpenWrite, &[512, 4, 64], false),
+        (OpenWrite, &[32_768, -1, 64], false), (OpenWrite, &[32_768, 4, -1], false), (OpenWrite, &[32_768, 4], false),
+        (Seal, &[0, 4, 0], true), (Seal, &[0, 4, 1], false), (Seal, &[32_768, 4, 1], true), (Seal, &[78 * 32_768, 4, 16], true),
+        (Seal, &[512, 4, 1], false), (Seal, &[32_768, -1, 1], false), (Seal, &[32_768, 4, -1], false), (Seal, &[32_776, 0, 0], true),
+        (SealFrom, &[4, 1], true), (SealFrom, &[0, 0], true), (SealFrom, &[-1, 1], false), (SealFrom, &[4, -1], false),
+        (SealFrom, &[32_768, 4, 1], false)] {
+        assert_eq!(program.scalars_valid(scalars), valid, "{program:?} {scalars:?}");
+    }
+}
+
+/// A ContextSplit BMS launch resuming inside a page is refused until its family wires the
+/// owner's staged seal and the full-page synchronization; every other launch passes.
+#[test]
+fn context_split_resumes_inside_a_page_need_the_page_synchronization() {
+    use crate::{MlaKvLayout, PhysicalKvLayout};
+    let bms = MlaKvLayout::I4mRopeI8;
+    for start in [1, 63, 100, 4095] {
+        let error = require_split_resume_sync("kimi_k3", bms, true, false, start).unwrap_err();
+        assert_eq!(error, BmsSplitResumeNotSynced { family: "kimi_k3", choice: "i4m:i8" });
+        let message = error.to_string();
+        assert!(message.starts_with("kimi_k3 MLA_KV_CACHE=i4m:i8: a ContextSplit prefill that resumes inside a 64-token page")
+            && message.contains("full-page synchronization before any peer's gathered attention"), "{message}");
+        // Wired, unsplit, or another record: allowed.
+        assert_eq!(require_split_resume_sync("kimi_k3", bms, true, true, start), Ok(()));
+        assert_eq!(require_split_resume_sync("kimi_k3", bms, false, false, start), Ok(()));
+        for &layout in MlaKvLayout::ALL { assert_eq!(require_split_resume_sync("kimi_k3", layout, true, false, start), Ok(())); }
+    }
+    for start in [0, 64, 4096] { assert_eq!(require_split_resume_sync("kimi_k3", bms, true, false, start), Ok(())); }
 }

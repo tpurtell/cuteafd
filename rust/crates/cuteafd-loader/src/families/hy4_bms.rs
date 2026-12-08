@@ -5,12 +5,13 @@
 //! Planner and daemon size every owner here, so the two never disagree.
 //!
 //! A BMS writer is two launches: the family's pre-pass (`{prefix}_mla_bms_latent`, the K1 rank
-//! pack's normalization and RoPE leaving BF16 latent and RoPE rows) and sparkinfer's open-page
-//! writer; pages seal with sparkinfer's MLA seal ([`cuteafd_core::KV_BMS_MLA_SEAL_POINTERS`]).
+//! pack's normalization and RoPE leaving BF16 latent and RoPE rows) and the shared MLA open-page
+//! writer; pages seal with the shared MLA seals ([`cuteafd_core::MlaBmsProgram`], Option (a)):
+//! from the request's staged open page, or, for a page a prefill unit holds whole, from the
+//! pre-pass's latent rows of that launch.
 
 use anyhow::{Context, Result};
-use cuteafd_core::{bms_mla_program_name, bms_mla_scratch_slots, BmsSealList, BmsStaging, MlaKvLayout, KV_BMS_MLA_CHANNELS,
-    KV_BMS_MLA_OPEN_WRITE_STEM, KV_BMS_MLA_SEAL_STEM, MLA_ROPE_DIMS};
+use cuteafd_core::{BmsSealList, BmsStaging, MlaBmsNames, MlaKvLayout, MlaSealOwner, KV_BMS_MLA_CHANNELS, MLA_ROPE_DIMS};
 
 use crate::serving_capacity::WeightArenaLayout;
 
@@ -25,26 +26,28 @@ pub const LATENT_STEM: &str = "mla_bms_latent";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BmsPrograms {
     pub latent: String,
-    pub open_write: String,
-    pub seal: String,
+    /// The latent pages every BMS layer owns (each carries a RoPE key).
+    pub owner: MlaSealOwner,
+    /// The shared open-page writer, staging seal and launch-row seal
+    /// ([`cuteafd_core::MlaBmsProgram::ALL`]).
+    pub shared: [String; 3],
 }
 
 impl BmsPrograms {
     pub fn new(prefix: &str, layout: MlaKvLayout) -> Option<Self> {
-        layout.is_bms().then(|| Self { latent: format!("{prefix}_{LATENT_STEM}"),
-            open_write: bms_mla_program_name(prefix, KV_BMS_MLA_OPEN_WRITE_STEM, layout),
-            seal: bms_mla_program_name(prefix, KV_BMS_MLA_SEAL_STEM, layout) })
+        let owner = MlaSealOwner::new(layout, true)?;
+        Some(Self { latent: format!("{prefix}_{LATENT_STEM}"), owner, shared: owner.names(prefix, MlaBmsNames::Tag) })
     }
 
-    pub fn names(&self) -> [&String; 3] { [&self.latent, &self.open_write, &self.seal] }
+    pub fn names(&self) -> [&String; 4] { let [open_write, seal, seal_from] = &self.shared; [&self.latent, open_write, seal, seal_from] }
 }
 
 /// One GPU's BMS device owners (RFC #402 C4, C8):
-/// - the open-page staging of every BMS layer it holds: every request slot, then one scratch
-///   slot per 64-row page a launch seals from its own rows ([`cuteafd_core::bms_mla_scratch_slots`]);
+/// - the open-page staging of every BMS layer it holds: one open page per request slot;
 /// - the seal list (`kv bms seal list`), reserved for ordered uploads;
-/// - one packed operand arena: the writers' BF16 latent and RoPE rows of one launch and each
-///   wave slot's per-row staging slot (`slots.{wave}`);
+/// - one packed operand arena: the writers' BF16 latent and RoPE rows of one launch (the latent
+///   rows are also the launch rows a launch-row seal reads) and each wave slot's per-row
+///   staging slot (`slots.{wave}`);
 /// - the pinned host source of the uploaded staging slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BmsOwners {
@@ -52,7 +55,7 @@ pub struct BmsOwners {
     pub seals: BmsSealList,
     pub operands: WeightArenaLayout,
     pub uploads: WeightArenaLayout,
-    /// Request slots: staging slots `0..sequences`; the rest are a launch's scratch slots.
+    /// Request slots: the staging slots.
     pub sequences: usize,
     pub rows: usize,
     pub waves: usize,
@@ -63,8 +66,7 @@ impl BmsOwners {
     /// of at most `rows` rows (prefill units and decode alike) in `waves` wave slots.
     pub fn new(family: &str, gpu: usize, layers: usize, sequences: usize, decode_rows: usize, rows: usize,
         waves: usize) -> Result<Self> {
-        let slots = sequences.checked_add(bms_mla_scratch_slots(rows)).context("BMS staging slots overflow")?;
-        let staging = BmsStaging::new(slots, layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
+        let staging = BmsStaging::new(sequences, layers, KV_BMS_MLA_CHANNELS, decode_rows)?;
         let seals = BmsSealList::new(sequences, rows)?;
         let slot_bytes = rows.checked_mul(4).context("BMS staging slots overflow")?;
         let uploaded = (0..waves).map(|wave| (format!("slots.{wave}"), slot_bytes)).collect::<Vec<_>>();
@@ -93,7 +95,7 @@ impl BmsOwners {
     pub fn staging_bytes(&self) -> Result<u64> { Ok(self.staging.bytes()?) }
 
     /// Bytes of the seal list (device) and of its pinned upload staging alike.
-    pub fn seal_bytes(&self) -> Result<u64> { Ok(self.seals.mla_bytes()?) }
+    pub fn seal_bytes(&self) -> Result<u64> { Ok(self.seals.bytes()?) }
 }
 
 #[cfg(test)]
@@ -105,17 +107,21 @@ mod tests {
     fn only_bms_records_load_the_bms_programs() {
         for &layout in MlaKvLayout::ALL { assert_eq!(BmsPrograms::new("hy4", layout), None, "{layout:?}"); }
         let programs = BmsPrograms::new("hy4f2", MlaKvLayout::I4mRopeI8).unwrap();
-        assert_eq!(programs.names(), ["hy4f2_mla_bms_latent", "hy4f2_mla_bms_open_write_i4m_i8", "hy4f2_mla_bms_seal_i4m_i8"]);
+        assert_eq!(programs.names(), ["hy4f2_mla_bms_latent", "hy4f2_mla_bms_open_write_i4m_i8", "hy4f2_mla_bms_seal_i4m_i8",
+            "hy4f2_mla_bms_seal_from_i4m_i8"]);
+        assert_eq!(programs.owner.page().stride(), 23_616);
     }
 
     #[test]
     fn owners_are_sized_from_the_shared_staging_and_launch_extents() {
-        // Hy4: 78 BMS layers, 8 slots, 8192-row units in two waves: 8 + 128 staging slots.
+        // Hy4: 78 BMS layers, 8 slots, 8192-row units in two waves: one open page per slot and
+        // layer, and a seal list of 8 + 8192 / 64 entries of 16 B.
         let owners = BmsOwners::new("hy4", 1, 78, 8, 64, 8192, 2).unwrap();
-        assert_eq!(owners.staging_bytes().unwrap(), (8 + 128) * 78 * 64 * 512 * 2);
+        assert_eq!(owners.staging_bytes().unwrap(), 8 * 78 * 64 * 512 * 2);
         assert_eq!(owners.staging.owner().unwrap().name, KV_BMS_STAGING_OWNER);
-        assert_eq!(owners.seals.mla_owner().unwrap(), cuteafd_core::memory_policy::ReserveComponent {
-            name: KV_BMS_SEAL_LIST_OWNER.into(), bytes: (8 + 128) * 8 });
+        assert_eq!(owners.seals.owner().unwrap(), cuteafd_core::memory_policy::ReserveComponent {
+            name: KV_BMS_SEAL_LIST_OWNER.into(), bytes: (8 + 128) * 16 });
+        assert_eq!(owners.seal_bytes().unwrap(), (8 + 128) * 16);
         assert_eq!(owners.operands.view("latent").unwrap().bytes(), 8192 * 512 * 2);
         assert_eq!(owners.operands.view("rope").unwrap().bytes(), 8192 * 64 * 2);
         for name in ["slots.0", "slots.1"] {

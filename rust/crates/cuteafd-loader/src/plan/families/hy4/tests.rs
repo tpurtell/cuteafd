@@ -1153,16 +1153,17 @@ fn hy4_bms_pages_need_their_programs_and_charge_staging_operands_and_marks() -> 
             let admitted = inputs.admit(request)?;
             let items = admitted.placement.items.iter().flatten().collect::<Vec<_>>();
             let charged = |group: &str| items.iter().filter(|item| item.group == group).map(|item| item.bytes).collect::<Vec<_>>();
-            assert_eq!(charged(KV_BMS_STAGING_OWNER), [(16 + 32) * mark as u64]);
+            assert_eq!(charged(KV_BMS_STAGING_OWNER), [16 * mark as u64]);
             let owners = crate::families::hy4_bms::BmsOwners::new("hy4", 0, 78, 16, 64, 2048, 3)?;
             assert_eq!(charged("BMS writer latent, RoPE and staging slots"), [owners.operands.bytes() as u64]);
-            // 16 request slots and 2048 / 64 scratch slots stage; the seal list covers both.
-            assert_eq!(owners.staging.slots, 16 + 32);
-            assert_eq!(charged(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), [(16 + 32) * 8]);
+            // 16 request slots stage one open page each; the seal list covers them and the
+            // 2048 / 64 pages a launch seals from its own rows, 16 B an entry.
+            assert_eq!(owners.staging.slots, 16);
+            assert_eq!(charged(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), [(16 + 32) * 16]);
             // Pinned host memory: the host ledger's.
             let pinned = admitted.solved.items(crate::placement::planner::Location::PINNED)?;
             assert_eq!(pinned.iter().filter(|item| item.group == "BMS seal list upload")
-                .map(|item| item.bytes).collect::<Vec<_>>(), [(16 + 32) * 8]);
+                .map(|item| item.bytes).collect::<Vec<_>>(), [(16 + 32) * 16]);
             assert_eq!(pinned.iter().filter(|item| item.group == "BMS staging-slot uploads")
                 .map(|item| item.bytes).collect::<Vec<_>>(), [owners.uploads.bytes() as u64]);
             assert_eq!(charged("exact retained BMS open-page prefix marks"), [(slots * mark) as u64]);

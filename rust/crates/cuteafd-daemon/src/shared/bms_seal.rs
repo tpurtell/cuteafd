@@ -12,6 +12,16 @@
 //! [`BmsPageSealer`] (bound from the program manifest by [`super::bms_kernels`]): never
 //! captured, so decode graphs and their census are unchanged, and only on steps that complete a
 //! page. A family without BMS pages has no sealer and nothing here runs.
+//!
+//! GQA and MLA families share this plan and one launch path
+//! ([`super::bms_kernels::ProgramSealer`]). A [`BmsSeal`] names a request's page by its pool
+//! page and row; each rank's [`super::bms_kernels::SealPages`] maps it to the rank's own 64-row
+//! page, or skips it when another rank holds the page. Under ContextSplit a page lives on one
+//! rank, which alone staged its open rows: a prefill unit resuming inside a page
+//! ([`PrefillSealer::resumes_page`]) seals it there before attention, and the family must hand
+//! the sealed page to every peer whose gathered attention reads it before that attention
+//! ([`super::bms_kernels::SplitPageSync`]); a family without that synchronization is refused
+//! ([`cuteafd_core::BmsSplitResumeNotSynced`]).
 use anyhow::{Context, Result};
 use cuteafd_core::{committed_seals, max_verify_drafts, prefill_seal_rows, prefill_seals, prefill_unit_end,
     KV_BMS_SEAL_ROWS};
@@ -139,6 +149,13 @@ impl PrefillSealer {
 
     /// No seal in either list: the launch seals nothing.
     pub fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_empty() }
+
+    /// Whether a member resumes inside a page this launch completes: a seal before attention
+    /// read from the request's staging, not from the launch's own rows. Under ContextSplit that
+    /// page's owner must seal it and synchronize it to its peers before any rank's attention
+    /// ([`super::bms_kernels::SplitPageSync`]).
+    #[allow(dead_code, reason = "a ContextSplit family plans its page synchronization with it (#420)")]
+    pub fn resumes_page(&self) -> bool { self.before.iter().any(|seal| seal.start == FROM_STAGING) }
 
     /// Before `layer`'s attention.
     pub fn before_attention(&self, sealer: &dyn BmsPageSealer, layer: usize) -> Result<()> {
@@ -291,7 +308,10 @@ mod tests {
         seals.member(5, &[4], 128, 0..64, 64, 192).unwrap();
         // A mid-page resume (an exact restore at 100) seals its page from staging.
         seals.member(6, &[2, 8], 128, 100..128, 300, 256).unwrap();
-        assert!(!seals.is_empty());
+        assert!(!seals.is_empty() && seals.resumes_page(), "member 6 resumes page 1 of its call");
+        let mut whole = PrefillSealer::default();
+        whole.member(0, &[7, 9], 128, 0..192, 192, 0).unwrap();
+        assert!(!whole.resumes_page(), "pages sealed from the launch rows and the call's final page");
         seals.before_attention(&sealer, 0).unwrap();
         seals.after_attention(&sealer, 0).unwrap();
         assert_eq!(sealer.launches.into_inner(), [

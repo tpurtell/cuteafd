@@ -206,7 +206,7 @@ mod tests {
                 let programs = record_programs(layout, scope);
                 let target = if scope.gpus == 1 { "hy4" } else { "hy42" };
                 // The K1 `i4` set under BMS names, the pre-pass and open-page writer in place of
-                // the target's rank pack, plus one seal program.
+                // the target's rank pack, plus the staging and launch-row seals.
                 let k1 = MlaKvLayout::I4.program_tag();
                 let base = if layout == MlaKvLayout::I4m { k1.to_owned() } else { "i4_i8".to_owned() };
                 let expected = record_programs(if layout == MlaKvLayout::I4m { MlaKvLayout::I4 } else { MlaKvLayout::I4RopeI8 }, scope)
@@ -214,7 +214,7 @@ mod tests {
                     .into_keys().filter(|name| scope.draft_tp == Some(scope.gpus) || *name != format!("{target}_mla_rank_norm_pack_{base}"))
                     .map(|name| name.replace(&format!("_{base}"), &format!("_{tag}")))
                     .chain([format!("{target}_mla_bms_latent"), format!("{target}_mla_bms_open_write_{tag}"),
-                        format!("{target}_mla_bms_seal_{tag}")]).collect::<BTreeSet<_>>();
+                        format!("{target}_mla_bms_seal_{tag}"), format!("{target}_mla_bms_seal_from_{tag}")]).collect::<BTreeSet<_>>();
                 assert_eq!(programs.keys().cloned().collect::<BTreeSet<_>>(), expected, "{layout:?} {scope:?}");
                 assert!(programs.values().all(|record| *record == layout));
                 require_in_manifest("Hy4", &exported_manifest(&programs), &programs).unwrap();

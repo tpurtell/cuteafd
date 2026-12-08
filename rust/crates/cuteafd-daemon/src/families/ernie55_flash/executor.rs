@@ -189,7 +189,7 @@ pub(crate) struct RankExecutor<'w, 'a> {
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
     /// This rank's BMS page seal (`None` without BMS pages).
-    pub(super) fn sealer(&self) -> Option<&crate::shared::bms_kernels::MlaSealer<'a>> { self.cache.bms_sealer() }
+    pub(super) fn sealer(&self) -> Option<&crate::shared::bms_kernels::ProgramSealer<'a>> { self.cache.bms_sealer() }
 
     pub fn new(
         weights: &'w RankWeights<'a>,
@@ -271,7 +271,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
         let head = device.own(|| TargetHead::new(device, ranks, head_rows, diagnostics))?;
         let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);
-        cache.bind_bms(programs, &stream)?;
+        cache.bind_bms(programs, &stream, section.bms().then(|| section.buffer("bms_latent")).transpose()?)?;
         let linear_thresholds = projections.decode_route_thresholds(head_rows)?;
         let buckets = super::graphs::validate_target_buckets(
             head_rows,

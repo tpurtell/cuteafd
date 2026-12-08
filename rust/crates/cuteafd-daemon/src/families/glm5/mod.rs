@@ -1157,9 +1157,10 @@ mod draft_cli_tests {
         }
         let names = |cfg: &GlmDsaConfig| bms_programs(cfg).into_iter().map(|program| program.name).collect::<Vec<_>>();
         assert_eq!(names(&glm.clone().with_kv_cache(MlaKvLayout::I4mRopeI8)),
-            ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8"]);
+            ["glm_mla_bms_open_write_kvi4m_i8", "glm_mla_bms_seal_kvi4m_i8", "glm_mla_bms_seal_from_kvi4m_i8"]);
         assert_eq!(names(&ml4.clone().with_kv_cache(MlaKvLayout::I4mRopeI8)), ["ml4_mla_bms_open_write_kvi4m_i8",
-            "ml4_mla_bms_seal_kvi4m_i8", "ml4_mla_bms_open_write_nope_kvi4m", "ml4_mla_bms_seal_nope_kvi4m"]);
+            "ml4_mla_bms_seal_kvi4m_i8", "ml4_mla_bms_seal_from_kvi4m_i8", "ml4_mla_bms_open_write_nope_kvi4m",
+            "ml4_mla_bms_seal_nope_kvi4m", "ml4_mla_bms_seal_from_nope_kvi4m"]);
         assert!(bms_programs(&glm).is_empty());
     }
 

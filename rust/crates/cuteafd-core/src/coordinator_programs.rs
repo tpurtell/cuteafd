@@ -713,7 +713,8 @@ mod tests {
             let tag = record.fp8_base_program_suffix(true);
             // A BMS record's seal programs (#419) are its own too.
             if record.is_bms() {
-                for name in [format!("glm_mla_bms_seal{tag}"), format!("glmf_mla_bms_open_write{tag}")] {
+                for name in [format!("glm_mla_bms_seal{tag}"), format!("glmf_mla_bms_open_write{tag}"),
+                    format!("ml4_mla_bms_seal_from{tag}")] {
                     assert_eq!(fp8_base_record(&name), record, "{name}");
                 }
             }

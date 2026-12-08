@@ -1,0 +1,10335 @@
+{
+ "source": "sparkinfer-glmrt 1a2dfed64f b12x/integration/cuteafd/mla_bms.py exports (MLA Option (a)): the *_mla_bms_{open_write,seal,seal_from}* entries of every family's opt-in BMS inventory (GLM 5.3, Mistral Large 4, GLM 5.3 Flash, ERNIE 5.5 Flash, Hy4 and Hy4-flash TP1/TP2, Kimi K3 and K3.1), their operands, scalars and geometry as the exporter writes them, and each export's own validate_scalars verdict on fixed scalar vectors; compile_program stubbed, nothing compiled, CUDA never initialized",
+ "programs": [
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_open_write_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_seal_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_seal_from_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_open_write_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_seal_kvi4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5",
+   "name": "glm_mla_bms_seal_from_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_open_write_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_from_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_open_write_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_kvi4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_from_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_open_write_nope_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_nope_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "mistral_large4",
+   "name": "ml4_mla_bms_seal_from_nope_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5_flash",
+   "name": "glmf_mla_bms_open_write_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5_flash",
+   "name": "glmf_mla_bms_seal_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "glm5_flash",
+   "name": "glmf_mla_bms_seal_from_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 288,
+    "header_bytes": 272,
+    "page_stride_bytes": 19520,
+    "rope_fmt": null,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,19520]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_open_write_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_seal_i4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_seal_from_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_open_write_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_seal_i4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "ernie55_flash",
+   "name": "ernie55_mla_bms_seal_from_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_open_write_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_seal_i4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_seal_from_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_open_write_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_seal_i4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy4_mla_bms_seal_from_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_open_write_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_seal_i4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_seal_from_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_open_write_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_seal_i4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4",
+   "name": "hy42_mla_bms_seal_from_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_open_write_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_seal_i4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_seal_from_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_open_write_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_seal_i4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f_mla_bms_seal_from_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_open_write_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_seal_i4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_seal_from_i4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:bf16"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_open_write_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_seal_i4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "hy4_flash",
+   "name": "hy4f2_mla_bms_seal_from_i4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows",
+    "kv_format": "i4m:i8"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_open_write_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_seal_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_seal_from_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_open_write_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_seal_kvi4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k3",
+   "name": "kimik3_mla_bms_seal_from_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_open_write_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_seal_kvi4m",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_seal_from_kvi4m",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:bf16",
+    "kv_cache_tag": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 416,
+    "header_bytes": 272,
+    "page_stride_bytes": 27712,
+    "rope_fmt": "bf16",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,27712]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_open_write_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "open_write"
+   },
+   "pointers": [
+    {
+     "name": "latent",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "rope",
+     "dtype": "bfloat16",
+     "shape": "[rows,64]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "inout"
+    },
+    {
+     "name": "physical_slots",
+     "dtype": "int64",
+     "shape": "[rows]",
+     "role": "in"
+    },
+    {
+     "name": "staging_slots",
+     "dtype": "int32",
+     "shape": "[rows]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "rows",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_seal_kvi4m_i8",
+   "capacity_rows": 64,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   },
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      0,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      0,
+      4,
+      64
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      64
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      2555904,
+      4,
+      16
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32776,
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      32760,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32772,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      512,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      8,
+      4,
+      0
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      -8,
+      4,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      32768,
+      0,
+      1
+     ],
+     "valid": true
+    }
+   ]
+  },
+  {
+   "family": "kimi_k31",
+   "name": "kimik31_mla_bms_seal_from_kvi4m_i8",
+   "capacity_rows": 4096,
+   "geometry": {
+    "kv_cache": "i4m:i8",
+    "kv_cache_tag": "i4m_i8",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 352,
+    "header_bytes": 272,
+    "page_stride_bytes": 23616,
+    "rope_fmt": "i8",
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   },
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "cache",
+     "dtype": "uint8",
+     "shape": "[pages,23616]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "scalar_probes": [
+    {
+     "scalars": [
+      4,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      0,
+      1
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      4,
+      0
+     ],
+     "valid": true
+    },
+    {
+     "scalars": [
+      -1,
+      1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      4,
+      -1
+     ],
+     "valid": false
+    },
+    {
+     "scalars": [
+      1099511627776,
+      4096
+     ],
+     "valid": true
+    }
+   ]
+  }
+ ]
+}

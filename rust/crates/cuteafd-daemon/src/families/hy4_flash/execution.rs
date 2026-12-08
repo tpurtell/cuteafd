@@ -963,7 +963,7 @@ impl<'a> RankRuntime<'a> {
             let q_resid = self.shared.q_resid.buffer.ptr;
             match self.bms.as_ref().filter(|_| is_sparse) {
                 // A BMS DSA layer (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and
-                // the open-page writer stores the records and stages every row.
+                // the open-page writer stores the records and stages each open page's rows.
                 Some(bms) => {
                     let [latent, rope] = bms.rank.latent_rope()?;
                     pack.launch(&[q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope], &s_rows,
@@ -2621,15 +2621,15 @@ impl<'a> Hy4Engine<'a> {
     pub(crate) fn bms_sealer(&self) -> Option<Rc<BmsRank<'a>>> { self.bms.clone() }
 
     /// BMS: upload the unit's per-row staging slots before its writers run and, in prefill,
-    /// build its page seals (RFC #402 C4). Every written row is staged: decode and verify rows
-    /// and the prefill rows `prefill_stages` keeps in the request slot, the pages a prefill unit
-    /// seals from its own rows in scratch slots.
+    /// build its page seals (RFC #402 C4). Decode and verify rows and the prefill rows
+    /// `prefill_stages` keeps stage in the request slot; the pages a prefill unit seals from its
+    /// own latent rows are not staged.
     fn bind_unit_bms(&self, batch: &mut ActiveBatch, placements: &[Hy4Placement], call_ends: &[usize],
         priority: ReadPriority) -> Result<()> {
         let Some(rank) = &self.bms else { return Ok(()) };
         let prefill = priority != ReadPriority::Decode;
         let slots = rank.staging_slots(batch.members.iter().map(|m| (m.slot, m.pos_start..m.pos_start + m.row_len,
-            prefill.then(|| (call_ends[m.sequence], m.row_start)))))?;
+            prefill.then(|| call_ends[m.sequence]))))?;
         rank.upload_slots(batch.wave_slot, &slots)?;
         if prefill {
             batch.seals = prefill_sealer(batch.members.iter().map(|m| SealMember { slot: m.slot as i32,

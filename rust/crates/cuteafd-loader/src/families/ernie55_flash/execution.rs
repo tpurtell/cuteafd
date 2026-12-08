@@ -60,13 +60,12 @@ impl TargetCacheGeometry {
         Some(self.kv.bms_mark_segment()?.extend(base)?.0)
     }
 
-    /// The open-page staging of this rank (RFC #402 C4): its state slots, then one scratch slot
-    /// per 64-row page a launch of at most `rows` rows seals from its own rows
-    /// ([`cuteafd_core::bms_mla_scratch_slots`]). ERNIE verifies at most 64 rows a step
-    /// ([`super::fit::FitRequest`] refuses more), so no window spans two pages.
-    pub fn bms_staging(self, rows: usize) -> Result<Option<cuteafd_core::BmsStaging>> {
-        let slots = self.slots.checked_add(cuteafd_core::bms_mla_scratch_slots(rows)).context("ERNIE BMS staging slots")?;
-        Ok(self.kv.bms_staging(slots, cuteafd_core::KV_BMS_SEAL_ROWS)?)
+    /// The open-page staging of this rank (RFC #402 C4): one open page per state slot and owned
+    /// MLA layer; a page a prefill unit holds whole seals from the launch's own latent rows and
+    /// is never staged. ERNIE verifies at most 64 rows a step ([`super::fit::FitRequest`] refuses
+    /// more), so no window spans two pages.
+    pub fn bms_staging(self) -> Result<Option<cuteafd_core::BmsStaging>> {
+        Ok(self.kv.bms_staging(self.slots, cuteafd_core::KV_BMS_SEAL_ROWS)?)
     }
 
     /// The seal list of a BMS launch of at most `rows` rows on this rank (RFC #402 C4), its own
@@ -78,12 +77,12 @@ impl TargetCacheGeometry {
 
     /// Bytes of [`Self::bms_seal_list`] (0 without BMS pages).
     pub fn bms_seal_list_bytes(self, rows: usize) -> Result<u64> {
-        Ok(match self.bms_seal_list(rows)? { Some(list) => list.mla_bytes()?, None => 0 })
+        Ok(match self.bms_seal_list(rows)? { Some(list) => list.bytes()?, None => 0 })
     }
 
     /// Bytes of [`Self::bms_staging`] (0 without BMS pages).
-    pub fn bms_staging_bytes(self, rows: usize) -> Result<u64> {
-        Ok(match self.bms_staging(rows)? { Some(staging) => staging.bytes()?, None => 0 })
+    pub fn bms_staging_bytes(self) -> Result<u64> {
+        Ok(match self.bms_staging()? { Some(staging) => staging.bytes()?, None => 0 })
     }
 
     /// Shared absolute end (u64), valid length and physical write cursor (u32 each).
@@ -644,7 +643,7 @@ pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
         let bytes = section.backing.view(name).with_context(|| format!("ERNIE {name} staging view"))?.bytes();
         sum.checked_add(bytes).context("ERNIE ordered H2D staging overflow")
     })?;
-    let seals = if bms { cuteafd_core::BmsSealList::new(state_slots, rows)?.mla_bytes()? } else { 0 };
+    let seals = if bms { cuteafd_core::BmsSealList::new(state_slots, rows)?.bytes()? } else { 0 };
     u64::try_from(bytes)?.checked_add(seals).context("ERNIE ordered H2D staging overflow")
 }
 
@@ -800,7 +799,7 @@ fn bms_pages_size_the_banks_staging_and_marks_and_leave_other_records_unchanged(
         assert_eq!(kv::mla_token_bytes(mla), mla.record_bytes());
         assert_eq!(geometry.kv.mla_bytes(256), 6 * 256 * mla.record_bytes() as u64);
         assert_eq!((geometry.mark_bytes(), geometry.bms_mark_offset()), (swa_pending, None));
-        assert_eq!((geometry.bms_staging(2048)?, geometry.bms_staging_bytes(2048)?), (None, 0));
+        assert_eq!((geometry.bms_staging()?, geometry.bms_staging_bytes()?), (None, 0));
         assert_eq!(geometry.bms_seal_list(2048)?, None);
         assert_eq!(kv::mla_tail_segments(mla, 100), [(0, 100 * mla.record_bytes())]);
     }
@@ -815,11 +814,11 @@ fn bms_pages_size_the_banks_staging_and_marks_and_leave_other_records_unchanged(
             // A 256-token pool page holds four BMS pages per owned layer.
             assert_eq!(geometry.kv.mla_bytes(256), (layers * 4 * stride) as u64);
             assert_eq!(geometry.kv.page_bytes(0) - geometry.kv.hca_bytes(256), (layers * 256 * (stride / 64 + 132)) as u64);
-            // The staging owner: 16 request and 2048 / 64 scratch slots x owned layers x 64 rows
-            // x 512 BF16, and each mark's segment.
-            let staging = geometry.bms_staging(2048)?.unwrap();
-            assert_eq!(staging.slots, 16 + 32);
-            assert_eq!(geometry.bms_staging_bytes(2048)?, ((16 + 32) * layers * 64 * 1024) as u64);
+            // The staging owner: one open page per state slot x owned layers x 64 rows x 512
+            // BF16 (Option (a): no launch scratch slots), and each mark's segment.
+            let staging = geometry.bms_staging()?.unwrap();
+            assert_eq!(staging.slots, 16);
+            assert_eq!(geometry.bms_staging_bytes()?, (16 * layers * 64 * 1024) as u64);
             assert_eq!(staging.owner()?.name, cuteafd_core::KV_BMS_STAGING_OWNER);
             assert_eq!(geometry.bms_mark_offset(), Some(swa_pending as usize));
             assert_eq!(geometry.mark_bytes(), swa_pending + (layers * 64 * 1024) as u64);
@@ -835,19 +834,19 @@ fn bms_pages_size_the_banks_staging_and_marks_and_leave_other_records_unchanged(
         assert_eq!(kv::mla_tail_segments(mla, 255), [(0, 3 * stride), (3 * stride, 63 * record), (3 * stride + header, 4 * 272)]);
         // A BMS section adds each row's BF16 latent and RoPE key, i64 physical slot and staging
         // slot; its H2D staging adds the two slot planes and the seal list (16 slots + 128 / 64
-        // pages of 8 B entries).
+        // pages of 16 B entries, as every family's).
         let plain = SectionLayout::new(128, 4096, 640, 1, 16)?;
         let bms = SectionLayout::for_placement(128, 4096, 640, 1, 16, None, true)?;
         assert_eq!(bms.backing.view("staging_slots").unwrap().bytes(), 128 * 4);
         assert_eq!(bms.backing.view("bms_slots").unwrap().bytes(), 128 * 8);
         assert_eq!(bms.backing.bytes() - plain.backing.bytes(), 128 * (1024 + 128 + 8 + 4));
         assert_eq!(ordered_h2d_pinned_bytes(128, 4096, 640, 1, 1, 16, true)? - ordered_h2d_pinned_bytes(128, 4096, 640, 1, 1, 16, false)?,
-            (128 * 12 + (16 + 2) * 8) as u64);
+            (128 * 12 + (16 + 2) * 16) as u64);
         // The seal list: its own owner, sized by the unit width and state slots.
         let geometry = TargetCacheGeometry::new(&cfg, 0, 1, 8, 16, 2, false, formats(mla))?;
         let list = geometry.bms_seal_list(2048)?.unwrap();
-        assert_eq!(list.mla_owner()?, cuteafd_core::memory_policy::ReserveComponent {
-            name: cuteafd_core::KV_BMS_SEAL_LIST_OWNER.into(), bytes: (16 + 32) * 8 });
+        assert_eq!(list.owner()?, cuteafd_core::memory_policy::ReserveComponent {
+            name: cuteafd_core::KV_BMS_SEAL_LIST_OWNER.into(), bytes: (16 + 32) * 16 });
     }
     Ok(())
 }

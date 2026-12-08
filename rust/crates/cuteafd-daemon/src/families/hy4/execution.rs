@@ -910,7 +910,7 @@ impl<'a> RankRuntime<'a> {
             let q_resid = self.shared.q_resid.buffer.ptr;
             match &self.bms {
                 // BMS pages (RFC #402 C4): the pre-pass leaves BF16 latent and RoPE rows, and the
-                // open-page writer stores the records and stages every row.
+                // open-page writer stores the records and stages each open page's rows.
                 Some(bms) => {
                     let [latent, rope] = bms.latent_rope()?;
                     self.programs.mla_rank_norm_pack.launch(&[q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid,
@@ -1967,7 +1967,7 @@ impl<'a> Hy4Engine<'a> {
         // BMS pages run on one GPU until the ContextSplit gathered prefill seals its staging
         // pages (`admission::validate_kv_launch` refuses two).
         ensure!(!kv_format.is_bms() || gpus == 1, "Hy4 BMS MLA_KV_CACHE={kv_format} runs on one GPU");
-        // Its owners: request slots and a launch's scratch slots of staging, the seal list and the
+        // Its owners: one staged open page per request slot and layer, the seal list and the
         // writer operands, as admission charged them.
         let bms_owners = kv_format.is_bms()
             .then(|| BmsOwners::new("hy4", 0, cfg.layers, max_sequences, decode_rows, max_rows, prefill_waves))
@@ -3330,9 +3330,9 @@ impl<'a> Hy4Engine<'a> {
     }
 
     /// A BMS launch's per-batch work before its writers run (RFC #402 C4): upload the staging
-    /// slot of each row (every written row is staged: decode and verify rows and the prefill rows
-    /// `prefill_stages` keeps in the request slot, the pages a prefill unit seals from its own rows
-    /// in scratch slots) and, for prefill, the pages each layer seals around attention.
+    /// slot of each row (decode and verify rows and the prefill rows `prefill_stages` keeps stage
+    /// in the request slot; the pages a prefill unit seals from its own latent rows are not
+    /// staged) and, for prefill, the pages each layer seals around attention.
     fn bms_batch(&self, placements: &[Hy4Placement], call_ends: &[usize], wave_slot: usize, phase: UsagePhase,
         members: &[ActiveMember]) -> Result<Option<PrefillSealer>> {
         let Some(rank) = &self.bms else { return Ok(None) };
@@ -3341,7 +3341,7 @@ impl<'a> Hy4Engine<'a> {
             call_ends.get(m.sequence).copied().with_context(|| format!("Hy4 call end {} out of range", m.sequence))
         };
         let slots = rank.staging_slots(members.iter().map(|m| Ok((m.slot, m.pos_start..m.pos_start + m.row_len,
-            if prefill { Some((end(m)?, m.row_start)) } else { None }))).collect::<Result<Vec<_>>>()?)?;
+            if prefill { Some(end(m)?) } else { None }))).collect::<Result<Vec<_>>>()?)?;
         self.ranks[0].device.run(|| rank.upload_slots(wave_slot, &slots))?;
         if !prefill { return Ok(None); }
         let seals = bms::prefill_sealer(members.iter().map(|m| Ok(SealMember { slot: m.slot as i32,

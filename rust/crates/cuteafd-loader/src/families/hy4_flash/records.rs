@@ -429,12 +429,13 @@ pub(crate) mod tests {
                     assert_eq!(*layout, ring, "{name}");
                 }
                 // Each existing integer record's programs, the pre-pass and open-page writer in
-                // place of the DSA rank pack, plus the seal.
+                // place of the DSA rank pack, plus the staging and launch-row seals.
                 let plain = record_programs(KvFormats { dsa: if dsa == I4m { I4 } else { I4RopeI8 }, swa: ring }, scope);
                 // (A DFly2 drafter on the target's ranks keeps its K1 rank pack name.)
-                assert_eq!(programs.len(), plain.len() + if scope.draft_tp == Some(scope.gpus) { 3 } else { 2 }, "{scope:?}");
+                assert_eq!(programs.len(), plain.len() + if scope.draft_tp == Some(scope.gpus) { 4 } else { 3 }, "{scope:?}");
                 assert!(programs.contains_key(&format!("{target}_mla_bms_latent"))
-                    && programs.contains_key(&format!("{target}_mla_bms_open_write_{}", dsa.program_tag())));
+                    && programs.contains_key(&format!("{target}_mla_bms_open_write_{}", dsa.program_tag()))
+                    && programs.contains_key(&format!("{target}_mla_bms_seal_from_{}", dsa.program_tag())));
             }
         }
     }
