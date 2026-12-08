@@ -530,7 +530,9 @@ pub fn draft_scratch_bytes(shape: DraftScratch, sm_count: usize) -> Result<usize
 pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ranks: usize,
     pool_tokens: u64, context: usize, spark_ranks: usize, expert_input: super::MimoExpertInput,
     kv: MimoKvFormats, output: MimoPrefillOutput, serving: bool,
-    diagnostic_rows: usize, diagnostic_layers: usize) -> Result<Vec<(String, u64)>> {
+    diagnostic_rows: usize, diagnostic_layers: usize, rings: usize, prefill_span_rows: usize) -> Result<Vec<(String, u64)>> {
+    super::bms::prefill_span_rows(prefill_span_rows, rows)?;
+    let seal_banks = kv.full.bms_layout().map(|_| super::bms::MimoSealBanks::new(rings, prefill_span_rows)).transpose()?;
     let mut demands = vec![("mimo/mtp-staging".into(), 1 << 20)];
     let mut sync = 64u64 << 20; // embedding loader's pinned chunk / synchronous copy upper bound
     for rank in 0..ranks {
@@ -541,6 +543,12 @@ pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ran
             let label = format!("mimo/owner-{rank}/{name}");
             demands.push((format!("{label}.ordered-tables"), layout.ordered_host_bytes(options.waves)?));
             sync = sync.max(layout.page_table).max(layout.step_inputs).max(layout.ids);
+        }
+        // One retained pinned source for each separately reserved call/commit view.
+        // This is independent of wave count and layer count.
+        if let Some(banks) = seal_banks {
+            demands.push((format!("mimo/owner-{rank}/bms-seal-upload.prefill"), banks.prefill_bytes));
+            demands.push((format!("mimo/owner-{rank}/bms-seal-upload.commit"), banks.commit_bytes));
         }
     }
     demands.push(("mimo/staging/sync-h2d-upper-bound".into(), sync));

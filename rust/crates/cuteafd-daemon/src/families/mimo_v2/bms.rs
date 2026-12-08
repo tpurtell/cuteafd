@@ -6,16 +6,16 @@
 //! Only full-attention layers hold BMS pages; sliding rings and drafters never do. Every
 //! request slot is its SWA ring (`MimoPlacement::ring`), which also indexes the staging.
 use super::engine::{MimoPlacement, PAGE_ROWS};
-use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, ProgramSealer, RankSealer, SealLayer, SealOwner};
-use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
+use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, PreparedPlan, PreparedProgramSealer, PreparedRankSealer, PreparedScope, SealLayer, SealOwner};
+use crate::shared::bms_seal::{commit_seals, BmsSeal, PrefillSealer, FROM_STAGING};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use crate::shared::prefill_pipeline::{sequence_units, Unit};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsSealList, BmsStaging, GqaBmsKvLayout,
-    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
+use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsStaging, GqaBmsKvLayout,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::mimo_v2::bms::MimoBmsRank;
+use cuteafd_loader::families::mimo_v2::bms::{prefill_span_rows, MimoBmsRank, MimoSealBanks};
 use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -103,27 +103,31 @@ struct RankStorage<'a> {
 pub(crate) struct MimoBms<'a> {
     pub rank: MimoBmsRank,
     pub staging: BmsStaging,
-    pub list: BmsSealList,
+    pub banks: MimoSealBanks,
     pub launch_rows: usize,
+    prefill_span: usize,
     /// Model layer to BMS layer (full-attention layers in order).
     layers: Vec<Option<usize>>,
-    /// Before the storage it seals, so it drops first (`RankSealer::new`'s contract).
-    sealers: Vec<ProgramSealer<'a>>,
+    /// Prepared-only sealer, dropped before every referenced bank and pool.
+    sealer: Option<PreparedProgramSealer<'a>>,
     storage: Vec<RankStorage<'a>>,
 }
 
 impl<'a> MimoBms<'a> {
     /// The plan for `attention` (the loaded layers) over one rank's geometry `rank`: `slots`
-    /// request slots, prefill launches of at most `prefill_rows` rows, verify steps of
-    /// `decode_rows`. Exactly what capacity admission charges.
-    pub fn plan(rank: MimoBmsRank, attention: &[MimoAttention], slots: usize, prefill_rows: usize, decode_rows: usize)
+    /// request slots, unit launches of at most `prefill_rows` rows, a whole prefill
+    /// span of at most `prefill_span` and verify steps of `decode_rows`. Exactly what
+    /// capacity admission charges.
+    pub fn plan(rank: MimoBmsRank, attention: &[MimoAttention], slots: usize, prefill_rows: usize,
+        prefill_span: usize, decode_rows: usize)
         -> Result<Self> {
+        let prefill_span = prefill_span_rows(prefill_span, prefill_rows)?;
         let launch_rows = prefill_rows.max(decode_rows);
         let mut next = 0;
         let layers = attention.iter().map(|&a| (a == MimoAttention::Full).then(|| { next += 1; next - 1 })).collect();
         ensure!(next == rank.layers, "MiMo BMS layers {next} differ from the admitted {}", rank.layers);
-        Ok(Self { rank, staging: rank.staging(slots, decode_rows)?, list: BmsSealList::new(slots, launch_rows)?,
-            launch_rows, layers, storage: Vec::new(), sealers: Vec::new() })
+        Ok(Self { rank, staging: rank.staging(slots, decode_rows)?, banks: MimoSealBanks::new(slots, prefill_span)?,
+            launch_rows, prefill_span, layers, sealer: None, storage: Vec::new() })
     }
 
     /// The BMS layer of model layer `layer` (`None`: a sliding layer).
@@ -143,7 +147,13 @@ impl<'a> MimoBms<'a> {
         };
         let staging = alloc(KV_BMS_STAGING_OWNER, self.staging.bytes()?, "mimo/kv-bms-staging")?;
         let rows = alloc(KV_BMS_LAUNCH_ROWS_OWNER, launch.bytes()?, "mimo/kv-bms-launch-rows")?;
-        let list = alloc(KV_BMS_SEAL_LIST_OWNER, self.list.bytes()?, "mimo/kv-bms-seal-list")?;
+        // Exactly one backing per rank; the two disjoint views become distinct
+        // reserved ordered-upload destinations and retire with this backing.
+        let list = alloc(KV_BMS_SEAL_LIST_OWNER, self.banks.bytes()?, "mimo/kv-bms-seal-list")?;
+        let allocations: usize = cuteafd_ffi::memory_ledger::snapshot().rows.iter().filter(|row|
+            row.key.space == cuteafd_ffi::memory_ledger::Space::Device && row.key.device == device.id
+                && row.key.owner == Some(KV_BMS_SEAL_LIST_OWNER)).map(|row| row.allocations).sum();
+        ensure!(allocations == 1, "MiMo BMS list on GPU {} has {allocations} backings", device.id);
         self.storage.push(RankStorage { staging, rows, list, pools });
         Ok(())
     }
@@ -180,6 +190,7 @@ impl<'a> MimoBms<'a> {
     /// Bind each rank's seal program (`families[rank]`: the program family of its pages) over
     /// its storage, on its stream. Every rank's pages share one geometry.
     pub fn bind(&mut self, programs: &Programs<'a>, families: &[&str], streams: &[*mut c_void]) -> Result<()> {
+        ensure!(self.sealer.is_none(), "MiMo BMS seal binding repeated");
         ensure!(families.len() == self.storage.len() && streams.len() == self.storage.len(),
             "MiMo BMS seal binding needs one family and stream per rank");
         let owner = self.seal_owner()?;
@@ -193,30 +204,62 @@ impl<'a> MimoBms<'a> {
                 Ok(Some(SealLayer { staging: storage.staging.buffer.ptr.wrapping_byte_add(offset),
                     rows: storage.rows.buffer.ptr, pools: vec![*pool] }))
             }).collect::<Result<Vec<_>>>()?;
-            // SAFETY: the stream is the rank's engine stream on `device`; the seal list, staging and
-            // launch rows are this rank's `storage` (checked against admission in `allocate`) and
-            // the pools its full layers' pools, all on `device` and owned by the engine, whose
-            // `bms` (and these sealers within it) drops first; each plane spans every slot's
-            // staging, the widest launch's rows and its whole pool; the programs were bound on
-            // `device` after their geometry check.
-            let rank = unsafe { RankSealer::new(device, stream, program, storage.list.buffer,
-                self.staging_slot_stride()?, layers)? };
-            sealers.push(ProgramSealer::new(vec![rank]));
+            let prefill_bytes = usize::try_from(self.banks.prefill_bytes)?;
+            let commit_bytes = usize::try_from(self.banks.commit_bytes)?;
+            let prefill = crate::shared::prefix::view(storage.list.buffer, 0, prefill_bytes)?;
+            let commit = crate::shared::prefix::view(storage.list.buffer, prefill_bytes, commit_bytes)?;
+            // SAFETY: the rank stream and both views of its single list backing,
+            // staging, launch rows and pools all belong to this device, outlive
+            // the prepared sealer, and span the geometry checked above.
+            let rank = unsafe { PreparedRankSealer::new(device, stream, program, prefill, commit,
+                self.staging_slot_stride()?, layers, self.launch_rows)? };
+            sealers.push(rank);
         }
-        self.sealers = sealers;
+        let _owner = cuteafd_ffi::memory_ledger::owner(KV_BMS_SEAL_UPLOAD_OWNER);
+        let sealer = PreparedProgramSealer::new(sealers)?;
+        let snapshot = cuteafd_ffi::memory_ledger::snapshot();
+        let admitted_pinned = self.banks.bytes()?.checked_mul(u64::try_from(self.storage.len())?)
+            .context("MiMo BMS pinned bytes overflow")?;
+        let allocated_pinned = snapshot.by_owner(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
+            .get(KV_BMS_SEAL_UPLOAD_OWNER).copied().unwrap_or(0) as u64;
+        let allocations: usize = snapshot.rows.iter().filter(|row|
+            row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned
+                && row.key.owner == Some(KV_BMS_SEAL_UPLOAD_OWNER)).map(|row| row.allocations).sum();
+        ensure!(allocated_pinned == admitted_pinned && allocations == 2 * self.storage.len(),
+            "MiMo BMS pinned mirrors allocated {allocated_pinned} B/{allocations} backings != admitted {admitted_pinned} B/{} mirrors",
+            2 * self.storage.len());
+        self.sealer = Some(sealer);
         Ok(())
     }
 
-    /// Rank `rank`'s seal launches.
-    pub fn sealer(&self, rank: usize) -> Result<&dyn BmsPageSealer> {
-        self.sealers.get(rank).map(|sealer| sealer as &dyn BmsPageSealer).context("MiMo BMS seals are not bound")
+    fn prepared(&self) -> Result<&PreparedProgramSealer<'a>> {
+        self.sealer.as_ref().context("MiMo BMS seals are not bound")
     }
 
-    /// Seal `seals` (one commit's completed pages) on every rank; no launch when empty.
-    pub fn seal_commits(&self, seals: &[BmsSeal]) -> Result<()> {
-        if seals.is_empty() { return Ok(()); }
-        for rank in 0..self.storage.len() { seal_commits(self.sealer(rank)?, seals)?; }
-        Ok(())
+    /// Preflight the whole host call, not just the current unit. A multiwave
+    /// span has one admitted member across all its units; a packed call has
+    /// one plan per distinct request member, with its own writer row origin.
+    pub fn plan_prefill(&self, rows: usize, member_slots: &[i32], plans: &[&PrefillSealer])
+        -> Result<PreparedPlan<'_, 'a>> {
+        check_prefill_extent(rows, self.prefill_span, member_slots, self.staging.slots, plans)?;
+        self.prepared()?.plan_prefill(plans)
+    }
+
+    /// Validate the clamp's one closed page per committed request and every rank
+    /// before entering the guarded device submission.
+    pub fn plan_commit(&self, seals: &[BmsSeal]) -> Result<PreparedPlan<'_, 'a>> {
+        let mut slots = std::collections::BTreeSet::new();
+        ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING
+            && usize::try_from(seal.slot).is_ok_and(|slot| slot < self.staging.slots)
+            && slots.insert(seal.slot)), "MiMo BMS commit exceeds its admitted request seals");
+        self.prepared()?.plan_commit(seals)
+    }
+
+    /// Only at a completed host-issue boundary. The existing reserved copy
+    /// protects the pinned mirrors; every reader of the device view is on the
+    /// same rank stream, and no layer hook can call the legacy uploader.
+    pub fn issue<'s>(&'s self, plan: PreparedPlan<'s, 'a>) -> Result<PreparedScope<'s, 'a>> {
+        self.prepared()?.issue(plan)
     }
 
     /// Rank `rank`'s staging slot `slot` (every BMS layer), the bytes a positional mark copies.
@@ -227,10 +270,28 @@ impl<'a> MimoBms<'a> {
     }
 }
 
+/// Pure host admission guard, before either rank may upload the prepared table.
+fn check_prefill_extent(rows: usize, span: usize, members: &[i32], slots: usize, plans: &[&PrefillSealer]) -> Result<()> {
+    ensure!(rows > 0 && rows <= span && !members.is_empty() && !plans.is_empty(),
+        "MiMo BMS prefill exceeds the admitted call span or has no member");
+    ensure!(members.len() == 1 || members.len() == plans.len(),
+        "MiMo BMS packed call needs one plan per member");
+    let mut seen = std::collections::BTreeSet::new();
+    ensure!(members.iter().all(|&slot| usize::try_from(slot).is_ok_and(|slot| slot < slots)
+        && seen.insert(slot)), "MiMo BMS prefill member slots differ from admission");
+    for (index, plan) in plans.iter().enumerate() {
+        let slot = members[if members.len() == 1 { 0 } else { index }];
+        let [before, after] = plan.lists();
+        ensure!(before.iter().chain(after).all(|seal| seal.slot == slot),
+            "MiMo BMS prefill plan has a different member slot");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
+    use crate::shared::bms_seal::{seal_commits, RecordingSealer, SealSite};
     use crate::shared::draft::length::DraftLength;
 
     /// The engine's BMS layers are the full-attention layers in model order; every sliding
@@ -242,7 +303,7 @@ mod tests {
             .unwrap();
         let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m), sliding: MimoKvLayout::Fp8.into() };
         let rank = MimoBmsRank::new(&cfg, kv, cfg.layers).unwrap();
-        let bms = MimoBms::plan(rank, &cfg.attention[..cfg.layers], 4, 4096, 64).unwrap();
+        let bms = MimoBms::plan(rank, &cfg.attention[..cfg.layers], 4, 4096, 16384, 64).unwrap();
         let mut next = 0;
         for (layer, attention) in cfg.attention[..cfg.layers].iter().enumerate() {
             match attention {
@@ -251,8 +312,30 @@ mod tests {
             }
         }
         assert_eq!(next, rank.layers);
-        assert!(MimoBms::plan(rank, &cfg.attention[..cfg.layers - 1], 4, 4096, 64).is_err()
+        assert!(MimoBms::plan(rank, &cfg.attention[..cfg.layers - 1], 4, 4096, 16384, 64).is_err()
             || cfg.attention[cfg.layers - 1] == MimoAttention::Sliding, "the admitted layers must match");
+    }
+
+    #[test]
+    fn prepared_host_call_enforces_admitted_span_and_distinct_member_slots() -> Result<()> {
+        let mut first = PrefillSealer::default();
+        first.member(0, &[5], PAGE_ROWS, 0..64, 64, 0)?;
+        let mut second = PrefillSealer::default();
+        second.member(1, &[7, 6], PAGE_ROWS, 64..128, 128, 0)?;
+        // One plan per member; the existing per-member writer origins are retained.
+        let plans = [&first, &second];
+        check_prefill_extent(128, 128, &[0, 1], 2, &plans)?;
+        assert!(check_prefill_extent(129, 128, &[0, 1], 2, &plans).is_err());
+        assert!(check_prefill_extent(128, 128, &[0, 0], 2, &plans).is_err());
+        assert!(check_prefill_extent(128, 128, &[0, 2], 2, &plans).is_err());
+        assert!(check_prefill_extent(128, 128, &[1, 0], 2, &plans).is_err());
+        assert!(check_prefill_extent(128, 128, &[0, 1], 2, &[&first]).is_err());
+        // A span may use many units of the same request; only their immutable
+        // tables vary, not the admitted request slot.
+        let mut later = PrefillSealer::default();
+        later.member(0, &[5, 9], PAGE_ROWS, 64..128, 128, 0)?;
+        check_prefill_extent(128, 128, &[0], 2, &[&first, &later])?;
+        Ok(())
     }
 
     fn placement(len: usize, pages: usize) -> MimoPlacement {

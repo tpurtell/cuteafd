@@ -139,7 +139,7 @@ pub use kv_cache::{
     bms_block_mean, BmsHeaderPlane, BmsPageLayout, BmsStaging, GqaBmsHeader, GqaBmsKvLayout, PrefillSeals, SealKvI4,
     KV_BMS_BLOCK_ROWS,
     KV_BMS_MLA_CHANNELS,
-    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ENTRY_BYTES, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ENTRY_BYTES, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER, KV_BMS_PREPARED_SEAL_ENTRY_BYTES, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
 };
 pub use kv_cache::{
     KvByteRange, DraftIntKvLayout, DraftRing, GqaIntPlaneRecord, GqaIntRowRecord, GqaIntSection, GqaPlaneIntKvLayout,

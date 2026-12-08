@@ -557,7 +557,7 @@ fn mimo_split_links_charge_decode_and_each_prefill_return_slot() {
         for waves in [1usize, 2, 3] {
             for input in [MimoExpertInput::Fp8, MimoExpertInput::Bf16, MimoExpertInput::Bf16Decode] {
                 let host = admission::future_host_workspaces(&cfg, rows, waves, 2, 0, 4096, 6,
-                    input, MimoKvFormats::default(), MimoPrefillOutput::LastRow, true, 0, 0).unwrap();
+                    input, MimoKvFormats::default(), MimoPrefillOutput::LastRow, true, 0, 0, 20, 16384).unwrap();
                 let bytes = |name: &str| host.iter().find(|(n, _)| n == name).unwrap().1;
                 let ingress = match input { MimoExpertInput::Fp8 => SparkIngress::Fp8K32,
                     MimoExpertInput::Bf16 => SparkIngress::Bf16,

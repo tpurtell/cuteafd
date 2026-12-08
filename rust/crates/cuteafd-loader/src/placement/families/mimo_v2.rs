@@ -216,6 +216,7 @@ mod tests {
             cfg, layers: 4, kv: MimoKvFormats::default(), mtp_stages: 0, context,
             pool: crate::placement::prepare_pool(crate::placement::PoolFacts::new(context, Some(context), spark.pool_unit_rows)).unwrap(),
             prefill: crate::placement::planner::PrefillShape { rows: 4096, waves: 3 },
+            prefill_span_rows: 16384, rings: 20,
             lanes: 3, embedding: crate::placement::planner::EmbeddingHome::Device(0),
             gpus: ranks, spark_ranks: 6,
             experts: vec![None, Some(cost), Some(cost), Some(cost)],

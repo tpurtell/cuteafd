@@ -375,10 +375,10 @@ mod tests {
         }
         let one = super::super::admission::future_host_workspaces(&cfg, 4096, 2, 1, 1 << 20,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0).unwrap();
+            true, 256, 0, 20, 16384).unwrap();
         let two = super::super::admission::future_host_workspaces(&cfg, 4096, 2, 2, 1 << 20,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0).unwrap();
+            true, 256, 0, 20, 16384).unwrap();
         for kind in ["prefill.ordered-tables", "decode.ordered-tables"] {
             let sum = |demands: &[(String, u64)]| demands.iter().filter(|(name, _)| name.ends_with(kind))
                 .map(|(_, bytes)| bytes).sum::<u64>();
@@ -388,7 +388,41 @@ mod tests {
         assert!(two.iter().any(|(name, bytes)| name == "mimo/transport/rdma-rings" && *bytes > 0));
         assert!(super::super::admission::future_host_workspaces(&cfg, usize::MAX, 4, 2, u64::MAX,
             1 << 20, 6, MimoExpertInput::Fp8, MimoKvFormats::default(), MimoPrefillOutput::LastRow,
-            true, 256, 0).is_err());
+            true, 256, 0, 20, 16384).is_err());
+    }
+
+    #[test]
+    fn prepared_seal_mirrors_charge_once_per_rank_not_wave_or_layer() {
+        for json in [mimo_pro_config(), mimo_flash_config()] {
+            let cfg = MimoV2Config::from_hf(&json).unwrap();
+            for (rings, span) in [(1, 4096), (20, 16384), (64, 8192)] {
+                for waves in [1, 2, 4] {
+                    for ranks in [1, 2] {
+                        let demands = |kv| super::super::admission::future_host_workspaces(
+                            &cfg, 4096, waves, ranks, 1 << 20, 1 << 20, 6,
+                            MimoExpertInput::Fp8, kv, MimoPrefillOutput::LastRow,
+                            true, 256, 0, rings, span).unwrap();
+                        let legacy = demands(MimoKvFormats::default());
+                        assert!(!legacy.iter().any(|(name, _)| name.contains("/bms-seal-upload.")));
+                        let bms = demands(MimoKvFormats {
+                            full: cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4m),
+                            ..MimoKvFormats::default()
+                        });
+                        let mirrors = bms.iter().filter(|(name, _)| name.contains("/bms-seal-upload."))
+                            .collect::<Vec<_>>();
+                        assert_eq!(mirrors.len(), 2 * ranks);
+                        for rank in 0..ranks {
+                            assert_eq!(mirrors.iter().find(|(name, _)| name ==
+                                &format!("mimo/owner-{rank}/bms-seal-upload.prefill")).unwrap().1,
+                                ((rings + span / 64) * 8) as u64);
+                            assert_eq!(mirrors.iter().find(|(name, _)| name ==
+                                &format!("mimo/owner-{rank}/bms-seal-upload.commit")).unwrap().1,
+                                (rings * 8) as u64);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
