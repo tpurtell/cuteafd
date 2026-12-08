@@ -422,6 +422,53 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 "Check checkpoint core headers and selected MC view.",
             )
         })?;
+    if request.decode_rows > 64 {
+        let fp8_layouts: Vec<(&str, &crate::formats::native_attention::NativeLayout)> = targets
+            .iter()
+            .flat_map(|target| target.fp8.iter().map(|(stem, layout)| (stem.as_str(), layout)))
+            .collect();
+        let draft_tp = request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 });
+        match request.manifest_path {
+            Some(manifest_path) => {
+                crate::families::hy4_records::require_hy4_wide_decode_installed(
+                    manifest_path,
+                    gpus,
+                    request.kv_format,
+                    context_split,
+                    draft_tp,
+                    request.decode_rows as usize,
+                    &fp8_layouts,
+                )
+                .map_err(|error| {
+                    refused(
+                        format!("Hy4 DECODE_ROWS={} manifest check refused: {error:#}", request.decode_rows),
+                        "Use a build that exports Hy4 m128 wide decode programs, or set DECODE_ROWS=64.",
+                    )
+                })?;
+            }
+            None if matches!(request.coordinator, Coordinator::Measured { .. }) => {
+                return Err(refused(
+                    format!("Hy4 DECODE_ROWS={} serving requires an installed PROGRAMS.json manifest", request.decode_rows),
+                    "Supply --manifest pointing to a PROGRAMS.json containing Hy4 m128 programs, or set DECODE_ROWS=64.",
+                ));
+            }
+            None => {
+                // No-manifest offline estimation: validate FP8 shapes/row ceilings without requiring PROGRAMS.json.
+                crate::families::hy4_records::validate_hy4_native_fp8_decode(
+                    "Hy4",
+                    &fp8_layouts,
+                    request.decode_rows as usize,
+                    None,
+                )
+                .map_err(|error| {
+                    refused(
+                        format!("Hy4 DECODE_ROWS={} native FP8 validation refused: {error:#}", request.decode_rows),
+                        "Use supported fp8-compact shapes or DECODE_ROWS=64.",
+                    )
+                })?;
+            }
+        }
+    }
 
     let context_tokens = if request.context_tokens == 0 {
         cfg.max_position as u64

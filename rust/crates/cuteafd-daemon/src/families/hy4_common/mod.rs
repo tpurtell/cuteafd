@@ -5,6 +5,7 @@
 //! and golden scoring helpers so `hy4` and `hy4_flash` share one implementation
 //! without copy-paste.
 
+use crate::shared::token_io::DeviceLogits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, ProgramSpec, Programs};
 use cuteafd_loader::families::hy4_records::RecordPrograms;
@@ -48,6 +49,103 @@ pub(crate) enum StepPhase {
 impl StepPhase {
     pub(crate) const fn from_decode(decode: bool) -> Self {
         if decode { Self::Decode } else { Self::Prefill }
+    }
+}
+
+/// Build the ordered `(src_row_off, dst_row_off, count)` tile schedule for `total_rows`
+/// projected in `<= tile_rows` (`HEAD_TILE_ROWS = 64`) chunks.
+///
+/// - When `retain_contiguous` is true (decode/verify/score), each tile writes into its own
+///   disjoint destination slice `dst_row_off = src_row_off` inside rank 0's `head_logits_f32`
+///   backing (`head_logits_rows(decode_rows)` rows), so all tiles remain live contiguously.
+/// - When `retain_contiguous` is false (streaming prefill scoring / golden spans), each tile
+///   reuses `dst_row_off = 0` and is consumed by the callback before the next tile runs.
+pub(crate) fn head_tile_plan(
+    total_rows: usize,
+    tile_rows: usize,
+    retain_contiguous: bool,
+) -> Result<Vec<(usize, usize, usize)>> {
+    ensure!(tile_rows > 0, "Hy4 head tile width must be positive");
+    let mut plan = Vec::with_capacity(total_rows.div_ceil(tile_rows));
+    for src_off in (0..total_rows).step_by(tile_rows) {
+        let count = (total_rows - src_off).min(tile_rows);
+        let dst_off = if retain_contiguous { src_off } else { 0 };
+        plan.push((src_off, dst_off, count));
+    }
+    Ok(plan)
+}
+
+/// Fail-closed collector joining multi-tile `DeviceLogits` slices produced into a single
+/// contiguous device backing (`head_logits_f32`) in exact row order `0..total_rows`.
+///
+/// Refuses silent tile overwrites (e.g. a second tile reusing offset 0), gaps, misordered
+/// callbacks, mismatched vocabulary/stride/stream metadata, or truncated final row counts.
+#[derive(Default)]
+pub(crate) struct ContiguousLogits {
+    accumulated: Option<DeviceLogits>,
+}
+
+impl ContiguousLogits {
+    pub(crate) fn push(&mut self, row_off: usize, tile: DeviceLogits) -> Result<()> {
+        ensure!(
+            tile.rows > 0 && tile.vocab > 0 && tile.stride >= tile.vocab && tile.greedy.is_none(),
+            "Hy4 logits tile has invalid extent or unexpected greedy payload (rows={}, vocab={}, stride={})",
+            tile.rows,
+            tile.vocab,
+            tile.stride
+        );
+        match &mut self.accumulated {
+            None => {
+                ensure!(
+                    row_off == 0,
+                    "Hy4 first contiguous logits tile started at row {row_off}, expected 0"
+                );
+                self.accumulated = Some(tile);
+            }
+            Some(acc) => {
+                ensure!(
+                    row_off == acc.rows,
+                    "Hy4 logits tile row offset {row_off} breaks contiguity at accumulated rows {}",
+                    acc.rows
+                );
+                ensure!(
+                    tile.vocab == acc.vocab
+                        && tile.stride == acc.stride
+                        && tile.stream == acc.stream,
+                    "Hy4 logits tile metadata mismatch across tiles"
+                );
+                let byte_offset = acc
+                    .rows
+                    .checked_mul(acc.stride)
+                    .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
+                    .context("Hy4 contiguous logits byte offset overflow")?;
+                let expected_ptr = acc.ptr.wrapping_byte_add(byte_offset);
+                ensure!(
+                    tile.ptr == expected_ptr,
+                    "Hy4 logits tile pointer {:p} is not contiguous with backing {:p} + {byte_offset} B (possible tile overwrite)",
+                    tile.ptr,
+                    acc.ptr
+                );
+                acc.rows = acc
+                    .rows
+                    .checked_add(tile.rows)
+                    .context("Hy4 contiguous logits row count overflow")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, expected_rows: usize) -> Result<DeviceLogits> {
+        ensure!(expected_rows > 0, "Hy4 contiguous logits requires positive row count");
+        let logits = self
+            .accumulated
+            .context("Hy4 decode produced no logits tiles")?;
+        ensure!(
+            logits.rows == expected_rows,
+            "Hy4 decode produced {} logits rows, expected {expected_rows}",
+            logits.rows
+        );
+        Ok(logits)
     }
 }
 
@@ -130,6 +228,117 @@ mod tests {
             json!({"hidden": 6144, "experts": 256, "skinny_max_rows": 64, "exact_row_cap": 64}),
         );
         assert!(validate_router_spec(&wrong_shape, 3072, 512).is_err());
+    }
+
+    #[test]
+    fn head_tile_plan_separates_contiguous_decode_from_streaming_suffix() -> Result<()> {
+        assert_eq!(head_tile_plan(1, 64, true)?, vec![(0, 0, 1)]);
+        assert_eq!(head_tile_plan(64, 64, true)?, vec![(0, 0, 64)]);
+        assert_eq!(head_tile_plan(65, 64, true)?, vec![(0, 0, 64), (64, 64, 1)]);
+        assert_eq!(head_tile_plan(128, 64, true)?, vec![(0, 0, 64), (64, 64, 64)]);
+        // Streaming prefill scoring reuses destination row 0 for each tile.
+        assert_eq!(head_tile_plan(65, 64, false)?, vec![(0, 0, 64), (64, 0, 1)]);
+        assert_eq!(head_tile_plan(128, 64, false)?, vec![(0, 0, 64), (64, 0, 64)]);
+        assert_eq!(head_tile_plan(0, 64, true)?, vec![]);
+        assert!(head_tile_plan(64, 0, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_logits_retains_ordered_multi_tile_rows_for_65_and_128() -> Result<()> {
+        let vocab = 16usize;
+        let stream = std::ptr::null_mut();
+        for total_rows in [1usize, 64, 65, 97, 128] {
+            let mut backing = vec![-1.0f32; total_rows * vocab];
+            let base_ptr = backing.as_mut_ptr();
+            let mut acc = ContiguousLogits::default();
+            for (src_off, dst_off, count) in head_tile_plan(total_rows, 64, true)? {
+                assert_eq!(src_off, dst_off);
+                for local_row in 0..count {
+                    let row = src_off + local_row;
+                    for col in 0..vocab {
+                        backing[(dst_off + local_row) * vocab + col] = (row * 1000 + col) as f32;
+                    }
+                }
+                let tile = DeviceLogits {
+                    ptr: base_ptr.wrapping_add(dst_off * vocab).cast(),
+                    rows: count,
+                    vocab,
+                    stride: vocab,
+                    stream,
+                    greedy: None,
+                };
+                acc.push(src_off, tile)?;
+            }
+            let merged = acc.finish(total_rows)?;
+            assert_eq!(merged.ptr, base_ptr.cast());
+            assert_eq!(merged.rows, total_rows);
+            assert_eq!(merged.vocab, vocab);
+            assert_eq!(merged.stride, vocab);
+            // Read back EVERY row across ALL tiles via merged.ptr to verify exact order and zero truncation.
+            let out = unsafe { std::slice::from_raw_parts(merged.ptr.cast::<f32>(), merged.rows * merged.stride) };
+            for row in 0..total_rows {
+                for col in 0..vocab {
+                    assert_eq!(
+                        out[row * vocab + col],
+                        (row * 1000 + col) as f32,
+                        "row {row} col {col} corrupted at total_rows={total_rows}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_logits_rejects_overwrite_gap_order_and_truncation() {
+        let vocab = 8usize;
+        let mut backing = vec![0.0f32; 128 * vocab];
+        let base_ptr = backing.as_mut_ptr();
+        let make = |dst_off: usize, rows: usize| DeviceLogits {
+            ptr: base_ptr.wrapping_add(dst_off * vocab).cast(),
+            rows,
+            vocab,
+            stride: vocab,
+            stream: std::ptr::null_mut(),
+            greedy: None,
+        };
+
+        // 1. Rejects silent offset-0 overwrite (the old 64-row overwrite bug).
+        let mut overwrite = ContiguousLogits::default();
+        overwrite.push(0, make(0, 64)).unwrap();
+        assert!(overwrite.push(64, make(0, 1)).is_err());
+
+        // 2. Rejects non-contiguous pointer gap.
+        let mut gap = ContiguousLogits::default();
+        gap.push(0, make(0, 64)).unwrap();
+        assert!(gap.push(64, make(65, 1)).is_err());
+
+        // 3. Rejects out-of-order row_off or non-zero first row_off.
+        let mut bad_start = ContiguousLogits::default();
+        assert!(bad_start.push(64, make(64, 1)).is_err());
+        let mut bad_order = ContiguousLogits::default();
+        bad_order.push(0, make(0, 64)).unwrap();
+        assert!(bad_order.push(63, make(64, 1)).is_err());
+
+        // 4. Rejects truncated final row count and empty accumulation.
+        let mut truncated = ContiguousLogits::default();
+        truncated.push(0, make(0, 64)).unwrap();
+        assert!(truncated.finish(65).is_err());
+        assert!(ContiguousLogits::default().finish(1).is_err());
+
+        // 5. Rejects mismatched vocab / stride / stream / greedy.
+        let mut bad_meta = ContiguousLogits::default();
+        bad_meta.push(0, make(0, 64)).unwrap();
+        let mut wrong_vocab = make(64, 1);
+        wrong_vocab.vocab = vocab + 1;
+        assert!(bad_meta.push(64, wrong_vocab).is_err());
+        let mut wrong_stream = make(64, 1);
+        wrong_stream.stream = std::ptr::dangling_mut();
+        assert!(bad_meta.push(64, wrong_stream).is_err());
+        let mut has_greedy = make(0, 64);
+        has_greedy.greedy = Some((std::ptr::dangling(), std::ptr::dangling()));
+        assert!(ContiguousLogits::default().push(0, has_greedy).is_err());
     }
 }
 

@@ -1565,3 +1565,125 @@ fn hy4_flash_bms_plans_charge_the_open_page_staging_and_need_their_kernels() {
         }
     }
 }
+
+#[test]
+fn hy4_flash_planner_wide_decode_128_refuses_narrow_manifest_including_bf16_and_fp8() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::records::{record_programs_for_rows, KvFormats};
+    use crate::families::hy4_records::{exported_manifest, wide_hy4_flash_manifest, RecordScope};
+    use cuteafd_core::MlaKvLayout;
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+
+    for gpus in [1usize, 2] {
+        let context_split = gpus == 2;
+        let scope = RecordScope { gpus, context_split, draft_tp: None };
+        for formats in [
+            KvFormats { dsa: MlaKvLayout::Bf16, swa: MlaKvLayout::Bf16 },
+            KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 },
+            KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 },
+            KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 },
+        ] {
+            let narrow_json = exported_manifest(&record_programs_for_rows(formats, scope, 64));
+            std::fs::write(&manifest, narrow_json.to_string())?;
+
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = gpus;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.hy4_flash_kv = formats;
+
+            // Narrow (m64-only) manifest accepted at decode_rows=64, refused at decode_rows=128
+            // across BF16, FP8, and integer KV (never skipping float formats!).
+            let r64 = input.plan(&PlanOptions {
+                coordinator_budget_bytes: host.gpu_bytes,
+                placement: ExpertPlacement::Local,
+                draft_ownership: Some(DraftOwnership::None),
+                decode_rows: Some(64),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout.clone()),
+                ..Default::default()
+            })?;
+            assert!(r64.placement_supported && r64.fits, "gpus={gpus} {formats:?} m64: {:?}", r64.hints);
+
+            let r128_narrow = input.plan(&PlanOptions {
+                coordinator_budget_bytes: host.gpu_bytes,
+                placement: ExpertPlacement::Local,
+                draft_ownership: Some(DraftOwnership::None),
+                decode_rows: Some(128),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout.clone()),
+                ..Default::default()
+            })?;
+            let hints = format!("{:?}", r128_narrow.hints);
+            let expected_hint = if formats.has_int() {
+                format!("{}_mla_swa_decode_{}_m128", if gpus == 1 { "hy4f" } else { "hy4f2" }, formats.swa.program_tag())
+            } else {
+                "manifest check refused".to_string()
+            };
+            assert!(
+                !r128_narrow.placement_supported && hints.contains(&expected_hint),
+                "gpus={gpus} {formats:?} must refuse narrow manifest at decode_rows=128 ({expected_hint}): {hints}"
+            );
+
+            // Complete wide (m128) manifest admitted at decode_rows=128.
+            let wide_json = wide_hy4_flash_manifest(formats, scope, &[]);
+            std::fs::write(&manifest, wide_json.to_string())?;
+            let r128_wide = input.plan(&PlanOptions {
+                coordinator_budget_bytes: host.gpu_bytes,
+                placement: ExpertPlacement::Local,
+                draft_ownership: Some(DraftOwnership::None),
+                decode_rows: Some(128),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout.clone()),
+                ..Default::default()
+            })?;
+            assert!(r128_wide.placement_supported && r128_wide.fits, "gpus={gpus} {formats:?} wide m128: {:?}", r128_wide.hints);
+
+            // Dropping the SWA decode m128 symbol specifically must refuse BF16, FP8, and integer KV alike.
+            let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
+            let swa_sym = format!("{prefix}_mla_swa_decode_{}_m128", formats.swa.program_tag());
+            let mut without_swa = wide_json.clone();
+            without_swa["programs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|e| e["name"].as_str() != Some(swa_sym.as_str()));
+            std::fs::write(&manifest, without_swa.to_string())?;
+            let r128_no_swa = input.plan(&PlanOptions {
+                coordinator_budget_bytes: host.gpu_bytes,
+                placement: ExpertPlacement::Local,
+                draft_ownership: Some(DraftOwnership::None),
+                decode_rows: Some(128),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout),
+                ..Default::default()
+            })?;
+            let no_swa_hints = format!("{:?}", r128_no_swa.hints);
+            assert!(
+                !r128_no_swa.placement_supported && no_swa_hints.contains(&swa_sym),
+                "gpus={gpus} {formats:?} missing {swa_sym} must fail closed: {no_swa_hints}"
+            );
+        }
+    }
+
+    // Offline no-manifest estimation still works when no installed manifest is supplied.
+    if !std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json").is_file() {
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 1;
+        let mut offline_layout = host.layout();
+        offline_layout.workspace_manifest = None;
+        offline_layout.hy4_flash_kv = KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 };
+        let offline = input.plan(&PlanOptions {
+            coordinator_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::from_spark_ranks(4),
+            draft_ownership: Some(DraftOwnership::None),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(offline_layout),
+            ..Default::default()
+        })?;
+        assert!(offline.placement_supported && offline.fits, "offline no-manifest m128: {:?}", offline.hints);
+    }
+    Ok(())
+}

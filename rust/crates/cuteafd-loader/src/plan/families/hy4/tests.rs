@@ -901,27 +901,58 @@ fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result
         }
     }
 
-    // 2. DECODE_ROWS=128 is admitted with integer KV; DECODE_ROWS > 128 remains structurally refused.
+    // 2. DECODE_ROWS=128 refuses narrow (m64-only) manifests fail-closed and admits only with
+    // complete wide (m128) installed manifests; DECODE_ROWS > 128 remains structurally refused.
     for fmt in int_formats {
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = 2;
-        let mut layout = host.layout();
-        layout.workspace_manifest = Some(manifest.clone());
-        layout.mla_kv = fmt;
+        let mut narrow_layout = host.layout();
+        narrow_layout.workspace_manifest = Some(manifest.clone());
+        narrow_layout.mla_kv = fmt;
+        let narrow_64 = input.plan(&PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            decode_rows: Some(64),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(narrow_layout.clone()),
+            ..Default::default()
+        })?;
+        assert!(narrow_64.placement_supported && narrow_64.fits, "DECODE_ROWS=64 must be admitted on narrow manifest for {fmt}: {:?}", narrow_64.hints);
+        let narrow_128 = input.plan(&PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(narrow_layout.clone()),
+            ..Default::default()
+        })?;
+        let narrow_hints = format!("{:?}", narrow_128.hints);
+        assert!(
+            !narrow_128.placement_supported && narrow_hints.contains("hy42_router_m128"),
+            "DECODE_ROWS=128 must fail closed on narrow manifest for {fmt}: {narrow_hints}"
+        );
+
+        let wide_manifest = dir.path().join(format!("wide-hy4-{}.json", fmt.program_tag()));
+        let wide_json = crate::families::hy4_records::wide_hy4_manifest(
+            fmt,
+            crate::families::hy4_records::RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+            &[],
+        );
+        std::fs::write(&wide_manifest, wide_json.to_string())?;
+        let mut wide_layout = narrow_layout;
+        wide_layout.workspace_manifest = Some(wide_manifest);
         let admitted_opts = PlanOptions {
             placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
             decode_rows: Some(128),
             vision: crate::plan::MediaMode::Off,
-            layout: Some(layout.clone()),
+            layout: Some(wide_layout.clone()),
             ..Default::default()
         };
         let report = input.plan(&admitted_opts)?;
-        assert!(report.placement_supported && report.fits, "DECODE_ROWS=128 must be admitted for {fmt}: {:?}", report.hints);
+        assert!(report.placement_supported && report.fits, "DECODE_ROWS=128 must be admitted with wide manifest for {fmt}: {:?}", report.hints);
         let refused_opts = PlanOptions {
             placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
             decode_rows: Some(256),
             vision: crate::plan::MediaMode::Off,
-            layout: Some(layout),
+            layout: Some(wide_layout),
             ..Default::default()
         };
         assert!(input.plan(&refused_opts).is_err(), "DECODE_ROWS=256 must be refused for {fmt}");
@@ -1192,5 +1223,87 @@ fn hy4_bms_pages_need_their_programs_and_charge_staging_operands_and_marks() -> 
     // BMS pages add four 272 B block headers per 64 records.
     assert_eq!(crate::families::hy4::execution::CacheLayout::new(MlaKvLayout::I4m, 78, 21)?.kv_page_bytes, 64 * 416 + 4 * 272);
     assert_eq!(crate::families::hy4::execution::CacheLayout::new(MlaKvLayout::I4mRopeI8, 78, 21)?.kv_page_bytes, 64 * 352 + 4 * 272);
+    Ok(())
+}
+
+#[test]
+fn hy4_planner_wide_decode_128_refuses_narrow_manifest_including_bf16_and_fp8() -> anyhow::Result<()> {
+    use crate::families::hy4_records::{wide_hy4_manifest, RecordScope};
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, narrow_manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+
+    for gpus in [1usize, 2] {
+        let context_split = gpus == 2;
+        let draft_tp = Some(gpus);
+        for kv in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = gpus;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(narrow_manifest.clone());
+            layout.mla_kv = kv;
+            layout.tp2_dflash = gpus == 2;
+
+            // Narrow (m64-only) manifest accepted for decode_rows=64, refused for decode_rows=128 (incl. BF16 & FP8).
+            let r64 = input.plan(&PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+                draft_ownership: Some(DraftOwnership::BundledDfly2),
+                decode_rows: Some(64),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout.clone()),
+                ..Default::default()
+            })?;
+            assert!(r64.placement_supported && r64.fits, "gpus={gpus} kv={kv} m64: {:?}", r64.hints);
+
+            let r128_narrow = input.plan(&PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+                draft_ownership: Some(DraftOwnership::BundledDfly2),
+                decode_rows: Some(128),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout.clone()),
+                ..Default::default()
+            })?;
+            let hints = format!("{:?}", r128_narrow.hints);
+            assert!(
+                !r128_narrow.placement_supported && hints.contains("manifest check refused"),
+                "gpus={gpus} kv={kv} must refuse narrow manifest at decode_rows=128: {hints}"
+            );
+
+            // Complete wide (m128) manifest admitted for decode_rows=128.
+            let wide_path = dir.path().join(format!("wide-hy4-g{gpus}-{}.json", kv.program_tag()));
+            let wide_json = wide_hy4_manifest(kv, RecordScope { gpus, context_split, draft_tp }, &[]);
+            std::fs::write(&wide_path, wide_json.to_string())?;
+            let mut wide_layout = layout.clone();
+            wide_layout.workspace_manifest = Some(wide_path);
+            let r128_wide = input.plan(&PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+                draft_ownership: Some(DraftOwnership::BundledDfly2),
+                decode_rows: Some(128),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(wide_layout),
+                ..Default::default()
+            })?;
+            assert!(r128_wide.placement_supported && r128_wide.fits, "gpus={gpus} kv={kv} wide m128: {:?}", r128_wide.hints);
+        }
+    }
+
+    // Offline no-manifest estimation still works for BF16/FP8 when no installed manifest is supplied.
+    if !std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json").is_file() {
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 1;
+        let mut offline_layout = host.layout();
+        offline_layout.workspace_manifest = None;
+        offline_layout.mla_kv = MlaKvLayout::Fp8;
+        let offline = input.plan(&PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(offline_layout),
+            ..Default::default()
+        })?;
+        assert!(offline.placement_supported && offline.fits, "offline no-manifest m128: {:?}", offline.hints);
+    }
     Ok(())
 }

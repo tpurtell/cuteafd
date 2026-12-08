@@ -24,7 +24,7 @@ use super::weights::Hy4RankWeights;
 use crate::families::hy4_common::bms::{self as bms, BmsCache, BmsRank, SealMember};
 use cuteafd_loader::families::hy4_bms::BmsOwners;
 use crate::families::hy4_common::native::{Hy4NativeScratch, HY4_NATIVE_TAGS};
-use crate::families::hy4_common::StepPhase;
+use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::distributed_head::Handoff;
@@ -55,7 +55,7 @@ use cuteafd_loader::families::hy4::execution::{
     context_commit_limit, hy4_context_buffers, hy4_dsa_partial_scratch_bytes,
     hy4_peer_ffn_routed_offset, hy4_peer_slot_sizes, mla_split_scratch_bytes,
     wave_metadata_layout_for_rank, ContextStagingLayout, IndexTopkScratch, SharedScratchLayout,
-    WaveScratchLayout, CONTEXT_COMMIT_PLANES, INDEX_PAGE_BYTES, WAVE_METADATA,
+    WaveScratchLayout, CONTEXT_COMMIT_PLANES, HEAD_TILE_ROWS, INDEX_PAGE_BYTES, WAVE_METADATA,
     WAVE_METADATA_CONTEXT,
 };
 use cuteafd_loader::families::hy4::Hy4Config;
@@ -95,7 +95,12 @@ const PEER_SLOT_FFN: usize = 1;
 pub(crate) enum HeadMode {
     None,
     LastPerSeq,
+    /// Stream `<= HEAD_TILE_ROWS`-row tiles starting from `first_row` through `head_logits_f32[0..count]`
+    /// (for prefill scoring / golden spans that consume each tile before the next reuses row 0).
     Suffix(usize),
+    /// Project all `0..batch.rows` (`<= decode_rows <= head_logits_rows`) in `<= HEAD_TILE_ROWS`-row
+    /// tiles into disjoint contiguous slices `head_logits_f32[tile_off .. tile_off + count]`.
+    Contiguous,
 }
 
 fn routed_f32_input(
@@ -5077,12 +5082,31 @@ impl<'a> Hy4Engine<'a> {
     }
 
     fn project_head_tile(&self, wave_slot: usize, y_row_off: usize, count: usize) -> Result<DeviceLogits> {
+        self.project_head_tile_at(wave_slot, y_row_off, 0, count)
+    }
+
+    fn project_head_tile_at(
+        &self,
+        wave_slot: usize,
+        y_row_off: usize,
+        dst_row_off: usize,
+        count: usize,
+    ) -> Result<DeviceLogits> {
         let r0 = &self.ranks[0];
         let input = slice_buf(r0.waves[wave_slot].y.buffer, y_row_off * H * 2, count * H * 2)?;
-        self.project_head_buf(input, count)
+        self.project_head_buf_at(input, dst_row_off, count)
     }
 
     fn project_head_buf(&self, input: CuteafdDeviceBuffer, count: usize) -> Result<DeviceLogits> {
+        self.project_head_buf_at(input, 0, count)
+    }
+
+    fn project_head_buf_at(
+        &self,
+        input: CuteafdDeviceBuffer,
+        dst_row_off: usize,
+        count: usize,
+    ) -> Result<DeviceLogits> {
         ensure!(count > 0 && count <= 64, "Hy4 head tile count {count} outside 1..=64");
         let r0 = &self.ranks[0];
         let vocab = self.cfg.vocab_size;
@@ -5092,12 +5116,10 @@ impl<'a> Hy4Engine<'a> {
             .as_ref()
             .context("Hy4 rank 0 missing head_logits_f32")?
             .buffer;
+        let dst_pitch = vocab * 4;
+        let dst_out = slice_buf(head_out, dst_row_off * dst_pitch, count * dst_pitch)?;
         if self.ranks.len() == 1 {
-            let out_buf = CuteafdDeviceBuffer {
-                bytes: count * vocab * 4,
-                ..head_out
-            };
-            r0.device.run(|| launch_rank_lm_head(r0, count, input, out_buf))?;
+            r0.device.run(|| launch_rank_lm_head(r0, count, input, dst_out))?;
         } else {
             let r1 = &self.ranks[1];
             let w1 = &r1.waves[0];
@@ -5124,12 +5146,12 @@ impl<'a> Hy4Engine<'a> {
                 || launch_rank_lm_head(r0, count, input, out0_buf),
                 || launch_rank_lm_head(r1, count, x1_buf, out1_buf),
                 || {
-                    let dst_pitch = vocab * 4;
                     let src_pitch = local_v * 4;
-                    // SAFETY: rank 0 and rank 1 projections finished before gather; disjoint columns.
+                    // SAFETY: rank 0 and rank 1 projections finished before gather; disjoint columns
+                    // inside the admitted `dst_row_off..dst_row_off + count` slice of `head_logits_f32`.
                     unsafe {
                         r0.device.library.copy_d2d_2d_async(
-                            head_out,
+                            dst_out,
                             dst_pitch,
                             out0_buf,
                             src_pitch,
@@ -5139,16 +5161,16 @@ impl<'a> Hy4Engine<'a> {
                         )?;
                     }
                     let dst_right = CuteafdDeviceBuffer {
-                        ptr: head_out.ptr.cast::<u8>().wrapping_add(src_pitch).cast(),
-                        bytes: head_out.bytes - src_pitch,
-                        ..head_out
+                        ptr: dst_out.ptr.cast::<u8>().wrapping_add(src_pitch).cast(),
+                        bytes: dst_out.bytes - src_pitch,
+                        ..dst_out
                     };
                     handoff.copy_columns(dst_right, out1_buf, count, dst_pitch, src_pitch, src_pitch)
                 },
             )?;
         }
         Ok(DeviceLogits {
-            ptr: head_out.ptr,
+            ptr: dst_out.ptr,
             rows: count,
             vocab,
             stride: vocab,
@@ -5178,8 +5200,16 @@ impl<'a> Hy4Engine<'a> {
             };
             let skip_routed = self.skip_routed_experts;
             let routed_off = self.ffn_routed_recv_offset;
-            if batch.graphed && mode == HeadMode::Suffix(0) && batch.rows > 0 {
+            if batch.graphed && matches!(mode, HeadMode::Contiguous | HeadMode::Suffix(0)) && batch.rows > 0 {
                 let rows = batch.rows;
+                let retain_contiguous = mode == HeadMode::Contiguous;
+                if retain_contiguous {
+                    ensure!(
+                        rows <= self.decode_rows,
+                        "Hy4 contiguous head rows {rows} exceed admitted decode_rows {}",
+                        self.decode_rows
+                    );
+                }
                 let r_cur = if batch.use_a { w0.r_a.buffer } else { w0.r_b.buffer };
                 r0.graphs.run(
                     GraphKey::with_prev_ffn(prev.layer, rows, GraphSection::Tail, true),
@@ -5212,10 +5242,9 @@ impl<'a> Hy4Engine<'a> {
                     self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
                 }
                 self.capture_draft_hidden_full(wave_slot, batch)?;
-                for tile_off in (0..rows).step_by(64) {
-                    let count = (rows - tile_off).min(64);
-                    let logits = self.project_head_tile(wave_slot, tile_off, count)?;
-                    on_tile(tile_off, logits)?;
+                for (src_off, dst_off, count) in head_tile_plan(rows, HEAD_TILE_ROWS, retain_contiguous)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(src_off, logits)?;
                 }
                 return Ok(());
             }
@@ -5290,6 +5319,38 @@ impl<'a> Hy4Engine<'a> {
                 let logits = self.project_head_tile(wave_slot, 0, count)?;
                 on_tile(0, logits)
             }
+            HeadMode::Contiguous => {
+                let total = batch.rows;
+                ensure!(
+                    total > 0 && total <= self.decode_rows,
+                    "Hy4 contiguous head rows {total} outside 1..={}",
+                    self.decode_rows
+                );
+                r0.device.run(|| unsafe {
+                    r0.programs.hc_head.launch(
+                        &[
+                            r_cur.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_fn")?.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_scale")?.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_base")?.ptr,
+                            r0.weights.buf("model.norm.weight")?.ptr,
+                            r0.shared.delta.buffer.ptr,
+                            w0.y.buffer.ptr,
+                        ],
+                        &[Scalar::I32(total as i32)],
+                        r0.stream.raw,
+                    )
+                })?;
+                if batch.dump_rows > 0 {
+                    self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
+                }
+                self.capture_draft_hidden_full(wave_slot, batch)?;
+                for (src_off, dst_off, count) in head_tile_plan(total, HEAD_TILE_ROWS, true)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(src_off, logits)?;
+                }
+                Ok(())
+            }
             HeadMode::Suffix(first_row) => {
                 ensure!(first_row <= batch.rows, "Hy4 head suffix {first_row} > rows {}", batch.rows);
                 let total = batch.rows - first_row;
@@ -5318,10 +5379,9 @@ impl<'a> Hy4Engine<'a> {
                 if first_row == 0 {
                     self.capture_draft_hidden_full(wave_slot, batch)?;
                 }
-                for tile_off in (0..total).step_by(64) {
-                    let count = (total - tile_off).min(64);
-                    let logits = self.project_head_tile(wave_slot, tile_off, count)?;
-                    on_tile(first_row + tile_off, logits)?;
+                for (src_off, dst_off, count) in head_tile_plan(total, HEAD_TILE_ROWS, false)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(first_row + src_off, logits)?;
                 }
                 Ok(())
             }

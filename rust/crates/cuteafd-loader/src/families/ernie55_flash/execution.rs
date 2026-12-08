@@ -759,6 +759,25 @@ fn target_head_workspace_tracks_selected_rows_and_rank_ownership() -> Result<()>
 }
 
 #[test]
+fn target_head_admits_full_65_and_128_rows_without_truncation() -> Result<()> {
+    for rows in [65usize, 128] {
+        let one = target_head_layout(rows, 0, 1)?;
+        let lead = target_head_layout(rows, 0, 2)?;
+        let peer = target_head_layout(rows, 1, 2)?;
+        assert_eq!(one.view("logits").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(lead.view("logits").unwrap().bytes(), rows * 100608 * 4);
+        assert_eq!(peer.view("logits").unwrap().bytes(), rows * 100608 * 4);
+        assert_eq!(lead.view("full").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(one.view("transformed").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(lead.view("transformed").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(one.view("features").unwrap().bytes(), rows * 4096 * 2);
+        assert_eq!(lead.view("features").unwrap().bytes(), rows * 4096 * 2);
+        assert!(peer.view("full").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&super::tests::published())?;
     let whole = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, 2, 1, KvFormats::DEFAULT)?;

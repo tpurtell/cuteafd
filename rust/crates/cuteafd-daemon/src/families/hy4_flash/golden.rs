@@ -855,7 +855,7 @@ fn run_resume_check(
             ReadPriority::Decode,
             |_| HeadMode::Suffix(0),
             &mut |_, _, tile| {
-                logits = tile.to_host(library)?;
+                logits.extend_from_slice(&tile.to_host(library)?);
                 Ok(())
             },
         );

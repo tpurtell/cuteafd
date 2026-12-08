@@ -1,6 +1,7 @@
 //! Hy4 (`hy_v4_vl`) adapter for the shared request scheduler (`shared::qwen::scheduler::Backend`).
 use super::cache::{Hy4Placement, Hy4Prefix};
 use super::execution::{HeadMode, Hy4Engine};
+use crate::families::hy4_common::ContiguousLogits;
 use crate::shared::{
     prefix::{CudaCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome},
@@ -251,20 +252,17 @@ impl<'a> Hy4Backend<'a> {
             slot: 0,
             barrier: false,
         };
-        let mut logits = None;
+        let mut logits = ContiguousLogits::default();
         let mut engine = self.engine.borrow_mut();
         engine.set_provisional(speculative)?;
-        let mut run = |engine: &mut Hy4Engine<'a>| {
+        let run = |engine: &mut Hy4Engine<'a>| {
             engine.run_units(
                 &mut placements,
                 &sources,
                 &[unit],
                 ReadPriority::Decode,
-                |_| HeadMode::Suffix(0),
-                &mut |_, _, tile| {
-                    logits = Some(tile);
-                    Ok(())
-                },
+                |_| HeadMode::Contiguous,
+                &mut |_, row_off, tile| logits.push(row_off, tile),
             )
         };
         let result = if allow_graphs {
@@ -274,11 +272,12 @@ impl<'a> Hy4Backend<'a> {
         };
         engine.set_provisional(false)?;
         result?;
+        let logits = logits.finish(total_rows)?;
         for ((placement, _), next) in sequences.iter_mut().zip(placements) {
             **placement = next;
         }
         *self.pending.borrow_mut() = Some(receipt);
-        Ok(logits)
+        Ok(Some(logits))
     }
 }
 
@@ -867,6 +866,51 @@ mod tests {
         let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
         assert!(backend.contains("prefill_rows: prefill_span(self.unit_rows, self.prefill_waves),"));
         assert_eq!(prefill_span(4096, 1), 4096);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_verify_retains_complete_multi_tile_logits_for_65_and_128() -> Result<()> {
+        use crate::families::hy4_common::{head_tile_plan, ContiguousLogits};
+        use cuteafd_loader::families::hy4::execution::{head_logits_rows, HEAD_TILE_ROWS};
+
+        // End-to-end multi-tile verify accumulation matches HeadMode::Contiguous + ContiguousLogits.
+        let vocab = 32usize;
+        for total_rows in [65usize, 128] {
+            let mut head_logits = vec![0.0f32; head_logits_rows(total_rows) * vocab];
+            let base = head_logits.as_mut_ptr();
+            let mut acc = ContiguousLogits::default();
+            for (src_off, dst_off, count) in head_tile_plan(total_rows, HEAD_TILE_ROWS, true)? {
+                for r in 0..count {
+                    for c in 0..vocab {
+                        head_logits[(dst_off + r) * vocab + c] = ((src_off + r) * 100 + c) as f32;
+                    }
+                }
+                acc.push(
+                    src_off,
+                    DeviceLogits {
+                        ptr: base.wrapping_add(dst_off * vocab).cast(),
+                        rows: count,
+                        vocab,
+                        stride: vocab,
+                        stream: std::ptr::null_mut(),
+                        greedy: None,
+                    },
+                )?;
+            }
+            let merged = acc.finish(total_rows)?;
+            assert_eq!(merged.rows, total_rows);
+            let slice = unsafe { std::slice::from_raw_parts(merged.ptr.cast::<f32>(), merged.rows * merged.stride) };
+            for r in 0..total_rows {
+                assert_eq!(slice[r * vocab], (r * 100) as f32);
+                assert_eq!(slice[r * vocab + vocab - 1], (r * 100 + vocab - 1) as f32);
+            }
+        }
+        // Source contract: Hy4 decode/verify uses HeadMode::Contiguous + ContiguousLogits, never tile overwrite.
+        let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(backend.contains("HeadMode::Contiguous"));
+        assert!(backend.contains("ContiguousLogits::default()"));
+        assert!(!backend.contains("logits = Some(tile)"));
         Ok(())
     }
 }

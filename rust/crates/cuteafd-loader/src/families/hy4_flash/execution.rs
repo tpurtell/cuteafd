@@ -134,6 +134,18 @@ impl ContextStagingLayout {
 pub const INDEX_GROUP_RECORD_BYTES: usize = 132;
 /// Maximum rows projected through `lm_head` in one tile.
 pub const HEAD_TILE_ROWS: usize = 64;
+
+/// Contiguous row capacity reserved in rank 0's `head_logits_f32` scratch view.
+/// Stays at `HEAD_TILE_ROWS` (`64`) for `decode_rows <= 64` and widens to `decode_rows`
+/// (`65..=128`) so multi-tile decode/verify emits one complete ordered `DeviceLogits`
+/// slice with zero extra host hops or uncharged device allocations.
+pub const fn head_logits_rows(decode_rows: usize) -> usize {
+    if decode_rows > HEAD_TILE_ROWS {
+        decode_rows
+    } else {
+        HEAD_TILE_ROWS
+    }
+}
 /// Cap `idx_scores` at 64 MiB (16M floats); long-context prefill tiles rows automatically.
 pub const MAX_IDX_SCORE_FLOATS: usize = 16 * 1024 * 1024;
 /// Padded `kv_a` width required by compact core projections (128-aligned >= 576).
@@ -516,7 +528,10 @@ impl SharedScratchLayout {
             views.push(("ctx_draft_slots".into(), (decode_rows * cfg.indexer_candidate_topk * 4).max(256)));
         }
         if rank == 0 {
-            views.push(("head_logits_f32".into(), (HEAD_TILE_ROWS * cfg.vocab_size * 4).max(256)));
+            views.push((
+                "head_logits_f32".into(),
+                (head_logits_rows(decode_rows) * cfg.vocab_size * 4).max(256),
+            ));
         }
         let arena = WeightArenaLayout::new(Self::arena_id(rank), views)?;
         Ok(Self { arena, idx_score_floats })
@@ -804,6 +819,34 @@ mod tests {
             assert_eq!(cache.mark_bytes_per_slot, offset + 64 * 512 * 2 * dsa);
         }
         assert_eq!(CacheLayout::for_unit(&cfg, MlaKvLayout::I4m, MlaKvLayout::I8, 8, dsa, swa, 2752)?.dsa_kv_page_bytes, 27_712);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_scratch_widens_head_logits_for_wide_decode_rows() -> Result<()> {
+        let cfg = test_cfg();
+        assert_eq!(head_logits_rows(1), 64);
+        assert_eq!(head_logits_rows(64), 64);
+        assert_eq!(head_logits_rows(65), 65);
+        assert_eq!(head_logits_rows(128), 128);
+        for (tp, ctx) in [(1usize, false), (2, false), (2, true)] {
+            for rank in 0..tp {
+                let s64 = SharedScratchLayout::new_with_context(&cfg, rank, tp, 2752, 64, 64, 16, cfg.vocab_size / tp, ctx)?;
+                let s65 = SharedScratchLayout::new_with_context(&cfg, rank, tp, 2752, 65, 64, 16, cfg.vocab_size / tp, ctx)?;
+                let s128 = SharedScratchLayout::new_with_context(&cfg, rank, tp, 2752, 128, 64, 16, cfg.vocab_size / tp, ctx)?;
+                if rank == 0 {
+                    assert_eq!(s64.arena.view("head_logits_f32").unwrap().bytes(), 64 * cfg.vocab_size * 4);
+                    assert_eq!(s65.arena.view("head_logits_f32").unwrap().bytes(), 65 * cfg.vocab_size * 4);
+                    assert_eq!(s128.arena.view("head_logits_f32").unwrap().bytes(), 128 * cfg.vocab_size * 4);
+                } else {
+                    assert!(s64.arena.view("head_logits_f32").is_none());
+                    assert!(s128.arena.view("head_logits_f32").is_none());
+                }
+                let expected_tile = if tp == 2 { 64 * (cfg.vocab_size / 2) * 4 } else { 256 };
+                assert_eq!(s64.arena.view("logits_tile").unwrap().bytes(), expected_tile);
+                assert_eq!(s128.arena.view("logits_tile").unwrap().bytes(), expected_tile);
+            }
+        }
         Ok(())
     }
 }

@@ -189,14 +189,16 @@ pub(super) fn resolve_attention_placement(
 }
 
 /// Validates Hy4 attention placement, integer MLA KV launch-regime refusals (sharing
-/// [`admission::validate_kv_launch`] with the planner), and early `PROGRAMS.json` record
-/// installation (`hy4_records::require_installed`) BEFORE startup or GPU allocations.
+/// [`admission::validate_kv_launch`] with the planner), early `PROGRAMS.json` record
+/// installation (`hy4_records::require_installed`), and wide (`decode_rows > 64`) installed
+/// manifest symbols BEFORE startup or GPU allocations.
 pub(super) fn validate_serve_kv_launch(
     kv_format: MlaKvLayout,
     gpus: usize,
     attention_setting: &str,
     dfly2: bool,
     tp2_dflash: bool,
+    decode_rows: usize,
     manifest: &Path,
 ) -> Result<(&'static str, AttentionPlacement)> {
     if gpus == 2 && attention_setting == "layers" && kv_format.int().is_some() {
@@ -208,16 +210,29 @@ pub(super) fn validate_serve_kv_launch(
     admission::validate_kv_launch(kv_format, gpus, attention_placement, dfly2, tp2_dflash)
         .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
     let context_split = gpus == 2 && attention_placement == AttentionPlacement::Context;
+    let draft_tp = dfly2.then_some(if tp2_dflash { 2 } else { 1 });
     let records = cuteafd_loader::families::hy4::records::record_programs(
         kv_format,
         cuteafd_loader::families::hy4_records::RecordScope {
             gpus,
             context_split,
-            draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
+            draft_tp,
         },
     );
     cuteafd_loader::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
         .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
+    if decode_rows > 64 {
+        cuteafd_loader::families::hy4_records::require_hy4_wide_decode_installed(
+            manifest,
+            gpus,
+            kv_format,
+            context_split,
+            draft_tp,
+            decode_rows,
+            &[],
+        )
+        .with_context(|| format!("Hy4 DECODE_ROWS={decode_rows} requires installed m128 programs"))?;
+    }
     crate::shared::bms_kernels::require_mla_engine("Hy4", kv_format)?;
     Ok((resolved_attention, attention_placement))
 }
@@ -480,15 +495,16 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         !args.tp2_dflash || (args.dfly2 == Some(true) && gpus == 2),
         "Hy4 --tp2-dflash requires --dfly2 and --split-device"
     );
+    let decode_rows = args.resolved_decode_rows(gpus)?;
     let (resolved_attention, attention_placement) = validate_serve_kv_launch(
         args.kv_format,
         gpus,
         args.attention_placement.as_str(),
         args.dfly2 == Some(true),
         args.tp2_dflash,
+        decode_rows,
         &args.manifest,
     )?;
-    let decode_rows = args.resolved_decode_rows(gpus)?;
     args.prefix.resolve_entries(args.max_sequences);
     let prefill = args.prefill()?;
     cuteafd_bench::context::ResolvedSettings::prefill(prefill)
@@ -1754,7 +1770,7 @@ mod tests {
                 (2, "context", AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
             ] {
                 let serve_res = super::validate_serve_kv_launch(
-                    fmt, gpus, setting, dfly2, tp2_dflash, &complete_manifest,
+                    fmt, gpus, setting, dfly2, tp2_dflash, 64, &complete_manifest,
                 );
                 let adm_res = admission::validate_kv_launch(fmt, gpus, resolved, dfly2, tp2_dflash);
                 match expected_setting {
@@ -1778,7 +1794,7 @@ mod tests {
         for &fmt in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
             let err = format!(
                 "{:#}",
-                super::validate_serve_kv_launch(fmt, 2, "auto", true, true, &empty_manifest).unwrap_err()
+                super::validate_serve_kv_launch(fmt, 2, "auto", true, true, 64, &empty_manifest).unwrap_err()
             );
             assert!(err.contains("no Hy4 programs") && err.contains(&format!("hy42_draft_attention_{}", fmt.program_tag())), "{fmt}: {err}");
             // Verify target and DFly2 draft records resolve the exact same integer format.
@@ -1788,9 +1804,9 @@ mod tests {
             assert!(scope_records.contains_key(&format!("hy4_draft_gather_{}", fmt.program_tag())));
             assert!(scope_records.values().all(|&f| f == fmt));
         }
-        // BF16 and FP8 never require an installed integer manifest.
+        // BF16 and FP8 never require an installed integer manifest at decode_rows=64.
         for fmt in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
-            super::validate_serve_kv_launch(fmt, 2, "auto", true, true, &empty_manifest)?;
+            super::validate_serve_kv_launch(fmt, 2, "auto", true, true, 64, &empty_manifest)?;
         }
 
         // 3. Source-order check: anchored inside `run`'s function body so we locate the actual call
@@ -1808,6 +1824,141 @@ mod tests {
         assert!(validate_pos < encoding_pos && encoding_pos < native_pos && native_pos < measure_pos);
         assert!(run_body.contains("worker_args.kv_format"));
         assert!(run_body.contains(".value(\"mla-kv-cache\", args.kv_format.label())"));
+        Ok(())
+    }
+
+    #[test]
+    fn serve_wide_decode_128_refuses_narrow_manifest_and_accepts_complete_m128() -> anyhow::Result<()> {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::hy4::records::record_programs;
+        use cuteafd_loader::families::hy4_records::RecordScope;
+
+        let dir = tempfile::tempdir()?;
+        let kv_entry = |name: &str, layout: MlaKvLayout| -> serde_json::Value {
+            let bytes = layout.record_bytes();
+            let geometry = if name.contains("_gather_") {
+                serde_json::json!({"row_bytes": bytes, "page_bytes": layout.page_bytes(cuteafd_core::MLA_ROPE_DIMS, 64)})
+            } else {
+                serde_json::json!({"kv_cache": layout.kernel_kv_cache(true)})
+            };
+            serde_json::json!({"name": name, "geometry": geometry})
+        };
+        let mla_ptrs = ["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"]
+            .map(|p| serde_json::json!({"name": p}));
+        let wide_manifest = |kv: MlaKvLayout, gpus: usize, context_split: bool, draft_tp: Option<usize>| -> serde_json::Value {
+            let prefix = if gpus == 1 { "hy4" } else { "hy42" };
+            let heads = (64 / gpus) as u64;
+            let records = record_programs(kv, RecordScope { gpus, context_split, draft_tp });
+            let mut progs: Vec<serde_json::Value> = records
+                .iter()
+                .map(|(name, layout)| {
+                    if name.starts_with(&format!("{prefix}_mla_dsa_decode_")) {
+                        serde_json::json!({
+                            "name": name,
+                            "capacity_rows": 4096,
+                            "pointers": mla_ptrs,
+                            "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int64"}, {"type": "int32"}],
+                            "scratch_bytes_at_capacity": {"scratch": 33_685_504},
+                            "geometry": {"kv_cache": layout.kernel_kv_cache(true), "heads": heads, "max_context": 2048, "num_splits": 8}
+                        })
+                    } else if name.starts_with(&format!("{prefix}_mla_dsa_partial_")) {
+                        serde_json::json!({
+                            "name": name,
+                            "capacity_rows": 4096,
+                            "pointers": mla_ptrs,
+                            "scalars": [{"type": "int32"}, {"type": "int64"}, {"type": "int32"}],
+                            "scratch_bytes_at_capacity": {"scratch": 33_685_504},
+                            "geometry": {"kv_cache": layout.kernel_kv_cache(true), "head_count": 32, "num_splits": 8}
+                        })
+                    } else {
+                        kv_entry(name, *layout)
+                    }
+                })
+                .collect();
+            progs.push(serde_json::json!({
+                "name": format!("{prefix}_router_m128"),
+                "capacity_rows": 128,
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "logits"}],
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": {"hidden": 6144, "experts": 256, "skinny_max_rows": 128, "exact_row_cap": 128}
+            }));
+            progs.push(serde_json::json!({
+                "name": format!("{prefix}_mla_sink_gate_uv_dsa_m128"),
+                "capacity_rows": 128,
+                "pointers": [{"name": "attn"}, {"name": "w_uv"}, {"name": "gate"}, {"name": "lse"}, {"name": "sink"}, {"name": "out"}],
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": {"heads": heads, "v_head_dim": 256, "kv_lora_rank": 512, "exact_row_cap": 128}
+            }));
+            progs.push(serde_json::json!({
+                "name": format!("{prefix}_index_topk_decode_m128"),
+                "capacity_rows": 128,
+                "pointers": [{"name": "q_fp8"}, {"name": "weights"}, {"name": "index_k_cache"}, {"name": "page_table"}, {"name": "cache_lengths"}, {"name": "output_indices"}, {"name": "scratch"}],
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": 4_194_304},
+                "geometry": {"topk": 2048}
+            }));
+            if context_split {
+                progs.push(serde_json::json!({
+                    "name": "hy42_scored_index_topk_decode_m128",
+                    "capacity_rows": 128,
+                    "pointers": [{"name": "q"}, {"name": "weights"}, {"name": "cache"}, {"name": "table"}, {"name": "lengths"}, {"name": "indices"}, {"name": "scores"}, {"name": "scratch"}],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}, {"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": 4_194_304},
+                    "geometry": {"topk": 2048}
+                }));
+            }
+            serde_json::json!({"programs": progs})
+        };
+
+        for (gpus, context_split, dfly2, tp2_dflash) in [
+            (1usize, false, false, false),
+            (2, true, true, true),
+        ] {
+            let prefix = if gpus == 1 { "hy4" } else { "hy42" };
+            let draft_tp = dfly2.then_some(if tp2_dflash { 2 } else { 1 });
+            for kv in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+                // Narrow (m64-only) manifest accepted for decode_rows=64, refused for decode_rows=128.
+                let narrow_progs: Vec<_> = record_programs(kv, RecordScope { gpus, context_split, draft_tp })
+                    .into_iter()
+                    .map(|(n, l)| kv_entry(&n, l))
+                    .collect();
+                let narrow_path = dir.path().join(format!("narrow-g{gpus}-{}.json", kv.program_tag()));
+                std::fs::write(&narrow_path, serde_json::json!({"programs": narrow_progs}).to_string())?;
+                super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, 64, &narrow_path)?;
+                let err = format!(
+                    "{:#}",
+                    super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, 128, &narrow_path)
+                        .expect_err(&format!("serve-hy4 must refuse narrow manifest at 128 for gpus={gpus} kv={kv}"))
+                );
+                assert!(err.contains(&format!("{prefix}_router_m128")), "{err}");
+
+                // Complete wide manifest accepted for decode_rows=128.
+                let wide_json = wide_manifest(kv, gpus, context_split, draft_tp);
+                let wide_path = dir.path().join(format!("wide-g{gpus}-{}.json", kv.program_tag()));
+                std::fs::write(&wide_path, wide_json.to_string())?;
+                super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, 128, &wide_path)?;
+
+                // Dropping index_topk_decode_m128 (and scored on ContextSplit) refuses 128.
+                let mut drop_syms = vec![format!("{prefix}_index_topk_decode_m128")];
+                if context_split {
+                    drop_syms.push("hy42_scored_index_topk_decode_m128".to_string());
+                }
+                for sym in drop_syms {
+                    let mut stripped = wide_json.clone();
+                    stripped["programs"].as_array_mut().unwrap().retain(|e| e["name"].as_str() != Some(sym.as_str()));
+                    let path = dir.path().join(format!("strip-{sym}.json"));
+                    std::fs::write(&path, stripped.to_string())?;
+                    let err = format!(
+                        "{:#}",
+                        super::validate_serve_kv_launch(kv, gpus, "auto", dfly2, tp2_dflash, 128, &path)
+                            .expect_err(&format!("dropping {sym} must refuse serve-hy4 at 128"))
+                    );
+                    assert!(err.contains(&sym), "{err}");
+                }
+            }
+        }
         Ok(())
     }
 }

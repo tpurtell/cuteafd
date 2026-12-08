@@ -168,14 +168,16 @@ impl WeightPlan {
         use cuteafd_ffi::{
             draft_projection::{ProjectionOutput, validate_package_geometry_with_output},
             dense_trellis::{TrellisDType, validate_package_geometry_bits},
-            native_attention::{
-                validate_decode_package_geometry as validate_fp8_decode,
-                validate_package_geometry as validate_fp8,
-            },
+            native_attention::validate_package_geometry as validate_fp8,
+        };
+        use crate::placement::{
+            inventory::ProgramsManifest,
+            planner::native_attention::{NativeProgram, NativePrograms},
         };
         use std::collections::BTreeSet;
         let mut names = BTreeSet::new();
         let mut seen = BTreeSet::new();
+        let mut fp8_decode_requests: Vec<NativeProgram<'_>> = Vec::new();
         for (stem, linear) in &self.linears {
             let [n,k] = linear.shape;
             let output = if linear.partial { ProjectionOutput::F32 } else { ProjectionOutput::Bf16 };
@@ -187,18 +189,14 @@ impl WeightPlan {
                             .with_context(|| format!("ERNIE BF16 projection {stem}"))?);
                     }
                 }
-                LinearStorage::Fp8 { .. } => {
+                LinearStorage::Fp8 { layout, .. } => {
                     if seen.insert((1, k, n, linear.partial, 0)) {
                         let (name, bytes) = validate_fp8(manifest, k, n, rows, output)
                             .with_context(|| format!("ERNIE FP8 projection {stem}"))?;
                         ensure!(bytes == 256, "ERNIE FP8 scratch differs for {stem}");
                         names.insert(name);
                         if decode_rows > 64 {
-                            let (decode_name, decode_bytes) =
-                                validate_fp8_decode(manifest, k, n, decode_rows, output)
-                                    .with_context(|| format!("ERNIE FP8 m{decode_rows} decode projection {stem}"))?;
-                            ensure!(decode_bytes == 256, "ERNIE FP8 decode scratch differs for {stem}");
-                            names.insert(decode_name);
+                            fp8_decode_requests.push(NativeProgram { layout, output });
                         }
                     }
                 }
@@ -212,6 +210,22 @@ impl WeightPlan {
                     }
                 }
             }
+        }
+        if !fp8_decode_requests.is_empty() {
+            let native_manifest = ProgramsManifest::from_manifest(manifest)
+                .context("ERNIE native FP8 decode manifest parse")?;
+            let resolved = NativePrograms::resolve_decode(
+                &fp8_decode_requests,
+                decode_rows,
+                Some(&native_manifest),
+            )
+            .map_err(|error| anyhow::anyhow!("ERNIE FP8 m{decode_rows} decode projections refused: {error}"))?;
+            ensure!(
+                resolved.fp8_scratch_bytes == 256,
+                "ERNIE FP8 m{decode_rows} decode scratch {} differs from 256 B admission",
+                resolved.fp8_scratch_bytes
+            );
+            names.extend(resolved.programs);
         }
         Ok(names)
     }
@@ -543,4 +557,134 @@ fn native_linear(
         partial: split == CoreSplit::Input,
         storage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::hy4_records::fp8_m128_entry;
+    use cuteafd_ffi::draft_projection::ProjectionOutput;
+
+    fn fp8_stage_entry(k: usize, n: usize, stage: usize, output: ProjectionOutput) -> serde_json::Value {
+        let name = cuteafd_ffi::native_attention::name_scheduled(
+            k,
+            n,
+            stage,
+            output,
+            cuteafd_ffi::draft_projection::ProjectionSchedule::RowTiled,
+        );
+        serde_json::json!({
+            "name": name,
+            "capacity_rows": stage,
+            "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}],
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": 256},
+            "geometry": {
+                "input_features": k,
+                "output_features": n,
+                "output_dtype": output.torch_dtype(),
+                "max_rows": stage,
+                "decode_rows": if stage <= 128 { stage } else { 64 },
+                "scale_block": 128,
+                "storage": "row_major_e4m3",
+                "reduction": "canonical_fp8_gemv64_w8a16"
+            }
+        })
+    }
+
+    #[test]
+    fn selected_projection_programs_for_rows_enforces_fp8_m128_on_wide_decode() -> Result<()> {
+        let mut linears = BTreeMap::new();
+        linears.insert(
+            "model.layers.0.self_attn.q_a_proj".into(),
+            Linear {
+                shape: [1024, 4096],
+                logical_outputs: 1024,
+                partial: false,
+                storage: LinearStorage::Fp8 {
+                    source: "model.layers.0.self_attn.q_a_proj.weight".into(),
+                    layout: NativeLayout {
+                        stem: "model.layers.0.self_attn.q_a_proj".into(),
+                        shape: [1024, 4096],
+                        fp8: true,
+                        rank: 0,
+                        ranks: 2,
+                        split: CoreSplit::Output,
+                    },
+                },
+            },
+        );
+        linears.insert(
+            "model.layers.0.self_attn.o_proj".into(),
+            Linear {
+                shape: [4096, 8192],
+                logical_outputs: 4096,
+                partial: true,
+                storage: LinearStorage::Fp8 {
+                    source: "model.layers.0.self_attn.o_proj.weight".into(),
+                    layout: NativeLayout {
+                        stem: "model.layers.0.self_attn.o_proj".into(),
+                        shape: [4096, 8192],
+                        fp8: true,
+                        rank: 0,
+                        ranks: 2,
+                        split: CoreSplit::Input,
+                    },
+                },
+            },
+        );
+        let plan = WeightPlan {
+            rank: 0,
+            ranks: 2,
+            linears,
+            tensors: BTreeMap::new(),
+            mhc_scales: BTreeMap::new(),
+            context_sinks: std::collections::BTreeSet::new(),
+            absorbed: BTreeMap::new(),
+            markov_lookup_source: None,
+            arena: WeightArenaLayout::new("test.ernie55.fp8", vec![("dummy".into(), 256)])?,
+        };
+
+        let narrow = serde_json::json!({
+            "programs": [
+                fp8_stage_entry(4096, 1024, 4096, ProjectionOutput::Bf16),
+                fp8_stage_entry(8192, 4096, 4096, ProjectionOutput::F32),
+            ]
+        });
+        // Narrow manifest passes decode_rows=64 and fails closed at decode_rows=128.
+        let names64 = plan.selected_projection_programs_for_rows(&narrow, 2048, 64)?;
+        assert!(names64.contains("native_attention_n1024_k4096_m4096"));
+        assert!(names64.contains("native_attention_n4096_k8192_m4096_f32"));
+        let err = plan
+            .selected_projection_programs_for_rows(&narrow, 2048, 128)
+            .expect_err("narrow FP8 manifest must fail closed at decode_rows=128");
+        assert!(format!("{err:#}").contains("native_attention_n1024_k4096_m128") || format!("{err:#}").contains("native_attention_n4096_k8192_m128_f32"), "{err:#}");
+
+        // Adding only the Bf16 m128 export still refuses the missing F32 m128 export.
+        let partial_wide = serde_json::json!({
+            "programs": [
+                fp8_stage_entry(4096, 1024, 4096, ProjectionOutput::Bf16),
+                fp8_stage_entry(8192, 4096, 4096, ProjectionOutput::F32),
+                fp8_m128_entry(4096, 1024, ProjectionOutput::Bf16),
+            ]
+        });
+        let err_f32 = plan
+            .selected_projection_programs_for_rows(&partial_wide, 2048, 128)
+            .expect_err("missing F32 m128 export must fail closed");
+        assert!(format!("{err_f32:#}").contains("native_attention_n4096_k8192_m128_f32"), "{err_f32:#}");
+
+        // Complete wide manifest passes decode_rows=128 and includes both m128 symbols.
+        let wide = serde_json::json!({
+            "programs": [
+                fp8_stage_entry(4096, 1024, 4096, ProjectionOutput::Bf16),
+                fp8_stage_entry(8192, 4096, 4096, ProjectionOutput::F32),
+                fp8_m128_entry(4096, 1024, ProjectionOutput::Bf16),
+                fp8_m128_entry(8192, 4096, ProjectionOutput::F32),
+            ]
+        });
+        let names128 = plan.selected_projection_programs_for_rows(&wide, 2048, 128)?;
+        assert!(names128.contains("native_attention_n1024_k4096_m128"));
+        assert!(names128.contains("native_attention_n4096_k8192_m128_f32"));
+        Ok(())
+    }
 }

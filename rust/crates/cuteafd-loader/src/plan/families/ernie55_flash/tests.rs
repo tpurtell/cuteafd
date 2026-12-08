@@ -1524,3 +1524,171 @@ fn installed_ernie55_pre_weight_sample_is_one_owner_per_rank() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ernie55_flash_wide_decode_128_refuses_narrow_manifest_in_planner_and_active_programs() -> Result<()> {
+    use crate::families::ernie55_flash::{execution, fit, programs, KvFormats};
+    use crate::placement::AttentionPlacement;
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+
+    let (dir, narrow_manifest) = concurrency_matrix_snapshot();
+    let input = PlanInput::open(dir.path())?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+
+    let ptrs = |names: &[&str]| names.iter().map(|&n| serde_json::json!({"name": n})).collect::<Vec<_>>();
+    let scalars = |kinds: &[u8]| kinds.iter().map(|&k| serde_json::json!({
+        "type": match k { b'i' => "int32", b'l' => "int64", b'f' => "float32", _ => unreachable!() }
+    })).collect::<Vec<_>>();
+    let mut wide_doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&narrow_manifest)?)?;
+    {
+        let entries = wide_doc["programs"].as_array_mut().unwrap();
+        for contract in programs::WIDE_TARGET_CONTRACTS {
+            let cap = 128u64;
+            let scratch = if contract.scratch_per_row > 0 {
+                serde_json::json!({"scratch": contract.scratch_per_row * cap})
+            } else {
+                serde_json::json!({})
+            };
+            entries.push(serde_json::json!({
+                "name": contract.name,
+                "pointers": ptrs(contract.pointers),
+                "scalars": scalars(contract.scalars),
+                "scratch_bytes_at_capacity": scratch,
+                "capacity_rows": cap,
+                "geometry": serde_json::from_str::<serde_json::Value>(contract.geometry)?,
+            }));
+        }
+        for mla in programs::wide_mla_contracts(KvFormats::DEFAULT.mla)
+            .into_iter()
+            .chain(programs::context_contracts(KvFormats::DEFAULT.mla))
+            .chain(programs::wide_context_contracts(KvFormats::DEFAULT.mla))
+        {
+            let base = mla.name.strip_suffix("_m128").unwrap_or(mla.name.as_str());
+            let cap: u64 = if mla.name.ends_with("_m128") {
+                128
+            } else if mla.name.starts_with("ernie55_context_")
+                && !matches!(mla.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather")
+            {
+                64
+            } else {
+                4096
+            };
+            let sk: &[u8] = match base {
+                "ernie55_context_score" => b"iiiii",
+                "ernie55_context_fold" => b"iiii",
+                "ernie55_context_scatter" | "ernie55_context_gather" => b"ii",
+                "ernie55_index_select" => b"iii",
+                _ => b"i",
+            };
+            let mut geometry = mla.geometry;
+            let scratch = if base == "ernie55_index_select" {
+                geometry["max_rows"] = serde_json::json!(cap);
+                geometry["max_context"] = serde_json::json!(1_048_576);
+                let mut map = serde_json::Map::new();
+                for (name, per_row) in execution::SELECTOR_SCRATCH {
+                    map.insert(name.into(), serde_json::json!(per_row as u64 * cap));
+                }
+                serde_json::Value::Object(map)
+            } else if base.starts_with("ernie55_mla_attention_") || base.starts_with("ernie55_context_partial_") {
+                serde_json::json!({"scratch": execution::MLA_ATTENTION_SCRATCH_PER_ROW as u64 * cap})
+            } else {
+                serde_json::json!({})
+            };
+            entries.push(serde_json::json!({
+                "name": mla.name,
+                "pointers": ptrs(mla.pointers),
+                "scalars": scalars(sk),
+                "scratch_bytes_at_capacity": scratch,
+                "capacity_rows": cap,
+                "geometry": geometry,
+            }));
+        }
+    }
+    let wide_manifest = dir.path().join("share/PROGRAMS-wide.json");
+    std::fs::write(&wide_manifest, serde_json::to_vec(&wide_doc)?)?;
+
+    for (rtx, sparks, attention, expected_missing) in [
+        (1usize, 4usize, AttentionPlacement::Layers, "ernie55f_hca64_m128"),
+        (2, 0, AttentionPlacement::Layers, "ernie55f_hca32_m128"),
+        (2, 0, AttentionPlacement::Context, "ernie55f_hca32_m128"),
+    ] {
+        let make_req = |decode_rows: u32, manifest_path: &std::path::Path| -> Result<fit::FitRequest> {
+            let mut opts = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+            let layout = opts.layout.as_mut().unwrap();
+            layout.workspace_manifest = Some(manifest_path.to_path_buf());
+            layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
+            layout.native_mtp_layers = 0;
+            layout.decode_rows = decode_rows;
+            layout.concurrency = 16;
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(false, sparks), PrefillOverrides::default())?;
+            fit::eager_request_from_layout(
+                &cfg,
+                CoreView::Original,
+                layout,
+                sparks,
+                decode_rows,
+                prefill,
+                KvFormats::DEFAULT,
+                attention,
+            )
+        };
+
+        // 1. Narrow (m64-only) manifest accepted at decode_rows=64 (Layers) and refused at decode_rows=128
+        // identically by active_programs (serve startup) and fit::solve (planner).
+        if attention == AttentionPlacement::Layers {
+            let req64 = make_req(64, &narrow_manifest)?;
+            programs::active_programs(&cfg, &input, &req64, Some(&narrow_manifest))?;
+            fit::solve(&cfg, &input, &inventory, &req64, Some(&narrow_manifest)).map_err(anyhow::Error::msg)?;
+        }
+
+        let req128_narrow = make_req(128, &narrow_manifest)?;
+        let active_err = programs::active_programs(&cfg, &input, &req128_narrow, Some(&narrow_manifest))
+            .err()
+            .expect("narrow manifest must fail closed in active_programs at decode_rows=128");
+        assert!(format!("{active_err:#}").contains(expected_missing), "{active_err:#}");
+        let fit_err = fit::solve(&cfg, &input, &inventory, &req128_narrow, Some(&narrow_manifest))
+            .err()
+            .expect("narrow manifest must fail closed in fit::solve at decode_rows=128");
+        assert!(fit_err.contains(expected_missing), "{fit_err}");
+
+        // 2. Complete wide manifest admitted at decode_rows=128 by both active_programs and fit::solve.
+        let req128_wide = make_req(128, &wide_manifest)?;
+        let active = programs::active_programs(&cfg, &input, &req128_wide, Some(&wide_manifest))?;
+        assert!(active.ranks[0].names.iter().any(|n| n == expected_missing));
+        assert!(active.ranks[0].names.iter().any(|n| n == "ernie55_index_select_m128"));
+        assert!(active.ranks[0].names.iter().any(|n| n == &format!("ernie55_mla_attention_{}_m128", KvFormats::DEFAULT.mla.program_tag())));
+        if attention == AttentionPlacement::Context {
+            assert!(active.ranks[0].names.iter().any(|n| n == &format!("ernie55_context_partial_{}_m128", KvFormats::DEFAULT.mla.program_tag())));
+        }
+        fit::solve(&cfg, &input, &inventory, &req128_wide, Some(&wide_manifest)).map_err(anyhow::Error::msg)?;
+
+        // 3. Dropping each required wide symbol individually fails closed.
+        let mut required = vec![
+            expected_missing.to_string(),
+            "ernie55_index_select_m128".to_string(),
+            format!("ernie55_mla_attention_{}_m128", KvFormats::DEFAULT.mla.program_tag()),
+        ];
+        if attention == AttentionPlacement::Context {
+            required.push("ernie55_context_score_m128".to_string());
+            required.push("ernie55_context_fold_m128".to_string());
+            required.push(format!("ernie55_context_partial_{}_m128", KvFormats::DEFAULT.mla.program_tag()));
+        }
+        for sym in required {
+            let mut stripped = wide_doc.clone();
+            stripped["programs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|e| e["name"].as_str() != Some(sym.as_str()));
+            let stripped_path = dir.path().join(format!("share/PROGRAMS-no-{sym}.json"));
+            std::fs::write(&stripped_path, serde_json::to_vec(&stripped)?)?;
+            let req = make_req(128, &stripped_path)?;
+            let err = programs::active_programs(&cfg, &input, &req, Some(&stripped_path))
+                .err()
+                .expect(&format!("dropping {sym} must fail closed for rtx={rtx} {attention:?}"));
+            assert!(format!("{err:#}").contains(&sym), "expected {sym} in {err:#}");
+        }
+    }
+    Ok(())
+}

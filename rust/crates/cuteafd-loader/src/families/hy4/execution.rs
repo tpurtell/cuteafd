@@ -25,6 +25,18 @@ pub const INDEX_RECORD_BYTES: usize = 132;
 pub const INDEX_PAGE_BYTES: usize = PAGE_ROWS * INDEX_RECORD_BYTES;
 /// Maximum rows projected through `lm_head` in one tile.
 pub const HEAD_TILE_ROWS: usize = 64;
+
+/// Contiguous row capacity reserved in rank 0's `head_logits_f32` scratch view.
+/// Stays at `HEAD_TILE_ROWS` (`64`) for `decode_rows <= 64` and widens to `decode_rows`
+/// (`65..=128`) so multi-tile decode/verify emits one complete ordered `DeviceLogits`
+/// slice with zero extra host hops or uncharged device allocations.
+pub const fn head_logits_rows(decode_rows: usize) -> usize {
+    if decode_rows > HEAD_TILE_ROWS {
+        decode_rows
+    } else {
+        HEAD_TILE_ROWS
+    }
+}
 /// Padded `kv_a` width required by compact core projections (128-aligned >= 576).
 pub const KV_A_PADDED: usize = 640;
 /// Active-split-1 MLA scratch floor matching `PROGRAMS.json` (`hy4_mla_*`).
@@ -122,15 +134,25 @@ impl IndexTopkScratch {
             matches!(tp, 1 | 2) && context_tokens > 0 && (1..=128).contains(&decode_rows),
             "invalid Hy4 IndexTopkScratch request"
         );
-        let parsed: Option<serde_json::Value> = manifest
-            .filter(|p| p.is_file())
-            .map(|p| -> Result<serde_json::Value> {
+        let parsed: Option<serde_json::Value> = match manifest {
+            Some(p) if decode_rows > 64 => {
                 let text = std::fs::read_to_string(p)
                     .with_context(|| format!("reading PROGRAMS.json at {}", p.display()))?;
-                serde_json::from_str(&text)
-                    .with_context(|| format!("parsing PROGRAMS.json at {}", p.display()))
-            })
-            .transpose()?;
+                Some(
+                    serde_json::from_str(&text)
+                        .with_context(|| format!("parsing PROGRAMS.json at {}", p.display()))?,
+                )
+            }
+            Some(p) if p.is_file() => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading PROGRAMS.json at {}", p.display()))?;
+                Some(
+                    serde_json::from_str(&text)
+                        .with_context(|| format!("parsing PROGRAMS.json at {}", p.display()))?,
+                )
+            }
+            _ => None,
+        };
         Self::from_manifest_value_for_rows(parsed.as_ref(), tp, context_split, context_tokens, decode_rows)
     }
 
@@ -150,8 +172,15 @@ impl IndexTopkScratch {
         context_tokens: usize,
         decode_rows: usize,
     ) -> Result<Self> {
+        ensure!(
+            matches!(tp, 1 | 2) && context_tokens > 0 && (1..=128).contains(&decode_rows),
+            "invalid Hy4 IndexTopkScratch request"
+        );
         let prefix = if tp == 1 { "hy4" } else { "hy42" };
         let wide = decode_rows > 64;
+        if let Some(m) = manifest {
+            ensure!(m["programs"].is_array(), "PROGRAMS.json has no programs");
+        }
         let programs = manifest.and_then(|v| v["programs"].as_array());
         let find = |names: &[&str]| -> Option<&serde_json::Value> {
             let list = programs?;
@@ -161,6 +190,25 @@ impl IndexTopkScratch {
                 }
             }
             None
+        };
+        let find_exact = |name: &str| -> Result<&serde_json::Value> {
+            let list = programs.context("PROGRAMS.json has no programs")?;
+            let mut matches = list.iter().filter(|p| p["name"].as_str() == Some(name));
+            let prog = matches
+                .next()
+                .with_context(|| format!("installed PROGRAMS.json missing required wide decode program {name}"))?;
+            ensure!(
+                matches.next().is_none(),
+                "installed PROGRAMS.json lists duplicate program {name}"
+            );
+            let cap = prog["capacity_rows"]
+                .as_u64()
+                .with_context(|| format!("{name} missing capacity_rows"))?;
+            ensure!(
+                cap >= decode_rows as u64,
+                "{name} capacity_rows {cap} < decode_rows {decode_rows}"
+            );
+            Ok(prog)
         };
         let scratch_of = |names: &[&str], fallback: usize| -> usize {
             find(names)
@@ -181,13 +229,16 @@ impl IndexTopkScratch {
                 &[&scored_pre_name, "glm_scored_index_topk_prefill_m4096"],
                 DEFAULT_INDEX_TOPK_PREFILL_SCRATCH,
             );
-            let scored_prog = if wide {
-                find(&["hy42_scored_index_topk_decode_m128", "glm_scored_index_topk_decode_m128"])
-            } else {
-                find(&["hy42_scored_index_topk_decode", "glm_scored_index_topk_decode_m64"])
-            };
-            let scored_bytes = if let Some(prog) = scored_prog {
-                if let Some(tile) =
+            let (dec_bytes, scored_bytes) = if wide && manifest.is_some() {
+                // Installed manifest with DECODE_ROWS > 64 must fail closed on exact Hy4 m128 symbols;
+                // never fall back to generic `glm_*` names or offline constants.
+                let dec_prog = find_exact("hy42_index_topk_decode_m128")?;
+                let dec_raw = dec_prog["scratch_bytes_at_capacity"]["scratch"]
+                    .as_u64()
+                    .context("hy42_index_topk_decode_m128 missing scratch_bytes_at_capacity.scratch")?;
+                ensure!(dec_raw > 0, "hy42_index_topk_decode_m128 scratch must be non-zero");
+                let prog = find_exact("hy42_scored_index_topk_decode_m128")?;
+                let scored = if let Some(tile) =
                     cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
                         &prog["geometry"],
                     )
@@ -198,22 +249,49 @@ impl IndexTopkScratch {
                             .map_err(|e| anyhow::anyhow!("Hy4 scored decode capacity {admitted_pages} invalid: {e}"))?,
                     )?
                 } else {
-                    usize::try_from(
-                        prog["scratch_bytes_at_capacity"]["scratch"]
-                            .as_u64()
-                            .unwrap_or(DEFAULT_SCORED_TILE_PREFIX_BYTES),
-                    )?
-                }
+                    let bytes = prog["scratch_bytes_at_capacity"]["scratch"]
+                        .as_u64()
+                        .context("hy42_scored_index_topk_decode_m128 missing scratch_bytes_at_capacity.scratch")?;
+                    ensure!(bytes > 0, "hy42_scored_index_topk_decode_m128 scratch must be non-zero");
+                    usize::try_from(bytes)?
+                };
+                (usize::try_from(dec_raw)?, scored)
             } else {
-                // Exact formula matching ScoredDecodeTile(prefix=rows/64*1_051_648, rows=64|128, pages=16384).
-                let rows = if wide { 128u64 } else { 64u64 };
-                let prefix_bytes = if wide { DEFAULT_SCORED_TILE_PREFIX_BYTES * 2 } else { DEFAULT_SCORED_TILE_PREFIX_BYTES };
-                let tokens = admitted_pages * PAGE_ROWS as u64;
-                let bytes = prefix_bytes + rows * tokens.div_ceil(512) * 512 * 4;
-                usize::try_from(bytes)?
+                let scored_prog = if wide {
+                    None
+                } else {
+                    find(&["hy42_scored_index_topk_decode", "glm_scored_index_topk_decode_m64"])
+                };
+                let scored = if let Some(prog) = scored_prog {
+                    if let Some(tile) =
+                        cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
+                            &prog["geometry"],
+                        )
+                        .map_err(|e| anyhow::anyhow!("Hy4 scored decode tile invalid: {e}"))?
+                    {
+                        usize::try_from(
+                            tile.bytes(admitted_pages)
+                                .map_err(|e| anyhow::anyhow!("Hy4 scored decode capacity {admitted_pages} invalid: {e}"))?,
+                        )?
+                    } else {
+                        usize::try_from(
+                            prog["scratch_bytes_at_capacity"]["scratch"]
+                                .as_u64()
+                                .unwrap_or(DEFAULT_SCORED_TILE_PREFIX_BYTES),
+                        )?
+                    }
+                } else {
+                    // Offline no-manifest estimate matching ScoredDecodeTile(prefix=rows/64*1_051_648, rows=64|128, pages=16384).
+                    let rows = if wide { 128u64 } else { 64u64 };
+                    let prefix_bytes = if wide { DEFAULT_SCORED_TILE_PREFIX_BYTES * 2 } else { DEFAULT_SCORED_TILE_PREFIX_BYTES };
+                    let tokens = admitted_pages * PAGE_ROWS as u64;
+                    let bytes = prefix_bytes + rows * tokens.div_ceil(512) * 512 * 4;
+                    usize::try_from(bytes)?
+                };
+                (0, scored)
             };
             Ok(Self {
-                topk_bytes: pre.max(scored_pre).max(256),
+                topk_bytes: pre.max(scored_pre).max(dec_bytes).max(256),
                 scored_bytes: scored_bytes.max(256),
                 admitted_pages: usize::try_from(admitted_pages)?,
             })
@@ -224,11 +302,22 @@ impl IndexTopkScratch {
                 format!("{prefix}_index_topk_decode")
             };
             let pre_name = format!("{prefix}_index_topk_prefill");
-            let dec_fallback = if wide { DEFAULT_INDEX_TOPK_DECODE_SCRATCH * 2 } else { DEFAULT_INDEX_TOPK_DECODE_SCRATCH };
-            let dec = if wide {
-                scratch_of(&[&dec_name, "glm_index_topk_decode_m128"], dec_fallback)
+            let dec = if wide && manifest.is_some() {
+                // Installed manifest with DECODE_ROWS > 64 must fail closed on exact Hy4 m128 symbol;
+                // never fall back to generic `glm_*` names or offline constants.
+                let prog = find_exact(&dec_name)?;
+                let bytes = prog["scratch_bytes_at_capacity"]["scratch"]
+                    .as_u64()
+                    .with_context(|| format!("{dec_name} missing scratch_bytes_at_capacity.scratch"))?;
+                ensure!(bytes > 0, "{dec_name} scratch must be non-zero");
+                usize::try_from(bytes)?
             } else {
-                scratch_of(&[&dec_name, "glm_index_topk_decode_m64"], dec_fallback)
+                let dec_fallback = if wide { DEFAULT_INDEX_TOPK_DECODE_SCRATCH * 2 } else { DEFAULT_INDEX_TOPK_DECODE_SCRATCH };
+                if wide {
+                    dec_fallback
+                } else {
+                    scratch_of(&[&dec_name, "glm_index_topk_decode_m64"], dec_fallback)
+                }
             };
             let pre = scratch_of(&[&pre_name, "glm_index_topk_prefill_m4096"], DEFAULT_INDEX_TOPK_PREFILL_SCRATCH);
             Ok(Self {
@@ -573,7 +662,10 @@ impl SharedScratchLayout {
             views.push(("ctx_draft_lens".into(), (decode_rows * 4).max(256)));
         }
         if rank == 0 {
-            views.push(("head_logits_f32".into(), (HEAD_TILE_ROWS * cfg.vocab_size * 4).max(256)));
+            views.push((
+                "head_logits_f32".into(),
+                (head_logits_rows(decode_rows) * cfg.vocab_size * 4).max(256),
+            ));
         }
         let arena = WeightArenaLayout::new(Self::arena_id(rank), views)?;
         Ok(Self { arena })
@@ -751,6 +843,109 @@ mod tests {
         for name in WAVE_METADATA_CONTEXT {
             assert_eq!(host.view(name).unwrap().bytes(), wave.arena.view(name).unwrap().bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_scratch_widens_head_logits_for_wide_decode_rows() -> Result<()> {
+        let cfg = test_cfg();
+        assert_eq!(head_logits_rows(1), 64);
+        assert_eq!(head_logits_rows(64), 64);
+        assert_eq!(head_logits_rows(65), 65);
+        assert_eq!(head_logits_rows(128), 128);
+        for (tp, ctx) in [(1usize, false), (2, false), (2, true)] {
+            let topk_64 = IndexTopkScratch::from_manifest_value_for_rows(None, tp, ctx, 262_144, 64)?;
+            let topk_128 = IndexTopkScratch::from_manifest_value_for_rows(None, tp, ctx, 262_144, 128)?;
+            for rank in 0..tp {
+                let s64 = SharedScratchLayout::new(&cfg, rank, tp, 2048, 64, cfg.vocab_size / tp, ctx, topk_64)?;
+                let s65 = SharedScratchLayout::new(&cfg, rank, tp, 2048, 65, cfg.vocab_size / tp, ctx, topk_128)?;
+                let s128 = SharedScratchLayout::new(&cfg, rank, tp, 2048, 128, cfg.vocab_size / tp, ctx, topk_128)?;
+                if rank == 0 {
+                    assert_eq!(s64.arena.view("head_logits_f32").unwrap().bytes(), 64 * cfg.vocab_size * 4);
+                    assert_eq!(s65.arena.view("head_logits_f32").unwrap().bytes(), 65 * cfg.vocab_size * 4);
+                    assert_eq!(s128.arena.view("head_logits_f32").unwrap().bytes(), 128 * cfg.vocab_size * 4);
+                } else {
+                    assert!(s64.arena.view("head_logits_f32").is_none());
+                    assert!(s128.arena.view("head_logits_f32").is_none());
+                }
+                // TP2 staging tile stays 64 rows because lm_head still launches <= 64-row tiles.
+                let expected_tile = if tp == 2 { 64 * (cfg.vocab_size / 2) * 4 } else { 256 };
+                assert_eq!(s64.arena.view("logits_tile").unwrap().bytes(), expected_tile);
+                assert_eq!(s128.arena.view("logits_tile").unwrap().bytes(), expected_tile);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_topk_scratch_wide_decode_fails_closed_on_narrow_or_glm_manifest() -> Result<()> {
+        // Offline no-manifest estimation still works at decode_rows = 128.
+        let offline_tp1 = IndexTopkScratch::from_manifest_value_for_rows(None, 1, false, 262_144, 128)?;
+        let offline_ctx = IndexTopkScratch::from_manifest_value_for_rows(None, 2, true, 262_144, 128)?;
+        assert!(offline_tp1.topk_bytes > 0 && offline_ctx.scored_bytes > 0);
+
+        // Narrow (m64-only) manifest passes decode_rows = 64, fails closed at decode_rows = 128.
+        let narrow = serde_json::json!({
+            "programs": [
+                {"name": "hy4_index_topk_decode", "capacity_rows": 64, "scratch_bytes_at_capacity": {"scratch": 2_097_152}},
+                {"name": "hy4_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 4_194_304}},
+                {"name": "hy42_index_topk_decode", "capacity_rows": 64, "scratch_bytes_at_capacity": {"scratch": 2_097_152}},
+                {"name": "hy42_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 4_194_304}},
+                {"name": "hy42_scored_index_topk_decode", "capacity_rows": 64, "scratch_bytes_at_capacity": {"scratch": 1_048_576}},
+                {"name": "hy42_scored_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 8_388_608}}
+            ]
+        });
+        assert!(IndexTopkScratch::from_manifest_value_for_rows(Some(&narrow), 1, false, 262_144, 64).is_ok());
+        assert!(IndexTopkScratch::from_manifest_value_for_rows(Some(&narrow), 2, true, 262_144, 64).is_ok());
+        let err_tp1 = IndexTopkScratch::from_manifest_value_for_rows(Some(&narrow), 1, false, 262_144, 128).unwrap_err();
+        assert!(format!("{err_tp1:#}").contains("hy4_index_topk_decode_m128"), "{err_tp1:#}");
+        let err_ctx = IndexTopkScratch::from_manifest_value_for_rows(Some(&narrow), 2, true, 262_144, 128).unwrap_err();
+        assert!(format!("{err_ctx:#}").contains("hy42_index_topk_decode_m128"), "{err_ctx:#}");
+
+        // Missing index_topk_decode_m128 on ContextSplit fails closed even when scored m128 exists.
+        let missing_topk = serde_json::json!({
+            "programs": [
+                {"name": "hy42_scored_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 4_194_304}}
+            ]
+        });
+        let err = IndexTopkScratch::from_manifest_value_for_rows(Some(&missing_topk), 2, true, 262_144, 128).unwrap_err();
+        assert!(format!("{err:#}").contains("hy42_index_topk_decode_m128"), "{err:#}");
+
+        // Generic glm_*_m128 must NOT satisfy Hy4 wide decode.
+        let glm_only = serde_json::json!({
+            "programs": [
+                {"name": "glm_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 4_194_304}},
+                {"name": "glm_scored_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 4_194_304}}
+            ]
+        });
+        assert!(IndexTopkScratch::from_manifest_value_for_rows(Some(&glm_only), 1, false, 262_144, 128).is_err());
+        assert!(IndexTopkScratch::from_manifest_value_for_rows(Some(&glm_only), 2, true, 262_144, 128).is_err());
+
+        // Missing scored m128 on ContextSplit fails closed even when index_topk_decode_m128 exists.
+        let missing_scored = serde_json::json!({
+            "programs": [
+                {"name": "hy42_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 4_194_304}}
+            ]
+        });
+        let err = IndexTopkScratch::from_manifest_value_for_rows(Some(&missing_scored), 2, true, 262_144, 128).unwrap_err();
+        assert!(format!("{err:#}").contains("hy42_scored_index_topk_decode_m128"), "{err:#}");
+
+        // Complete wide entries succeed with their exact manifest bytes.
+        let wide = serde_json::json!({
+            "programs": [
+                {"name": "hy4_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 1_048_576}},
+                {"name": "hy4_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 5_242_880}},
+                {"name": "hy42_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 1_048_576}},
+                {"name": "hy42_scored_index_topk_prefill", "capacity_rows": 4096, "scratch_bytes_at_capacity": {"scratch": 2_097_152}},
+                {"name": "hy42_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 5_242_880}},
+                {"name": "hy42_scored_index_topk_decode_m128", "capacity_rows": 128, "scratch_bytes_at_capacity": {"scratch": 3_145_728}}
+            ]
+        });
+        let w_tp1 = IndexTopkScratch::from_manifest_value_for_rows(Some(&wide), 1, false, 262_144, 128)?;
+        assert_eq!(w_tp1.topk_bytes, 5_242_880);
+        let w_ctx = IndexTopkScratch::from_manifest_value_for_rows(Some(&wide), 2, true, 262_144, 128)?;
+        assert_eq!(w_ctx.topk_bytes, 5_242_880);
+        assert_eq!(w_ctx.scored_bytes, 3_145_728);
         Ok(())
     }
 }
