@@ -1440,6 +1440,23 @@ pub fn run_c1_windowed_with_policy(url: &str, api_key: Option<&str>, pass: u32, 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A level wider than the server's admitted concurrency is not a C-wide decode
+/// wave: the requests past the limit wait in the HTTP admission queue, and fail
+/// with 429 once its wait budget expires before a slot frees. Refuse such a
+/// level before any traffic, naming the launch setting that admits it. A server
+/// that reports no concurrency setting is not checked.
+fn check_admitted_levels(levels: &[usize], settings: &[crate::report::Setting]) -> Result<()> {
+    let admitted = settings.iter().find(|s| s.name == "concurrency" || s.name == "max-sequences")
+        .and_then(|s| s.value.as_deref()?.parse::<usize>().ok());
+    let (Some(admitted), Some(&widest)) = (admitted, levels.iter().max()) else { return Ok(()) };
+    if widest > admitted {
+        bail!("sweep level C{widest} exceeds the server's admitted concurrency {admitted}: \
+            the extra requests would queue for HTTP admission instead of decoding as one C{widest} wave; \
+            launch with CONCURRENCY >= {widest} or drop the level");
+    }
+    Ok(())
+}
+
 fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     mut on_timed: OnTimed, c1: Option<&C1Options>, concurrency: &crate::sustained::Options, policy: &WindowPolicy) -> Result<Sweep> {
@@ -1475,6 +1492,7 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     let mut client = Client::new(url, None, Arc::new(AtomicBool::new(false))).with_api_key(key).with_fabric(fabric);
     let _subscription = client.fabric_subscription();
     let record = client.discover().context("sweep: /v1/models")?;
+    check_admitted_levels(levels, &client.server_settings()?)?;
     let prelude = client.warm_prelude(if tokens == 0 { TOKENS } else { tokens })?;
     let mut psi_sampler = default_psi_sampler(url);
     let mut sweep = Sweep { prompt_content: Some(crate::text::PROMPT_CONTENT.into()),
@@ -1539,6 +1557,24 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn levels_above_the_admitted_concurrency_are_refused_before_traffic() {
+        use crate::report::Setting;
+        let setting = |name: &str, value: &str| Setting { name: name.into(), value: Some(value.into()),
+            source: "resolved".into(), ..Setting::default() };
+        // The Ergo #320 card: C40 against the default 16 slots.
+        let error = super::check_admitted_levels(&[1, 5, 8, 16, 40], &[setting("max-sequences", "16")])
+            .unwrap_err().to_string();
+        assert!(error.contains("C40") && error.contains("admitted concurrency 16") && error.contains("CONCURRENCY >= 40"), "{error}");
+        assert!(super::check_admitted_levels(&[1, 5, 8, 16, 40], &[setting("max-sequences", "40")]).is_ok());
+        assert!(super::check_admitted_levels(&[1, 16], &[setting("concurrency", "16")]).is_ok());
+        assert!(super::check_admitted_levels(&[1, 16], &[setting("concurrency", "8")]).is_err());
+        // No reported concurrency (fixture or older server), or no levels: unchecked.
+        assert!(super::check_admitted_levels(&[1, 64], &[setting("prefill-units", "2752")]).is_ok());
+        assert!(super::check_admitted_levels(&[1, 64], &[]).is_ok());
+        assert!(super::check_admitted_levels(&[], &[setting("max-sequences", "16")]).is_ok());
+    }
+
     use super::*;
 
     #[test]
