@@ -322,6 +322,19 @@ fn weights(id: String, location: Location, bytes: u64, resident: u64, category: 
     Ok(out)
 }
 
+/// Extend the already-checked 0..count-1 expert arena prefix by its next
+/// layer, in rank order. The zero-layer case has no resident expert bytes.
+fn advance_expert_prefix(sum: &mut [u64; 2], count: usize, gpus: usize,
+    mut arena: impl FnMut(usize, usize) -> Result<u64, Refusal>) -> Result<(), Refusal> {
+    if count > 0 {
+        for gpu in 0..gpus {
+            let bytes = arena(count - 1, gpu)?;
+            sum[gpu] = sum[gpu].checked_add(bytes).ok_or(Refusal::Overflow("Muse expert arena"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The joint preference order of the two bundled towers: every Spark replica
 /// set (the requested lead first), then the RTX owner, then — for automatic
 /// media only — disabled last. No free-memory screen: the one solve decides
@@ -626,14 +639,11 @@ impl<'a> ProductionInput<'a> {
         let mut expert_cases = Vec::with_capacity(cfg.layers + 1);
         // Count zero is a case too: with every routed layer on the Sparks, the
         // slice ledger is the whole Spark charge and must bind their budgets.
+        let mut sum = [0u64; 2];
         for count in 0..=cfg.layers {
-            let mut sum = [0u64; 2];
-            for layer in 0..count {
-                for gpu in 0..gpus {
-                    let bytes = if pair { arena(layer, 2, gpu)? } else { arena(layer, 1, 0)? };
-                    sum[gpu] = sum[gpu].checked_add(bytes).ok_or(Refusal::Overflow("Muse expert arena"))?;
-                }
-            }
+            advance_expert_prefix(&mut sum, count, gpus, |layer, gpu| {
+                if pair { arena(layer, 2, gpu) } else { arena(layer, 1, 0) }
+            })?;
             let mut components = Vec::new();
             for gpu in 0..gpus {
                 // Price the captured FFN set within this onboarding candidate,
@@ -1076,6 +1086,50 @@ impl PreparedMuse<'_> {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    #[test]
+    fn expert_arena_running_prefix_matches_triangular_replay() -> Result<(), Refusal> {
+        // Rank-distinct example byte counts test the arithmetic seam, without
+        // another complete checkpoint solve. Every prefix must equal the old
+        // checked triangular replay for TP1 and TP2.
+        let layers = [[11u64, 23], [37, 41], [59, 71], [83, 97]];
+        for gpus in 1..=2 {
+            let mut sum = [0; 2];
+            let mut seen = Vec::new();
+            for count in 0..=layers.len() {
+                advance_expert_prefix(&mut sum, count, gpus, |layer, gpu| {
+                    seen.push((layer, gpu));
+                    Ok(layers[layer][gpu])
+                })?;
+                let mut replay = [0u64; 2];
+                for layer in &layers[..count] {
+                    for gpu in 0..gpus {
+                        replay[gpu] = replay[gpu].checked_add(layer[gpu])
+                            .ok_or(Refusal::Overflow("Muse expert arena"))?;
+                    }
+                }
+                assert_eq!(sum, replay, "TP{gpus}, count {count}");
+            }
+            assert_eq!(seen, (0..layers.len()).flat_map(|layer| (0..gpus).map(move |gpu|
+                (layer, gpu))).collect::<Vec<_>>());
+        }
+
+        // The maximal valid prefix is retained, and crossing it refuses on the
+        // same rank in the same order as the original checked-add loop.
+        for overflowing_rank in 0..2 {
+            let mut sum = [0; 2];
+            advance_expert_prefix(&mut sum, 1, 2, |_, gpu| Ok(if gpu == overflowing_rank {
+                u64::MAX
+            } else { 7 }))?;
+            let mut seen = Vec::new();
+            assert!(matches!(advance_expert_prefix(&mut sum, 2, 2, |layer, gpu| {
+                seen.push((layer, gpu));
+                Ok(1)
+            }), Err(Refusal::Overflow("Muse expert arena"))));
+            assert_eq!(seen, (0..=overflowing_rank).map(|gpu| (1, gpu)).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
 
     /// Pool facts from the family's real per-rank page geometry.
     fn pool_facts(cfg: &MuseSparkConfig, cards: &[u64], context: impl Into<Context>,
