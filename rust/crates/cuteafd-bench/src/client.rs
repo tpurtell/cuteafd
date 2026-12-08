@@ -214,6 +214,16 @@ impl Client {
         exact_count(&reply)
     }
 
+    /// The serving instance's launch settings from `/v1/bench/status`; a server
+    /// that reports none (an older or fixture server) yields an empty list.
+    pub fn server_settings(&self) -> Result<Vec<crate::report::Setting>> {
+        let status = self.get("/v1/bench/status").context("server settings")?;
+        match status.get("settings") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(settings) => Ok(serde_json::from_value(settings.clone())?),
+        }
+    }
+
     pub fn prefill_unit_rows(&self) -> Result<u64> {
         let status = self.get("/v1/bench/status").context("prefill unit metadata")?;
         let settings: Vec<crate::report::Setting> = serde_json::from_value(status["settings"].clone())?;
