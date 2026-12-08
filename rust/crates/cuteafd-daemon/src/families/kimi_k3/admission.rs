@@ -2847,22 +2847,27 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn check_automatic_pool_runtime(cfg: &KimiK3Config, format: cuteafd_core::MlaKvLayout) -> Result<()> {
+        use cuteafd_core::memory_policy::AGENTIC_FLOOR_TOKENS;
+        let mut i = inputs(cfg);
+        i.cache_format = format;
+        i.serving_context = cuteafd_loader::placement::planner::Context::automatic(cfg.max_position as u64);
+        i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(cfg, i.rows, test_unit(i.rows, i.waves, i.unit_rows), cfg.max_position,
+            super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }).unwrap()); i.lanes];
+        let request = request(i)?;
+        assert_eq!(request.pool.floor(), AGENTIC_FLOOR_TOKENS);
+        assert_eq!(request.pool.compiled_context(), cfg.max_position as u64);
+        assert!(request.pool.target() > request.pool.floor());
+        assert!(solve(&request)?.pool_tokens > request.pool.floor());
+        Ok(())
+    }
+
     #[test]
     fn automatic_pool_runtime_clamps_to_model_and_admission() -> Result<()> {
-        use cuteafd_core::memory_policy::AGENTIC_FLOOR_TOKENS;
         use cuteafd_loader::plan::testing;
         let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
         for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
-            let mut i = inputs(&cfg);
-            i.cache_format = format;
-            i.serving_context = cuteafd_loader::placement::planner::Context::automatic(cfg.max_position as u64);
-            i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, i.rows, test_unit(i.rows, i.waves, i.unit_rows), cfg.max_position,
-                super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }).unwrap()); i.lanes];
-            let request = request(i)?;
-            assert_eq!(request.pool.floor(), AGENTIC_FLOOR_TOKENS);
-            assert_eq!(request.pool.compiled_context(), cfg.max_position as u64);
-            assert!(request.pool.target() > request.pool.floor());
-            assert!(solve(&request)?.pool_tokens > request.pool.floor());
+            check_automatic_pool_runtime(&cfg, format)?;
         }
         Ok(())
     }
@@ -2876,16 +2881,7 @@ pub(super) mod tests {
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
         let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
         for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
-            let mut i = inputs(&cfg);
-            i.cache_format = format;
-            i.serving_context = cuteafd_loader::placement::planner::Context::automatic(cfg.max_position as u64);
-            i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, i.rows, test_unit(i.rows, i.waves, i.unit_rows), cfg.max_position,
-                super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] }).unwrap()); i.lanes];
-            let request = request(i)?;
-            assert_eq!(request.pool.floor(), AGENTIC_FLOOR_TOKENS);
-            assert_eq!(request.pool.compiled_context(), cfg.max_position as u64);
-            assert!(request.pool.target() > request.pool.floor());
-            assert!(solve(&request)?.pool_tokens > request.pool.floor());
+            check_automatic_pool_runtime(&cfg, format)?;
             // Both runtime formats reach the same automatic context contract;
             // one complete plan verifies the external report/notes seam.
             if format != cuteafd_core::MlaKvLayout::Fp8 { continue; }
