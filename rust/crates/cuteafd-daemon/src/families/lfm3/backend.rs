@@ -324,16 +324,22 @@ fn publish_candidate_frontiers<T>(
     submitted: Result<T>,
     members: &mut [CandidateMember<'_>],
     segments: &[UnitSegment],
+    retire_after_drift: impl FnOnce(),
 ) -> Result<T> {
+    // A pre-submit refusal leaves the engine live, and a submission failure
+    // has already been retired by Engine::execute. Neither is publication drift.
     let output = submitted?;
-    ensure!(
-        members.len() == segments.len()
-            && members
-                .iter()
-                .zip(segments)
-                .all(|(m, s)| m.placement.len == s.tokens.start && m.start == s.tokens.start),
-        "LFM3 candidate frontier changed before publication"
-    );
+    if members.len() != segments.len()
+        || !members
+            .iter()
+            .zip(segments)
+            .all(|(m, s)| m.placement.len == s.tokens.start && m.start == s.tokens.start)
+    {
+        // The native append completed but its state cannot be published.
+        // Retire before returning rather than allowing a subsequent writer.
+        retire_after_drift();
+        bail!("LFM3 candidate frontier changed before publication");
+    }
     for (member, span) in members.iter_mut().zip(segments) {
         member.placement.len = span.tokens.end;
     }
@@ -424,13 +430,9 @@ impl<'e, 'a> CandidateRuntime<'e, 'a> {
         let submitted = self.runner.run_unit(&prepared, &tokens, head, &committed);
         // The eager runner drained every rank including all seals. Only now
         // publish placement lengths; an error above leaves these untouched.
-        let output = match publish_candidate_frontiers(submitted, members, &segments) {
-            Ok(output) => output,
-            Err(error) => {
-                self.runner.abort_publication();
-                return Err(error);
-            }
-        };
+        let output = publish_candidate_frontiers(submitted, members, &segments, || {
+            self.runner.abort_publication()
+        })?;
         Ok(output.map(|buffer| DeviceLogits {
             ptr: buffer.ptr,
             rows: head_rows,
@@ -829,28 +831,40 @@ mod tests {
             head: false,
         };
         let mut segments = [segment(0, 0..1, 63..64), segment(1, 1..2, 9..10)];
-        assert!(publish_candidate_frontiers::<()>(
-            Err(anyhow::anyhow!("seal failed")),
-            &mut members,
-            &segments
-        )
-        .is_err());
-        assert_eq!(
-            [members[0].placement.len, members[1].placement.len],
-            [63, 9]
-        );
-        segments[1].tokens = 8..9;
-        assert!(publish_candidate_frontiers(Ok(()), &mut members, &segments).is_err());
-        assert_eq!(
-            [members[0].placement.len, members[1].placement.len],
-            [63, 9]
-        );
+        let retired = std::cell::Cell::new(0);
+        let retire = || retired.set(retired.get() + 1);
+        for cause in [
+            "pre-submit head range refusal",
+            "native seal submission failed; engine retired",
+        ] {
+            let error = publish_candidate_frontiers::<()>(
+                Err(anyhow::anyhow!(cause)),
+                &mut members,
+                &segments,
+                retire,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), cause);
+            assert_eq!(retired.get(), 0, "run_unit errors must not retire at publication");
+            assert_eq!([members[0].placement.len, members[1].placement.len], [63, 9]);
+        }
+
+        // A valid retry after the safe pre-submit refusal can publish normally.
+        publish_candidate_frontiers(Ok(()), &mut members, &segments, retire)?;
+        assert_eq!(retired.get(), 0, "normal successful publication must not retire");
+        assert_eq!([members[0].placement.len, members[1].placement.len], [64, 10]);
+
+        // A later successful native append whose publication frontier drifted
+        // must retire, without publishing even the first matching member.
+        members[0].start = 64;
+        members[1].start = 10;
+        segments[0].tokens = 64..65;
         segments[1].tokens = 9..10;
-        publish_candidate_frontiers(Ok(()), &mut members, &segments)?;
-        assert_eq!(
-            [members[0].placement.len, members[1].placement.len],
-            [64, 10]
-        );
+        let error = publish_candidate_frontiers(Ok(()), &mut members, &segments, retire)
+            .unwrap_err();
+        assert!(error.to_string().contains("frontier changed before publication"));
+        assert_eq!(retired.get(), 1, "successful native append with publication drift must retire");
+        assert_eq!([members[0].placement.len, members[1].placement.len], [64, 10]);
         Ok(())
     }
 
