@@ -270,7 +270,11 @@ pub(crate) mod tests {
     #[test]
     fn attention_placement_and_tp2_dflash_refuse_unqualified_two_gpu_integer_kv() {
         use crate::placement::AttentionPlacement::{Context, Heads, Layers};
-        for formats in pairs() {
+        // `pairs()` holds the qualified non-BMS pairs; the direct BMS pairs (#483) join them.
+        let bms = [KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 },
+            KvFormats { dsa: MlaKvLayout::I4mRopeI8, swa: MlaKvLayout::I8RopeI8 }];
+        for formats in bms { assert_eq!(KvFormats::resolve(formats.dsa, KvPrecision::I8, false, true).unwrap(), formats); }
+        for formats in pairs().into_iter().chain(bms) {
             // 1 GPU heads (whole) and 2 GPU context are always allowed.
             formats.check_attention_placement(1, Heads).unwrap();
             formats.check_attention_placement(2, Context).unwrap();
