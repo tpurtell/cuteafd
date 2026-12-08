@@ -1,0 +1,15 @@
+{
+ "quantization_config": {
+  "quant_method": "exl3",
+  "method": "exl3",
+  "format": "exl3",
+  "checkpoint_format": "exl3",
+  "bits": 4,
+  "codebook": "fitq",
+  "out_scales": "auto",
+  "group_size": -1,
+  "desc_act": false,
+  "sym": true,
+  "per_module_metadata": "quantize_config.json:tensor_storage"
+ }
+}

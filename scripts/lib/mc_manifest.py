@@ -11,7 +11,10 @@ import re
 
 SCHEMA = "cuteafd-mc-v1"
 MANIFEST = "cuteafd-mc.json"
-SUPPORTED_FEATURES: frozenset[str] = frozenset()
+# MC-FITQ packages opt in: FITQ markers hold the width and every module stores
+# a fitq_srow row scale (GPTQModel docs/exl3-fitq-layout.md).
+FITQ_FEATURE = "exl3-codebook-fitq"
+SUPPORTED_FEATURES: frozenset[str] = frozenset({FITQ_FEATURE})
 MAX_JSON_BYTES = 512 * 1024 * 1024
 ENGRAM_LAYOUT = "fp8_e4m3_f32scale_row_interleaved_v1"
 ENGRAM_ROW_BYTES = 100
@@ -155,6 +158,8 @@ def validate(manifest, root=None, view=None):
              "MC required_features must be a list of strings")
     for feature in features:
         _require(feature in SUPPORTED_FEATURES, f"unsupported MC feature {feature!r}")
+    _require(not (FITQ_FEATURE in features and "exl3_codebook" in manifest),
+             "MC-FITQ declares no MCG/MUL1 exl3_codebook")
     _fields(manifest["source"], ("repo", "revision"))
     _require(all(_text(v) for v in manifest["source"].values()), "MC requires pinned source")
     _require(manifest["original_core_dtype"] in ("BF16", "F32"), "FP8-origin checkpoints must not be MC")

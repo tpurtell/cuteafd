@@ -243,7 +243,9 @@ fn check_gptqmodel_manifest_with_role(
     // regexes, determine inventory. calibration and meta record how weights were
     // produced, not runtime transforms; retain them only as publication provenance.
     // out_scales describes whether the quantizer folded scales into svh.
-    ensure!(matches!(manifest["codebook"].as_str(), Some("mcg" | "mul1"))
+    // FITQ (`fitq`) names the code family; each module's width selects t4, t6
+    // or plain8 and its storage entry names that code.
+    ensure!(matches!(manifest["codebook"].as_str(), Some("mcg" | "mul1" | "fitq"))
         && matches!(manifest["out_scales"].as_str(), Some("never" | "auto"))
         && manifest["group_size"] == -1 && manifest["desc_act"] == false
         && manifest.get("pack_dtype").is_none_or(|v| v == "int32")
@@ -280,6 +282,7 @@ fn check_gptqmodel_manifest_with_role(
         let expected = match manifest["codebook"].as_str() {
             Some("mcg") => super::exl3_storage::EXL3_MCG_MULTIPLIER,
             Some("mul1") => super::exl3_storage::EXL3_MUL1_MULTIPLIER,
+            Some("fitq") => anyhow::bail!("EXL3 codebook_multiplier with codebook fitq (FITQ markers hold the width, not a multiplier)"),
             other => anyhow::bail!("EXL3 codebook_multiplier with unsupported codebook {other:?}"),
         };
         ensure!(multiplier.as_u64() == Some(expected),

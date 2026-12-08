@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
-const SUPPORTED_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE];
+/// MC-FITQ packages (`exl3-codebook-fitq`): FITQ markers hold each module's
+/// width and every module stores a `fitq_srow` row scale, so engines opt in.
+pub const FITQ_FEATURE: &str = "exl3-codebook-fitq";
+const SUPPORTED_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE, FITQ_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 pub const ENGRAM_FP8_MAX_PART_BYTES: u64 = 45_000_000_000;
@@ -317,6 +320,9 @@ impl Manifest {
                 .all(|name| !name.contains(".block_sparse_moe.experts."))),
                 "PMUL1x routed tensors cannot belong to an MC core view");
         }
+        // The multiplier declaration names MCG or MUL1; FITQ has none.
+        ensure!(!(manifest.required_features.iter().any(|f| f == FITQ_FEATURE) && manifest.exl3_codebook.is_some()),
+            "MC-FITQ ({FITQ_FEATURE}) declares no MCG/MUL1 exl3_codebook");
         if let Some(codebook) = &manifest.exl3_codebook {
             ensure!(matches!((codebook.name.as_str(), codebook.multiplier),
                 ("mcg", 0xCBAC_1FED) | ("mul1", 0x83DC_D12D)),
@@ -596,6 +602,15 @@ mod tests {
         let error = CheckpointView::select(dir.path(), CoreView::Original).unwrap_err();
         assert_eq!(error.to_string(),
             "checkpoint requires MC feature example-weight-layout; this engine doesn't support it");
+
+        // MC-FITQ (written by quantization/mcq) opts in by feature, with no multiplier declaration.
+        manifest["required_features"] = serde_json::json!([FITQ_FEATURE]);
+        std::fs::write(&path, manifest.to_string())?;
+        for mode in ALL_VIEWS { CheckpointView::select(dir.path(), mode)?; }
+        manifest["exl3_codebook"] = serde_json::json!({"name": "mul1", "multiplier": 0x83DC_D12Du64});
+        std::fs::write(&path, manifest.to_string())?;
+        let error = CheckpointView::select(dir.path(), CoreView::Original).unwrap_err();
+        assert!(error.to_string().contains("declares no MCG/MUL1 exl3_codebook"), "{error}");
         Ok(())
     }
 

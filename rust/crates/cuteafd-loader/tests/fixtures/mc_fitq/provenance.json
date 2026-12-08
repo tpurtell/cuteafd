@@ -1,0 +1,11 @@
+{
+ "gptqmodel_revision": "d927909f4c3b1c2d16018e8847ea7cd940865b22",
+ "golden": "tests/data/exl3_codebooks/sm121.safetensors",
+ "golden_sha256": "13969a8dbb19fbecb93bf23d09542205c56c23beeba64dd2c86c94f5c228950d",
+ "cases": {
+  "fitq-k4": "model.layers.0.self_attn.q_a_proj",
+  "fitq-k6": "model.layers.0.self_attn.o_proj",
+  "fitq-k8": "model.layers.0.mlp.down_proj"
+ },
+ "generator": "make_fixture.py"
+}

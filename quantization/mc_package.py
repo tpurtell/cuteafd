@@ -84,15 +84,27 @@ def quantize_config_for_view(quantization_config, **metadata):
     return dict(metadata, **deepcopy(quantization_config))
 
 
+# Extra per-module tensors the MC format defines beyond trellis/suh/svh and the
+# marker: suffix -> (dtype, shape) from (inputs, stored outputs, bits). FITQ's
+# fitq_srow is one F16 rotated-basis scale per stored output feature.
+EXTRA_TENSOR_SPECS = {
+    'fitq_srow': lambda inputs, outputs, bits: ('F16', [outputs]),
+}
+
+
 def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include, codebook="mcg"):
     """Package MC storage using GPTQModel's declaration and provenance schema."""
     config, metadata = deepcopy(config), deepcopy(metadata)
     previous = config['quantization_config']
     declaration = dict(quant_method='exl3', format='exl3', checkpoint_format='exl3',
                        bits=bits, per_module_metadata=previous['per_module_metadata'])
-    if codebook not in CODEBOOK_MULTIPLIERS:
+    if codebook not in (*CODEBOOK_MULTIPLIERS, 'fitq'):
         raise ValueError('unknown GPTQModel MC codebook')
-    if codebook != 'mcg':
+    # FITQ markers hold each module's width, so FITQ declares no multiplier;
+    # each FITQ storage entry names its code (fitq_t4, fitq_t6, fitq_plain8).
+    if codebook == 'fitq':
+        declaration.update(codebook=codebook)
+    elif codebook != 'mcg':
         declaration.update(codebook=codebook, codebook_multiplier=CODEBOOK_MULTIPLIERS[codebook])
     if core_bits is not None:
         declaration['core_bits'] = core_bits
