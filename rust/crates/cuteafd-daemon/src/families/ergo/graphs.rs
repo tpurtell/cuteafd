@@ -327,6 +327,8 @@ impl<'a> RankGraphs<'a> {
         );
         // SAFETY: storage pinned by containing rank owner; drained teardown required.
         let graph = unsafe { GraphOwner::new(self.device.library, self.device.id, raw, ())? };
+        let ticket_id = ticket.id();
+        let updated = ticket.updated();
         self.bank
             .borrow_mut()
             .cache_commit(key, graph, ticket, nodes as u64, width, false);
@@ -338,8 +340,70 @@ impl<'a> RankGraphs<'a> {
                 raw,
                 stream,
                 self.bank.borrow().launch_tally(),
-            )
+            )?;
+            // The segment is rank-local and cannot wait on another rank.
+            // Only the explicitly attached measurement observer may drain
+            // here; normal decode/verify is unchanged.
+            if !updated && decode_graph::device::diagnostic_isolate_captures(self.device.id) {
+                self.device.library.cuda_stream_synchronize(stream)?;
+                decode_graph::device::observe_isolated_capture(
+                    self.device.library, self.device.id, ticket_id)?;
+            }
         }
+        Ok(())
+    }
+}
+
+/// An explicit direct-daemon measurement session under PROFILE=census + GRAPH_TRACE.
+/// Ordinary profile runs never attach this physical observer. It writes separate rank-local observations; a
+/// missing terminal summary or failed/incomplete rank cannot certify a reserve.
+#[derive(Default)]
+struct ReserveCensus {
+    devices: Vec<i32>,
+    step: Option<Vec<decode_graph::observer::StepStartSnapshot>>,
+    failed: bool,
+    layout: Option<serde_json::Value>,
+    live: bool,
+}
+
+impl ReserveCensus {
+    fn active(&self) -> bool { !self.devices.is_empty() }
+
+    fn abandon(&mut self) {
+        if self.step.take().is_some() { self.failed = true; }
+    }
+
+    fn finish(&mut self) {
+        self.abandon();
+        if !self.active() { return; }
+        let mut observers = self.devices.drain(..)
+            .map(decode_graph::device::detach_diagnostic_observer)
+            .collect::<Vec<_>>();
+        let valid = !self.failed && observers.iter().all(|obs| obs.as_ref().is_some_and(|obs| {
+            let stats = obs.stats();
+            obs.check_health().is_ok() && stats.isolated_capture_count > 0
+                && !stats.any_unisolated_capture
+                && stats.multi_capture_refused_settlements == 0
+        }));
+        for observer in observers.iter_mut().flatten() {
+            let stats = observer.stats();
+            let result = observer.write_terminal_json(
+                if valid { "summary" } else { "failure" },
+                serde_json::json!({"status": if valid { "ok" } else { "failed" }, "stats": stats,
+                    "live": self.live, "layout": self.layout}),
+            );
+            if let Err(error) = result {
+                tracing::warn!(%error, "Ergo graph reserve census summary write failed");
+            }
+        }
+    }
+}
+
+impl Drop for ReserveCensus {
+    fn drop(&mut self) {
+        // Errors during attach/measurement/teardown must not retain observers.
+        self.failed = true;
+        self.finish();
     }
 }
 
@@ -354,6 +418,7 @@ pub(crate) struct JoinedGraphs<'a> {
     /// their `_live` twins and replay for every live count up to the rung.
     live: bool,
     coverage: Rc<LaunchCoverage>,
+    reserve_census: ReserveCensus,
 }
 
 impl<'a> JoinedGraphs<'a> {
@@ -393,7 +458,91 @@ impl<'a> JoinedGraphs<'a> {
             buckets,
             live: false,
             coverage,
+            reserve_census: ReserveCensus::default(),
         })
+    }
+
+    /// Seed the measurement only after all ordinary owners are allocated and
+    /// staging is sealed, and before rank-local lazy captures. Only the
+    /// explicit daemon diagnostic may call this, with ordinary census/trace
+    /// environment enabled for the observation files.
+    pub(crate) fn start_reserve_census(&mut self, layout: serde_json::Value) -> Result<()> {
+        use decode_graph::observer::{DiagnosticObserver, ObserverConfig, resolve_cuda_device_uuid};
+        let path = std::env::var_os("CUTEAFD_GRAPH_TRACE")
+            .filter(|_| decode_graph::census::enabled())
+            .ok_or_else(|| anyhow::anyhow!("Ergo reserve census requires PROFILE=census + GRAPH_TRACE"))?;
+        // A prewarmed cache cannot supply an uncaptured baseline.
+        ensure!(self.progress() == 0,
+            "Ergo graph reserve census unavailable after prewarm; use GRAPH_PREWARM=off");
+        self.reserve_census.live = self.live;
+        self.reserve_census.layout = Some(layout);
+        let session_id = format!("ergo-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+        for rank in &self.ranks {
+            let device = rank.device;
+            let info = device.library.cuda_device_info(device.id)?;
+            ensure!(info.compute_capability_major == 12 && info.compute_capability_minor == 0,
+                "Ergo reserve census requires SM120");
+            let output = std::path::PathBuf::from(&path)
+                .with_extension(format!("ergo-reserve-rank-{}.jsonl", rank.rank));
+            let observer = DiagnosticObserver::to_file(ObserverConfig {
+                session_id: session_id.clone(),
+                family: "ergo".into(),
+                site: "ergo.segment".into(),
+                rank: rank.rank,
+                device: device.id,
+                device_uuid: resolve_cuda_device_uuid(device.id)?,
+                sm: "sm_120".into(),
+                isolate_captures: true,
+            }, &output)?;
+            decode_graph::device::attach_diagnostic_observer(device.id, observer)?;
+            self.reserve_census.devices.push(device.id);
+            decode_graph::device::observe_seed_diagnostic(device.library, device.id)?;
+        }
+        tracing::info!(%session_id, live = self.live, "Ergo reserve census enabled (diagnostic timings excluded)");
+        Ok(())
+    }
+
+    pub(crate) fn reserve_census_active(&self) -> bool {
+        self.reserve_census.active()
+    }
+
+    pub(crate) fn begin_reserve_census_step(
+        &mut self, phase: &str, sequences: usize, rows: usize
+    ) -> Result<()> {
+        if !self.reserve_census.active() { return Ok(()); }
+        ensure!(self.reserve_census.step.is_none(), "Ergo reserve census overlapping step");
+        let label = format!("{phase}-c{sequences}-r{rows}");
+        let starts = self.ranks.iter().map(|rank|
+            decode_graph::device::diagnostic_step_begin(
+                rank.device.library, rank.device.id, label.clone()))
+            .collect::<Result<Vec<_>>>();
+        match starts {
+            Ok(starts) => { self.reserve_census.step = Some(starts); Ok(()) }
+            Err(error) => { self.reserve_census.failed = true; Err(error) }
+        }
+    }
+
+    /// Called only after completion, the rank streams' drain and poll.
+    pub(crate) fn complete_reserve_census_step(&mut self) -> Result<()> {
+        let Some(starts) = self.reserve_census.step.take() else { return Ok(()) };
+        let result = (|| -> Result<()> {
+            for (rank, start) in self.ranks.iter().zip(&starts) {
+                let row = decode_graph::device::observe_completed_cycle_diagnostic(
+                    rank.device.library, rank.device.id, "completed_cycle", start)?;
+                ensure!(!row.measurement_failed && !row.hard_stopped && !row.unmeasured_after
+                    && row.pending_count_after == 0 && row.pending_bytes_after == 0
+                    && row.event_pending_cycles == 0,
+                    "Ergo reserve census rank {} incomplete or capped observation", rank.rank);
+            }
+            Ok(())
+        })();
+        if result.is_err() { self.reserve_census.failed = true; }
+        result
+    }
+
+    pub(crate) fn finish_reserve_census(&mut self) {
+        self.reserve_census.finish();
     }
 
     /// Startup only, before any section ran: switch every bank to the
@@ -516,6 +665,7 @@ impl<'a> JoinedGraphs<'a> {
     }
 
     pub(crate) fn abandon(&mut self) {
+        self.reserve_census.abandon();
         for rank in &self.ranks {
             rank.cycle(Cycle::Other);
         }

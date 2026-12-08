@@ -308,6 +308,10 @@ pub struct ProductionInput<'a> {
     pub local: LocalPackage,
     pub fixed: Vec<Demand>,
     pub decode_graphs: bool,
+    /// Immutable selected checkpoint-view fingerprint for measured graph sizing.
+    pub graph_checkpoint: Option<&'a str>,
+    pub graph_programs: Option<&'a str>,
+    pub graph_physical_sms: Option<[u32; 2]>,
     /// [`crate::families::ergo::weight_layout::target_mount_load`] for these RTX ranks.
     pub target_mount: crate::shared::dense_read::MountLoad,
 }
@@ -316,6 +320,7 @@ pub struct PreparedErgo<'a> {
     pub pool: PoolPolicy,
     pub cache: crate::families::ergo::cache::ErgoCacheLayout,
     pub recipe: ErgoRecipe<'a>,
+    graph_policies: Vec<Vec<crate::placement::graph_reserve::Resolved>>,
     budgets: Vec<Budget>,
     local: LocalPackage,
     /// Layer layouts per intake home, in `recipe.intake_homes` order.
@@ -329,6 +334,7 @@ pub struct PreparedErgo<'a> {
 pub struct AdmittedErgo {
     pub cache: crate::families::ergo::cache::ErgoCacheLayout,
     pub placement: Placement,
+    pub graph_policies: Vec<crate::placement::graph_reserve::Resolved>,
     pub spark: SparkWorkingSet,
     pub solved: ResolvedPlan,
     pub local: LocalPackage,
@@ -667,6 +673,9 @@ impl<'a> ProductionInput<'a> {
             local,
             fixed,
             decode_graphs,
+            graph_checkpoint,
+            graph_programs,
+            graph_physical_sms,
             target_mount,
         } = self;
         let coordinator = budgets
@@ -1284,6 +1293,7 @@ impl<'a> ProductionInput<'a> {
         };
 
         let mut peaks = vec![[0u64; 2]; routed_count + 1];
+        let mut graph_policies = Vec::new();
         let max_case_count = if local.is_unavailable() {
             0
         } else {
@@ -1318,10 +1328,19 @@ impl<'a> ProductionInput<'a> {
                     }
                 }
             }
+            let census = graph_checkpoint.zip(graph_programs).zip(graph_physical_sms).map(|((checkpoint, programs), physical_sms)|
+                crate::serving_capacity::ergo_graphs::CensusLayout {
+                    checkpoint, programs, physical_sms, gpus, sparks: if count == routed_count { 0 } else { spark_ranks },
+                    onboard: count, full: full_format, sliding: sliding_format, decode_rows,
+                    slots, context, pool_tokens: pool.requested(), prefill_rows: prefill.unit_rows,
+                    reply_formats: partial_reply_formats,
+                    prefill_waves: prefill.waves,
+                    prefill_span_rows: prefill.span_rows,
+                });
+            let policies = crate::serving_capacity::ergo_graphs::reserve_policies(census, gpus, decode_graphs, decode_rows as usize)
+                .map_err(|error| anyhow_refusal(error.into()))?;
             let mut expert_components = Vec::new();
-            for gpu in 0..gpus {
-                let graph = super::graph_policy_for_rows(gpus, gpu, decode_graphs, decode_rows as usize)
-                    .map_err(anyhow_refusal)?;
+            for (gpu, &graph) in policies.iter().enumerate() {
                 expert_components.push(Component {
                     activation: Activation::always(),
                     bytes: ByteCurve::fixed(graph.bytes, maximum_pages),
@@ -1329,9 +1348,9 @@ impl<'a> ProductionInput<'a> {
                         location: Location::coordinator(gpu as u8),
                         bytes: graph.bytes,
                         lifetime: Lifetime::RESIDENT,
-                        assumed: decode_graphs && graph.base_source != "user override",
+                        assumed: decode_graphs && graph.base_source != "user override" && graph.growth_headroom.is_none(),
                         source: crate::placement::graph_reserve::source(&format!(
-                            "ergo.graphs.{gpu}{}",if decode_graphs && graph.base_source!="user override" {
+                            "ergo.graphs.{gpu}{}",if decode_graphs && graph.base_source!="user override" && graph.growth_headroom.is_none() {
                                 " (provisional planning envelope)"}else{""}
                         )),
                     }),
@@ -1531,6 +1550,7 @@ impl<'a> ProductionInput<'a> {
                 when: vec![When::Onboard(count)],
                 value: expert_components,
             });
+            graph_policies.push(policies);
         }
 
         cases.extend(pooled_small_request_cases(&cases, maximum_pages)?);
@@ -1560,6 +1580,7 @@ impl<'a> ProductionInput<'a> {
             pool,
             cache,
             recipe,
+            graph_policies,
             budgets,
             local,
             layouts: layouts_by_home,
@@ -1944,6 +1965,7 @@ impl PreparedErgo<'_> {
             pool,
             cache,
             recipe,
+            graph_policies,
             budgets,
             local,
             layouts,
@@ -1977,9 +1999,12 @@ impl PreparedErgo<'_> {
         let layouts = recipe.intake_homes.iter().position(|&home| home == intake_home)
             .and_then(|index| layouts.into_iter().nth(index))
             .ok_or_else(|| invalid("resolved intake home outside the contract"))?;
+        let graph_policies = graph_policies.get(placement.onboard_layers).cloned()
+            .ok_or_else(|| invalid("Ergo admitted graph policy outside the contract"))?;
         Ok(AdmittedErgo {
             cache,
             placement,
+            graph_policies,
             spark,
             solved,
             local,
@@ -2052,6 +2077,9 @@ mod tests {
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: true,
+                graph_checkpoint: None,
+                graph_programs: None,
+                graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, gpus).unwrap(),
             }
             .prepare()
@@ -2224,6 +2252,15 @@ mod tests {
         }
         // The planned tails validate and admit.
         let admitted = admit(prepared, 1024);
+        assert_eq!(admitted.graph_policies.len(), 2);
+        for (rank, policy) in admitted.graph_policies.iter().enumerate() {
+            let source = crate::placement::graph_reserve::source(&format!("ergo.graphs.{rank}"));
+            let charges = admitted.solved.facts.allowances.iter().filter(|allowance|
+                allowance.source.starts_with(&source)
+                    && allowance.location == Location::coordinator(rank as u8)).collect::<Vec<_>>();
+            assert_eq!(charges.len(), 1, "one admitted graph owner per rank");
+            assert_eq!(charges[0].bytes, policy.bytes);
+        }
         assert_eq!(admitted.placement.onboard_layers, 12);
         assert!(admitted.solved.items(Location::coordinator(1)).unwrap().iter()
             .any(|item| item.group.starts_with(SUB_MIB_POOL_GROUP)), "Ready charges the head GPU's pooled rounding");
@@ -2351,6 +2388,9 @@ mod tests {
                 local,
                 fixed: Vec::new(),
                 decode_graphs: true,
+                graph_checkpoint: None,
+                graph_programs: None,
+                graph_physical_sms: None,
                 target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, 2).unwrap(),
             }
             .prepare()

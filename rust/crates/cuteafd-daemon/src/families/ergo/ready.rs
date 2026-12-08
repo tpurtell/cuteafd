@@ -346,6 +346,9 @@ mod tests {
             local: fit::LocalPackage::Installed(134_283_968),
             fixed: Vec::new(),
             decode_graphs: true,
+            graph_checkpoint: None,
+            graph_programs: None,
+            graph_physical_sms: None,
             target_mount: weight_layout::target_mount_load(cp, 2)?,
         }
         .prepare()?;

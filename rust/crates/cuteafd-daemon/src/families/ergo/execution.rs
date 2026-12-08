@@ -509,6 +509,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
         tracing::info!(buckets = ?warmed, elapsed = ?started.elapsed(), "Ergo decode graph prewarm completed on scratch state");
         Ok(())
     }
+    pub(crate) fn start_reserve_census(&mut self, layout: impl FnOnce() -> serde_json::Value) -> Result<()> {
+        self.drain_ranks()?;
+        self.graphs.as_mut().context("Ergo graph owner absent")?
+            .start_reserve_census(layout())
+    }
+
     /// Terminal teardown: release peer and Spark wait words, then drain
     /// every bound stream before graph storage is cleared.
     fn terminal_teardown(&mut self) -> Result<()> {
@@ -529,6 +535,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
             link.terminal_release()?;
         }
         if let Some(graphs) = &mut self.graphs {
+            // Rank streams and Spark consumers drained above. Complete
+            // the opt-in observation before clearing graph ownership.
+            graphs.finish_reserve_census();
             // SAFETY: rank streams and Spark consumers drained above.
             unsafe {
                 graphs.clear_drained()?;
@@ -1871,6 +1880,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 }
             };
             let bucket = graphs.bucket_rows(actual_rows);
+            graphs.begin_reserve_census_step(phase, sequences.len(), actual_rows)?;
             // SAFETY: the joined rank streams and banks are live and exclusive.
             unsafe {
                 graphs.begin(cycle)?;
@@ -1941,8 +1951,8 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                     graphs.complete()?;
                 }
                 self.graph_active = false;
-                let census =
-                    crate::shared::decode_graph::census::enabled() && graphs.needs_boundary();
+                let census = graphs.reserve_census_active() ||
+                    (crate::shared::decode_graph::census::enabled() && graphs.needs_boundary());
                 (first_touch, census)
             };
             if first_touch || census {
@@ -1953,6 +1963,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 graphs.record_drain(waited);
                 graphs.poll()?;
                 graphs.observed();
+                graphs.complete_reserve_census_step()?;
             }
         }
         Ok(())

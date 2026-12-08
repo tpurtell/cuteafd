@@ -340,6 +340,7 @@ pub(super) fn layout(
             "Leave TARGET_HEAD unset (or tensor) for Ergo.",
         );
     }
+    let graph_programs = manifest_path.and_then(crate::serving_capacity::ergo_graphs::qualified_manifest);
     let facts = shared::ProductionInput {
         full_format: opts.ergo_kv.full,
         sliding_format: opts.ergo_kv.sliding,
@@ -360,6 +361,9 @@ pub(super) fn layout(
         local,
         fixed,
         decode_graphs: opts.decode_graphs,
+        graph_checkpoint: input.checkpoint().view.as_ref().map(|view| view.fingerprint()),
+        graph_programs: graph_programs.as_deref(),
+        graph_physical_sms: opts.physical_sms.map(|sms| [sms, if gpus == 2 { sms } else { 0 }]),
         target_mount: model.target_mount[gpus - 1],
     };
     let prepared = match facts.prepare() {

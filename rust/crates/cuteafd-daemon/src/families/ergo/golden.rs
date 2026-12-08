@@ -850,6 +850,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         kv,
         decode_graphs: args.decode_graphs(),
         decode_graph_buckets: args.decode_graph_buckets,
+        graph_reserve_census: false,
         prefix: &prefix,
         embed_placement: args.embed_placement,
         mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),

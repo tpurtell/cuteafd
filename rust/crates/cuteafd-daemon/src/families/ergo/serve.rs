@@ -107,6 +107,11 @@ pub(crate) struct ServeArgs {
     /// and `off` keep the padded ladder until Ergo qualifies.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+    /// Direct diagnostic daemon flag, not a release launcher option. Physical
+    /// reserve observations deliberately perturb timing; ordinary PROFILE=census
+    /// continues to use the existing count/trace path.
+    #[arg(long, hide = true)]
+    pub graph_reserve_census: bool,
     #[arg(long, default_value = "127.0.0.1:8000")]
     pub listen: SocketAddr,
     #[arg(long)]
@@ -140,6 +145,13 @@ impl ServeArgs {
             .unwrap_or_else(|| fit::default_decode_graphs(self.devices().len(), self.peers.len()))
     }
     fn validate(&self) -> Result<ErgoKvFormats> {
+        if self.graph_reserve_census {
+            ensure!(self.decode_graphs(), "Ergo reserve census requires decode graphs");
+            ensure!(crate::shared::decode_graph::census::enabled()
+                && std::env::var_os("CUTEAFD_GRAPH_TRACE").is_some()
+                && std::env::var_os("CUTEAFD_GRAPH_CENSUS_CONTROL").is_none(),
+                "Ergo reserve census requires PROFILE=census + GRAPH_TRACE without an arm switch");
+        }
         let devices = self.devices();
         ensure!(
             devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1]),
@@ -335,6 +347,7 @@ pub(super) struct RuntimeRequest<'a> {
     pub kv: ErgoKvFormats,
     pub decode_graphs: bool,
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
+    pub graph_reserve_census: bool,
     pub prefix: &'a PrefixArgs,
     pub embed_placement: Option<EmbedPlacement>,
     pub mark_slots: Option<usize>,
@@ -381,6 +394,7 @@ fn start(
         kv,
         decode_graphs: graphs,
         decode_graph_buckets: args.decode_graph_buckets,
+        graph_reserve_census: args.graph_reserve_census,
         prefix: &prefix,
         embed_placement: args.embed_placement,
         mark_slots: None,
@@ -701,6 +715,8 @@ pub(super) fn with_runtime<T>(
     )
     .map_err(anyhow::Error::msg)?;
     let graphs = req.decode_graphs;
+    let graph_programs = cuteafd_loader::serving_capacity::ergo_graphs::qualified_manifest(req.manifest);
+    let graph_physical_sms = [inventory.gpus[0].sms, inventory.gpus.get(1).map_or(0, |gpu| gpu.sms)];
     let prepared = fit::ProductionInput {
         full_format: kv.full,
         sliding_format: kv.sliding,
@@ -721,6 +737,9 @@ pub(super) fn with_runtime<T>(
         local: local_package,
         fixed: vec![],
         decode_graphs: graphs,
+        graph_checkpoint: checkpoint.view.as_ref().map(|view| view.fingerprint()),
+        graph_programs: graph_programs.as_deref(),
+        graph_physical_sms: Some(graph_physical_sms),
         target_mount,
     }
     .prepare()?;
@@ -753,9 +772,7 @@ pub(super) fn with_runtime<T>(
         host_prefix_bytes: admitted.host.prefix_bytes,
     };
     let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves)?;
-    let policies = (0..gpus)
-        .map(|rank| fit::graph_policy_for_rows(gpus, rank, graphs, shape.decode_rows))
-        .collect::<Result<Vec<_>>>()?;
+    let policies = admitted.graph_policies.clone();
     on_admitted(
         &library,
         &inventory,
@@ -927,6 +944,23 @@ pub(super) fn with_runtime<T>(
     executor.resolve_live_rows(req.decode_graph_buckets, is_exl3)?;
     executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
+    if req.graph_reserve_census {
+        executor.start_reserve_census(|| serde_json::json!({
+            "checkpoint": checkpoint.view.as_ref().map(|view| view.fingerprint()),
+            "programs": cuteafd_loader::serving_capacity::ergo_graphs::manifest_fingerprint(req.manifest),
+            "physical_sms": graph_physical_sms,
+            "driver": inventory.gpus.iter().map(|gpu| &gpu.driver).collect::<Vec<_>>(),
+            "gpus": gpus, "sparks": active_sparks, "onboard": onboarded,
+            "full": kv.full, "sliding": kv.sliding, "decode_rows": decode,
+            "slots": req.max_sequences, "context": context,
+            "pool_tokens": pool.requested(), "admitted_pool_tokens": admitted.placement.pool_tokens,
+            "served_context": shape.context, "prefill_rows": prefill.unit_rows,
+            "prefill_waves": prefill.waves, "intake_home": admitted.intake_home,
+            "reply_formats": reply_formats,
+            "embedding_home": format!("{:?}", admitted.embedding),
+            "prefill_span_rows": prefill.span_rows,
+        }))?;
+    }
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing)?;
     let _ = req.snapshot;
     body(
@@ -1125,6 +1159,7 @@ mod tests {
         assert_eq!(automatic.rtx_expert_layers, OnboardSetting::Auto);
         assert!(automatic.decode_graphs.is_none());
         assert!(automatic.decode_graphs());
+        assert!(!automatic.graph_reserve_census);
         automatic.validate()?;
 
         let mut graphs_off = base.to_vec();
@@ -1133,6 +1168,11 @@ mod tests {
         assert_eq!(disabled.decode_graphs, Some(false));
         assert!(!disabled.decode_graphs());
         disabled.validate()?;
+        let mut census_off = base.to_vec();
+        census_off.extend(["--decode-graphs", "false", "--graph-reserve-census"]);
+        let invalid = Cmd::try_parse_from(census_off)?.args;
+        assert!(invalid.graph_reserve_census);
+        assert!(invalid.validate().unwrap_err().to_string().contains("requires decode graphs"));
 
         let mut no_text = base.to_vec();
         no_text.extend(["--console-text", "false"]);
