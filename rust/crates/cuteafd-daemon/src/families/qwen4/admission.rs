@@ -55,7 +55,7 @@ pub(super) fn moe_spark_model(rows: usize, waves: u64, decode_rows: usize)
 
 fn family_spark_model(family: &str, exports: &[u32], rows: usize, waves: u64, decode_rows: usize, bf16: bool)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
-    let capacity = u32::try_from(rows)?;
+    let capacity = u32::try_from(if family == "qwen4_moe" { rows.max(decode_rows) } else { rows })?;
     let ingress = if bf16 { cuteafd_core::SparkIngress::Bf16 }
         else { cuteafd_core::SparkIngress::Fp8K32 };
     let executions = cuteafd_loader::plan::spark_executions::admit_family(family, exports,
@@ -1183,12 +1183,16 @@ mod tests {
             (4096, 1, 4096),
             (4096, 2, 4096),
         ] {
-            let model = super::moe_spark_model(rows, waves, 64)?;
+            for decode in [64, 128] {
+            let model = super::moe_spark_model(rows, waves, decode)?;
             model.validate(cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
             assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16));
-            assert_eq!((model.capacity(), model.compiled_capacity()), (rows.max(64) as u32, compiled));
+            assert_eq!((model.capacity(), model.compiled_capacity()), (rows.max(decode) as u32, compiled.max(decode as u32)));
             assert_eq!(model.executions, cuteafd_loader::plan::spark_executions::admit_family("qwen4_moe",
-                &[64, 128, 2048, 2752, 4096], Some(64), rows as u64, waves)?);
+                &[64, 128, 2048, 2752, 4096], Some(decode as u32), rows as u64, waves)?);
+            assert_eq!(model.executions.prefill.unit_rows, rows as u32);
+            assert_eq!(model.executions.decode[0].compiled_capacity, decode as u32);
+            }
         }
         Ok(())
     }

@@ -265,6 +265,9 @@ pub(crate) struct GoldenArgs {
     /// Multi-sequence 128-row verify + GDN/PLE commit + graphed replay parity oracle (32 x 4 = 128 rows).
     #[arg(long, requires_all = ["nll", "save_logits"])]
     pub wide_batch: bool,
+    /// Private Qwen4 MoE exact eager decode/verify row-capacity qualification.
+    #[arg(long, hide = true, value_delimiter = ',', requires = "save_logits")]
+    pub moe_wide_eager_rows: Vec<usize>,
     /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB` per coordinator rank, e.g. `4GiB`) for
     /// the `qwen4_moe` 1- or 2-RTX (0-Spark all-local or 1..=8-Spark remote/hybrid) whole-layer /
     /// FP8-GQA-KV / no-MTP / no-vision decode-graph census. Charged once per coordinator rank
@@ -400,11 +403,12 @@ pub(super) fn validate_moe_startup_args(
     validate_moe_startup_args_for(args, cfg, mount_mode, MoeStartupMode::Public)
 }
 
-// This mode is not a CLI option, environment override, or serving capability.
-// Only the explicitly ignored, private qualification harness can construct it.
+// Public serving always uses Public. The diagnostic-only modes are explicit
+// private golden/test entry points; neither can be set on serve or plan.
 #[derive(Clone, Copy)]
 enum MoeStartupMode {
     Public,
+    GraphlessWideEagerQualification,
     #[cfg(test)]
     GraphlessEmbeddingQualification,
 }
@@ -438,7 +442,8 @@ fn validate_moe_startup_args_for(
     let embedding_home = moe_plan::embedding_home(
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host);
     match mode {
-        MoeStartupMode::Public => moe_plan::require_qualified_embedding(embedding_home)?,
+        MoeStartupMode::Public | MoeStartupMode::GraphlessWideEagerQualification =>
+            moe_plan::require_qualified_embedding(embedding_home)?,
         #[cfg(test)]
         MoeStartupMode::GraphlessEmbeddingQualification => {
             host_embedding_qualification::require_graphless(args)?;
@@ -506,13 +511,19 @@ fn validate_moe_startup_args_for(
         prefill.waves,
         prefill.unit_rows
     );
-    let decode_rows = args.resolved_decode_rows_for(cfg.family_id(), args.slots.max(1) as u64)?;
-    ensure!(
-        decode_rows == engine::DECODE_ROWS,
-        "Qwen4 MoE decode/verify capacity is {} rows (resolved {})",
-        engine::DECODE_ROWS,
-        decode_rows
-    );
+    let decode_rows = if matches!(mode, MoeStartupMode::GraphlessWideEagerQualification) {
+        ensure!(args.decode_rows.as_option() == Some(128)
+            && !args.decode_graphs
+            && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off
+            && args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact
+            && encoder.is_none() && args.kv_format.bms_layout().is_none(),
+            "Qwen4 MoE wide golden requires explicit m128, exact packing, graphs and buckets off, legacy KV and no vision");
+        128
+    } else {
+        let rows = args.resolved_decode_rows_for(cfg.family_id(), args.slots.max(1) as u64)?;
+        ensure!(rows == engine::DECODE_ROWS, "Qwen4 MoE decode/verify capacity is {} rows (resolved {rows})", engine::DECODE_ROWS);
+        rows
+    };
     let mtp = args.mtp > 0;
     if args.kv_format.bms_layout().is_some() {
         ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
@@ -966,6 +977,39 @@ mod weight_representation_tests {
             let args = args(&["--local-experts", "--prefill-rows", "64", "--decode-graph-buckets", mode])?;
             let plan = validate_moe_startup_args(&args, &cfg, MountMode::DirectMount)?;
             assert_eq!(plan.shape.live_core, mode == "on");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moe_private_wide_eager_startup_preserves_public_cap() -> Result<()> {
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
+        let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let mut a = args(&["--local-experts", "--prefill-rows", "64"])?;
+        a.decode_rows = DecodeRowsSetting::explicit(128);
+        a.slots = 32;
+        a.decode_graphs = false;
+        a.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Off;
+        a.prefill_packing = crate::shared::prefill_packing::PackingMode::Exact;
+        assert!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount).is_err());
+        let p = validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification)?;
+        assert_eq!((p.decode_rows, p.shape.decode_rows, p.shape.prefill_rows), (128, 128, 64));
+        assert!(!p.shape.live_core && !p.shape.graphs);
+        let mut graphs = a.clone();
+        graphs.decode_graphs = true;
+        assert!(validate_moe_startup_args_for(&graphs, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
+        let mut buckets = a.clone();
+        buckets.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Auto;
+        assert!(validate_moe_startup_args_for(&buckets, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
+        a.decode_rows = DecodeRowsSetting::AUTO;
+        assert!(validate_moe_startup_args_for(&a, &cfg, MountMode::DirectMount, MoeStartupMode::GraphlessWideEagerQualification).is_err());
+        assert_eq!(validate_moe_startup_args(&a, &cfg, MountMode::DirectMount)?.decode_rows, 64);
+        for width in 1..=128 {
+            let groups = moe_wide_member_rows(width);
+            assert_eq!(groups.iter().sum::<usize>(), width);
+            assert!(groups.len() <= 32 && groups.iter().all(|&n| (1..=4).contains(&n)));
         }
         Ok(())
     }
@@ -1731,8 +1775,11 @@ impl Opened {
         } else {
             Default::default()
         };
-        let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
-            .with_encoders(encoders);
+        let recipe = if matches!(mode, MoeStartupMode::GraphlessWideEagerQualification) {
+            QwenMoe::new_golden_wide_eager(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
+        } else {
+            QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
+        }.with_encoders(encoders);
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
                 args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
@@ -2010,7 +2057,8 @@ impl Opened {
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
-        let hybrid = self.load_hybrid(args, devices, &raw_streams, &program_refs, &admitted_experts)?;
+        let hybrid = self.load_moe(self.moe.as_ref().context("Qwen4 MoE routed sources missing")?,
+            args, devices, &raw_streams, &program_refs, &admitted_experts, plan.decode_rows)?;
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
     }
 
@@ -2108,6 +2156,41 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
     }
     ensure!(args.step_rows > 0, "Qwen golden --step-rows must be nonzero");
     let architecture = Qwen4Config::read(&args.engine.snapshot)?.architecture;
+    if !args.moe_wide_eager_rows.is_empty() {
+        ensure!(architecture == Qwen4Architecture::Moe
+            && args.engine.decode_rows.as_option().is_some_and(|v| v == 64 || v == 128)
+            && !args.engine.decode_graphs
+            && args.engine.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off
+            && args.engine.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact
+            && args.engine.kv_format.bms_layout().is_none()
+            && args.engine.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && args.engine.serving_encoder.as_ref().is_none_or(|enc| enc.kind == cuteafd_loader::plan::encoder::EncoderKind::Off),
+            "MoE eager capacity check requires explicit m64/m128, no graph/buckets/vision/BMS, and exact packing");
+        ensure!(!args.wide_batch && args.packed_check.is_none() && !args.replay_check
+            && args.spec_decode.is_none() && args.mtp_oracle.is_none() && args.token_check.is_none()
+            && args.prefill.is_none() && !args.teacher_force && args.spec_keep.is_none()
+            && args.resume_at.is_empty() && args.bench_prefill == 0 && args.bench_decode == 0
+            && args.graph_census_trial_cap.is_none() && args.window.is_none() && !args.nll,
+            "MoE eager capacity check is a standalone diagnostic");
+        let decode_cap = args.engine.decode_rows.as_option().unwrap() as usize;
+        ensure!(args.moe_wide_eager_rows.iter().all(|&n| (1..=decode_cap).contains(&n))
+            && args.moe_wide_eager_rows.windows(2).all(|pair| pair[0] < pair[1]),
+            "MoE eager capacity check rows must increase within 1..={decode_cap}");
+        // Keep the same number of slots in both capacity arms, with at most four
+        // target verify rows per sequence. MTP pending depth remains independent.
+        args.engine.slots = args.engine.slots.max(32);
+        let reference = mtp_golden::moe_target(&args.golden, &args.engine.snapshot)?;
+        let window = reference.windows.first().context("missing sealed MoE reference window")?;
+        let output = args.save_logits.as_deref().context("MoE eager capacity check needs --save-logits")?;
+        ensure!(!output.try_exists()? && output.parent().is_some_and(std::path::Path::is_dir),
+            "MoE eager capacity check needs an existing output parent and new directory");
+        let opened = open(&args.engine)?;
+        let mode = if decode_cap == 128 { MoeStartupMode::GraphlessWideEagerQualification } else { MoeStartupMode::Public };
+        return opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None, mode, |engine| {
+                crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
+                score_moe_wide_eager(engine, window, &args.moe_wide_eager_rows, output)
+            });
+    }
     let published = args.golden.join("manifest.json").try_exists()?;
     ensure!(!published || architecture == Qwen4Architecture::FlashNext,
         "published Flash Next fidelity cannot score Qwen4 MoE; use its sealed generated-target pilot");
@@ -2455,6 +2538,115 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
 /// batched 32x4 eager, and batched 32x4 graphed (capture + replay), committing
 /// varied kept counts (1..=4) via `qwen4_gdn_commit_m128` + `qwen4_ple_commit_m128`
 /// and verifying post-commit follow-up decode parity against solo.
+/// A target-only capacity oracle over the official generated token positions.
+/// All scalar and batched arms use the same actual token history and read back
+/// complete vocabulary rows in stream order. Compare hashes across m64/m128
+/// receipts separately; a same-capacity comparison alone cannot prove parity.
+fn score_moe_wide_eager(
+    engine: &engine::Qwen4Engine<'_>,
+    window: &cuteafd_bench::reference::Window,
+    widths: &[usize],
+    output: &std::path::Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    const MEMBERS: usize = 32;
+    const VERIFY: usize = 4;
+    let starts: Vec<_> = window.positions.iter().filter_map(|p| {
+        // Position p denotes the token predicted by input token p-1.
+        let end = p.pos.checked_add(VERIFY)?;
+        (p.pos > 1 && end < window.tokens.len()
+            && window.roles[p.pos..=end].iter().all(|role| role == "gen")
+            && (p.pos..=end).all(|pos| window.positions.iter().any(|p| p.pos == pos)))
+            .then_some(p.pos - 1)
+    }).collect();
+    ensure!(!starts.is_empty(), "sealed MoE window has no consecutive generated verify/follow-up positions");
+    let starts: Vec<_> = (0..MEMBERS).map(|i| starts[i % starts.len()]).collect();
+    let hash = |row: &[f32]| -> Result<String> {
+        ensure!(row.len() == engine.cfg.vocab_size && row.iter().all(|v| v.is_finite()),
+            "MoE capacity check returned malformed/non-finite vocabulary row");
+        let mut h = Sha256::new();
+        for &v in row { h.update(v.to_bits().to_le_bytes()); }
+        Ok(format!("{:x}", h.finalize()))
+    };
+    engine.prepare_serving_workspaces()?;
+    let mut allocator = engine::Allocator::new(engine.pages, engine.slots, &engine.cfg);
+    let mut scalar = Vec::with_capacity(MEMBERS);
+    for &start in &starts {
+        let mut p = allocator.admit(start + VERIFY + 1)?;
+        engine.prefill_device(&mut p, &window.tokens[..start], None, None, 1)?;
+        let mut control = Vec::with_capacity(VERIFY + 1);
+        for input in &window.tokens[start..start + VERIFY + 1] {
+            let logits = engine.verify_device_ungraphed(&mut [(&mut p, std::slice::from_ref(input))], false)?
+                .context("MoE scalar target logits")?;
+            control.push(hash(&logits.to_host(engine.library)?)?);
+        }
+        engine.drain_state()?;
+        allocator.release(p);
+        scalar.push(control);
+    }
+    let mut receipts = Vec::new();
+    let mut passed = true;
+    for &width in widths {
+        let counts = moe_wide_member_rows(width);
+        let mut placements = Vec::with_capacity(counts.len());
+        for &start in starts.iter().take(counts.len()) {
+            let mut p = allocator.admit(start + VERIFY + 1)?;
+            engine.prefill_device(&mut p, &window.tokens[..start], None, None, 1)?;
+            placements.push(p);
+        }
+        let histories: Vec<_> = placements.iter().map(|p| p.history.clone()).collect();
+        let values = {
+            let mut batch: Vec<_> = placements.iter_mut().zip(&starts).zip(&counts)
+                .map(|((p, &start), &count)| (p, &window.tokens[start..start + count])).collect();
+            let logits = engine.verify_device_ungraphed(&mut batch, true)?.context("MoE batched target verify logits")?;
+            logits.to_host(engine.library)?
+        };
+        ensure!(values.len() == width * engine.cfg.vocab_size, "MoE batched target logit extent");
+        let verify_hashes: Vec<_> = values.chunks_exact(engine.cfg.vocab_size).map(hash).collect::<Result<_>>()?;
+        let control: Vec<_> = scalar.iter().zip(&counts).flat_map(|(rows, &count)| rows[..count].iter().cloned()).collect();
+        let mut accepted = Vec::with_capacity(counts.len());
+        let mut offset = 0;
+        for (i, (&count, p)) in counts.iter().zip(&placements).enumerate() {
+            let kept = 1 + i % count;
+            accepted.push((p.slot, offset, kept));
+            offset += count;
+        }
+        engine.commit(&accepted)?;
+        let mut follow = Vec::new();
+        let mut follow_control = Vec::new();
+        for (i, ((p, history), &(_, _, kept))) in placements.iter_mut().zip(histories).zip(&accepted).enumerate() {
+            let start = starts[i];
+            engine.rewind(p, start, history, &window.tokens[start..start + kept]);
+            let logits = engine.verify_device_ungraphed(&mut [(p, &window.tokens[start + kept..start + kept + 1])], false)?
+                .context("MoE post-commit scalar follow-up logits")?;
+            follow.push(hash(&logits.to_host(engine.library)?)?);
+            follow_control.push(scalar[i][kept].clone());
+        }
+        engine.drain_state()?;
+        for p in placements { allocator.release(p); }
+        let verify_matches = verify_hashes.iter().zip(&control).filter(|(a, b)| a == b).count();
+        let follow_matches = follow.iter().zip(&follow_control).filter(|(a,b)| a == b).count();
+        passed &= verify_matches == width && follow_matches == counts.len();
+        receipts.push(serde_json::json!({
+            "width": width, "member_rows": counts, "verify_hashes": verify_hashes, "verify_matches": verify_matches,
+            "follow_hashes": follow, "follow_matches": follow_matches
+        }));
+    }
+    std::fs::create_dir(output)?;
+    let receipt = serde_json::json!({
+        "schema": "cuteafd.qwen4moe.eager-width/1", "decode_rows": engine.decode_rows,
+        "kv_records": engine.golden_kv_records(), "window": window.id, "starts": starts,
+        "scalar_hashes": scalar, "batches": receipts, "passed": passed
+    });
+    std::fs::write(output.join("widths.json"), serde_json::to_vec_pretty(&receipt)?)?;
+    ensure!(passed, "MoE eager decode/verify bitwise parity failed; inspect widths.json");
+    Ok(())
+}
+
+fn moe_wide_member_rows(width: usize) -> Vec<usize> {
+    (0..width.div_ceil(4)).map(|i| (width - i * 4).min(4)).collect()
+}
+
 fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'_>,
     windows: &[cuteafd_bench::reference::Window]) -> Result<()> {
     use crate::shared::decode_graph::device::{snapshots, Cycle};

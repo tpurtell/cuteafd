@@ -244,9 +244,7 @@ impl Opened {
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {
-        if let Some(sources) = &self.moe {
-            return self.load_moe(sources, args, devices, streams, programs, admitted);
-        }
+        ensure!(self.moe.is_none(), "Qwen4 MoE must load through its admitted row capacity");
         let catalog = self.experts.as_ref().context("Qwen routed expert catalog missing")?;
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
         let layers = candidate.layers.clone();
@@ -385,8 +383,9 @@ impl Opened {
     /// delivered by the shared coordinator push (mounted outside a SparkNest namespace),
     /// bound to the linked role table by static rank geometry, and verified against the
     /// typed solved budgets before any mount or push.
-    fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
-        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
+    pub(super) fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission,
+        decode_rows: usize)
         -> Result<engine::HybridExperts<'a>> {
         let layers = match (&admitted.moe_layers, &admitted.candidate) {
             (Some(layers), _) => layers.clone(),
@@ -410,7 +409,7 @@ impl Opened {
             args.mtp
         );
         let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &remote, gpus, mtp)?;
-        let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
+        ensure!(matches!(decode_rows, 64 | 128), "invalid admitted Qwen4 MoE decode capacity");
         let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
         // One statically selected capacity per rank: no live row count enters program selection.
         let rows = moe_expert_bind_capacity(usize::try_from(prefill.unit_rows)?, decode_rows);
@@ -524,11 +523,11 @@ impl Opened {
             // admission binds the probed worker session_ids and reconciles every rank's
             // reported arena bytes and sealed unit-map slices before any link connects.
             crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
-                super::admission::moe_spark_model(rows, prefill.waves,
+                super::admission::moe_spark_model(usize::try_from(prefill.unit_rows)?, prefill.waves,
                     decode_rows)?)?
                 .with_expected_worker_sessions(sessions.clone())?
                 .select(&peers)?;
-            transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
+            transport.push(RefCell::new(devices[0].run(|| self.spark_link_with_rows(args, &peers, rows, rows))?));
         }
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }
@@ -537,12 +536,18 @@ impl Opened {
         -> Result<crate::shared::spark_intake::SparkLink<'a>> {
         let shape = args.prefill_shape_for(self.cfg.architecture)?;
         let wave_rows = args.prefill_wave_rows_for(self.cfg.architecture);
+        self.spark_link_with_rows(args, peers, wave_rows, rows_for_link(args, shape))
+    }
+
+    fn spark_link_with_rows<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr],
+        wave_rows: usize, return_rows: usize) -> Result<crate::shared::spark_intake::SparkLink<'a>> {
+        let shape = args.prefill_shape_for(self.cfg.architecture)?;
         let mut link = crate::shared::spark_intake::SparkLink::new_waves(&self.library,
             cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, peers,
             u32::try_from(wave_rows)?, cuteafd_transport::TcpTransportConfig {
                 timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: std::time::Duration::from_secs(120),
                 max_frame_bytes: 64 << 20 }, self.cfg.hidden * 2, shape.map_or(1, |shape| shape.waves as usize),
-            u32::try_from(rows_for_link(args, shape))?)?;
+            u32::try_from(return_rows)?)?;
         link.enable_terminal_ownership(self.library.clone())?;
         link.bootstrap(&engine::spark_session_shape(&self.cfg, wave_rows,
             self.spark_bf16())?)?;
