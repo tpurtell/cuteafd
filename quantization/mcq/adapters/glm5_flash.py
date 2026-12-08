@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, source as sourcing
+from .. import calibrate, encode as encoding, source as sourcing
 from ..fork import REPOSITORY, fork_module
 from . import Module
 
@@ -339,7 +339,11 @@ class Adapter:
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
                       weights=workers * GROUP_SIZE * 3 * width * intermediate * 2,
-                      hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
+                      # Per worker: the accumulator, plus one raw Hessian per expert of its group (a stage
+                      # encodes the whole group together), and one batched expert encode.
+                      hessians=workers * (width * width * 16 + GROUP_SIZE * width * width * 4),
+                      workspace=(workers + 1) * chunk + workers * trellis
+                      + workers * encoding.ENCODE_BATCH * encoding.batch_bytes(width, intermediate))
         disk = dict(edge=2 * edge, scratch=max(attention + o_input, o_input + mlp))
         return dict(device=device, disk=disk)
 
