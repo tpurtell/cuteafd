@@ -1286,7 +1286,9 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         g10_events = results["stages"]["g10-fidelity-memory"]["teardown_events"]
         g10_teardown = [e["label"] for e in g10_events]
         cleanup = next(e for e in g10_events if e["label"] == "cleanup:g10-baseline-i8:probe-rows")
-        assert cleanup["command"] == mod.remove_tree_command(str(tmp_path / "cache/bms-qual/e2e-sess"))
+        assert cleanup["command"] == mod.remove_tree_command(
+            str(tmp_path / "cache/bms-qual/e2e-sess"), str(tmp_path / "cache/bms-qual")
+        )
         assert g10_teardown.index("stop:g10-baseline-i8") < g10_teardown.index("cleanup:g10-baseline-i8:probe-rows")
         assert results["interrupted"] is False
         assert results["stages"]["g8-invariance"]["verdict"] == "PASS"
@@ -3066,11 +3068,33 @@ def test_g10_fidelity_arms_mount_the_probe_dump_root_and_decode_rows_refusals_ma
     assert mod.g10_dump_root("sess", env={"CUTEAFD_CACHE_ROOT": "/nvme/caches"}) == Path("/nvme/caches/bms-qual/sess")
 
 
-def test_remove_tree_command_removes_the_scratch_and_tolerates_absence(tmp_path: Path):
+def test_remove_tree_command_removes_only_session_scratch_and_fails_loudly(tmp_path: Path):
     mod = load_module(launch_report=None)
-    scratch = tmp_path / "bms-qual" / "sess"
+    root = tmp_path / "bms-qual"
+    scratch = root / "sess"
     (scratch / "g10-baseline-i8").mkdir(parents=True)
     (scratch / "g10-baseline-i8" / "rows.bin").write_bytes(b"x")
+
+    def run(path, under=root):
+        return subprocess.run(mod.remove_tree_command(str(path), str(under)), capture_output=True, text=True, check=False)
+
+    # Anything but a session directory directly under a bms-qual root is refused and kept.
+    for path, under in ((root, root), (tmp_path, root), (scratch / "g10-baseline-i8", root), (tmp_path / "x", tmp_path)):
+        refused = run(path, under)
+        assert refused.returncode != 0 and "refusing to remove" in refused.stderr, path
+    assert (scratch / "g10-baseline-i8" / "rows.bin").is_file()
+    # A directory that survives removal fails the command, so its teardown event is not ok.
+    (scratch / "g10-baseline-i8").chmod(0o500)
+    try:
+        stuck = run(scratch)
+        assert stuck.returncode != 0 and scratch.exists()
+        tracker = mod.TeardownTracker()
+        tracker.register_stop("cleanup:g10-baseline-i8:probe-rows", mod.remove_tree_command(str(scratch), str(root)))
+        tracker.teardown_all()
+        assert tracker.events[0]["ok"] is False
+    finally:
+        (scratch / "g10-baseline-i8").chmod(0o700)
+    # Removed, then absent: both succeed.
     for _ in range(2):
-        assert subprocess.run(mod.remove_tree_command(str(scratch)), check=False).returncode == 0
-    assert not scratch.exists() and (tmp_path / "bms-qual").is_dir()
+        assert run(scratch).returncode == 0
+    assert not scratch.exists() and root.is_dir()
