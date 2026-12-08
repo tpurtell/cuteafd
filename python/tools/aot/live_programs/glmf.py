@@ -136,11 +136,8 @@ def glmf_live_decode_programs(
     for record in kv_caches:
         if record == "fp8":
             continue
-        tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4", "i4m": "kvi4m"}[record]
+        tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4"}[record]
         for r in caps:
-            # BMS pages verify at most 64 rows a step: omit wide m128 BMS twins (#419 x #436).
-            if record in _shared.MLA_BMS_KV_CACHES and r > int(decode_rows):
-                continue
             plan_extra = {"plan_capacity_rows": 64} if r > int(decode_rows) else {}
             w8_128 = r == _shared.WIDE_DECODE_ROWS
             w8_meta = {"decode_gemv_rows": r} if w8_128 else {}
@@ -338,9 +335,7 @@ def glmf_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
         for record in kv_caches:
             if record == "fp8":
                 continue
-            if record in _shared.MLA_BMS_KV_CACHES and rows == _shared.WIDE_DECODE_ROWS:
-                continue
-            tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4", "i4m": "kvi4m"}[record]
+            tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4"}[record]
             out.append((f"rank_norm_{tag}_m{rows}_live", "attention_stage",
                         {"stage": "rank_norm", "max_rows": rows, "kv_cache": record, "live_rows": True},
                         partial(compile_glmf_stage_aot, g, stage="rank_norm", max_rows=rows, kv_cache=record,

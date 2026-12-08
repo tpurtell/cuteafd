@@ -330,3 +330,27 @@ def test_k2_probe_fails_closed(exporter, monkeypatch, sparkinfer):
         exporter.mla_kv_caches("i8", ["glm"], True)
     monkeypatch.setattr(sparkinfer.split, "compile_mla_paged_staging_gather_aot", k2, raising=False)
     assert exporter.mla_kv_caches("bf16", ["ml4"], True) == ("fp8", "bf16")
+
+
+def test_bms_records_have_no_live_programs(exporter):
+    """#419 stage 1 decodes BMS pages without CUDA graphs: the live export context drops the GLM
+    5.3 / ML4 / GLM Flash BMS records (GLM Flash's live writer table has no `i4m` tag), keeps
+    their other records in order, and leaves every other geometry's records alone."""
+    kv_caches = {
+        "glm": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"),
+        "ml4": ("fp8", "i4", "i4m", "i4m:i8"),
+        "glmf": ("fp8", "bf16", "i8", "i4", "i4m"),
+        "glmf_stage": ("fp8", "i4m"),
+        "hy4f": ("fp8", "i8", "i4m"),
+    }
+    live = exporter.live_kv_caches(kv_caches)
+    assert live == {
+        "glm": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        "ml4": ("fp8", "i4"),
+        "glmf": ("fp8", "bf16", "i8", "i4"),
+        "glmf_stage": ("fp8",),
+        "hy4f": ("fp8", "i8", "i4m"),
+    }
+    families = exporter.MLA_KV_FAMILY_CACHES
+    assert {name for name, records in families.items()
+            if set(records) & set(exporter.MLA_BMS_KV_CACHES)} <= exporter.GLM_BMS_GRAPHLESS

@@ -237,18 +237,19 @@ fn listed(lane: Lane, name: &str) -> Listed {
     Listed::No
 }
 
-/// BMS pages verify at most 64 rows per step (one open page per request), so wide-decode
-/// (`_m128`) bases are never exported or required for BMS records (#419 x #436). On a BMS
-/// launch, FP8/K2 `_m128` exports are removed cleanly so they can never be launched.
+/// BMS pages verify at most 64 rows per step (one open page per request) and stage-1 BMS
+/// decodes graphless (#419), so wide-decode (`_m128`) and zero-waste live (`_live`) bases are
+/// never exported or required for BMS records (#419 x #436). On a BMS launch, FP8/K2 `_m128`
+/// and `_live` exports are removed cleanly so they can never be launched.
 fn bms_omits_base(base: &str) -> bool {
-    let core = base.strip_suffix("_live").unwrap_or(base);
-    matches!(core.rsplit_once("_m"), Some((_, "128")))
+    base.ends_with("_live") || matches!(base.rsplit_once("_m"), Some((_, "128")))
 }
 
 /// The plan for a launch of `family` (its model family id) with `record`, from the export names
 /// it has. `None` for FP8: that launch is unchanged and keeps its precision selection.
 /// Every program that has any record's export must have the selected record's one too (except
-/// wide-decode `_m128` bases on BMS launches, which are removed without requiring BMS exports).
+/// wide-decode `_m128` and graphless `_live` bases on BMS launches, which are removed without
+/// requiring BMS exports).
 /// A `_bf16` alternate reads FP8 records, so it counts as one, even without its FP8 base.
 pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
@@ -925,8 +926,16 @@ mod tests {
         assert_eq!(select_mla_record(SELECTING_FAMILY, MlaKvLayout::I4mRopeI8, names.iter().copied()),
             Err(MlaRecordError::Record(MlaKvLayout::I4mRopeI8)));
         // With the non-wide BMS programs exported, i4m selects them and removes every other
-        // record's exports AND every FP8/K2 wide m128 export.
+        // record's exports AND every FP8/K2 wide m128 and graphless `_live` export (#419).
         let mut programs = mixed();
+        let live_fp8_k2 = [
+            "glmf_mla_producer_m64_live",
+            "glmf_mla_producer_kvi4_m64_live",
+            "glmf_sparse_mla_decode_m64_live",
+            "glmf_sparse_mla_decode_m64_bf16_live",
+            "glmf_mla_producer_m128_live",
+        ];
+        programs.extend(live_fp8_k2.iter().map(|&name| json!({"name": name})));
         programs.extend(bms_bases.iter().map(|base| {
             let bytes = MlaKvLayout::I4m.nope_record_bytes() as u64;
             let page = MlaKvLayout::I4m.page_bytes(0, 64) as u64;
@@ -934,13 +943,20 @@ mod tests {
                 else { json!({"kv_cache": "i4m", "record_bytes": bytes, "page_stride_bytes": page}) };
             json!({"name": export_name(base, MlaKvLayout::I4m), "geometry": geometry})
         }));
+        let live_names: Vec<&str> = programs.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        let live_exports = record_exports(SELECTING_FAMILY, MlaKvLayout::I4m, live_names).unwrap();
+        assert_eq!(live_exports.len(), bms_bases.len());
+        assert!(!live_exports.iter().any(|name| name.ends_with("_live") || name.contains("_m128")));
         let mut exported = manifest(programs);
         let selection = select_mla_record_manifest(&mut exported, SELECTING_FAMILY, MlaKvLayout::I4m).unwrap().unwrap();
         assert_eq!(selection.rename().len(), bms_bases.len());
-        assert!(selection.rename().keys().all(|name| name.contains("_kvi4m") && !name.contains("_m128")));
+        assert!(selection.rename().keys().all(|name| name.contains("_kvi4m") && !name.contains("_m128") && !name.ends_with("_live")));
         assert!(selection.remove().contains("glmf_mla_producer_kvi4_m64"));
         assert!(selection.remove().contains("glmf_mla_producer_m128"));
         assert!(selection.remove().contains("glmf_mla_producer_kvi4_m128"));
+        for removed_live in live_fp8_k2 {
+            assert!(selection.remove().contains(removed_live), "BMS launch must remove {removed_live}");
+        }
         // A page stride that is the K1 i4 one is not an i4m export.
         let gather = export_name("glmf_paged_staging_gather_kv", MlaKvLayout::I4m);
         assert!(check_mla_record_geometry(&gather, MlaKvLayout::I4m,

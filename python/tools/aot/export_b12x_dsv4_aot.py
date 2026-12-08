@@ -507,6 +507,9 @@ MLA_KV_FAMILY_CACHES = {
     # BF16 and FP8 already ship for Hy4 and Hy4-flash. Hy4-flash SWA-512 rings take only i8 / i8:i8.
     **dict.fromkeys(("hy4f", "hy4f2", "hy4", "hy42"), ("i8", "i8:i8", "i4", "i4:i8")),
 }
+# The GLM-family geometries whose BMS records (#419 stage 1) decode graphless: no `*_live` exports.
+GLM_BMS_GRAPHLESS = frozenset(("glm", "glm2", "glm_stage", "glm2_stage", "ml4", "ml42",
+                               "glmf", "glmf2", "glmf_stage", "glmf2_stage"))
 # Windowed drafter rings (ML4 mtp_dspark) take only these (Rust DraftIntKvLayout: no windowed i4).
 WINDOWED_DRAFT_KV_CACHES = ("bf16", "i8")
 
@@ -563,6 +566,14 @@ def geometry_kv_caches(spelling: str, geometries, context_split: bool) -> dict[s
     return {name: mla_kv_caches(",".join(kv for kv in MLA_KV_FAMILY_CACHES.get(name, ())
                                          if bms or kv not in MLA_BMS_KV_CACHES), [name], context_split)
             for name in geometries}
+
+
+def live_kv_caches(kv_caches: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+    """The records each geometry's zero-waste ``*_live`` programs take: GLM 5.3 / ML4 / GLM Flash
+    BMS pages (#419 stage 1) decode without CUDA graphs, so no live program of theirs reads or
+    writes them; every other record and geometry is unchanged."""
+    return {name: tuple(kv for kv in records if name not in GLM_BMS_GRAPHLESS or kv not in MLA_BMS_KV_CACHES)
+            for name, records in kv_caches.items()}
 
 
 def mla_kv_variants(entries, kv_caches, rope: bool):
@@ -3953,7 +3964,7 @@ def build_worklist(args, props):
                 prefill_rows=args.prefill_rows,
                 max_context=args.max_context,
                 context_split=args.context_split,
-                kv_caches=kv_caches,
+                kv_caches=live_kv_caches(kv_caches),
                 dense_families=dense_families,
                 glmf_wide_decode_rows=args.glmf_wide_decode_rows,
                 geometry_context=geometry_context,

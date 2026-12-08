@@ -48,10 +48,7 @@ MLA_KV_FORMATS = {
     "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
     "i4": (("i4", "i4:bf16"), ("i4", "i4")),
     "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
-    "i4m": (("i4m", "i4m:bf16"), ("i4m", "i4m")),
-    "i4m:i8": (("i4m_i8", "i4m:i8"), ("i4m", "i4m")),
 }
-MLA_BMS_KV_CACHES = frozenset({"i4m", "i4m:i8"})
 
 WorkItem = tuple
 
@@ -82,9 +79,6 @@ def mla_kv_live_variants(entries, kv_caches, *, rope: bool):
                 raise ValueError(f"expected *_live stem, got {stem!r}")
             core = stem[:-5]
             base, capacity = re.fullmatch(r"(.*?)(_m\d+)?", core).groups()
-            # BMS pages verify at most 64 rows a step: omit wide m128 BMS twins (#419 x #436).
-            if kv in MLA_BMS_KV_CACHES and capacity == f"_m{WIDE_DECODE_ROWS}":
-                continue
             name = f"{base}_kv{tag}{capacity or ''}_live"
             if name not in seen:
                 seen.add(name)
