@@ -128,8 +128,8 @@ pub struct KimiMla<'a> {
 
 impl<'a> KimiMla<'a> {
     pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout) -> Result<Self> {
-        if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) {
-            return Err(KimiMlaError::Invalid("head/row geometry"));
+        if cache_format.is_bms() || !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) {
+            return Err(KimiMlaError::Invalid("head/row geometry or unsupported BMS rollout"));
         }
         let suffix = if heads == 48 { "" } else { "_h96" };
         let cache = cache_format.program_suffix();
@@ -560,6 +560,9 @@ pub struct KimiSparseMla<'a> {
 impl<'a> KimiSparseMla<'a> {
     pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, format: MlaKvLayout,
         context_head_begin: Option<usize>) -> Result<Self> {
+        if format.is_bms() {
+            return Err(KimiMlaError::Invalid("BMS sparse rollout not wired"));
+        }
         let suffix = format.program_suffix();
         let name = if let Some(begin) = context_head_begin {
             format!("kimik31_sparse_mla_partial{suffix}_h{begin}_m{rows}")
@@ -638,6 +641,14 @@ fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, forma
     begin: Option<usize>) -> Result<usize> {
     let g = &spec.geometry;
     let partial = begin.is_some();
+    if format.is_bms() {
+        validate_bms_page(spec, format)?;
+        if g["chunks_per_split"].as_u64() != Some(2) {
+            return Err(KimiMlaError::Invalid("BMS sparse traversal"));
+        }
+    } else if g.get("bms_version").is_some() {
+        return Err(KimiMlaError::Invalid("BMS sparse layout under a K1 record"));
+    }
     if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows)
         || begin.is_some_and(|b| heads != 96 || !matches!(b, 0 | 48))
         || spec.capacity_rows as usize != rows
@@ -645,7 +656,7 @@ fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, forma
         || spec.scalar_kinds.as_slice() != if partial { &b"ili"[..] } else { &b"iili"[..] }
         || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
             ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64),
-            ("page_size", 1), ("max_rows", rows), ("topk", 2048), ("num_splits", 16)]
+            ("page_size", if format.is_bms() { 64 } else { 1 }), ("max_rows", rows), ("topk", 2048), ("num_splits", 16)]
             .iter().any(|&(key, n)| g[key].as_u64() != Some(n as u64))
         || g["norm_eps"].as_f64() != Some(1e-5) || g["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
         || (if partial { g["lse_base"].as_u64() != Some(2) } else { g["lse_base"].as_str() != Some("e") })
@@ -763,6 +774,9 @@ pub struct KimiMlaPartialBatch {
 impl<'a> KimiMlaPartial<'a> {
     pub fn load(programs: &'a Programs<'a>, name: &str, head_begin: usize, rows: usize,
         format: MlaKvLayout) -> Result<Self> {
+        if format.is_bms() {
+            return Err(KimiMlaError::Invalid("BMS partial rollout not wired"));
+        }
         let program = programs.program(name, &["query", "kv_cache", "page_table", "cache_seqlens",
             "cu_seqlens_q", "attn", "lse", "scratch", "active_splits"])?;
         let (context, scratch) = validate_partial_manifest(program.spec(), head_begin, rows, format)?;
@@ -812,6 +826,10 @@ impl<'a> KimiMlaPartial<'a> {
 fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaKvLayout)
     -> Result<(usize, usize)> {
     let g = &spec.geometry;
+    if format.is_bms() { validate_bms_page(spec, format)?; }
+    else if g.get("bms_version").is_some() {
+        return Err(KimiMlaError::Invalid("BMS partial layout under a K1 record"));
+    }
     if !matches!(begin, 0 | 48) || !(1..=4096).contains(&rows)
         || !matches!(g["heads_per_tile"].as_u64(), Some(8 | 16))
         || spec.capacity_rows as usize != rows || spec.scalar_kinds != b"il"
@@ -838,11 +856,192 @@ fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, form
     Ok((context, scratch))
 }
 
+fn validate_bms_page(spec: &ProgramSpec, layout: MlaKvLayout) -> Result<()> {
+    let page = layout.bms_page(64, MLA_PAGE_ROWS)
+        .ok_or(KimiMlaError::Invalid("non-BMS candidate layout"))?;
+    let g = &spec.geometry;
+    if g["kv_cache"] != layout.kernel_kv_cache(true)
+        || g["bms_version"] != cuteafd_core::KV_BMS_PAGE_VERSION
+        || g["kv_bms_page_version"] != cuteafd_core::KV_BMS_PAGE_VERSION
+        || g["page_rows"] != page.rows || g["header_bytes"] != page.header
+        || g["record_bytes"] != page.record || g["page_stride_bytes"] != page.stride()
+        || g.get("live_rows").is_some_and(|v| v != false) {
+        return Err(KimiMlaError::Invalid("BMS candidate record/page/version"));
+    }
+    Ok(())
+}
+
+/// CPU-side ABI contract for independently exported Wave D Kimi BMS programs.
+/// No engine launch is bound until Option (a) staging, parity commits and
+/// prefix/cache lifecycle are wired and end-to-end cross-route parity passes.
+pub struct KimiBmsDenseContract {
+    pub context: usize,
+    pub splits: usize,
+    pub scratch: usize,
+    pub page_bytes: usize,
+}
+
+impl KimiBmsDenseContract {
+    pub fn validate(spec: &ProgramSpec, heads: usize, rows: usize, mode: KimiMlaMode,
+        layout: MlaKvLayout) -> Result<Self> {
+        validate_bms_page(spec, layout)?;
+        if !matches!(heads, 48 | 96) || rows != if mode == KimiMlaMode::Extend { 4096 } else { 64 } {
+            return Err(KimiMlaError::Invalid("BMS dense reader capacity"));
+        }
+        let suffix = if heads == 48 { "" } else { "_h96" };
+        let name = format!("kimik3_dense_mla_{}{suffix}{}_m{rows}", mode.name(), layout.program_suffix());
+        let g = &spec.geometry;
+        let page_bytes = layout.page_bytes(64, MLA_PAGE_ROWS);
+        if spec.name != name || spec.capacity_rows as usize != rows
+            || spec.pointers.iter().map(String::as_str).ne(ATTENTION.iter().copied())
+            || spec.scalar_kinds != b"iili"
+            || g.get("live_rows").is_some_and(|v| v != false)
+            || g["mode"] != mode.name() || g["norm_eps"].as_f64() != Some(1e-6)
+            || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536),
+                ("kv_lora_rank", 512), ("qk_nope_dim", 128), ("qk_rope_dim", 64),
+                ("v_head_dim", 128), ("page_rows", MLA_PAGE_ROWS)]
+                .iter().any(|&(key, n)| g[key].as_u64() != Some(n as u64)) {
+            return Err(KimiMlaError::Invalid("BMS dense reader manifest ABI/geometry"));
+        }
+        let context = g["max_context"].as_u64().filter(|n| (1..=1048576).contains(n))
+            .ok_or(KimiMlaError::Invalid("BMS dense reader context"))? as usize;
+        let splits = if mode == KimiMlaMode::Extend { 1 } else { context.div_ceil(64).min(16) };
+        let chunks = context.div_ceil(64).div_ceil(splits);
+        let scratch = if splits > 1 {
+            let n = rows * heads * splits;
+            (n * 512 * 2).next_multiple_of(1024) + (n * 4).next_multiple_of(1024)
+        } else { 0 };
+        if g["num_splits"].as_u64() != Some(splits as u64)
+            || g["chunks_per_split"].as_u64() != Some(chunks as u64)
+            || spec.scratch.len() != 1 || spec.scratch.get("scratch").copied() != Some(scratch as u64) {
+            return Err(KimiMlaError::Invalid("BMS dense reader traversal/scratch"));
+        }
+        Ok(Self { context, splits, scratch, page_bytes })
+    }
+
+    /// The raw page gather checks both row and full-page stride, not a K1 row
+    /// size in isolation. This is only a gather contract, not a seal commit.
+    pub fn validate_gather(spec: &ProgramSpec, layout: MlaKvLayout) -> Result<()> {
+        let g = &spec.geometry;
+        let name = |prefix: &str| format!("{prefix}_paged_staging_gather{}", layout.program_suffix());
+        if !layout.is_bms() || !["kimik3", "kimik31"].iter().any(|p| spec.name == name(p))
+            || spec.capacity_rows != 4096 || !spec.scratch.is_empty()
+            || spec.pointers.iter().map(String::as_str).ne(["pool", "table", "staging"])
+            || spec.scalar_kinds != b"iii"
+            || g["row_bytes"].as_u64() != Some(layout.record_bytes() as u64)
+            || g["page_rows"].as_u64() != Some(MLA_PAGE_ROWS as u64)
+            || g["page_bytes"].as_u64() != Some(layout.page_bytes(64, MLA_PAGE_ROWS) as u64) {
+            return Err(KimiMlaError::Invalid("BMS raw page gather ABI/geometry"));
+        }
+        Ok(())
+    }
+
+    /// Validate each known candidate's exact pointer/scalar/page/traversal
+    /// geometry. These are offline contracts; they never load an engine.
+    pub fn validate_candidate(spec: &ProgramSpec, layout: MlaKvLayout) -> Result<()> {
+        let g = &spec.geometry;
+        let name = spec.name.as_str();
+        let rows = spec.capacity_rows as usize;
+        let tag = layout.program_suffix();
+        let field = |key: &str| g[key].as_u64().and_then(|n| usize::try_from(n).ok())
+            .ok_or(KimiMlaError::Invalid("BMS candidate numeric geometry"));
+        let abi = |expected: &[&str], scalars: &[u8], bytes: Option<usize>| -> Result<()> {
+            if spec.pointers.iter().map(String::as_str).ne(expected.iter().copied())
+                || spec.scalar_kinds != scalars
+                || match bytes {
+                    Some(n) => spec.scratch.len() != 1 || spec.scratch.get("scratch") != Some(&(n as u64)),
+                    None => !spec.scratch.is_empty(),
+                } {
+                return Err(KimiMlaError::Invalid("BMS candidate pointers/scalars/scratch"));
+            }
+            Ok(())
+        };
+        if name.contains("_paged_staging_gather") { return Self::validate_gather(spec, layout); }
+        validate_bms_page(spec, layout)?;
+        let k31 = name.starts_with("kimik31_");
+        let prefix = if k31 { "kimik31" } else { "kimik3" };
+        if name.contains("_dense_mla_") {
+            let mode = match g["mode"].as_str() {
+                Some("decode") => KimiMlaMode::Decode,
+                Some("verify") => KimiMlaMode::Verify,
+                Some("extend") => KimiMlaMode::Extend,
+                _ => return Err(KimiMlaError::Invalid("BMS dense mode")),
+            };
+            Self::validate(spec, field("heads")?, rows, mode, layout)?;
+        } else if name.starts_with("kimik3_mla_partial") {
+            let begin = field("head_begin")?;
+            let tile = field("heads_per_tile")?;
+            if rows != 64 || name != format!("kimik3_mla_partial{tag}_h{begin}_t{tile}_m64")
+                || spec.pointers.iter().map(String::as_str).ne(ATTENTION.iter().copied().chain(["active_splits"])) {
+                return Err(KimiMlaError::Invalid("BMS dense partial name/pointers"));
+            }
+            validate_partial_manifest(spec, begin, rows, layout)?;
+        } else if name.starts_with("kimik31_sparse_mla") {
+            let heads = field("heads")?;
+            let begin = if name.contains("_partial") { Some(field("head_begin")?) } else { None };
+            let expected = if let Some(begin) = begin { format!("kimik31_sparse_mla_partial{tag}_h{begin}_m{rows}") }
+                else { format!("kimik31_sparse_mla{}{tag}_m{rows}", if heads == 96 { "_h96" } else { "" }) };
+            if !matches!(rows, 64 | 4096) || name != expected || field("row_chunk_size")? != 64 {
+                return Err(KimiMlaError::Invalid("BMS sparse name/capacity/chunk"));
+            }
+            validate_sparse_manifest(spec, heads, rows, layout, begin)?;
+        } else if name.contains("mla_rank_norm_kv") || name.contains("mla_packed_rank_norm") {
+            if rows != 4096 || field("max_rows")? != rows || field("kv_lora_rank")? != 512
+                || field("q_lora_rank")? != 1536 || field("staging_channels")? != 512
+                || field("staging_row_bytes")? != 1024 || g["norm_eps"].as_f64() != Some(if k31 { 1e-5 } else { 1e-6 })
+                || g["rope_fmt"] != if layout == MlaKvLayout::I4m { "bf16" } else { "i8" }
+                || g["kv_cache_tag"] != layout.program_tag() {
+                return Err(KimiMlaError::Invalid("BMS fused rank norm geometry"));
+            }
+            if name.contains("_packed_rank_norm") {
+                if name != format!("{prefix}_mla_packed_rank_norm{tag}_m4096") || field("qkv_width")? != 2112 {
+                    return Err(KimiMlaError::Invalid("BMS packed rank norm name/width"));
+                }
+                abi(&["qkv","q_norm","kv_norm","slots","q_resid","cache","staging","staging_slots","launch_rows"], b"ill", None)?;
+            } else {
+                let stride = field("kv_stride")?;
+                if !matches!(stride, 576 | 640) || name != crate::KimiMlaSplit::rank_program_name(k31, stride, layout) {
+                    return Err(KimiMlaError::Invalid("BMS split rank norm name/stride"));
+                }
+                abi(&["q_a","kv_a","q_a_norm","kv_a_norm","kv_slots","q_resid","kv_cache","scratch",
+                    "staging","staging_slots","launch_rows"], b"ill", Some((rows * 2112 * 2).next_multiple_of(1024)))?;
+            }
+        } else if name.contains("_bms_page_commit") {
+            if rows != 4096 || name != format!("{prefix}_bms_page_commit{tag}")
+                || field("row_bytes")? != layout.record_bytes() || field("page_bytes")? != layout.page_bytes(64, 64) {
+                return Err(KimiMlaError::Invalid("BMS page commit geometry"));
+            }
+            abi(&["staging","pool","logical_pages","physical_pages"], b"li", None)?;
+        } else if name.contains("_mla_bms_") {
+            if g["rope_fmt"] != if layout == MlaKvLayout::I4m { "bf16" } else { "i8" }
+                || g["kv_cache_tag"] != layout.program_tag() || field("block_rows")? != 16
+                || field("staging_channels")? != 512 || field("staging_row_bytes")? != 1024 {
+                return Err(KimiMlaError::Invalid("BMS seal/open geometry"));
+            }
+            let helper = |stem: &str| format!("{prefix}_mla_bms_{stem}_kv{}", layout.program_tag());
+            if rows == 4096 && name == helper("open_write") && g["mode"] == "open_write" {
+                abi(&["latent","rope","cache","staging","physical_slots","staging_slots"], b"lli", None)?;
+            } else if rows == 64 && name == helper("seal") && g["mode"] == "staging" {
+                abi(&["staging","cache","source_slots","page_ids"], b"lli", None)?;
+            } else if rows == 4096 && name == helper("seal_from") && g["mode"] == "launch_rows" {
+                abi(&["launch_rows","cache","token_starts","page_ids"], b"li", None)?;
+            } else {
+                return Err(KimiMlaError::Invalid("BMS seal/open name/mode/capacity"));
+            }
+        } else {
+            return Err(KimiMlaError::Invalid("unknown BMS candidate program"));
+        }
+        Ok(())
+    }
+
+}
+
 fn validate_manifest(specs: [&ProgramSpec; 2], heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout)
     -> Result<(usize, usize, [usize; 3])> {
     for (i, spec) in specs.iter().enumerate() {
         let geometry = &spec.geometry;
-        if (i == 0 && geometry["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true)))
+        if (i == 0 && (geometry["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true))
+                || geometry.get("bms_version").is_some() || geometry.get("page_stride_bytes").is_some()))
             || spec.capacity_rows as usize != rows || geometry["heads"].as_u64() != Some(heads as u64)
             || [("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
@@ -1741,6 +1940,48 @@ mod tests {
         })
     }
 
+
+    #[test]
+    fn landed_kimi_bms_candidate_manifest_contract() {
+        // Real CPU AOT exports from SparkInfer ce673639; exact Wave D reader/writer,
+        // gather, parity commit and seal ABI without CUDA execution.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kimi_bms_wave_d_sm120.json")).unwrap();
+        let entries = manifest["programs"].as_array().unwrap();
+        assert_eq!(entries.len(), 68);
+        for entry in entries {
+            let mut spec = ProgramSpec {
+                name: entry["name"].as_str().unwrap().into(),
+                pointers: entry["pointers"].as_array().unwrap().iter()
+                    .map(|p| p["name"].as_str().unwrap().into()).collect(),
+                scalar_kinds: entry["scalars"].as_array().unwrap().iter().map(|s| match s["type"].as_str().unwrap() {
+                    "int32" => b'i', "int64" => b'l', _ => panic!("unexpected scalar"),
+                }).collect(),
+                scratch: serde_json::from_value(entry["scratch_bytes_at_capacity"].clone()).unwrap(),
+                capacity_rows: entry["capacity_rows"].as_u64().unwrap() as u32,
+                geometry: entry["geometry"].clone(),
+            };
+            let layout = if spec.name.contains("i4m_i8") { MlaKvLayout::I4mRopeI8 } else { MlaKvLayout::I4m };
+            KimiBmsDenseContract::validate_candidate(&spec, layout)
+                .unwrap_or_else(|e| panic!("{}: {e}", spec.name));
+            let other = if layout == MlaKvLayout::I4m { MlaKvLayout::I4mRopeI8 } else { MlaKvLayout::I4m };
+            assert!(KimiBmsDenseContract::validate_candidate(&spec, other).is_err());
+            let field = if spec.name.contains("gather") { "page_bytes" } else { "page_stride_bytes" };
+            let old = spec.geometry[field].clone();
+            spec.geometry[field] = serde_json::json!(64 * layout.record_bytes());
+            assert!(KimiBmsDenseContract::validate_candidate(&spec, layout).is_err());
+            spec.geometry[field] = old;
+            if !spec.name.contains("gather") {
+                for field in ["bms_version", "kv_bms_page_version", "record_bytes", "header_bytes", "kv_cache"] {
+                    let old = spec.geometry.as_object_mut().unwrap().remove(field).unwrap();
+                    assert!(KimiBmsDenseContract::validate_candidate(&spec, layout).is_err(), "{field}");
+                    spec.geometry[field] = old;
+                }
+            }
+            spec.scalar_kinds.pop();
+            assert!(KimiBmsDenseContract::validate_candidate(&spec, layout).is_err());
+        }
+    }
 
     #[test]
     #[ignore = "requires CUDA and a candidate native library with scored decode admitted_pages"]

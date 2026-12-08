@@ -52,7 +52,7 @@ impl<'a> KimiMlaSplit<'a> {
 
     fn load_variant(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
         kv_stride: usize, cache_format: MlaKvLayout, k31: bool) -> Result<Self> {
-        if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) || !matches!(kv_stride, 576 | 640) {
+        if cache_format.is_bms() || !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) || !matches!(kv_stride, 576 | 640) {
             return Err(KimiSplitError::Invalid("MLA geometry"));
         }
         let specs = [programs.spec(names[0])?, programs.spec(names[1])?, programs.spec(names[2])?];

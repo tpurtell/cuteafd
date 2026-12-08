@@ -34,11 +34,18 @@ pub fn cache_geometry_for_ranks(cfg: &KimiK3Config, mla_layers: &[usize],
     }
     let mark = (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) / mla_layers.len() as u64 * cfg.kda_layers() as u64;
     let divisor = if context_split { 2 } else { 1 };
-    let ranks = mla_layers.iter().map(|&layers| RankCacheGeometry {
-        persistent_unit_bytes: layers as u64 * 64 * (cache_format.record_bytes()
-            + cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64 / divisor,
-        active_state_per_sequence_bytes: mark, retained_mark_bytes: mark, ..Default::default()
-    }).collect();
+    let ranks = mla_layers.iter().map(|&layers| {
+        let stage = if cache_format.is_bms() {
+            cuteafd_core::BmsMarkSegment { layers, channels: cuteafd_core::KV_BMS_MLA_CHANNELS }
+                .checked_bytes().ok_or(CacheGeometryError::Overflow("Kimi BMS open-page segment"))? as u64
+        } else { 0 };
+        let state = mark.checked_add(stage).ok_or(CacheGeometryError::Overflow("Kimi BMS mark"))?;
+        Ok(RankCacheGeometry {
+            persistent_unit_bytes: layers as u64 * (cache_format.page_bytes(64, 64)
+                + 64 * cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64 / divisor,
+            active_state_per_sequence_bytes: state, retained_mark_bytes: state, ..Default::default()
+        })
+    }).collect::<Result<Vec<_>, CacheGeometryError>>()?;
     Ok(FamilyCacheGeometry { logical_unit_rows: 64,
         placement: if context_split { KvPlacement::PartitionedContext } else { KvPlacement::PartitionedLayers }, ranks })
 }
@@ -115,6 +122,30 @@ mod tests {
                     one.ranks[0].retained_mark_bytes);
                 assert!(cache_geometry_for_ranks(&cfg, &[layers], format, true).is_err());
                 assert!(cache_geometry_for_ranks(&cfg, &[layers, layers - 1], format, true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bms_persistent_pages_include_headers_without_changing_dsa_index_bytes() {
+        use cuteafd_core::MlaKvLayout;
+        for source in [release_config(), k31_config()] {
+            let cfg = KimiK3Config::from_hf(&source).unwrap();
+            let layers = cfg.mla_layers();
+            for (format, page_bytes) in [(MlaKvLayout::I4m, 27_712), (MlaKvLayout::I4mRopeI8, 23_616)] {
+                let page = layers as u64 * (page_bytes
+                    + 64 * cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64;
+                let one = cache_geometry_for_ranks(&cfg, &[layers], format, false).unwrap();
+                let context = cache_geometry_for_ranks(&cfg, &[layers, layers], format, true).unwrap();
+                assert_eq!(one.ranks[0].persistent_unit_bytes, page);
+                assert_eq!(context.ranks[0].persistent_unit_bytes, page / 2);
+                assert_eq!(context.ranks[1].persistent_unit_bytes, page / 2);
+                let k1 = cache_geometry_for_ranks(&cfg, &[layers, layers], MlaKvLayout::Fp8, true).unwrap();
+                let mark = (layers * 65536) as u64;
+                for rank in 0..2 {
+                    assert_eq!(context.ranks[rank].retained_mark_bytes, k1.ranks[rank].retained_mark_bytes + mark);
+                    assert_eq!(context.ranks[rank].active_state_per_sequence_bytes, k1.ranks[rank].active_state_per_sequence_bytes + mark);
+                }
             }
         }
     }

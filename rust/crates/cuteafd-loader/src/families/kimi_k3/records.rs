@@ -36,6 +36,7 @@ pub struct ProgramChargeScope {
 /// fixed place, often mid-name, so no prefix or suffix rule finds it: `_fp8_weights` names a
 /// weight format and `_kv576`/`_kv640` a stride.
 pub fn record_programs(record: MlaKvLayout) -> Vec<String> {
+    if record.is_bms() { return bms_candidate_programs(record).into_iter().collect(); }
     let mut names = target_programs(record);
     names.extend(drafter_programs(record));
     names
@@ -66,6 +67,46 @@ fn target_programs(record: MlaKvLayout) -> Vec<String> {
         names.extend([576, 640].map(|stride| format!("{prefix}mla_rank_norm_kv{stride}{tag}_m4096")));
     }
     names
+}
+
+/// The exact Wave D candidate exports consumed by Kimi's existing family
+/// routes. No draft, m128 or live twin is included in this disabled rollout.
+pub fn bms_candidate_programs(record: MlaKvLayout) -> BTreeSet<String> {
+    if !record.is_bms() { return BTreeSet::new(); }
+    let tag = record.program_suffix();
+    let mut names = BTreeSet::new();
+    for family in ["kimik3", "kimik31"] {
+        let sparse = family == "kimik31";
+        for heads in ["", "_h96"] {
+            if sparse {
+                names.extend([64, 4096].map(|rows| format!("{family}_sparse_mla{heads}{tag}_m{rows}")));
+            } else {
+                names.extend(["decode", "verify"].map(|mode| format!("{family}_dense_mla_{mode}{heads}{tag}_m64")));
+                names.insert(format!("{family}_dense_mla_extend{heads}{tag}_m4096"));
+            }
+        }
+        for begin in [0, 48] {
+            if sparse {
+                names.extend([64, 4096].map(|rows| format!("{family}_sparse_mla_partial{tag}_h{begin}_m{rows}")));
+            } else {
+                names.extend([8, 16].map(|tile| format!("{family}_mla_partial{tag}_h{begin}_t{tile}_m64")));
+            }
+        }
+        names.insert(format!("{family}_mla_packed_rank_norm{tag}_m4096"));
+        for stride in [576, 640] {
+            names.insert(cuteafd_ffi::KimiMlaSplit::rank_program_name(sparse, stride, record));
+        }
+        names.insert(format!("{family}_paged_staging_gather{tag}"));
+        names.insert(format!("{family}_bms_page_commit{tag}"));
+        for stem in ["open_write", "seal", "seal_from"] {
+            names.insert(format!("{family}_mla_bms_{stem}_kv{}", record.program_tag()));
+        }
+    }
+    names
+}
+
+fn excluded_bms_candidates() -> BTreeSet<String> {
+    MlaKvLayout::BMS.iter().flat_map(|&record| bms_candidate_programs(record)).collect()
 }
 
 /// The MLA DFlash2 drafters' windowed rings: `bf16`, `fp8` and `i8` (no `i4`, no `i8` RoPE).
@@ -168,6 +209,9 @@ pub struct KvFormats {
 impl KvFormats {
     /// Refuses a drafter record that no MLA DFlash2 ring can store; `i8` is its only integer one.
     pub fn new(target: MlaKvLayout, draft: DraftKv) -> Result<Self> {
+        // The CLI already refuses BMS, but typed plan/runtime callers can supply a
+        // resolved layout directly. Do not allow these callers to bypass rollout.
+        target.kimi("kimi_k3")?;
         if let DraftKv::Mla(record) = draft {
             ensure!(!drafter_programs(record).is_empty(),
                 "Kimi MLA drafter rings store bf16, fp8 or i8 records, not {record}");
@@ -262,9 +306,15 @@ impl KvFormats {
     /// The KV programs this launch leaves out. With BF16 and FP8 only, that's the integer
     /// records', as before; with an integer record, every one that isn't its own.
     pub fn excluded_programs(self) -> BTreeSet<String> {
-        if !self.is_integer() { return integer_record_programs(); }
-        let own = self.programs();
-        MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).filter(|name| !own.contains_key(name)).collect()
+        let mut excluded = excluded_bms_candidates();
+        if !self.is_integer() {
+            excluded.extend(integer_record_programs());
+        } else {
+            let own = self.programs();
+            excluded.extend(MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record))
+                .filter(|name| !own.contains_key(name)));
+        }
+        excluded
     }
 
     /// `set` without the [`Self::excluded_programs`].
@@ -416,6 +466,18 @@ impl KvFormats {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resolved_bms_layout_does_not_bypass_kimi_rollout() {
+        for target in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            for draft in [DraftKv::Absent, DraftKv::Block, DraftKv::Mla(MlaKvLayout::Fp8)] {
+                let err = KvFormats::new(target, draft).unwrap_err();
+                assert!(matches!(err.downcast_ref::<cuteafd_core::KvFormatError>(),
+                    Some(cuteafd_core::KvFormatError::NeedsBmsRollout { .. })));
+            }
+            assert!(KvFormats::new(MlaKvLayout::Fp8, DraftKv::Mla(target)).is_err());
+        }
+    }
+
     /// The published all-family manifest of the placement inputs (`cpu-gate`'s).
     fn installed_manifest() -> Result<serde_json::Value> {
         let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
@@ -449,17 +511,34 @@ mod tests {
     }
 
     #[test]
+    fn disabled_bms_candidate_programs_never_join_existing_launches() {
+        let candidates = excluded_bms_candidates();
+        assert_eq!(candidates.len(), 68);
+        let actual: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/kimi_bms_wave_d_sm120.json")).unwrap();
+        let exported = actual["programs"].as_array().unwrap().iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(candidates, exported, "loader inventory differs from actual Wave D AOT exports");
+        assert!(candidates.iter().all(|name| !name.contains("draft") && !name.ends_with("_live")));
+        for formats in all_formats() {
+            let set = ProgramSet::from_names(program_families(true), candidates.iter().map(String::as_str));
+            assert!(formats.launch_programs(set).names.is_empty(), "{formats:?}");
+        }
+    }
+
+    #[test]
     fn a_launch_keeps_its_own_records_and_no_other_integer_record() {
         let all = MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).collect::<BTreeSet<_>>();
         for formats in float_formats() {
-            assert_eq!(formats.excluded_programs(), integer_record_programs(), "{formats:?}");
+            assert_eq!(formats.excluded_programs(), integer_record_programs().union(&excluded_bms_candidates()).cloned().collect(), "{formats:?}");
         }
         assert_eq!(integer_formats().len(), 4 * 5 + 2);
         for formats in integer_formats() {
             let own = formats.programs();
             assert!(own.keys().all(|name| all.contains(name)));
             // Every KV program but its own: BF16's and FP8's too, unless the drafter or target stores them.
-            assert_eq!(formats.excluded_programs(), all.iter().filter(|name| !own.contains_key(*name)).cloned().collect(), "{formats:?}");
+            assert_eq!(formats.excluded_programs(), all.iter().filter(|name| !own.contains_key(*name)).cloned()
+                .chain(excluded_bms_candidates()).collect(), "{formats:?}");
             assert_eq!(own.keys().filter(|name| name.contains("_mla_draft_")).count(),
                 if matches!(formats.draft(), DraftKv::Mla(_)) { 9 } else { 0 }, "{formats:?}");
             let set = formats.launch_programs(ProgramSet::from_names(program_families(true),
@@ -714,7 +793,7 @@ mod tests {
         // Nor does the publication have a Kimi integer record this list does not.
         let unlisted = programs.iter().filter(|p| p["geometry"]["kv_cache"].as_str().is_some_and(|kv| kv.starts_with('i')))
             .filter_map(|p| p["name"].as_str()).filter(|name| ["kimik3_", "kimik31_", "mla_"].iter()
-                .any(|prefix| name.starts_with(prefix)) && !integer.contains(*name)).collect::<Vec<_>>();
+                .any(|prefix| name.starts_with(prefix)) && !integer.contains(*name) && !excluded_bms_candidates().contains(*name)).collect::<Vec<_>>();
         assert!(unlisted.is_empty(), "unlisted Kimi integer-record programs: {unlisted:?}");
         Ok(())
     }

@@ -1034,14 +1034,14 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
     let mut records = vec![0; RANKS];
     let mut records_by_layer = vec![[0u64; 2]; cfg.layers];
     if RANKS == 2 && placement_mode == AttentionPlacement::Layers && cfg.mla_layers() > 0 {
-        records.fill((MLA_PAGE_ROWS * cache_format.record_bytes()) as u64);
+        records.fill(cache_format.page_bytes(64, MLA_PAGE_ROWS) as u64);
     } else {
         for (index, (layer, mode)) in request.layers.iter().zip(&attention).enumerate() {
             for rank in 0..RANKS {
                 let unit = if layer.kind != AttentionClass::Mla
                     || matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(*gpu) != rank) {
                     0
-                } else { (MLA_PAGE_ROWS * cache_format.record_bytes()) as u64 };
+                } else { cache_format.page_bytes(64, MLA_PAGE_ROWS) as u64 };
                 records_by_layer[index][rank] = unit;
                 records[rank] += unit;
             }
@@ -1261,7 +1261,7 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
             "Kimi context requires two physical ranks, one retained lane and MLA layers");
         let expected = layout.buffers();
         ensure!(expected.compiled_extent == context as u64
-            && expected.staging_unit_bytes == (MLA_PAGE_ROWS * i.cache_format.record_bytes()) as u64
+            && expected.staging_unit_bytes == i.cache_format.page_bytes(64, MLA_PAGE_ROWS) as u64
             && expected.lanes == i.lanes as u64,
             "Kimi context layout differs from admitted cache extent/format/lanes");
         for name in layout.metadata_names() {
@@ -1357,7 +1357,7 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
             } else { 0 };
             (whole, attention)
         };
-        let record = if mla { (MLA_PAGE_ROWS * i.cache_format.record_bytes()) as u64 } else { 0 };
+        let record = if mla { i.cache_format.page_bytes(64, MLA_PAGE_ROWS) as u64 } else { 0 };
         let index = if mla { cfg.dsa.map_or(0, |index| (MLA_PAGE_ROWS * (index.head_dim + 4)) as u64) } else { 0 };
         let unit = record + index;
         layers.push(LayerDemand { kind: if mla { AttentionClass::Mla } else { AttentionClass::Kda },
@@ -1374,7 +1374,7 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
     let mut facts = cuteafd_loader::placement::PoolFacts::new(i.serving_context, i.requested_pool, MLA_PAGE_ROWS as u64);
     facts.memory = vec![cuteafd_loader::placement::PoolMemory {
         available_bytes: cards.iter().sum(),
-        bytes_per_unit: cfg.mla_layers() as u64 * MLA_PAGE_ROWS as u64 * i.cache_format.record_bytes() as u64,
+        bytes_per_unit: cfg.mla_layers() as u64 * i.cache_format.page_bytes(64, MLA_PAGE_ROWS) as u64,
     }];
     let pool = cuteafd_loader::placement::prepare_pool(facts)?;
     Ok(PlacementRequest {

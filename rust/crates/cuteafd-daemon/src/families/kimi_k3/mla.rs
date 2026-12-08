@@ -149,7 +149,8 @@ impl CacheLayout {
         ensure!(pages <= i32::MAX as usize, "Kimi MLA page count exceeds native ABI");
         ensure!(!parity || pages % 2 == 0, "Kimi context pool needs equal whole-page shards");
         let local_tokens = if parity { tokens / 2 } else { tokens };
-        let layer_bytes = local_tokens.checked_mul(format.record_bytes()).context("Kimi MLA cache extent overflow")?;
+        let layer_bytes = (local_tokens / MLA_PAGE_ROWS)
+            .checked_mul(format.page_bytes(64, MLA_PAGE_ROWS)).context("Kimi MLA cache extent overflow")?;
         let layers = cfg.attention.iter().zip(&placement.layers).map(|(kind, assignment)| -> Result<_> {
             if *kind != KimiAttention::Mla { return Ok(None); }
             let share = AttentionShare::bind(assignment.mode, ranks)?[rank];
@@ -165,6 +166,17 @@ impl CacheLayout {
     }
 
     pub(crate) fn bytes(&self) -> usize { self.bytes }
+
+    /// Candidate staging/mark/launch owners derived from the same physical
+    /// resident-layer inventory as the page bank. Not allocated while BMS is
+    /// disabled; BMS owner IDs and byte extents are fixed here for admission.
+    pub(crate) fn bms_owners(&self, slots: usize, marks: usize, decode_rows: usize, unit_rows: usize,
+        metadata_banks: usize) -> Result<Option<cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners>> {
+        let layers = self.layers.iter().enumerate().filter_map(|(layer, owner)| owner.is_some().then_some(layer)).collect();
+        cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners::new(self.format, self.rank, layers, slots,
+            marks, decode_rows, unit_rows, metadata_banks, self.parity)
+    }
+
 
     fn backing_bytes(bytes: usize) -> u64 {
         use cuteafd_loader::placement::planner::{SM120_ALLOCATION_GRANULARITY_BYTES as G,
@@ -192,10 +204,17 @@ impl CacheLayout {
             "Kimi MLA prefix page/rows outside admitted pool");
         ensure!(!self.parity || page % 2 == self.rank, "Kimi context page belongs to the other rank");
         let local_page = if self.parity { page >> 1 } else { page };
-        Ok((local_page * MLA_PAGE_ROWS * self.format.record_bytes(), rows * self.format.record_bytes()))
+        let stride = self.format.page_bytes(64, MLA_PAGE_ROWS);
+        // A partial-page BMS COW requires header initialization and separate
+        // BF16 staging in the positional mark; neither is a row-only copy.
+        ensure!(!self.format.is_bms() || rows == MLA_PAGE_ROWS,
+            "Kimi BMS partial-page copy requires open-page staging rollout");
+        let bytes = if rows == MLA_PAGE_ROWS { stride } else { rows * self.format.record_bytes() };
+        Ok((local_page * stride, bytes))
     }
 
     pub(super) fn allocate<'a>(&self, device: Device<'a>, readers: Vec<Rc<Stream<'a>>>) -> Result<CacheBank<'a>> {
+        ensure!(!self.format.is_bms(), "Kimi BMS cache allocation requires writer, sealer and staging rollout");
         ensure!(!readers.is_empty() && readers.len() <= 2 && readers.iter().all(|stream|
             stream.device.id == device.id && std::ptr::eq(stream.device.library, device.library)),
             "Kimi MLA cache readers differ from admitted device/lanes");
@@ -404,6 +423,40 @@ mod tests {
             }
             Ok(())
                 })
+    }
+
+    #[test]
+    fn bms_page_ranges_include_headers_and_refuse_partial_copies() -> Result<()> {
+        cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
+            let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            let mut placement = super::super::admission::admit(super::super::admission::tests::inputs(&cfg))?.placement;
+            for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
+                if *kind == KimiAttention::Mla { layer.mode = LayerMode::ContextSplit; }
+            }
+            // CPU layout only: no device allocation, using a physical byte offset beyond u32.
+            placement.pool_tokens = 32_000_000;
+            let layer = cfg.attention.iter().position(|kind| *kind == KimiAttention::Mla).unwrap();
+            for (format, stride) in [(MlaKvLayout::I4m, 27_712), (MlaKvLayout::I4mRopeI8, 23_616)] {
+                for rank in 0..2 {
+                    let layout = CacheLayout::new(&cfg, &placement, rank, format)?;
+                    assert_eq!(layout.layer_bytes, layout.pages / 2 * stride);
+                    let owners = layout.bms_owners(8, 3, 64, 4096, 2)?.unwrap();
+                    assert_eq!(owners.staging.layers, cfg.mla_layers());
+                    assert_eq!(owners.layer_ordinal(layer), Some(0));
+                    assert_eq!(owners.mark_bytes()?, 3 * cfg.mla_layers() as u64 * 65536);
+                    assert_eq!(owners.allocations()?.iter().filter(|a| a.group == cuteafd_core::KV_BMS_STAGING_OWNER).count(), 1);
+                    for page in [rank, rank + 2, layout.pages - 2 + rank] {
+                        let (offset, bytes) = layout.page_range(layer, page, 64)?;
+                        assert_eq!((offset, bytes), (page / 2 * stride, stride));
+                        assert!(offset + bytes <= layout.layer_bytes);
+                        assert!(layout.page_range(layer, page, 63).is_err());
+                        assert!(layout.page_range(layer, page ^ 1, 64).is_err());
+                    }
+                    assert!(layout.page_range(layer, layout.pages - 2 + rank, 64)?.0 > u32::MAX as usize);
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]

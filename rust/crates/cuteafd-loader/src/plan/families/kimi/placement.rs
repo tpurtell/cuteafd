@@ -195,7 +195,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     } else { None };
     let context_buffers = context_layout.as_ref().map_or_else(ContextBuffers::default, |layout| layout.buffers());
     if context_split {
-        let staging = |extent: u64| 2 * extent.div_ceil(PAGE) * PAGE * opts.mla_kv.record_bytes() as u64;
+        let staging = |extent: u64| 2 * extent.div_ceil(PAGE) * opts.mla_kv.page_bytes(64, PAGE as usize) as u64;
         memory.notes.push(format!("Kimi context gathered-prefill staging per GPU: configured {context} tokens = {} B ({:.4} GiB); \
             compiled cap {COMPILED_CAPACITY} tokens = {} B ({:.4} GiB); two full-history planes, independent of logical pool tokens",
             staging(context), staging(context) as f64 / GIB as f64,
@@ -479,7 +479,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             return memory;
         }
     };
-    let record = opts.mla_kv.record_bytes() as u64 * PAGE;
+    let record = opts.mla_kv.page_bytes(64, PAGE as usize) as u64;
     let prefill = crate::placement::planner::PrefillShape { rows: shape.unit_rows, waves: shape.waves };
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
     let fabricated = (|| -> anyhow::Result<_> {
@@ -607,7 +607,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     // against the checkpoint's total record slope to bound every legal cut.
     facts.memory = vec![crate::placement::PoolMemory {
         available_bytes: opts.rtx_bytes[..gpus].iter().sum(),
-        bytes_per_unit: cfg.mla_layers() as u64 * PAGE * opts.mla_kv.record_bytes() as u64,
+        bytes_per_unit: cfg.mla_layers() as u64 * opts.mla_kv.page_bytes(64, PAGE as usize) as u64,
     }];
     facts.target = opts.target_pool_tokens;
     let pool = match crate::placement::prepare_pool(facts) {
@@ -787,7 +787,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             memory.notes.push(format!("Kimi API max context: {served} tokens; compiled max context: {COMPILED_CAPACITY} tokens"));
             if context_split {
                 memory.notes.retain(|note| !note.starts_with("Kimi context gathered-prefill staging"));
-                let staging = |extent: u64| 2 * extent.div_ceil(PAGE) * PAGE * opts.mla_kv.record_bytes() as u64;
+                let staging = |extent: u64| 2 * extent.div_ceil(PAGE) * opts.mla_kv.page_bytes(64, PAGE as usize) as u64;
                 memory.notes.push(format!("Kimi context gathered-prefill staging per GPU: configured {served} tokens = {} B ({:.4} GiB); \
                     compiled cap {COMPILED_CAPACITY} tokens = {} B ({:.4} GiB); two full-history planes, bounded by served context and pool",
                     staging(served), staging(served) as f64 / GIB as f64,
@@ -814,7 +814,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 memory.devices.push(device);
             }
             memory.notes.push(format!("MLA latent {} B/token over {} layers; {} placement, KDA and FFNs on {gpus} physical owner(s); \
-                pool {} tokens with {} routed layers on RTX ({:.2} GiB each)", opts.mla_kv.record_bytes() * cfg.mla_layers(),
+                pool {} tokens with {} routed layers on RTX ({:.2} GiB each)", opts.mla_kv.page_bytes(64, PAGE as usize) / PAGE as usize * cfg.mla_layers(),
                 cfg.mla_layers(), placed.attention_placement, placed.pool_tokens, placed.onboard_layers, layer_bytes as f64 / GIB as f64));
             let onboarded = placed.onboard_layers;
             report.solver_placement = Some(selection.placement);

@@ -1681,7 +1681,9 @@ and seals yet, and ERNIE's and Hy4's do not run the BMS latent pre-pass and atte
 so either would serve pages nothing reads correctly. MiMo, Muse and MiniMax (`GQA_KV_CACHE`)
 size, admit and seal them (table below) and serve them once their build exports the BMS kernels:
 until then a launch naming one fails closed before any allocation, naming the programs
-`PROGRAMS.json` lacks. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
+`PROGRAMS.json` lacks. Kimi K3/K3.1 also refuse both BMS values until the upstream
+readers, fused rank-norm writers, ContextSplit page commits and exact staging/prefix
+lifecycle are integrated and qualified. `SWA_KV_CACHE` and `DRAFT_KV_CACHE` refuse
 `i4m` and `i4mr` as unknown values. A BMS launch verifies at most `63 - p mod 64` drafts at
 position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity

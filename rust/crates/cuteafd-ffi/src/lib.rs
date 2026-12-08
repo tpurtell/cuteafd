@@ -3,7 +3,7 @@ pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, minimax_m
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
 pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, remote_arena, vision};
-pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaError, KimiMlaMode, KimiMlaWeights,
+pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaError, KimiMlaMode, KimiMlaWeights, KimiBmsDenseContract,
     KimiMlaPartial, KimiMlaPartialBatch, KimiIndexProducer, KimiIndexWeights, KimiIndexBatch,
     KimiSparseMla, KimiSparseBatch, KimiIndexTopK, KimiIndexSelection, KimiIndexMode,
     KimiCandidateMerge, KimiCandidateBatch,

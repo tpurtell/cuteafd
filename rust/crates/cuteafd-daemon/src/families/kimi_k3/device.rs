@@ -2550,6 +2550,7 @@ struct ContextRows {
 
 impl ContextRows {
     fn commit_bytes(&self, rank: usize, format: cuteafd_core::MlaKvLayout) -> Result<Vec<u8>> {
+        ensure!(!format.is_bms(), "Kimi BMS requires ordered full-page ContextSplit commit");
         let unit = self.gathered.as_ref().and_then(|units| units.get(rank))
             .context("Kimi commit needs gathered rank metadata")?;
         let mut bytes = Vec::with_capacity(unit.commit.table.len() * 8);

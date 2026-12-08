@@ -5,6 +5,7 @@
 pub(crate) mod draft;
 mod draft_common;
 pub(crate) mod admission;
+pub(crate) mod bms;
 pub(crate) mod block;
 pub(crate) mod context;
 pub(crate) mod device;
