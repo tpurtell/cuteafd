@@ -239,7 +239,7 @@ fn host_embedding_qualification_physical() -> Result<()> {
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
-    let result = opened.with_moe_engine_media_with_trial_cap(&args.engine, || Ok(Default::default()), None,
+    let result = opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None,
         MoeStartupMode::GraphlessEmbeddingQualification, |engine| {
             ensure!(!engine.use_graphs && !engine.bucketed, "qualification engine enabled graphs");
             engine.drain_state()?;

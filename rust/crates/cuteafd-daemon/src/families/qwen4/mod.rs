@@ -1467,7 +1467,7 @@ impl Opened {
             self.cfg.architecture == Qwen4Architecture::Moe,
             "golden graph-census trial engine is restricted to qwen4_moe"
         );
-        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), MoeStartupMode::Public, body)
+        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), body)
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
@@ -1478,10 +1478,17 @@ impl Opened {
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
-        self.with_moe_engine_media_with_trial_cap(args, media, None, MoeStartupMode::Public, body)
+        self.with_moe_engine_media_with_trial_cap(args, media, None, body)
     }
 
     fn with_moe_engine_media_with_trial_cap<T>(&self, args: &EngineArgs,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        graph_census_trial_cap: Option<u64>,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        self.with_moe_engine_media_for(args, media, graph_census_trial_cap, MoeStartupMode::Public, body)
+    }
+
+    fn with_moe_engine_media_for<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         mode: MoeStartupMode,
