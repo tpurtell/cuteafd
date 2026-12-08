@@ -520,6 +520,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family="hy4",
+        supports_exact_prefill_packing=False,
     ),
     "hy4_flash": FamilyKvSpec(
         family="hy4_flash",
@@ -538,6 +539,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family="hy4f",
+        supports_exact_prefill_packing=False,
     ),
     "ernie55_flash": FamilyKvSpec(
         family="ernie55_flash",

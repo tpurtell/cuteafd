@@ -324,6 +324,9 @@ def test_family_registry_matches_repo_family_keys_sh():
     assert mod.resolve_family_spec("glm5_flash").supported_bms == ("i4m",)
     assert mod.resolve_family_spec("ernie55_flash").kv_key == "MLA_KV_CACHE"
     assert mod.resolve_family_spec("ernie55_flash").default_baseline == "i8"
+    # Their serve paths call `prefill_packing.require_unrestricted`: an exact-packing arm never starts.
+    for unrestricted in ("ernie55_flash", "hy4", "hy4_flash"):
+        assert not mod.resolve_family_spec(unrestricted).supports_exact_prefill_packing, unrestricted
     assert mod.resolve_family_spec("kimi_k31").kv_key == "MLA_KV_CACHE"
 
     # Cross-kind and rotated BMS formats must be rejected as candidate formats.
