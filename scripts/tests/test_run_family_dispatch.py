@@ -9377,7 +9377,9 @@ def test_glm5_and_ml4_decode_graph_buckets_qualified_forwards_explicit_values(tm
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_kimi_k3_decode_graph_buckets_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+def test_kimi_k3_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # Kimi K3 / K3.1 is qualified (#316): unset reaches serve-kimi as its auto default
+    # (buckets on when every *_live twin/ABI is present); explicit values are forwarded.
     config = {"model_type": "kimi_k3", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
         "first_k_dense_replace": 1, "moe_layer_freq": 1}}
     keys = (

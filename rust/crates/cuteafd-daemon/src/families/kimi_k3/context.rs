@@ -1310,10 +1310,10 @@ mod tests {
                     DecodeGraphBuckets::Off, true, true, &buckets, req, |_| Ok(()),
                 )?, "dsa={dsa} {case}: off must start cleanly");
                 assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
-                    DecodeGraphBuckets::Auto, super::super::startup::QUALIFIED, true, &buckets, req, |_| Ok(()),
+                    DecodeGraphBuckets::Auto, false, true, &buckets, req, |_| Ok(()),
                 )?, "dsa={dsa} {case}: unqualified auto must start cleanly");
                 assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
-                    DecodeGraphBuckets::Auto, true, true, &buckets, req, |_| Ok(()),
+                    DecodeGraphBuckets::Auto, super::super::startup::QUALIFIED, true, &buckets, req, |_| Ok(()),
                 )?, "dsa={dsa} {case}: qualified auto must fall back cleanly");
                 let err = super::super::startup::resolve_decode_graph_buckets_mode(
                     DecodeGraphBuckets::On, super::super::startup::QUALIFIED, true, &buckets, req, |_| Ok(()),

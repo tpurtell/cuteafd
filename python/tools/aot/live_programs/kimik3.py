@@ -1,4 +1,8 @@
-"""Zero-waste ``*_live`` decode/verify AOT program definitions for Kimi K3 / K3.1 (#300 / #316)."""
+"""Zero-waste ``*_live`` decode/verify AOT program definitions for Kimi K3 / K3.1 (#300 / #316).
+
+Namespace ``kimik3`` (``--live-rows kimik3``; in the default ``CUTEAFD_LIVE_ROW_FAMILIES`` since
+``#316`` qualification).
+"""
 
 from __future__ import annotations
 

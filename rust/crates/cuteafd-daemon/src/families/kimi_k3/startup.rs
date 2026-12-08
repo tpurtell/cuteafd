@@ -13,10 +13,14 @@ const HIDDEN: usize = 7168;
 
 /// Whether Kimi K3 / K3.1 bucketed decode graphs have cleared bitwise
 /// `spec == decode`, fidelity, graph VRAM and ABBA qualification (#316).
-/// Until then the shared default `auto` keeps Kimi K3 on exact-row graphs and
-/// only an explicit `on` captures buckets (failing closed when anything is
-/// missing).
-pub(crate) const QUALIFIED: bool = false;
+/// Qualified after Stage 1B (10/10 lossless + 4-way cross-arm parity on K3 &
+/// K3.1 at C=1 and C=5, baseline fidelity PASS, 0 steady captures/eager,
+/// `other_bytes=0`) and Stage 2B balanced 4-pair ABBA (`kimi-k3-max`
+/// `1.0024 / 0.9957 / 1.0106 / 1.0166`, `-81.0%` / `-2,270 MiB` graph arena;
+/// `kimi-k31-mc-k8-compact-max` `0.9924 / 0.9919 / 0.9950 / 0.9990`,
+/// `-50.5%` / `-560 MiB` graph arena; plus Stage 2 `kimi-k31-mc-k8-compact-min`
+/// `1.0013 / 0.9919 / 1.0052 / 1.0209`).
+pub(crate) const QUALIFIED: bool = true;
 
 /// The mode Kimi K3 resolves: `auto` on an unqualified family stays exact-row.
 pub(crate) fn effective_mode(
@@ -1511,11 +1515,11 @@ mod decode_extent_tests {
     }
 
     #[test]
-    fn unqualified_kimi_keeps_auto_exact_row_and_admits_explicit_on() -> Result<()> {
+    fn qualified_kimi_resolves_auto_and_on_with_fail_closed_checks() -> Result<()> {
         use crate::shared::decode_graph::{
             DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
         };
-        assert!(!QUALIFIED);
+        assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
         assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
@@ -1532,7 +1536,7 @@ mod decode_extent_tests {
         };
         assert!(!resolve_decode_graph_buckets_mode(
             DecodeGraphBuckets::Auto,
-            QUALIFIED,
+            false,
             true,
             &buckets_64,
             watch,
@@ -1541,7 +1545,7 @@ mod decode_extent_tests {
         assert!(!probed.get(), "unqualified auto must not probe or capture buckets");
         assert!(!resolve_decode_graph_buckets_mode(
             DecodeGraphBuckets::Off,
-            true,
+            QUALIFIED,
             true,
             &buckets_64,
             ready,
@@ -1560,7 +1564,7 @@ mod decode_extent_tests {
             )?);
             assert!(resolve_decode_graph_buckets_mode(
                 DecodeGraphBuckets::Auto,
-                true,
+                QUALIFIED,
                 true,
                 &buckets,
                 ready,
@@ -1583,7 +1587,7 @@ mod decode_extent_tests {
         let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["kimik3_kda_m64_live".into()]);
         assert!(!resolve_decode_graph_buckets_mode(
             DecodeGraphBuckets::Auto,
-            true,
+            QUALIFIED,
             true,
             &buckets_64,
             missing,
