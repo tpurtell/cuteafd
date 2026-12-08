@@ -131,6 +131,7 @@ def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_pat
     assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
     from safetensors.torch import save_file
     for name, message in (("model.language_model.layers.2.self_attn.surprise.weight", "differ from the vendor module"),
+                          ("model.visual.blocks.7.attn.qkv.weight", "vision tensors differ from the vendor module"),
                           ("model.other.weight", "no role"), ("model.language_model.layers.9.x", "outside the layer")):
         other = tmp_path / name.split(".")[-2]
         other.mkdir()
@@ -276,3 +277,41 @@ def test_template_declares_the_adapter_contract():
         load("_template")
     with pytest.raises(ValueError, match="unknown family adapter"):
         load("nonesuch")
+
+
+def test_audit_checks_the_vision_tower_against_the_vendor_module(snapshot, tmp_path):
+    """A name under ``model.visual.`` is not enough: a missing or reshaped tensor is refused."""
+    import json
+    from safetensors.torch import load_file, save_file
+    shard = next(path for path in sorted(snapshot.glob("*.safetensors"))
+                 if any(name.startswith("model.visual.") for name in load_file(str(path))))
+    victim = next(name for name in load_file(str(shard)) if name.startswith("model.visual.") and "blocks.1." in name)
+    for case, message in (("missing", "missing=\\['" + victim.replace(".", "\\.")), ("reshaped", "shape=")):
+        other = tmp_path / case
+        other.mkdir()
+        for path in snapshot.iterdir():
+            if path != shard:
+                (other / path.name).symlink_to(path)
+        tensors = load_file(str(shard))
+        value = tensors.pop(victim)
+        if case == "reshaped":
+            tensors[victim] = torch.cat([value, value])
+        save_file(tensors, str(other / shard.name))
+        with pytest.raises(ValueError, match="vision tensors differ from the vendor module: .*" + message):
+            glm5_flash.Adapter(sourcing.SnapshotSource(other), tiny.prompts()).audit()
+    assert json.loads((snapshot / "config.json").read_text())["vision_config"]["depth"] == 2
+
+
+def test_the_identity_pins_the_transformers_source_the_adapter_executes(adapter, monkeypatch, tmp_path):
+    from transformers.models.glm5_next import modeling_glm5_next
+    names = [Path(path).name for path in adapter.numeric_files]
+    assert names == ["glm5_flash.py", "configuration_glm5_next.py", "modeling_glm5_next.py"]
+    lock = __import__("json").loads((fork.REPOSITORY / "third_party/transformers.lock.json").read_text())
+    assert adapter.pins() == dict(transformers=dict(revision=lock["revision"],
+                                                    source_tree_sha256=lock["source_tree_sha256"]))
+    # The same implementation imported from anywhere but the pinned tree is refused.
+    copy = tmp_path / "modeling_glm5_next.py"
+    copy.write_text(Path(modeling_glm5_next.__file__).read_text())
+    monkeypatch.setattr(modeling_glm5_next, "__file__", str(copy))
+    with pytest.raises(ValueError, match="not imported from the pinned Transformers source"):
+        adapter.pins()

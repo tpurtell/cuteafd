@@ -22,6 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcq import fork
 from mcq.fork import fork_module
 
+VISION = dict(model_type="glm5_next_vision", depth=2, hidden_size=32, intermediate_size=64, num_heads=2,
+              out_hidden_size=128, projection_intermediate_size=64, patch_size=2, image_size=8, in_channels=3,
+              spatial_merge_size=2, temporal_patch_size=2, attention_bias=True, hidden_act="silu",
+              rms_norm_eps=1e-5, swiglu_limit=10.0, attention_dropout=0.0, initializer_range=0.02)
 MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
 
 LAYERS, EXPERTS, WIDTH, VOCAB = 5, 32, 128, 64
@@ -78,7 +82,8 @@ def write_snapshot(root, seed=11):
     flash, mtp = fork_module("utils.glm5_flash_core"), fork_module("utils.glm5_flash_mtp")
     root.mkdir(parents=True)
     text = text_config()
-    document = dict(model_type="glm5_next", architectures=["Glm5NextForConditionalGeneration"], text_config=text)
+    document = dict(model_type="glm5_next", architectures=["Glm5NextForConditionalGeneration"], text_config=text,
+                    vision_config=VISION)
     (root / "config.json").write_text(json.dumps(document))
     for asset in ("LICENSE", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
                   "generation_config.json", "processor_config.json"):
@@ -88,12 +93,16 @@ def write_snapshot(root, seed=11):
     config._attn_implementation, config._experts_implementation = "sdpa", "eager"
     tensors = {PREFIX + "embed_tokens.weight": torch.randn(VOCAB, WIDTH, generator=g) * .5,
                PREFIX + "norm.weight": 1 + torch.randn(WIDTH, generator=g) * .05,
-               "lm_head.weight": (torch.rand(VOCAB, WIDTH, generator=g) * 2 - 1) * .1,
-               "model.visual.blocks.0.attn.qkv.weight": torch.randn(384, 128, generator=g),
-               "model.visual.blocks.0.attn.qkv.bias": torch.randn(384, generator=g),
-               "model.visual.blocks.1.attn.qkv.weight": torch.randn(384, 128, generator=g),
-               "model.visual.merger.proj.weight": torch.randn(128, 128, generator=g),
-               "model.visual.patch_embed.proj.weight": torch.randn(8, 3, 2, 2, 2, generator=g)}
+               "lm_head.weight": (torch.rand(VOCAB, WIDTH, generator=g) * 2 - 1) * .1}
+    # The vision tower is kept natively: the vendor module's own names and shapes.
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
+    visual = torch.Generator().manual_seed(seed + 1)
+    with torch.device("meta"):
+        tower = Glm5NextVisionModel._from_config(Glm5NextVisionConfig(
+            **{key: value for key, value in VISION.items() if key != "model_type"}))
+    for key, value in tower.state_dict().items():
+        tensors["model.visual." + key] = torch.randn(value.shape, generator=visual)
     for layer in range(LAYERS + 1):
         prefix = f"{PREFIX}layers.{layer}."
         if layer == LAYERS:

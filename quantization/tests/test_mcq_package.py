@@ -448,11 +448,12 @@ def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapsh
     report = cli.verify(recipe, root, device="cpu", layers=2)
     assert report["status"] == "pilot-passed" and "package" not in report
     assert {row["module"].split(".")[3] for row in report["heldout"]} == {"0", "1"}
-    # The same root with another pass or recipe is a different identity.
+    # The same root with another unit list is a different journal identity; another recipe does
+    # not get past the preflight receipt.
     with pytest.raises(journaling.IdentityMismatch):
         cli.run(recipe, root, device="cpu", budgets=tiny.BUDGETS)
     other = cli.Recipe.load(tiny.write_recipe(tmp_path / "other.toml", snapshot, output, minimum=128))
-    with pytest.raises(journaling.IdentityMismatch):
+    with pytest.raises(ValueError, match="preflight of the same source, recipe"):
         cli.run(other, root, device="cpu", layers=2, budgets=tiny.BUDGETS)
 
 
@@ -470,3 +471,62 @@ def test_command_line_reads_one_recipe_and_prints_one_json_result(reference, sna
         cli.main(["corpus", "--recipe", str(recipe), "--root", str(tmp_path / "root")])
     with pytest.raises(SystemExit):
         cli.main(["publish", "--recipe", str(recipe), "--root", str(tmp_path / "root")])
+
+
+def test_a_preflight_receipt_binds_recipe_contract_pins_corpus_and_code(reference, snapshot, tmp_path, monkeypatch):
+    """Reusing a run root after any numeric input changed needs a new preflight (run and verify)."""
+    import shutil
+    _, reference_root, _, _ = reference
+    root, output = tmp_path / "root", tmp_path / "output"
+    tiny.prepare(root, monkeypatch.setattr)
+    shutil.copy(reference_root / "preflight.json", root / "preflight.json")
+    shutil.copytree(reference_root / "heldout", root / "heldout")
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
+    receipt = json.loads((root / "preflight.json").read_text())
+    assert len(receipt["binding"]) == 32 and receipt["source"]
+    go = lambda recipe=recipe: cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
+    refused = "needs a passed reference-forward preflight of the same source, recipe"
+    # The recipe's contract, widths and codebook.
+    for change in (dict(minimum=128), dict(codebook="mcg")):
+        other = cli.Recipe.load(tiny.write_recipe(tmp_path / "other.toml", snapshot, output, **change))
+        with pytest.raises(ValueError, match=refused):
+            go(other)
+    text = (tmp_path / "recipe.toml").read_text()
+    (tmp_path / "other.toml").write_text(text.replace("[8, 6]", "[8]"))
+    with pytest.raises(ValueError, match=refused):
+        go(cli.Recipe.load(tmp_path / "other.toml"))
+    # The fork pin, the adapter's vendor pin, a numeric source file and the corpus.
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_fork(), "pin", lambda: dict(revision="other", source_tree_sha256="0"))
+        with pytest.raises(ValueError, match=refused):
+            go()
+    with monkeypatch.context() as patch:
+        patch.setattr(glm5_flash.Adapter, "pins", lambda self: dict(transformers=dict(revision="other")))
+        with pytest.raises(ValueError, match=refused):
+            go()
+    with monkeypatch.context() as patch:
+        digest = journaling.file_digest
+        patch.setattr(journaling, "file_digest",
+                      lambda path: "0" * 32 if Path(path).name == "modeling_glm5_next.py" else digest(path))
+        with pytest.raises(ValueError, match=refused):
+            go()
+    manifest = (root / "corpus/manifest.json").read_text()
+    (root / "corpus/manifest.json").write_text(manifest.replace("agentic", "agentic2"))
+    with pytest.raises(ValueError, match=refused):
+        go()
+    with pytest.raises(ValueError, match=refused):
+        cli.verify(recipe, root, device="cpu", layers=1)
+    (root / "corpus/manifest.json").write_text(manifest)
+    assert not output.exists() or not any(output.iterdir())
+    # Unchanged, the receipt admits the run; another output path or pilot length is not a numeric input.
+    assert go()["status"] == "pilot"
+    assert cli.verify(recipe, root, device="cpu", layers=1)["status"] == "pilot-passed"
+    # The pins are in the journal identity too: a resume across a Transformers change is refused.
+    identity = json.loads((root / "journal/identity.json").read_text())["identity"]
+    assert identity["recipe"]["pins"] == glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).pins()
+    assert {"glm5_flash.py", "modeling_glm5_next.py", "configuration_glm5_next.py"} <= identity["numeric_files"].keys()
+
+
+def cli_fork():
+    from mcq import fork
+    return fork

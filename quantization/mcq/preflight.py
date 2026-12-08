@@ -74,8 +74,11 @@ def _compare(unit, ours, theirs, exact, bar):
 
 
 @torch.inference_mode()
-def run(adapter_class, source, probes, root, *, device, host_class="gb10", **options):
-    """Run the preflight under ``root``; return and write ``preflight.json``. Never resumed."""
+def run(adapter_class, source, probes, root, *, device, host_class="gb10", binding=None, **options):
+    """Run the preflight under ``root``; return and write ``preflight.json``. Never resumed.
+
+    ``binding`` is recorded in the receipt: what the caller requires to be unchanged (recipe,
+    contract, pins, corpus) for this receipt and its held-out boundaries to stay valid."""
     root, device = Path(root), torch.device(device)
     if (root / "preflight.json").exists():
         raise ValueError(f"{root} already holds a preflight receipt")
@@ -125,6 +128,7 @@ def run(adapter_class, source, probes, root, *, device, host_class="gb10", **opt
     journal.close()
     shutil.rmtree(work)
     report = dict(status="passed", adapter=adapter.name, units=units, audit=audit, checks=checks,
-                  probe_tokens=[int(ids.numel()) for ids in probes], source=source.identity())
+                  probe_tokens=[int(ids.numel()) for ids in probes], source=source.identity(),
+                  binding=binding)
     journaling.atomic_json(root / "preflight.json", report)
     return report

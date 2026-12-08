@@ -96,6 +96,27 @@ def _pilot(adapter_class, source, recipe, layers):
     return units[:1 + layers]
 
 
+def _identity(recipe, root, source, adapter, **scope):
+    """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
+    adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
+    from . import calibrate, encode, fork, journal as journaling
+    return journaling.numeric_identity(
+        source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
+        recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
+        numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files],
+        contract=recipe.contract().identity())
+
+
+def _require_preflight(root, binding):
+    """The receipt and the held-out boundaries beside it belong to exactly this recipe, contract,
+    corpus and code; a run root reused after any of them changed needs a new preflight."""
+    path = Path(root) / "preflight.json"
+    receipt = json.loads(path.read_text()) if path.exists() else {}
+    if receipt.get("status") != "passed" or receipt.get("binding") != binding:
+        raise ValueError("this needs a passed reference-forward preflight of the same source, recipe, "
+                         "numerics contract, pins and corpus in the run root")
+
+
 def corpus(recipe, root, panel):
     """Render the pinned panel with the checkpoint's own tokenizer into ``root/corpus``."""
     from . import adapters
@@ -133,12 +154,14 @@ def audit(recipe, root, *, layers=None):
 
 def preflight(recipe, root, *, device):
     import torch
-    from . import adapters, preflight as preflighting
+    from . import adapters, journal as journaling, preflight as preflighting
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     records, _ = _records(root, recipe, "heldout")
-    probes = adapter_class(source, [], **_options(recipe)).probes(records)
-    return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in probes], root, device=device,
-                            host_class=recipe.contract().host_class, **_options(recipe))
+    adapter = adapter_class(source, [], **_options(recipe))
+    return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in adapter.probes(records)], root,
+                            device=device, host_class=recipe.contract().host_class,
+                            binding=journaling.digest(_identity(recipe, root, source, adapter)),
+                            **_options(recipe))
 
 
 def _admit(journal, adapter, plan, read_plan, profile, workers, recipe, root, device, budgets):
@@ -176,20 +199,15 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     from . import adapters, calibrate, encode, fork, journal as journaling, profiles, writer
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
-    receipt = json.loads((root / "preflight.json").read_text()) if (root / "preflight.json").exists() else {}
-    if receipt.get("status") != "passed" or receipt.get("source") != source.identity():
-        raise ValueError("run needs a passed reference-forward preflight of this source in the run root")
     records, manifest = _records(root, recipe, "calibration")
     adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records],
                             units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)))
     adapter.audit()
     contract, codec = recipe.contract(), encode.ForkCodec(recipe.codebook)
     profile = profiles.profile(contract.host_class)
     plan = writer.Plan(adapter, codec.codebook)
-    identity = journaling.numeric_identity(
-        source=source.identity(), corpus=journaling.file_digest(root / "corpus/manifest.json"),
-        recipe=dict(recipe.identity(), units=adapter.units()), fork_pin=fork.pin(),
-        numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files], contract=contract.identity())
+    identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
                       recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
@@ -232,6 +250,7 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
     codec = encode.ForkCodec(recipe.codebook)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
     plan = writer.Plan(subject, codec.codebook)
+    _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)))
     records, _ = _records(root, recipe, "heldout")
     probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
     probe = adapter_class(source, probes, units=subject.preflight_units(), **_options(recipe))

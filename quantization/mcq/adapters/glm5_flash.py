@@ -19,6 +19,7 @@ widths, its routed experts at the expert width, and its input projection
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
@@ -26,7 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from .. import calibrate, source as sourcing
-from ..fork import fork_module
+from ..fork import REPOSITORY, fork_module
 from . import Module
 
 PREFIX = "model.language_model."
@@ -131,7 +132,26 @@ class Adapter:
     chat = CHAT
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
-    numeric_files = (__file__,)
+
+    @property
+    def numeric_files(self):
+        """This file and the vendor implementation it executes, as imported."""
+        return (__file__, *(module.__file__ for module in self._vendor_modules()))
+
+    @staticmethod
+    def _vendor_modules():
+        from transformers.models.glm5_next import configuration_glm5_next, modeling_glm5_next
+        return configuration_glm5_next, modeling_glm5_next
+
+    def pins(self):
+        """The pinned Transformers source whose decoder and attention arithmetic this adapter runs.
+        Part of the numeric identity; an import from anywhere else is refused."""
+        lock = json.loads((REPOSITORY / "third_party/transformers.lock.json").read_text())
+        tree = (REPOSITORY / "third_party/transformers").resolve()
+        for module in self._vendor_modules():
+            if not Path(module.__file__).resolve().is_relative_to(tree):
+                raise ValueError(f"{module.__name__} is not imported from the pinned Transformers source")
+        return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]))
 
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
@@ -261,6 +281,7 @@ class Adapter:
             if actual != expected:
                 raise ValueError(f"layer {index} tensors differ from the vendor module: "
                                  f"missing={sorted(expected - actual)[:4]} extra={sorted(actual - expected)[:4]}")
+        self._audit_visual()
         counts, sizes = {}, {}
         for name, role in self._roles.items():
             counts[role] = counts.get(role, 0) + 1
@@ -268,6 +289,22 @@ class Adapter:
         return dict(adapter=self.name, layers=self.layers, mtp_layer=self.layers, units=len(self._all),
                     tensors=counts, source_bytes=sizes, prompts=len(self.prompts),
                     tokens=sum(ids.numel() for ids in self.prompts))
+
+    def _audit_visual(self):
+        """The vision tower is kept natively: its names and shapes must be the vendor module's."""
+        from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
+        from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
+        fields = {key: value for key, value in self.document["vision_config"].items() if key != "model_type"}
+        with torch.device("meta"):
+            tower = Glm5NextVisionModel._from_config(Glm5NextVisionConfig(**fields))
+        expected = {"model.visual." + key: tuple(value.shape) for key, value in tower.state_dict().items()}
+        actual = {name: tuple(extent.shape) for name, extent in self.inventory.items()
+                  if name.startswith("model.visual.")}
+        if actual != expected:
+            wrong = sorted(name for name in actual.keys() & expected.keys() if actual[name] != expected[name])
+            raise ValueError(f"vision tensors differ from the vendor module: "
+                             f"missing={sorted(expected.keys() - actual.keys())[:4]} "
+                             f"extra={sorted(actual.keys() - expected.keys())[:4]} shape={wrong[:4]}")
 
     def working_set(self, workers):
         """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes."""

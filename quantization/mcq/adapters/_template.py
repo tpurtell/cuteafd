@@ -46,7 +46,9 @@ class Adapter:
     """How the panel is rendered: the family's thinking mode and template date go here."""
     original_core_dtype = "BF16"          # the manifest's ``original_core_dtype``
     reference_bar = 1e-4                  # NMSE allowed where ``exact(unit)`` is False
-    numeric_files = (__file__,)           # hashed into the numeric identity
+    numeric_files = (__file__,)
+    """Hashed into the numeric identity: this file and every vendor source file whose arithmetic
+    the adapter executes (the imported model implementation), as paths."""
 
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``source`` is a ``SnapshotSource``; ``prompts`` the calibration token rows in corpus
@@ -54,6 +56,12 @@ class Adapter:
         that starts at the first unit (a pilot's leading layers, the preflight's units)."""
         self.source, self.inventory = source, source.inventory()
         raise NotImplementedError("read config.json, validate the reviewed contract, assign roles")
+
+    def pins(self) -> dict:
+        """Pinned third-party sources the adapter's arithmetic runs on (lock revision and tree
+        hash), for the numeric identity. Refuse an import from anywhere but the pinned tree.
+        The GPTQModel fork is pinned by the pipeline already."""
+        raise NotImplementedError
 
     # 1. What the checkpoint holds.
     def units(self) -> list[str]:
@@ -82,8 +90,9 @@ class Adapter:
         raise NotImplementedError
 
     def audit(self) -> dict:
-        """Fail closed on any tensor without a role or any difference from the vendor module's
-        state; return counts and bytes per role for the audit report."""
+        """Fail closed on any tensor without a role or any difference from the vendor modules'
+        state, natively kept towers (vision, audio) included: a name pattern alone is not a
+        check. Return counts and bytes per role for the audit report."""
         raise NotImplementedError
 
     def working_set(self, workers) -> dict:
