@@ -49,6 +49,15 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
             catalog,
             args.peers.len(),
         )?;
+        if let cuteafd_loader::push_load::builder::EngramFillRoute::CoordinatorRdmaWrite { reason } =
+            &engram_fill.route
+        {
+            anyhow::bail!(
+                "V4.1 Remote Engram startup selected coordinator RDMA_WRITE fallback ({reason}), \
+                 which requires live ENGRAM_FILL RDMA rank targets and registered staging not yet \
+                 attached to V4.1 serve startup; use a SparkNest-pushable snapshot or ENGRAM_PLACEMENT=local"
+            );
+        }
         admission = admission.with_remote_engram(engram_fill)?;
     }
     Ok(Some(admission))
@@ -2237,6 +2246,21 @@ mod admission_tests {
         )?;
         assert_eq!(unpreloaded_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(unpreloaded_ok.host.spark_engram_active);
+
+        // Non-SparkNest tempdir snapshot must fail closed upfront in plan_sparks rather than
+        // starting Spark admission and later failing without attached ENGRAM_FILL RDMA targets.
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        unpreloaded_auto.prefill_batch_tokens = 256;
+        unpreloaded_auto.prefill_waves = 2;
+        let non_push_err = plan_sparks(&unpreloaded_auto, &catalog, 0, 256, true)
+            .err()
+            .expect("non-SparkNest Remote Engram snapshot must fail closed upfront in plan_sparks");
+        let non_push_msg = format!("{non_push_err:#}");
+        assert!(
+            non_push_msg.contains("coordinator RDMA_WRITE fallback")
+                && non_push_msg.contains("ENGRAM_FILL"),
+            "unexpected non-pushable plan_sparks refusal: {non_push_msg}"
+        );
         Ok(())
     }
 }

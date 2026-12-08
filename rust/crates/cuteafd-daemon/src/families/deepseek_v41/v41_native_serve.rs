@@ -327,16 +327,38 @@ fn spark_transport(
 /// Background page-cache warm readers for `--engram-warm`.
 const ENGRAM_WARM_READERS: usize = 8;
 
-/// Finishes Spark worker admission and executes M2c's coordinator `RDMA_WRITE` Remote Engram
-/// fallback when a non-pushable snapshot selected `EngramFillRoute::CoordinatorRdmaWrite`.
+/// Finishes Spark worker admission and, when a live `ENGRAM_FILL` RDMA context is attached,
+/// executes M2c's coordinator `RDMA_WRITE` Remote Engram fallback.
 /// Pushable SparkNest checkpoints already ran and committed all host-arena push passes inside
-/// `PushAdmissionDriver` before Spark workers acknowledged admission.
+/// `PushAdmissionDriver` before Spark workers acknowledged admission (`wait_with_engram_plan`
+/// returns `None`).
 fn complete_spark_engram_admission(
     pending: crate::shared::placement::PendingSparkAdmission,
     catalog: &cuteafd_loader::OfficialV41Catalog,
 ) -> Result<()> {
+    complete_spark_engram_admission_with_rdma::<
+        cuteafd_transport::remote_arena::NativeRemoteArenaBackend,
+    >(pending, catalog, None)
+}
+
+fn complete_spark_engram_admission_with_rdma<
+    B: cuteafd_transport::remote_arena::RemoteArenaBackend,
+>(
+    pending: crate::shared::placement::PendingSparkAdmission,
+    catalog: &cuteafd_loader::OfficialV41Catalog,
+    rdma_fill: Option<(
+        &mut [cuteafd_transport::remote_arena::SparkRankFillTarget<'_, B>],
+        &mut cuteafd_transport::remote_arena::RegisteredHostBuffer,
+    )>,
+) -> Result<()> {
     let Some(engram_plan) = pending.wait_with_engram_plan()? else {
         return Ok(());
+    };
+    let Some((rdma_targets, rdma_staging)) = rdma_fill else {
+        anyhow::bail!(
+            "Remote Engram admission deferred {:?} after Spark admission without attached ENGRAM_FILL RDMA rank targets and registered staging",
+            engram_plan.route
+        );
     };
     let tables = [
         // SAFETY: checkpoint files remain immutable for the lifetime of the fill.
@@ -345,17 +367,15 @@ fn complete_spark_engram_admission(
         unsafe { catalog.map_engram(cuteafd_core::ENGRAM_LAYERS[1] as usize)? },
     ];
     let table_refs = [&tables[0], &tables[1]];
-    let exec = crate::shared::memory::push_engram::execute_engram_fill::<
-        cuteafd_transport::remote_arena::NativeRemoteArenaBackend,
-    >(
+    let exec = crate::shared::memory::push_engram::execute_engram_fill::<B>(
         &engram_plan,
         &cuteafd_loader::push_load::PushClient::default(),
         |_kind, _prepare| {
             anyhow::bail!("CoordinatorRdmaWrite Remote Engram fallback must not invoke SparkNest push")
         },
         &table_refs,
-        &mut [],
-        None,
+        rdma_targets,
+        Some(rdma_staging),
         Duration::from_secs(120),
     )?;
     if let crate::shared::memory::push_engram::EngramFillExecutionReport::CoordinatorRdmaWrite {
