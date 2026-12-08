@@ -197,3 +197,38 @@ def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
     watchdog._thread.join(5)
     watchdog.close()
     assert calls == ["alert", "stop"]
+
+
+def test_record_store_aligns_every_tensor_and_streams_in_order(tmp_path):
+    store = j.RecordStore(tmp_path / "s", durable=True, segment_bytes=1 << 20)
+    records = [dict(hidden=rows(i, (3 + i, 7)).to(torch.bfloat16), ids=torch.arange(i, dtype=torch.int8),
+                    flags=torch.ones(i % 3, dtype=torch.bool)) for i in range(4 * j.STAGE_DEPTH + 1)]
+    for record in records:
+        store.append(record)
+    store.complete()
+    offsets = [offset for entry in store.index for offset, *_ in entry["tensors"].values()]
+    assert all(offset % j.IO_ALIGNMENT == 0 for offset in offsets)
+    loaded = list(j.RecordStore.load(tmp_path / "s", verify=True).records())
+    assert [ordinal for ordinal, _ in loaded] == list(range(len(records)))
+    for (_, values), record in zip(loaded, records):
+        assert sorted(values) == sorted(record)
+        assert all(torch.equal(values[key], record[key]) and values[key].dtype == record[key].dtype for key in record)
+    # A consumer that stops early releases the read-ahead thread.
+    stream = j.RecordStore.load(tmp_path / "s").records("ids", start=3)
+    assert next(stream)[0] == 3
+    stream.close()
+
+
+def test_record_store_reads_an_index_with_unaligned_offsets(tmp_path):
+    """Edges written before tensors were aligned stay readable, including a tensor whose offset does
+    not suit its element size."""
+    directory = tmp_path / "old"
+    directory.mkdir()
+    first, second = torch.arange(3, dtype=torch.int8), rows(9, (2, 3))
+    payload = first.numpy().tobytes() + second.numpy().tobytes()
+    (directory / "segment-00000.bin").write_bytes(payload)
+    entry = dict(segment=0, tensors=dict(ids=[0, 3, "int8", [3]], hidden=[3, 24, "float32", [2, 3]]),
+                 xxh3_128=j.xxhash.xxh3_128_hexdigest(payload))
+    (directory / "index.json").write_text(json.dumps([entry]))
+    _, values = next(j.RecordStore.load(directory, verify=True).records())
+    assert torch.equal(values["ids"], first) and torch.equal(values["hidden"], second)
