@@ -1025,7 +1025,12 @@ int cuteafd_expert_usage_tally(const uint32_t *ids, uint64_t *counts,
 }
 int cuteafd_expert_usage_snapshot(uint64_t *source, uint64_t *target,
     uint32_t cells, void *stream) {
-    if (!immediate_copies || extent_only || !source || !target || !cells || !stream
+    /* Extent-only construction tests still start the usage snapshot worker.
+     * The counter planes are real, initially zero-filled anonymous mappings.
+     * Copy their actual values (not a success stub), even in extent-only mode;
+     * route tally/kernel execution remains disabled there. A false failure
+     * would cause production's defensive retirement policy to retain them. */
+    if (!immediate_copies || !source || !target || !cells || !stream
             || (uintptr_t)stream > atomic_load(&next_stream)) return 1;
     for (uint32_t i = 0; i < cells; ++i)
         target[i] = __atomic_load_n(source + i, __ATOMIC_RELAXED);

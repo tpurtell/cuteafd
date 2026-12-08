@@ -528,6 +528,51 @@ mod tests {
     }
 
     #[test]
+    fn extent_only_usage_snapshot_retires_actual_counter_planes() -> Result<()> {
+        use crate::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        // MiniMax's five-layer, 128-expert construction fixture retains two
+        // 10,240-byte counter planes per canonical producer. Drive the same
+        // snapshot calls as the worker directly (no wall-clock scheduling).
+        let geometry = Arc::new(Geometry { layers: 5, experts: 128, topk: 2, routed_layers: vec![1, 3] });
+        let cells = geometry.cells().unwrap();
+        let table_bytes = geometry.table_bytes().unwrap();
+        let raw = RawOwner::new(&library, Arc::clone(&geometry), UsageDevice { logical: 0, cuda: 1 })?;
+        assert_eq!(table_bytes, 10_240);
+        assert_eq!(fixture.mapped_bytes(&library)?, 2 * table_bytes);
+        // SAFETY: this is a private CPU fake DSO with writable anonymous
+        // mappings, no device or other thread uses these two allocations.
+        // Deliberately distinct nonzero counter values demonstrate that the
+        // snapshot reads actual storage, rather than returning a success stub.
+        unsafe {
+            let source = raw.counters.ptr.cast::<u64>();
+            source.add(128).write(3);
+            source.add(cells + 384).write(7);
+            raw.snapshot.ptr.cast::<u64>().add(128).write(9);
+            let ids = [0u32, 1];
+            assert_ne!((raw.tally)(ids.as_ptr(), source, 1, 2, 128, 0xffff,
+                std::ptr::null(), raw.stream), 0, "extent-only still refuses route execution");
+        }
+        raw.begin_snapshot()?;
+        let mut merged = Snapshot { elapsed_s: 0.0, prefill: vec![0; cells], decode: vec![0; cells] };
+        // The fixture snapshot and D2H copy are immediate; no sleep is needed.
+        raw.merge_snapshot(&mut merged, Instant::now())?;
+        assert_eq!(merged.prefill[128], 3);
+        assert_eq!(merged.decode[384], 7);
+        assert_eq!(merged.prefill.iter().sum::<u64>(), 3);
+        assert_eq!(merged.decode.iter().sum::<u64>(), 7);
+        drop(raw);
+        assert_eq!(fixture.mapped_bytes(&library)?, 0, "every virtual native owner retired");
+        assert_eq!(library.cuda_memory_info()?, (1 << 30, 1 << 30));
+        assert_eq!(fixture.device_free_mismatch(&library)?, (0, -1, -1));
+        Ok(())
+    }
+
+    #[test]
     fn merged_device_matrices_are_exact_and_overflow_is_rejected() {
         let mut merged = Snapshot {
             elapsed_s: 1.0,
