@@ -547,9 +547,12 @@ contracts. All Hy4-flash graph sites (`hy4_flash.section`) are rank-local: under
 `GRAPH_PREWARM=on` (default), startup pre-captures reachable exact-row target
 widths (`1..=min(DECODE_ROWS, CONCURRENCY × (draft_depth + 1))`) and DFly2 draft
 counts (`1..=CONCURRENCY`) without executing kernels (`GRAPH_PREWARM=off` defers
-to lazy capture on first use). SWA sections pad `swa_cu_seqlens` and
-`swa_seqlens` to `min(rows, CONCURRENCY)`, so every graph key depends only on
-exact width (no longer on sequence count). Every layout still charges the
+to lazy capture on first use). On TP1 Spark DSA layers, startup prewarm covers
+short-context `DsaPre` (`<= 2,048` tokens); long-context `DsaPreScored`
+(`> 2,048` tokens) captures lazily on first use while SWA, `DsaSparkPost`,
+local/TP2, `Tail`, and DFly2 sections stay prewarmed at every context length.
+SWA sections pad `swa_cu_seqlens` and `swa_seqlens` to `min(rows, CONCURRENCY)`,
+so every graph key depends only on exact width (no longer on sequence count). Every layout still charges the
 full-card (C1..C16, DFly2 on) working set measured before removing sequence
 count from SWA keys: initial donor pressure and the charged hard cap are
 1,314/1,550 MiB on 1 RTX, 1,472/1,704 and 1,460/1,692 MiB by rank on 2 RTX,
@@ -614,7 +617,13 @@ host-tier paging.
 Full Hy4 (`hy_v4_vl`, not Hy4-flash) uses rank-local decode graphs
 (`hy4.section`) keyed by the exact verify width (and DFly2 draft count/stage),
 pre-captured at startup without executing kernels when `GRAPH_PREWARM=on`
-(`off` captures lazily on first use). With DFly2, rows 1..64 are
+(`off` captures lazily on first use). On TP1 Spark full-indexer `DsaSpark`
+layers, startup prewarm is scoped to the base short-context page-table bucket
+(`decode_page_stride`, up to 64 pages / 4,096 tokens) to stay within the
+single-RTX working-set reserve without evicting base widths; contexts above
+4,096 tokens capture their larger page-table bucket lazily while shared-indexer
+(`table_width = 0`), local/dense, TP2 ContextSplit, `Tail`, and DFly2 sections
+stay prewarmed at every context length. With DFly2, rows 1..64 are
 live; the earlier no-drafter census (rows 1..16, W1 160/164/158 MiB) thrashed.
 The full-card census below (K8 compact, FP8 KV, DFly2, C1..C16 over two passes,
 measurement-only 4 GiB reserve) evicted nothing and ran pass 2 without captures;

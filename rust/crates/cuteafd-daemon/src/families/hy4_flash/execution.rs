@@ -2746,8 +2746,8 @@ impl<'a> Hy4Engine<'a> {
         Ok(())
     }
 
-    fn any_prewarm_declined(&self) -> bool {
-        self.ranks.iter().any(|r| r.graphs.prewarm_declined())
+    fn all_ranks_reserve_exhausted(&self) -> bool {
+        self.ranks.iter().all(|r| r.graphs.prewarm_reserve_exhausted())
     }
 
     fn is_local_ffn(&self, layer: usize) -> bool {
@@ -2756,7 +2756,16 @@ impl<'a> Hy4Engine<'a> {
             || self.onboarded_layers.contains(&layer)
     }
 
-    fn prewarm_target_row(&mut self, rows: usize) -> Result<bool> {
+    /// Capture one target verify/decode width across all layers and Tail on all
+    /// non-exhausted ranks.
+    ///
+    /// Hy4-flash graph keys carry no `pt_stride`/`table_width` (`swa_pt_stride = max_seq_pages`
+    /// is fixed and DSA indexer top-k runs eagerly outside capture). On TP1 Spark DSA layers,
+    /// `max_seq_end = 1` scopes startup prewarm to short-context `DsaPre` (`<= CANDIDATE_TOPK`
+    /// = 2,048 tokens); long-context `DsaPreScored` (`> 2,048` tokens) captures lazily on first
+    /// use while SWA, `DsaSparkPost`, local/TP2, Tail, and DFly2 stay prewarmed at every context.
+    fn prewarm_target_row(&mut self, rows: usize) -> Result<()> {
+        const _: () = assert!(CANDIDATE_TOPK == super::graphs::PREWARM_SHORT_CONTEXT_TOKENS);
         let engram_wave = self.engram.begin_wave(&(0..0), &[], ReadPriority::Decode)?;
         let mut batch = ActiveBatch {
             wave_slot: 0,
@@ -2803,8 +2812,8 @@ impl<'a> Hy4Engine<'a> {
                 return Err(err);
             }
             self.settle_prewarm_cycle()?;
-            if self.any_prewarm_declined() {
-                return Ok(false);
+            if self.all_ranks_reserve_exhausted() {
+                return Ok(());
             }
         }
         self.begin_graph_cycle()?;
@@ -2813,13 +2822,13 @@ impl<'a> Hy4Engine<'a> {
             self.abandon_graph_cycle();
             return Err(err);
         }
-        self.settle_prewarm_cycle()?;
-        Ok(!self.any_prewarm_declined())
+        self.settle_prewarm_cycle()
     }
 
-    /// Capture every reachable rank-local decode/verify and DFly2 graph section at
-    /// startup without executing kernels (`GRAPH_PREWARM=on`). Under `GRAPH_PREWARM=off`,
-    /// `sites::startup` returns `None` and sections capture lazily on first use.
+    /// Capture every reachable rank-local decode/verify (short-context `DsaPre` on TP1
+    /// Spark DSA layers) and DFly2 graph section at startup without executing kernels
+    /// (`GRAPH_PREWARM=on`). Under `GRAPH_PREWARM=off`, `sites::startup` returns `None`
+    /// and sections capture lazily on first use.
     pub(crate) fn prewarm_graphs(&mut self, effective_draft_depth: usize) -> Result<()> {
         if !self.graphs_active() || self.skip_routed_experts || self.dump_dir.is_some() {
             return Ok(());
@@ -2846,66 +2855,69 @@ impl<'a> Hy4Engine<'a> {
                 super::graphs::prewarm_draft_count_limit(self.max_sequences, d.batch_capacity())
             }
         });
+        let rank_count = self.ranks.len();
         for r in &self.ranks {
             r.graphs.cycle(GraphCycle::Other);
             r.graphs.set_prewarm_capture_only(true);
         }
-        let result = (|| -> Result<bool> {
-            let mut declined = false;
-            if draft_limit > 0 {
-                let draft = self.draft.as_ref().expect("draft present");
-                let r0 = &self.ranks[0];
+        let result = super::graphs::run_prewarm_phases(
+            self,
+            rank_count,
+            draft_limit,
+            target_limit,
+            |engine, rank| engine.ranks[rank].graphs.prewarm_reserve_exhausted(),
+            |engine, rank| engine.ranks[rank].graphs.take_prewarm_phase_summary(),
+            |engine, count| {
+                let draft = engine.draft.as_ref().expect("draft present");
+                let r0 = &engine.ranks[0];
                 let emb = r0
                     .weights
                     .embedding
                     .as_ref()
                     .context("Hy4-flash rank 0 missing TokenEmbedding for DFly2 prewarm")?;
                 let rope0 = r0.weights.inv_freq_dsa.buffer;
-                for count in 1..=draft_limit {
-                    let ok = draft.prewarm_count(
-                        &r0.stream,
-                        emb,
-                        &r0.graphs,
-                        rope0,
-                        count,
-                        draft_depth,
-                        |body| {
-                            self.begin_graph_cycle()?;
-                            if let Err(err) = body() {
-                                self.abandon_graph_cycle();
-                                return Err(err);
-                            }
-                            self.settle_prewarm_cycle()?;
-                            Ok(!self.any_prewarm_declined())
-                        },
-                    )?;
-                    if !ok {
-                        declined = true;
-                        break;
-                    }
-                }
-            }
-            if !declined {
-                for rows in 1..=target_limit {
-                    if !self.prewarm_target_row(rows)? {
-                        declined = true;
-                        break;
-                    }
-                }
-            }
-            Ok(declined)
-        })();
+                draft.prewarm_count(
+                    &r0.stream,
+                    emb,
+                    &r0.graphs,
+                    rope0,
+                    count,
+                    draft_depth,
+                    |body| {
+                        engine.ranks[0].graphs.clear_last_prewarm_outcome();
+                        engine.begin_graph_cycle()?;
+                        if let Err(err) = body() {
+                            engine.abandon_graph_cycle();
+                            return Err(err);
+                        }
+                        engine.settle_prewarm_cycle()?;
+                        Ok(engine.ranks[0]
+                            .graphs
+                            .last_prewarm_outcome()
+                            .unwrap_or(super::graphs::PrewarmOutcome::AlreadyCached))
+                    },
+                )
+            },
+            |engine, rows| engine.prewarm_target_row(rows),
+        );
         for r in &self.ranks {
             r.graphs.set_prewarm_capture_only(false);
         }
-        let declined = result?;
+        let (draft_summary, target_summaries) = result?;
         let captured: Vec<usize> = self.ranks.iter().map(|r| r.graphs.retained_count()).collect();
+        let reserve_exhausted: Vec<bool> = self
+            .ranks
+            .iter()
+            .map(|r| r.graphs.prewarm_reserve_exhausted())
+            .collect();
         tracing::info!(
             target_rows = target_limit,
             draft_counts = draft_limit,
             draft_depth,
             ?captured,
-            declined,
+            ?draft_summary,
+            ?target_summaries,
+            ?reserve_exhausted,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Hy4-flash decode graph prewarm completed"
         );
@@ -7150,9 +7162,15 @@ mod tests {
         assert!(prewarm.contains("r.graphs.cycle(GraphCycle::Other)"));
         assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(true)"));
         assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(false)"));
-        assert!(prewarm.contains("self.settle_prewarm_cycle()?"));
+        assert!(prewarm.contains("engine.settle_prewarm_cycle()?"));
+        assert!(prewarm.contains("super::graphs::run_prewarm_phases("));
         assert!(prewarm.contains("draft.prewarm_count("));
-        assert!(prewarm.contains("self.prewarm_target_row(rows)?"));
+        assert!(prewarm.contains("engine.prewarm_target_row(rows)"));
+        assert!(prewarm.contains("prewarm_reserve_exhausted()"));
+        assert!(!prewarm.contains("any_prewarm_declined"));
+        let target_row = prod.split("fn prewarm_target_row(").nth(1).unwrap()
+            .split("pub(crate) fn prewarm_graphs(").next().unwrap();
+        assert!(target_row.contains("self.all_ranks_reserve_exhausted()"));
 
         let serve = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         let enable_at = serve.find("engine.enable_expert_usage();").unwrap();

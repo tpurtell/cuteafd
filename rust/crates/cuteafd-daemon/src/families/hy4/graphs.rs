@@ -89,6 +89,10 @@ pub(crate) fn tp1_spark_layer_sections(can_capture_topk: bool, is_full_indexer: 
     }
 }
 
+/// Base short-context decode page-table bucket (64 pages = 4,096 tokens).
+pub(crate) const PREWARM_SHORT_CONTEXT_PAGES: usize =
+    crate::shared::decode_graph::MIN_PAGE_STRIDE;
+
 /// Reachable target decode/verify row limit `1..=limit` for startup prewarm.
 ///
 /// With a drafter of effective depth `draft_depth > 0`, up to `max_sequences` requests
@@ -107,13 +111,147 @@ pub(crate) fn prewarm_draft_count_limit(max_sequences: usize, draft_batch_capaci
     max_sequences.min(draft_batch_capacity)
 }
 
+/// Base short-context `table_width` bucket warmed at startup for TP1 Spark full-indexer
+/// `DsaSpark` sections (`decode_page_stride(1, max_pages, max_seq_pages)`, i.e. up to 64 pages
+/// / 4,096 tokens on standard pools, or `1` when TP2 `context_split` is active and keys carry
+/// `table_width = 0`).
+///
+/// Startup prewarm intentionally warms ONLY this base short-context bucket: on `Layout::SingleSpark`
+/// (`hy4-exl3-min`, 1 RTX + 4 Sparks), the `#441` full-card census measures `W1 = 966 MiB` for all
+/// 5,312 base short-context graphs (64 widths × 80 target sections + 16 × 12 DFly2 sections,
+/// ~186 KiB/graph) with soft/hard caps `1,160 / 1,164 MiB` (194 MiB headroom below soft cap).
+/// Each larger `pt_stride` bucket (`128, 256, ...`) adds 20 full-indexer Spark layers × 64 widths
+/// = 1,280 `DsaSpark` executables (~238+ MiB/bucket), which would exceed both the soft and hard
+/// caps and evict/rekey the base short-context graphs via cold donors during prewarm. Contexts
+/// crossing `base_table_width * 64` tokens fall back cleanly to lazy capture / cold-donor reuse
+/// on first use, while shared-indexer layers (`table_width = 0`), local/dense layers, TP2
+/// ContextSplit layers, Tail, and DFly2 remain prewarmed at every context length.
+pub(crate) fn prewarm_base_table_width(
+    context_split: bool,
+    max_pages: usize,
+    max_seq_pages: usize,
+) -> usize {
+    if context_split {
+        1
+    } else {
+        debug_assert_eq!(
+            PREWARM_SHORT_CONTEXT_PAGES,
+            crate::shared::decode_graph::MIN_PAGE_STRIDE
+        );
+        crate::shared::decode_graph::decode_page_stride(1, max_pages, max_seq_pages)
+    }
+}
+
+/// Result of attempting a capture-only startup prewarm for one graph key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrewarmOutcome {
+    /// Recorded and committed a new executable into the bank.
+    Captured,
+    /// Key needed no new capture (already cached, permanently eager / `< min_nodes`,
+    /// or bank unattached).
+    AlreadyCached,
+    /// Per-key capture failure (`begin_capture`, non-OOM `end_capture`/`instantiate`,
+    /// or capture-specific/invalidated recording error). Leaves the key untouched
+    /// (`touched` NOT inserted) so normal eager 1st-touch handles it lazily without
+    /// aborting remaining keys or ranks.
+    KeyDeclined,
+    /// Confirmed bank/reserve capacity refusal (`cache_ticket` returned `None`,
+    /// `GraphCacheEager`, or `CUTEAFD_STATUS_ALLOCATION_FAILED`). Stops further
+    /// prewarm captures on this rank's bank only.
+    ReserveExhausted,
+}
+
+/// Per-rank counters accumulated during a startup prewarm phase (draft or target).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrewarmPhaseSummary {
+    pub(crate) captured: usize,
+    pub(crate) already_cached: usize,
+    pub(crate) key_declined: usize,
+    pub(crate) reserve_exhausted: bool,
+}
+
+impl PrewarmPhaseSummary {
+    pub(crate) fn record(&mut self, outcome: PrewarmOutcome) {
+        match outcome {
+            PrewarmOutcome::Captured => self.captured += 1,
+            PrewarmOutcome::AlreadyCached => self.already_cached += 1,
+            PrewarmOutcome::KeyDeclined => self.key_declined += 1,
+            PrewarmOutcome::ReserveExhausted => self.reserve_exhausted = true,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.captured += other.captured;
+        self.already_cached += other.already_cached;
+        self.key_declined += other.key_declined;
+        self.reserve_exhausted |= other.reserve_exhausted;
+    }
+}
+
+/// Orchestrates startup prewarm over independent draft (rank 0) and target (all ranks)
+/// phases with per-rank reserve-exhaustion tracking.
+///
+/// - A draft `KeyDeclined` leaves that draft key lazy and never suppresses remaining
+///   draft sections or target prewarm.
+/// - Reserve exhaustion is tracked per rank: if rank 0 exhausts its reserve during
+///   draft or target prewarm, rank 0 stops further captures while unaffected ranks
+///   (e.g. rank 1 on TP2) continue capturing until every rank is exhausted or all
+///   target widths finish.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_prewarm_phases<C>(
+    ctx: &mut C,
+    rank_count: usize,
+    draft_limit: usize,
+    target_limit: usize,
+    mut rank_exhausted: impl FnMut(&C, usize) -> bool,
+    mut take_rank_summary: impl FnMut(&C, usize) -> PrewarmPhaseSummary,
+    mut prewarm_draft_count: impl FnMut(&mut C, usize) -> Result<PrewarmPhaseSummary>,
+    mut prewarm_target_row: impl FnMut(&mut C, usize) -> Result<()>,
+) -> Result<(PrewarmPhaseSummary, Vec<PrewarmPhaseSummary>)> {
+    let mut draft_summary = PrewarmPhaseSummary::default();
+    if draft_limit > 0 && rank_count > 0 {
+        for count in 1..=draft_limit {
+            if rank_exhausted(ctx, 0) {
+                draft_summary.reserve_exhausted = true;
+                break;
+            }
+            let step_summary = prewarm_draft_count(ctx, count)?;
+            draft_summary.merge(step_summary);
+            if step_summary.reserve_exhausted || rank_exhausted(ctx, 0) {
+                draft_summary.reserve_exhausted = true;
+                break;
+            }
+        }
+        // Reset rank 0's phase accumulator so target counts track independently of draft.
+        let _ = take_rank_summary(ctx, 0);
+    }
+    if rank_count > 0 && !(0..rank_count).all(|rank| rank_exhausted(ctx, rank)) {
+        for rows in 1..=target_limit {
+            if (0..rank_count).all(|rank| rank_exhausted(ctx, rank)) {
+                break;
+            }
+            prewarm_target_row(ctx, rows)?;
+        }
+    }
+    let target_summaries = (0..rank_count)
+        .map(|rank| {
+            let mut summary = take_rank_summary(ctx, rank);
+            summary.reserve_exhausted |= rank_exhausted(ctx, rank);
+            summary
+        })
+        .collect();
+    Ok((draft_summary, target_summaries))
+}
+
 pub(crate) struct Hy4Graphs<'a> {
     bank: RefCell<GraphBank<Key, GraphOwner<'a, ()>>>,
     eager: RefCell<HashSet<Key>>,
     touched: RefCell<HashSet<Key>>,
     device: i32,
     prewarm_capture_only: Cell<bool>,
-    prewarm_declined: Cell<bool>,
+    prewarm_reserve_exhausted: Cell<bool>,
+    prewarm_summary: Cell<PrewarmPhaseSummary>,
+    last_prewarm_outcome: Cell<Option<PrewarmOutcome>>,
 }
 
 impl<'a> Hy4Graphs<'a> {
@@ -124,7 +262,9 @@ impl<'a> Hy4Graphs<'a> {
             touched: RefCell::new(HashSet::new()),
             device: -1,
             prewarm_capture_only: Cell::new(false),
-            prewarm_declined: Cell::new(false),
+            prewarm_reserve_exhausted: Cell::new(false),
+            prewarm_summary: Cell::new(PrewarmPhaseSummary::default()),
+            last_prewarm_outcome: Cell::new(None),
         }
     }
 
@@ -184,13 +324,38 @@ impl<'a> Hy4Graphs<'a> {
 
     pub(crate) fn set_prewarm_capture_only(&self, enabled: bool) {
         if enabled {
-            self.prewarm_declined.set(false);
+            self.prewarm_reserve_exhausted.set(false);
+            self.prewarm_summary.set(PrewarmPhaseSummary::default());
+            self.last_prewarm_outcome.set(None);
         }
         self.prewarm_capture_only.set(enabled);
     }
 
-    pub(crate) fn prewarm_declined(&self) -> bool {
-        self.prewarm_declined.get()
+    pub(crate) fn prewarm_reserve_exhausted(&self) -> bool {
+        self.prewarm_reserve_exhausted.get()
+    }
+
+    pub(crate) fn clear_last_prewarm_outcome(&self) {
+        self.last_prewarm_outcome.set(None);
+    }
+
+    pub(crate) fn last_prewarm_outcome(&self) -> Option<PrewarmOutcome> {
+        self.last_prewarm_outcome.get()
+    }
+
+    pub(crate) fn take_prewarm_phase_summary(&self) -> PrewarmPhaseSummary {
+        self.prewarm_summary.replace(PrewarmPhaseSummary::default())
+    }
+
+    fn record_prewarm_outcome(&self, outcome: PrewarmOutcome) -> PrewarmOutcome {
+        self.last_prewarm_outcome.set(Some(outcome));
+        if outcome == PrewarmOutcome::ReserveExhausted {
+            self.prewarm_reserve_exhausted.set(true);
+        }
+        let mut summary = self.prewarm_summary.get();
+        summary.record(outcome);
+        self.prewarm_summary.set(summary);
+        outcome
     }
 
     pub(super) fn draft(
@@ -224,7 +389,8 @@ impl<'a> Hy4Graphs<'a> {
         mut work: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         if self.prewarm_capture_only.get() {
-            return self.prewarm_capture(key, stream, work);
+            let _ = self.prewarm_capture(key, stream, work)?;
+            return Ok(());
         }
         if !self.attached() || self.eager.borrow().contains(&key) {
             return work();
@@ -312,7 +478,7 @@ impl<'a> Hy4Graphs<'a> {
         key: Key,
         stream: &Stream<'a>,
         work: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<PrewarmOutcome> {
         self.prewarm_capture_with_min_nodes(key, stream, 2, work)
     }
 
@@ -322,17 +488,19 @@ impl<'a> Hy4Graphs<'a> {
         stream: &Stream<'a>,
         min_nodes: usize,
         mut work: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<PrewarmOutcome> {
         if !self.attached() || self.eager.borrow().contains(&key) {
-            return Ok(());
+            return Ok(self.record_prewarm_outcome(PrewarmOutcome::AlreadyCached));
         }
         if self.bank.borrow().contains(&key) {
             self.touched.borrow_mut().insert(key);
-            return Ok(());
+            return Ok(self.record_prewarm_outcome(PrewarmOutcome::AlreadyCached));
+        }
+        if self.prewarm_reserve_exhausted.get() {
+            return Ok(self.record_prewarm_outcome(PrewarmOutcome::ReserveExhausted));
         }
         let Some(mut ticket) = self.bank.borrow_mut().cache_ticket(&key, false, None) else {
-            self.prewarm_declined.set(true);
-            return Ok(());
+            return Ok(self.record_prewarm_outcome(PrewarmOutcome::ReserveExhausted));
         };
         stream.device.run(|| {
             let library = stream.device.library;
@@ -343,33 +511,76 @@ impl<'a> Hy4Graphs<'a> {
                 if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
                     tracing::warn!(%error, ?key, "Hy4 prewarm capture unavailable; leaving lazy");
                 }
-                self.prewarm_declined.set(true);
-                return Ok(());
+                let outcome = if is_reserve_exhaustion_error(&error) {
+                    PrewarmOutcome::ReserveExhausted
+                } else {
+                    PrewarmOutcome::KeyDeclined
+                };
+                return Ok(self.record_prewarm_outcome(outcome));
             }
             let result = work();
-            // SAFETY: always end this stream's capture, including a failed section.
-            let captured =
-                unsafe { crate::shared::decode_graph::end_capture(&library, stream.raw, &mut ticket) };
+            // SAFETY: always end this stream's capture without instantiating a failed recording.
+            let source = unsafe { library.cuda_graph_capture_source(stream.raw) };
             if let Err(error) = result {
-                self.bank
-                    .borrow_mut()
-                    .cache_ticket_failed(ticket, captured.as_ref().err().unwrap_or(&error));
-                if let Ok((raw, ..)) = captured {
-                    // SAFETY: failed capture has never launched.
-                    unsafe {
-                        let _ = library.cuda_graph_exec_destroy(raw);
+                let (capture_invalidated, capture_specific, reserve_oom, should_warn) = {
+                    let source_err = source.as_ref().err();
+                    let capture_invalidated = source_err.is_some_and(is_capture_invalidated_error);
+                    let capture_specific =
+                        is_capture_specific_recording_error(&error) || capture_invalidated;
+                    let reserve_oom = is_reserve_exhaustion_error(&error)
+                        || source_err.is_some_and(is_reserve_exhaustion_error);
+                    let ticket_err = if is_reserve_exhaustion_error(&error) {
+                        &error
+                    } else {
+                        source_err
+                            .filter(|e| !is_small_graph_capture(e))
+                            .unwrap_or(&error)
+                    };
+                    let should_warn = self
+                        .bank
+                        .borrow_mut()
+                        .cache_ticket_failed(ticket, ticket_err);
+                    (capture_invalidated, capture_specific, reserve_oom, should_warn)
+                };
+                drop(source);
+                if capture_specific {
+                    if should_warn {
+                        tracing::warn!(
+                            %error,
+                            ?key,
+                            capture_invalidated,
+                            "Hy4 prewarm recording hit capture-specific failure; leaving lazy"
+                        );
                     }
+                    let outcome = if reserve_oom {
+                        PrewarmOutcome::ReserveExhausted
+                    } else {
+                        PrewarmOutcome::KeyDeclined
+                    };
+                    return Ok(self.record_prewarm_outcome(outcome));
                 }
                 return Err(error);
             }
+            let captured =
+                source.and_then(|source| ticket.complete_source(&library, source, stream.raw));
             let (raw, nodes, width, spans_devices, inspection_error) = match captured {
                 Ok(topology) => topology,
                 Err(error) => {
+                    if is_small_graph_capture(&error) {
+                        self.bank.borrow_mut().cache_ticket_failed(ticket, &error);
+                        self.eager.borrow_mut().insert(key);
+                        self.touched.borrow_mut().insert(key);
+                        return Ok(self.record_prewarm_outcome(PrewarmOutcome::AlreadyCached));
+                    }
                     if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
                         tracing::warn!(%error, ?key, "Hy4 prewarm instantiate unavailable; leaving lazy");
                     }
-                    self.prewarm_declined.set(true);
-                    return Ok(());
+                    let outcome = if is_reserve_exhaustion_error(&error) {
+                        PrewarmOutcome::ReserveExhausted
+                    } else {
+                        PrewarmOutcome::KeyDeclined
+                    };
+                    return Ok(self.record_prewarm_outcome(outcome));
                 }
             };
             // SAFETY: exclusive executable ownership; terminate() drains + clears banks before drop.
@@ -379,7 +590,7 @@ impl<'a> Hy4Graphs<'a> {
                 self.touched.borrow_mut().insert(key);
                 drop(graph);
                 drop(ticket);
-                return Ok(());
+                return Ok(self.record_prewarm_outcome(PrewarmOutcome::AlreadyCached));
             }
             self.touched.borrow_mut().insert(key);
             self.bank.borrow_mut().cache_commit(
@@ -390,13 +601,96 @@ impl<'a> Hy4Graphs<'a> {
                 width,
                 spans_devices,
             );
-            Ok(())
+            Ok(self.record_prewarm_outcome(PrewarmOutcome::Captured))
         })
     }
 }
 
 fn retain(nodes: usize, inspected: bool) -> bool {
     inspected && nodes >= 2
+}
+
+fn is_small_graph_capture(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<cuteafd_ffi::SmallGraphCapture>())
+}
+
+fn is_reserve_exhaustion_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<cuteafd_ffi::GraphCacheEager>()
+            || cause
+                .downcast_ref::<cuteafd_ffi::NativeStatusError>()
+                .is_some_and(|native| native.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)
+    })
+}
+
+fn is_capture_invalidated_error(error: &anyhow::Error) -> bool {
+    if is_small_graph_capture(error) {
+        return false;
+    }
+    error.chain().any(|cause| {
+        let Some(native) = cause.downcast_ref::<cuteafd_ffi::NativeStatusError>() else {
+            return false;
+        };
+        if native.context != "cuda_graph_capture_source" {
+            return false;
+        }
+        let detail = native.detail.as_str();
+        if detail.contains("source graph nodes") {
+            return false;
+        }
+        native.status == cuteafd_ffi::CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE
+            || detail.contains("cudaStreamEndCapture")
+            || detail.contains("null captured source")
+            || has_cuda_capture_error_text(detail)
+    })
+}
+
+fn is_capture_specific_recording_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(native) = cause.downcast_ref::<cuteafd_ffi::NativeStatusError>() {
+            if native.status == cuteafd_ffi::CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE {
+                return true;
+            }
+            if has_cuda_capture_error_text(&native.detail) {
+                return true;
+            }
+        }
+        has_cuda_capture_error_text(&cause.to_string())
+    })
+}
+
+fn has_cuda_capture_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("operation not permitted when stream is capturing")
+        || lower.contains("operation failed due to a previous error during capture")
+        || lower.contains("stream capture")
+        || lower.contains("capturing stream")
+        || lower.contains("cuda_error_stream_capture")
+        || lower.contains("cudaerrorstreamcapture")
+        || lower.contains("capture_requires_prepare")
+        || has_cuda_capture_status_code(&lower)
+}
+
+fn has_cuda_capture_status_code(lower: &str) -> bool {
+    // CUDA runtime/driver capture error codes 900..=908
+    // (STREAM_CAPTURE_{UNSUPPORTED,INVALIDATED,MERGE,UNMATCHED,UNJOINED,ISOLATION,IMPLICIT,CAPTURED_EVENT,WRONG_THREAD}).
+    (900..=908).any(|code| {
+        let cuda_status = format!("cuda status {code}");
+        let launch_status = format!("launch failed with status {code}");
+        contains_status_token(lower, &cuda_status) || contains_status_token(lower, &launch_status)
+    })
+}
+
+fn contains_status_token(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let after = idx + needle.len();
+        !haystack[after..]
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+    })
 }
 
 #[cfg(test)]
@@ -579,7 +873,17 @@ mod tests {
 
         assert_eq!(recorded, keys.len());
         assert_eq!(graphs.retained_count(), keys.len());
-        assert!(!graphs.prewarm_declined());
+        assert!(!graphs.prewarm_reserve_exhausted());
+        let summary = graphs.take_prewarm_phase_summary();
+        assert_eq!(
+            summary,
+            PrewarmPhaseSummary {
+                captured: keys.len(),
+                already_cached: 0,
+                key_declined: 0,
+                reserve_exhausted: false,
+            }
+        );
         let events_after_prewarm = fixture.events()?;
         assert_eq!(events_after_prewarm.matches('G').count(), keys.len());
         assert_eq!(
@@ -616,7 +920,7 @@ mod tests {
         let stream = Stream::new(Device { library: &library, id: 0 })?;
 
         // 1. Single-node section (CPU fixture reports nodes=1 < 2): marked eager + touched,
-        //    0 launches, and does NOT trip prewarm_declined.
+        //    0 launches, returns AlreadyCached, and does NOT trip reserve exhaustion.
         let mut graphs = Hy4Graphs::new();
         graphs.bank.get_mut().attach_device_for_test(
             -2582,
@@ -637,11 +941,12 @@ mod tests {
         graphs.set_prewarm_capture_only(false);
         assert!(graphs.eager.borrow().contains(&key));
         assert!(graphs.touched.borrow().contains(&key));
-        assert!(!graphs.prewarm_declined());
+        assert_eq!(graphs.last_prewarm_outcome(), Some(PrewarmOutcome::AlreadyCached));
+        assert!(!graphs.prewarm_reserve_exhausted());
         assert_eq!(graphs.retained_count(), 0);
         assert_eq!(fixture.events()?.matches('L').count(), 0);
 
-        // 2. Zero reserve: cache_ticket returns None -> prewarm declines WITHOUT running work().
+        // 2. Zero reserve: cache_ticket returns None -> ReserveExhausted WITHOUT running work().
         let mut tight = Hy4Graphs::new();
         tight.bank.get_mut().attach_device_for_test(
             -2583,
@@ -663,8 +968,480 @@ mod tests {
             Ok(())
         })?;
         tight.set_prewarm_capture_only(false);
-        assert!(tight.prewarm_declined());
-        assert_eq!(calls, 0, "declined prewarm must not execute body eagerly");
+        assert_eq!(tight.last_prewarm_outcome(), Some(PrewarmOutcome::ReserveExhausted));
+        assert!(tight.prewarm_reserve_exhausted());
+        assert!(!tight.touched.borrow().contains(&key));
+        assert_eq!(calls, 0, "reserve-exhausted prewarm must not execute body eagerly");
+        Ok(())
+    }
+
+    #[test]
+    fn short_context_base_table_width_boundary_and_lazy_long_context_fallback() -> Result<()> {
+        use crate::shared::decode_graph::decode_page_stride;
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader::families::hy4::graph_reserve::{reserve_policy, Layout};
+
+        // Exact boundary math for TP1 Spark full-indexer DsaSpark prewarm scope:
+        // base bucket is MIN_PAGE_STRIDE = 64 pages (4,096 tokens) on standard pools,
+        // clamped cleanly on tiny pools, and unused (1) on TP2 ContextSplit.
+        assert_eq!(PREWARM_SHORT_CONTEXT_PAGES, 64);
+        assert_eq!(prewarm_base_table_width(false, 8192, 4096), 64);
+        assert_eq!(prewarm_base_table_width(false, 32, 4096), 32);
+        assert_eq!(prewarm_base_table_width(false, 8192, 16), 16);
+        assert_eq!(prewarm_base_table_width(true, 8192, 4096), 1);
+
+        let base = prewarm_base_table_width(false, 8192, 4096);
+        for needed_pages in 1..=64 {
+            assert_eq!(
+                decode_page_stride(needed_pages, 8192, 4096),
+                base,
+                "contexts <= 4,096 tokens ({needed_pages} pages) stay in prewarmed base bucket"
+            );
+        }
+        assert_eq!(decode_page_stride(65, 8192, 4096), 128);
+        assert_ne!(decode_page_stride(65, 8192, 4096), base);
+
+        // #441 reserve accounting: SingleSpark has W1=966 MiB, soft=1,160 MiB (194 MiB headroom),
+        // hard=1,164 MiB. Each extra pt_stride bucket adds 20 Spark full-indexer layers * 64 widths
+        // = 1,280 graphs (~238+ MiB at ~186+ KiB/graph), exceeding the 194 MiB headroom below soft cap.
+        let single_spark = reserve_policy(Some(Layout::SingleSpark), 1, 0, true)?;
+        assert_eq!(single_spark.base_bytes, 1160 << 20);
+        assert_eq!(single_spark.bytes, 1164 << 20);
+        let extra_bucket_graphs = 20usize * 64;
+        assert_eq!(extra_bucket_graphs, 1280);
+
+        // Fixture-backed behavioral boundary test:
+        // Prewarm full-indexer DsaSpark at base table_width=64 and shared-indexer at table_width=0.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+        let mut graphs = Hy4Graphs::new();
+        graphs.bank.get_mut().attach_device_for_test(
+            -2584,
+            64 << 20,
+            Site {
+                name: "hy4.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        graphs.device = -2584;
+
+        let full_4k = Key::with_table(1, 16, Section::DsaSpark, base, true);
+        let shared = Key::with_table(2, 16, Section::DsaSpark, 0, true);
+        let full_8k = Key::with_table(1, 16, Section::DsaSpark, decode_page_stride(65, 8192, 4096), true);
+
+        graphs.cycle(Cycle::Other);
+        graphs.set_prewarm_capture_only(true);
+        assert_eq!(
+            graphs.prewarm_capture_with_min_nodes(full_4k, &stream, 1, || Ok(()))?,
+            PrewarmOutcome::Captured
+        );
+        graphs.bank.borrow_mut().cache_measured(256 << 10);
+        assert_eq!(
+            graphs.prewarm_capture_with_min_nodes(shared, &stream, 1, || Ok(()))?,
+            PrewarmOutcome::Captured
+        );
+        graphs.bank.borrow_mut().cache_measured(256 << 10);
+        graphs.set_prewarm_capture_only(false);
+
+        // Short context (<= 64 pages): both full-indexer and shared-indexer replay with 0 captures.
+        graphs.cycle(Cycle::Verify);
+        graphs.run(full_4k, &stream, || panic!("short-context full_4k must replay without capture"))?;
+        graphs.run(shared, &stream, || panic!("shared-indexer must replay without capture"))?;
+        assert_eq!(fixture.events()?.matches('G').count(), 2);
+        assert_eq!(fixture.events()?.matches('L').count(), 2);
+
+        // Crossing 64 pages (table_width=128): falls back cleanly to lazy 1st-touch eager,
+        // without evicting prewarmed full_4k or shared keys.
+        let mut eager_8k = 0usize;
+        graphs.run(full_8k, &stream, || {
+            eager_8k += 1;
+            Ok(())
+        })?;
+        assert_eq!(eager_8k, 1, "first >64-page use runs eagerly via normal 1st-touch path");
+        assert!(graphs.touched.borrow().contains(&full_8k));
+        // Base 4K full-indexer and shared-indexer keys remain resident and replay capture-free.
+        graphs.run(full_4k, &stream, || panic!("base full_4k must remain resident after >64-page call"))?;
+        graphs.run(shared, &stream, || panic!("shared-indexer must remain resident at >64 pages"))?;
+        assert_eq!(fixture.events()?.matches('G').count(), 2);
+        assert_eq!(fixture.events()?.matches('L').count(), 4);
+        graphs.clear_drained();
+        Ok(())
+    }
+
+    #[test]
+    fn prewarm_distinguishes_key_decline_from_reserve_exhaustion_and_small_graph() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+
+        let mut graphs = Hy4Graphs::new();
+        graphs.bank.get_mut().attach_device_for_test(
+            -2585,
+            64 << 20,
+            Site {
+                name: "hy4.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        graphs.device = -2585;
+
+        let k_declined = Key::new(0, 7, Section::DraftFusion);
+        let k_small = Key::new(1, 7, Section::DraftCorrection);
+        let k_ok = Key::with_table(1, 8, Section::DsaSpark, 64, true);
+        let k_oom = Key::with_table(2, 8, Section::DsaSpark, 64, true);
+        let k_after_oom = Key::with_table(3, 8, Section::DsaSpark, 64, true);
+
+        graphs.cycle(Cycle::Other);
+        graphs.set_prewarm_capture_only(true);
+
+        // 1. Non-OOM instantiate/end_capture failure -> KeyDeclined, NOT ReserveExhausted,
+        //    key left untouched (`touched` NOT inserted) so live 1st-touch handles it lazily.
+        fixture.configure_capture(&library, 5)?;
+        let out = graphs.prewarm_capture_with_min_nodes(k_declined, &stream, 1, || Ok(()))?;
+        fixture.configure_capture(&library, 0)?;
+        assert_eq!(out, PrewarmOutcome::KeyDeclined);
+        assert!(!graphs.prewarm_reserve_exhausted());
+        assert!(!graphs.touched.borrow().contains(&k_declined));
+        assert!(!graphs.eager.borrow().contains(&k_declined));
+
+        // 2. SmallGraphCapture (<= 2 nodes, status 10) -> AlreadyCached (marks eager + touched),
+        //    neither KeyDeclined nor ReserveExhausted.
+        fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_GRAPH_TOO_SMALL)?;
+        let out = graphs.prewarm_capture_with_min_nodes(k_small, &stream, 1, || Ok(()))?;
+        fixture.configure_capture(&library, 0)?;
+        assert_eq!(out, PrewarmOutcome::AlreadyCached);
+        assert!(!graphs.prewarm_reserve_exhausted());
+        assert!(graphs.eager.borrow().contains(&k_small));
+        assert!(graphs.touched.borrow().contains(&k_small));
+
+        // 3. Subsequent unrelated key captures cleanly because KeyDeclined did NOT stop prewarm.
+        let out = graphs.prewarm_capture_with_min_nodes(k_ok, &stream, 1, || Ok(()))?;
+        graphs.bank.borrow_mut().cache_measured(256 << 10);
+        assert_eq!(out, PrewarmOutcome::Captured);
+        assert!(!graphs.prewarm_reserve_exhausted());
+
+        // 4. Allocation failure (OOM) -> ReserveExhausted; latches bank exhaustion so further
+        //    prewarm attempts on this rank short-circuit without calling work().
+        fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)?;
+        let out = graphs.prewarm_capture_with_min_nodes(k_oom, &stream, 1, || Ok(()))?;
+        fixture.configure_capture(&library, 0)?;
+        assert_eq!(out, PrewarmOutcome::ReserveExhausted);
+        assert!(graphs.prewarm_reserve_exhausted());
+        assert!(!graphs.touched.borrow().contains(&k_oom));
+
+        let mut after_oom_calls = 0usize;
+        let out = graphs.prewarm_capture_with_min_nodes(k_after_oom, &stream, 1, || {
+            after_oom_calls += 1;
+            Ok(())
+        })?;
+        assert_eq!(out, PrewarmOutcome::ReserveExhausted);
+        assert_eq!(after_oom_calls, 0, "exhausted rank must short-circuit without executing body");
+        graphs.set_prewarm_capture_only(false);
+
+        // Live 1st touch on the KeyDeclined draft key runs eagerly (was left untouched).
+        graphs.cycle(Cycle::Verify);
+        let mut live_eager = 0usize;
+        graphs.run(k_declined, &stream, || {
+            live_eager += 1;
+            Ok(())
+        })?;
+        assert_eq!(live_eager, 1);
+        graphs.run(k_ok, &stream, || panic!("captured key must replay"))?;
+        graphs.clear_drained();
+        Ok(())
+    }
+
+    #[test]
+    fn prewarm_recording_capture_invalidation_declines_lazily_while_logic_error_propagates() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+
+        // Direct predicate checks for production CUDA error strings and negative cases.
+        let prod_invalidated = anyhow::Error::new(cuteafd_ffi::NativeStatusError {
+            context: "cuda_graph_capture_source".into(),
+            status: 6,
+            detail: "cudaStreamEndCapture failed: operation failed due to a previous error during capture".into(),
+        });
+        assert!(is_capture_invalidated_error(&prod_invalidated));
+        let post_capture_nodes = anyhow::Error::new(cuteafd_ffi::NativeStatusError {
+            context: "cuda_graph_capture_source".into(),
+            status: 6,
+            detail: "source graph nodes: invalid argument".into(),
+        });
+        assert!(!is_capture_invalidated_error(&post_capture_nodes));
+        assert!(!is_capture_invalidated_error(&anyhow::Error::new(
+            cuteafd_ffi::SmallGraphCapture { nodes: 1 }
+        )));
+        assert!(is_capture_specific_recording_error(&anyhow::Error::new(
+            cuteafd_ffi::NativeStatusError {
+                context: "linear".into(),
+                status: cuteafd_ffi::CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE,
+                detail: "call prepare_cublas_handle before capture".into(),
+            }
+        )));
+        assert!(is_capture_specific_recording_error(&anyhow::anyhow!(
+            "loading foo failed with CUDA status 900"
+        )));
+        assert!(is_capture_specific_recording_error(&anyhow::anyhow!(
+            "foo launch failed with status 901"
+        )));
+        assert!(!is_capture_specific_recording_error(&anyhow::anyhow!(
+            "loading foo failed with CUDA status 201"
+        )));
+        assert!(!is_capture_specific_recording_error(&anyhow::anyhow!(
+            "loading foo failed with CUDA status 9000"
+        )));
+        assert!(!is_capture_specific_recording_error(&anyhow::anyhow!(
+            "missing weight model.layers.0.weight"
+        )));
+
+        let mut graphs = Hy4Graphs::new();
+        graphs.bank.get_mut().attach_device_for_test(
+            -2586,
+            64 << 20,
+            Site {
+                name: "hy4.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        graphs.device = -2586;
+
+        let k_invalidated = Key::new(0, 1, Section::DsaFullPre);
+        let k_prepare = Key::new(1, 1, Section::DsaFullPre);
+        let k_logic_err = Key::new(2, 1, Section::DsaFullPre);
+        let k_logic_small = Key::new(3, 1, Section::DsaFullPre);
+
+        graphs.cycle(Cycle::Other);
+        graphs.set_prewarm_capture_only(true);
+
+        // (a) Generic recording error + capture-invalidated end_capture -> Ok(KeyDeclined),
+        //     does NOT abort startup, leaves key uncached and untouched for live eager fallback.
+        let out = graphs.prewarm_capture_with_min_nodes(k_invalidated, &stream, 1, || {
+            fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE)?;
+            anyhow::bail!("kernel hit uninitialized lazy workspace")
+        })?;
+        fixture.configure_capture(&library, 0)?;
+        assert_eq!(out, PrewarmOutcome::KeyDeclined);
+        assert!(!graphs.prewarm_reserve_exhausted());
+        assert!(!graphs.touched.borrow().contains(&k_invalidated));
+        assert!(!graphs.eager.borrow().contains(&k_invalidated));
+        assert_eq!(graphs.retained_count(), 0);
+
+        // (b) Explicit capture-specific recording error (`CAPTURE_REQUIRES_PREPARE`) even with
+        //     clean end_capture -> Ok(KeyDeclined) without instantiating or launching.
+        let out = graphs.prewarm_capture_with_min_nodes(k_prepare, &stream, 1, || {
+            Err(anyhow::Error::new(cuteafd_ffi::NativeStatusError {
+                context: "linear".into(),
+                status: cuteafd_ffi::CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE,
+                detail: "call prepare_cublas_handle before capture".into(),
+            }))
+        })?;
+        assert_eq!(out, PrewarmOutcome::KeyDeclined);
+        assert!(!graphs.touched.borrow().contains(&k_prepare));
+        assert_eq!(fixture.events()?.matches('G').count(), 0);
+        assert_eq!(fixture.events()?.matches('L').count(), 0);
+
+        // (c) Genuine non-capture section logic error with clean end_capture -> propagates Err!
+        let err = graphs
+            .prewarm_capture_with_min_nodes(k_logic_err, &stream, 1, || {
+                anyhow::bail!("missing weight tensor model.layers.2.weight")
+            })
+            .expect_err("genuine non-capture recording error must abort startup");
+        assert!(err.to_string().contains("missing weight tensor"), "{err:#}");
+        assert!(!graphs.touched.borrow().contains(&k_logic_err));
+        assert!(!graphs.eager.borrow().contains(&k_logic_err));
+        assert_eq!(fixture.events()?.matches('G').count(), 0);
+
+        // (d) Genuine non-capture error when end_capture sees SmallGraphCapture -> still propagates
+        //     Err and must NOT falsely mark key permanently eager!
+        let err = graphs
+            .prewarm_capture_with_min_nodes(k_logic_small, &stream, 1, || {
+                fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_GRAPH_TOO_SMALL)?;
+                anyhow::bail!("bad tensor shape")
+            })
+            .expect_err("non-capture error must still propagate even if 0..2 nodes were recorded");
+        fixture.configure_capture(&library, 0)?;
+        assert!(err.to_string().contains("bad tensor shape"), "{err:#}");
+        assert!(!graphs.eager.borrow().contains(&k_logic_small));
+        assert!(!graphs.touched.borrow().contains(&k_logic_small));
+        graphs.set_prewarm_capture_only(false);
+
+        // First live use of k_invalidated runs eagerly (normal 1st-touch initialization).
+        graphs.cycle(Cycle::Decode);
+        let mut live_calls = 0usize;
+        graphs.run(k_invalidated, &stream, || {
+            live_calls += 1;
+            Ok(())
+        })?;
+        assert_eq!(live_calls, 1);
+        graphs.clear_drained();
+        Ok(())
+    }
+
+    #[test]
+    fn prewarm_phases_separate_draft_and_target_and_track_per_rank_exhaustion() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream0 = Stream::new(Device { library: &library, id: 0 })?;
+        let stream1 = Stream::new(Device { library: &library, id: 1 })?;
+
+        let make_rank = |dev: i32, reserve: u64| -> Result<Hy4Graphs<'_>> {
+            let mut g = Hy4Graphs::new();
+            g.bank.get_mut().attach_device_for_test(
+                dev,
+                reserve,
+                Site {
+                    name: "hy4.section",
+                    cycle: Cycle::Other,
+                    preference: Preference::Adaptive,
+                    bootstrap: 2 << 20,
+                    basis: Basis::Bytes,
+                    spans_devices: false,
+                },
+            )?;
+            g.device = dev;
+            g.cycle(Cycle::Other);
+            g.set_prewarm_capture_only(true);
+            Ok(g)
+        };
+
+        // Scenario 1: Draft KeyDeclined on count 1 must NOT suppress draft count 2 or target prewarm.
+        let mut ranks = [make_rank(-2587, 64 << 20)?];
+        let (draft_summary, target_summaries) = run_prewarm_phases(
+            &mut ranks,
+            1,
+            2,
+            4,
+            |r, rank| r[rank].prewarm_reserve_exhausted(),
+            |r, rank| r[rank].take_prewarm_phase_summary(),
+            |r, count| {
+                let mut s = PrewarmPhaseSummary::default();
+                let key = Key::new(0, count * 7, Section::DraftCorrection);
+                if count == 1 {
+                    fixture.configure_capture(&library, 5)?;
+                }
+                let out = r[0].prewarm_capture_with_min_nodes(key, &stream0, 1, || Ok(()))?;
+                fixture.configure_capture(&library, 0)?;
+                if out == PrewarmOutcome::Captured {
+                    r[0].bank.borrow_mut().cache_measured(256 << 10);
+                }
+                s.record(out);
+                Ok(s)
+            },
+            |r, rows| {
+                let key = Key::with_table(1, rows, Section::DsaSpark, 64, true);
+                let out = r[0].prewarm_capture_with_min_nodes(key, &stream0, 1, || Ok(()))?;
+                if out == PrewarmOutcome::Captured {
+                    r[0].bank.borrow_mut().cache_measured(256 << 10);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(draft_summary.key_declined, 1);
+        assert_eq!(draft_summary.captured, 1);
+        assert!(!draft_summary.reserve_exhausted);
+        assert_eq!(target_summaries.len(), 1);
+        assert_eq!(target_summaries[0].captured, 4);
+        assert_eq!(target_summaries[0].key_declined, 0);
+        assert!(!target_summaries[0].reserve_exhausted);
+        assert_eq!(ranks[0].retained_count(), 5);
+        ranks[0].clear_drained();
+
+        // Scenario 2 (TP2): Rank 0 hits ReserveExhausted during draft (0 reserve),
+        // while Rank 1 still has headroom (64 MiB) -> target prewarm STILL captures all widths on Rank 1!
+        let mut tp2 = [make_rank(-2588, 0)?, make_rank(-2589, 64 << 20)?];
+        let (draft_summary, target_summaries) = run_prewarm_phases(
+            &mut tp2,
+            2,
+            2,
+            4,
+            |r, rank| r[rank].prewarm_reserve_exhausted(),
+            |r, rank| r[rank].take_prewarm_phase_summary(),
+            |r, count| {
+                let mut s = PrewarmPhaseSummary::default();
+                let key = Key::new(0, count * 7, Section::DraftFusion);
+                let out = r[0].prewarm_capture_with_min_nodes(key, &stream0, 1, || Ok(()))?;
+                s.record(out);
+                Ok(s)
+            },
+            |r, rows| {
+                let key = Key::with_prev_ffn(0, rows, Section::DsaFullPre, false);
+                let _ = r[0].prewarm_capture_with_min_nodes(key, &stream0, 1, || Ok(()))?;
+                let out1 = r[1].prewarm_capture_with_min_nodes(key, &stream1, 1, || Ok(()))?;
+                if out1 == PrewarmOutcome::Captured {
+                    r[1].bank.borrow_mut().cache_measured(256 << 10);
+                }
+                Ok(())
+            },
+        )?;
+        assert!(draft_summary.reserve_exhausted);
+        assert_eq!(draft_summary.captured, 0);
+        assert!(target_summaries[0].reserve_exhausted);
+        assert_eq!(target_summaries[0].captured, 0);
+        assert!(!target_summaries[1].reserve_exhausted);
+        assert_eq!(target_summaries[1].captured, 4);
+        assert_eq!(tp2[0].retained_count(), 0);
+        assert_eq!(tp2[1].retained_count(), 4);
+        tp2[0].clear_drained();
+        tp2[1].clear_drained();
+
+        // Scenario 3 (TP2 mid-target exhaustion): Rank 0 exhausts via OOM on width 2 while Rank 1
+        // has headroom -> Rank 0 keeps width 1 and stops, Rank 1 captures all 4 widths cleanly!
+        let mut tp2_mid = [make_rank(-2540, 64 << 20)?, make_rank(-2541, 64 << 20)?];
+        let (_, target_summaries) = run_prewarm_phases(
+            &mut tp2_mid,
+            2,
+            0,
+            4,
+            |r, rank| r[rank].prewarm_reserve_exhausted(),
+            |r, rank| r[rank].take_prewarm_phase_summary(),
+            |_, _| unreachable!(),
+            |r, rows| {
+                let key = Key::with_prev_ffn(0, rows, Section::DsaFullPre, false);
+                if rows == 2 {
+                    fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)?;
+                }
+                let out0 = r[0].prewarm_capture_with_min_nodes(key, &stream0, 1, || Ok(()))?;
+                fixture.configure_capture(&library, 0)?;
+                if out0 == PrewarmOutcome::Captured {
+                    r[0].bank.borrow_mut().cache_measured(256 << 10);
+                }
+                let out1 = r[1].prewarm_capture_with_min_nodes(key, &stream1, 1, || Ok(()))?;
+                if out1 == PrewarmOutcome::Captured {
+                    r[1].bank.borrow_mut().cache_measured(256 << 10);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(target_summaries[0].captured, 1);
+        assert!(target_summaries[0].reserve_exhausted);
+        assert_eq!(target_summaries[1].captured, 4);
+        assert!(!target_summaries[1].reserve_exhausted);
+        assert_eq!(tp2_mid[0].retained_count(), 1);
+        assert_eq!(tp2_mid[1].retained_count(), 4);
+        tp2_mid[0].clear_drained();
+        tp2_mid[1].clear_drained();
         Ok(())
     }
 }

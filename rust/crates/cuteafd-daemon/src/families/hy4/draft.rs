@@ -9,7 +9,7 @@
 //! - ContextSplit TP2 gathers exact own + peer KV slices using captured per-stage `(len_own, len_peer)` counts
 //!   into disjoint staging offsets `[0..len_r0]` and `[len_r0..len_r0+len_r1]` in identical GPU0-then-GPU1 order.
 use super::cache::slice_buf;
-use super::graphs::{Hy4Graphs, Section};
+use super::graphs::{Hy4Graphs, PrewarmOutcome, PrewarmPhaseSummary, Section};
 use crate::families::hy4_common::native::{dequant_kv_b_trellis_absorbed_with, HY4_NATIVE_TAGS};
 use crate::families::hy4_common::weights::{pack_kv_b_absorbed, read_tensor_bytes};
 use crate::shared::dense_trellis::{
@@ -1238,7 +1238,8 @@ impl<'a> Drafter<'a> {
     /// Capture every rank-0 DFly2 graph section for `count` active sequences and
     /// `depth` speculative correction steps (`DraftFusion`, TP1 `DraftLayer` 0..layers,
     /// and `DraftCorrection` 0..depth) using the caller's capture-only prewarm scope.
-    /// Returns `Ok(false)` if the cache declined capture (e.g. tight explicit reserve).
+    /// Per-key capture failures (`KeyDeclined`) leave that section lazy and continue;
+    /// only confirmed reserve exhaustion (`ReserveExhausted`) stops early.
     #[allow(clippy::too_many_arguments)]
     pub fn prewarm_count(
         &self,
@@ -1248,55 +1249,62 @@ impl<'a> Drafter<'a> {
         rope: Buffer,
         count: usize,
         depth: usize,
-        mut run_step: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<bool>,
-    ) -> Result<bool> {
+        mut run_step: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<PrewarmOutcome>,
+    ) -> Result<PrewarmPhaseSummary> {
         ensure!(
             count > 0 && count <= self.batch_capacity,
             "Hy4 DFly2 prewarm count {count} outside 1..={}",
             self.batch_capacity
         );
+        let mut summary = PrewarmPhaseSummary::default();
         let depth = depth.min(self.cfg.num_speculative_tokens);
         if depth == 0 {
-            return Ok(true);
+            return Ok(summary);
         }
         let width = self.cfg.block_rows();
         let rows = count * width;
         let pt_width = TOPK + width;
         let r0 = &self.ranks[0];
-        if !run_step(&mut || {
+        let outcome = run_step(&mut || {
             r0.device.run(|| {
                 graphs.draft(rows, 0, Section::DraftFusion, stream, || {
                     self.record_fusion(count, width, stream)
                 })
             })
-        })? {
-            return Ok(false);
+        })?;
+        summary.record(outcome);
+        if outcome == PrewarmOutcome::ReserveExhausted {
+            return Ok(summary);
         }
         if self.ranks.len() == 1 {
             for stage in 0..self.cfg.layers {
-                if !run_step(&mut || {
+                let outcome = run_step(&mut || {
                     r0.device.run(|| {
                         graphs.draft(rows, stage, Section::DraftLayer, stream, || {
                             self.record_layer_tp1(stage, rows, pt_width, rope, stream)
                         })
                     })
-                })? {
-                    return Ok(false);
+                })?;
+                summary.record(outcome);
+                if outcome == PrewarmOutcome::ReserveExhausted {
+                    return Ok(summary);
                 }
             }
         }
         for step in 0..depth {
-            if !run_step(&mut || {
+            let outcome = run_step(&mut || {
                 r0.device.run(|| {
                     graphs.draft(rows, step, Section::DraftCorrection, stream, || {
                         self.record_correction(embedding, count, width, step, stream)
                     })
                 })
-            })? {
-                return Ok(false);
+            })?;
+            summary.record(outcome);
+            if outcome == PrewarmOutcome::ReserveExhausted {
+                return Ok(summary);
             }
         }
-        Ok(true)
+        Ok(summary)
     }
 
     #[allow(clippy::too_many_arguments)]
