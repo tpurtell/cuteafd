@@ -87,6 +87,12 @@ impl BmsOwners {
 
     pub fn seal_upload_id(family: &str, gpu: usize) -> String { format!("{family}.bms.{gpu}.seal_list.upload") }
 
+    /// A ContextSplit rank's second seal list, over its gathered-prefill staging (#483), and its
+    /// pinned ordered-upload staging: [`Self::seal_bytes`] each.
+    pub fn gathered_seal_list_id(family: &str, gpu: usize) -> String { format!("{family}.bms.{gpu}.gathered_seal_list") }
+
+    pub fn gathered_seal_upload_id(family: &str, gpu: usize) -> String { format!("{family}.bms.{gpu}.gathered_seal_list.upload") }
+
     pub fn operands_id(family: &str, gpu: usize) -> String { format!("{family}.bms.{gpu}.operands") }
 
     pub fn uploads_id(family: &str, gpu: usize) -> String { format!("{family}.bms.{gpu}.uploads") }
