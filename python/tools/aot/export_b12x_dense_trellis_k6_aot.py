@@ -322,6 +322,30 @@ def _fitq_fused():
     return bool(probe and probe())
 
 
+def _fitq_a8():
+    probe = getattr(_pinned_sparkinfer, "supports_fitq_a8", None)
+    return bool(probe and probe())
+
+
+# FITQ A8 (INT8 IMMA) prefill (#491): every FITQ core projection except the LM head gets one fused
+# H128 + A8 program. A8 scratch offsets are fixed by the compiled row capacity. The shared-input
+# ingress + prequantized GEMM ABIs are a measured follow-up, not exported here.
+FITQ_A8_MAX_ROWS = 4096
+
+
+def _a8_books(name, bits):
+    """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head)."""
+    if not _fitq_a8() or name.endswith("_lm_head"):
+        return ()
+    return tuple(book for book in _codebooks(name, bits) if book.startswith("fitq"))
+
+
+def _a8_policy(name, book, bits):
+    if book not in _a8_books(name, bits):
+        return {}
+    return {"a8_program": f"trellis_{name}_{book}{'_k8' if bits == 8 else ''}_a8"}
+
+
 def _codebooks(name, bits=6):
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
@@ -353,7 +377,8 @@ def row_policies(families=("kimik3",)):
                 **({"fused_program": f"trellis_{name}_{book}_k8_fused"} if has_fused else {}),
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
                    if has_fused and (k, n, side) in INKLING_TARGET_F32_GEOMETRIES else {}),
-                **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {})))
+                **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {}),
+                **_a8_policy(name, book, bits)))
     return result
 
 
@@ -497,12 +522,30 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
                                partial(compile_trellis_linear_fused_aot, **f32_params)))
+    result.extend(fitq_a8_programs(shapes))
     unique = {}
     for entry in result:
         if entry[0] in unique and entry[:3] != unique[entry[0]][:3]:
             raise ValueError(f"conflicting trellis export {entry[0]}")
         unique.setdefault(entry[0], entry)
     return list(unique.values())
+
+
+def fitq_a8_programs(shapes):
+    """The fused H128 + A8 prefill program `_a8_policy` names for each FITQ projection."""
+    if not _fitq_a8():
+        return []
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
+    result = []
+    for item in shapes:
+        name, k, n, side = item[:4]
+        bits = _bits(item)
+        for book in _a8_books(name, bits):
+            params = dict(input_features=k, output_features=n, bits=bits, codebook=book,
+                          sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
+            result.append((_a8_policy(name, book, bits)["a8_program"], "trellis_linear_fitq_h128_a8", params,
+                           partial(compile_trellis_linear_h128_a8_aot, **params)))
+    return result
 
 
 def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):

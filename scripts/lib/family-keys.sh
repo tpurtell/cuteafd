@@ -373,6 +373,8 @@ EOF
   # EXLR8 v2 checkpoints exist only for GLM 5.3 / ML4 and GLM Flash (plan::exlr8::architecture);
   # Kimi K3.1 native EXLR8 v4 accepts EXLR8_MANIFEST above.
   [[ "$1" != glm5 && "$1" != glm5_flash ]] || printf '%s\n' EXLR8_MANIFEST EXLR8_PREFILL_ACTIVATIONS
+  # MC-FITQ checkpoints exist only for GLM Flash (#465); its dense prefill precision (#491).
+  [[ "$1" != glm5_flash ]] || printf '%s\n' FITQ_PREFILL
   [[ "$1" != glm5 && "$1" != mimo_v2 && "$1" != kimi_k3 && "$1" != glm5_flash ]] || printf '%s\n' TP2_DFLASH
   case "$1" in
     deepseek_v4)

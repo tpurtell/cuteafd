@@ -142,6 +142,10 @@ case "$fp8_prefill" in
     done ;;
 esac
 export CUTEAFD_FP8_PREFILL="$fp8_prefill"
+# FITQ_PREFILL (GLM Flash FITQ checkpoints): int8 (default) runs FITQ dense core prefill on the
+# A8 IMMA route; exact keeps A16. Decode stays exact; other codebooks ignore it.
+fitq_prefill="$(get FITQ_PREFILL int8)"
+case "$fitq_prefill" in int8|exact) ;; *) release_die "FITQ_PREFILL must be int8 or exact" ;; esac
 # Refused before anything starts: a release never serves pages from a checkout.
 case "$(get CONSOLE_ASSETS off)" in
   on) [[ -n "$wip_slot" ]] || release_die "CONSOLE_ASSETS=on serves pages from a checkout and needs --wip SLOT; release images serve their compiled-in pages" ;;
@@ -299,6 +303,7 @@ fi
 shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intake"
   -e "CUTEAFD_CONSOLE_TEXT=$([[ $console_text == on ]] && echo true || echo false)"
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
+  -e "CUTEAFD_FITQ_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")

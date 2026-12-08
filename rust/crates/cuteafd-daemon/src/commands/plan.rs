@@ -103,6 +103,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     kda_fp8: args.kda_fp8 != crate::families::glm5_flash::fp8::KdaFp8::Off,
                     head: args.head_format, ..Default::default() },
                 glmf_kda_state: args.kda_state.into(),
+                fitq_prefill: args.fitq_prefill,
                 glmf_index: args.index_cache.unwrap_or(crate::families::glm5_flash::engine::IndexCache::Keys).into(),
                 glmf_pool_marks: args.prefix_marks == crate::families::glm5_flash::prefix::PrefixMarks::Pool,
                 glmf_shared_replay: args.replay_records == Some(crate::cli::PlanReplayRecords::Shared),
@@ -784,6 +785,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("fp8_prefill") {
         if let Some(value) = get("FP8_PREFILL") { args.fp8_prefill = value.parse().map_err(anyhow::Error::msg)?; }
+    }
+    if !args.explicit_settings.contains("fitq_prefill") {
+        if let Some(value) = get("FITQ_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.memory.spark_memory_cap.is_none() {
         args.memory.spark_memory_cap = get("SPARK_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
@@ -5165,6 +5169,7 @@ mod tests {
 
             test_host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
             fp8_prefill: Default::default(),
+            fitq_prefill: Default::default(),
             attention: Default::default(),
             requested_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
@@ -5849,6 +5854,7 @@ mod tests {
             ("CONCURRENCY", "4", "--concurrency", "4"),
             ("PREFILL_WAVES", "2", "--prefill-waves", "2"),
             ("FP8_PREFILL", "off", "--fp8-prefill", "off"),
+            ("FITQ_PREFILL", "exact", "--fitq-prefill", "exact"),
             ("GPU_MEMORY_CAP", "32GiB", "--gpu-memory-cap", "32GiB"),
             ("SPARK_MEMORY_CAP", "110GiB", "--spark-memory-cap", "110GiB"),
             ("POOL_TOKENS", "65536", "--pool-tokens", "65536"),

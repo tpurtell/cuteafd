@@ -365,7 +365,8 @@ impl ProjectionScratch<'_> {
         DenseTrellisBuffers {input,payload:weights.payload.buffer,suh:weights.suh.buffer,svh:weights.svh.buffer,
             rotated:get("rotated"),pointer_table:get("table"),scales:get("scales"),partial:self.buffers.get("partial").copied().unwrap_or_default(),
             fused:self.buffers.get("fused").or_else(||self.buffers.get("partial")).copied().unwrap_or_default(),
-            accumulator:*self.buffers.get("accumulator").or_else(||self.buffers.get("static accumulator")).expect("admitted accumulator")}
+            accumulator:*self.buffers.get("accumulator").or_else(||self.buffers.get("static accumulator")).expect("admitted accumulator"),
+            a8:self.buffers.get("a8").copied().unwrap_or_default()}
     }
 }
 /// Replace the producer's retained copy with one exact RNE narrowing launch.
@@ -683,6 +684,33 @@ impl<'a> Projection<'a> {
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
         let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
         self.program.core(rows,b,stream)?;Ok(())
+    }
+    /// Whether this FITQ projection has its fused A8 prefill program bound.
+    pub(crate) fn has_a8(&self)->bool { self.program.has_a8() }
+    fn check_a8(&self,rows:usize,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>)->Result<()> {
+        ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
+        let policy=self.program.policy();
+        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
+            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            "trellis projection and resident weight geometry/width/codebook differ");
+        ensure!(scratch.buffers.contains_key("a8"),"FITQ A8 prefill scratch not admitted in this slot");
+        Ok(())
+    }
+    /// Prefill-only FITQ A8 form of [`Self::core`]: the same F32 accumulator (K-split
+    /// callers reduce it before egress), from one fused H128 + INT8 IMMA launch.
+    pub(crate) fn core_a8(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        stream:*mut c_void)->Result<Buffer> {
+        self.check_a8(rows,weights,scratch)?;
+        let b=scratch.buffers(input,weights);self.program.core_a8(rows,b,stream)?;Ok(b.accumulator)
+    }
+    /// Prefill-only FITQ A8 form of [`Self::local`] (side 1): A8 core then the exact egress.
+    pub(crate) fn local_a8(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,stream:*mut c_void)->Result<()> {
+        self.check_a8(rows,weights,scratch)?;
+        ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
+        self.program.local_a8(rows,scratch.buffers(input,weights),output,stream)?;Ok(())
     }
     pub(crate) fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {

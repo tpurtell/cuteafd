@@ -282,7 +282,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
             });
             Some(crate::families::glm5_flash::core_admission::CoreCharges::from_package(&cfg, &core,
                 cfg.layers, ranks, owners.as_deref(), rows as usize, lanes as usize,
-                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard,
+                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill,
                 manifest.ok_or_else(|| anyhow::anyhow!("Flash K6 requires PROGRAMS.json with native exports"))?)?)
         } else { None };
         if let Some(charge) = &core_charge {

@@ -213,6 +213,15 @@ impl ProjectionScratchLayout {
         layout.bytes()?;
         Ok(layout)
     }
+    /// Add the FITQ A8 prefill scratch (`"a8"`): the bound A8 programs' capacity extent, which
+    /// is fixed by their compiled row capacity rather than these live rows. Prefill slots only.
+    pub fn with_a8(mut self, bytes: usize) -> Result<Self> {
+        ensure!(bytes > 0 && bytes % 256 == 0 && self.extents.contains_key("partial"),
+            "FITQ A8 scratch extent");
+        self.extents.insert("a8", bytes);
+        self.bytes()?;
+        Ok(self)
+    }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
         for (&name, &bytes) in &other.extents {

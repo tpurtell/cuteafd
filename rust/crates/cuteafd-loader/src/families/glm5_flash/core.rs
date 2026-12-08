@@ -226,6 +226,7 @@ impl CoreInventory {
 
 #[cfg(test)]
 mod tests {
+    const EXACT: crate::plan::fitq_prefill::Policy = crate::plan::fitq_prefill::Policy::Exact;
     use super::*;
     use crate::{plan::checkpoint::CheckpointTensor, SafetensorsTensorMetadata};
     use cuteafd_core::DType;
@@ -252,7 +253,7 @@ mod tests {
         assert!(core.scratch_mask(&cfg, cfg.layers).mla);
         let mut manifest = executable_package(&cfg, &core)?;
         assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 2,
-            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, &manifest).is_err(),
+            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, &manifest).is_err(),
             "BF16 requires row-invariant exports before weight allocation");
         for layout in core.layer_native(&cfg, 3, 2, Some(0))?[0].values() {
             let [n, k] = layout.shape;
@@ -264,7 +265,7 @@ mod tests {
                     "reduction":"ordered_k16","tiles_by_rows":[[16,1,4,16,64,6]]} }));
         }
         let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, 2,
-            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, &manifest)?;
+            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, &manifest)?;
         assert_eq!(charges.programs.iter().filter(|n| n.starts_with("draft_bf16_")).count(), 2);
         for rank in &charges.ranks {
             for stage in rank.stages.as_ref().unwrap() { assert_eq!(stage.extents["scratch"], 4096); }
@@ -336,7 +337,7 @@ mod tests {
                     if name.starts_with("glmf2_stage_fp8_linear_") { 8192 } else { 4096 }}
             })).collect::<Vec<_>>()});
             let charges = CoreCharges::from_package(&cfg, &core, 4, 2, Some(&vec![owner; 4]),
-                4096, 3, 64, None, false, &manifest)?;
+                4096, 3, 64, None, false, EXACT, &manifest)?;
             assert_eq!(charges.programs.into_iter().collect::<BTreeSet<_>>(), names);
             for rank in charges.ranks {
                 for stage in rank.stages.unwrap() { assert_eq!(stage.extents["scratch"], 8192); }
@@ -657,22 +658,22 @@ mod tests {
         for ranks in [1, 2] {
             for unit in [64, 512, 2048] {
                 let before = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, 64, None, false, &old_capacity)?;
+                    unit, 3, 64, None, false, EXACT, &old_capacity)?;
                 let after = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, 64, None, false, &manifest)?;
+                    unit, 3, 64, None, false, EXACT, &manifest)?;
                 assert_eq!(before, after, "export capacity is not a workspace multiplier");
             }
             assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, &old_capacity).is_err());
+                4096, 3, 64, None, false, EXACT, &old_capacity).is_err());
             let inactive = CoreInventory::default();
             let before = CoreCharges::from_package(&cfg, &inactive, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, &old_capacity)?;
+                4096, 3, 64, None, false, EXACT, &old_capacity)?;
             let after = CoreCharges::from_package(&cfg, &inactive, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, &manifest)?;
+                4096, 3, 64, None, false, EXACT, &manifest)?;
             assert_eq!(before, after);
             assert_eq!(after.bytes(cfg.hidden)?, vec![0; ranks]);
             let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, &manifest)?;
+                4096, 3, 64, None, false, EXACT, &manifest)?;
             for rank in &charges.ranks {
                 assert!(rank.body.is_empty() && rank.decode.is_none() && rank.prefill.is_none());
                 assert!(rank.stages.is_some() && rank.retained_rows == 64 + 3 * 4096);
@@ -697,7 +698,7 @@ mod tests {
         for (ranks, decode_rows) in [(1, 64), (1, 128), (2, 64)] {
             for unit in [1, 64, 512, 4096] {
                 let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, decode_rows, Some(64), false, &manifest)?;
+                    unit, 3, decode_rows, Some(64), false, EXACT, &manifest)?;
                 let target = ProjectionScratchLayout::new(head.shape[1], head.shape[0], decode_rows)?;
                 let draft = ProjectionScratchLayout::new(head.shape[1], head.shape[0], 64)?;
                 assert_eq!(charges.ranks[0].target_head.as_ref(), Some(&target));
@@ -720,7 +721,7 @@ mod tests {
         let manifest = executable_package(&cfg, &core)?;
         for layers in 1..=4 {
             let owners = vec![0; layers];
-            let charges = CoreCharges::from_package(&cfg,&core,layers,2,Some(&owners),4096,3,64,None,false,&manifest)?;
+            let charges = CoreCharges::from_package(&cfg,&core,layers,2,Some(&owners),4096,3,64,None, false, EXACT, &manifest)?;
             for (rank, requests) in charges.ranks.iter().zip(charges.requests()) {
                 assert_eq!(rank.owned_bytes(cfg.hidden)?, requests.iter().sum::<u64>());
                 assert_eq!(rank.owned_bytes(cfg.hidden)?, rank.allocations.iter().sum::<u64>());
@@ -735,7 +736,7 @@ mod tests {
             cfg.attention[layer] == GlmNextAttention::Kda && name.starts_with(&format!("{PREFIX}{layer}.self_attn."))));
         assert!(!core.scratch_mask(&cfg,cfg.layers).kda);
         for output_shard in [false,true] {
-            let charges = CoreCharges::from_package(&cfg,&core,cfg.layers,2,None,4096,3,64,None,output_shard,&manifest)?;
+            let charges = CoreCharges::from_package(&cfg,&core,cfg.layers,2,None,4096,3,64,None, output_shard, EXACT, &manifest)?;
             let expected = receive_suffix_bytes(4096,cfg.hidden,3,output_shard)?;
             assert_eq!(expected,if output_shard { 6 } else { 4 } * 3 * 4096 * cfg.hidden * 2);
             assert!(charges.ranks.iter().all(|r| r.receive_suffix == expected));
@@ -1078,6 +1079,30 @@ mod tests {
             "programs": programs.values().cloned().collect::<Vec<_>>()}))
     }
 
+    /// `manifest` plus one fused H128 + A8 prefill program per FITQ row policy (#491).
+    fn with_a8(mut manifest: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let mut entries = Vec::new();
+        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+            let book = policy["codebook"].as_str().unwrap().to_owned();
+            if !book.starts_with("fitq") { continue; }
+            let k = policy["input_features"].as_u64().unwrap() as usize;
+            let name = format!("{}_a8", policy["native_program"].as_str().unwrap());
+            policy["a8_program"] = json!(name);
+            entries.push(json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": 4096,
+                "pointers": [json!({"name": "x"}), json!({"name": "suh"}), json!({"name": "payload"}),
+                    json!({"name": "scratch"}), json!({"name": "output"})],
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k).unwrap()},
+                "geometry": {"abi_version": 1, "input_features": k, "output_features": policy["output_features"],
+                    "bits": policy["bits"], "codebook": book, "sharded_side": policy["sharded_side"],
+                    "rotation_count": 1, "max_rows": 4096, "exact_row_cap": 4096, "input_dtype": "bf16",
+                    "activation_precision": "int8_k128", "fused_h128_ingress": true}}));
+        }
+        manifest["programs"].as_array_mut().unwrap().extend(entries);
+        manifest
+    }
+
     fn trellis_programs(charges: &super::super::core_admission::CoreCharges) -> Vec<&String> {
         charges.programs.iter().filter(|n| n.starts_with("dense_trellis_k6_")).collect()
     }
@@ -1104,9 +1129,9 @@ mod tests {
 
             for ranks in [1usize, 2] {
                 let mcg_charges = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &dual_manifest)?;
                 let mul1_charges = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &dual_manifest)?;
 
                 let mcg_trellis = trellis_programs(&mcg_charges);
                 let mul1_trellis = trellis_programs(&mul1_charges);
@@ -1119,10 +1144,10 @@ mod tests {
 
                 // Missing the checkpoint's own codebook must fail closed, never fall back to the other codebook.
                 assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &mcg_only).is_err(),
+                    4096, 1, 64, None, false, EXACT, &mcg_only).is_err(),
                     "MUL1 dense core must refuse an MCG-only manifest");
                 assert!(CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &mul1_only).is_err(),
+                    4096, 1, 64, None, false, EXACT, &mul1_only).is_err(),
                     "MCG dense core must refuse a MUL1-only manifest");
             }
         }
@@ -1165,22 +1190,62 @@ mod tests {
             let mul1_only = codebook_manifest(&cfg, &mul1_core, bits, &books, Some("mul1"))?;
             for ranks in [1usize, 2] {
                 let fitq_charges = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &dual_manifest)?;
                 let fitq_trellis = trellis_programs(&fitq_charges);
                 assert!(!fitq_trellis.is_empty()
                     && fitq_trellis.iter().all(|n| n.ends_with(&format!("_k{bits}_{code}"))),
                     "FITQ dense core must resolve only to {code} programs: {fitq_trellis:?}");
                 // The MUL1 core selects the same programs whether or not FITQ programs are installed.
                 let with_fitq = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &dual_manifest)?;
                 let without = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &mul1_only)?;
+                    4096, 1, 64, None, false, EXACT, &mul1_only)?;
                 assert_eq!(with_fitq.programs, without.programs);
                 assert!(trellis_programs(&with_fitq).iter().all(|n| n.ends_with(&format!("_k{bits}_mul1"))));
                 // No FITQ programs: fail closed, never decode FITQ tiles with a MUL1 program.
                 assert!(CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, &mul1_only).is_err(),
+                    4096, 1, 64, None, false, EXACT, &mul1_only).is_err(),
                     "FITQ dense core must refuse a MUL1-only manifest");
+            }
+        }
+        // FITQ_PREFILL=int8 (the default): the FITQ body charges one A8 program per geometry as a
+        // separate bundle and one "a8" prefill extent; decode slots, the exact chain (and its fused
+        // sentinel) and MUL1 admission do not move. A package without A8 programs fails closed.
+        for (bits, code) in [(6usize, "fitq_t6"), (8, "fitq_plain8")] {
+            let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
+            let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
+            let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
+            let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
+            let plain = codebook_manifest(&cfg, &mul1_core, bits, &["mul1", code], None)?;
+            let a8 = with_a8(plain.clone());
+            let int8 = crate::plan::fitq_prefill::Policy::Int8;
+            for ranks in [1usize, 2] {
+                let exact = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &a8)?;
+                assert_eq!(exact, CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &plain)?);
+                let fast = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &a8)?;
+                let added = fast.programs.iter().filter(|n| !exact.programs.contains(n)).collect::<Vec<_>>();
+                assert!(!added.is_empty() && added.iter().all(|n| n.ends_with(&format!("_k{bits}_{code}_a8"))), "{added:?}");
+                assert_eq!(fast.programs.len(), exact.programs.len() + added.len());
+                for (fast, exact) in fast.ranks.iter().zip(&exact.ranks) {
+                    assert_eq!((&fast.decode, &fast.target_head, &fast.draft_head, &fast.stages),
+                        (&exact.decode, &exact.target_head, &exact.draft_head, &exact.stages));
+                    let (Some(prefill), Some(base)) = (&fast.prefill, &exact.prefill) else {
+                        assert_eq!(fast.prefill, exact.prefill); continue;
+                    };
+                    let widest = fast.body.iter().map(|w| w.shape[1]).max().unwrap();
+                    assert_eq!(prefill.extents.get("a8").copied(),
+                        Some(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, widest)?));
+                    let mut without = prefill.clone();
+                    without.extents.remove("a8");
+                    assert_eq!(&without, base);
+                    assert!(fast.decode.as_ref().is_none_or(|d| !d.extents.contains_key("a8")));
+                }
+                let error = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &plain)
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains("FITQ_PREFILL=exact"), "{error:#}");
+                // Non-FITQ cores ignore the setting.
+                assert_eq!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &a8)?,
+                    CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &plain)?);
             }
         }
         // A FITQ marker without its row scale, and a second marker, both fail closed.

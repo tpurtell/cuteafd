@@ -14,6 +14,31 @@ const STATIC_CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales"
 const OUTPUT: &[&str] = &["input", "svh", "output"];
 const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output"];
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
+const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
+/// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
+const A8_SPLIT_K_MAX_TILES: usize = 160;
+
+/// FITQ A8 prefill scratch at a compiled row capacity
+/// (`b12x.gemm.trellis_linear._fitq_a8.fitq_a8_scratch_bytes`): INT8 activations, per
+/// (row, K128) F32 scales, the F32 t6 row bias and the split-K partial tiles, each region
+/// rounded to 256 bytes. Region offsets follow the compiled capacity, never the live rows,
+/// so a launch at any row count needs the whole capacity extent.
+pub fn fitq_a8_scratch_bytes(max_rows: usize, input: usize) -> Result<usize> {
+    let overflow = DenseTrellisError::Invalid("FITQ A8 scratch overflow");
+    if max_rows == 0 || input == 0 || input % 128 != 0 {
+        return Err(DenseTrellisError::Invalid("FITQ A8 scratch geometry"));
+    }
+    let round = |bytes: Option<usize>| bytes.and_then(|b| b.checked_add(255)).map(|b| b / 256 * 256);
+    let blocks = input / 128;
+    let activations = round(max_rows.checked_mul(input)).ok_or(overflow)?;
+    let scales = round(max_rows.checked_mul(blocks).and_then(|v| v.checked_mul(4)))
+        .ok_or(DenseTrellisError::Invalid("FITQ A8 scratch overflow"))?;
+    let bias = round(max_rows.checked_mul(4)).ok_or(DenseTrellisError::Invalid("FITQ A8 scratch overflow"))?;
+    let splits = if blocks >= 8 { 4 } else if blocks >= 4 { 2 } else { 1 };
+    let partials = if splits > 1 { A8_SPLIT_K_MAX_TILES * splits * 64 * 64 * 4 } else { 0 };
+    [scales, bias, partials].into_iter().try_fold(activations, usize::checked_add)
+        .ok_or(DenseTrellisError::Invalid("FITQ A8 scratch overflow"))
+}
 
 /// Single contiguous scratch extent for the fused K8 decode kernel:
 /// `partial[rows, splits, N]` F32 followed by `rotated[rows, K]` BF16.
@@ -1148,12 +1173,12 @@ mod tests {
                 "ctas_per_sm": 4, "exact_row_cap": cap, "decode_route_thresholds": []}), live)});
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side, bits: 8,
             codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: Some("fused".into()), fused_f32_program: None };
+            fused_program: Some("fused".into()), fused_f32_program: None, a8_program: None };
         let load = |entries: Vec<serde_json::Value>, test: &dyn Fn(Result<DenseTrellisDispatch<'_>>)| {
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
             test(DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1")
-                .map(|native| DenseTrellisDispatch { native, policy: policy.clone() }));
+                .map(|native| DenseTrellisDispatch { native, policy: policy.clone(), a8: None }));
         };
         let base = || vec![input(false), core(false), output(false), fused(false)];
 
@@ -1410,6 +1435,9 @@ pub struct DenseTrellisPolicy {
     pub codebook: String, pub native: String, pub native_input: String, pub output_program: String,
     pub fused_program: Option<String>,
     pub fused_f32_program: Option<String>,
+    /// The FITQ fused H128 + A8 (INT8 IMMA) prefill program, bound only on request
+    /// ([`DenseTrellisDispatch::bind_a8`]).
+    pub a8_program: Option<String>,
 }
 impl DenseTrellisPolicy {
     pub fn parse(value: &serde_json::Value) -> Result<Self> {
@@ -1427,7 +1455,8 @@ impl DenseTrellisPolicy {
             bits:if value.get("bits").is_none() { 6 } else { integer("bits")? }, codebook:text("codebook")?, native:text("native_program")?,
             native_input:text("native_input")?, output_program:text("output_program")?,
             fused_program: opt_text("fused_program")?,
-            fused_f32_program: opt_text("fused_f32_program")? };
+            fused_f32_program: opt_text("fused_f32_program")?,
+            a8_program: opt_text("a8_program")? };
         policy.validate()?;
         Ok(policy)
     }
@@ -1437,7 +1466,9 @@ impl DenseTrellisPolicy {
             || !(matches!(self.codebook.as_str(),"mcg"|"mul1") || fitq_codebook(&self.codebook,self.bits))
             || [&self.shape,&self.native,&self.native_input,&self.output_program].iter().any(|name|name.is_empty())
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
-            || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1) {
+            || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1)
+            // A8 prefill decodes FITQ payloads only.
+            || self.a8_program.as_deref().is_some_and(|n| n.is_empty() || !fitq_codebook(&self.codebook, self.bits)) {
             return Err(DenseTrellisError::Invalid("row-policy geometry/route/scratch"));
         }
         Ok(())
@@ -1500,7 +1531,8 @@ impl DenseTrellisPolicy {
         let mut policy = Self::parse(matches.next().ok_or(DenseTrellisError::MissingGeometry {
             input, output, side, bits, codebook: codebook.to_owned(),
         })?)?;
-        if matches.next().is_some() || policy.fused_program.is_some() || policy.fused_f32_program.is_some() {
+        if matches.next().is_some() || policy.fused_program.is_some() || policy.fused_f32_program.is_some()
+            || policy.a8_program.is_some() {
             return Err(DenseTrellisError::Invalid("duplicate or fused static policy"));
         }
         for name in [&mut policy.native, &mut policy.native_input, &mut policy.output_program] {
@@ -1521,6 +1553,9 @@ impl DenseTrellisPolicy {
         for name in [&mut policy.fused_program,&mut policy.fused_f32_program].into_iter().flatten() {
             *name=format!("dense_trellis_k6_{name}");
         }
+        if let Some(name) = &mut policy.a8_program {
+            *name = format!("dense_trellis_k6_{name}");
+        }
         Ok(policy)
     }
     pub fn validate_rows(&self, rows: usize) -> Result<()> {
@@ -1533,13 +1568,64 @@ impl DenseTrellisPolicy {
 /// only on the serialized lane; the native core writes F32 before one egress.
 pub struct DenseTrellisDispatch<'a> {
     native: DenseTrellis<'a>, policy: DenseTrellisPolicy,
+    a8: Option<A8Route<'a>>,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct DenseTrellisBuffers {
     pub input: Buffer, pub payload: Buffer, pub suh: Buffer, pub svh: Buffer,
     pub rotated: Buffer, pub pointer_table: Buffer, pub scales: Buffer, pub partial: Buffer,
     pub fused: Buffer, pub accumulator: Buffer,
+    /// FITQ A8 prefill scratch (prefill slots that admitted it; empty elsewhere).
+    pub a8: Buffer,
 }
+
+/// The bound FITQ fused H128 + A8 prefill program of one projection and the capacity scratch
+/// it needs (its region offsets follow the compiled row capacity).
+struct A8Route<'a> { program: Program<'a>, max_rows: usize, scratch: usize }
+
+/// Validate a fused H128 + FITQ A8 program record against the projection; returns its compiled
+/// row capacity. BF16 in, F32 out (the exact core's accumulator), whole-capacity scratch.
+fn validate_a8_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Result<usize> {
+    let geom = &spec.geometry;
+    let rows = spec.capacity_rows as usize;
+    if !(1..=4096).contains(&rows)
+        || !fitq_codebook(&policy.codebook, policy.bits)
+        || spec.scalar_kinds.as_slice() != b"ii"
+        || spec.pointers.iter().map(String::as_str).ne(A8_FUSED.iter().copied())
+        || geom["activation_precision"].as_str() != Some("int8_k128")
+        || geom["fused_h128_ingress"].as_bool() != Some(true)
+        || geom["input_dtype"].as_str() != Some("bf16")
+        || geom["codebook"].as_str() != Some(policy.codebook.as_str())
+        || geom["max_rows"].as_u64() != Some(rows as u64)
+        || geom["exact_row_cap"].as_u64() != Some(rows as u64)
+        || [("abi_version", 1), ("input_features", policy.input), ("output_features", policy.output),
+            ("bits", policy.bits), ("sharded_side", policy.side), ("rotation_count", 1)]
+            .iter().any(|&(key, value)| geom[key].as_u64() != Some(value as u64))
+        || spec.scratch.len() != 1
+        || spec.scratch.get("scratch").copied() != Some(fitq_a8_scratch_bytes(rows, policy.input)? as u64) {
+        return Err(DenseTrellisError::Invalid("FITQ A8 manifest geometry/pointers/scratch"));
+    }
+    Ok(rows)
+}
+
+/// The A8 prefill bundle of one FITQ projection for offline admission: kept apart from the
+/// exact chain's program names (whose length marks the fused decode route).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A8Bundle { pub program: String, pub capacity_rows: usize, pub scratch: usize }
+
+/// Offline admission view of a FITQ projection's A8 prefill program, or `None` when its row
+/// policy names none (a package exported before the A8 ABI).
+pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
+    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+        input, output, side, bits, codebook)?;
+    let Some(program) = policy.a8_program.clone() else { return Ok(None) };
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let capacity_rows = validate_a8_manifest(&parse_manifest_spec(entries, &program)?, &policy)?;
+    if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
+    Ok(Some(A8Bundle { program, capacity_rows, scratch: fitq_a8_scratch_bytes(capacity_rows, input)? }))
+}
+
 impl<'a> DenseTrellisDispatch<'a> {
     pub fn load(programs: &'a Programs<'a>, policy: DenseTrellisPolicy, rows: usize,
         output_dtype: TrellisDType) -> Result<Self> {
@@ -1550,7 +1636,7 @@ impl<'a> DenseTrellisDispatch<'a> {
             fused_name,
             DenseTrellisGeometry{input:policy.input,output:policy.output,bits:policy.bits,side:policy.side,rows,
                 input_dtype:TrellisDType::Bf16,output_dtype},&policy.codebook)?;
-        Ok(Self {native,policy})
+        Ok(Self {native,policy,a8:None})
     }
     /// Resolve only exact-row base programs without probing, validating, or loading optional
     /// `*_live` twins. Call [`Self::bind_live`] during bucket admission when live graphs activate.
@@ -1574,7 +1660,7 @@ impl<'a> DenseTrellisDispatch<'a> {
             },
             &policy.codebook,
         )?;
-        Ok(Self { native, policy })
+        Ok(Self { native, policy, a8: None })
     }
     /// Validate and load only the `*_live` twins required to serve `route` across `buckets`
     /// (plus `output_live` when `require_output_live` is true) on the caller's current CUDA
@@ -1742,7 +1828,7 @@ impl<'a> DenseTrellisDispatch<'a> {
             [&policy.native_input, &policy.native, &policy.output_program],
             DenseTrellisGeometry { input:policy.input, output:policy.output, bits:policy.bits,
                 side:policy.side, rows, input_dtype:TrellisDType::Bf16, output_dtype }, &policy.codebook)?;
-        Ok(Self { native, policy })
+        Ok(Self { native, policy, a8: None })
     }
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
@@ -1879,6 +1965,47 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn output_live(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.native.output_live(rows, accumulator, svh, output, live_rows_ptr, stream)
+    }
+
+    /// Resolve this FITQ projection's fused A8 prefill program on the caller's current device.
+    /// Fails when the row policy names none or its record disagrees with the projection.
+    pub fn bind_a8(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        let name = self.policy.a8_program.clone()
+            .ok_or(DenseTrellisError::Invalid("FITQ A8 program absent from the row policy"))?;
+        let max_rows = validate_a8_manifest(programs.spec(&name)?, &self.policy)?;
+        if self.native.geometry.rows > max_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
+        let scratch = fitq_a8_scratch_bytes(max_rows, self.policy.input)?;
+        self.a8 = Some(A8Route { program: programs.program(&name, A8_FUSED)?, max_rows, scratch });
+        Ok(())
+    }
+    /// Whether [`Self::bind_a8`] bound the fused A8 prefill program.
+    pub fn has_a8(&self) -> bool { self.a8.is_some() }
+    /// Capacity scratch the bound A8 program needs.
+    pub fn a8_scratch_bytes(&self) -> Option<usize> { self.a8.as_ref().map(|a| a.scratch) }
+    /// A8 prefill F32 core: one fused H128(x * suh) -> INT8 per (row, K128) + IMMA GEMM launch
+    /// into the accumulator the exact core writes (FITQ row scales applied). K-split callers
+    /// reduce it before egress exactly as after [`Self::core`].
+    pub fn core_a8(&self, rows: usize, b: DenseTrellisBuffers, stream: *mut c_void) -> Result<()> {
+        self.native.rows(rows)?;
+        let a8 = self.a8.as_ref().ok_or(DenseTrellisError::Invalid("FITQ A8 program not bound"))?;
+        // The kernel skips row counts above its compiled capacity without an error.
+        if rows > a8.max_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
+        let p = &self.policy;
+        buffers("A8 core", &[("input", b.input, rows*p.input*2), ("suh", b.suh, p.input*2),
+            ("payload", b.payload, self.native.payload_bytes()), ("a8", b.a8, a8.scratch),
+            ("accumulator", b.accumulator, rows*p.output*4)])?;
+        disjoint(&[b.input, b.suh, b.payload, b.a8, b.accumulator])?;
+        // SAFETY: extents, devices and nonaliasing checked and rows within the compiled capacity;
+        // the caller keeps every buffer and the stream live until the work has drained.
+        unsafe { a8.program.launch(&[b.input.ptr, b.suh.ptr, b.payload.ptr, b.a8.ptr, b.accumulator.ptr],
+            &[Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)], stream)?; }
+        Ok(())
+    }
+    /// [`Self::core_a8`] then the projection's svh/H128 egress (side 1 only).
+    pub fn local_a8(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
+        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
+        self.core_a8(rows, b, stream)?;
+        self.output(rows, b.accumulator, b.svh, output, stream)
     }
 }
 
@@ -2463,7 +2590,7 @@ mod grouped_tests {
                 codebook: codebook.into(), native: format!("dense_trellis_k6_core_{codebook}{suffix}"),
                 native_input: format!("dense_trellis_k6_in_{k}"),
                 output_program: format!("dense_trellis_k6_out_{n}"),
-                fused_program: None, fused_f32_program: None,
+                fused_program: None, fused_f32_program: None, a8_program: None,
             };
             let grouped_policy = GroupedPolicy {
                 groups: GROUPS, max_rows: 4096,
@@ -2663,5 +2790,98 @@ mod bits_tests {
         assert_eq!(k4_geometry.workspace().unwrap(), DenseTrellisGeometry { bits: 6, ..k4_geometry }.workspace().unwrap());
         assert_eq!(k4_geometry.workspace().unwrap(), DenseTrellisGeometry { bits: 8, ..k4_geometry }.workspace().unwrap());
         assert!(DenseTrellisGeometry { bits: 7, ..k4_geometry }.workspace().is_err());
+    }
+}
+
+#[cfg(test)]
+mod a8_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(codebook: &str, bits: usize, side: usize, a8: bool) -> serde_json::Value {
+        let mut p = json!({"shape": "glmf_x", "input_features": 4096, "output_features": 1024,
+            "sharded_side": side, "codebook": codebook, "bits": bits, "native_program": "core",
+            "native_input": "input", "output_program": "output"});
+        if a8 { p["a8_program"] = json!("core_a8"); }
+        p
+    }
+
+    fn a8_entry(policy: &serde_json::Value, rows: usize) -> serde_json::Value {
+        let k = policy["input_features"].as_u64().unwrap() as usize;
+        json!({"name": "dense_trellis_k6_core_a8", "capacity_rows": rows,
+            "pointers": A8_FUSED.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": fitq_a8_scratch_bytes(rows, k).unwrap()},
+            "geometry": {"abi_version": 1, "input_features": k, "output_features": policy["output_features"],
+                "bits": policy["bits"], "codebook": policy["codebook"], "sharded_side": policy["sharded_side"],
+                "rotation_count": 1, "max_rows": rows, "exact_row_cap": rows, "input_dtype": "bf16",
+                "activation_precision": "int8_k128", "fused_h128_ingress": true}})
+    }
+
+    fn manifest(policy: serde_json::Value, programs: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy]}}, "programs": programs})
+    }
+
+    #[test]
+    fn scratch_matches_the_sparkinfer_formula_at_capacity() {
+        // Values from b12x.gemm.trellis_linear._fitq_a8.fitq_a8_scratch_bytes at 52f7efb5.
+        for (rows, k, bytes) in [(4096, 16384, 79708160), (4096, 8192, 45105152), (4096, 4096, 27803648),
+            (4096, 1024, 14827520), (512, 384, 204800), (512, 512, 5515264), (1, 128, 768)] {
+            assert_eq!(fitq_a8_scratch_bytes(rows, k).unwrap(), bytes, "rows {rows} K {k}");
+        }
+        assert!(fitq_a8_scratch_bytes(0, 128).is_err() && fitq_a8_scratch_bytes(16, 100).is_err());
+    }
+
+    #[test]
+    fn policy_names_a8_only_for_fitq_codebooks_and_prefixes_it() {
+        for (book, bits) in [("fitq_t6", 6), ("fitq_plain8", 8)] {
+            for side in [1, 2] {
+                let family = json!({"abi_version": 1, "row_policies": [row(book, bits, side, true)]});
+                let p = DenseTrellisPolicy::from_geometry_metadata(&family, 4096, 1024, side, bits, book).unwrap();
+                assert_eq!(p.a8_program.as_deref(), Some("dense_trellis_k6_core_a8"));
+            }
+            assert_eq!(DenseTrellisPolicy::parse(&row(book, bits, 1, false)).unwrap().a8_program, None);
+        }
+        for book in ["mcg", "mul1"] {
+            assert!(DenseTrellisPolicy::parse(&row(book, 8, 1, true)).is_err(), "{book} with A8");
+            assert!(DenseTrellisPolicy::parse(&row(book, 8, 1, false)).is_ok());
+        }
+        let mut empty = row("fitq_t6", 6, 1, false);
+        empty["a8_program"] = json!("");
+        assert!(DenseTrellisPolicy::parse(&empty).is_err());
+    }
+
+    #[test]
+    fn package_a8_bundle_is_separate_typed_and_fails_closed() {
+        for (book, bits, side) in [("fitq_t6", 6, 1), ("fitq_plain8", 8, 2)] {
+            let policy = row(book, bits, side, true);
+            let ok = manifest(policy.clone(), vec![a8_entry(&policy, 4096)]);
+            let bundle = validate_package_a8(&ok, 4096, 1024, side, bits, book, 4096).unwrap().unwrap();
+            assert_eq!(bundle, A8Bundle { program: "dense_trellis_k6_core_a8".into(), capacity_rows: 4096,
+                scratch: 27803648 });
+            assert!(validate_package_a8(&ok, 4096, 1024, side, bits, book, 4097).is_err());
+            assert!(validate_package_a8(&ok, 4096, 1024, side, bits, book, 0).is_err());
+            // Each mismatching record field fails closed.
+            let edits: [(&str, serde_json::Value); 8] = [
+                ("/scratch_bytes_at_capacity/scratch", json!(27803648 - 256)),
+                ("/geometry/activation_precision", json!("bf16")),
+                ("/geometry/fused_h128_ingress", json!(false)),
+                ("/geometry/codebook", json!("mul1")),
+                ("/geometry/output_features", json!(2048)),
+                ("/geometry/sharded_side", json!(3 - side)),
+                ("/geometry/exact_row_cap", json!(2048)),
+                ("/pointers/0/name", json!("rotated_inputs")),
+            ];
+            for (path, value) in edits {
+                let mut entry = a8_entry(&policy, 4096);
+                *entry.pointer_mut(path).unwrap() = value;
+                assert!(validate_package_a8(&manifest(policy.clone(), vec![entry]), 4096, 1024, side, bits, book, 64)
+                    .is_err(), "{path}");
+            }
+            // A named but missing record fails; a policy without one is `None` (exact only).
+            assert!(validate_package_a8(&manifest(policy, vec![]), 4096, 1024, side, bits, book, 64).is_err());
+            let exact = manifest(row(book, bits, side, false), vec![]);
+            assert_eq!(validate_package_a8(&exact, 4096, 1024, side, bits, book, 64).unwrap(), None);
+        }
     }
 }

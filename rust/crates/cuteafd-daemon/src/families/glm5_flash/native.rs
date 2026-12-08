@@ -50,7 +50,8 @@ pub(super) fn resolved_settings(args: &EngineArgs) -> Vec<(&'static str, String)
         ("fp8-head", args.head_format.setting().into()),
         ("kda-fp8", match args.kda_fp8 { fp8::KdaFp8::Off => "off", fp8::KdaFp8::Channel => "channel", fp8::KdaFp8::Row128 => "row128" }.into()),
         ("kda-nvfp4-gate", args.kda_nvfp4_gate.clone().unwrap_or_else(|| "off".into())),
-        ("fp8-prefill", args.fp8_prefill.to_string())]
+        ("fp8-prefill", args.fp8_prefill.to_string()),
+        ("fitq-prefill", args.fitq_prefill.to_string())]
 }
 
 pub(super) fn validate_headers(format: CheckpointFormat, legacy: impl FnOnce() -> Result<()>) -> Result<()> {
