@@ -34,8 +34,7 @@ fn validate_combine_live_spec(
         "Kimi context combine {name} requires positive bucket capacity"
     );
     let pointers_match = spec.pointers.len() == COMBINE_LIVE_POINTERS.len()
-        && (spec.pointers[0].starts_with('#')
-            || spec.pointers.iter().map(String::as_str).eq(COMBINE_LIVE_POINTERS));
+        && spec.pointers.iter().map(String::as_str).eq(COMBINE_LIVE_POINTERS);
     ensure!(
         pointers_match
             && spec.scalar_kinds == b"i"
@@ -1335,6 +1334,56 @@ mod tests {
                 assert!(loaded.has_live(), "dsa={dsa} raw={raw_decode_rows} unit={unit}");
                 assert!(loaded.missing_live().is_empty(), "dsa={dsa} raw={raw_decode_rows} unit={unit}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn combine_live_validation_rejects_misordered_or_placeholder_pointers() -> Result<()> {
+        use cuteafd_ffi::programs::ProgramSpec;
+        use std::collections::HashMap;
+        let spec_with_ptrs = |ptrs: &[&str]| ProgramSpec {
+            name: "kimik3_lse_combine2_live".into(),
+            pointers: ptrs.iter().map(|&p| p.to_string()).collect(),
+            scalar_kinds: b"i".to_vec(),
+            scratch: HashMap::new(),
+            capacity_rows: 4096,
+            geometry: serde_json::json!({"heads": 48, "has_sink": false, "live_rows": true}),
+        };
+
+        // Exact ABI pointer order passes.
+        validate_combine_live_spec("kimik3_lse_combine2_live", &spec_with_ptrs(&COMBINE_LIVE_POINTERS), 64)?;
+
+        // Mis-ordered, wrong-length, or `#`-prefixed placeholder pointer lists must fail closed.
+        let bad_lists: &[(&str, &[&str])] = &[
+            ("swapped-o0-l0", &["l0", "o0", "o1", "l1", "sink", "out", "live_rows_ptr"]),
+            ("swapped-out-live", &["o0", "l0", "o1", "l1", "sink", "live_rows_ptr", "out"]),
+            ("short", &["o0", "l0", "o1", "l1", "sink", "out"]),
+            ("all-placeholders", &["#0", "#1", "#2", "#3", "#4", "#5", "#6"]),
+            ("first-placeholder-valid-tail", &["#0", "l0", "o1", "l1", "sink", "out", "live_rows_ptr"]),
+            ("first-placeholder-scrambled-tail", &["#0", "out", "sink", "l1", "o1", "l0", "live_rows_ptr"]),
+        ];
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for &(case, ptrs) in bad_lists {
+            let err = validate_combine_live_spec("kimik3_lse_combine2_live", &spec_with_ptrs(ptrs), 64)
+                .unwrap_err().to_string();
+            assert!(err.contains("ABI differs"), "{case}: {err}");
+
+            let entries = vec![serde_json::json!({
+                "name": "kimik3_lse_combine2_live",
+                "pointers": ptrs.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}],
+                "capacity_rows": 4096,
+                "scratch_bytes_at_capacity": {},
+                "geometry": {"heads": 48, "has_sink": false, "live_rows": true},
+            })];
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;
+            assert!(
+                load_combine_live(&programs, "kimik3_lse_combine2_live", 64)?.is_none(),
+                "{case}: load_combine_live must reject invalid/placeholder pointer list"
+            );
         }
         Ok(())
     }

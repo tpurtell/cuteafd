@@ -29,16 +29,22 @@ const PROJECTION_LIVE: &[&str] = &["x", "w", "out", "live_rows_ptr"];
 const RMSNORM: &[&str] = &["x", "weight", "out"];
 const RMSNORM_LIVE: &[&str] = &["x", "weight", "out", "live_rows_ptr"];
 
-fn check_live_rows_ptr(ptr: *const u32) -> Result<*mut c_void> {
-    if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
-        return Err(KimiMlaError::Invalid("unaligned or null live_rows_ptr"));
-    }
-    Ok(ptr.cast_mut().cast())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InvalidLiveRowsPtr(pub(super) &'static str);
+
+impl From<InvalidLiveRowsPtr> for KimiMlaError {
+    fn from(err: InvalidLiveRowsPtr) -> Self { Self::Invalid(err.0) }
 }
 
-fn check_live_rows_ptr_w8(ptr: *const u32) -> W8Result<*mut c_void> {
+impl From<InvalidLiveRowsPtr> for KimiW8Error {
+    fn from(err: InvalidLiveRowsPtr) -> Self { Self::Invalid(err.0) }
+}
+
+pub(super) fn check_live_rows_ptr(
+    ptr: *const u32,
+) -> std::result::Result<*mut c_void, InvalidLiveRowsPtr> {
     if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
-        return Err(KimiW8Error::Invalid("unaligned or null live_rows_ptr"));
+        return Err(InvalidLiveRowsPtr("unaligned or null live_rows_ptr"));
     }
     Ok(ptr.cast_mut().cast())
 }
@@ -1618,7 +1624,7 @@ impl<'a> KimiResidual<'a> {
     pub unsafe fn launch_live(&self, b: KimiResidualBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("residual *_live program missing"))?;
         self.validate_batch(b)?;
         // SAFETY: validated live program, aligned live_rows_ptr and disjoint operands.
@@ -1693,7 +1699,7 @@ impl<'a> KimiSitu<'a> {
     pub unsafe fn launch_live(&self, rows: usize, gate_up: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(rows, gate_up, output, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("Situ *_live program missing"))?;
         self.validate_buffers(rows, gate_up, output)?;
         // SAFETY: validated live program, aligned live_rows_ptr and disjoint buffers.
@@ -1860,7 +1866,7 @@ impl<'a> KimiFfn<'a> {
     pub unsafe fn launch_live(&self, b: KimiFfnBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(b, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let (Some(gate_up), Some(down)) = (&self.gate_up_live, &self.down_live) else {
             return Err(KimiW8Error::Invalid("FFN *_live program missing"));
         };
@@ -2057,7 +2063,7 @@ impl<'a> KimiKda<'a> {
     pub unsafe fn launch_live(&self, weights: KimiKdaWeights, b: KimiKdaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(weights, b, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         if !self.decode {
             return Err(KimiW8Error::Invalid("KDA *_live requires decode program"));
         }
@@ -2314,7 +2320,7 @@ impl<'a> KimiRmsNorm<'a> {
     pub unsafe fn launch_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.launch(rows, input, weight, output, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let live = self.live.as_ref().ok_or(KimiW8Error::Invalid("native RMSNorm *_live missing"))?;
         validate_norm_buffers(rows, self.rows, self.hidden, input, weight, output)?;
         // SAFETY: validated live program, aligned live_rows_ptr and disjoint buffers.
@@ -2382,7 +2388,7 @@ impl<'a> KimiLatent<'a> {
     pub unsafe fn down_live(&self, rows: usize, input: Buffer, weight: Buffer, output: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> W8Result<()> {
         if live_rows_ptr.is_null() { return self.down(rows, input, weight, output, stream); }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let down = self.down_live.as_ref().ok_or(KimiW8Error::Invalid("latent down *_live missing"))?;
         validate_projection_buffers(rows, self.rows, 7168, 3584, input, weight, output)?;
         // SAFETY: validated live program, aligned live_rows_ptr and disjoint storage.
@@ -2426,7 +2432,7 @@ impl<'a> KimiLatent<'a> {
         if live_rows_ptr.is_null() {
             return self.up(rows, combined, norm_weight, normalized, up_weight, output, stream);
         }
-        let live_ptr = check_live_rows_ptr_w8(live_rows_ptr)?;
+        let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let up = self.up_live.as_ref().ok_or(KimiW8Error::Invalid("latent up *_live missing"))?;
         validate_norm_buffers(rows, self.rows, 3584, combined, norm_weight, normalized)?;
         validate_projection_buffers(rows, self.rows, 3584, 7168, normalized, up_weight, output)?;
@@ -3715,9 +3721,13 @@ mod tests {
         // Live rows pointer alignment enforcement
         assert!(check_live_rows_ptr(std::ptr::null()).is_err());
         assert!(check_live_rows_ptr(0x1001usize as *const u32).is_err());
+        assert!(check_live_rows_ptr(0x1002usize as *const u32).is_err());
         assert!(check_live_rows_ptr(0x1004usize as *const u32).is_ok());
-        assert!(check_live_rows_ptr_w8(0x1002usize as *const u32).is_err());
-        assert!(check_live_rows_ptr_w8(0x1008usize as *const u32).is_ok());
+        assert!(check_live_rows_ptr(0x1008usize as *const u32).is_ok());
+        assert!(matches!(KimiMlaError::from(check_live_rows_ptr(std::ptr::null()).unwrap_err()),
+            KimiMlaError::Invalid("unaligned or null live_rows_ptr")));
+        assert!(matches!(KimiW8Error::from(check_live_rows_ptr(0x1002usize as *const u32).unwrap_err()),
+            KimiW8Error::Invalid("unaligned or null live_rows_ptr")));
     }
 
     #[test]

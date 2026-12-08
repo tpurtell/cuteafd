@@ -394,16 +394,10 @@ pub fn disabled(rank: usize) -> Resolved {
 /// Kimi K3 selects its arena by checkpoint core format and coordinator rank count: TP2 captures a
 /// different inventory than a single coordinator.
 ///
-/// Stage 2B zero-waste `*d_live_rows` bucketed census (`#316`, `[1, 4, 8, 16, 32, 48, 64]`,
-/// 1,860 execs/rank, 0 Pass-2 captures/eager):
-/// - `kimi-k3-max` (Core-K6, 2× RTX + 6× Spark): `278,921,216` / `281,018,368 B`
-///   (`266.0 / 268.0 MiB`) vs `1,470,103,552 B` (`1,402.0 MiB`)/rank exact-row (`-81.0%` / `-2,270 MiB`).
-/// - `kimi-k31-mc-k8-compact-max` (`mc-k8`, 2× RTX + 6× Spark): `287,309,824 B`
-///   (`274.0 MiB`)/rank vs `580,911,104 B` (`554.0 MiB`)/rank exact-row (`-50.5%` / `-560 MiB`).
-/// - `kimi-k31-mc-k8-compact-min` (`mc-k8`, 1× RTX + 6× Spark, Stage 2): `341,835,776 B`
-///   (`326.0 MiB`) steady vs `979,369,984 B` (`934.0 MiB`) charged exact-row (`-65.1%`).
-/// Exact-row reserve constants in `kimi_prewarm.json` remain unchanged so
-/// `DECODE_GRAPH_BUCKETS=off` stays safe.
+/// Zero-waste `*d_live_rows` bucketed decode graphs (`#316`) reserve substantially less arena than
+/// exact-row graphs; measured census and ABBA numbers live in
+/// `data/2026/12/07/kimi-live-316-stage2b/REPORT.md`. Exact-row reserve constants in
+/// `kimi_prewarm.json` remain unchanged so `DECODE_GRAPH_BUCKETS=off` stays safe.
 pub fn kimi_default(core: crate::serving_capacity::kimi_prewarm::KimiCoreFormat, ranks: usize, rank: usize) -> (u64, u64) {
     crate::serving_capacity::kimi_prewarm::kimi_reserve(core, ranks, rank)
 }

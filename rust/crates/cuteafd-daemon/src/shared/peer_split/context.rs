@@ -240,6 +240,9 @@ pub(crate) struct ContextExchange<'a> {
     /// preserving any per-rank initialization diagnostic so fixed-row mode still starts
     /// cleanly while live Context admission fails closed with the real cause.
     row_copy: [std::result::Result<cuteafd_ffi::DeviceRowCopy<'a>, String>; 2],
+    /// Whether the loaded native library exports single-launch fused
+    /// `cuteafd_peer_push_planes_live` (resolved once in [`Self::new`]).
+    has_fused_live: bool,
     /// Terminal abort words of the owning head split, per rank.
     abort: Option<[*const u32; 2]>,
 }
@@ -278,14 +281,23 @@ impl<'a> ContextExchange<'a> {
         };
         let (storage0, copy0) = side(0)?;
         let (storage1, copy1) = side(1)?;
-        Ok(Self { library, ranks, layout, storage: [storage0, storage1], row_copy: [copy0, copy1], abort })
+        let has_fused_live = library.has_peer_push_planes_live();
+        Ok(Self {
+            library,
+            ranks,
+            layout,
+            storage: [storage0, storage1],
+            row_copy: [copy0, copy1],
+            has_fused_live,
+            abort,
+        })
     }
 
     /// Verify that both ranks can issue zero-waste `*live_rows_ptr` Context pushes
     /// (preferring fused `cuteafd_peer_push_planes_live`, preloaded by `peer_exchange_initialize`
     /// in [`Self::new`], and falling back to per-rank SM `row_copy` handles otherwise).
     pub fn check_live_ready(&self) -> Result<()> {
-        if self.library.has_peer_push_planes_live() {
+        if self.has_fused_live {
             return Ok(());
         }
         check_live_row_copy_handles(&self.row_copy, cuteafd_ffi::DeviceRowCopy::has_live)
@@ -369,6 +381,11 @@ impl<'a> ContextExchange<'a> {
         })
     }
 
+    fn validate_live_plane(&self, dst_rank: usize, plane: PeerPlane, live_addr: usize) -> Result<ValidatedLivePlane> {
+        ensure!(dst_rank < 2, "context live-row destination rank {dst_rank} out of bounds");
+        validate_live_plane_bounds(self.storage[dst_rank].buffer, plane, live_addr)
+    }
+
     /// Zero-waste `*live_rows_ptr` variant of [`Self::push`]: copies only rows
     /// `0..min(rows, *live_rows_ptr)` for each plane and publishes the exact same
     /// (`slot`, `exchange`) sequence flag. Uses the single-launch fused
@@ -393,30 +410,10 @@ impl<'a> ContextExchange<'a> {
             "context live-row push live_rows_ptr alignment/overflow");
         let to = 1 - from;
         let link = (self.control(to, slot, exchange), self.control(from, slot, exchange).wrapping_add(1));
-        if self.library.has_peer_push_planes_live() && (1..=cuteafd_ffi::peer_exchange::PEER_MAX_PLANES).contains(&planes.len()) {
+        if self.has_fused_live && (1..=cuteafd_ffi::peer_exchange::PEER_MAX_PLANES).contains(&planes.len()) {
             let mut raw_planes = Vec::with_capacity(planes.len());
             for &(dst_rank, plane) in planes {
-                let rows = usize::try_from(plane.rows)?;
-                let width = usize::try_from(plane.row_bytes)?;
-                let dst_pitch = usize::try_from(plane.destination_pitch)?;
-                let src_pitch = usize::try_from(plane.source_pitch)?;
-                ensure!(rows > 0 && width > 0 && dst_pitch >= width && src_pitch >= width,
-                    "context live-row push invalid plane geometry");
-                let dst_bytes = (rows - 1).checked_mul(dst_pitch).and_then(|n| n.checked_add(width))
-                    .context("context live-row destination extent overflow")?;
-                let _src_bytes = (rows - 1).checked_mul(src_pitch).and_then(|n| n.checked_add(width))
-                    .context("context live-row source extent overflow")?;
-                let storage = self.storage[dst_rank].buffer;
-                let storage_start = storage.ptr as usize;
-                let storage_end = storage_start.checked_add(storage.bytes)
-                    .context("context exchange storage end overflow")?;
-                let dst_start = plane.destination as usize;
-                let dst_end = dst_start.checked_add(dst_bytes)
-                    .context("context live-row destination end overflow")?;
-                ensure!(dst_start >= storage_start && dst_end <= storage_end,
-                    "context live-row destination outside exchange storage");
-                ensure!(dst_end <= live_addr || live_addr + 4 <= dst_start,
-                    "context live-row push live_rows_ptr overlaps destination");
+                let _ = self.validate_live_plane(dst_rank, plane, live_addr)?;
                 raw_planes.push(plane);
             }
             // SAFETY: peer access is enabled both ways (`new`); every plane destination lies
@@ -444,34 +441,16 @@ impl<'a> ContextExchange<'a> {
         on_device(self.library, self.ranks[from].device, || {
             let stream = self.ranks[from].stream;
             for &(dst_rank, plane) in planes {
-                let rows = usize::try_from(plane.rows)?;
-                let width = usize::try_from(plane.row_bytes)?;
-                let dst_pitch = usize::try_from(plane.destination_pitch)?;
-                let src_pitch = usize::try_from(plane.source_pitch)?;
-                ensure!(rows > 0 && width > 0 && dst_pitch >= width && src_pitch >= width,
-                    "context live-row push invalid plane geometry");
-                let dst_bytes = (rows - 1).checked_mul(dst_pitch).and_then(|n| n.checked_add(width))
-                    .context("context live-row destination extent overflow")?;
-                let src_bytes = (rows - 1).checked_mul(src_pitch).and_then(|n| n.checked_add(width))
-                    .context("context live-row source extent overflow")?;
-                let storage = self.storage[dst_rank].buffer;
-                let storage_start = storage.ptr as usize;
-                let storage_end = storage_start.checked_add(storage.bytes)
-                    .context("context exchange storage end overflow")?;
-                let dst_start = plane.destination as usize;
-                let dst_end = dst_start.checked_add(dst_bytes)
-                    .context("context live-row destination end overflow")?;
-                ensure!(dst_start >= storage_start && dst_end <= storage_end,
-                    "context live-row destination outside exchange storage");
+                let validated = self.validate_live_plane(dst_rank, plane, live_addr)?;
                 let dst_buf = cuteafd_ffi::CuteafdDeviceBuffer {
                     ptr: plane.destination,
-                    bytes: dst_bytes,
+                    bytes: validated.dst_bytes,
                     device_id: self.ranks[dst_rank].device,
                     flags: 0,
                 };
                 let src_buf = cuteafd_ffi::CuteafdDeviceBuffer {
                     ptr: plane.source.cast_mut(),
-                    bytes: src_bytes,
+                    bytes: validated.src_bytes,
                     device_id: self.ranks[from].device,
                     flags: 0,
                 };
@@ -479,7 +458,10 @@ impl<'a> ContextExchange<'a> {
                 // this exchange's persistent storage; `src_buf` and `live_rows_ptr` are
                 // stream-ordered and live through completion and every graph replay.
                 unsafe {
-                    copy.launch_rows_live(dst_buf, src_buf, width, rows, dst_pitch, src_pitch, live_rows_ptr, stream)?;
+                    copy.launch_rows_live(
+                        dst_buf, src_buf, validated.width, validated.rows,
+                        validated.dst_pitch, validated.src_pitch, live_rows_ptr, stream,
+                    )?;
                 }
             }
             // SAFETY: every prior `launch_rows_live` executes `__threadfence_system()` before
@@ -666,6 +648,49 @@ impl<'a> ContextExchange<'a> {
         let buffers = self.buffers(rank, slot)?;
         Ok((buffers.partial, buffers.lse))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedLivePlane {
+    rows: usize,
+    width: usize,
+    dst_pitch: usize,
+    src_pitch: usize,
+    dst_bytes: usize,
+    src_bytes: usize,
+}
+
+fn validate_live_plane_bounds(
+    storage: cuteafd_ffi::CuteafdDeviceBuffer,
+    plane: PeerPlane,
+    live_addr: usize,
+) -> Result<ValidatedLivePlane> {
+    let live_end = live_addr.checked_add(4)
+        .context("context live-row push live_rows_ptr overflow")?;
+    let rows = usize::try_from(plane.rows)?;
+    let width = usize::try_from(plane.row_bytes)?;
+    let dst_pitch = usize::try_from(plane.destination_pitch)?;
+    let src_pitch = usize::try_from(plane.source_pitch)?;
+    ensure!(rows > 0 && width > 0 && dst_pitch >= width && src_pitch >= width,
+        "context live-row push invalid plane geometry");
+    let dst_bytes = (rows - 1).checked_mul(dst_pitch).and_then(|n| n.checked_add(width))
+        .context("context live-row destination extent overflow")?;
+    let src_bytes = (rows - 1).checked_mul(src_pitch).and_then(|n| n.checked_add(width))
+        .context("context live-row source extent overflow")?;
+    ensure!(!plane.source.is_null(), "context live-row push requires non-null source");
+    (plane.source as usize).checked_add(src_bytes)
+        .context("context live-row source end overflow")?;
+    let storage_start = storage.ptr as usize;
+    let storage_end = storage_start.checked_add(storage.bytes)
+        .context("context exchange storage end overflow")?;
+    let dst_start = plane.destination as usize;
+    let dst_end = dst_start.checked_add(dst_bytes)
+        .context("context live-row destination end overflow")?;
+    ensure!(dst_start >= storage_start && dst_end <= storage_end,
+        "context live-row destination outside exchange storage");
+    ensure!(dst_end <= live_addr || live_end <= dst_start,
+        "context live-row push live_rows_ptr overlaps destination");
+    Ok(ValidatedLivePlane { rows, width, dst_pitch, src_pitch, dst_bytes, src_bytes })
 }
 
 fn check_live_row_copy_handles<T>(
@@ -1144,6 +1169,53 @@ mod tests {
         let err_sym = check_live_row_copy_handles(&[Ok(true), Ok(false)], |&live| live)
             .unwrap_err().to_string();
         assert!(err_sym.contains("rank 1") && err_sym.contains("cuteafd_peer_copy_rows_live_async"), "{err_sym}");
+    }
+
+    #[test]
+    fn validate_live_plane_bounds_enforces_geometry_storage_and_disjoint_counter() -> Result<()> {
+        let storage = cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: 0x1000_0000usize as *mut c_void,
+            bytes: 4096,
+            device_id: 0,
+            flags: 0,
+        };
+        let valid = PeerPlane {
+            destination: 0x1000_0100usize as *mut c_void,
+            source: 0x2000_0000usize as *const c_void,
+            rows: 4,
+            row_bytes: 64,
+            destination_pitch: 128,
+            source_pitch: 64,
+        };
+        let live_addr = 0x3000_0000usize;
+        let out = validate_live_plane_bounds(storage, valid, live_addr)?;
+        assert_eq!(out, ValidatedLivePlane {
+            rows: 4,
+            width: 64,
+            dst_pitch: 128,
+            src_pitch: 64,
+            dst_bytes: 3 * 128 + 64,
+            src_bytes: 3 * 64 + 64,
+        });
+
+        // Bad geometry (zero rows/width or pitch < width).
+        assert!(validate_live_plane_bounds(storage, PeerPlane { rows: 0, ..valid }, live_addr).is_err());
+        assert!(validate_live_plane_bounds(storage, PeerPlane { row_bytes: 0, ..valid }, live_addr).is_err());
+        assert!(validate_live_plane_bounds(storage, PeerPlane { destination_pitch: 32, ..valid }, live_addr).is_err());
+        assert!(validate_live_plane_bounds(storage, PeerPlane { source_pitch: 32, ..valid }, live_addr).is_err());
+        // Null or overflowing source.
+        assert!(validate_live_plane_bounds(storage, PeerPlane { source: std::ptr::null(), ..valid }, live_addr).is_err());
+        assert!(validate_live_plane_bounds(storage, PeerPlane { source: (usize::MAX - 16) as *const c_void, ..valid }, live_addr).is_err());
+        // Destination outside storage.
+        assert!(validate_live_plane_bounds(storage, PeerPlane { destination: 0x0fff_fff0usize as *mut c_void, ..valid }, live_addr).is_err());
+        assert!(validate_live_plane_bounds(storage, PeerPlane { destination: 0x1000_0f00usize as *mut c_void, ..valid }, live_addr).is_err());
+        // live_rows_ptr overlapping destination.
+        assert!(validate_live_plane_bounds(storage, valid, 0x1000_0100).is_err());
+        assert!(validate_live_plane_bounds(storage, valid, 0x1000_0100 + out.dst_bytes - 4).is_err());
+        // Immediately adjacent non-overlapping counter passes.
+        validate_live_plane_bounds(storage, valid, 0x1000_0100 - 4)?;
+        validate_live_plane_bounds(storage, valid, 0x1000_0100 + out.dst_bytes)?;
+        Ok(())
     }
 }
 

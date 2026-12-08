@@ -392,7 +392,9 @@ impl<'a> DenseTrellis<'a> {
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
             ("output", output, rows * g.output * g.output_dtype.bytes()),
         ])?;
-        disjoint(&[input, payload, suh, svh, scratch, output])?;
+        let bufs = [input, payload, suh, svh, scratch, output];
+        disjoint(&bufs)?;
+        ensure_disjoint_u32(live_rows_ptr as usize, &bufs)?;
         unsafe {
             fused.program.launch(
                 &[input.ptr, payload.ptr, suh.ptr, svh.ptr, scratch.ptr, output.ptr,
@@ -425,7 +427,9 @@ impl<'a> DenseTrellis<'a> {
             ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
             ("output", output, rows * g.output * 4),
         ])?;
-        disjoint(&[input, payload, suh, scratch, output])?;
+        let bufs = [input, payload, suh, scratch, output];
+        disjoint(&bufs)?;
+        ensure_disjoint_u32(live_rows_ptr as usize, &bufs)?;
         unsafe {
             fused.program.launch(
                 &[input.ptr, payload.ptr, suh.ptr, scratch.ptr, output.ptr,
@@ -458,6 +462,10 @@ impl<'a> DenseTrellis<'a> {
             ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
             ("accumulator", accumulator, rows*g.output*4)])?;
         disjoint(&[pointer_table, payload, scales, partial, accumulator])?;
+        ensure_disjoint_u32(
+            live_rows_ptr as usize,
+            &[input, suh, rotated, scales, pointer_table, payload, partial, accumulator],
+        )?;
         let live_ptr: *mut c_void = live_rows_ptr.cast_mut().cast();
         // SAFETY: as `input`/`core`; the caller keeps `live_rows_ptr` valid through every replay.
         unsafe {
@@ -485,7 +493,9 @@ impl<'a> DenseTrellis<'a> {
             return Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"));
         }
         validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
-        disjoint(&[accumulator, svh, output])?;
+        let bufs = [accumulator, svh, output];
+        disjoint(&bufs)?;
+        ensure_disjoint_u32(live_rows_ptr as usize, &bufs)?;
         // SAFETY: as `output`; the caller keeps `live_rows_ptr` valid through every replay.
         unsafe { program.launch(&[accumulator.ptr, svh.ptr, output.ptr, live_rows_ptr.cast_mut().cast()],
             &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)], stream)?; }
@@ -856,6 +866,20 @@ fn disjoint(items: &[Buffer]) -> Result<()> {
             if (a.ptr as usize) < b.ptr as usize + b.bytes && (b.ptr as usize) < a.ptr as usize + a.bytes {
                 return Err(DenseTrellisError::Invalid("overlapping buffers"));
             }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_disjoint_u32(addr: usize, items: &[Buffer]) -> Result<()> {
+    let end = addr.checked_add(4)
+        .ok_or(DenseTrellisError::Invalid("live_rows_ptr address overflow"))?;
+    for b in items {
+        let start = b.ptr as usize;
+        let b_end = start.checked_add(b.bytes)
+            .ok_or(DenseTrellisError::Invalid("buffer address overflow"))?;
+        if addr < b_end && start < end {
+            return Err(DenseTrellisError::Invalid("live_rows_ptr overlaps buffer"));
         }
     }
     Ok(())
@@ -2232,7 +2256,9 @@ impl<'a> GroupedTrellis<'a> {
                 ("member svh", m.svh, n*2), ("member output", m.output, rows*n*2)]);
         }
         buffers("grouped_live", &checked)?;
-        disjoint(&checked.iter().map(|(_, b, _)| *b).collect::<Vec<_>>())?;
+        let bufs: Vec<Buffer> = checked.iter().map(|(_, b, _)| *b).collect();
+        disjoint(&bufs)?;
+        ensure_disjoint_u32(live_rows_ptr as usize, &bufs)?;
         let quarters = |buffer: Buffer, need: usize| -> Result<Vec<Buffer>> {
             let parts = (0..GROUPS).map(|i| GroupedWorkspace::slice(buffer, i)).collect::<Result<Vec<_>>>()?;
             if parts[0].bytes < need { return Err(DenseTrellisError::Invalid("grouped quarter extent")); }
@@ -2488,12 +2514,43 @@ mod grouped_tests {
                     .filter(|c| matches!(c, 'I'|'C'|'O'|'i'|'c'|'o')).collect();
                 assert_eq!(got, "ICO", "bits={bits} {codebook} bucket={bucket} null");
             }
-            // Fail closed on unaligned live_rows_ptr and rows > 64 (and when _g4_live absent).
+            // Fail closed on unaligned, overflowing, or overlapping live_rows_ptr and rows > 64 (and when _g4_live absent).
             assert!(matches!(
                 g.launch_live(8, input_buf, members, rotated, table, scales, partial, accumulator,
                     0x40002usize as *const u32, std::ptr::null_mut()),
                 Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"))
             ));
+            assert!(matches!(
+                g.launch_live(8, input_buf, members, rotated, table, scales, partial, accumulator,
+                    (usize::MAX - 3) as *const u32, std::ptr::null_mut()),
+                Err(DenseTrellisError::Invalid("live_rows_ptr address overflow"))
+            ));
+            for (label, overlap_buf) in [
+                ("partial", partial),
+                ("accumulator", accumulator),
+                ("rotated", rotated),
+                ("member_output", members[0].output),
+                ("input", input_buf),
+            ] {
+                let start = overlap_buf.ptr as usize;
+                let tail = start + overlap_buf.bytes - 4;
+                for bad_addr in [start, start + 4, tail] {
+                    let before = fixture.events().unwrap().len();
+                    assert!(
+                        matches!(
+                            g.launch_live(8, input_buf, members, rotated, table, scales, partial, accumulator,
+                                bad_addr as *const u32, std::ptr::null_mut()),
+                            Err(DenseTrellisError::Invalid("live_rows_ptr overlaps buffer"))
+                        ),
+                        "bits={bits} {codebook} {label} addr={bad_addr:#x}: overlapping live_rows_ptr must fail closed"
+                    );
+                    assert_eq!(
+                        fixture.events().unwrap().len(),
+                        before,
+                        "bits={bits} {codebook} {label}: overlapping live_rows_ptr must not launch any kernel"
+                    );
+                }
+            }
             assert!(matches!(
                 g.launch_live(65, input_buf, members, rotated, table, scales, partial, accumulator,
                     live_ptr, std::ptr::null_mut()),

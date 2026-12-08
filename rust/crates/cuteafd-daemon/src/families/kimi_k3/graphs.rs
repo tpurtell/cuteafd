@@ -176,6 +176,70 @@ pub(crate) fn bucketed_prewarm_keys(
     keys
 }
 
+/// Fit whole `(rows, speculative)` bucket width units against every rank's admitted
+/// prewarm `base_bytes` (never runtime `EXTRA`), using the family's per-executable
+/// bootstrap estimate (`kimi_bootstrap`).
+///
+/// Bucket `1` plain (`(1, false)`) is pinned and indivisible; wider plain/speculative
+/// width units are admitted as a prefix in ascending `(rows, speculative)` order so
+/// every retained width is complete across all ranks and `(rows, true)` is never
+/// selected without `(rows, false)` (which owns the shared `Op::Ffn` keys).
+pub(crate) fn fit_bucketed_prewarm(
+    keys: Vec<Key>,
+    bases: &[u64],
+    bootstraps: &[u64],
+) -> Vec<Key> {
+    if keys.is_empty() || bases.is_empty() || bases.len() != bootstraps.len() {
+        return Vec::new();
+    }
+    let mut by_width: std::collections::BTreeMap<(usize, bool), Vec<Key>> = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    for key in keys {
+        if !seen.insert(key) { continue; }
+        by_width.entry((key.rows, key.op.speculative())).or_default().push(key);
+    }
+    let widths: Vec<((usize, bool), Vec<Key>)> = by_width.into_iter().collect();
+    let pins: Vec<bool> = widths.iter().map(|&((rows, speculative), _)| rows == 1 && !speculative).collect();
+    let mut rank_counts: Vec<Vec<u64>> = Vec::with_capacity(widths.len());
+    let mut out_of_range_rank: Vec<bool> = Vec::with_capacity(widths.len());
+    for (_, width_keys) in &widths {
+        let mut counts = vec![0u64; bases.len()];
+        let mut invalid_rank = false;
+        for key in width_keys {
+            if let Some(slot) = counts.get_mut(key.rank) {
+                *slot += 1;
+            } else {
+                invalid_rank = true;
+            }
+        }
+        rank_counts.push(counts);
+        out_of_range_rank.push(invalid_rank);
+    }
+    let fits = |selected: &[usize], bases: &[u64]| {
+        if selected.iter().any(|&index| out_of_range_rank[index]) {
+            return false;
+        }
+        bases.iter().enumerate().all(|(rank, &base)| {
+            let executables: u64 = selected.iter().map(|&index| rank_counts[index][rank])
+                .fold(0u64, u64::saturating_add);
+            executables.saturating_mul(bootstraps[rank]) <= base
+        })
+    };
+    let selected = cuteafd_loader::placement::graph_reserve::prewarm_selection(&pins, bases, fits);
+    if selected.len() < widths.len() {
+        tracing::warn!(
+            skipped_widths = widths.len() - selected.len(),
+            base_bytes = ?bases,
+            "Kimi bucketed prewarm exceeds base; skipped widths remain runtime misses (pinned bucket 1 is indivisible)"
+        );
+    }
+    let mut fitted: Vec<Key> = selected.into_iter()
+        .flat_map(|index| widths[index].1.iter().copied())
+        .collect();
+    fitted.sort_by_key(bucketed_key_order);
+    fitted
+}
+
 /// Fit whole geometries against the admitted prewarm base, never runtime EXTRA.
 /// Measured geometry shares use the same costs that produced the base. Only
 /// unmeasured entries use the provisional per-executable census.
@@ -1987,6 +2051,138 @@ mod tests {
         assert!(!partial.key_cached(&ffn0), "newly captured ffn0 must be rolled back on deferred-key refusal");
         assert!(partial.key_cached(&ctx1_spec), "pre-existing resident Context key stays untouched by local rollback");
         assert!(partial.width_is_incomplete(8, true));
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_prewarm_fit_retains_full_ladder_for_admitted_reserves_and_respects_tight_base() -> Result<()> {
+        use cuteafd_loader::placement::graph_reserve::{kimi_default, resolve_with_extra};
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
+        use cuteafd_loader::serving_capacity::kimi_prewarm::{kimi_bootstrap, KimiCoreFormat};
+
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let decode_ctx = cuteafd_loader::families::kimi_k3::context::DecodeBuckets::from_manifest(
+            &serde_json::json!({"programs":[{"name":"dense_trellis_k6_trellis_mla_q_a_mcg",
+                "geometry":{"bits":6,"decode_route_thresholds":[8,16,32,48]}}]}))?;
+
+        // (a) Standard admitted reserves for k3-max (K6, 2x), k31-max (McK8, 2x), k3-min (K6, 1x),
+        //     k31-min (McK8, 1x), and bf16 (2x) retain 100% of the bucketed prewarm ladder across
+        //     both 64-row and 128-row decode capacities (0 dropped keys, 0 steady captures).
+        for (label, core, ranks, use_context) in [
+            ("k3-max", KimiCoreFormat::K6, 2usize, true),
+            ("k31-max", KimiCoreFormat::McK8, 2, true),
+            ("k3-min", KimiCoreFormat::K6, 1, false),
+            ("k31-min", KimiCoreFormat::McK8, 1, false),
+            ("bf16-2x", KimiCoreFormat::Bf16, 2, true),
+        ] {
+            let set = if use_context {
+                inventory_with_context(
+                    &cfg, 1, 2752, 16, 8, ranks,
+                    |_, _| true,
+                    |layer| cfg.attention[layer] == KimiAttention::Mla,
+                    Some(&decode_ctx),
+                )?
+            } else {
+                inventory_for_ranks(&cfg, 1, 2752, 16, 8, ranks, |_, _| true)?
+            };
+            let bases: Vec<u64> = (0..ranks).map(|rank| {
+                let (base, extra) = kimi_default(core, ranks, rank);
+                resolve_with_extra(None, None, None, rank, false, base, extra).unwrap().base_bytes
+            }).collect();
+            let bootstraps: Vec<u64> = (0..ranks).map(|rank| kimi_bootstrap(ranks, rank)).collect();
+
+            for decode_rows in [64usize, 128] {
+                let buckets = effective_zero_waste_row_buckets(decode_rows);
+                let keys = bucketed_prewarm_keys(&set.keys, &buckets, true, 2752, decode_rows);
+                assert!(!keys.is_empty(), "{label} decode_rows={decode_rows}");
+                let fitted = fit_bucketed_prewarm(keys.clone(), &bases, &bootstraps);
+                assert_eq!(
+                    fitted, keys,
+                    "{label} decode_rows={decode_rows}: standard admitted reserve must retain 100% of bucketed ladder"
+                );
+                for rank in 0..ranks {
+                    let count = fitted.iter().filter(|k| k.rank == rank).count() as u64;
+                    assert!(
+                        count * bootstraps[rank] <= bases[rank],
+                        "{label} decode_rows={decode_rows} rank={rank}: fitted estimate exceeds base_bytes"
+                    );
+                }
+            }
+        }
+
+        // (b) Artificially tight `base_bytes` budgets are strictly respected (never exceeding base_bytes),
+        //     keep bucket 1 pinned & indivisible, preserve complete atomic `(rows, speculative)` width
+        //     prefixes, and stay symmetric across TP2 ranks.
+        let mut templates = Vec::new();
+        for rank in 0..2 {
+            templates.push(Key { lane: 0, rank, rows: 1, op: Op::Ffn(0) });
+            templates.push(Key { lane: 0, rank, rows: 1, op: Op::Attention { layer: 0, speculative: false } });
+            templates.push(Key { lane: 0, rank, rows: 1, op: Op::Context { layer: 1, speculative: false } });
+        }
+        let buckets = &[1usize, 4, 8, 16];
+        let full = bucketed_prewarm_keys(&templates, buckets, true, 64, 64);
+        // Per rank per width:
+        //   (1, false): 3 keys (Ffn(0), Attn(0), Ctx(1)) -> cost 30 at bootstrap=10
+        //   (4, false): 3 keys -> cumulative 60
+        //   (4, true):  2 keys (Attn(0), Ctx(1)) -> cumulative 80
+        //   (8, false): 3 keys -> cumulative 110
+        //   (8, true):  2 keys -> cumulative 130
+        //   (16, false): 3 keys -> cumulative 160
+        //   (16, true): 2 keys -> cumulative 180
+        let boot = [10u64, 10u64];
+
+        // Zero or below pinned bucket 1 -> empty (pinned bucket 1 is indivisible).
+        assert!(fit_bucketed_prewarm(full.clone(), &[0, 0], &boot).is_empty());
+        assert!(fit_bucketed_prewarm(full.clone(), &[29, 200], &boot).is_empty());
+        assert!(fit_bucketed_prewarm(full.clone(), &[200, 29], &boot).is_empty());
+
+        let widths_of = |keys: &[Key]| -> Vec<(usize, bool)> {
+            let mut w: Vec<(usize, bool)> = keys.iter().map(|k| (k.rows, k.op.speculative())).collect();
+            w.sort_unstable();
+            w.dedup();
+            w
+        };
+        let check_invariants = |fitted: &[Key], bases: &[u64]| {
+            for rank in 0..2 {
+                let rank_keys = fitted.iter().filter(|k| k.rank == rank).count() as u64;
+                assert!(rank_keys * boot[rank] <= bases[rank], "rank {rank} exceeded base_bytes");
+            }
+            // Symmetric across ranks and atomic per `(rows, speculative)` width.
+            for &(rows, spec) in &widths_of(fitted) {
+                let expected: Vec<Key> = full.iter().copied()
+                    .filter(|k| k.rows == rows && k.op.speculative() == spec).collect();
+                let actual: Vec<Key> = fitted.iter().copied()
+                    .filter(|k| k.rows == rows && k.op.speculative() == spec).collect();
+                assert_eq!(actual, expected, "width ({rows}, {spec}) must be complete");
+                if spec {
+                    assert!(
+                        fitted.iter().any(|k| k.rows == rows && !k.op.speculative()),
+                        "speculative width ({rows}, true) must not be admitted without ({rows}, false)"
+                    );
+                }
+            }
+        };
+
+        // Exact bucket 1 only (30 bytes/rank).
+        let b1 = fit_bucketed_prewarm(full.clone(), &[30, 30], &boot);
+        assert_eq!(widths_of(&b1), vec![(1, false)]);
+        check_invariants(&b1, &[30, 30]);
+
+        // Fits (1, false) + (4, false) = 60, but not (4, true) = 80 (even with asymmetric rank 0 generous).
+        let b4_plain = fit_bucketed_prewarm(full.clone(), &[500, 79], &boot);
+        assert_eq!(widths_of(&b4_plain), vec![(1, false), (4, false)]);
+        check_invariants(&b4_plain, &[500, 79]);
+
+        // Fits (1, false) + (4, false) + (4, true) = 80, stops before (8, false) = 110.
+        let b4_full = fit_bucketed_prewarm(full.clone(), &[109, 80], &boot);
+        assert_eq!(widths_of(&b4_full), vec![(1, false), (4, false), (4, true)]);
+        check_invariants(&b4_full, &[109, 80]);
+
+        // Generous budget retains all widths.
+        let all = fit_bucketed_prewarm(full.clone(), &[180, 180], &boot);
+        assert_eq!(all, full);
+        check_invariants(&all, &[180, 180]);
+
         Ok(())
     }
 }

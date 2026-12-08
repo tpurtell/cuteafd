@@ -685,9 +685,13 @@ impl<'a> Engine<'a> {
     pub(crate) fn warm_explicit_verify_graphs(&self, rows: usize) -> Result<usize> {
         self.begin_graph_cycle()?;
         let mut captured = 0;
-        let result: Result<()> = {
+        let result: Result<()> = (|| {
             let mut lanes = self.lanes.try_borrow_mut()?;
-            let bucket = (rows >= 2).then(|| lanes.local[0][0].decode_bucket_for(rows).ok().flatten()).flatten();
+            let bucket = if rows >= 2 {
+                lanes.local[0][0].decode_bucket_for(rows)?
+            } else {
+                None
+            };
             let mut outcome = Ok(());
             for local in &mut lanes.local[0] {
                 local.graph_cycle(crate::shared::decode_graph::device::Cycle::Other);
@@ -709,7 +713,7 @@ impl<'a> Engine<'a> {
                 }
             }
             outcome
-        };
+        })();
         let settled = self.graph_settle();
         result?;
         settled?;

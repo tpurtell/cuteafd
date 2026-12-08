@@ -527,9 +527,13 @@ mod draft_failure_tests {
 
     #[test]
     fn f32_bf16_narrow_live_narrows_only_active_rows_and_fails_closed_without_symbol() -> Result<()> {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+        static BASE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OBSERVED_SMS: AtomicI32 = AtomicI32::new(0);
         let library = crate::tests::draft_failure_library()?;
         unsafe extern "C" fn base_narrow(_: *const c_void, _: *mut c_void, _: i64, _: i32, _: *mut c_void) -> i32 {
-            panic!("launch_live must never fall back to full-bucket narrow");
+            BASE_CALLS.fetch_add(1, Ordering::Relaxed);
+            -1
         }
         unsafe extern "C" fn live_narrow(
             src: *const c_void,
@@ -540,7 +544,7 @@ mod draft_failure_tests {
             live_rows_ptr: *const u32,
             _: *mut c_void,
         ) -> i32 {
-            assert_eq!(sms, 4);
+            OBSERVED_SMS.store(sms, Ordering::Relaxed);
             let live = if live_rows_ptr.is_null() { rows } else { rows.min(unsafe { *live_rows_ptr }) };
             let src = src.cast::<u32>();
             let dst = dst.cast::<u16>();
@@ -551,6 +555,8 @@ mod draft_failure_tests {
             }
             0
         }
+        BASE_CALLS.store(0, Ordering::Relaxed);
+        OBSERVED_SMS.store(0, Ordering::Relaxed);
         let missing_live = F32Bf16Narrow { _library: &library, launch: base_narrow, launch_live: None, sms: 4 };
         let live_word = 2u32;
         let src = [1.0f32, 2.0, 3.0, 4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
@@ -560,6 +566,7 @@ mod draft_failure_tests {
             missing_live.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 2, &live_word, std::ptr::null_mut())
         }.unwrap_err();
         assert!(err.to_string().contains("cuteafd_load_narrow_f32_bf16_live"), "{err:#}");
+        assert_eq!(BASE_CALLS.load(Ordering::Relaxed), 0, "launch_live must never fall back to full-bucket narrow");
 
         let narrow = F32Bf16Narrow {
             _library: &library,
@@ -571,6 +578,8 @@ mod draft_failure_tests {
         unsafe {
             narrow.launch_live(src.as_ptr().cast(), dst.as_mut_ptr().cast(), 4, 2, &live_word, std::ptr::null_mut())?;
         }
+        assert_eq!(BASE_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(OBSERVED_SMS.load(Ordering::Relaxed), 4);
         assert_eq!(&dst[..4], &[0x3f80u16, 0x4000, 0x4040, 0x4080]);
         assert_eq!(&dst[4..], &[0xBEEFu16; 4], "inactive padded rows must not be written");
         // Zero rows or width are rejected before launching.
@@ -585,9 +594,11 @@ mod draft_failure_tests {
 
     #[test]
     fn live_interleave_prefers_fused_symbol_when_present() -> Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         static FUSED_CALLS: AtomicUsize = AtomicUsize::new(0);
         static FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_ROW_BYTES: AtomicU64 = AtomicU64::new(0);
+        static LAST_ROWS: AtomicU64 = AtomicU64::new(0);
         let library = crate::tests::draft_failure_library()?;
         unsafe extern "C" fn launch(_: *mut c_void, _: *const c_void, _: u64, _: *mut c_void) -> i32 { 0 }
         unsafe extern "C" fn rows(_: *mut c_void, _: *const c_void, _: u64, _: u64, _: u64, _: u64, _: *mut c_void) -> i32 { 0 }
@@ -596,7 +607,8 @@ mod draft_failure_tests {
             0
         }
         unsafe extern "C" fn fused_ok(_: *mut c_void, _: *const c_void, _: *const c_void, row_bytes: u64, r: u64, _: *const u32, _: *mut c_void) -> i32 {
-            assert_eq!((row_bytes, r), (8, 4));
+            LAST_ROW_BYTES.store(row_bytes, Ordering::Relaxed);
+            LAST_ROWS.store(r, Ordering::Relaxed);
             FUSED_CALLS.fetch_add(1, Ordering::Relaxed);
             0
         }
@@ -607,6 +619,8 @@ mod draft_failure_tests {
         let live = 0x40000usize as *const u32;
         FUSED_CALLS.store(0, Ordering::Relaxed);
         FALLBACK_CALLS.store(0, Ordering::Relaxed);
+        LAST_ROW_BYTES.store(0, Ordering::Relaxed);
+        LAST_ROWS.store(0, Ordering::Relaxed);
         let ok = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: Some(fused_ok) };
         let fail = DeviceRowCopy { _library: &library, launch, rows, rows_live: Some(rows_live), interleave_bf16_live: Some(fused_err) };
         // SAFETY: synthetic entry points do not dereference buffers.
@@ -614,6 +628,7 @@ mod draft_failure_tests {
             ok.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut())?;
             assert_eq!(FUSED_CALLS.load(Ordering::Relaxed), 1);
             assert_eq!(FALLBACK_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!((LAST_ROW_BYTES.load(Ordering::Relaxed), LAST_ROWS.load(Ordering::Relaxed)), (8, 4));
             crate::tests::assert_draft_native_failure(fail.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut()));
         }
         Ok(())

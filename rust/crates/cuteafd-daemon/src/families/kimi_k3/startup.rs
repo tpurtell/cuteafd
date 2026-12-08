@@ -699,21 +699,22 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         let capture_started = std::time::Instant::now();
         // Prewarm reachable decode/verify geometry only; row-window prefill
         // stays eager and unselected replayable geometry can capture lazily.
+        let bases = graph_policies.iter().map(|policy| policy.base_bytes).collect::<Vec<_>>();
+        let bootstraps = (0..RANKS).map(|rank|
+            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_bootstrap(RANKS, rank)).collect::<Vec<_>>();
         let prewarm = if decode_buckets_active {
             let include_speculative = verify_rows > 0 || options.draft.is_some();
-            super::graphs::bucketed_prewarm_keys(
+            let prewarm = super::graphs::bucketed_prewarm_keys(
                 &set.keys,
                 &decode_buckets,
                 include_speculative,
                 unit,
                 decode_rows,
-            )
+            );
+            super::graphs::fit_bucketed_prewarm(prewarm, &bases, &bootstraps)
         } else {
             let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
                 cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), options.slots, unit, decode_rows);
-            let bases = graph_policies.iter().map(|policy| policy.base_bytes).collect::<Vec<_>>();
-            let bootstraps = (0..RANKS).map(|rank|
-                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_bootstrap(RANKS, rank)).collect::<Vec<_>>();
             super::graphs::fit_prewarm(prewarm,
                 cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), &bases, &bootstraps)
         };

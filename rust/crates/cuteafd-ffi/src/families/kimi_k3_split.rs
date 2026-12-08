@@ -1,5 +1,5 @@
 //! Already-projected Kimi seams. The original fused BF16 bindings are unchanged.
-use super::kimi_k3::{KimiKdaGeometry, MLA_PAGE_ROWS};
+use super::kimi_k3::{check_live_rows_ptr, InvalidLiveRowsPtr, KimiKdaGeometry, MLA_PAGE_ROWS};
 use cuteafd_core::MlaKvLayout;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use std::ffi::c_void;
@@ -25,11 +25,8 @@ const KDA: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_
 const KDA_LIVE: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_log", "dt_bias", "o_norm",
     "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch", "live_rows_ptr"];
 
-fn check_live_rows_ptr(ptr: *const u32) -> Result<*mut c_void> {
-    if ptr.is_null() || !(ptr as usize).is_multiple_of(4) {
-        return Err(KimiSplitError::Invalid("unaligned or null live_rows_ptr"));
-    }
-    Ok(ptr.cast_mut().cast())
+impl From<InvalidLiveRowsPtr> for KimiSplitError {
+    fn from(err: InvalidLiveRowsPtr) -> Self { Self::Invalid(err.0) }
 }
 
 pub struct KimiMlaSplit<'a> {
@@ -569,6 +566,8 @@ mod tests {
         assert!(check_live_rows_ptr(std::ptr::null()).is_err());
         assert!(check_live_rows_ptr(0x1002usize as *const u32).is_err());
         assert!(check_live_rows_ptr(0x1004usize as *const u32).is_ok());
+        assert!(matches!(KimiSplitError::from(check_live_rows_ptr(0x1002usize as *const u32).unwrap_err()),
+            KimiSplitError::Invalid("unaligned or null live_rows_ptr")));
     }
 
     #[test]

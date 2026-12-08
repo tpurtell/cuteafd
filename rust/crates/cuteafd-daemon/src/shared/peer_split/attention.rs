@@ -359,9 +359,9 @@ pub(crate) fn context_decode(exchange: &ContextExchange<'_>, rank: usize, contex
 }
 
 /// Zero-waste `*live_rows_ptr` variant of [`context_decode`]: when `live_rows_ptr` is
-/// `Some(ptr)` (non-null), query, candidate, and partial pushes copy only rows
-/// `0..min(rows, *ptr)` via row-wise live copies while preserving the exact publication/wait
-/// ordering of [`context_decode`]. `None` or a null pointer delegates to [`context_decode`].
+/// `Some(ptr)`, requires `ptr` to be non-null (failing closed on `Some(null)`) and copies
+/// only rows `0..min(rows, *ptr)` via row-wise live copies while preserving the exact
+/// publication/wait ordering of [`context_decode`]. `None` delegates to [`context_decode`].
 ///
 /// # Safety
 /// When `live_rows_ptr` is `Some(ptr)` and non-null, `ptr` must point to an initialized
@@ -378,9 +378,12 @@ unsafe fn context_decode_live_with<E: ContextExchangeBackend + ?Sized>(
     exchange: &E, rank: usize, context_index: usize, lane: usize, rows: usize,
     live_rows_ptr: Option<*const u32>, kernels: &mut impl ContextKernels,
 ) -> Result<()> {
-    match live_rows_ptr.filter(|ptr| !ptr.is_null()) {
-        Some(live_rows_ptr) => context_decode_with(
-            &LiveContextExchange { exchange, live_rows_ptr }, rank, context_index, lane, rows, kernels),
+    match live_rows_ptr {
+        Some(live_rows_ptr) => {
+            ensure!(!live_rows_ptr.is_null(), "context_decode_live requires a non-null live_rows_ptr");
+            context_decode_with(
+                &LiveContextExchange { exchange, live_rows_ptr }, rank, context_index, lane, rows, kernels)
+        }
         None => context_decode_with(
             &FixedContextExchange { exchange }, rank, context_index, lane, rows, kernels),
     }
@@ -1440,12 +1443,12 @@ pub(crate) mod tests {
             "combine1,4".to_owned(),
         ]);
 
-        // 3. Both `Some(null)` and `None` fall back cleanly to the fixed push variants
-        //    for both `width: None` and `width: Some(192)` with identical waits and order.
-        for fallback in [Some(std::ptr::null()), None] {
+        // 3. `None` falls back cleanly to the fixed push variants for both
+        //    `width: None` and `width: Some(192)` with identical waits and order.
+        {
             let rec_default = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: true, query_width: None };
             // SAFETY: recording mock never dereferences synthetic pointers.
-            unsafe { context_decode_live_with(&rec_default, 0, 0, 0, 8, fallback, &mut &rec_default).unwrap(); }
+            unsafe { context_decode_live_with(&rec_default, 0, 0, 0, 8, None, &mut &rec_default).unwrap(); }
             assert_eq!(rec_default.calls.into_inner(), vec![
                 "produce",
                 "push-q-fixed:0:0:0x100:64:8",
@@ -1463,7 +1466,7 @@ pub(crate) mod tests {
 
             let rec_width = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: false, query_width: Some(192) };
             // SAFETY: recording mock never dereferences synthetic pointers.
-            unsafe { context_decode_live_with(&rec_width, 1, 1, 0, 12, fallback, &mut &rec_width).unwrap(); }
+            unsafe { context_decode_live_with(&rec_width, 1, 1, 0, 12, None, &mut &rec_width).unwrap(); }
             assert_eq!(rec_width.calls.into_inner(), vec![
                 "produce",
                 "push-q-width-fixed:1:1:0x100:64:12:192",
@@ -1475,6 +1478,17 @@ pub(crate) mod tests {
                 "wait-partial:1:1",
                 "combine3,2",
             ]);
+        }
+
+        // 4. `Some(null)` fails closed without invoking any kernel or exchange push.
+        {
+            let rec_null = BackendRecorder { calls: RefCell::new(Vec::new()), indexer: true, query_width: None };
+            // SAFETY: null pointer rejected before any dereference or dispatch.
+            let err = unsafe {
+                context_decode_live_with(&rec_null, 0, 0, 0, 8, Some(std::ptr::null()), &mut &rec_null)
+            }.unwrap_err().to_string();
+            assert!(err.contains("non-null live_rows_ptr"), "{err}");
+            assert!(rec_null.calls.into_inner().is_empty(), "Some(null) must not invoke kernels or exchange");
         }
     }
 
