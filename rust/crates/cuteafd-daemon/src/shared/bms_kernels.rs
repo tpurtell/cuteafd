@@ -431,6 +431,7 @@ impl<'a> RankSealer<'a> {
         ensure!(MlaBmsProgram::Seal.scalars_valid(&[staging_slot_stride, 0, 1]),
             "MLA BMS staging slot stride {staging_slot_stride} is not a multiple of 8 BF16 spanning one slot's {} rows",
             KV_BMS_SEAL_ROWS);
+        for layer in layers.iter().flatten() { require_local_bank(device.id, &layer.bank, "seal")?; }
         let stride = seals.owner.page().stride();
         let layers = layers.into_iter().map(|layer| layer.map_or(Ok(Vec::new()), |layer| {
             ensure!(layer.bank.bytes % stride == 0, "MLA BMS bank of {} B is not whole {stride} B pages", layer.bank.bytes);
@@ -567,6 +568,8 @@ pub(crate) struct MlaSeals<'a> {
 /// after its BF16 latent pre-pass.
 pub(crate) struct MlaOpenWrite<'a> {
     owner: MlaSealOwner,
+    /// The device the program is bound on, which holds every bank it writes.
+    device: i32,
     program: BoundProgram<'a>,
 }
 
@@ -585,6 +588,7 @@ impl MlaOpenWrite<'_> {
     pub(crate) unsafe fn launch(&self, latent: *mut c_void, rope: *mut c_void, bank: Buffer, staging: *mut c_void,
         physical_slots: *mut c_void, staging_slots: *mut c_void, staging_slot_stride: i64, rows: usize, stream: *mut c_void)
         -> Result<()> {
+        require_local_bank(self.device, &bank, "open-page write")?;
         let stride = self.owner.page().stride();
         ensure!(bank.bytes > 0 && bank.bytes % stride == 0, "MLA BMS bank of {} B is not whole {stride} B pages", bank.bytes);
         let (pages, rows) = (i64::try_from(bank.bytes / stride)?, i32::try_from(rows)?);
@@ -594,6 +598,14 @@ impl MlaOpenWrite<'_> {
         unsafe { self.program.launch(&[latent, rope, bank.ptr, staging, physical_slots, staging_slots],
             &[Scalar::I64(staging_slot_stride), Scalar::I64(pages), Scalar::I32(rows)], stream) }
     }
+}
+
+/// A local MLA BMS launch (`launch`, a seal) on `device` takes a bank of that device: the
+/// shared contract of [`MlaOpenWrite::launch`] and [`RankSealer::mla`], checked. A bank on
+/// another device is refused, never written by P2P.
+fn require_local_bank(device: i32, bank: &Buffer, launch: &str) -> Result<()> {
+    ensure!(bank.device_id == device, "MLA BMS {launch} on device {device} into a bank on device {}", bank.device_id);
+    Ok(())
 }
 
 /// The three bound programs of one latent page geometry ([`MlaBmsProgram::ALL`]).
@@ -628,7 +640,7 @@ pub(crate) fn bind_mla<'a>(device: Device<'a>, programs: &Programs<'a>, names: &
     device.run(|| {
         let [open_write, staging, from_rows] = MlaBmsProgram::ALL;
         let bound = |index: usize, program: MlaBmsProgram| programs.bound(&names[index], program.pointers());
-        Ok(MlaPrograms { open_write: MlaOpenWrite { owner, program: bound(0, open_write)? },
+        Ok(MlaPrograms { open_write: MlaOpenWrite { owner, device: device.id, program: bound(0, open_write)? },
             seals: MlaSeals { owner, staging: bound(1, staging)?, from_rows: bound(2, from_rows)? } })
     })
 }
@@ -710,6 +722,18 @@ pub(crate) fn mla_fixture_spec(name: &str) -> cuteafd_ffi::programs::ProgramSpec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local MLA BMS launches (`MlaOpenWrite::launch`, `RankSealer::mla`) refuse a bank on
+    /// another device.
+    #[test]
+    fn local_bms_launches_refuse_a_foreign_device_bank() {
+        let bank = |device_id| Buffer { ptr: 0x1000 as *mut c_void, bytes: 27712, device_id, flags: 0 };
+        assert!(require_local_bank(0, &bank(0), "seal").is_ok());
+        assert!(require_local_bank(1, &bank(1), "open-page write").is_ok());
+        let error = require_local_bank(0, &bank(1), "seal").unwrap_err().to_string();
+        assert_eq!(error, "MLA BMS seal on device 0 into a bank on device 1");
+        assert!(require_local_bank(1, &bank(0), "open-page write").is_err());
+    }
 
     #[test]
     fn absent_kernels_refuse_with_every_missing_name() {
