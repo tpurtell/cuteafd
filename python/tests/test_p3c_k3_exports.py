@@ -276,3 +276,38 @@ def test_mimo_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkey
     assert not any("i4m" in name for name in twins)
     if family in ("mimop", "mimop2"):
         assert "full_qkv_post_kv_i4_live" in twins
+
+
+@pytest.mark.parametrize("family", ("muse", "muse2"))
+def test_muse_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkeypatch, family):
+    """A pin with the Muse BMS kernels adds, per BMS value, the full-layer writer and readers
+    under the value's suffix and both seals, exactly the names the daemon binds
+    (`muse_spark/programs.rs` `bms_programs`), single-split; a pin without them adds none."""
+    m, _ = exporter
+    heads = 64 if family == "muse2" else 128
+    _, without = worklist(m, family, True)
+    assert not any("i4m" in name for _, name, *_ in without)
+
+    def seals(*, heads):
+        prefix = "muse" if heads == 128 else "muse2"
+        return {f"{prefix}_{stem}_kv_{kv.replace(':', '_')}": (lambda stem=stem, kv=kv: (heads, stem, kv))
+                for kv in ("i4m", "i8:i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(sys.modules["b12x.integration.cuteafd.muse"], "muse_bms_seal_programs", seals, raising=False)
+    _, entries = worklist(m, family, True)
+    added = {name: (meta, build) for _, name, _, meta, build in entries if "i4m" in name}
+    expected = {}
+    for kv in ("i4m", "i8:i4m"):
+        tag = "_kv_" + kv.replace(":", "_")
+        expected["qk_norm_nope_full" + tag] = (heads, "full", kv)
+        for route in ("prefill", "decode"):
+            expected[f"attention_full_{route}{tag}"] = (heads, "full", route, 64, 2112, kv, 1, 0)
+        for stem in ("bms_seal", "bms_seal_from"):
+            expected[stem + tag] = (heads, stem, kv)
+    assert {name: build() for name, (_, build) in added.items()} == expected
+    assert all(meta["kv_cache"] in ("i4m", "i8:i4m") and "max_splits" not in meta for meta, _ in added.values())
+    # The worklist names them under the family prefix the daemon binds.
+    assert {m.program_stem(family, name, name) for name in added} == {f"{family}_{name}" for name in expected}
+    # The legacy shipping worklist never carries them.
+    _, legacy = worklist(m, family, False)
+    assert not any("i4m" in name for _, name, *_ in legacy)

@@ -72,8 +72,8 @@ impl<'a> RankBms<'a> {
         }
         let allocate = |bytes: u64, tag| -> Result<Allocation<'a>> { Allocation::new(device, usize::try_from(bytes)?, tag) };
         Ok(Self { plan, staging: allocate(staging.bytes, Tag::kv("muse/kv-bms-open-pages"))?,
-            seal_list: allocate(seal_list.bytes, Tag::workspace("muse/kv-bms-seal-list"))?,
-            launch_rows: allocate(launch_rows.bytes, Tag::workspace("muse/kv-bms-launch-rows"))? })
+            seal_list: allocate(seal_list.bytes, Tag::kv("muse/kv-bms-seal-list"))?,
+            launch_rows: allocate(launch_rows.bytes, Tag::kv("muse/kv-bms-launch-rows"))? })
     }
 
     /// The named device owners, as the startup census lists them.
