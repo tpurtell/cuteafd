@@ -6,7 +6,9 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
+import signal
 import socketserver
 import subprocess
 import sys
@@ -635,6 +637,8 @@ def test_dry_run_prints_json_plan_without_touching_disk_or_hardware(tmp_path: Pa
     plan = json.loads(capsys.readouterr().out)
     assert plan["wip_slot"] == "agy-m2d-dry"
     assert plan["nonce_seed"] == "dry-seed-407"
+    assert plan["host_cache_placement_supported"] is True
+    assert plan["host_cache_placement_detail"] == "ok"
     assert plan["stages"] == ["g2-engram", "g3-hostcache", "g4-hygiene"]
     assert len(plan["g2_arms"]) == 3
     assert len(plan["g3_arms"]) == 2
@@ -1251,10 +1255,18 @@ def test_g4_exact_refusal_matching_rejects_unknown_keys_and_generic_errors():
         is False
     )
 
-    # Exact launcher/planner/daemon refusal messages MUST pass.
+    # Exact launcher/planner/daemon refusal messages MUST pass (both bash launcher and Rust FromStr paths).
     valid_cases = [
         ("ENGRAM_PLACEMENT must be auto, local or spark", mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT),
+        (
+            "invalid ENGRAM_PLACEMENT `invalid_mode`: must be auto, local, or spark",
+            mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT,
+        ),
         ("HOST_CACHE_PLACEMENT must be auto, local or spark", mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT),
+        (
+            "invalid HOST_CACHE_PLACEMENT `invalid_mode`: must be auto, local, or spark",
+            mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT,
+        ),
         ("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on", mod.EXACT_REFUSAL_ENGRAM_WARM_CONFLICT),
         ("ENGRAM_PLACEMENT=spark requires at least one Spark rank", mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
         ("planner requested more Spark ranks than configured: 6 > 0", mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS),
@@ -1262,6 +1274,10 @@ def test_g4_exact_refusal_matching_rejects_unknown_keys_and_generic_errors():
         ("HOST_CACHE_PLACEMENT=spark requires at least one Spark peer", mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS),
         (
             "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
+            mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
+        ),
+        (
+            "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
             mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
         ),
         (
@@ -1273,6 +1289,135 @@ def test_g4_exact_refusal_matching_rejects_unknown_keys_and_generic_errors():
         out = mod.evaluate_fail_closed_output(1, msg, patterns)
         assert out["passed"] is True, f"expected exact refusal to pass: {msg!r}"
         assert out["forbidden_error_matched"] is None
+
+    # Compound Rust FromStr patterns must reject cross-key, partial, and reversed-order fragments.
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "invalid HOST_CACHE_PLACEMENT `invalid_mode`: must be auto, local, or spark",
+            mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT,
+        )["passed"]
+        is False
+    )
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "invalid ENGRAM_PLACEMENT `invalid_mode`: must be auto, local, or spark",
+            mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT,
+        )["passed"]
+        is False
+    )
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "`: must be auto, local, or spark` invalid ENGRAM_PLACEMENT `bogus`",
+            mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT,
+        )["passed"]
+        is False
+    )
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "invalid ENGRAM_PLACEMENT `bogus` (truncated without allowed values)",
+            mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT,
+        )["passed"]
+        is False
+    )
+
+
+def test_check_host_cache_placement_support_live_and_bash_fixtures(tmp_path: Path):
+    """I1: Real bash probe succeeds live against #473 release-common.sh and fails closed on missing key/function."""
+    mod = load_module()
+
+    # Live check against this rebased worktree (origin/dev with #473).
+    live_ok, live_detail = mod.check_host_cache_placement_support(ROOT)
+    assert live_ok is True, f"expected live repo release-common.sh to support HOST_CACHE_PLACEMENT: {live_detail}"
+    assert live_detail == "ok"
+
+    # Fixture lacking HOST_CACHE_PLACEMENT (even with comment trap) must return False.
+    no_key_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=False)
+    ok_no_key, detail_no_key = mod.check_host_cache_placement_support(no_key_repo)
+    assert ok_no_key is False
+    assert "#473" in detail_no_key
+
+    # Fixture lacking release_known_key() completely must return False.
+    no_fn_repo = tmp_path / "repo-no-fn"
+    (no_fn_repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    (no_fn_repo / "scripts" / "lib" / "release-common.sh").write_text(
+        "#!/usr/bin/env bash\n# HOST_CACHE_PLACEMENT without release_known_key\nother_helper() { return 0; }\n",
+        encoding="utf-8",
+    )
+    ok_no_fn, detail_no_fn = mod.check_host_cache_placement_support(no_fn_repo)
+    assert ok_no_fn is False
+    assert "#473" in detail_no_fn
+
+    # Fixture with indented closing brace (non-column-0) proves real bash evaluation beats fragile regexes.
+    indented_repo = tmp_path / "repo-indented"
+    (indented_repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    (indented_repo / "scripts" / "lib" / "release-common.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "  release_known_key() {\n"
+        '    case "$1" in\n'
+        "      HOST_CACHE_PLACEMENT) return 0 ;; # real key\n"
+        "      *) return 1 ;;\n"
+        "    esac\n"
+        "  }\n",
+        encoding="utf-8",
+    )
+    ok_indented, detail_indented = mod.check_host_cache_placement_support(indented_repo)
+    assert ok_indented is True, detail_indented
+    assert detail_indented == "ok"
+
+
+def test_refusal_patterns_exist_verbatim_in_live_repo_sources():
+    """I2: Assert every G4 refusal pattern exists verbatim in the live launcher and Rust daemon/core sources."""
+    mod = load_module()
+
+    run_family_src = (ROOT / "scripts/launch/run-family.sh").read_text(encoding="utf-8")
+    release_common_src = (ROOT / "scripts/lib/release-common.sh").read_text(encoding="utf-8")
+    remote_arena_rs = (ROOT / "rust/crates/cuteafd-core/src/remote_arena.rs").read_text(encoding="utf-8")
+    loader_v41_admission_rs = (
+        ROOT / "rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs"
+    ).read_text(encoding="utf-8")
+    daemon_v41_admission_rs = (
+        ROOT / "rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve/admission.rs"
+    ).read_text(encoding="utf-8")
+    host_copy_rs = (ROOT / "rust/crates/cuteafd-daemon/src/shared/prefix/host_copy.rs").read_text(encoding="utf-8")
+
+    # Direct checks against scripts/launch/run-family.sh and rust/crates/cuteafd-core/src/remote_arena.rs.
+    assert "ENGRAM_PLACEMENT must be auto, local or spark" in run_family_src
+    assert "HOST_CACHE_PLACEMENT must be auto, local or spark" in run_family_src
+    assert "HOST_CACHE_PLACEMENT must be auto, local or spark" in release_common_src
+    assert "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on" in run_family_src
+    assert 'invalid ENGRAM_PLACEMENT `{other}`: must be auto, local, or spark' in remote_arena_rs
+    assert 'invalid HOST_CACHE_PLACEMENT `{other}`: must be auto, local, or spark' in remote_arena_rs
+
+    # Every single pattern (and every fragment of every compound pattern) across all 5 refusal tuples must
+    # appear verbatim in the live shipped sources so the harness can never drift from emitted messages.
+    shipped_corpus = "\n".join(
+        [
+            run_family_src,
+            release_common_src,
+            remote_arena_rs,
+            loader_v41_admission_rs,
+            daemon_v41_admission_rs,
+            host_copy_rs,
+        ]
+    )
+    all_groups = (
+        mod.EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT,
+        mod.EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT,
+        mod.EXACT_REFUSAL_ENGRAM_WARM_CONFLICT,
+        mod.EXACT_REFUSAL_ENGRAM_MISSING_PEERS,
+        mod.EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS,
+    )
+    for group in all_groups:
+        assert group, "refusal pattern group must not be empty"
+        for pat in group:
+            fragments = (pat,) if isinstance(pat, str) else tuple(pat)
+            assert fragments
+            for frag in fragments:
+                assert frag in shipped_corpus, f"refusal fragment not found verbatim in live sources: {frag!r}"
 
 
 def test_host_cache_placement_preflight_fails_closed_predating_473(tmp_path: Path):
@@ -1549,6 +1694,232 @@ def test_g4_executes_container_probes_when_spark_image_set(tmp_path: Path):
     by_host = {p["host"]: p for p in g4_fail["container_probes"]}
     assert by_host["spark-0"]["passed"] is False and by_host["spark-0"]["returncode"] == 125
     assert by_host["spark-1"]["passed"] is False and by_host["spark-1"]["timed_out"] is True
+
+
+def test_keyboard_interrupt_and_sigterm_mid_stage_tears_down_and_seals_artifacts(tmp_path: Path):
+    """I3: KeyboardInterrupt (including SIGTERM handler in main) must tear down, record teardown_events, break, and seal."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "sigint-sealed-out"
+    stopped_cmds: list[list[str]] = []
+    stages_started: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0].endswith("stop.sh") or (cmd_list[0] == "docker" and "rm" in cmd_list) or (
+            cmd_list[0] == "ssh" and "docker rm -f" in cmd_list[-1]
+        ):
+            stopped_cmds.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
+        if cmd_list[0].endswith("run.sh"):
+            # Simulate SIGTERM/KeyboardInterrupt mid-launch after stop commands are registered.
+            stages_started.append("g2-run")
+            raise KeyboardInterrupt("received signal 15")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-sigterm",
+            "--stages",
+            "g2-engram,g3-hostcache,g4-hygiene",
+            "--nonce-seed",
+            "sigterm-seed-407",
+            "--instance",
+            "qualsigterm",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sigterm-sess", env={}, repo_root=fake_repo)
+    tracker = mod.TeardownTracker(run_subprocess=fake_run)
+    results = mod.run_qualification(plan, teardown_tracker=tracker, repo_root=fake_repo, run_subprocess=fake_run)
+
+    # Interrupted mid-G2: FAIL verdict, remaining stages skipped cleanly, teardown executed and recorded.
+    assert results["overall_verdict"] == "FAIL"
+    assert results["interrupted"] is True
+    assert list(results["stages"].keys()) == ["g2-engram"]
+    g2 = results["stages"]["g2-engram"]
+    assert g2["verdict"] == "FAIL"
+    assert g2["error"]["type"] == "KeyboardInterrupt"
+    assert "received signal 15" in g2["error"]["message"]
+    assert g2["teardown_ok"] is True
+    assert len(g2["teardown_events"]) >= 4
+    assert any(c[0].endswith("stop.sh") for c in stopped_cmds)
+    assert any(c == ["docker", "rm", "-f", "cuteafd-coordinator-qualsigterm"] for c in stopped_cmds)
+
+    # Sealed artifacts MUST all exist and validate against SHA256SUMS.
+    expected_files = ["manifest.json", "g2-engram.json", "results.json", "REPORT.md", "SHA256SUMS"]
+    for name in expected_files:
+        assert (out_dir / name).is_file(), f"missing sealed artifact {name}"
+    sums = (out_dir / "SHA256SUMS").read_text(encoding="utf-8").strip().splitlines()
+    assert len(sums) == len(expected_files) - 1
+    for line in sums:
+        digest, fname = line.split("  ", 1)
+        assert hashlib.sha256((out_dir / fname).read_bytes()).hexdigest() == digest
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "`FAIL`" in report_text
+    assert "KeyboardInterrupt" in report_text
+    assert "**Stage Exception Teardown:** `PASS`" in report_text
+
+    # Also verify real SIGTERM delivered through main()'s signal handler seals artifacts and returns exit code 1.
+    out_dir_sigterm = tmp_path / "main-sigterm-out"
+    orig_g2 = mod.run_g2_engram_stage
+    orig_gpu_inv = mod.query_gpu_inventory
+    sigterm_stops: list[list[str]] = []
+
+    def fake_stage_sigterm(p, client, trk, **kwargs):
+        trk.register_stop("stop:sigterm-test", ["true"])
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM should have interrupted stage")
+
+    def fake_run_sigterm(cmd, **kwargs):
+        sigterm_stops.append([str(x) for x in cmd])
+        return subprocess.CompletedProcess([str(x) for x in cmd], 0, "", "")
+
+    orig_run_qual = mod.run_qualification
+
+    def wrapped_run_qual(p, **kwargs):
+        kwargs["run_subprocess"] = fake_run_sigterm
+        return orig_run_qual(p, **kwargs)
+
+    mod.run_g2_engram_stage = fake_stage_sigterm
+    mod.query_gpu_inventory = lambda **kwargs: []
+    mod.run_qualification = wrapped_run_qual
+    try:
+        rc = mod.main(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-sigterm-cli",
+                "--stages",
+                "g2-engram,g4-hygiene",
+                "--nonce-seed",
+                "sigterm-cli-seed",
+                "--allow-unleased",
+                "--output-dir",
+                str(out_dir_sigterm),
+            ],
+            repo_root=fake_repo,
+        )
+    finally:
+        mod.run_g2_engram_stage = orig_g2
+        mod.query_gpu_inventory = orig_gpu_inv
+        mod.run_qualification = orig_run_qual
+
+    assert rc == 1
+    assert sigterm_stops == [["true"]]
+    for name in ("manifest.json", "g2-engram.json", "results.json", "REPORT.md", "SHA256SUMS"):
+        assert (out_dir_sigterm / name).is_file()
+    sigterm_res = json.loads((out_dir_sigterm / "results.json").read_text(encoding="utf-8"))
+    assert sigterm_res["overall_verdict"] == "FAIL"
+    assert sigterm_res["interrupted"] is True
+    assert list(sigterm_res["stages"].keys()) == ["g2-engram"]
+    assert sigterm_res["stages"]["g2-engram"]["error"]["type"] == "KeyboardInterrupt"
+    assert sigterm_res["stages"]["g2-engram"]["teardown_ok"] is True
+    assert len(sigterm_res["stages"]["g2-engram"]["teardown_events"]) == 1
+
+
+def test_stage_exception_failed_teardown_recorded_and_surfaced_in_report(tmp_path: Path):
+    """N1: A failed teardown_all() after a stage exception sets teardown_ok=False and surfaces in REPORT.md."""
+    mod = load_module()
+    cfg = write_sample_config(tmp_path, spark_count=2)
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    out_dir = tmp_path / "stage-exc-td-fail-out"
+
+    def fake_run(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0].endswith("run.sh"):
+            raise RuntimeError("synthetic mid-stage launch boom")
+        if cmd_list[0].endswith("stop.sh"):
+            return subprocess.CompletedProcess(cmd_list, 1, "", "stop.sh failed: stuck coordinator container\n")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-td-exc",
+            "--stages",
+            "g2-engram",
+            "--nonce-seed",
+            "td-exc-seed-407",
+            "--instance",
+            "qualtdexc",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="td-exc-sess", env={}, repo_root=fake_repo)
+    results = mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=fake_run)
+
+    assert results["overall_verdict"] == "FAIL"
+    g2 = results["stages"]["g2-engram"]
+    assert g2["verdict"] == "FAIL"
+    assert g2["error"]["type"] == "RuntimeError"
+    assert g2["teardown_ok"] is False
+    assert len(g2["teardown_events"]) >= 4
+    assert any(
+        not ev["ok"] and "stuck coordinator container" in ev.get("stderr_tail", "") for ev in g2["teardown_events"]
+    )
+    report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "**Stage Exception Teardown:** `FAIL`" in report_text
+    assert "stuck coordinator container" in report_text
+    assert (out_dir / "SHA256SUMS").is_file()
+
+    # Also cover a direct outer-except teardown failure where no inner finally ran before raising.
+    out_dir_outer = tmp_path / "stage-exc-outer-td-fail-out"
+    orig_g2 = mod.run_g2_engram_stage
+
+    def fake_stage_direct_raise(p, client, trk, **kwargs):
+        trk.register_stop("stop:outer-fail", ["stop-outer"])
+        raise RuntimeError("outer crash before inner teardown")
+
+    def fake_run_outer(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list == ["stop-outer"]:
+            return subprocess.CompletedProcess(cmd_list, 2, "", "outer teardown failed: busy device\n")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    mod.run_g2_engram_stage = fake_stage_direct_raise
+    try:
+        plan_outer = mod.build_qual_plan(
+            mod.build_parser().parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--wip",
+                    "agy-td-outer",
+                    "--stages",
+                    "g2-engram",
+                    "--nonce-seed",
+                    "td-outer-seed-407",
+                    "--output-dir",
+                    str(out_dir_outer),
+                ]
+            ),
+            session_id="td-outer-sess",
+            env={},
+            repo_root=fake_repo,
+        )
+        res_outer = mod.run_qualification(plan_outer, repo_root=fake_repo, run_subprocess=fake_run_outer)
+    finally:
+        mod.run_g2_engram_stage = orig_g2
+
+    g2_outer = res_outer["stages"]["g2-engram"]
+    assert g2_outer["verdict"] == "FAIL"
+    assert g2_outer["teardown_ok"] is False
+    assert len(g2_outer["teardown_events"]) == 1
+    assert "busy device" in g2_outer["teardown_events"][0].get("stderr_tail", "")
+    outer_report = (out_dir_outer / "REPORT.md").read_text(encoding="utf-8")
+    assert "**Stage Exception Teardown:** `FAIL`" in outer_report
+    assert "busy device" in outer_report
+    assert (out_dir_outer / "SHA256SUMS").is_file()
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():

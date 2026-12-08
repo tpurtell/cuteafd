@@ -94,34 +94,51 @@ PRIOR_ARTIFACTS: tuple[str, ...] = (
     "SHA256SUMS",
 )
 
-# Exact launcher/planner/daemon refusal substrings (matching run-family.sh, release-common.sh,
-# cuteafd-loader/src/placement/families/deepseek_v41/admission.rs, v41_native_serve/admission.rs,
-# and shared/prefix/host_copy.rs). Never match generic words ("Spark", "peer", "fit", "refused")
-# or bare configuration key names alone.
-EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT: tuple[str, ...] = (
+# Exact launcher/planner/daemon refusal patterns (matching run-family.sh, release-common.sh,
+# cuteafd-core/src/remote_arena.rs, cuteafd-loader/src/placement/families/deepseek_v41/admission.rs,
+# v41_native_serve/admission.rs, and shared/prefix/host_copy.rs). Each entry is either a single
+# verbatim substring or an ordered tuple of verbatim substrings that must all appear in order.
+# Never match generic words ("Spark", "peer", "fit", "refused") or bare configuration key names alone.
+RefusalPattern = str | Sequence[str]
+
+EXACT_REFUSAL_INVALID_ENGRAM_PLACEMENT: tuple[RefusalPattern, ...] = (
+    # scripts/launch/run-family.sh (`launch_deepseek_v41`)
     "ENGRAM_PLACEMENT must be auto, local or spark",
+    # rust/crates/cuteafd-core/src/remote_arena.rs (`EngramPlacementMode::from_str`)
+    ("invalid ENGRAM_PLACEMENT `", "`: must be auto, local, or spark"),
 )
-EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT: tuple[str, ...] = (
+EXACT_REFUSAL_INVALID_HOST_CACHE_PLACEMENT: tuple[RefusalPattern, ...] = (
+    # scripts/launch/run-family.sh & scripts/lib/release-common.sh
     "HOST_CACHE_PLACEMENT must be auto, local or spark",
+    # rust/crates/cuteafd-core/src/remote_arena.rs (`HostCachePlacementMode::from_str`)
+    ("invalid HOST_CACHE_PLACEMENT `", "`: must be auto, local, or spark"),
 )
-EXACT_REFUSAL_ENGRAM_WARM_CONFLICT: tuple[str, ...] = (
+EXACT_REFUSAL_ENGRAM_WARM_CONFLICT: tuple[RefusalPattern, ...] = (
+    # scripts/launch/run-family.sh, cuteafd-loader admission.rs & engram_pipeline.rs
     "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on",
 )
-EXACT_REFUSAL_ENGRAM_MISSING_PEERS: tuple[str, ...] = (
+EXACT_REFUSAL_ENGRAM_MISSING_PEERS: tuple[RefusalPattern, ...] = (
+    # rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs
     "ENGRAM_PLACEMENT=spark requires at least one Spark rank",
     "ENGRAM_PLACEMENT=spark refused:",
+    # rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve/admission.rs
     "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers",
+    # scripts/launch/run-family.sh
     "planner requested more Spark ranks than configured:",
+    # rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs
     "mandatory V4.1 expert prefix does not fit",
-    "has no local expert arena for these experts and no Spark destination",
 )
-EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS: tuple[str, ...] = (
+EXACT_REFUSAL_HOST_CACHE_MISSING_PEERS: tuple[RefusalPattern, ...] = (
+    # rust/crates/cuteafd-daemon/src/shared/prefix/host_copy.rs & v41_native_serve/admission.rs
     "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer",
     "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
+    # rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve/admission.rs
     "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
     "HOST_CACHE_PLACEMENT=spark refused:",
     "V4.1 remote layers, Remote Engram, and HOST_CACHE_PLACEMENT=spark require Spark peers",
+    # scripts/launch/run-family.sh
     "planner requested more Spark ranks than configured:",
+    # rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs
     "mandatory V4.1 expert prefix does not fit",
 )
 
@@ -238,7 +255,7 @@ class FailClosedCheckSpec:
     description: str
     command: list[str]
     env: dict[str, str]
-    expected_error_patterns: list[str]
+    expected_error_patterns: list[RefusalPattern]
     live_launch: bool = False
     requires_host_cache_placement: bool = False
 
@@ -281,6 +298,8 @@ class QualPlan:
     strict_zero_power_cap: bool = False
     max_host_load_ratio: float = 0.0
     memory_leak_tolerance_bytes: int = 0
+    host_cache_placement_supported: bool = False
+    host_cache_placement_detail: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -565,34 +584,64 @@ def validate_host_cache_bytes(value: str, *, require_enabled: bool = False) -> s
 
 
 def check_host_cache_placement_support(repo_root: Path = REPO_ROOT) -> tuple[bool, str]:
-    """Verifies `scripts/lib/release-common.sh` recognizes `HOST_CACHE_PLACEMENT` (#473 dependency)."""
+    """Verifies `scripts/lib/release-common.sh` recognizes `HOST_CACHE_PLACEMENT` (#473 dependency) via real bash."""
     release_common = repo_root / "scripts" / "lib" / "release-common.sh"
     if not release_common.is_file():
         return (
             False,
             f"missing launcher library {release_common}; cannot verify HOST_CACHE_PLACEMENT support (#473 dependency)",
         )
-    text = release_common.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"^release_known_key\s*\(\)\s*\{(.*?)^\}", text, re.MULTILINE | re.DOTALL)
-    if not match:
-        return (
-            False,
-            f"release_known_key() not found in {release_common}; cannot verify HOST_CACHE_PLACEMENT support (#473 dependency)",
+    try:
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1" && declare -F release_known_key >/dev/null && release_known_key HOST_CACHE_PLACEMENT',
+                "_",
+                str(release_common),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
-    uncommented = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
-    if not re.search(r"\bHOST_CACHE_PLACEMENT\b", uncommented):
+    except (OSError, subprocess.SubprocessError) as exc:
         return (
             False,
-            f"HOST_CACHE_PLACEMENT is not recognized by release_known_key() in {release_common}; "
+            f"failed to probe release_known_key() in {release_common} via bash ({type(exc).__name__}: {exc}); "
+            "cannot verify HOST_CACHE_PLACEMENT support (#473 dependency)",
+        )
+    if proc.returncode != 0:
+        stderr_tail = (proc.stderr or "").strip()[-200:]
+        detail_suffix = f" ({stderr_tail})" if stderr_tail else ""
+        return (
+            False,
+            f"HOST_CACHE_PLACEMENT is not recognized by release_known_key() in {release_common}{detail_suffix}; "
             "this checkout predates #473 (rebase onto or merge #473 before running G3 or G4 HOST_CACHE_PLACEMENT checks)",
         )
     return True, "ok"
 
 
+def _match_refusal_pattern(lowered_output: str, pattern: RefusalPattern) -> str | None:
+    if isinstance(pattern, str):
+        return pattern if pattern.lower() in lowered_output else None
+    parts = [p for p in pattern if p]
+    if not parts:
+        return None
+    cursor = 0
+    for part in parts:
+        idx = lowered_output.find(part.lower(), cursor)
+        if idx < 0:
+            return None
+        cursor = idx + len(part)
+    return " ... ".join(parts)
+
+
 def evaluate_fail_closed_output(
     returncode: int,
     combined_output: str,
-    expected_patterns: Sequence[str],
+    expected_patterns: Sequence[RefusalPattern],
     *,
     forbidden_patterns: Sequence[str] = FORBIDDEN_REFUSAL_ERROR_PATTERNS,
 ) -> dict[str, Any]:
@@ -600,7 +649,11 @@ def evaluate_fail_closed_output(
     refused = returncode != 0
     lowered = combined_output.lower()
     forbidden_matched = next((pat for pat in forbidden_patterns if pat.lower() in lowered), None)
-    matched_pattern = next((pat for pat in expected_patterns if pat.lower() in lowered), None)
+    matched_pattern: str | None = None
+    for pat in expected_patterns:
+        matched_pattern = _match_refusal_pattern(lowered, pat)
+        if matched_pattern is not None:
+            break
     passed = refused and forbidden_matched is None and bool(expected_patterns) and matched_pattern is not None
     return {
         "refused_fail_closed": refused,
@@ -1095,6 +1148,7 @@ def build_qual_plan(
     )
 
     git_sha, git_dirty = git_provenance(repo_root)
+    hc_supported, hc_detail = check_host_cache_placement_support(repo_root)
     return QualPlan(
         schema_version=SCHEMA_VERSION,
         session_id=session_id,
@@ -1132,6 +1186,8 @@ def build_qual_plan(
         strict_zero_power_cap=args.strict_zero_power_cap,
         max_host_load_ratio=args.max_host_load_ratio,
         memory_leak_tolerance_bytes=args.memory_leak_tolerance_bytes,
+        host_cache_placement_supported=hc_supported,
+        host_cache_placement_detail=hc_detail,
     )
 
 
@@ -2196,8 +2252,14 @@ def _format_timeout_output(exc: subprocess.TimeoutExpired) -> str:
     return (_decode_proc_stream(exc.stderr) + "\n" + _decode_proc_stream(exc.stdout)).strip()
 
 
-def _format_stage_exception(stage: str, exc: Exception) -> dict[str, Any]:
+def _format_stage_exception(
+    stage: str,
+    exc: BaseException,
+    *,
+    teardown_events: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     tb_tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
+    events = list(teardown_events) if teardown_events is not None else []
     return {
         "stage": stage,
         "verdict": "FAIL",
@@ -2206,6 +2268,8 @@ def _format_stage_exception(stage: str, exc: Exception) -> dict[str, Any]:
             "message": str(exc),
             "traceback_tail": tb_tail,
         },
+        "teardown_events": events,
+        "teardown_ok": all(ev.get("ok", False) for ev in events),
     }
 
 
@@ -3047,6 +3111,12 @@ def _fmt(val: Any, suffix: str = "") -> str:
     return f"{val}{suffix}"
 
 
+def _md_code(text: str) -> str:
+    if "`" not in text:
+        return f"`{text}`"
+    return f"`` {text} ``"
+
+
 def _append_stage_error_lines(lines: list[str], stage_data: Mapping[str, Any]) -> bool:
     err = stage_data.get("error")
     if not isinstance(err, Mapping):
@@ -3057,6 +3127,18 @@ def _append_stage_error_lines(lines: list[str], stage_data: Mapping[str, Any]) -
             f"- **Stage Error (`{err.get('type', 'Exception')}`):** `{err.get('message', '')}`",
         ]
     )
+    if "teardown_events" in stage_data or "teardown_ok" in stage_data:
+        td_events = stage_data.get("teardown_events") or []
+        td_ok = bool(stage_data.get("teardown_ok", all(ev.get("ok", False) for ev in td_events)))
+        td_passed = sum(1 for ev in td_events if ev.get("ok", False))
+        lines.append(
+            f"- **Stage Exception Teardown:** `{'PASS' if td_ok else 'FAIL'}` "
+            f"({td_passed}/{len(td_events)} teardown command(s) succeeded)"
+        )
+        for ev in td_events:
+            if not ev.get("ok", False):
+                detail = ev.get("error") or ev.get("stderr_tail") or f"rc={ev.get('returncode')}"
+                lines.append(f"  - Failed teardown `{ev.get('label')}`: {_md_code(str(detail))}")
     tb = err.get("traceback_tail")
     if tb:
         lines.extend(["", "```text", str(tb).rstrip(), "```"])
@@ -3225,7 +3307,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             for chk in g4.get("fail_closed_checks") or []:
                 lines.append(
                     f"| `{chk['case_id']}` | {chk['returncode']} | {chk['refused_fail_closed']} | "
-                    f"`{chk.get('matched_pattern') or 'none'}` | {'PASS' if chk['passed'] else 'FAIL'} |"
+                    f"{_md_code(str(chk.get('matched_pattern') or 'none'))} | {'PASS' if chk['passed'] else 'FAIL'} |"
                 )
                 if chk.get("preflight_error"):
                     lines.append(f"  - `{chk['case_id']}` preflight error: `{chk['preflight_error']}`")
@@ -3319,9 +3401,11 @@ def run_qualification(
     stage_results: dict[str, Any] = {}
     written_files = ["manifest.json"]
 
+    interrupted = False
     try:
         for stage in plan.stages:
             stage_filename = f"{stage}.json"
+            stage_events_start = len(tracker.events)
             try:
                 if stage == "g2-engram":
                     res = run_g2_engram_stage(plan, client, tracker, run_subprocess=run_subprocess)
@@ -3342,12 +3426,17 @@ def run_qualification(
                     )
                 else:
                     raise ValueError(f"unsupported stage {stage!r}")
-            except Exception as exc:
+            except BaseException as exc:
                 tracker.teardown_all()
-                res = _format_stage_exception(stage, exc)
+                teardown_events = list(tracker.events[stage_events_start:])
+                res = _format_stage_exception(stage, exc, teardown_events=teardown_events)
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    interrupted = True
             stage_results[stage] = res
             _atomic_write_text(output_dir / stage_filename, json.dumps(res, indent=2, sort_keys=True) + "\n")
             written_files.append(stage_filename)
+            if interrupted:
+                break
     finally:
         # Unconditional safety net: tear down any remaining registered deployment even on BaseException.
         tracker.teardown_all()
@@ -3365,6 +3454,7 @@ def run_qualification(
         "session_id": plan.session_id,
         "completed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "overall_verdict": overall_verdict,
+        "interrupted": interrupted,
         "stages": stage_results,
         "teardown_events": tracker.events,
     }
