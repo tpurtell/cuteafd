@@ -791,7 +791,7 @@ def test_removed_kv_cache_spellings_are_unknown():
 
 def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
     assert KV_CACHES["GQA_KV_CACHE"]["Muse"].startswith("`i8` (default), `bf16`, `fp8` (opt-in),")
-    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"],
+    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m"],
                                        "SWA_KV_CACHE": ["i8", "bf16", "fp8"],
                                        "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert "distinct GQA/SWA" in KV_CACHES["SWA_KV_CACHE"]["Muse"]

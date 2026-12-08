@@ -230,6 +230,82 @@ mod tests {
         Ok(())
     }
 
+    /// BMS pages (RFC #402 G10 reconcile): on a manifest that exports their programs, the planner
+    /// and measured startup admit the identical placement for `i4m` and `i8:i4m`, every BMS owner
+    /// is a named KV item on each coordinator GPU, and no admitted byte is `other`.
+    #[test]
+    fn plan_equals_serve_admission_for_bms_pages_with_no_other_bytes() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        use cuteafd_loader::families::muse_spark::{cache::MuseKvFormats, replies::DEFAULT_BF16_MAX_ROWS};
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
+        let input = testing::BudgetedPlanInput::open(dir.path())?;
+        let checkpoint = input.checkpoint();
+        let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
+        let formats = cuteafd_core::spark_reply::SparkReplyFormats::default();
+        for full in [Layout::I4m, Layout::I8I4m] {
+            // One image per value: the planner reads a manifest path once.
+            let path = testing::write_muse_exl3_capacities(&dir.path().join(format!("image-{}", full.label())));
+            let mut exported = manifest(gpus);
+            let names = programs::required_with_formats(gpus, full, Layout::I8)?.into_iter().map(|(name, _)| name)
+                .chain(programs::bms_programs(gpus, full)?);
+            exported["programs"].as_array_mut().unwrap().extend(names.map(|name| serde_json::json!({"name": name})));
+            std::fs::write(&path, serde_json::to_vec(&exported)?)?;
+            let opts = LayoutOptions { context_tokens: 786432, host_memory: Some(testing::SimulatedHost {
+                    host_ram: (256 << 30, 256 << 30), ..testing::SimulatedHost::raptor() }.host_ram),
+                rtx_bytes: vec![total; gpus], head_split: true, muse_kv: MuseKvFormats { full, sliding: Layout::I8 },
+                host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
+                muse_partial_bf16_max_rows: DEFAULT_BF16_MAX_ROWS, spark_reply_formats: formats, ..Default::default() };
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks),
+                layout: Some(opts.clone()), ..Default::default() })?;
+            let planned = report.solver_placement.clone().with_context(|| format!("{full:?}: {:?}", report.hints))?;
+            let descriptor = cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK);
+            let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor, Default::default())?;
+            let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
+            let live = crate::commands::bench::assert_resolved_family_seam("muse_spark", &[], || {
+                crate::commands::bench::fixture_prefix().resolve_entries(16);
+                admit(Options { decode_graphs: true, full_format: full, sliding_format: Layout::I8,
+                    host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+                        reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0),
+                        prefix_entries: opts.mimo_prefix_entries, media_bytes: opts.media_cache_bytes, device_sampling: true },
+                    cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
+                    manifest: &preflight_with_formats(&path, gpus, full, Layout::I8)?,
+                    projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                        gpus, prefill.unit_rows as usize)?,
+                    measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
+                        untracked_bytes: arch.context_bytes }; gpus],
+                    headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill,
+                    slots: 16, decode_rows: 64,
+                    mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
+                        shared::total_mark_bytes(&cfg, gpus, opts.muse_kv), opts.mimo_prefix_mark_bytes, false),
+                    max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
+                    spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
+                    partial_bf16_max_rows: DEFAULT_BF16_MAX_ROWS, partial_reply_formats: formats,
+                    local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
+                    drafter: None, media: None })
+            })?;
+            let live = without_sampled_baseline(live.placement, arch.context_bytes);
+            for gpu in 0..gpus {
+                assert_eq!(live.items[gpu], planned.items[gpu], "{full:?}: GPU {gpu} ledger");
+                let items = &live.items[gpu];
+                for group in ["kv bms open pages", "kv bms seal list", "kv bms launch rows"] {
+                    let owners = items.iter().filter(|item| item.group == group).collect::<Vec<_>>();
+                    assert!(owners.len() == 1 && owners[0].bytes > 0, "{full:?}: GPU {gpu} {group}");
+                    assert_eq!(owners[0].category, cuteafd_core::memory_layout::Category::Kv, "{full:?}: GPU {gpu} {group}");
+                }
+                let owners = cuteafd_loader::placement::reserve::breakdown(format!("gpu{gpu}"),
+                    cuteafd_core::memory_policy::DeviceKind::Gpu, total, 0, items);
+                assert_eq!(owners.other_bytes, 0, "{full:?}: GPU {gpu}");
+                let bms = items.iter().filter(|item| item.group.starts_with("kv bms")).map(|item| item.bytes).sum::<u64>();
+                assert!(owners.kv_bytes >= bms, "{full:?}: GPU {gpu}");
+            }
+            assert_eq!(live, planned, "{full:?}");
+        }
+        Ok(())
+    }
+
     /// Plan == serve admission for representative serve-muse overrides: the
     /// partial-reply cutoff and wide format, the drafter (none, RadixArk d128,
     /// NVIDIA d64) and its ring format. The coordinator ledgers match item by
