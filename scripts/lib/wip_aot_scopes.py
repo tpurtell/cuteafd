@@ -952,6 +952,9 @@ MIMO_LIVE_OPS = frozenset({'norm', 'router_scores', 'expert_input_quant', 'qkv_p
                            'attention', 'o', 'ffn'})
 
 
+MIMO_BMS_KV = frozenset({'i4m', 'i8:i4m'})
+
+
 def mimo_live_manifest_ok(manifest, decode_rows=64):
     """Seal either no MiMo `*_live` twins or exactly the twins the `mimo` live-rows namespace exports.
 
@@ -959,7 +962,8 @@ def mimo_live_manifest_ok(manifest, decode_rows=64):
     name `{exact}_live`) of every MiMo V2.6 Pro (mimop, mimop2) decode program of the
     norm, router_scores, expert_input_quant, qkv_projection, qkv_post, attention, o and
     ffn ops: never a prefill program (route or fp8_only prefill, the BF16 prefill o), the
-    E4M3 head, or a V2 / V2.6 Flash program. Each twin carries its exact program's params
+    E4M3 head, or a V2 / V2.6 Flash program, and never a BMS page program (`kv` `i4m` /
+    `i8:i4m`, #416: BMS launches stay exact-row). Each twin carries its exact program's params
     plus live_rows (qkv_post at the decode capacity). This contract is independent of the
     exporter's live namespace; do not import it here.
     """
@@ -974,7 +978,8 @@ def mimo_live_manifest_ok(manifest, decode_rows=64):
         params = p.get('params') or {}
         if (live(p) or p.get('family') not in MIMO_LIVE_NAMESPACES or p.get('op') not in MIMO_LIVE_OPS
                 or params.get('route') == 'prefill' or params.get('fp8_only') == 'prefill'
-                or (p.get('op') == 'o' and params.get('fp8') is False)):
+                or (p.get('op') == 'o' and params.get('fp8') is False)
+                or params.get('kv') in MIMO_BMS_KV):
             continue
         twin = {**params, 'live_rows': True}
         if p.get('op') == 'qkv_post':

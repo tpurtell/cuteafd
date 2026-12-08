@@ -1879,6 +1879,18 @@ def test_mimo_bms_pages_export_on_a_bms_pin_without_live_twins(exporter, monkeyp
     twins = {f"{family}_{stem}" for family, stem, *_ in exact if stem.endswith("_live")}
     assert twins and not any("i4m" in name for name in twins)
     assert {"mimop_full_qkv_post_kv_i4_live", "mimop2_full_attention_kv_i8_decode_m64_live"} <= twins
+    # The WIP seal accepts that manifest: it expects no twin of a BMS program, and still refuses one.
+    sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+    try:
+        import wip_aot_scopes
+    finally:
+        sys.path.remove(str(ROOT / "scripts" / "lib"))
+    entries = [{"family": family, "name": f"{family}_{stem}", "op": op, "params": params}
+               for family, stem, op, params, _ in exact]
+    assert wip_aot_scopes.mimo_live_manifest_ok({"programs": entries})
+    bms_twin = next(dict(e, name=e["name"] + "_live", params={**e["params"], "live_rows": True, "max_rows": 64})
+                    for e in entries if e["name"] == "mimop_full_qkv_post_kv_i4m")
+    assert not wip_aot_scopes.mimo_live_manifest_ok({"programs": entries + [bms_twin]})
 
 
 def test_minimax_bms_pages_export_on_a_bms_pin(exporter):
