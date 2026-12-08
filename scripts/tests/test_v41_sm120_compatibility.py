@@ -327,6 +327,27 @@ def test_exl3_export_refuses_multitier_before_cuda(monkeypatch, tmp_path, bits):
         exporter.export(tmp_path, 384, 256, 16, bits=bits, routing="packed")
 
 
+@pytest.mark.parametrize("bits,options", [
+    ((3, 4), {}), ((4, 5), {}), ((4, 6), {"compact_weights": True}),
+    ((4, 6), {"warp_specialized": True, "wire_input": True}),
+    ((4, 6), {"warp_specialized": True, "row_addresses": True, "output_dtype": "bf16"}),
+])
+def test_exl3_fitq_export_requires_k4_k6_resident_bf16_input_before_cuda(monkeypatch, tmp_path, bits, options):
+    from types import SimpleNamespace
+
+    checked = []
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", SimpleNamespace(
+        REVISION="qual", require_routed_fitq=lambda: checked.append(True)))
+    spec = importlib.util.spec_from_file_location(
+        "fitq_test_exl3_export", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    with pytest.raises(ValueError, match="FITQ routed experts export K4/K6 tiers"):
+        exporter.export(tmp_path, 2048, 288, 8192 if options.get("row_addresses") else 16, bits=bits,
+                        routing="packed", codebook="fitq", **options)
+    assert checked == [True]
+
+
 def test_exl3_export_validates_and_threads_codebook_while_keeping_mcg_manifest_identical(
         monkeypatch, tmp_path):
     from types import SimpleNamespace
@@ -337,7 +358,7 @@ def test_exl3_export_validates_and_threads_codebook_while_keeping_mcg_manifest_i
         "codebook_test_exl3_export", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)
-    with pytest.raises(ValueError, match="EXL3 codebook must be mcg or mul1"):
+    with pytest.raises(ValueError, match="EXL3 codebook must be mcg, mul1 or fitq"):
         exporter.export(tmp_path / "bad", 384, 256, 16, bits=(3, 4), routing="direct", codebook="3inst")
 
     observed = []

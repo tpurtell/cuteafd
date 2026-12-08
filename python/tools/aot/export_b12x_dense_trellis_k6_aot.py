@@ -305,12 +305,30 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 )
 
 
-def _codebooks(name):
+# GLM 5.3 Flash MC-FITQ cores: width-bound FITQ codes (K6 t6, K8 plain8),
+# exported once the pinned SparkInfer tree decodes them. No fused K8 or live
+# program decodes FITQ, so FITQ rows run the unfused three-program path.
+FITQ_DENSE_CODES = {6: "fitq_t6", 8: "fitq_plain8"}
+
+
+def _fitq_dense():
+    probe = getattr(_pinned_sparkinfer, "supports_dense_fitq", None)
+    return bool(probe and probe())
+
+
+def _codebooks(name, bits=6):
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_")):
         return ("mul1",)
+    if name.startswith("glmf_") and bits in FITQ_DENSE_CODES and _fitq_dense():
+        return ("mcg", "mul1", FITQ_DENSE_CODES[bits])
     return ("mcg", "mul1")
+
+
+def _fused_codebooks(name):
+    """Codebooks with fused K8 programs: FITQ has none."""
+    return tuple(book for book in _codebooks(name, 8) if not book.startswith("fitq"))
 
 
 def row_policies(families=("kimik3",)):
@@ -318,8 +336,8 @@ def row_policies(families=("kimik3",)):
     for item in shapes_for(tuple(f for f in families if f != "ergo")):
         name, k, n, side = item[:4]
         bits = _bits(item)
-        has_fused = bits == 8 and (k, n, side) not in FUSED_K8_EXCLUDED
-        for book in _codebooks(name):
+        for book in _codebooks(name, bits):
+            has_fused = bits == 8 and (k, n, side) not in FUSED_K8_EXCLUDED and book in _fused_codebooks(name)
             result.append(dict(shape=name, input_features=k, output_features=n,
                 sharded_side=side, codebook=book,
                 **({} if bits == 6 else {"bits": bits}),
@@ -423,7 +441,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     result = []
     for item in shapes:
         name, k, n, side = item[:4]
-        for codebook in _codebooks(name):
+        for codebook in _codebooks(name, _bits(item)):
             params = dict(input_features=k, output_features=n, bits=_bits(item),
                           codebook=codebook, sharded_side=side,
                           rotation_count=1, max_rows=max_rows, **core_dtype)
@@ -463,7 +481,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
             continue
         fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
         fused_odt = "raw_f32" if side == 2 else output_dtype(k, n, side, f32_outputs)
-        for codebook in _codebooks(name):
+        for codebook in _fused_codebooks(name):
             params = dict(input_features=k, output_features=n, bits=8, codebook=codebook,
                           sharded_side=side, max_rows=fused_rows,
                           input_dtype="bf16", output_dtype=fused_odt)
@@ -502,7 +520,7 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
         if _bits(item) != 8 or (k, n, side) in FUSED_K8_EXCLUDED:
             continue
         fused_odt = "raw_f32" if side == 2 else output_dtype(k, n, side, f32_outputs)
-        for codebook in _codebooks(name):
+        for codebook in _fused_codebooks(name):
             stem = f"trellis_{name}_{codebook}_k8_fused_live"
             if stem in seen:
                 continue

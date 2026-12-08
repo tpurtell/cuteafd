@@ -151,10 +151,18 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg") -> dict:
-    if codebook not in ("mcg", "mul1"):
-        raise ValueError("EXL3 codebook must be mcg or mul1")
+    if codebook not in ("mcg", "mul1", "fitq"):
+        raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
     if codebook == "mul1" and hasattr(_pinned_sparkinfer, "require_routed_mul1"):
         _pinned_sparkinfer.require_routed_mul1()
+    # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers whose per-output
+    # fitq_srow tables bind to the tiers' global-scale slots, A16 over
+    # resident per-expert weights (no compact, wire-input or row-address form).
+    if codebook == "fitq":
+        _pinned_sparkinfer.require_routed_fitq()
+        if sorted(bits) != [4, 6] or compact_weights or wire_input or row_addresses:
+            raise ValueError("FITQ routed experts export K4/K6 tiers over resident "
+                             "BF16-input weights (no compact, wire-input or row-address form)")
     if row_addresses and (not warp_specialized or capacity != 8192
                           or output_dtype != 'bf16' or compact_weights or routing == 'direct'):
         raise ValueError('row addresses require noncompact warp-specialized packed capacity 8192 and BF16 output')
@@ -419,7 +427,7 @@ def main() -> None:
     parser.add_argument("--tile", help="Offline disjoint-layout tile override fc1_k,fc1_n,fc2_k,fc2_n "
                                        "(for example 64,256,64,256 or 128,128,128,128); default is the "
                                        "B12x per-capacity policy")
-    parser.add_argument("--codebook", choices=("mcg", "mul1"), default="mcg",
+    parser.add_argument("--codebook", choices=("mcg", "mul1", "fitq"), default="mcg",
                         help="EXL3 routed-expert codebook (default: mcg)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")

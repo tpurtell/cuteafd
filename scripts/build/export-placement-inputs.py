@@ -158,10 +158,11 @@ def export_jobs(ernie55f_target=False):
     for expert in sorted(experts):
         family, kind = expert.split(":")
         if kind.startswith("exl3-k"):
-            mul1 = kind.endswith("-mul1")
-            bits = kind.removesuffix("-mul1").removeprefix("exl3-k")
-            suffix = "-mul1" if mul1 else ""
-            codebook_args = ["--codebook", "mul1"] if mul1 else []
+            # exl3-k<bits>[-mul1|-fitq]: the routed-expert codebook package suffix.
+            codebook = next((c for c in ("mul1", "fitq") if kind.endswith(f"-{c}")), None)
+            bits = kind.removesuffix(f"-{codebook}").removeprefix("exl3-k")
+            suffix = f"-{codebook}" if codebook else ""
+            codebook_args = ["--codebook", codebook] if codebook else []
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(bits), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,
