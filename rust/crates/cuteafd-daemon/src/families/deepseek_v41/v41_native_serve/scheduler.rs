@@ -206,7 +206,7 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
 /// with `HostTier::build` without a Rust lifetime tie to `requests`. The caller MUST guarantee:
 /// 1. `requests` stays live and its `BackboneCache` source allocations remain allocated until
 ///    after the returned `PrefixCache<'a>` (`V41Cache<'a>`) has been dropped (including past any
-///    unproven `#408` DMA drain on `RemoteArenaCopyEngine::drop`), and
+///    unproven terminal DMA quiescence drain on `RemoteArenaCopyEngine::drop`), and
 /// 2. `V41Cache<'a>` drops its `cache` field (`HostCopyEngine<'a>`) before `arenas` (enforced by
 ///    `V41Cache` field declaration order in `v41_native_serve/prefix.rs`), while `arenas.owners()`
 ///    are additionally retained inside the copy engine via `Rc<Allocation<'a>>`.
@@ -238,6 +238,7 @@ pub(super) unsafe fn prepare_prefix_cache<'a>(
         admitted.host.prefix_bytes
     };
     let host = if prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0 {
+        // Fail closed under `local`/`auto` if `HOST_CACHE_PLACEMENT=spark` is set without an active Spark KV grant.
         let mut config = prefix.host_config_for_placement(
             layout,
             args.max_context_tokens as usize,
@@ -293,8 +294,8 @@ pub(super) unsafe fn prepare_prefix_cache<'a>(
         //   `v41_native_serve.rs` and `v41_native_serve/distributed.rs`, which declare `requests`
         //   earlier and move `prefixes` by value into `scheduler::serve`), the returned
         //   `PrefixCache` is dropped strictly before `requests`.
-        // - On drop, `RemoteArenaCopyEngine::drop` runs the `#408` DMA quiescence drain and
-        //   destroys QPs before deregistering device MRs; if `#408` drain cannot prove quiescence,
+        // - On drop, `RemoteArenaCopyEngine::drop` runs the terminal DMA quiescence drain and
+        //   destroys QPs before deregistering device MRs; if the drain cannot prove quiescence,
         //   `requests` remains live until `scheduler::serve` unwinds past the retained leak.
         let engine = unsafe {
             crate::shared::prefix::HostTier::build(

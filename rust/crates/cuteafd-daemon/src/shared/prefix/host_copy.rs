@@ -22,7 +22,7 @@ use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{
     EngineConfig, NativeArenaContext, NativeRemoteArenaBackend, NativeRemoteArenaInitiatorDriver,
-    RemoteArenaClusterClient,
+    RemoteArenaClusterClient, POST_COMMIT_RELEASE_DEADLINE,
 };
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -406,9 +406,11 @@ impl HostTier {
                             &control_peers,
                             RemoteArenaOwner::Kv,
                             "post-commit HostTier::build RemoteArenaCopyEngine assembly failed",
-                            spec.timeout.min(Duration::from_secs(5)),
+                            POST_COMMIT_RELEASE_DEADLINE,
                         ) {
                             tracing::error!(
+                                owner = ?RemoteArenaOwner::Kv,
+                                build_err = %err,
                                 %release_err,
                                 "Spark KV release after post-commit failure incomplete; arenas may stay committed"
                             );
@@ -516,9 +518,11 @@ impl HostTier {
                     control_peers,
                     RemoteArenaOwner::Kv,
                     "post-commit HostTier construction failed",
-                    Duration::from_secs(5),
+                    POST_COMMIT_RELEASE_DEADLINE,
                 ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Kv,
+                        build_err = %err,
                         %release_err,
                         "Spark KV release after post-commit failure incomplete; arenas may stay committed"
                     );

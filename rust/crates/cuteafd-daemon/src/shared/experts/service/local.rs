@@ -335,20 +335,51 @@ mod selection_tests {
     }
 }
 
-/// Upper bound on concurrent pre-classification peek threads spawned by a worker accept loop so
-/// silent TCP peers (up to 5 s peek timeout) never stall `accept()` and a connection flood cannot
-/// exhaust OS threads. Permits are released immediately after `peek_is_remote_arena_control`
-/// finishes (BEFORE dispatching long-lived RACT or legacy handlers) so active handlers never
-/// starve new accepts.
-const MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS: usize = 64;
+/// Upper bound on concurrent pre-classification peek phases spawned by a worker accept loop so
+/// silent TCP peers (up to 5 s peek timeout) never stall `accept()` or starve legacy/RACT
+/// dispatch. Released immediately after `peek_is_remote_arena_control` finishes.
+const MAX_CONCURRENT_WORKER_PEEK_HANDLERS: usize = 64;
+/// Hard upper bound on total concurrent worker connection handler threads (pre-classification
+/// peek plus active `serve_stream` / `on_legacy` handlers) so a sustained connection flood cannot
+/// exhaust OS threads or file descriptors.
+const MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS: usize = 256;
+
+#[derive(Clone)]
+struct WorkerAcceptCounters {
+    peek: Arc<std::sync::atomic::AtomicUsize>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    max_peek: usize,
+    max_active: usize,
+}
+
+impl WorkerAcceptCounters {
+    fn new() -> Self {
+        Self {
+            peek: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_peek: MAX_CONCURRENT_WORKER_PEEK_HANDLERS,
+            max_active: MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_peek: usize, max_active: usize) -> Self {
+        Self {
+            peek: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_peek,
+            max_active,
+        }
+    }
+}
 
 struct AcceptHandlerPermit(Arc<std::sync::atomic::AtomicUsize>);
 
 impl AcceptHandlerPermit {
-    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS {
+            if cur >= limit {
                 return None;
             }
             match counter.compare_exchange_weak(
@@ -370,29 +401,41 @@ impl Drop for AcceptHandlerPermit {
     }
 }
 
-/// Spawns a per-connection classifier thread bounded during the pre-classification peek phase so
-/// `peek_is_remote_arena_control` (which may wait up to 5 s on a silent TCP peer) NEVER blocks
-/// the worker's single accept thread, while releasing the permit BEFORE dispatching into
-/// long-lived `serve_stream` or `on_legacy` handlers so active handlers cannot starve new accepts.
-/// Logs and drops the stream if the peek concurrency cap is reached or thread spawn fails (never
-/// crashes the worker accept loop).
+/// Spawns a per-connection handler thread bounded by dual permit caps:
+/// - `peek` (`MAX_CONCURRENT_WORKER_PEEK_HANDLERS` = 64): held ONLY across
+///   `peek_is_remote_arena_control` (up to 5 s on silent TCP peers) and dropped BEFORE dispatching
+///   `serve_stream` or `on_legacy`, so active handlers cannot starve new accepts and silent peers
+///   cannot stall the worker's single accept thread.
+/// - `active` (`MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS` = 256): acquired before spawning and held
+///   for the full lifetime of `serve_stream` / `on_legacy`, so total OS threads and FDs remain
+///   strictly bounded under any connection flood.
+///
+/// Logs and drops the stream if either cap is reached or thread spawn fails (never crashes the
+/// worker accept loop).
 fn spawn_classified_connection<D, F>(
     stream: std::net::TcpStream,
     rank: usize,
-    active_handlers: &Arc<std::sync::atomic::AtomicUsize>,
+    counters: &WorkerAcceptCounters,
     remote_arenas: Arc<cuteafd_transport::remote_arena::SparkRemoteArenaHost<D>>,
     on_legacy: F,
 ) where
     D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
     F: FnOnce(std::net::TcpStream) + Send + 'static,
 {
-    // Permit bounds ONLY the pre-classification peek phase; it is dropped right after
-    // `peek_is_remote_arena_control` returns so long-lived legacy/RACT handlers cannot starve
-    // new incoming connections.
-    let Some(permit) = AcceptHandlerPermit::try_acquire(active_handlers) else {
+    let Some(active_permit) = AcceptHandlerPermit::try_acquire(&counters.active, counters.max_active)
+    else {
         tracing::warn!(
             rank,
-            limit = MAX_CONCURRENT_WORKER_ACCEPT_HANDLERS,
+            limit = counters.max_active,
+            "worker active connection handler cap reached; dropping incoming connection"
+        );
+        return;
+    };
+    let Some(peek_permit) = AcceptHandlerPermit::try_acquire(&counters.peek, counters.max_peek)
+    else {
+        tracing::warn!(
+            rank,
+            limit = counters.max_peek,
             "worker connection classifier cap reached; dropping incoming connection"
         );
         return;
@@ -400,10 +443,11 @@ fn spawn_classified_connection<D, F>(
     if let Err(error) = thread::Builder::new()
         .name(format!("worker-ctl-r{rank}"))
         .spawn(move || {
+            let _active_permit = active_permit;
             let _ = stream.set_nonblocking(false);
             let classification =
                 cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream);
-            drop(permit);
+            drop(peek_permit);
             match classification {
                 Ok(true) => {
                     if let Err(error) = remote_arenas.serve_stream(stream) {
@@ -436,7 +480,7 @@ fn run_empty_selection(
     >,
 ) -> Result<()> {
     listener.set_nonblocking(false)?;
-    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counters = WorkerAcceptCounters::new();
     for accepted in listener.incoming() {
         let stream = match accepted {
             Ok(stream) => stream,
@@ -447,7 +491,7 @@ fn run_empty_selection(
         spawn_classified_connection(
             stream,
             rank,
-            &active_handlers,
+            &counters,
             Arc::clone(&remote_arenas),
             move |mut stream| {
                 let result = (|| -> Result<()> {
@@ -1141,7 +1185,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         "worker execution's installed grouping report differs from its family's handshake contract");
     let worker_selection = Arc::new(worker_selection);
     let expert_grouping = Arc::new(expert_grouping);
-    let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counters = WorkerAcceptCounters::new();
     thread::Builder::new()
         .name("v41-roce-bootstrap".into())
         .spawn(move || {
@@ -1155,7 +1199,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         spawn_classified_connection(
                             stream,
                             worker_rank,
-                            &active_handlers,
+                            &counters,
                             Arc::clone(&remote_arenas),
                             move |stream| {
                                 let admitted = LocalVerbsExpertConnection::accept_with_grouping(
@@ -2047,12 +2091,12 @@ mod owner_tests {
             None,
         ));
         let stop = Arc::new(AtomicBool::new(false));
-        let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counters = WorkerAcceptCounters::new();
         let (legacy_tx, legacy_rx) = mpsc::channel::<String>();
 
         let stop_bg = Arc::clone(&stop);
         let arenas_bg = Arc::clone(&arenas);
-        let active_bg = Arc::clone(&active_handlers);
+        let counters_bg = counters.clone();
         let accept_join = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -2061,7 +2105,7 @@ mod owner_tests {
                         spawn_classified_connection(
                             stream,
                             0,
-                            &active_bg,
+                            &counters_bg,
                             Arc::clone(&arenas_bg),
                             move |mut stream| {
                                 let mut buf = String::new();
@@ -2125,9 +2169,10 @@ mod owner_tests {
         Ok(())
     }
 
-    /// Review #1301 I1: `AcceptHandlerPermit` MUST be released immediately after
-    /// `peek_is_remote_arena_control` finishes (BEFORE dispatching into `on_legacy` or
-    /// `serve_stream`) so long-lived handlers never consume classifier permits or starve accepts.
+    /// Pre-classification peek permit releases immediately after `peek_is_remote_arena_control`
+    /// finishes (BEFORE dispatching into `on_legacy` or `serve_stream`) while the separate active
+    /// handler permit remains held for the full handler lifetime so long-lived handlers neither
+    /// starve accepts nor allow unbounded OS thread/FD growth.
     #[test]
     fn classifier_permit_releases_before_long_lived_handler_runs() -> Result<()> {
         use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
@@ -2143,9 +2188,10 @@ mod owner_tests {
             fabric.responder_driver(0, false),
             None,
         ));
-        let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+        let counters = WorkerAcceptCounters::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<(usize, usize)>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
 
         let mut client = std::net::TcpStream::connect(addr)?;
         let (server_stream, _) = listener.accept()?;
@@ -2153,31 +2199,161 @@ mod owner_tests {
         // immediately without blocking.
         client.write_all(b"{")?;
 
-        let active_in_handler = Arc::clone(&active_handlers);
+        let counters_in_handler = counters.clone();
         spawn_classified_connection(
             server_stream,
             0,
-            &active_handlers,
+            &counters,
             arenas,
             move |_stream| {
-                let permits_in_handler = active_in_handler.load(Ordering::Acquire);
-                let _ = entered_tx.send(permits_in_handler);
+                let peek_in_handler = counters_in_handler.peek.load(Ordering::Acquire);
+                let active_in_handler = counters_in_handler.active.load(Ordering::Acquire);
+                let _ = entered_tx.send((peek_in_handler, active_in_handler));
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let _ = done_tx.send(());
             },
         );
 
-        let observed = entered_rx.recv_timeout(Duration::from_secs(1))?;
+        let (observed_peek, observed_active) = entered_rx.recv_timeout(Duration::from_secs(1))?;
         assert_eq!(
-            observed, 0,
-            "AcceptHandlerPermit must be dropped before entering on_legacy handler"
+            observed_peek, 0,
+            "peek permit must be dropped before entering on_legacy handler"
         );
         assert_eq!(
-            active_handlers.load(Ordering::Acquire),
-            0,
-            "long-lived handler must hold zero classifier permits"
+            observed_active, 1,
+            "active handler permit must stay held while on_legacy handler runs"
         );
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+        assert_eq!(counters.active.load(Ordering::Acquire), 1);
         let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(1))?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while counters.active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            counters.active.load(Ordering::Acquire),
+            0,
+            "active handler permit must release after on_legacy returns"
+        );
         drop(client);
+        Ok(())
+    }
+
+    /// Dual connection caps enforce BOTH invariants simultaneously:
+    /// 1. `MAX_CONCURRENT_WORKER_PEEK_HANDLERS` (64) bounds concurrent silent pre-classification
+    ///    peeks without leaking active permits, while already-active handlers (`peek == 0`) do
+    ///    not consume peek permits and therefore cannot starve new accepts.
+    /// 2. `MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS` (256) strictly bounds total live handler
+    ///    threads/FDs once long-lived handlers saturate the active cap, dropping excess
+    ///    connections without spawning threads and recovering cleanly when handlers finish.
+    #[test]
+    fn dual_worker_connection_caps_bound_peek_and_active_handlers() -> Result<()> {
+        use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::io::Write;
+
+        assert_eq!(MAX_CONCURRENT_WORKER_PEEK_HANDLERS, 64);
+        assert_eq!(MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS, 256);
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let fabric = MockControlFabric::new();
+        let arenas = Arc::new(SparkRemoteArenaHost::new(
+            0,
+            9003,
+            fabric.responder_driver(0, false),
+            None,
+        ));
+        // Small explicit limits (max_peek = 1, max_active = 2) exercise both saturation edges
+        // deterministically without spawning hundreds of OS threads.
+        let counters = WorkerAcceptCounters::with_limits(1, 2);
+
+        // 1. Saturate peek cap with one held peek permit (simulating a silent peer mid-peek):
+        //    an incoming connection must be dropped without spawning or leaking an active permit.
+        {
+            let _held_peek =
+                AcceptHandlerPermit::try_acquire(&counters.peek, counters.max_peek).unwrap();
+            let mut client = std::net::TcpStream::connect(addr)?;
+            let (server_stream, _) = listener.accept()?;
+            client.write_all(b"{")?;
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_bg = Arc::clone(&ran);
+            spawn_classified_connection(
+                server_stream,
+                0,
+                &counters,
+                Arc::clone(&arenas),
+                move |_| {
+                    ran_bg.store(true, Ordering::Release);
+                },
+            );
+            assert!(!ran.load(Ordering::Acquire));
+            assert_eq!(
+                counters.active.load(Ordering::Acquire),
+                0,
+                "rejected peek must release its tentative active permit immediately"
+            );
+            assert_eq!(counters.peek.load(Ordering::Acquire), 1);
+            drop(client);
+        }
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+
+        // 2. Launch 2 long-lived active handlers (exceeding `max_peek = 1`, filling `max_active = 2`):
+        //    proves active handlers do NOT starve the 2nd accept once the 1st releases its peek permit.
+        let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+        let (rel1_tx, rel1_rx) = mpsc::channel::<()>();
+        let (rel2_tx, rel2_rx) = mpsc::channel::<()>();
+        let mut clients = Vec::new();
+        for (idx, rel_rx) in [(1usize, rel1_rx), (2usize, rel2_rx)] {
+            let mut c = std::net::TcpStream::connect(addr)?;
+            let (s, _) = listener.accept()?;
+            c.write_all(b"{")?;
+            clients.push(c);
+            let tx = entered_tx.clone();
+            spawn_classified_connection(s, 0, &counters, Arc::clone(&arenas), move |_| {
+                let _ = tx.send(idx);
+                let _ = rel_rx.recv_timeout(Duration::from_secs(2));
+            });
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1))?, idx);
+        }
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+        assert_eq!(counters.active.load(Ordering::Acquire), 2);
+
+        // 3. With `active == max_active` (2), a 3rd connection MUST be dropped immediately without
+        //    spawning a thread or leaking a peek permit!
+        let mut c3 = std::net::TcpStream::connect(addr)?;
+        let (s3, _) = listener.accept()?;
+        c3.write_all(b"{")?;
+        let third_ran = Arc::new(AtomicBool::new(false));
+        let third_ran_bg = Arc::clone(&third_ran);
+        spawn_classified_connection(s3, 0, &counters, Arc::clone(&arenas), move |_| {
+            third_ran_bg.store(true, Ordering::Release);
+        });
+        assert!(!third_ran.load(Ordering::Acquire));
+        assert_eq!(counters.active.load(Ordering::Acquire), 2);
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+        drop(c3);
+
+        // 4. Release the 2 active handlers -> `active` returns to 0 and a fresh connection runs.
+        let _ = rel1_tx.send(());
+        let _ = rel2_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while counters.active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(counters.active.load(Ordering::Acquire), 0);
+
+        let mut c4 = std::net::TcpStream::connect(addr)?;
+        let (s4, _) = listener.accept()?;
+        c4.write_all(b"{")?;
+        let (ok_tx, ok_rx) = mpsc::channel::<()>();
+        spawn_classified_connection(s4, 0, &counters, arenas, move |_| {
+            let _ = ok_tx.send(());
+        });
+        ok_rx.recv_timeout(Duration::from_secs(1))?;
+        drop(c4);
+        drop(clients);
         Ok(())
     }
 }

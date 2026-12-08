@@ -2385,12 +2385,12 @@ mod admission_tests {
         Ok(())
     }
 
-    /// Review #1298 I8/I9 + Review #1301 I4/N7: `HOST_CACHE_PLACEMENT=spark` MUST charge the exact
-    /// worst-case `dmabuf KV plane alignment` ledger reserve derived from `dmabuf_overalloc_bytes`,
-    /// and `Admitted::kv_device_budgets()` MUST cover `BackboneCache::*_device_bytes_for(..., true)`
-    /// across ALL 16 valid `CachePlacement` source bitmasks (distributed & replicated) and TP1 over
-    /// ALL page residues (`0..4 mod 4`, small, odd, large, and max boundary page counts) with zero
-    /// hardcoded magic constants.
+    /// `HOST_CACHE_PLACEMENT=spark` must charge the exact worst-case `dmabuf KV plane alignment`
+    /// ledger reserve per GPU across all 4 compressed sources, and `Admitted::kv_device_budgets()`
+    /// must cover `BackboneCache::*_device_bytes_for(..., true)` across all 16 valid
+    /// `CachePlacement` source bitmasks (distributed & replicated) and TP1 over the full mod-16
+    /// page residue period (`1..=16`) as well as large and maximum (`262_141..=262_144`) page
+    /// counts, anchored against an independent hand-computed 4 KiB plane-pad calculation.
     #[test]
     fn tp2_dmabuf_kv_pad_covers_asymmetric_encoder_decoder_sources_and_budget_check_is_non_tautological(
     ) -> Result<()> {
@@ -2408,6 +2408,44 @@ mod admission_tests {
             expected_pad,
             4 * per_source_max,
             "per-GPU admitted pad ({expected_pad} B) must equal 4 * per-source worst-case ({per_source_max} B)"
+        );
+
+        // Independent hand-computed regression anchor for 1 page (256 rows) at 4 KiB alignment:
+        // the four exported planes have row widths 64, 4, 256, and 32 B (logical byte sizes
+        // 16_384, 1_024, 65_536, and 8_192 B). Applying `align_up(plane_bytes, 4096) - plane_bytes
+        // + 4096` to each plane yields 4_096 + 7_168 + 4_096 + 4_096 = 19_456 B per source
+        // (77_824 B for 4 sources on one GPU), preventing a shared plane-formula bug from passing
+        // tautologically.
+        const ALIGN_4K: usize = 4_096;
+        let manual_plane_pad = |plane_bytes: usize| -> usize {
+            let aligned = (plane_bytes + ALIGN_4K - 1) & !(ALIGN_4K - 1);
+            (aligned - plane_bytes) + ALIGN_4K
+        };
+        let hand_computed_1page_source_pad = manual_plane_pad(256 * 64)
+            + manual_plane_pad(256 * 4)
+            + manual_plane_pad(256 * 256)
+            + manual_plane_pad(256 * 32);
+        assert_eq!(hand_computed_1page_source_pad, 7_168 + 3 * 4_096);
+        assert_eq!(
+            source_dmabuf_pad_for_pages(1, ALIGN_4K)?,
+            hand_computed_1page_source_pad,
+            "1-page 4 KiB dma-buf source pad must match independent plane formula"
+        );
+        assert_eq!(
+            source_max_dmabuf_pad_bytes(ALIGN_4K)?,
+            hand_computed_1page_source_pad,
+            "4 KiB worst-case per-source pad must equal the 1-page residue (19_456 B)"
+        );
+        assert_eq!(
+            expected_pad,
+            4 * hand_computed_1page_source_pad,
+            "4-source per-GPU admitted pad at pinned 4 KiB alignment must equal 77_824 B"
+        );
+        assert_eq!(
+            BackboneCache::device_bytes_for(16, [1, 1, 1, 1], true)?
+                - BackboneCache::device_bytes_for(16, [1, 1, 1, 1], false)?,
+            4 * hand_computed_1page_source_pad,
+            "TP1 1-page BackboneCache dma-buf delta must equal independent 4-source anchor"
         );
 
         // 1. TP2 distributed + replicated with HOST_CACHE_PLACEMENT=spark.
@@ -2460,22 +2498,30 @@ mod admission_tests {
         }
 
         // 2. Exhaustive proof across ALL 16 valid `CachePlacement` source bitmasks (`0b0000..=0b1111`),
-        //    both distributed and replicated, plus TP1, over all page residues `0..4 mod 4` as well
-        //    as small, odd, large, and maximum (`262_141..=262_144`) page counts.
-        let sample_pages: &[[usize; 4]] = &[
-            [1, 1, 1, 1],
-            [2, 2, 2, 2],
-            [3, 3, 3, 3],
-            [4, 4, 4, 4],
-            [1, 2, 3, 4],
-            [5, 6, 7, 8],
-            [9, 9, 9, 18],
-            [13, 14, 15, 16],
+        //    both distributed and replicated, plus TP1, enumerating every mod-16 residue (`1..=16`)
+        //    per source (the full period relied on by `max_dmabuf_pad_bytes`), plus large and
+        //    maximum (`262_141..=262_144`) boundary page counts.
+        let mut sample_pages: Vec<[usize; 4]> = Vec::with_capacity(16 * 2 + 4);
+        for r in 1usize..=16 {
+            assert_eq!(
+                source_dmabuf_pad_for_pages(r, align)?,
+                source_dmabuf_pad_for_pages(r + 16, align)?,
+                "dma-buf source pad must be strictly periodic mod 16 at residue {r}"
+            );
+            sample_pages.push([r, r, r, r]);
+            sample_pages.push([
+                r,
+                (r % 16) + 1,
+                ((r + 1) % 16) + 1,
+                ((r + 2) % 16) + 1,
+            ]);
+        }
+        sample_pages.extend_from_slice(&[
             [17, 33, 65, 129],
             [1023, 1024, 1025, 2049],
             [262_141, 262_142, 262_143, 262_144],
             [262_141, 262_141, 262_141, 262_141],
-        ];
+        ]);
         let slots = 16usize;
         let mut observed_max_tp1 = 0usize;
         let mut observed_max_gpu = 0usize;
@@ -2503,7 +2549,7 @@ mod admission_tests {
             let placement = CachePlacement::new(attention)?;
             assert_eq!(placement.sources(), src_gpus);
 
-            for &pages in sample_pages {
+            for &pages in &sample_pages {
                 let mut expected_gpu_delta = [0usize; 2];
                 for (src_idx, &p) in pages.iter().enumerate() {
                     expected_gpu_delta[src_gpus[src_idx]] +=
@@ -2539,7 +2585,7 @@ mod admission_tests {
             }
         }
 
-        for &pages in sample_pages {
+        for &pages in &sample_pages {
             let expected_tp1_delta: usize = pages
                 .iter()
                 .map(|&p| source_dmabuf_pad_for_pages(p, align))

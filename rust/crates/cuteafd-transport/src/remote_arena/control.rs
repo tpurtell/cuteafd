@@ -67,6 +67,10 @@ pub const DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT: Duration = Duration::from_secs(6
 /// Default time-based deadline for retrying `RemoteArenaRelease` when a Spark owner slot is still
 /// `InProgress` (matches the responder's Phase-2 Commit/Abort control timeout).
 pub const RELEASE_IN_PROGRESS_DEADLINE: Duration = DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT;
+/// Bounded wall-clock deadline for post-commit error-path `RemoteArenaRelease` rollbacks so a
+/// failed partial commit or post-commit assembly error releases healthy Spark ranks without
+/// stalling teardown for the full control timeout.
+pub const POST_COMMIT_RELEASE_DEADLINE: Duration = Duration::from_secs(5);
 const RELEASE_IN_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Typed errors for the RemoteArena startup control-plane handshake.
@@ -2037,7 +2041,6 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let io_timeout = remaining
-                .min(self.timeout)
                 .min(deadline_budget)
                 .max(Duration::from_millis(1));
             let mut stream = TcpStream::connect_timeout(&peer.addr, io_timeout)?;
@@ -2285,10 +2288,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) =
-                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
-                {
+                if let Err(release_err) = self.release_owner_with_deadline(
+                    &committed_peers,
+                    RemoteArenaOwner::Engram,
+                    &reason,
+                    POST_COMMIT_RELEASE_DEADLINE,
+                ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Engram,
                         %release_err,
                         "Spark Engram release after CommitServing failure incomplete; arenas may stay committed"
                     );
@@ -2799,10 +2806,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) =
-                    self.release_owner(&committed_peers, RemoteArenaOwner::Kv, &reason)
-                {
+                if let Err(release_err) = self.release_owner_with_deadline(
+                    &committed_peers,
+                    RemoteArenaOwner::Kv,
+                    &reason,
+                    POST_COMMIT_RELEASE_DEADLINE,
+                ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Kv,
                         %release_err,
                         "Spark KV release after Commit(Kv) failure incomplete; arenas may stay committed"
                     );
@@ -2908,10 +2919,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) =
-                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
-                {
+                if let Err(release_err) = self.release_owner_with_deadline(
+                    &committed_peers,
+                    RemoteArenaOwner::Engram,
+                    &reason,
+                    POST_COMMIT_RELEASE_DEADLINE,
+                ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Engram,
                         %release_err,
                         "Spark Engram release after Commit(Engram/Fill) failure incomplete; arenas may stay committed"
                     );
@@ -3055,10 +3070,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 drop(prefill_engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
-                if let Err(release_err) =
-                    self.release_owner(&committed_peers, RemoteArenaOwner::Engram, &reason)
-                {
+                if let Err(release_err) = self.release_owner_with_deadline(
+                    &committed_peers,
+                    RemoteArenaOwner::Engram,
+                    &reason,
+                    POST_COMMIT_RELEASE_DEADLINE,
+                ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Engram,
                         %release_err,
                         "Spark Engram release after Commit(Engram/Serving) failure incomplete; arenas may stay committed"
                     );

@@ -33,7 +33,7 @@ use cuteafd_transport::remote_arena::{
     RegisteredHostBuffer, RegisteredRowCacheMr, RegisteredScratchPool, RemoteArenaBackend,
     RemoteArenaClusterClient, RemoteArenaEngine, RemoteArenaInitiatorDriver,
     RemoteEngramLayerReader, SparkControlPeer, SparkRankFillTarget, SparkRankServingTarget,
-    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, POST_COMMIT_RELEASE_DEADLINE,
 };
 use cuteafd_transport::GpuLandingProbe;
 use std::collections::BTreeSet;
@@ -45,9 +45,6 @@ use std::time::Duration;
 const ENGRAM_FILL_STAGING_TARGET_BYTES: usize = 8 * 1024 * 1024;
 /// Default timeout for runtime Spark Engram RDMA READ completions.
 const ENGRAM_RUNTIME_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Dedicated short wall-clock deadline for error-path `ENGRAM_FILL` rollback releases so an
-/// unreachable Spark peer cannot stall coordinator teardown for minutes.
-const ENGRAM_FILL_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Small GPUDirect dma-buf loopback probe size (4 MiB, 4 iterations) for fail-closed GPU gating.
 const LANDING_PROBE_BYTES: usize = 4 << 20;
 const LANDING_PROBE_ITERS: u32 = 4;
@@ -319,9 +316,10 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
         R: ArenaRegistrar + 'static,
     {
         /// Safety-net rollback guard declared BEFORE `fill_ranks` and `staging` so LIFO drop order
-        /// destroys every local initiator fill QP set and staging MR FIRST. Normal error paths run
-        /// explicit deadline-bounded rollback via [`Self::rollback_now`] and disarm the guard;
-        /// `Drop` skips blocking network I/O during panic unwinding (`std::thread::panicking()`).
+        /// destroys every local initiator fill QP set and staging MR FIRST. Both normal error
+        /// paths and panic unwinding run a bounded [`POST_COMMIT_RELEASE_DEADLINE`] (5 s) rollback
+        /// so committed Spark `ENGRAM_FILL` arenas never leak permanently; `Drop` wraps rollback
+        /// inside `catch_unwind` so a panic during teardown can never double-panic/abort.
         struct EngramFillRollbackGuard<'a, D: RemoteArenaInitiatorDriver> {
             client: &'a RemoteArenaClusterClient<D>,
             peers: &'a [SparkControlPeer],
@@ -342,6 +340,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
                     self.rollback_timeout,
                 ) {
                     tracing::error!(
+                        owner = ?RemoteArenaOwner::Engram,
                         %err,
                         timeout_ms = self.rollback_timeout.as_millis() as u64,
                         "Spark ENGRAM_FILL rollback release incomplete; arenas may stay committed"
@@ -355,26 +354,31 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
                 if !self.armed {
                     return;
                 }
-                if std::thread::panicking() {
-                    tracing::warn!(
-                        "skipping network RemoteArenaRelease(Engram) during panic unwind to avoid stalling teardown"
+                let reason = if std::thread::panicking() {
+                    "coordinator ENGRAM_FILL panicked before ENGRAM_SERVING commit"
+                } else {
+                    "coordinator ENGRAM_FILL guard dropped before ENGRAM_SERVING commit"
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.rollback_now(reason);
+                }))
+                .is_err()
+                {
+                    tracing::error!(
+                        owner = ?RemoteArenaOwner::Engram,
+                        "panic suppressed while releasing Spark ENGRAM_FILL arenas during drop/unwind"
                     );
-                    return;
                 }
-                self.rollback_now(
-                    "coordinator ENGRAM_FILL guard dropped before ENGRAM_SERVING commit",
-                );
             }
         }
 
         let column_map = engram_plan.column_map.clone();
         let per_rank_bytes = usize::try_from(column_map.per_rank_arena_bytes())
             .context("Remote Engram per-rank arena size overflows usize")?;
-        let rollback_timeout = timeout.min(ENGRAM_FILL_ROLLBACK_TIMEOUT);
         let mut rollback_guard = EngramFillRollbackGuard {
             client,
             peers: control_peers,
-            rollback_timeout,
+            rollback_timeout: POST_COMMIT_RELEASE_DEADLINE,
             armed: false,
         };
         let fill_ranks = client
@@ -1018,11 +1022,12 @@ mod tests {
         assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 
-    /// Review #1301 I9: `EngramFillRollbackGuard::drop` MUST skip blocking network I/O while
-    /// `std::thread::panicking()` so panic unwinding cannot stall teardown, while normal error
-    /// paths run explicit deadline-bounded rollback cleanly.
+    /// `EngramFillRollbackGuard::drop` runs a bounded (`POST_COMMIT_RELEASE_DEADLINE` = 5 s)
+    /// `RemoteArenaRelease(Engram)` wrapped in `catch_unwind` even while
+    /// `std::thread::panicking()` so panic unwinding never leaks committed Spark `ENGRAM_FILL`
+    /// arenas permanently and never stalls teardown past 5 s.
     #[test]
-    fn coordinator_rdma_fill_panic_unwind_skips_blocking_network_rollback() {
+    fn coordinator_rdma_fill_panic_unwind_releases_committed_fill_arenas_bounded() {
         let col_rows = 1200u64;
         let layer_cols = [col_rows, col_rows];
         let col_map = EngramColumnMap::from_layer_columns(
@@ -1053,6 +1058,7 @@ mod tests {
             push_plan: None,
         };
 
+        let started = std::time::Instant::now();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = SparkEngramServingSession::attach_with_driver(
                 Arc::clone(&initiator),
@@ -1064,27 +1070,21 @@ mod tests {
                 Duration::from_secs(5),
             );
         }));
+        let elapsed = started.elapsed();
         assert!(panicked.is_err(), "expected simulated panic to propagate");
-        // Local staging/fill MRs were dropped during unwind, while network `RemoteArenaRelease`
-        // was intentionally skipped while `std::thread::panicking()`.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "panic-unwind ENGRAM_FILL rollback must stay strictly bounded (< 5 s), took {elapsed:?}"
+        );
+        // Local staging/fill MRs were dropped first during unwind, then `Drop` ran bounded
+        // `RemoteArenaRelease(Engram)` so zero Spark `ENGRAM_FILL` arenas/MRs/QPs leak.
         assert_eq!(fabric.live_local_mr_count(), 0);
         assert!(
-            s0.host.has_committed_engram(),
-            "Drop must skip network RemoteArenaRelease during panic unwinding"
+            !s0.host.has_committed_engram(),
+            "Drop must release committed Spark ENGRAM_FILL arenas during panic unwinding"
         );
-        // Clean up the Spark slot explicitly via `release_owner_with_deadline`.
-        let client = RemoteArenaClusterClient::new(Arc::clone(&initiator));
-        client
-            .release_owner_with_deadline(
-                &peers,
-                RemoteArenaOwner::Engram,
-                "post-panic test cleanup",
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        assert!(!s0.host.has_committed_engram());
-        drop(s0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
+        drop(s0);
     }
 }
