@@ -9,6 +9,9 @@ import _pinned_sparkinfer
 
 def programs(decode_rows, prefill_rows):
     from b12x.integration.cuteafd import lfm3, pointwise, rope
+    from b12x.integration.cuteafd.gqa_bms_seal import (
+        compile_gqa_bms_seal_aot, compile_gqa_bms_seal_from_launch_rows_aot,
+    )
     from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot
 
     capacity = max(decode_rows, prefill_rows)
@@ -50,7 +53,7 @@ def programs(decode_rows, prefill_rows):
             max_rows=capacity,
             wire=False,
         )
-        for fmt in ("bf16", "fp8", "i8", "i8:i4", "i4"):
+        for fmt in ("bf16", "fp8", "i8", "i8:i4", "i4", "i8:i4m", "i4m"):
             tag = fmt.replace(":", "_")
             add(
                 f"tp{world}_qkvg_post_full_{tag}",
@@ -70,6 +73,17 @@ def programs(decode_rows, prefill_rows):
                 max_rows=capacity,
                 sliding=False,
             )
+            # These are private qualification exports. Public LFM3 admission
+            # still refuses BMS; writer/seals form the exact r5 native ABI.
+            if fmt in ("i8:i4m", "i4m"):
+                for stem, compiler in (
+                    ("bms_seal", compile_gqa_bms_seal_aot),
+                    ("bms_seal_from", compile_gqa_bms_seal_from_launch_rows_aot),
+                ):
+                    add(
+                        f"tp{world}_{stem}_kv_{tag}", stem, compiler,
+                        kv_heads=kv_heads, head_dim=128, kv_format=fmt,
+                    )
             if fmt in ("bf16", "fp8", "i8"):
                 add(
                     f"tp{world}_qkvg_post_swa_{tag}",
