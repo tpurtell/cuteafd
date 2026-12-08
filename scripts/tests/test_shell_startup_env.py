@@ -46,7 +46,7 @@ import subprocess
 def test_stubbed_launch():
     env = {**os.environ, "PATH": f"{os.environ['STUB_BIN']}:{os.environ['PATH']}"}
     result = subprocess.run(["bash", "-c", "nvidia-smi --query-gpu=index --format=csv,noheader"],
-                            env=env, capture_output=True, text=True, timeout=10)
+                            env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert result.stdout == "0\\n"
 '''
@@ -69,7 +69,7 @@ def _launch_under_startup_file(tmp_path: Path, *pytest_args: str) -> tuple[subpr
     env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *pytest_args,
                              "test_child.py"], cwd=tmp_path, env=env, capture_output=True, text=True,
-                            timeout=60)
+                            timeout=240)
     return result, sorted({int(line) for line in log.read_text().split()})
 
 

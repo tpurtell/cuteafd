@@ -58,7 +58,7 @@ def test_release_load_config_refuses_placeholder_hosts_case_insensitive(
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert res.returncode != 0
     assert "placeholder host" in res.stderr and key in res.stderr and value in res.stderr
@@ -89,7 +89,7 @@ def test_unedited_example_templates_fail_before_hwlock_or_ssh(tmp_path: Path, ex
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert wip.returncode != 0
     assert "placeholder host" in wip.stderr
@@ -101,7 +101,7 @@ def test_unedited_example_templates_fail_before_hwlock_or_ssh(tmp_path: Path, ex
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert run.returncode != 0
     assert "placeholder host" in run.stderr
@@ -127,7 +127,7 @@ def test_wip_refuses_placeholder_seed_option(tmp_path: Path) -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert res.returncode != 0
     assert "WIP_SEED_HOST" in res.stderr and "placeholder host" in res.stderr

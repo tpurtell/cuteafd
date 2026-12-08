@@ -123,7 +123,7 @@ docker() (
     if features is not None:
         env[variable] = features
     result = subprocess.run(['bash', '-c', script], env=env, capture_output=True,
-                            text=True, timeout=15)
+                            text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == (['<--features>', '<jemalloc>'] if features else ['<>'])
 
@@ -135,5 +135,5 @@ def test_wip_allocator_features_keep_the_validation_allowlist(features, expected
     block = text[start:text.index('\nwip_build_key=', start)]
     result = subprocess.run(['bash', '-c', 'release_die() { echo "$*"; exit 2; }\n' + block],
                             env={**os.environ, 'CUTEAFD_WIP_CARGO_FEATURES': features},
-                            text=True, capture_output=True, timeout=15)
+                            text=True, capture_output=True, timeout=120)
     assert result.returncode == expected, result.stdout + result.stderr

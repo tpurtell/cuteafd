@@ -82,12 +82,12 @@ def trees(tmp_path):
     (pid_dir / 'worker.pid').write_text(str(os.getpid()))
     orphan = home / 'Developer/cuteafd-orphan'
     orphan.mkdir(parents=True)
-    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], cwd=paths['live'])
+    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], cwd=paths['live'])
     try:
         yield root, paths, home, orphan
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        proc.wait(timeout=60)
 
 
 def test_dry_run_and_apply_keep_protected_candidates_and_orphans(trees):

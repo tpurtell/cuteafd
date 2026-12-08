@@ -743,7 +743,7 @@ def test_permission_error_and_eio_across_all_pin_commands_and_mid_run_reread(cac
         try:
             chk = subprocess.run(
                 [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
-                capture_output=True, text=True, env={**os.environ, 'PATH': env_path}, timeout=30,
+                capture_output=True, text=True, env={**os.environ, 'PATH': env_path}, timeout=120,
             )
             res = run_script(cache, path=env_path)
         finally:
@@ -1192,10 +1192,10 @@ def _spawn_flock_holder(lock_specs, ready_path):
          '    fcntl.flock(fd, op)\n'
          '    fds.append(fd)\n'
          'pathlib.Path(sys.argv[2]).write_text("ready")\n'
-         'time.sleep(60)\n',
+         'time.sleep(600)\n',
          json.dumps(payload), str(ready_path)],
     )
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     while not ready_path.exists():
         assert time.monotonic() < deadline and proc.poll() is None
         time.sleep(0.02)

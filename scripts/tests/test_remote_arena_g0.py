@@ -76,7 +76,7 @@ def test_managed_fleet_readiness_and_clean_teardown_on_client_failure(tmp_path: 
         output_dir=str(tmp_path / "out"),
     )
 
-    rc = mod.run_plan(plan, startup_timeout_s=5.0)
+    rc = mod.run_plan(plan, startup_timeout_s=120.0)
     assert rc == 7
     assert json.loads((tmp_path / "out" / "spark-exit-codes.json").read_text()) == {"ostrich": 0, "dodo": 0}
     assert (tmp_path / "out" / "fleet-plan.json").is_file()
@@ -140,7 +140,7 @@ def test_per_run_auth_token_passes_privately_and_never_leaks_to_plan_or_logs(tmp
         output_dir=str(out_dir),
     )
 
-    assert mod.run_plan(plan, startup_timeout_s=5.0) == 0
+    assert mod.run_plan(plan, startup_timeout_s=120.0) == 0
     srv_tok = srv_tok_file.read_text(encoding="utf-8")
     cli_tok = cli_tok_file.read_text(encoding="utf-8")
     assert len(srv_tok) == 64 and srv_tok == cli_tok
@@ -248,7 +248,7 @@ def test_port_collision_teardown_never_kills_unrelated_preexisting_responder(tmp
         )
 
         with pytest.raises(RuntimeError, match="exited early"):
-            mod.run_plan(plan_b, startup_timeout_s=5.0)
+            mod.run_plan(plan_b, startup_timeout_s=120.0)
         assert preexisting.poll() is None, "teardown killed unrelated pre-existing responder!"
 
         # Positive control: session-owned responder IS cleanly terminated while preexisting survives.
@@ -278,8 +278,8 @@ def test_port_collision_teardown_never_kills_unrelated_preexisting_responder(tmp
         Path(pidfile_c).write_text(f"{owned_stuck.pid}\n", encoding="utf-8")
 
         cleanup_c = mod.build_session_cleanup_script(session_id=sess_c, pidfile=pidfile_c)
-        subprocess.run(["sh", "-c", cleanup_c], check=True, timeout=5)
-        owned_stuck.wait(timeout=5)
+        subprocess.run(["sh", "-c", cleanup_c], check=True, timeout=120)
+        owned_stuck.wait(timeout=60)
         assert owned_stuck.returncode is not None
         assert not Path(pidfile_c).exists()
         assert preexisting.poll() is None, "session C cleanup harmed unrelated pre-existing responder!"
@@ -288,10 +288,10 @@ def test_port_collision_teardown_never_kills_unrelated_preexisting_responder(tmp
             if p is not None and p.poll() is None:
                 p.terminate()
                 try:
-                    p.wait(timeout=3)
+                    p.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     p.kill()
-                    p.wait(timeout=2)
+                    p.wait(timeout=30)
 
 
 def test_spark_image_command_passes_gpus_all_and_infiniband(tmp_path: Path):

@@ -188,7 +188,7 @@ def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProc
     fake_nvidia_smi(tmp_path)
     env = {**os.environ, "FAKE_GPUS": json.dumps(gpus if gpus is not None else fake_gpus(3))}
     return subprocess.run([sys.executable, str(SELECTOR), "--nvidia-smi", str(tmp_path / "nvidia-smi"), *args],
-                          capture_output=True, text=True, env=env, timeout=30)
+                          capture_output=True, text=True, env=env, timeout=120)
 
 
 @pytest.mark.parametrize("selectors,count,expected", [

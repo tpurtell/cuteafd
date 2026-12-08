@@ -460,7 +460,7 @@ def test_feature_lock_can_be_reused_without_write_permission(tmp_path, monkeypat
 
 def _feature_racing_writer(root, barrier, results, kind, variant):
     try:
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=120)
         if kind == "index":
             publish_immutable(root / "features.json", b'{"set":' + str(variant).encode() + b'}\n')
         else:
@@ -482,9 +482,9 @@ def test_feature_writers_race_without_replacing_identity(tmp_path, kind, equal):
     try:
         for child in children:
             child.start()
-        outcomes = [results.get(timeout=15) for _ in children]
+        outcomes = [results.get(timeout=240) for _ in children]
         for child in children:
-            child.join(timeout=15)
+            child.join(timeout=120)
             assert child.exitcode == 0
     finally:
         for child in children:

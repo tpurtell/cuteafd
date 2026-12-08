@@ -74,7 +74,7 @@ def check_arguments(env):
 
 def test_fine(): pass
 def test_launch_fails_to_start(): start_launcher(['/nonexistent/launcher'], dict(os.environ))
-def test_launch_times_out(): start_launcher([sys.executable, '-c', 'import time; time.sleep(9)'], dict(os.environ))
+def test_launch_times_out(): start_launcher([sys.executable, '-c', 'import time; time.sleep(600)'], dict(os.environ))
 def test_assertion_prints_arguments(): check_arguments(dict(os.environ))
 def test_child_without_env_prints_settings():
     subprocess.run([sys.executable, '-c', 'import os; print(dict(os.environ))'])

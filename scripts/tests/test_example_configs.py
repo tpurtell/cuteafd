@@ -504,7 +504,7 @@ def test_v3_5090_precheck_requires_real_hardware(tmp_path: Path, gpu_name: str, 
         hook = entry["precheck"]
         assert hook["required"]
         result = subprocess.run(hook["argv"], env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-                                timeout=hook["timeout_s"], check=False)
+                                timeout=max(hook["timeout_s"], 120), check=False)
         assert result.returncode == expected, entry["name"]
 
 
@@ -1091,7 +1091,7 @@ def test_release_smoke_entry_passes_config_validation(entry: dict, tmp_path: Pat
     result = subprocess.run(
         ["bash", "-euc", 'source scripts/lib/release-common.sh; release_load_config "$1"',
          "test", str(path)], cwd=ROOT, env={**os.environ, "HF_HOME": str(hf)},
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
 
 

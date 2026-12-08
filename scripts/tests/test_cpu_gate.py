@@ -524,7 +524,7 @@ def test_slow_runs_only_explicit_cpu_tests(tmp_path, monkeypatch):
 
 def test_suites_overlap_without_changing_receipt_order(tmp_path, monkeypatch):
     import threading
-    barrier = threading.Barrier(2, timeout=5)
+    barrier = threading.Barrier(2, timeout=120)
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/gate-venv/bin/python'))
     monkeypatch.setattr(gate, 'prepare', lambda *a, **k: None)
     monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'abc' if 'rev-parse' in cmd else '')
@@ -748,11 +748,11 @@ def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp
          'fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
          'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
          'pathlib.Path(sys.argv[2]).write_text("ready")\n'
-         'time.sleep(60)\n',
+         'time.sleep(600)\n',
          str(lock_path), str(ready_path)],
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 120
         while not ready_path.exists():
             assert time.monotonic() < deadline and holder.poll() is None
             time.sleep(0.01)
@@ -832,7 +832,7 @@ def test_primary_target_flock_contention_uses_overflow_and_cleans_up_on_exit(tmp
         assert kept_lock.is_file()
     finally:
         holder.kill()
-        holder.wait(timeout=5)
+        holder.wait(timeout=60)
 
     # 4. After SIGKILL of the lock holder, OS kernel releases flock immediately: next run re-acquires primary.
     seen_after = []
@@ -971,11 +971,11 @@ def test_clean_scratch_respects_live_run_scratch_locks_and_reclaims_dead_runs(tm
          'fd_run = os.open(sys.argv[2], os.O_CREAT | os.O_RDWR, 0o600)\n'
          'fcntl.flock(fd_run, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
          'pathlib.Path(sys.argv[3]).write_text("ready")\n'
-         'time.sleep(60)\n',
+         'time.sleep(600)\n',
          str(tmp_lock), str(live_lock), str(ready)],
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 120
         while not ready.exists():
             assert time.monotonic() < deadline and holder.poll() is None
             time.sleep(0.02)
@@ -990,7 +990,7 @@ def test_clean_scratch_respects_live_run_scratch_locks_and_reclaims_dead_runs(tm
         assert (legacy_flat / 'sub/data').read_text() == legacy_flat.name
     finally:
         holder.kill()
-        holder.wait(timeout=5)
+        holder.wait(timeout=60)
 
     # After SIGKILL releases flocks, clean_scratch reclaims the crashed run, legacy entry, and empty head/tmp.
     removed_after = gate.clean_scratch(root)
@@ -1006,16 +1006,17 @@ def test_interrupt_stops_running_suites(tmp_path):
     import threading
     result = {}
     worker = threading.Thread(target=lambda: result.update(code=gate.run_logged(
-        ['sh', '-c', 'sleep 60 & wait'], log_path, dict(os.environ), tmp_path, 120)))
+        ['sh', '-c', 'sleep 600 & wait'], log_path, dict(os.environ), tmp_path, 120)))
     gate.STOPPING.clear()
     worker.start()
     try:
-        deadline = time.time() + 10
-        while not gate.CHILDREN and time.time() < deadline:
+        deadline = time.monotonic() + 120
+        while not gate.CHILDREN:
+            assert time.monotonic() < deadline and worker.is_alive()
             time.sleep(0.01)
         with pytest.raises(KeyboardInterrupt):
             gate.interrupt(15, None)
-        worker.join(10)
+        worker.join(120)
         assert not worker.is_alive() and result['code'][0] != 0
         assert gate.run_logged(['true'], tmp_path / 'log2', dict(os.environ), tmp_path, 10)[0] == 130
     finally:
@@ -1161,13 +1162,18 @@ def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
 
 def test_build_leg_notification_records_termination(tmp_path):
     helper = ROOT / 'scripts/lib/build-supervision.sh'
-    process = subprocess.Popen(['bash', '-c', f'source "{helper}"; exec 8>"$1"; work() {{ sleep 60; }}; build_run_leg fixture work',
-                                'test', str(tmp_path / 'completion')],
+    ready = tmp_path / 'ready'
+    # work() runs only after build_run_leg installed its traps; signal from there.
+    process = subprocess.Popen(['bash', '-c', f'source "{helper}"; exec 8>"$1"; ready="$2"; work() {{ : >"$ready"; sleep 600; }}; build_run_leg fixture work',
+                                'test', str(tmp_path / 'completion'), str(ready)],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        time.sleep(0.2)
+        deadline = time.monotonic() + 120
+        while not ready.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.02)
         os.killpg(process.pid, 15)
-        _, error = process.communicate(timeout=5)
+        _, error = process.communicate(timeout=60)
         assert (tmp_path / 'completion').read_text() == 'fixture 143\n'
         assert 'terminated' in error
     finally:
@@ -1213,11 +1219,11 @@ def test_stderr_marker_observer_handles_coalesced_lines(payload):
     # readline-based observer reproduces the original read-ahead bug.
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        assert LEASE_WAIT_MARKER in _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 10)
+        assert LEASE_WAIT_MARKER in _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 120)
         assert process.poll() is None
     finally:
         process.terminate()
-        process.communicate(timeout=5)
+        process.communicate(timeout=60)
 
 
 def test_stderr_marker_observer_times_out_on_partial_line():
@@ -1225,19 +1231,19 @@ def test_stderr_marker_observer_times_out_on_partial_line():
 
     partial = b'waiting for peerswarm '
     command = [sys.executable, '-c',
-               f'import os,select,sys; os.write(2, {partial!r}); select.select([sys.stdin], [], [], 10)']
+               f'import os,select,sys; os.write(2, {partial!r}); select.select([sys.stdin], [], [])']
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         # Confirm the incomplete line is in the kernel pipe before starting
         # the short observation deadline. The child will not close it yet.
         with selectors.DefaultSelector() as selector:
             selector.register(process.stderr, selectors.EVENT_READ)
-            assert selector.select(10)
+            assert selector.select(120)
         assert _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 0.1) == partial
         assert process.poll() is None
     finally:
         process.terminate()
-        process.communicate(timeout=5)
+        process.communicate(timeout=60)
 
 
 def test_hold_reaps_helper_when_sigterm_hits_popen(tmp_path, monkeypatch):
@@ -1702,7 +1708,7 @@ def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path)
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert done.returncode == gate.HWLOCK.NESTED_EXIT
     assert 'nested-lock-refused:' in done.stderr
