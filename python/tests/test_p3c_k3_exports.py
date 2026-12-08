@@ -79,10 +79,12 @@ def fake_compilers(monkeypatch):
                  "MIMO_V26_FLASH", "MIMO_V26_PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
         setattr(cuteafd, name, Geometry(name))
     modules = {
-        "mimo_attention": module(prefix + ".mimo_attention",
+        "mimo_attention": module(prefix + ".mimo_attention", ("compile_mimo_head_fp8_aot", "compile_mimo_o_aot",
+                                 "compile_mimo_qkv_projection_aot"),
                                  compile_mimo_qkv_post_aot=mimo_post,
                                  compile_mimo_attention_aot=mimo_attention),
-        "mimo_ffn": module(prefix + ".mimo_ffn"),
+        "mimo_ffn": module(prefix + ".mimo_ffn", ("compile_mimo_norm_aot", "compile_mimo_router_scores_aot",
+                           "compile_mimo_expert_input_quant_aot", "compile_mimo_ffn_aot")),
         "muse": module(prefix + ".muse", ("compile_norm_aot", "compile_residual_gate_aot",
                           "compile_route_select_aot", "compile_softcap_aot", "compile_attention_output_aot",
                           "compile_router_aot"), NORMS=("hidden_norm",), compile_qk_norm_rope_aot=muse_post),
@@ -223,3 +225,54 @@ def test_muse_decode_splits_restricted_to_bf16_and_i8(exporter, family):
         meta, build = by_name[f"attention_full_decode{suffix}"]
         assert "max_splits" not in meta and "split_chunk" not in meta
         assert build() == (heads, "full", "decode", 64, 2112, kv, 1, 0)
+
+
+@pytest.mark.parametrize("family", ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"))
+def test_mimo_bms_pages_export_only_on_a_pin_with_their_kernels(exporter, monkeypatch, family):
+    """A pin with the MiMo BMS kernels adds, per BMS value, the full-layer writer and both readers
+    under the value's tag and both seals of the geometry family, exactly the names the daemon
+    binds (`mimo_v2/bms.rs` `program_names`); a pin without them, and the legacy worklist, add
+    none, and no BMS entry gets a live twin."""
+    m, _ = exporter
+    heads = 128 if family in ("mimo", "mimop", "mimof") else 64
+    _, without = worklist(m, family, True)
+    assert not any("i4m" in name for _, name, *_ in without)
+
+    prefixes = []
+
+    def seals(g, *, prefix):
+        prefixes.append(prefix)
+        return {f"{prefix}_{stem}_kv_{kv.replace(':', '_')}": (lambda stem=stem, kv=kv: (g.heads, stem, kv))
+                for kv in ("i4m", "i8:i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(sys.modules["b12x.integration.cuteafd.mimo_attention"], "mimo_bms_seal_programs", seals,
+                        raising=False)
+    _, entries = worklist(m, family, True)
+    # The seals compile under the program family that names them, never a geometry guess.
+    assert prefixes == [family]
+    added = {name: (fam, op, meta, build) for fam, name, op, meta, build in entries if "i4m" in name}
+    expected = {}
+    for kv in ("i4m", "i8:i4m"):
+        tag = "_kv_" + kv.replace(":", "_")
+        expected[f"full_qkv_post{tag}"] = (heads, "full", 64, kv)
+        for route, rows in (("decode", 1), ("prefill", 64)):
+            expected[f"full_attention{tag}_{route}_m{rows}"] = (heads, "full", route, rows, kv)
+        for stem in ("bms_seal", "bms_seal_from"):
+            expected[stem + tag] = (heads, stem, kv)
+    assert {name: build() for name, (*_, build) in added.items()} == expected
+    assert all(meta["kv"] in ("i4m", "i8:i4m") and meta["kind"] == "full" for _, _, meta, _ in added.values())
+    # Installed names: the daemon's `{family}_full_qkv_post{tag}`, `..._decode_m64` /
+    # `..._prefill_m4096` at the shipping rows, and `{family}_bms_seal[_from]{tag}`.
+    assert {m.program_stem(fam, name, op) for name, (fam, op, _, _) in added.items()} == {
+        f"{family}_{name}" for name in expected}
+    # The legacy shipping worklist never carries them.
+    _, legacy = worklist(m, family, False)
+    assert not any("i4m" in name for _, name, *_ in legacy)
+    # BMS launches stay exact-row: the live namespace twins none of them.
+    from live_programs import mimo as live
+    work = list(entries)
+    live.append_live_work(work, SimpleNamespace(geometries=(family,), decode_rows=1))
+    twins = {name for _, name, *_ in work[len(entries):]}
+    assert not any("i4m" in name for name in twins)
+    if family in ("mimop", "mimop2"):
+        assert "full_qkv_post_kv_i4_live" in twins

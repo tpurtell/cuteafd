@@ -784,6 +784,21 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
     assert '[[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")' in launcher
 
 
+def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
+    """#416: MiMo and MiniMax accept the unrotated BMS pages as opt-in GQA values; the defaults
+    (MiMo `i8`, MiniMax `fp8`), the rotated values and every other key stay as they were."""
+    assert kv_caches("mimo_v2") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4", "i4m", "i8:i4m"],
+                                    "SWA_KV_CACHE": ["i8", "bf16", "fp8"], "DRAFT_KV_CACHE": ["i8", "bf16", "fp8"]}
+    assert kv_caches("minimax_m3") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
+                                       "DRAFT_KV_CACHE": ["bf16", "fp8"]}
+    for column in ("MiMo", "MiniMax"):
+        assert KV_CACHES["GQA_KV_CACHE"][column].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
+    prose = " ".join(DOC.read_text().split())
+    assert "except MiMo and MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
+    assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
+    assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
+
+
 def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():
     for family in ("inkling2", "inkling2_mini"):
         assert kv_caches(family) == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"], "SWA_KV_CACHE": ["i8", "bf16"],

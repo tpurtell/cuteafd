@@ -58,12 +58,12 @@ family_kv_caches() {
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
-    minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8' ;;
+    minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     ergo) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
+    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
   esac
 }

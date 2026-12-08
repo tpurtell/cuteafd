@@ -1753,3 +1753,89 @@ def test_mimo_live_twins_are_default_and_sealed_exactly(exporter):
     wrong = dict(twins[post], params={**twins[post]["params"], "max_rows": 4096})
     assert not seal(manifest(exact + twins[:post] + [wrong] + twins[post + 1:])), "qkv_post twin at prefill capacity"
     assert not seal(manifest([p for p in exact if p["name"] != "mimop_norm"] + twins)), "orphan twin"
+
+
+def test_mimo_bms_pages_export_on_a_bms_pin_without_live_twins(exporter, monkeypatch):
+    """#416: a SparkInfer pin with the MiMo BMS kernels adds, per value (`i4m`, `i8:i4m`), the
+    full-layer writer and both readers and the geometry family's two seals, under the names
+    `mimo_v2/bms.rs` `program_names` binds; the seals compile under that family's prefix. The
+    live namespace twins none of them (BMS launches stay exact-row), and an older pin, or a
+    worklist without the K3 records, exports none."""
+    from live_programs import mimo as live
+
+    g = types.SimpleNamespace(name="mimo_v2_pro", heads=128, full_kv_heads=8, swa_kv_heads=8, dense_inter=16384)
+    split = types.SimpleNamespace(name="mimo_v2_pro_tp2", heads=64, full_kv_heads=4, swa_kv_heads=4, dense_inter=8192)
+
+    def work(k3=True):
+        return [(family, *item) for family, geometry, build in [("mimop", g, exporter.mimo_programs),
+                ("mimop2", split, exporter.mimo_head_split_programs)]
+                for item in build(geometry, 64, 4096, 131072, p3c_k3_kv=k3, family=family)]
+
+    assert not any("i4m" in stem for _, stem, *_ in work())
+    attention = sys.modules["b12x.integration.cuteafd.mimo_attention"]
+    calls = []
+
+    def seals(geometry, *, prefix):
+        calls.append((geometry, prefix))
+        return {f"{prefix}_{stem}_kv_{tag}": functools.partial(lambda *a: a, prefix, stem, tag)
+                for tag in ("i4m", "i8_i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    monkeypatch.setattr(attention, "mimo_bms_seal_programs", seals, raising=False)
+    assert not any("i4m" in stem for _, stem, *_ in work(k3=False))
+    calls.clear()
+    exact = work()
+    assert calls == [(g, "mimop"), (split, "mimop2")]
+    bms = {f"{family}_{stem}": (op, params, build) for family, stem, op, params, build in exact if "i4m" in stem}
+    expected = set()
+    for family in ("mimop", "mimop2"):
+        for tag in ("_kv_i4m", "_kv_i8_i4m"):
+            expected |= {f"{family}_full_qkv_post{tag}", f"{family}_full_attention{tag}_decode_m64",
+                         f"{family}_full_attention{tag}_prefill_m4096", f"{family}_bms_seal{tag}",
+                         f"{family}_bms_seal_from{tag}"}
+    assert set(bms) == expected
+    for name, (op, params, build) in bms.items():
+        family = name.split("_", 1)[0]
+        kv = "i8:i4m" if "_i8_i4m" in name else "i4m"
+        assert params["kind"] == "full" and params["kv"] == kv, name
+        if op in ("bms_seal", "bms_seal_from"):
+            assert build() == (family, op, kv.replace(":", "_")), name
+            continue
+        _, function, args, kwargs = build()
+        assert args == ((g if family == "mimop" else split),) and kwargs["kv"] == kv and kwargs["kind"] == "full", name
+        assert function == ("compile_mimo_qkv_post_aot" if op == "qkv_post" else "compile_mimo_attention_aot"), name
+    live.append_live_work(exact, types.SimpleNamespace(geometries=("mimop", "mimop2"), decode_rows=64))
+    twins = {f"{family}_{stem}" for family, stem, *_ in exact if stem.endswith("_live")}
+    assert twins and not any("i4m" in name for name in twins)
+    assert {"mimop_full_qkv_post_kv_i4_live", "mimop2_full_attention_kv_i8_decode_m64_live"} <= twins
+
+
+def test_minimax_bms_pages_export_on_a_bms_pin(exporter):
+    """#416: a SparkInfer pin with the MiniMax BMS kernels adds, per value and rank geometry, the
+    plane writer, the decode and extend readers (no `_m128`: BMS caps DECODE_ROWS at 64) and both
+    seals, under the names `minimax_m3/bms.rs` `program_names` binds; an older pin adds none."""
+    spec = importlib.util.spec_from_file_location("export_b12x_p3d_k3_under_test", EXPORTER.parent / "export_b12x_p3d_k3.py")
+    p3d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p3d)
+    pack = lambda **kw: ("pack", kw)
+    attention = lambda **kw: ("attention", kw)
+    assert p3d.minimax_bms_programs(types.SimpleNamespace(), pack, attention, 64, 4096) == []
+
+    def seals(*, heads):
+        prefix = "minimax_h2" if heads == 2 else "minimax"
+        return {f"{prefix}_{stem}_kv_{tag}": functools.partial(lambda *a: a, heads, stem, tag)
+                for tag in ("i4m", "i8_i4m") for stem in ("bms_seal", "bms_seal_from")}
+
+    work = p3d.minimax_bms_programs(types.SimpleNamespace(minimax_bms_seal_programs=seals), pack, attention, 64, 4096)
+    names = {exporter.program_stem(family, stem, op): (params, build()) for family, stem, op, params, build in work}
+    assert len(names) == len(work) == 20
+    expected = {}
+    for fmt in ("i4m", "i8:i4m"):
+        tag = fmt.replace(":", "_")
+        for qh, kvh, suffix, pack_suffix, seal in ((64, 4, "", "", "minimax"), (32, 2, "_h32", "_h2", "minimax_h2")):
+            expected[f"minimax_kv_pack{pack_suffix}_kv_{tag}"] = ("pack", {"heads": kvh, "kv_format": fmt})
+            for mode, rows in (("decode", 64), ("extend", 4096)):
+                expected[f"minimax_attention_{mode}{suffix}_kv_{tag}"] = ("attention", {
+                    "max_rows": rows, "max_batch": 64, "mode": mode, "query_heads": qh, "kv_heads": kvh, "kv_format": fmt})
+            for stem in ("bms_seal", "bms_seal_from"):
+                expected[f"{seal}_{stem}_kv_{tag}"] = (kvh, stem, tag)
+    assert {name: call for name, (_, call) in names.items()} == expected
