@@ -70,6 +70,7 @@ case "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_
 case "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LFM3_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_ERGO_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_QWEN4_MOE_AOT must be ON or OFF" >&2; exit 2 ;; esac
+case "${CUTEAFD_RELEASE_SERIALIZE_HOST_ISA:-0}" in 0|1) ;; *) echo "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA must be 0 or 1" >&2; exit 2 ;; esac
 case "$role" in
   coordinator)
     coordinator_aot=ON
@@ -203,6 +204,13 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$build_root/cache/xdg}"
 export B12X_ROCE_CACHE_DIR="${B12X_ROCE_CACHE_DIR:-$build_root/cache/roce}"
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$build_root/cache/triton}"
 mkdir -p "$TORCH_EXTENSIONS_DIR" "$XDG_CACHE_HOME" "$B12X_ROCE_CACHE_DIR" "$TRITON_CACHE_DIR"
+if [[ "${CUTEAFD_RELEASE_SERIALIZE_HOST_ISA:-0}" == 1 ]]; then
+  # Under a capped coordinator export, bound aggregate nested AOT workers across
+  # all concurrent Ninja package builds through one per-build local slot directory
+  # while retaining the host-wide CUTEAFD_EXPORT_HOST_SLOT_DIR (/export-slots).
+  export CUTEAFD_EXPORT_SLOT_DIR="${CUTEAFD_EXPORT_SLOT_DIR:-$build_root/cache/export-slots}"
+  mkdir -p "$CUTEAFD_EXPORT_SLOT_DIR"
+fi
 export PYTHONPATH="$build_root/source/third_party/sparkinfer:$build_root/source/python/reference/cuteafd_reference:$build_root/source/python/reference${PYTHONPATH:+:$PYTHONPATH}"
 export PYO3_PYTHON=python3
 export CUDA_VISIBLE_DEVICES=""
@@ -218,7 +226,8 @@ export CARGO_TARGET_DIR="$cargo_target_dir"
 cuteafd_build_cache_cargo_offline "$build_root/source/rust/Cargo.toml"
 # Host CPU targets (scripts/build/host-isa.sh): GB10-tuned on the Spark leg; the
 # coordinator ships a portable x86-64-v2 base plus an x86-64-v4 variant. Each
-# daemon builds into its own target directory; the variants build side by side.
+# daemon builds into its own target directory; the variants build side by side
+# unless CUTEAFD_RELEASE_SERIALIZE_HOST_ISA=1 serializes them under a memory cap.
 source "$(dirname "${BASH_SOURCE[0]}")/host-isa.sh"
 cuteafd_build_parallelism
 host_isa_text="$(cuteafd_host_isa_list release "${CUTEAFD_RELEASE_HOST_ISA:-}")"
@@ -240,11 +249,17 @@ if [[ "$role" == coordinator ]]; then
   [[ -z "$coordinator_features" ]] || cargo_feature_args=(--features "$coordinator_features")
 fi
 host_isa_jobs=()
-for host_isa in "${host_isas[@]}"; do
-  cuteafd_host_isa_cargo_build "$cargo_target_dir" "$host_isa" "$build_root/source/rust/Cargo.toml" ${cargo_feature_args[@]+"${cargo_feature_args[@]}"} &
-  host_isa_jobs+=("$!")
-done
-for host_isa_job in "${host_isa_jobs[@]}"; do wait "$host_isa_job"; done
+if [[ "${CUTEAFD_RELEASE_SERIALIZE_HOST_ISA:-0}" == 1 ]]; then
+  for host_isa in "${host_isas[@]}"; do
+    cuteafd_host_isa_cargo_build "$cargo_target_dir" "$host_isa" "$build_root/source/rust/Cargo.toml" ${cargo_feature_args[@]+"${cargo_feature_args[@]}"}
+  done
+else
+  for host_isa in "${host_isas[@]}"; do
+    cuteafd_host_isa_cargo_build "$cargo_target_dir" "$host_isa" "$build_root/source/rust/Cargo.toml" ${cargo_feature_args[@]+"${cargo_feature_args[@]}"} &
+    host_isa_jobs+=("$!")
+  done
+  for host_isa_job in "${host_isa_jobs[@]}"; do wait "$host_isa_job"; done
+fi
 
 # Release images serve the native V4.1 path. The DS4 Flash/Pro AOT bridge is
 # retained for development commands, but must not add legacy generated kernels

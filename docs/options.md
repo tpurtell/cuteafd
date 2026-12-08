@@ -9,6 +9,25 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+`CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset) is an
+opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
+container (`--memory` and `--memory-swap` set to canonical integer bytes, no
+additional swap; Spark legs are unchanged). It accepts a positive Docker byte
+size (for example `16g`, `16G`, `16384m`, or `10.5g`), refuses malformed,
+overflowing, or sub-`10.5g` values before `--dry-run` or staging, and derives a
+conservative heuristic per-phase job budget bounded by visible CPU affinity/quota
+and host/cgroup memory ceiling: dual x86 host-ISA Cargo builds run serially under
+`CARGO_BUILD_JOBS` (`1 + floor((budget - 0.4 GiB - 9.9 GiB) / 2 GiB)`, min `1`,
+based on an observed `cuteafd-daemon` peak rather than a universal proof), while
+the native CMake/Ninja and nested Python AOT export phase bounds both
+`CMAKE_BUILD_PARALLEL_LEVEL` and `CUTEAFD_EXPORT_JOBS` via
+`isqrt(floor((budget - 0.4 GiB) / 3072 MiB))` (honoring any tighter explicit
+`CUTEAFD_RELEASE_NATIVE_BUILD_JOBS` or `CUTEAFD_EXPORT_JOBS`, sharing one
+per-build `CUTEAFD_EXPORT_SLOT_DIR`, and retaining host-wide `/export-slots`
+admission). It is a hard container ceiling and heuristic throttle, not a host RAM
+reservation or OOM guarantee for unrelated host workloads; cooperating release
+builds already serialize via the `peerswarm` `build` lock.
+
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep
 `CUTEAFD_WIP_LFM3_AOT` off unless selected ([LFM3](models/lfm3.md)).
