@@ -18,7 +18,7 @@ fn muse_host_transport_kv_and_reply_ownership_full_matrix() {
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     host_contract_admits_all_phases_and_preserves_host_refusal(&input);
     spark_rings_carry_the_worst_partial_reply_frame(&input);
-    host_transport_uses_resolved_small_and_large_card_slots_only(&input);
+    host_transport_uses_resolved_small_and_large_card_slots_only(&input, &[(32 << 30, 8), (crate::placement::inventory::PRO_TOTAL_BYTES, 16)]);
     kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales(&input);
     decode_rows_over_128_refuses(&input);
 }
@@ -81,6 +81,9 @@ fn muse_merge_admission_and_owner_witnesses() {
             assert!(ledger.items.iter().all(|item| !matches!(item.group.as_str(), "workspace/router" | "staging/tables-and-sync")));
         }
     }
+    // The 8-slot small card has a separate actual ledger seam. Reuse this
+    // inventory to catch hard-coded 16-slot transport ownership.
+    host_transport_uses_resolved_small_and_large_card_slots_only(&input, &[(32 << 30, 8)]);
     decode_rows_over_128_refuses(&input);
 }
 
@@ -1139,9 +1142,9 @@ fn coordinator_media_hash_includes_vision_and_pcm_tensor_headers() {
     }
 }
 
-fn host_transport_uses_resolved_small_and_large_card_slots_only(input: &testing::BudgetedPlanInput) {
+fn host_transport_uses_resolved_small_and_large_card_slots_only(input: &testing::BudgetedPlanInput, cards: &[(u64, u64)]) {
     let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
-    for (bytes, slots) in [(32 << 30, 8), (crate::placement::inventory::PRO_TOTAL_BYTES, 16)] {
+    for &(bytes, slots) in cards {
         let mut options = with_layout(1, 6);
         options.layout.as_mut().unwrap().rtx_bytes = vec![bytes];
         options.layout.as_mut().unwrap().context_tokens = 1024;
