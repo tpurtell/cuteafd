@@ -337,7 +337,7 @@ impl<'a> TokenEmbedding<'a> {
     /// same usable alias in every admitted CUDA context before graph capture.
     /// This must run after a recorded push has committed, not when recording.
     pub(crate) fn verify_pinned_table(&self, ranks: &[crate::shared::memory::device::Device<'a>],
-        admitted_bytes: u64) -> Result<()> {
+        admitted_bytes: u64, receipt_prefix: &str, receipt_name: &str) -> Result<()> {
         use cuteafd_loader::placement::planner::{CoordinatorDevices, Location, PhaseOrder};
         let ResidentWeight::Host { storage, alias } = &self.table else {
             anyhow::bail!("admitted host token embedding has no pinned allocation");
@@ -357,7 +357,7 @@ impl<'a> TokenEmbedding<'a> {
         ensure!(!ranks.is_empty() && ranks.iter().all(|d| std::ptr::eq(d.library, self.library)),
             "host embedding alias verification requires admitted coordinator devices");
         let mut census = crate::shared::memory::receipts::Census::default();
-        census.owners(vec![self.table_receipt(devices, "qwen.host", "embedding")?]);
+        census.owners(vec![self.table_receipt(devices, receipt_prefix, receipt_name)?]);
         ensure!(census.receipts.len() == 1
             && census.receipts[0].allocation.view.is_none()
             && census.receipts[0].allocation.location == Location::PINNED
@@ -371,8 +371,8 @@ impl<'a> TokenEmbedding<'a> {
             ensure!(mapped.ptr == alias.ptr && !mapped.ptr.is_null()
                 && mapped.bytes as u64 == admitted_bytes && mapped.device_id == rank.id,
                 "host embedding requires one portable device address on all admitted RTX contexts");
-            census.mapped(format!("qwen.host.embedding.mapped.{}", rank.id),
-                census.receipts[0].allocation.id.clone(), mapped, devices)?;
+            let backing = census.receipts[0].allocation.id.clone();
+            census.mapped(format!("{backing}.mapped.{}", rank.id), backing, mapped, devices)?;
         }
         census.normalize(PhaseOrder::TARGET_THEN_DRAFT)?;
         Ok(())
