@@ -5953,6 +5953,82 @@ mod tests {
         }
     }
 
+    // Fixture watchdog only: longer than the deliberately distinct 60s Phase-1
+    // budget. Deadline correctness is checked by DeadlineReadGuard, not by this.
+    const ROLLBACK_MOCK_WATCHDOG: Duration = Duration::from_secs(120);
+
+    #[derive(Default)]
+    struct RollbackMockStop {
+        stopped: Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
+
+    impl RollbackMockStop {
+        fn wait_until_stopped(&self) {
+            let (stopped, _) = self.changed.wait_timeout_while(
+                self.stopped.lock().unwrap(), ROLLBACK_MOCK_WATCHDOG, |stopped| !*stopped,
+            ).unwrap();
+            assert!(*stopped, "rollback mock watchdog expired");
+        }
+
+        fn accept(&self, listener: &std::net::TcpListener) -> Option<TcpStream> {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + ROLLBACK_MOCK_WATCHDOG;
+            let mut stopped = self.stopped.lock().unwrap();
+            while !*stopped {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        configure_control_stream(&stream, ROLLBACK_MOCK_WATCHDOG).unwrap();
+                        return Some(stream);
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "rollback mock accept watchdog expired");
+                        stopped = self.changed.wait_timeout(stopped, Duration::from_millis(10))
+                            .unwrap().0;
+                    }
+                    Err(err) => panic!("rollback mock accept failed: {err}"),
+                }
+            }
+            None
+        }
+    }
+
+    #[derive(Default)]
+    struct RollbackMockWorkers {
+        stop: Arc<RollbackMockStop>,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl RollbackMockWorkers {
+        fn spawn(&mut self, worker: impl FnOnce(Arc<RollbackMockStop>) + Send + 'static) {
+            let stop = Arc::clone(&self.stop);
+            self.workers.push(std::thread::spawn(move || worker(stop)));
+        }
+
+        fn stop_and_join(&mut self) -> bool {
+            // Notify even during unwind; join ALL workers even if one panicked.
+            *self.stop.stopped.lock().unwrap_or_else(|err| err.into_inner()) = true;
+            self.stop.changed.notify_all();
+            let mut ok = true;
+            for worker in self.workers.drain(..) {
+                ok &= worker.join().is_ok();
+            }
+            ok
+        }
+
+        fn finish(mut self) {
+            assert!(self.stop_and_join(), "rollback mock worker panicked");
+        }
+    }
+
+    impl Drop for RollbackMockWorkers {
+        fn drop(&mut self) {
+            // No detached mock threads, including when setup/assertions unwind.
+            self.stop_and_join();
+        }
+    }
+
     /// Review #1305 Finding 2: partial-commit rollback (`attach_kv` AND
     /// `finish_engram_fill_and_attach_serving`) MUST bound BOTH uncommitted `Abort` and committed
     /// `RemoteArenaRelease` to ONE single end-to-end cleanup deadline (never stalling for the
@@ -5971,12 +6047,6 @@ mod tests {
             .with_timeout(Duration::from_secs(60))
             .with_post_commit_release_deadline(budget);
 
-        let wait_until_stopped = |flag: &Arc<AtomicBool>| {
-            while !flag.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-
         // --- Part 1: `attach_kv` partial Commit rollback ---
         {
             let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
@@ -5985,15 +6055,14 @@ mod tests {
                 fabric.responder_driver(0, false),
                 None,
             )));
-            let stop = Arc::new(AtomicBool::new(false));
+            let mut mocks = RollbackMockWorkers::default();
             let rank2_aborted = Arc::new(AtomicBool::new(false));
 
             // Rank 1: stages cleanly, rejects Commit with Error, then hangs silently on Release.
             let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let a1 = l1.local_addr().unwrap();
-            let stop1 = Arc::clone(&stop);
-            let t1 = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = l1.accept() {
+            mocks.spawn(move |stop| {
+                if let Some(mut stream) = stop.accept(&l1) {
                     let mut magic = [0u8; 4];
                     if stream.read_exact(&mut magic).is_ok() {
                         if let Ok(RemoteArenaControlRequest::RemoteArenaStart {
@@ -6039,18 +6108,17 @@ mod tests {
                     }
                 }
                 // Connection 2: accept RemoteArenaRelease and hang silently until test finishes!
-                if let Ok((_rel_stream, _)) = l1.accept() {
-                    wait_until_stopped(&stop1);
+                if let Some(_rel_stream) = stop.accept(&l1) {
+                    stop.wait_until_stopped();
                 }
             });
 
             // Rank 2: stages cleanly, receives Abort, records it, then hangs silently (no Aborted!).
             let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let a2 = l2.local_addr().unwrap();
-            let stop2 = Arc::clone(&stop);
             let aborted2 = Arc::clone(&rank2_aborted);
-            let t2 = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = l2.accept() {
+            mocks.spawn(move |stop| {
+                if let Some(mut stream) = stop.accept(&l2) {
                     let mut magic = [0u8; 4];
                     if stream.read_exact(&mut magic).is_ok() {
                         if let Ok(RemoteArenaControlRequest::RemoteArenaStart {
@@ -6092,7 +6160,7 @@ mod tests {
                                 aborted2.store(true, Ordering::Release);
                             }
                             // Intentionally never write `Aborted` — tests bounded Abort deadline!
-                            wait_until_stopped(&stop2);
+                            stop.wait_until_stopped();
                         }
                     }
                 }
@@ -6122,9 +6190,7 @@ mod tests {
                 .attach_kv(&peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
                 .err()
                 .expect("partial Commit(Kv) failure must return Err");
-            stop.store(true, Ordering::Release);
-            t1.join().unwrap();
-            t2.join().unwrap();
+            mocks.finish();
 
             assert!(err.to_string().contains("Commit(Kv) failed"), "{err}");
             assert!(
@@ -6160,15 +6226,14 @@ mod tests {
             let fill_gen = fill[0].mr_generation;
             drop(fill);
 
-            let stop = Arc::new(AtomicBool::new(false));
+            let mut mocks = RollbackMockWorkers::default();
             let rank2_aborted = Arc::new(AtomicBool::new(false));
 
             // Rank 1: returns EngramServingReady, rejects CommitServing, hangs on Release.
             let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let a1 = l1.local_addr().unwrap();
-            let stop1 = Arc::clone(&stop);
-            let t1 = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = l1.accept() {
+            mocks.spawn(move |stop| {
+                if let Some(mut stream) = stop.accept(&l1) {
                     let mut magic = [0u8; 4];
                     if stream.read_exact(&mut magic).is_ok() {
                         if let Ok(RemoteArenaControlRequest::EngramFillComplete {
@@ -6207,18 +6272,17 @@ mod tests {
                         }
                     }
                 }
-                if let Ok((_rel_stream, _)) = l1.accept() {
-                    wait_until_stopped(&stop1);
+                if let Some(_rel_stream) = stop.accept(&l1) {
+                    stop.wait_until_stopped();
                 }
             });
 
             // Rank 2: returns EngramServingReady, receives Abort, hangs silently (no Aborted!).
             let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let a2 = l2.local_addr().unwrap();
-            let stop2 = Arc::clone(&stop);
             let aborted2 = Arc::clone(&rank2_aborted);
-            let t2 = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = l2.accept() {
+            mocks.spawn(move |stop| {
+                if let Some(mut stream) = stop.accept(&l2) {
                     let mut magic = [0u8; 4];
                     if stream.read_exact(&mut magic).is_ok() {
                         if let Ok(RemoteArenaControlRequest::EngramFillComplete {
@@ -6253,7 +6317,7 @@ mod tests {
                             ) {
                                 aborted2.store(true, Ordering::Release);
                             }
-                            wait_until_stopped(&stop2);
+                            stop.wait_until_stopped();
                         }
                     }
                 }
@@ -6284,9 +6348,7 @@ mod tests {
                 )
                 .err()
                 .expect("partial CommitServing failure must return Err");
-            stop.store(true, Ordering::Release);
-            t1.join().unwrap();
-            t2.join().unwrap();
+            mocks.finish();
 
             assert!(err.to_string().contains("CommitServing failed"), "{err}");
             assert!(
