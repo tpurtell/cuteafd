@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, source as sourcing
+from .. import calibrate, kda, source as sourcing
 from ..fork import REPOSITORY, fork_module
 from . import Module
 
@@ -155,8 +155,8 @@ class Adapter:
 
     @property
     def numeric_files(self):
-        """This file and the vendor implementation it executes, as imported."""
-        return (__file__, *(module.__file__ for module in self._vendor_modules()))
+        """This file, the exact chunked KDA and the vendor implementation it executes, as imported."""
+        return (__file__, kda.__file__, *(module.__file__ for module in self._vendor_modules()))
 
     @staticmethod
     def _vendor_modules():
@@ -375,7 +375,7 @@ class Adapter:
 
     def _meta_block(self, index):
         from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
-        flash.install_bounded_kda()
+        kda.install()
         config = self._native_config(index)
         with torch.device("meta"):
             if index == self.layers:
