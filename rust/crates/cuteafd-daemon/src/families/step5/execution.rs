@@ -2166,8 +2166,18 @@ mod tests {
                 rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
             let ownership = ExecutionOwnership::new(&cfg, ranks, LayerExecutionPlan::new(placement, spec)?)?;
             let plan = NativePlan::new(&checkpoint, &ownership, Rc::new(contract.clone()))?;
+            assert!(plan.layer(ranks, 0).is_err(), "out-of-range rank");
+            assert!(plan.layer(0, plan.contract.layers.len()).is_err(), "out-of-range layer");
             for rank in 0..ranks {
                 let layout = &plan.layouts[rank];
+                // Every layer must reuse the same launch-scoped headers and rank layout,
+                // rather than construct or retain another backing.
+                for layer in 0..plan.contract.layers.len() {
+                    let (shared, selected) = plan.layer(rank, layer)?;
+                    assert!(std::ptr::eq(shared, plan.contract.as_ref()), "rank {rank} layer {layer}: contract");
+                    assert!(std::ptr::eq(selected, layout), "rank {rank} layer {layer}: layout");
+                    assert_eq!(shared.layers[layer].layer, layer);
+                }
                 let entry = rank == usize::from(ownership.execution().spec().entry_gpu);
                 let served = super::super::weights::target_arena(layout, Some(&contract.rope_tables),
                     rank as i32, 92, entry)?;
