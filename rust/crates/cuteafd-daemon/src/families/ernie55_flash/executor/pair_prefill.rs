@@ -27,7 +27,18 @@ impl PairExecutor<'_, '_> {
             }
             Ok(())
         })?; }
-        outcomes.finish()
+        let mut results = outcomes.finish()?;
+        // #492 WIP tripwire: publish drained both rank streams.
+        let trips = self.trip_take()?;
+        if !trips.is_empty() {
+            let report = trips.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            let members = placements.iter().zip(sources).map(|(p, s)| format!("slot {} len {} chunk {}", p.slot, p.len, s.len()))
+                .collect::<Vec<_>>().join(", ");
+            tracing::error!(target: "cuteafd::nan_trip", trips = %report, members = %members, units = units.len(),
+                "ERNIE NaN tripwire: first non-finite residual in this prefill submission");
+            for result in &mut results { *result = Err(anyhow::anyhow!("ERNIE NaN tripwire: {report}")); }
+        }
+        Ok(results)
     }
 
     pub unsafe fn prefill_direct(
@@ -57,6 +68,7 @@ impl PairExecutor<'_, '_> {
     ) -> Result<()> {
         self.require_live()?;
         ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE prefill during pending verify");
+        self.trip_init()?;
         // The admitted ordinary slots, with or without the drafter: its taps are slot-owned.
         let waves = self.ranks[0].ordinary.len();
         let mut submission = PrefillSubmission::new(
@@ -180,6 +192,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         // cache records. The shared scheduler orders every predecessor.
         unsafe {
             self.pair.attention_resident(unit.slot, input, layer)?;
+            self.pair.trip_check(unit.slot, input.tokens.len(), layer, crate::families::ernie55_flash::nan_trip::Stage::PrefillAttention)?;
             if layer == 40 {
                 // The section still holds this unit's positions on each rank stream.
                 for rank in &self.pair.ranks { rank.tap_positions(unit.slot, 0, input.tokens.len())?; }
@@ -193,6 +206,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         // SAFETY: both resident halves and the pair are exclusively borrowed.
         unsafe {
             self.pair.ffn_resident(unit.slot, rows, layer)?;
+            self.pair.trip_check(unit.slot, rows, layer, crate::families::ernie55_flash::nan_trip::Stage::PrefillFfn)?;
             if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                 for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
             }
@@ -211,6 +225,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         let rows = active_input(&self.slots, unit)?.tokens.len();
         unsafe {
             self.pair.land_remote(unit.slot, layer, rows, ticket)?;
+            self.pair.trip_check(unit.slot, rows, layer, crate::families::ernie55_flash::nan_trip::Stage::PrefillFfn)?;
             if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                 for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
             }

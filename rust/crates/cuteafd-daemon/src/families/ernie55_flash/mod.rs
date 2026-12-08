@@ -33,6 +33,7 @@ pub(crate) mod graphs;
 pub(crate) mod mla;
 #[allow(dead_code)]
 pub(crate) mod executor;
+mod nan_trip;
 #[allow(dead_code)]
 pub(crate) mod request;
 

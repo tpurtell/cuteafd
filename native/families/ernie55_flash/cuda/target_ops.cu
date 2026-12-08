@@ -97,3 +97,31 @@ extern "C" int32_t cuteafd_ernie55_target_moe_post(const B* routed, const B* sha
         routed, shared, residual, post, comb, out);
     return cudaGetLastError();
 }
+
+// #492 WIP NaN tripwire: scan `count` BF16 values for Inf/NaN (all-ones
+// exponent) and record the first tripping `code` and element index into a
+// sticky 16-byte word {u32 code, u32 pad, u64 index}. Read-only on `x`, no
+// host sync; the host reads the word after the submission drains.
+namespace {
+__global__ void nan_trip_bf16(const uint16_t* x, size_t count, uint32_t code,
+    unsigned int* word, unsigned long long* index) {
+    if (*reinterpret_cast<volatile unsigned int*>(word) != 0) return;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if ((x[i] & 0x7f80u) == 0x7f80u) {
+            if (atomicCAS(word, 0u, code) == 0u) *index = i;
+            return;
+        }
+    }
+}
+}  // namespace
+extern "C" int32_t cuteafd_ernie55_nan_trip_bf16(const uint16_t* x, size_t count, uint32_t code,
+    void* word, void* stream) {
+    if (!x || !word || code == 0 || count == 0) return cudaErrorInvalidValue;
+    const size_t wanted = (count + Threads - 1) / Threads;
+    const unsigned blocks = unsigned(wanted < 1184 ? wanted : 1184);
+    auto* w = static_cast<unsigned int*>(word);
+    nan_trip_bf16<<<blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, count, code, w, reinterpret_cast<unsigned long long*>(w + 2));
+    return cudaGetLastError();
+}

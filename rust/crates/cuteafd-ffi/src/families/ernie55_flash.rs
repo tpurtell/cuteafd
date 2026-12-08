@@ -181,3 +181,23 @@ mod tests {
             b(10 * n + 2, 16), comb, out).is_err());
     }
 }
+
+type NanTrip = unsafe extern "C" fn(*const c_void, usize, u32, *mut c_void, *mut c_void) -> i32;
+impl NativeLibrary {
+    /// #492 WIP tripwire: record `code` in the sticky 16-byte `word` if any of
+    /// `count` BF16 values at `input` is Inf/NaN.
+    ///
+    /// # Safety
+    /// `input` holds `count` BF16 values and `word` 16 bytes on the stream's
+    /// device; both stay live until the stream completes the launch.
+    pub unsafe fn ernie_nan_trip_bf16(&self, input: Buffer, count: usize, code: u32, word: Buffer,
+        stream: *mut c_void) -> Result<()> {
+        ensure!(code != 0 && count > 0 && input.bytes >= count * 2 && word.bytes >= 16
+            && input.device_id == word.device_id, "ERNIE NaN tripwire extent");
+        // SAFETY: target_ops.cu signature.
+        let launch: NanTrip = unsafe { *self.lib.get(b"cuteafd_ernie55_nan_trip_bf16")? };
+        // SAFETY: validated extents and the caller's stream order.
+        ensure!(unsafe { launch(input.ptr, count, code, word.ptr, stream) } == 0, "ERNIE NaN tripwire launch");
+        Ok(())
+    }
+}
