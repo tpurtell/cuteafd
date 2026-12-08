@@ -1026,6 +1026,206 @@ impl<'a> Drafter<'a> {
         Ok(())
     }
 
+    pub fn batch_capacity(&self) -> usize {
+        self.batch_capacity
+    }
+
+    fn record_fusion(&self, count: usize, width: usize, s0: &Stream<'a>) -> Result<()> {
+        let r0 = &self.ranks[0];
+        let row = |b: Buffer, i: usize| slice_buf(b, i * H * 2, H * 2);
+        let f = format!("{PREFIX}mtp_fusion");
+        let state = r0.b("state");
+        let residual = r0.b("residual");
+        let delta = r0.b("delta");
+        let join = r0.b("joined");
+        let left = r0.b("join_left");
+        let right = r0.b("join_right");
+        let anchor = r0.b("anchor");
+        let features = r0.b("features");
+        r0.norm(&format!("{f}.enorm.weight"), anchor, left, count, s0)?;
+        r0.norm(&format!("{f}.hnorm.weight"), features, right, count, s0)?;
+        r0.join_rows(join, left, right, count, s0)?;
+        r0.proj("join", &format!("{f}.eh_proj"), join, delta, count, s0)?;
+        r0.rows(
+            "fusion",
+            &[anchor, delta, r0.w(&format!("{f}.gate"))?, residual],
+            count,
+            s0,
+        )?;
+        for i in 0..count {
+            r0.copy(row(state, i * width)?, row(residual, i)?, s0)?;
+        }
+        Ok(())
+    }
+
+    fn record_layer_tp1(
+        &self,
+        stage: usize,
+        rows: usize,
+        pt_width: usize,
+        rope: Buffer,
+        s0: &Stream<'a>,
+    ) -> Result<()> {
+        let r0 = &self.ranks[0];
+        let p = format!("{PREFIX}{stage}");
+        let a = format!("{p}.self_attn");
+        let state = r0.b("state");
+        let residual = r0.b("residual");
+        let norm = r0.b("norm");
+        let delta = r0.b("delta");
+        r0.attention_core(&p, &a, rows, pt_width, rope, s0)?;
+        r0.proj("o", &format!("{a}.o_proj"), r0.b("uv"), delta, rows, s0)?;
+        r0.norm(&format!("{a}.post_proj_norm.weight"), delta, norm, rows, s0)?;
+        r0.add(residual, state, norm, rows, s0)?;
+        r0.norm(
+            &format!("{p}.post_attention_layernorm.weight"),
+            residual,
+            norm,
+            rows,
+            s0,
+        )?;
+        r0.ffn_whole(
+            &format!("{p}.mlp"),
+            "gate_up",
+            "down",
+            "silu",
+            norm,
+            delta,
+            rows,
+            MLP_WIDTH,
+            s0,
+        )?;
+        r0.add(state, residual, delta, rows, s0)?;
+        if stage + 1 == self.cfg.layers {
+            r0.norm(&format!("{PREFIX}final_norm.weight"), state, norm, rows, s0)?;
+        }
+        Ok(())
+    }
+
+    fn record_correction(
+        &self,
+        embedding: &TokenEmbedding<'a>,
+        count: usize,
+        width: usize,
+        step: usize,
+        s0: &Stream<'a>,
+    ) -> Result<()> {
+        let r0 = &self.ranks[0];
+        let row = |b: Buffer, i: usize| slice_buf(b, i * H * 2, H * 2);
+        let c = format!("{PREFIX}hidden_correction");
+        let norm = r0.b("norm");
+        let residual = r0.b("residual");
+        let delta = r0.b("delta");
+        let join = r0.b("joined");
+        let left = r0.b("join_left");
+        let right = r0.b("join_right");
+        let anchor = r0.b("anchor");
+        let features = r0.b("features");
+        for i in 0..count {
+            r0.copy(row(features, i)?, row(norm, i * width + step + 1)?, s0)?;
+        }
+        let previous = if step == 0 {
+            r0.b("anchor_ids")
+        } else {
+            slice_buf(r0.b("greedy_ids"), (step - 1) * count * 4, count * 4)?
+        };
+        // SAFETY: previous IDs and output are live and ordered on the lead stream.
+        unsafe {
+            embedding.gather(
+                previous.ptr,
+                std::ptr::null(),
+                count,
+                1,
+                std::ptr::null(),
+                anchor.ptr,
+                None,
+                crate::shared::peer_split::RankDevice {
+                    device: r0.device.id,
+                    stream: s0.raw,
+                },
+            )?;
+        }
+        r0.norm(&format!("{c}.hidden_norm.weight"), features, left, count, s0)?;
+        r0.norm(&format!("{c}.embed_norm.weight"), anchor, right, count, s0)?;
+        r0.join_rows(join, left, right, count, s0)?;
+        r0.ffn_whole(
+            &c,
+            "join",
+            "correction_down",
+            "correction_silu",
+            join,
+            delta,
+            count,
+            H,
+            s0,
+        )?;
+        r0.add(residual, features, delta, count, s0)?;
+        Ok(())
+    }
+
+    /// Capture every rank-0 DFly2 graph section for `count` active sequences and
+    /// `depth` speculative correction steps (`DraftFusion`, TP1 `DraftLayer` 0..layers,
+    /// and `DraftCorrection` 0..depth) using the caller's capture-only prewarm scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_count(
+        &self,
+        stream: &Stream<'a>,
+        embedding: &TokenEmbedding<'a>,
+        graphs: &Hy4Graphs<'a>,
+        rope: Buffer,
+        count: usize,
+        depth: usize,
+        mut run_step: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<bool>,
+    ) -> Result<bool> {
+        ensure!(
+            count > 0 && count <= self.batch_capacity,
+            "Hy4-flash DFly2 prewarm count {count} outside 1..={}",
+            self.batch_capacity
+        );
+        let depth = depth.min(self.cfg.num_speculative_tokens);
+        if depth == 0 {
+            return Ok(true);
+        }
+        let width = self.cfg.block_rows();
+        let rows = count * width;
+        let pt_width = TOPK + width;
+        let r0 = &self.ranks[0];
+        if !run_step(&mut || {
+            r0.device.run(|| {
+                graphs.draft(rows, 0, Section::DraftFusion, stream, || {
+                    self.record_fusion(count, width, stream)
+                })
+            })
+        })? {
+            return Ok(false);
+        }
+        if self.ranks.len() == 1 {
+            for stage in 0..self.cfg.layers {
+                if !run_step(&mut || {
+                    r0.device.run(|| {
+                        graphs.draft(rows, stage, Section::DraftLayer, stream, || {
+                            self.record_layer_tp1(stage, rows, pt_width, rope, stream)
+                        })
+                    })
+                })? {
+                    return Ok(false);
+                }
+            }
+        }
+        for step in 0..depth {
+            if !run_step(&mut || {
+                r0.device.run(|| {
+                    graphs.draft(rows, step, Section::DraftCorrection, stream, || {
+                        self.record_correction(embedding, count, width, step, stream)
+                    })
+                })
+            })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &self,
@@ -1130,29 +1330,7 @@ impl<'a> Drafter<'a> {
             Ok(())
         })?;
         run_rank(0, Section::DraftFusion, 0, &mut || {
-            let f = format!("{PREFIX}mtp_fusion");
-            let state = r0.b("state");
-            let residual = r0.b("residual");
-            let delta = r0.b("delta");
-            let join = r0.b("joined");
-            let left = r0.b("join_left");
-            let right = r0.b("join_right");
-            let anchor = r0.b("anchor");
-            let features = r0.b("features");
-            r0.norm(&format!("{f}.enorm.weight"), anchor, left, count, s0)?;
-            r0.norm(&format!("{f}.hnorm.weight"), features, right, count, s0)?;
-            r0.join_rows(join, left, right, count, s0)?;
-            r0.proj("join", &format!("{f}.eh_proj"), join, delta, count, s0)?;
-            r0.rows(
-                "fusion",
-                &[anchor, delta, r0.w(&format!("{f}.gate"))?, residual],
-                count,
-                s0,
-            )?;
-            for i in 0..count {
-                r0.copy(row(state, i * width)?, row(residual, i)?, s0)?;
-            }
-            Ok(())
+            self.record_fusion(count, width, s0)
         })?;
 
         // 3. On TP2, overlap GPU1's stage-0 target KV gather with GPU0's fusion,
@@ -1215,13 +1393,7 @@ impl<'a> Drafter<'a> {
         // 4. Five absorbed-MLA + SwiGLU DFly2 layers.
         if tp == 1 {
             let kv = r0.b("kv");
-            let state = r0.b("state");
-            let residual = r0.b("residual");
-            let norm = r0.b("norm");
-            let delta = r0.b("delta");
             for (stage, &target) in self.cfg.target_kv_layers.iter().enumerate() {
-                let p = format!("{PREFIX}{stage}");
-                let a = format!("{p}.self_attn");
                 let layer_cache = cache(0, target)?;
                 let peer_cache = context_split.then(|| cache(1, target)).transpose()?;
                 r0.device.run(|| {
@@ -1261,33 +1433,7 @@ impl<'a> Drafter<'a> {
                     Ok(())
                 })?;
                 run_rank(0, Section::DraftLayer, stage, &mut || {
-                    r0.attention_core(&p, &a, rows, pt_width, ropes[0], s0)?;
-                    r0.proj("o", &format!("{a}.o_proj"), r0.b("uv"), delta, rows, s0)?;
-                    r0.norm(&format!("{a}.post_proj_norm.weight"), delta, norm, rows, s0)?;
-                    r0.add(residual, state, norm, rows, s0)?;
-                    r0.norm(
-                        &format!("{p}.post_attention_layernorm.weight"),
-                        residual,
-                        norm,
-                        rows,
-                        s0,
-                    )?;
-                    r0.ffn_whole(
-                        &format!("{p}.mlp"),
-                        "gate_up",
-                        "down",
-                        "silu",
-                        norm,
-                        delta,
-                        rows,
-                        MLP_WIDTH,
-                        s0,
-                    )?;
-                    r0.add(state, residual, delta, rows, s0)?;
-                    if stage + 1 == self.cfg.layers {
-                        r0.norm(&format!("{PREFIX}final_norm.weight"), state, norm, rows, s0)?;
-                    }
-                    Ok(())
+                    self.record_layer_tp1(stage, rows, pt_width, ropes[0], s0)
                 })?;
             }
         } else {
@@ -1440,59 +1586,10 @@ impl<'a> Drafter<'a> {
         }
 
         // 5. Lead-rank sequential hidden_correction + shared sharded lm_head + argmax.
-        let c = format!("{PREFIX}hidden_correction");
-        let norm = r0.b("norm");
         let residual = r0.b("residual");
-        let delta = r0.b("delta");
-        let join = r0.b("joined");
-        let left = r0.b("join_left");
-        let right = r0.b("join_right");
-        let anchor = r0.b("anchor");
-        let features = r0.b("features");
         for step in 0..depth {
             r0.device.run(|| {
-                let mut body = || {
-                    for i in 0..count {
-                        r0.copy(row(features, i)?, row(norm, i * width + step + 1)?, s0)?;
-                    }
-                    let previous = if step == 0 {
-                        r0.b("anchor_ids")
-                    } else {
-                        slice_buf(r0.b("greedy_ids"), (step - 1) * count * 4, count * 4)?
-                    };
-                    // SAFETY: previous IDs and output are live and ordered on the lead stream.
-                    unsafe {
-                        embedding.gather(
-                            previous.ptr,
-                            std::ptr::null(),
-                            count,
-                            1,
-                            std::ptr::null(),
-                            anchor.ptr,
-                            None,
-                            crate::shared::peer_split::RankDevice {
-                                device: r0.device.id,
-                                stream: s0.raw,
-                            },
-                        )?;
-                    }
-                    r0.norm(&format!("{c}.hidden_norm.weight"), features, left, count, s0)?;
-                    r0.norm(&format!("{c}.embed_norm.weight"), anchor, right, count, s0)?;
-                    r0.join_rows(join, left, right, count, s0)?;
-                    r0.ffn_whole(
-                        &c,
-                        "join",
-                        "correction_down",
-                        "correction_silu",
-                        join,
-                        delta,
-                        count,
-                        H,
-                        s0,
-                    )?;
-                    r0.add(residual, features, delta, count, s0)?;
-                    Ok(())
-                };
+                let body = || self.record_correction(embedding, count, width, step, s0);
                 match g0 {
                     Some(graphs) => graphs.draft(rows, step, Section::DraftCorrection, s0, body),
                     None => body(),

@@ -853,6 +853,14 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 &retained_inv.receipts,
             )?;
             crate::shared::memory_report::release_load_staging(&library)?;
+            // Enable expert usage before capture-only prewarm so captured graphs record
+            // the tally node while executing zero times until real serving begins.
+            engine.enable_expert_usage();
+            let prewarm_draft_depth = match drafts {
+                scheduler::Drafts::Neural { depth } => worker_args.draft_length.effective(depth),
+                scheduler::Drafts::None => 0,
+            };
+            engine.prewarm_graphs(prewarm_draft_depth)?;
 
             let family = engine.prefix()?;
             let host = (host_quota > 0 && worker_args.prefix.prefix_cache_entries > 0)

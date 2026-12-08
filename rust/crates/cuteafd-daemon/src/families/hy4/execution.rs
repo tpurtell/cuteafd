@@ -1812,6 +1812,9 @@ struct ActiveBatch {
     members: Vec<ActiveMember>,
     /// The BMS pages this prefill launch seals around each layer's attention (RFC #402 C4).
     seals: Option<PrefillSealer>,
+    /// True during capture-only startup prewarm (`GRAPH_PREWARM=on`): skip host joins,
+    /// eager non-captured helpers, peer exchanges, and head projections.
+    prewarm: bool,
 }
 
 /// Coordinator Hy4 execution engine (1x RTX TP1 or 2x RTX TP2, 0-Spark or Spark-backed).
@@ -2527,6 +2530,182 @@ impl<'a> Hy4Engine<'a> {
         if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() {
             cycles.abandon();
         }
+    }
+
+    fn settle_prewarm_cycle(&self) -> Result<()> {
+        self.graph_completed()?;
+        self.drain()?;
+        if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() {
+            cycles.poll()?;
+        }
+        Ok(())
+    }
+
+    fn any_prewarm_declined(&self) -> bool {
+        self.ranks.iter().any(|r| r.graphs.prewarm_declined())
+    }
+
+    fn is_local_ffn(&self, layer: usize) -> bool {
+        self.cfg.dense_layer[layer]
+            || self.spark.is_none()
+            || self.onboarded_layers.contains(&layer)
+    }
+
+    fn prewarm_target_row(&mut self, rows: usize) -> Result<bool> {
+        let base_table_width = if self.context_split {
+            1
+        } else {
+            decode_page_stride(1, self.max_pages, self.max_seq_pages)
+        };
+        let mut batch = ActiveBatch {
+            wave_slot: 0,
+            rows,
+            pt_stride: base_table_width,
+            ctx_pt_stride: 1,
+            ctx_slot_counter: 0,
+            context_gathered: false,
+            graphed: true,
+            can_defer_ffn: true,
+            ffn_fused_layer: None,
+            router_fused_layer: None,
+            post_attn_deferred: false,
+            reduce_attn_pending: false,
+            prev_ffn_deferred: None,
+            final_layer: self.cfg.layers.saturating_sub(1),
+            rank0_only_tail: self.ranks.len() == 2,
+            decode_attention: true,
+            usage_phase: UsagePhase::Decode,
+            dump_rows: 0,
+            use_a: true,
+            members: Vec::new(),
+            seals: None,
+            prewarm: true,
+        };
+        for layer in 0..self.cfg.layers {
+            let local_route = self.is_local_ffn(layer);
+            self.begin_graph_cycle()?;
+            let step = (|| -> Result<()> {
+                self.run_layer_attention(layer, &mut batch, local_route)?;
+                if local_route {
+                    self.run_layer_local_ffn(layer, &mut batch)?;
+                } else {
+                    self.run_moe_frontend(layer, &mut batch, false)?;
+                    self.finish_ffn_combine_and_post(layer, &mut batch, false)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = step {
+                self.abandon_graph_cycle();
+                return Err(err);
+            }
+            self.settle_prewarm_cycle()?;
+            if self.any_prewarm_declined() {
+                return Ok(false);
+            }
+        }
+        self.begin_graph_cycle()?;
+        let tail = self.finish_head(&mut batch, HeadMode::Suffix(0), &mut |_, _| Ok(()));
+        if let Err(err) = tail {
+            self.abandon_graph_cycle();
+            return Err(err);
+        }
+        self.settle_prewarm_cycle()?;
+        Ok(!self.any_prewarm_declined())
+    }
+
+    /// Capture every reachable rank-local decode/verify and DFly2 graph section at
+    /// startup without executing kernels (`GRAPH_PREWARM=on`). Under `GRAPH_PREWARM=off`,
+    /// `sites::startup` returns `None` and sections capture lazily on first use.
+    pub(crate) fn prewarm_graphs(&mut self, effective_draft_depth: usize) -> Result<()> {
+        if !self.graphs_active() || self.skip_routed_experts || self.dump_dir.is_some() {
+            return Ok(());
+        }
+        let Some(_startup) = crate::shared::decode_graph::sites::startup(
+            super::graph_sites::spans("hy4.section", false),
+        ) else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let draft_depth = self
+            .draft
+            .as_ref()
+            .map_or(0, |d| effective_draft_depth.min(d.cfg.num_speculative_tokens));
+        let target_limit = super::graphs::prewarm_target_row_limit(
+            self.decode_rows,
+            self.max_sequences,
+            draft_depth,
+        );
+        let draft_limit = self.draft.as_ref().map_or(0, |d| {
+            if draft_depth == 0 {
+                0
+            } else {
+                super::graphs::prewarm_draft_count_limit(self.max_sequences, d.batch_capacity())
+            }
+        });
+        for r in &self.ranks {
+            r.graphs.cycle(GraphCycle::Other);
+            r.graphs.set_prewarm_capture_only(true);
+        }
+        let result = (|| -> Result<bool> {
+            let mut declined = false;
+            if draft_limit > 0 {
+                let draft = self.draft.as_ref().expect("draft present");
+                let r0 = &self.ranks[0];
+                let emb = r0
+                    .weights
+                    .embedding
+                    .as_ref()
+                    .context("Hy4 rank 0 missing TokenEmbedding for DFly2 prewarm")?;
+                let rope0 = r0.weights.inv_freq.buffer;
+                for count in 1..=draft_limit {
+                    let ok = draft.prewarm_count(
+                        &r0.stream,
+                        emb,
+                        &r0.graphs,
+                        rope0,
+                        count,
+                        draft_depth,
+                        |body| {
+                            self.begin_graph_cycle()?;
+                            if let Err(err) = body() {
+                                self.abandon_graph_cycle();
+                                return Err(err);
+                            }
+                            self.settle_prewarm_cycle()?;
+                            Ok(!self.any_prewarm_declined())
+                        },
+                    )?;
+                    if !ok {
+                        declined = true;
+                        break;
+                    }
+                }
+            }
+            if !declined {
+                for rows in 1..=target_limit {
+                    if !self.prewarm_target_row(rows)? {
+                        declined = true;
+                        break;
+                    }
+                }
+            }
+            Ok(declined)
+        })();
+        for r in &self.ranks {
+            r.graphs.set_prewarm_capture_only(false);
+        }
+        let declined = result?;
+        let captured: Vec<usize> = self.ranks.iter().map(|r| r.graphs.retained_count()).collect();
+        tracing::info!(
+            target_rows = target_limit,
+            draft_counts = draft_limit,
+            draft_depth,
+            ?captured,
+            declined,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Hy4 decode graph prewarm completed"
+        );
+        Ok(())
     }
 
     pub(crate) fn terminate(&mut self) {
@@ -3326,6 +3505,7 @@ impl<'a> Hy4Engine<'a> {
             use_a: true,
             members,
             seals,
+            prewarm: false,
         })
     }
 
@@ -4433,8 +4613,10 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    Self::run_full_indexer_topk(r, fidx, batch)?;
-                    self.capture_draft_recall_rank(0, layer, batch)?;
+                    if !batch.prewarm {
+                        Self::run_full_indexer_topk(r, fidx, batch)?;
+                        self.capture_draft_recall_rank(0, layer, batch)?;
+                    }
                     r.graphs.run(
                         GraphKey::new(layer, rows, GraphSection::DsaLocalPost),
                         &r.stream,
@@ -4538,7 +4720,7 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    if full_idx.is_some() {
+                    if !batch.prewarm && full_idx.is_some() {
                         self.capture_draft_recall_rank(0, layer, batch)?;
                     }
                     batch.use_a = !batch.use_a;
@@ -4571,12 +4753,16 @@ impl<'a> Hy4Engine<'a> {
                 )?;
             }
             if self.context_split {
-                self.run_dsa_context_split_body(layer, full_idx, &p, batch)?;
+                if !batch.prewarm {
+                    self.run_dsa_context_split_body(layer, full_idx, &p, batch)?;
+                }
             } else {
-                if let Some(fidx) = full_idx {
-                    for (rank, r) in self.ranks.iter().enumerate() {
-                        Self::run_full_indexer_topk(r, fidx, batch)?;
-                        self.capture_draft_recall_rank(rank, layer, batch)?;
+                if !batch.prewarm {
+                    if let Some(fidx) = full_idx {
+                        for (rank, r) in self.ranks.iter().enumerate() {
+                            Self::run_full_indexer_topk(r, fidx, batch)?;
+                            self.capture_draft_recall_rank(rank, layer, batch)?;
+                        }
                     }
                 }
                 for r in &self.ranks {
@@ -4593,7 +4779,9 @@ impl<'a> Hy4Engine<'a> {
                     )?;
                 }
             }
-            self.exchange_attn_tp2(rows)?;
+            if !batch.prewarm {
+                self.exchange_attn_tp2(rows)?;
+            }
             batch.post_attn_deferred = true;
             batch.reduce_attn_pending = gpus == 2;
             return Ok(());
@@ -4830,7 +5018,7 @@ impl<'a> Hy4Engine<'a> {
         let wave_slot = batch.wave_slot;
         let rank0_only = batch.rank0_only_tail && layer == batch.final_layer;
 
-        if gpus == 2 {
+        if gpus == 2 && !batch.prewarm {
             self.exchange_ffn_tp2(wave_slot, rows, is_dense, reduce_routed_tp2, rank0_only)?;
         }
 
@@ -5164,6 +5352,9 @@ impl<'a> Hy4Engine<'a> {
                         })
                     },
                 )?;
+                if batch.prewarm {
+                    return Ok(());
+                }
                 if batch.dump_rows > 0 {
                     self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
                 }
@@ -5919,6 +6110,27 @@ mod tests {
             .split("fn capture_draft_recall_context_split(").next().unwrap();
         assert!(!ctx_body.contains("r.graphs.run("),
             "short ContextSplit DSA hops stay eager between PeerExchange/ContextExchange boundaries");
+    }
+
+    #[test]
+    fn startup_prewarm_honors_graph_prewarm_and_records_expert_usage() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let prewarm = prod.split("pub(crate) fn prewarm_graphs(").nth(1).unwrap()
+            .split("pub(crate) fn terminate(").next().unwrap();
+        assert!(prewarm.contains("sites::startup(\n            super::graph_sites::spans(\"hy4.section\", false)"));
+        assert!(prewarm.contains("r.graphs.cycle(GraphCycle::Other)"));
+        assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(true)"));
+        assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(false)"));
+        assert!(prewarm.contains("self.settle_prewarm_cycle()?"));
+        assert!(prewarm.contains("draft.prewarm_count("));
+        assert!(prewarm.contains("self.prewarm_target_row(rows)?"));
+
+        let serve = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        let enable_at = serve.find("engine.enable_expert_usage();").unwrap();
+        let prewarm_at = serve.find("engine.prewarm_graphs(prewarm_draft_depth)?;").unwrap();
+        let release_at = serve.find("release_load_staging(&library)?;").unwrap();
+        assert!(release_at < enable_at && enable_at < prewarm_at,
+            "serve.rs must release load staging and enable expert usage before capture-only prewarm");
     }
 
 }

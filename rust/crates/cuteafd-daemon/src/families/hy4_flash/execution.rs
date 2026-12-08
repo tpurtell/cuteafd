@@ -1914,6 +1914,36 @@ struct ActiveBatch {
     engram_wave: Hy4EngramWave,
     /// A BMS prefill unit's page seals around each DSA layer's attention (RFC #402 C4).
     seals: PrefillSealer,
+    /// True during capture-only startup prewarm (`GRAPH_PREWARM=on`): skip host joins,
+    /// Engram H2D/P2P, eager indexer runs, peer exchanges, and head projections.
+    prewarm: bool,
+}
+
+/// Fixed graphed SWA `batch` scalar for `rows` active rows under `max_sequences`.
+///
+/// Padding `swa_cu_seqlens` (trailing `rows`) and `swa_seqlens` (trailing `0`) from
+/// `members_len` up to `rows.min(max_sequences)` keeps every SWA decode/verify launch
+/// bitwise-identical while removing live sequence count `members_len` from the graph key.
+pub(crate) fn graphed_swa_batch(rows: usize, max_sequences: usize) -> usize {
+    rows.min(max_sequences)
+}
+
+/// Pad `swa_cu_bytes` (`[members_len + 1]` i32s) and `swa_seqlens_bytes` (`[members_len]` i32s)
+/// with empty trailing requests (`cu = rows`, `seqlen = 0`) up to `graphed_swa_batch(rows, max_sequences)`.
+pub(crate) fn pad_swa_metadata(
+    swa_cu_bytes: &mut Vec<u8>,
+    swa_seqlens_bytes: &mut Vec<u8>,
+    members_len: usize,
+    rows: usize,
+    max_sequences: usize,
+) -> usize {
+    let batch = graphed_swa_batch(rows, max_sequences);
+    debug_assert!(members_len <= batch);
+    for _ in members_len..batch {
+        swa_cu_bytes.extend_from_slice(&(rows as i32).to_le_bytes());
+        swa_seqlens_bytes.extend_from_slice(&0i32.to_le_bytes());
+    }
+    batch
 }
 
 /// Coordinator Hy4-flash execution engine (1x RTX TP1 or 2x RTX TP2, 0-Spark or Spark-backed).
@@ -2701,6 +2731,187 @@ impl<'a> Hy4Engine<'a> {
         self.ranks[0].device.id
     }
 
+    fn abandon_graph_cycle(&self) {
+        if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() {
+            cycles.abandon();
+        }
+    }
+
+    fn settle_prewarm_cycle(&self) -> Result<()> {
+        self.end_graph_cycle()?;
+        self.drain()?;
+        if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() {
+            cycles.poll()?;
+        }
+        Ok(())
+    }
+
+    fn any_prewarm_declined(&self) -> bool {
+        self.ranks.iter().any(|r| r.graphs.prewarm_declined())
+    }
+
+    fn is_local_ffn(&self, layer: usize) -> bool {
+        self.cfg.dense_layer[layer]
+            || self.spark.is_none()
+            || self.onboarded_layers.contains(&layer)
+    }
+
+    fn prewarm_target_row(&mut self, rows: usize) -> Result<bool> {
+        let engram_wave = self.engram.begin_wave(&(0..0), &[], ReadPriority::Decode)?;
+        let mut batch = ActiveBatch {
+            wave_slot: 0,
+            rows,
+            max_seq_end: 1,
+            pt_stride: 1,
+            ctx_pt_stride: 1,
+            ctx_slot_counter: 0,
+            context_gathered: false,
+            swa_pt_stride: self.max_seq_pages,
+            graphed: true,
+            can_defer_ffn: true,
+            ffn_fused_layer: None,
+            router_fused_layer: None,
+            post_attn_deferred: false,
+            reduce_attn_pending: false,
+            prev_ffn_deferred: None,
+            final_layer: self.cfg.layers.saturating_sub(1),
+            rank0_only_tail: self.ranks.len() == 2,
+            decode_attention: true,
+            usage_phase: UsagePhase::Decode,
+            dump_rows: 0,
+            use_a: true,
+            members: Vec::new(),
+            engram_wave,
+            seals: PrefillSealer::default(),
+            prewarm: true,
+        };
+        for layer in 0..self.cfg.layers {
+            let local_route = self.is_local_ffn(layer);
+            self.begin_graph_cycle()?;
+            let step = (|| -> Result<()> {
+                self.run_layer_attention(layer, &mut batch, local_route)?;
+                if local_route {
+                    self.run_layer_local_ffn(layer, &mut batch)?;
+                } else {
+                    self.run_moe_frontend(layer, &mut batch, false)?;
+                    self.finish_ffn_combine_and_post(layer, &mut batch, false)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = step {
+                self.abandon_graph_cycle();
+                return Err(err);
+            }
+            self.settle_prewarm_cycle()?;
+            if self.any_prewarm_declined() {
+                return Ok(false);
+            }
+        }
+        self.begin_graph_cycle()?;
+        let tail = self.finish_head(&mut batch, HeadMode::Suffix(0), &mut |_, _| Ok(()));
+        if let Err(err) = tail {
+            self.abandon_graph_cycle();
+            return Err(err);
+        }
+        self.settle_prewarm_cycle()?;
+        Ok(!self.any_prewarm_declined())
+    }
+
+    /// Capture every reachable rank-local decode/verify and DFly2 graph section at
+    /// startup without executing kernels (`GRAPH_PREWARM=on`). Under `GRAPH_PREWARM=off`,
+    /// `sites::startup` returns `None` and sections capture lazily on first use.
+    pub(crate) fn prewarm_graphs(&mut self, effective_draft_depth: usize) -> Result<()> {
+        if !self.graphs_active() || self.skip_routed_experts || self.dump_dir.is_some() {
+            return Ok(());
+        }
+        let Some(_startup) = crate::shared::decode_graph::sites::startup(
+            super::graph_sites::spans("hy4_flash.section", false),
+        ) else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let draft_depth = self
+            .draft
+            .as_ref()
+            .map_or(0, |d| effective_draft_depth.min(d.cfg.num_speculative_tokens));
+        let target_limit = super::graphs::prewarm_target_row_limit(
+            self.decode_rows,
+            self.max_sequences,
+            draft_depth,
+        );
+        let draft_limit = self.draft.as_ref().map_or(0, |d| {
+            if draft_depth == 0 {
+                0
+            } else {
+                super::graphs::prewarm_draft_count_limit(self.max_sequences, d.batch_capacity())
+            }
+        });
+        for r in &self.ranks {
+            r.graphs.cycle(GraphCycle::Other);
+            r.graphs.set_prewarm_capture_only(true);
+        }
+        let result = (|| -> Result<bool> {
+            let mut declined = false;
+            if draft_limit > 0 {
+                let draft = self.draft.as_ref().expect("draft present");
+                let r0 = &self.ranks[0];
+                let emb = r0
+                    .weights
+                    .embedding
+                    .as_ref()
+                    .context("Hy4-flash rank 0 missing TokenEmbedding for DFly2 prewarm")?;
+                let rope0 = r0.weights.inv_freq_dsa.buffer;
+                for count in 1..=draft_limit {
+                    let ok = draft.prewarm_count(
+                        &r0.stream,
+                        emb,
+                        &r0.graphs,
+                        rope0,
+                        count,
+                        draft_depth,
+                        |body| {
+                            self.begin_graph_cycle()?;
+                            if let Err(err) = body() {
+                                self.abandon_graph_cycle();
+                                return Err(err);
+                            }
+                            self.settle_prewarm_cycle()?;
+                            Ok(!self.any_prewarm_declined())
+                        },
+                    )?;
+                    if !ok {
+                        declined = true;
+                        break;
+                    }
+                }
+            }
+            if !declined {
+                for rows in 1..=target_limit {
+                    if !self.prewarm_target_row(rows)? {
+                        declined = true;
+                        break;
+                    }
+                }
+            }
+            Ok(declined)
+        })();
+        for r in &self.ranks {
+            r.graphs.set_prewarm_capture_only(false);
+        }
+        let declined = result?;
+        let captured: Vec<usize> = self.ranks.iter().map(|r| r.graphs.retained_count()).collect();
+        tracing::info!(
+            target_rows = target_limit,
+            draft_counts = draft_limit,
+            draft_depth,
+            ?captured,
+            declined,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Hy4-flash decode graph prewarm completed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn prefix(&self) -> Result<Hy4Prefix<'a>> {
         let caches: Vec<Rc<Hy4CacheRank<'a>>> = self.ranks.iter().map(|r| r.cache.clone()).collect();
         Hy4Prefix::new(caches, self.cfg.engram_pad_id, self.context_split)
@@ -3283,6 +3494,15 @@ impl<'a> Hy4Engine<'a> {
             && self.graphs_active()
             && !self.skip_routed_experts
             && self.dump_dir.is_none();
+        if graphed {
+            pad_swa_metadata(
+                &mut swa_cu_bytes,
+                &mut swa_seqlens_bytes,
+                members.len(),
+                rows,
+                self.max_sequences,
+            );
+        }
         let pt_stride = max_seq_end.div_ceil(PAGE_ROWS).max(1);
         let ctx_pt_stride = if self.context_split { pt_stride.div_ceil(2).max(1) } else { pt_stride };
         let swa_pt_stride = if graphed {
@@ -3494,6 +3714,7 @@ impl<'a> Hy4Engine<'a> {
             members,
             engram_wave,
             seals: PrefillSealer::default(),
+            prewarm: false,
         })
     }
 
@@ -4530,64 +4751,66 @@ impl<'a> Hy4Engine<'a> {
         let wave_slot = batch.wave_slot;
 
         // (A) Engram host-to-device staging (always eager outside graph capture: variable lease ptr + TP2 P2P).
-        if let Some(slot) = engram_slot {
-            let (mut lease, raw_bytes, masked_bytes) = batch.engram_wave.take_layer(layer)?;
-            {
-                let r0 = &mut self.ranks[0];
-                let result = r0.device.run(|| {
-                    let pinned = lease.slot_mut().context("empty Hy4 Engram lease")?;
-                    // SAFETY: pinned staging lease stays retained through copied_on; rank-0
-                    // engram_raw[slot] and engram_masked[slot] are consumed in r0.stream order.
-                    let copied = unsafe {
-                        enqueue_table_h2d(
-                            r0.device.library,
-                            pinned.bytes.buffer(),
-                            &[
-                                CopyPlane {
-                                    destination: r0.waves[wave_slot].engram_raw[slot].buffer,
-                                    offset: 0,
-                                    bytes: raw_bytes,
-                                },
-                                CopyPlane {
-                                    destination: r0.waves[wave_slot].engram_masked[slot].buffer,
-                                    offset: raw_bytes,
-                                    bytes: masked_bytes,
-                                },
-                            ],
-                            r0.stream.raw,
-                        )
-                    };
-                    // SAFETY: r0.stream contains all reads from this pinned source.
-                    let fenced = unsafe { pinned.bytes.copied_on(r0.stream.raw) };
-                    batch.engram_wave.retain_copy(lease);
-                    if copied.is_err() || fenced.is_err() {
-                        if r0.stream.drain().is_err() {
-                            r0.device.library.quarantine_module_after_failed_drain();
+        if !batch.prewarm {
+            if let Some(slot) = engram_slot {
+                let (mut lease, raw_bytes, masked_bytes) = batch.engram_wave.take_layer(layer)?;
+                {
+                    let r0 = &mut self.ranks[0];
+                    let result = r0.device.run(|| {
+                        let pinned = lease.slot_mut().context("empty Hy4 Engram lease")?;
+                        // SAFETY: pinned staging lease stays retained through copied_on; rank-0
+                        // engram_raw[slot] and engram_masked[slot] are consumed in r0.stream order.
+                        let copied = unsafe {
+                            enqueue_table_h2d(
+                                r0.device.library,
+                                pinned.bytes.buffer(),
+                                &[
+                                    CopyPlane {
+                                        destination: r0.waves[wave_slot].engram_raw[slot].buffer,
+                                        offset: 0,
+                                        bytes: raw_bytes,
+                                    },
+                                    CopyPlane {
+                                        destination: r0.waves[wave_slot].engram_masked[slot].buffer,
+                                        offset: raw_bytes,
+                                        bytes: masked_bytes,
+                                    },
+                                ],
+                                r0.stream.raw,
+                            )
+                        };
+                        // SAFETY: r0.stream contains all reads from this pinned source.
+                        let fenced = unsafe { pinned.bytes.copied_on(r0.stream.raw) };
+                        batch.engram_wave.retain_copy(lease);
+                        if copied.is_err() || fenced.is_err() {
+                            if r0.stream.drain().is_err() {
+                                r0.device.library.quarantine_module_after_failed_drain();
+                            }
                         }
-                    }
-                    copied?;
-                    fenced?;
-                    Ok(())
-                });
-                result?;
-            }
-            if gpus == 2 {
-                let aligned_masked = masked_bytes.div_ceil(16) * 16;
-                self.peer_push_two_planes(
-                    0,
-                    DIRECT,
-                    (
-                        self.ranks[1].waves[wave_slot].engram_raw[slot].buffer.ptr,
-                        self.ranks[0].waves[wave_slot].engram_raw[slot].buffer.ptr,
-                        raw_bytes,
-                    ),
-                    (
-                        self.ranks[1].waves[wave_slot].engram_masked[slot].buffer.ptr,
-                        self.ranks[0].waves[wave_slot].engram_masked[slot].buffer.ptr,
-                        aligned_masked,
-                    ),
-                )?;
-                self.peer_exchange()?.wait(1, DIRECT)?;
+                        copied?;
+                        fenced?;
+                        Ok(())
+                    });
+                    result?;
+                }
+                if gpus == 2 {
+                    let aligned_masked = masked_bytes.div_ceil(16) * 16;
+                    self.peer_push_two_planes(
+                        0,
+                        DIRECT,
+                        (
+                            self.ranks[1].waves[wave_slot].engram_raw[slot].buffer.ptr,
+                            self.ranks[0].waves[wave_slot].engram_raw[slot].buffer.ptr,
+                            raw_bytes,
+                        ),
+                        (
+                            self.ranks[1].waves[wave_slot].engram_masked[slot].buffer.ptr,
+                            self.ranks[0].waves[wave_slot].engram_masked[slot].buffer.ptr,
+                            aligned_masked,
+                        ),
+                    )?;
+                    self.peer_exchange()?.wait(1, DIRECT)?;
+                }
             }
         }
 
@@ -4775,6 +4998,11 @@ impl<'a> Hy4Engine<'a> {
         let pt_stride = batch.pt_stride;
         let swa_pt_stride = batch.swa_pt_stride;
         let members_len = batch.members.len();
+        let swa_batch = if batch.graphed {
+            graphed_swa_batch(rows, self.max_sequences)
+        } else {
+            members_len
+        };
         let decode_attention = batch.decode_attention;
         let routed_scale = self.cfg.routed_scaling_factor as f32;
         let skip_routed = self.skip_routed_experts;
@@ -4815,7 +5043,7 @@ impl<'a> Hy4Engine<'a> {
                 };
                 if !is_sparse {
                     r.graphs.run(
-                        GraphKey::swa(layer, rows, members_len, GraphSection::SwaLocal, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaLocal, has_prev_ffn),
                         &r.stream,
                         || {
                             r.device.run(|| {
@@ -4824,7 +5052,7 @@ impl<'a> Hy4Engine<'a> {
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
                                     wave_slot, rows, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention)?;
+                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
                                 r.attn_out(&p, layer, false, 1, local_heads, rows)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                                 if is_dense {
@@ -4854,7 +5082,9 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                    if !batch.prewarm {
+                        run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                    }
                     r.graphs.run(
                         GraphKey::new(layer, rows, GraphSection::DsaLocalPost),
                         &r.stream,
@@ -4897,7 +5127,7 @@ impl<'a> Hy4Engine<'a> {
                 };
                 if !is_sparse {
                     r.graphs.run(
-                        GraphKey::swa(layer, rows, members_len, GraphSection::SwaSpark, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaSpark, has_prev_ffn),
                         &r.stream,
                         || {
                             r.device.run(|| {
@@ -4906,7 +5136,7 @@ impl<'a> Hy4Engine<'a> {
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
                                     wave_slot, rows, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention)?;
+                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
                                 r.attn_out(&p, layer, false, 1, local_heads, rows)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                                 r.moe_router(&p, wave_slot, rows, routed_scale)?;
@@ -4940,7 +5170,9 @@ impl<'a> Hy4Engine<'a> {
                             })
                         },
                     )?;
-                    run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, true)?;
+                    if !batch.prewarm {
+                        run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, true)?;
+                    }
                     r.graphs.run(
                         GraphKey::new(layer, rows, GraphSection::DsaSparkPost),
                         &r.stream,
@@ -4966,7 +5198,7 @@ impl<'a> Hy4Engine<'a> {
                     let kv_cache_buf = r.cache.swa_layer_bank(self.swa_index_of[&layer])?;
                     let ffn_recv = ffn_recv_ptrs[rank];
                     r.graphs.run(
-                        GraphKey::swa(layer, rows, members_len, GraphSection::SwaAttn, has_prev_ffn),
+                        GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaAttn, has_prev_ffn),
                         &r.stream,
                         || {
                             r.device.run(|| {
@@ -4975,7 +5207,7 @@ impl<'a> Hy4Engine<'a> {
                                     routed_recv_offset, engram_slot, &p, layer, false, local_heads,
                                     wave_slot, rows, use_a, kv_cache_buf,
                                 )?;
-                                r.swa_attn(kv_cache_buf, wave_slot, rows, members_len, swa_pt_stride, decode_attention)?;
+                                r.swa_attn(kv_cache_buf, wave_slot, rows, swa_batch, swa_pt_stride, decode_attention)?;
                                 r.attn_out(&p, layer, false, gpus, local_heads, rows)
                             })
                         },
@@ -5002,22 +5234,26 @@ impl<'a> Hy4Engine<'a> {
                         },
                     )?;
                 }
-                if self.context_split {
-                    self.run_dsa_context_split_body(layer, dsa_idx, &p, batch)?;
-                } else {
-                    for r in &self.ranks {
-                        run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
-                    }
-                    for r in &self.ranks {
-                        let kv_cache_buf = r.cache.dsa_kv_layer(dsa_idx)?;
-                        r.device.run(|| {
-                            r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                            r.attn_out(&p, layer, true, gpus, local_heads, rows)
-                        })?;
+                if !batch.prewarm {
+                    if self.context_split {
+                        self.run_dsa_context_split_body(layer, dsa_idx, &p, batch)?;
+                    } else {
+                        for r in &self.ranks {
+                            run_dsa_indexer_eager(r, dsa_idx, max_groups, pt_stride, false)?;
+                        }
+                        for r in &self.ranks {
+                            let kv_cache_buf = r.cache.dsa_kv_layer(dsa_idx)?;
+                            r.device.run(|| {
+                                r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
+                                r.attn_out(&p, layer, true, gpus, local_heads, rows)
+                            })?;
+                        }
                     }
                 }
             }
-            self.exchange_attn_tp2(rows)?;
+            if !batch.prewarm {
+                self.exchange_attn_tp2(rows)?;
+            }
             // Defer attention F32 reduce + post-attention norm + iHC post/pre into FfnFrontend.
             batch.post_attn_deferred = true;
             batch.reduce_attn_pending = gpus == 2;
@@ -5279,10 +5515,12 @@ impl<'a> Hy4Engine<'a> {
         let rank0_only = batch.rank0_only_tail && layer == batch.final_layer;
 
         let bf16_wire = gpus == 2 && batch.usage_phase == UsagePhase::Prefill;
-        if bf16_wire {
-            self.exchange_ffn_prefill(wave_slot, rows, is_dense, reduce_routed_tp2, rank0_only)?;
-        } else if gpus == 2 {
-            self.exchange_ffn_tp2(wave_slot, rows, is_dense, reduce_routed_tp2, rank0_only)?;
+        if !batch.prewarm {
+            if bf16_wire {
+                self.exchange_ffn_prefill(wave_slot, rows, is_dense, reduce_routed_tp2, rank0_only)?;
+            } else if gpus == 2 {
+                self.exchange_ffn_tp2(wave_slot, rows, is_dense, reduce_routed_tp2, rank0_only)?;
+            }
         }
 
         let deferred_ffn = DeferredFfn { layer, is_dense, reduce_routed_tp2, bf16_wire };
@@ -5605,6 +5843,9 @@ impl<'a> Hy4Engine<'a> {
                         })
                     },
                 )?;
+                if batch.prewarm {
+                    return Ok(());
+                }
                 self.capture_draft_hidden(batch, 0, false)?;
                 if batch.dump_rows > 0 {
                     self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
@@ -6819,8 +7060,106 @@ mod tests {
 
         let tp2_attn = prod.split("// Case 2B: TP2 layer").nth(1).unwrap()
             .split("// Eager path").next().unwrap();
-        assert!(tp2_attn.contains("GraphKey::swa(layer, rows, members_len, GraphSection::SwaAttn, has_prev_ffn)"),
-            "TP2 SWA decode (single-row and multi-row verify) must capture swa_attn in one SwaAttn section");
+        assert!(tp2_attn.contains("GraphKey::with_prev_ffn(layer, rows, GraphSection::SwaAttn, has_prev_ffn)"),
+            "TP2 SWA decode (single-row and multi-row verify) must capture swa_attn in one member-count-invariant SwaAttn section");
+    }
+
+    #[test]
+    fn swa_metadata_padding_matches_b12x_resolve_row_bounds_bit_for_bit() {
+        // Mirror b12x/integration/cuteafd/hy4_mla.py `_resolve_row_bounds`:
+        // binary search over `cu_seqlens_q[0..=batch]` for each `query_row in 0..rows`.
+        fn resolve_row_bounds(cu: &[i32], batch: usize, query_row: i32) -> (usize, i32, i32) {
+            let mut lo = 0usize;
+            let mut hi = batch;
+            while lo < hi {
+                let mid = (lo + hi) >> 1;
+                if cu[mid + 1] <= query_row {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo, cu[lo], cu[lo + 1])
+        }
+
+        fn to_i32s(bytes: &[u8]) -> Vec<i32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        }
+
+        for max_sequences in [1usize, 8, 16] {
+            for rows in 1..=64usize {
+                let padded_batch = graphed_swa_batch(rows, max_sequences);
+                assert_eq!(padded_batch, rows.min(max_sequences));
+                for members_len in 1..=padded_batch {
+                    // Build two distinct partitions of `rows` across `members_len` sequences:
+                    // 0 = front-loaded (first sequence takes surplus), 1 = back-loaded (last takes surplus).
+                    for skew in 0..2 {
+                        let mut lens = vec![1usize; members_len];
+                        let extra = rows - members_len;
+                        if skew == 0 {
+                            lens[0] += extra;
+                        } else {
+                            lens[members_len - 1] += extra;
+                        }
+                        let mut cu_bytes = Vec::new();
+                        let mut seq_bytes = Vec::new();
+                        let mut cursor = 0i32;
+                        for (idx, &len) in lens.iter().enumerate() {
+                            cu_bytes.extend_from_slice(&cursor.to_le_bytes());
+                            let seqlen = (100 + idx * 37 + len) as i32;
+                            seq_bytes.extend_from_slice(&seqlen.to_le_bytes());
+                            cursor += len as i32;
+                        }
+                        cu_bytes.extend_from_slice(&(rows as i32).to_le_bytes());
+
+                        let unpadded_cu = to_i32s(&cu_bytes);
+                        let unpadded_seq = to_i32s(&seq_bytes);
+
+                        pad_swa_metadata(&mut cu_bytes, &mut seq_bytes, members_len, rows, max_sequences);
+                        let padded_cu = to_i32s(&cu_bytes);
+                        let padded_seq = to_i32s(&seq_bytes);
+
+                        assert_eq!(padded_cu.len(), padded_batch + 1);
+                        assert_eq!(padded_seq.len(), padded_batch);
+                        assert!(padded_cu.len() <= max_sequences + 1);
+                        assert!(padded_seq.len() <= max_sequences);
+
+                        for row in 0..rows as i32 {
+                            let (u_req, u_begin, u_end) = resolve_row_bounds(&unpadded_cu, members_len, row);
+                            let (p_req, p_begin, p_end) = resolve_row_bounds(&padded_cu, padded_batch, row);
+                            assert_eq!((p_req, p_begin, p_end), (u_req, u_begin, u_end),
+                                "max_seq={max_sequences} rows={rows} members={members_len} skew={skew} row={row}");
+                            assert!(p_req < members_len, "padded tail must never be addressed");
+                            assert_eq!(padded_seq[p_req], unpadded_seq[u_req]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_prewarm_honors_graph_prewarm_and_records_expert_usage() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let prewarm = prod.split("pub(crate) fn prewarm_graphs(").nth(1).unwrap()
+            .split("pub(crate) fn prefix(").next().unwrap();
+        assert!(prewarm.contains("sites::startup(\n            super::graph_sites::spans(\"hy4_flash.section\", false)"));
+        assert!(prewarm.contains("r.graphs.cycle(GraphCycle::Other)"));
+        assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(true)"));
+        assert!(prewarm.contains("r.graphs.set_prewarm_capture_only(false)"));
+        assert!(prewarm.contains("self.settle_prewarm_cycle()?"));
+        assert!(prewarm.contains("draft.prewarm_count("));
+        assert!(prewarm.contains("self.prewarm_target_row(rows)?"));
+
+        let serve = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        let enable_at = serve.find("engine.enable_expert_usage();").unwrap();
+        let prewarm_at = serve.find("engine.prewarm_graphs(prewarm_draft_depth)?;").unwrap();
+        let release_at = serve.find("release_load_staging(&library)?;").unwrap();
+        assert!(release_at < enable_at && enable_at < prewarm_at,
+            "serve.rs must release load staging and enable expert usage before capture-only prewarm");
     }
 
 }

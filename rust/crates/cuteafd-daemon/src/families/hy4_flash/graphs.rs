@@ -50,9 +50,6 @@ pub(crate) enum Section {
 pub(crate) struct Key {
     pub(crate) layer: usize,
     pub(crate) rows: usize,
-    /// Sequence count (`members_len`) for SWA sections whose `swa_attn` launch
-    /// takes `batch = members_len`; `0` for non-SWA sections.
-    pub(crate) members: usize,
     pub(crate) section: Section,
     /// True when the preceding layer's deferred FFN finish is fused into this section's start.
     pub(crate) prev_ffn: bool,
@@ -60,16 +57,26 @@ pub(crate) struct Key {
 
 impl Key {
     pub(crate) const fn new(layer: usize, rows: usize, section: Section) -> Self {
-        Self { layer, rows, members: 0, section, prev_ffn: false }
+        Self { layer, rows, section, prev_ffn: false }
     }
 
     pub(crate) const fn with_prev_ffn(layer: usize, rows: usize, section: Section, prev_ffn: bool) -> Self {
-        Self { layer, rows, members: 0, section, prev_ffn }
+        Self { layer, rows, section, prev_ffn }
     }
+}
 
-    pub(crate) const fn swa(layer: usize, rows: usize, members: usize, section: Section, prev_ffn: bool) -> Self {
-        Self { layer, rows, members, section, prev_ffn }
-    }
+/// Reachable target decode/verify row limit `1..=limit` for startup prewarm.
+pub(crate) fn prewarm_target_row_limit(
+    decode_rows: usize,
+    max_sequences: usize,
+    draft_depth: usize,
+) -> usize {
+    decode_rows.min(max_sequences.saturating_mul(draft_depth.saturating_add(1)))
+}
+
+/// Reachable DFly2 draft member count limit `1..=limit` for startup prewarm.
+pub(crate) fn prewarm_draft_count_limit(max_sequences: usize, draft_batch_capacity: usize) -> usize {
+    max_sequences.min(draft_batch_capacity)
 }
 
 /// Per-layer graph sections emitted on GPU 0 for a TP1 Spark-routed decode layer.
@@ -99,6 +106,8 @@ pub(crate) struct Hy4Graphs<'a> {
     touched: RefCell<HashSet<Key>>,
     device: i32,
     first_touch_pending: Cell<bool>,
+    prewarm_capture_only: Cell<bool>,
+    prewarm_declined: Cell<bool>,
 }
 
 impl<'a> Hy4Graphs<'a> {
@@ -109,6 +118,8 @@ impl<'a> Hy4Graphs<'a> {
             touched: RefCell::new(HashSet::new()),
             device: -1,
             first_touch_pending: Cell::new(false),
+            prewarm_capture_only: Cell::new(false),
+            prewarm_declined: Cell::new(false),
         }
     }
 
@@ -164,6 +175,21 @@ impl<'a> Hy4Graphs<'a> {
         self.bank.borrow().count(|key| key.rows == rows)
     }
 
+    pub(crate) fn retained_count(&self) -> usize {
+        self.bank.borrow().len()
+    }
+
+    pub(crate) fn set_prewarm_capture_only(&self, enabled: bool) {
+        if enabled {
+            self.prewarm_declined.set(false);
+        }
+        self.prewarm_capture_only.set(enabled);
+    }
+
+    pub(crate) fn prewarm_declined(&self) -> bool {
+        self.prewarm_declined.get()
+    }
+
     pub(crate) fn first_touch_pending(&self) -> bool { self.first_touch_pending.get() }
 
     pub(crate) fn observed(&self) {
@@ -191,6 +217,9 @@ impl<'a> Hy4Graphs<'a> {
         stream: &Stream<'a>,
         mut work: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        if self.prewarm_capture_only.get() {
+            return self.prewarm_capture(key, stream, work);
+        }
         if !self.attached() || self.eager.borrow().contains(&key) {
             return work();
         }
@@ -264,6 +293,86 @@ impl<'a> Hy4Graphs<'a> {
             unsafe { crate::shared::decode_graph::launch(&library, raw, stream.raw, self.bank.borrow().launch_tally()) }
         })
     }
+
+    /// Record and commit `work` for `key` without launching it, for startup prewarm.
+    fn prewarm_capture(
+        &self,
+        key: Key,
+        stream: &Stream<'a>,
+        work: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.prewarm_capture_with_min_nodes(key, stream, 2, work)
+    }
+
+    fn prewarm_capture_with_min_nodes(
+        &self,
+        key: Key,
+        stream: &Stream<'a>,
+        min_nodes: usize,
+        mut work: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if !self.attached() || self.eager.borrow().contains(&key) {
+            return Ok(());
+        }
+        if self.bank.borrow().contains(&key) {
+            self.touched.borrow_mut().insert(key);
+            return Ok(());
+        }
+        let Some(mut ticket) = self.bank.borrow_mut().cache_ticket(&key, false, None) else {
+            self.prewarm_declined.set(true);
+            return Ok(());
+        };
+        stream.device.run(|| {
+            let library = stream.device.library;
+            // SAFETY: sections contain only ordered rank-local launches on this stream over persistent storage.
+            if let Err(error) = unsafe { crate::shared::decode_graph::begin_capture(&library, stream.raw, &ticket) } {
+                if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
+                    tracing::warn!(%error, ?key, "Hy4-flash prewarm capture unavailable; leaving lazy");
+                }
+                self.prewarm_declined.set(true);
+                return Ok(());
+            }
+            let result = work();
+            // SAFETY: always end this stream's capture, including a failed section.
+            let captured = unsafe { crate::shared::decode_graph::end_capture(&library, stream.raw, &mut ticket) };
+            if let Err(error) = result {
+                self.bank
+                    .borrow_mut()
+                    .cache_ticket_failed(ticket, captured.as_ref().err().unwrap_or(&error));
+                if let Ok((raw, ..)) = captured {
+                    // SAFETY: failed capture has never launched.
+                    unsafe {
+                        let _ = library.cuda_graph_exec_destroy(raw);
+                    }
+                }
+                return Err(error);
+            }
+            let (raw, nodes, width, spans_devices, inspection_error) = match captured {
+                Ok(topology) => topology,
+                Err(error) => {
+                    if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
+                        tracing::warn!(%error, ?key, "Hy4-flash prewarm instantiate unavailable; leaving lazy");
+                    }
+                    self.prewarm_declined.set(true);
+                    return Ok(());
+                }
+            };
+            // SAFETY: exclusive executable ownership; terminate() drains + clears banks before drop.
+            let graph = unsafe { GraphOwner::new(library, stream.device.id, raw, ())? };
+            if !(inspection_error.is_none() && nodes >= min_nodes) {
+                self.eager.borrow_mut().insert(key);
+                self.touched.borrow_mut().insert(key);
+                drop(graph);
+                drop(ticket);
+                return Ok(());
+            }
+            self.touched.borrow_mut().insert(key);
+            self.bank
+                .borrow_mut()
+                .cache_commit(key, graph, ticket, nodes as u64, width, spans_devices);
+            Ok(())
+        })
+    }
 }
 
 fn retain(nodes: usize, inspected: bool) -> bool {
@@ -333,10 +442,9 @@ mod tests {
 
     #[test]
     fn keys_are_geometry_only() {
-        let key = Key::swa(8, 16, 4, Section::SwaLocal, false);
-        assert_eq!(key, Key::swa(8, 16, 4, Section::SwaLocal, false));
+        let key = Key::with_prev_ffn(8, 16, Section::SwaLocal, false);
+        assert_eq!(key, Key::with_prev_ffn(8, 16, Section::SwaLocal, false));
         assert_ne!(key, Key { rows: 4, ..key });
-        assert_ne!(key, Key { members: 16, ..key });
         assert_ne!(key, Key { section: Section::DsaPre, ..key });
         assert_ne!(key, Key { prev_ffn: true, ..key });
     }
@@ -392,5 +500,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prewarm_limits_cover_c16_target_and_dfly2_shapes() {
+        assert_eq!(prewarm_target_row_limit(64, 16, 6), 64);
+        assert_eq!(prewarm_draft_count_limit(16, 16), 16);
+        assert_eq!(prewarm_target_row_limit(64, 1, 6), 7);
+        assert_eq!(prewarm_draft_count_limit(1, 16), 1);
+        assert_eq!(prewarm_target_row_limit(64, 8, 2), 24);
+        assert_eq!(prewarm_target_row_limit(64, 16, 0), 16);
+        assert_eq!(prewarm_draft_count_limit(32, 16), 16);
+    }
+
+    #[test]
+    fn prewarm_capture_commits_without_launch_and_first_live_call_replays_zero_captures() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+        let mut graphs = Hy4Graphs::new();
+        graphs.bank.get_mut().attach_device_for_test(
+            -2681,
+            64 << 20,
+            Site {
+                name: "hy4_flash.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        graphs.device = -2681;
+
+        // Prewarm SWA widths 1..=64 (member-count invariant) + DFly2 DraftCorrection step 5.
+        let mut keys = Vec::with_capacity(65);
+        for rows in 1..=64 {
+            keys.push(Key::with_prev_ffn(1, rows, Section::SwaSpark, true));
+        }
+        keys.push(Key::new(5, 16 * 7, Section::DraftCorrection));
+
+        graphs.cycle(Cycle::Other);
+        graphs.set_prewarm_capture_only(true);
+        let mut recorded = 0usize;
+        for &key in &keys {
+            graphs.prewarm_capture_with_min_nodes(key, &stream, 1, || {
+                recorded += 1;
+                Ok(())
+            })?;
+            // Mirror `settle_prewarm_cycle`: boundary observation replaces the
+            // 2 MiB unmeasured bootstrap estimate with measured per-graph cost.
+            graphs.bank.borrow_mut().cache_measured(256 << 10);
+        }
+        graphs.set_prewarm_capture_only(false);
+
+        assert_eq!(recorded, keys.len());
+        assert_eq!(graphs.retained_count(), keys.len());
+        assert!(!graphs.prewarm_declined());
+        let events_after_prewarm = fixture.events()?;
+        assert_eq!(events_after_prewarm.matches('G').count(), keys.len());
+        assert_eq!(events_after_prewarm.matches('L').count(), 0);
+
+        graphs.cycle(Cycle::Verify);
+        for &key in &keys {
+            graphs.run(key, &stream, || {
+                panic!("prewarmed Hy4-flash key {key:?} must replay on first live use");
+            })?;
+        }
+        let events_after_live = fixture.events()?;
+        assert_eq!(events_after_live.matches('G').count(), keys.len());
+        assert_eq!(events_after_live.matches('L').count(), keys.len());
+        graphs.clear_drained();
+        Ok(())
+    }
+
+    #[test]
+    fn prewarm_single_node_marks_eager_and_zero_reserve_declines_without_running_work() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+
+        let mut graphs = Hy4Graphs::new();
+        graphs.bank.get_mut().attach_device_for_test(
+            -2682,
+            64 << 20,
+            Site {
+                name: "hy4_flash.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        graphs.device = -2682;
+        let key = Key::with_prev_ffn(0, 1, Section::SwaLocal, false);
+        graphs.set_prewarm_capture_only(true);
+        graphs.run(key, &stream, || Ok(()))?;
+        graphs.set_prewarm_capture_only(false);
+        assert!(graphs.eager.borrow().contains(&key));
+        assert!(graphs.touched.borrow().contains(&key));
+        assert!(!graphs.prewarm_declined());
+        assert_eq!(graphs.retained_count(), 0);
+        assert_eq!(fixture.events()?.matches('L').count(), 0);
+
+        let mut tight = Hy4Graphs::new();
+        tight.bank.get_mut().attach_device_for_test(
+            -2683,
+            0,
+            Site {
+                name: "hy4_flash.section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: false,
+            },
+        )?;
+        tight.device = -2683;
+        let mut calls = 0usize;
+        tight.set_prewarm_capture_only(true);
+        tight.run(key, &stream, || {
+            calls += 1;
+            Ok(())
+        })?;
+        tight.set_prewarm_capture_only(false);
+        assert!(tight.prewarm_declined());
+        assert_eq!(calls, 0);
+        Ok(())
     }
 }
