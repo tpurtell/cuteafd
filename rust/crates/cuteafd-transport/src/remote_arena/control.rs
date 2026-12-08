@@ -3645,6 +3645,16 @@ pub mod test_fabric {
             self.tables.lock().unwrap().remote_by_rkey.len()
         }
 
+        /// Waits (30 s hang guard) for `done`: loopback per-connection handler threads release
+        /// their responder state after the peer closes, asynchronously to the test thread, so
+        /// zero-leak checks wait for the release instead of racing it under load.
+        pub fn settle(&self, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         pub fn live_local_mr_count(&self) -> usize {
             self.tables.lock().unwrap().local_regions.len()
         }
@@ -4298,7 +4308,9 @@ mod tests {
             assert!(!s0.host.has_committed_kv());
             assert!(!s1.host.has_committed_kv());
             assert!(!s2.host.has_committed_kv());
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
+            fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
             assert_eq!(fabric.responder_deregister_count(), 2);
             assert_eq!(unregistered_thp_bytes(), 0);
@@ -4337,6 +4349,7 @@ mod tests {
             assert!(client
                 .attach_kv(&bad_peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
                 .is_err());
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
 
             // Real session IDs commit cleanly.
@@ -4418,8 +4431,10 @@ mod tests {
             drop(attached);
             drop(s0);
             drop(s1);
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
             assert_eq!(fabric.live_local_mr_count(), 0);
+            fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
             assert_eq!(
                 memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
@@ -4724,8 +4739,10 @@ mod tests {
             drop(serving);
             drop(s0);
             drop(s1);
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
             assert_eq!(fabric.live_local_mr_count(), 0);
+            fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
         }
     }
@@ -4827,7 +4844,9 @@ mod tests {
             }
         ));
         drop(c1);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
 
         // Now Client 2 succeeds cleanly and commits KV.
@@ -4853,7 +4872,9 @@ mod tests {
 
         drop(attached);
         drop(s0);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(
@@ -4937,7 +4958,9 @@ mod tests {
             s0.host.has_prepopulated_engram(),
             "SparkNestPush abort must restore prepopulated_engram"
         );
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         assert_eq!(fabric.responder_deregister_count(), 1);
         assert_eq!(
@@ -5009,7 +5032,9 @@ mod tests {
         assert!(!s1_ok.host.has_committed_engram());
         assert!(s0.host.has_prepopulated_engram());
         assert!(s1_ok.host.has_prepopulated_engram());
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
 
         // Second retry after post-commit release ALSO succeeds with intact data!
@@ -5042,7 +5067,9 @@ mod tests {
         drop(serving2);
         drop(s0);
         drop(s1_ok);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(
@@ -5192,7 +5219,9 @@ mod tests {
         // MUST have been aborted via Phase 2 Abort -> ZERO leaks on every real Spark rank!
         assert!(!s0.host.has_committed_kv(), "rank 0 must be released after partial commit failure");
         assert!(!s2.host.has_committed_kv(), "rank 2 must be aborted after partial commit failure");
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(
@@ -5236,7 +5265,9 @@ mod tests {
         drop(s0);
         drop(s1);
         drop(s2);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(
@@ -5333,7 +5364,9 @@ mod tests {
         drop(buf);
         drop(serving);
         drop(s0);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 
@@ -5386,7 +5419,9 @@ mod tests {
 
         drop(serving);
         drop(s0);
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.settle(|f| f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 
@@ -5724,6 +5759,7 @@ mod tests {
             start_wait.elapsed()
         );
         assert!(!s0.host.has_committed_kv());
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);
 
         // 2. Arbitrary `Error { message: "... in progress ..." }` MUST NOT be retried!
@@ -5891,9 +5927,12 @@ mod tests {
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
         let initiator = fabric.initiator_driver();
-        let budget = Duration::from_millis(250);
+        // One shared budget: rollback must take about one budget, never the 60 s control timeout
+        // and never two budgets (Abort then Release in sequence). A 1 s budget leaves a full
+        // budget of slack for descheduling under parallel gates before the chained bound.
+        let budget = Duration::from_secs(1);
         // Deliberately use a 60 s control timeout so any leaked Phase-1 timeout on `Abort` would
-        // immediately blow past the 700 ms assertion!
+        // immediately blow past the two-budget assertion!
         let client = RemoteArenaClusterClient::new(Arc::clone(&initiator))
             .with_timeout(Duration::from_secs(60))
             .with_post_commit_release_deadline(budget);
@@ -6063,11 +6102,13 @@ mod tests {
                 !s0.host.has_committed_kv(),
                 "healthy committed rank 0 must be released cleanly despite hung rank 1 and rank 2"
             );
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
+            fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
             assert!(
-                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
-                "partial-commit Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
+                elapsed >= budget - Duration::from_millis(50) && elapsed < 2 * budget,
+                "partial-commit Abort + Release rollback must finish within one {budget:?} budget (elapsed={elapsed:?})"
             );
             drop(s0);
         }
@@ -6228,11 +6269,13 @@ mod tests {
                 !s0.host.has_committed_engram(),
                 "healthy committed rank 0 must release its Engram arena cleanly"
             );
+            fabric.settle(|f| f.live_remote_mr_count() == 0);
             assert_eq!(fabric.live_remote_mr_count(), 0);
+            fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
             assert!(
-                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
-                "partial CommitServing Abort + Release rollback must finish within one 250ms budget (elapsed={elapsed:?})"
+                elapsed >= budget - Duration::from_millis(50) && elapsed < 2 * budget,
+                "partial CommitServing Abort + Release rollback must finish within one {budget:?} budget (elapsed={elapsed:?})"
             );
             drop(s0);
         }

@@ -159,7 +159,12 @@ mod tests {
         // (its pieces complete without a read).
         let read = tables[0].weights().stats().snapshot().lookahead_rows;
         let stale = ahead.start(history.fork()?, tokens.clone(), units());
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Wait for its pieces to complete (an event, not a fixed sleep), then check none read.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tables[0].weights().stats().snapshot().lookahead_pieces < 10 {
+            assert!(std::time::Instant::now() < deadline, "the cached request's pieces did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert_eq!(tables[0].weights().stats().snapshot().lookahead_rows, read);
         assert_eq!(tables[0].weights().stats().snapshot().lookahead_pieces, 10);
         // Commits past the end release every piece; the handle reports the end.

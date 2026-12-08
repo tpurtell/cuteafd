@@ -1789,9 +1789,13 @@ Committed_AS:    10000000 kB\n"
         let mut slow_sys = FakeThpSystem::synthetic_thp();
         slow_sys.smaps_delay = Some(std::time::Duration::from_millis(80));
         let entered_smaps = std::sync::atomic::AtomicBool::new(false);
+        // The allocation stays inside its smaps check until the test releases it, so the checks
+        // below see the in-flight state however the threads are scheduled.
+        let release_smaps = std::sync::atomic::AtomicBool::new(false);
         struct NotifyingSys<'a> {
             inner: &'a FakeThpSystem,
             entered: &'a std::sync::atomic::AtomicBool,
+            release: &'a std::sync::atomic::AtomicBool,
         }
         impl ThpSystem for NotifyingSys<'_> {
             fn base_page_size(&self) -> Result<usize, ThpArenaError> { self.inner.base_page_size() }
@@ -1805,6 +1809,10 @@ Committed_AS:    10000000 kB\n"
             fn read_self_smaps(&self) -> Result<String, ThpArenaError> { self.inner.read_self_smaps() }
             fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
                 self.entered.store(true, Ordering::Release);
+                let guard = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !self.release.load(Ordering::Acquire) && std::time::Instant::now() < guard {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 self.inner.read_self_smaps_for(start, bytes)
             }
             unsafe fn collapse_huge_pages(&self, ptr: *mut c_void, bytes: usize) -> Result<(), ThpArenaError> {
@@ -1814,6 +1822,7 @@ Committed_AS:    10000000 kB\n"
         let notifying = NotifyingSys {
             inner: &slow_sys,
             entered: &entered_smaps,
+            release: &release_smaps,
         };
 
         let slow_arena = std::thread::scope(|scope| {
@@ -1829,7 +1838,8 @@ Committed_AS:    10000000 kB\n"
             // confirming whether MADV_COLLAPSE is needed), both unregistered reservations are
             // visible (2 * thp), the pre-fault arena reservation has already been released,
             // only the 2 MiB collapse scratch reservation remains (`thp`), and
-            // `set_mr_registered` + `drop` complete without blocking behind the 80 ms smaps check.
+            // `set_mr_registered` + `drop` complete without blocking behind the smaps check, which
+            // is held until after they return (a blocked call would wait out the 60 s guard).
             assert_eq!(unregistered_thp_bytes(), 2 * thp);
             assert_eq!(in_flight_thp_reservation_bytes(), thp);
             let t0 = std::time::Instant::now();
@@ -1838,10 +1848,11 @@ Committed_AS:    10000000 kB\n"
             drop(existing);
             let elapsed = t0.elapsed();
             assert!(
-                elapsed < std::time::Duration::from_millis(40),
+                elapsed < std::time::Duration::from_secs(30),
                 "set_mr_registered/drop blocked behind slow allocation ({elapsed:?})"
             );
             assert_eq!(unregistered_thp_bytes(), thp);
+            release_smaps.store(true, Ordering::Release);
             handle.join().unwrap().unwrap()
         });
         assert_eq!(unregistered_thp_bytes(), thp);
