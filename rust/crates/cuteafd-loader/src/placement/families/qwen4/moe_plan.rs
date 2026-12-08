@@ -3427,7 +3427,7 @@ pub(crate) mod tests {
                 let mut s = text(rtx, 0, Some(40), false, 64, 1, layout);
                 s.decode_rows = 128;
                 s.graphs = true;
-                model.resolve_live_core(&mut s, BucketsMode::Auto, true, &expert, &core)?;
+                model.resolve_live_core(&mut s, BucketsMode::Auto, true, true, &expert, &core)?;
                 assert!(!s.live_core, "must not reuse m64 measured qualification");
                 s.graphs = false;
                 let code = (0..rtx).map(|rank| {
