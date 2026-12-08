@@ -814,6 +814,10 @@ impl<'a> QwenMoe<'a> {
         let embedding_bytes = model.embedding_bytes(s.embedding_home)?;
         ensure!(!s.live_core || s.embedding_home == EmbeddingHome::Device(0),
             "Qwen4 MoE host embedding has no qualified live graph owner");
+        // Both exact and live captures use measured GPU-embedding reserves.
+        // A pinned gather does not yet have its own measured reserve.
+        ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs,
+            "Qwen4 MoE host embedding has no qualified decode graph reserve");
         core.selected_names(s)?;
         ensure!(
             (1..=2).contains(&s.rtx)
@@ -3222,6 +3226,14 @@ pub(crate) mod tests {
         s.live_core = true;
         assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core).is_err());
         s.live_core = false;
+        // Auto selected the exact-row route, but graphs are still requested.
+        // The CPU recipe must refuse both capture modes, not charge GPU-only
+        // reserves or silently disable graphs to make host placement fit.
+        let err = recipe(&model, &s, sampled_budgets(&s), &expert, &core)
+            .err().context("host embedding accepted an unqualified exact graph reserve")?;
+        assert!(err.to_string().contains("no qualified decode graph reserve"), "{err:#}");
+        assert!(s.graphs && !s.live_core);
+        s.graphs = false;
         assert!(recipe(&model, &s, sampled_budgets(&s), &expert, &core)?
             .with_golden_graph_census_trial_cap(1 << 30).is_err());
         let name = "model.language_model.embed_tokens.weight";
