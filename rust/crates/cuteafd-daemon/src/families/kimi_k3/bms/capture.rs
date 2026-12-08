@@ -194,7 +194,7 @@ fn read_json(path:&Path)->Result<(Value,String)> {
     Ok((serde_json::from_slice(&data)?,format!("{:x}",Sha256::digest(&data))))
 }
 
-fn packet(path:&Path,rows:usize)->Result<(Value,Vec<u32>,String)> {
+pub(in super::super) fn packet(path:&Path,rows:usize)->Result<(Value,Vec<u32>,String)> {
     let (p,hash)=read_json(path)?;
     ensure!(p["schema"]=="cuteafd.kimi.bms-capture-packet/1" && p["capture_only"]==true
         && p["mla_kv_cache"]=="fp8" && p["layer"]==3 && ROWS.contains(&rows),
@@ -231,7 +231,7 @@ fn real_capture_packet_preflight()->Result<()>{
     for &rows in ROWS {let (p,_,_)=packet(&path,rows)?;check_view(&p)?;}
     Ok(())
 }
-fn check_view(p:&Value)->Result<cuteafd_loader::plan::checkpoint::CheckpointView>{
+pub(in super::super) fn check_view(p:&Value)->Result<cuteafd_loader::plan::checkpoint::CheckpointView>{
     use cuteafd_loader::plan::checkpoint::CheckpointView;
     let snapshot=PathBuf::from(p["snapshot"].as_str().context("checkpoint path")?);
     ensure!(snapshot.file_name().and_then(|n|n.to_str())==p["checkpoint_revision"].as_str(),"Kimi capture revision path");
