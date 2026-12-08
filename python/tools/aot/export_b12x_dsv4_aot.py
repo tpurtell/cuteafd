@@ -455,14 +455,21 @@ MLA_KV_FORMATS = {
     "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
     "i4": (("i4", "i4:bf16"), ("i4", "i4")),
     "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
+    # Opt-in BMS pages (#419): the K1 ``i4`` records in 64-row pages with block headers. NoPE
+    # layers store ``i4m`` in an ``i4m:i8`` launch.
+    "i4m": (("i4m", "i4m:bf16"), ("i4m", "i4m")),
+    "i4m:i8": (("i4m_i8", "i4m:i8"), ("i4m", "i4m")),
 }
-MLA_KV_ALIASES = {"i8:bf16": "i8", "i4:bf16": "i4"}
+MLA_KV_ALIASES = {"i8:bf16": "i8", "i4:bf16": "i4", "i4m:bf16": "i4m"}
+# The BMS page records, exported only on a SparkInfer pin with the MLA BMS kernels
+# (:func:`mla_bms_kernels`); an older pin exports none of them, so a BMS launch keeps failing closed.
+MLA_BMS_KV_CACHES = ("i4m", "i4m:i8")
 # The records each geometry exports beside FP8 by default, for both the native build and the
 # placement inputs. A launch takes one record's programs, so FP8 and BF16 launches of a family load
 # none of the others. A geometry that isn't listed here exports none.
 MLA_KV_FAMILY_CACHES = {
-    **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8")),
-    **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), ("bf16", "i8", "i4")),
+    **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8", *MLA_BMS_KV_CACHES)),
+    **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), ("bf16", "i8", "i4", "i4m")),
     # BF16 and FP8 already ship for Kimi. Its drafter rings take only i8 (WINDOWED_DRAFT_KV_CACHES).
     **dict.fromkeys(("kimik3", "kimik31", "kimi_split"), ("i8", "i8:i8", "i4", "i4:i8")),
     # BF16 and FP8 already ship for Hy4 and Hy4-flash. Hy4-flash SWA-512 rings take only i8 / i8:i8.
@@ -486,9 +493,13 @@ def mla_kv_caches(spelling: str, geometries, context_split: bool) -> tuple[str, 
     requested = [MLA_KV_ALIASES.get(v, v) for v in map(str.strip, spelling.split(",")) if v]
     unknown = sorted(set(requested) - {"fp8", *MLA_KV_FORMATS})
     if unknown:
-        raise SystemExit(f"--mla-kv-caches takes fp8, bf16, i8, i8:i8, i4 and/or i4:i8 "
-                         f"(i8:bf16 / i4:bf16 alias i8 / i4), not {', '.join(unknown)}")
+        raise SystemExit(f"--mla-kv-caches takes fp8, bf16, i8, i8:i8, i4, i4:i8, i4m and/or i4m:i8 "
+                         f"(i8:bf16 / i4:bf16 / i4m:bf16 alias i8 / i4 / i4m), not {', '.join(unknown)}")
     kv_caches = tuple(dict.fromkeys(("fp8", *requested)))
+    bms = [kv for kv in kv_caches if kv in MLA_BMS_KV_CACHES]
+    if bms and not mla_bms_kernels():
+        raise SystemExit(f"--mla-kv-caches {','.join(bms)} needs SparkInfer's MLA BMS kernels "
+                         "(b12x.integration.cuteafd.mla_bms), which the importable SparkInfer lacks")
     rope_codes = [kv for kv in kv_caches if kv.endswith(":i8")]
     if rope_codes and any(name.startswith("glmf") for name in geometries):
         raise SystemExit(f"--mla-kv-caches {','.join(rope_codes)}: GLM 5.3 Flash records are NoPE "
@@ -500,11 +511,25 @@ def mla_kv_caches(spelling: str, geometries, context_split: bool) -> tuple[str, 
     return kv_caches
 
 
+def mla_bms_kernels() -> bool:
+    """Whether the importable SparkInfer has the MLA BMS kernels: the shared open-page writer and
+    both seals (``mla_bms.py``) behind the GLM-family BMS writers and readers."""
+    try:
+        from b12x.integration.cuteafd import mla_bms
+    except ImportError:
+        return False
+    return hasattr(mla_bms, "mla_bms_seal_inventory")
+
+
 def geometry_kv_caches(spelling: str, geometries, context_split: bool) -> dict[str, tuple[str, ...]]:
-    """Each geometry's :func:`mla_kv_caches`: its own ``MLA_KV_FAMILY_CACHES`` for ``families``, else ``spelling``."""
+    """Each geometry's :func:`mla_kv_caches`: its own ``MLA_KV_FAMILY_CACHES`` for ``families``, else
+    ``spelling``. ``families`` drops the BMS records on a pin without the MLA BMS kernels."""
     if spelling != "families":
         return dict.fromkeys(geometries, mla_kv_caches(spelling, geometries, context_split))
-    return {name: mla_kv_caches(",".join(MLA_KV_FAMILY_CACHES.get(name, ())), [name], context_split)
+    bms = mla_bms_kernels() if any(set(MLA_KV_FAMILY_CACHES.get(name, ())) & set(MLA_BMS_KV_CACHES)
+                                   for name in geometries) else False
+    return {name: mla_kv_caches(",".join(kv for kv in MLA_KV_FAMILY_CACHES.get(name, ())
+                                         if bms or kv not in MLA_BMS_KV_CACHES), [name], context_split)
             for name in geometries}
 
 
@@ -525,6 +550,24 @@ def mla_kv_variants(entries, kv_caches, rope: bool):
                 seen.add(name)
                 out.append((name, op, {**params, "kv_cache": kernel}, functools.partial(compile_, kv_cache=kernel)))
     return out
+
+
+def mla_bms_seal_programs(prefix: str, kv_caches, *, rope: bool, nope: bool = False):
+    """The shared MLA BMS programs of each BMS record of ``kv_caches`` (``mla_bms.py``): the
+    open-page writer, the staging seal and the launch-row seal per latent page geometry, exactly
+    the names the daemon binds (``glm5/bms.rs`` ``page_programs``): ``{prefix}_mla_bms_{stem}{tag}``
+    for RoPE (``rope``) or NoPE owners, and ``{prefix}_mla_bms_{stem}_nope_kvi4m`` for the NoPE
+    owners of a family that has both (``nope``, ML4). None without a BMS record."""
+    records = [kv for kv in kv_caches if kv in MLA_BMS_KV_CACHES]
+    if not records:
+        return []
+    from b12x.integration.cuteafd.mla_bms import mla_bms_seal_inventory
+    fmts = list(dict.fromkeys(MLA_KV_FORMATS[kv][0][1].split(":")[1] if rope else None for kv in records))
+    if nope:
+        fmts.append(None)
+    items = mla_bms_seal_inventory(prefix, rope_fmts=fmts, mixed_nope=nope, include_bms=True)
+    return [(name.removeprefix(f"{prefix}_"), name.removeprefix(f"{prefix}_mla_bms_").split("_kv")[0].removesuffix("_nope"),
+             {"kv_cache": name.rsplit("_kv", 1)[1]}, thunk) for name, (_, thunk) in items.items()]
 
 
 def minimax_sparse_programs(decode_rows: int, prefill_rows: int, max_context: int, *, wide_decode_rows: int = 128):
@@ -1261,7 +1304,8 @@ def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_ca
     compilers = {"producer": attn.compile_glm_producer_aot, "sparse_mla": mla.compile_glm_sparse_mla_aot}
     return out + mla_kv_variants([
         (stem, op, params, functools.partial(compilers[op], g, **{k: v for k, v in params.items() if k != "weights"}))
-        for stem, op, params, _ in out if op in compilers], kv_caches, rope=True)
+        for stem, op, params, _ in out if op in compilers], kv_caches, rope=True) + mla_bms_seal_programs(
+        "glm", kv_caches, rope=True)
 
 
 def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
@@ -1525,7 +1569,7 @@ def glmf_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_c
     # Both: the compact index cache's commit (state and index tails in one launch) over a BF16 state.
     out.append(("kda_commit_c_s16", "kda_commit", {"index_cache": "compact", "state_dtype": "bfloat16"},
                 lambda: glmf.compile_glmf_kda_commit_c_aot(g, state_dtype="bfloat16")))
-    return out + glmf_kv_variants(g, out, kv_caches)
+    return out + glmf_kv_variants(g, out, kv_caches) + mla_bms_seal_programs("glmf", kv_caches, rope=False)
 
 
 def glmf_kv_variants(g, entries, kv_caches):
@@ -1607,7 +1651,8 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
                                 ("kda_commit_c_s16", {"state_dtype": "bfloat16"}, "bfloat16")):
         out.append((f"{stem}_m{r}", "kda_commit", {"index_cache": "compact", **params, "replay_rows": r},
                     lambda s=state: glmf.compile_glmf_kda_commit_c_aot(g, state_dtype=s, replay_rows=r)))
-    return out + glmf_kv_variants(g, out, kv_caches)
+    # BMS pages verify at most 64 rows a step (one open page per request): no wide BMS programs.
+    return out + glmf_kv_variants(g, out, [kv for kv in kv_caches if kv not in MLA_BMS_KV_CACHES])
 
 
 def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
@@ -1756,7 +1801,7 @@ def ml4_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_ca
             for stem, compile_, kw in ((f"{prefix}_producer_m64", ml4.compile_draft_producer_aot, {}),
                                        (f"{prefix}_attention_m64", ml4.compile_draft_attention_aot,
                                         {"max_context": max_context}))], windowed, rope=True)
-    return out + variants
+    return out + variants + mla_bms_seal_programs("ml4", kv_caches, rope=True, nope=True)
 
 
 def compile_ml4_draft(compile_, draft, *, kv_cache: str, **kwargs):
