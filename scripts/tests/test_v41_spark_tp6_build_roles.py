@@ -1,6 +1,7 @@
 """Focused wide V4.1 native decode export attestation."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
