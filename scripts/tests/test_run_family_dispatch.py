@@ -2498,6 +2498,20 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         assert planned["resolved_settings"]["index_cache"]["value"] == "compact"
 
 
+def _resolver_plan_timeout(workers: int) -> int:
+    # Each real planner gets the serial 30 s wall allowance per explicitly
+    # configured lane. This is a hang guard for parity, not a performance
+    # test: the separate Rust planner CPU budgets remain unchanged. Bound it
+    # to the same eight lanes as budget_cli_workers(). The previous 60 s
+    # ceiling timed out Step-5 under six concurrent subprocesses.
+    return 30 * min(max(workers, 1), 8)
+
+
+@pytest.mark.parametrize(("workers", "seconds"), [(1, 30), (2, 60), (6, 180), (8, 240)])
+def test_resolver_plan_timeout_scales_with_worker_budget(workers, seconds):
+    assert _resolver_plan_timeout(workers) == seconds
+
+
 def capture_resolver_config_parity_batch(manifest_path: Path, binary: Path,
                                          programs: Path, hf_home: Path,
                                          temporary: Path, workers: int) -> None:
@@ -2526,12 +2540,7 @@ def capture_resolver_config_parity_batch(manifest_path: Path, binary: Path,
         return (rank, name)
 
     ordered = sorted(enumerate(cases), key=priority)
-    # Each real planner gets the serial 30 s wall allowance per explicitly
-    # configured lane. This is a hang guard for parity, not a performance
-    # test: the separate Rust planner CPU budgets remain unchanged. Bound it
-    # to the same eight lanes as budget_cli_workers(). The previous 60 s
-    # ceiling timed out Step-5 under six concurrent subprocesses.
-    plan_timeout = 30 * min(max(workers, 1), 8)
+    plan_timeout = _resolver_plan_timeout(workers)
 
     def run_case(index: int, entry: dict) -> tuple[str, float]:
         case_dir = temporary / f"case-{index}"

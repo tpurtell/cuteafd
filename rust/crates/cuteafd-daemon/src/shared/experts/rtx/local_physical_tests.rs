@@ -421,9 +421,9 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
             ..Default::default() }), ..Default::default() };
     // Preserve the planner's 30 s computation budget, not time descheduled by
     // concurrently running gates or waiting for checkpoint reads.
-    let report = plan::testing::within_cpu_limit(plan::testing::PLAN_CPU_LIMIT, "installed planner", || {
-        if native { input.exlr8_native_plan("up1", &options, "dflash2").map(|plan| plan.report) }
-        else { input.plan(&options) }
+    let report = plan::testing::within_cpu_limit(plan::testing::PLAN_CPU_LIMIT, "installed planner", || -> Result<_> {
+        Ok(if native { input.exlr8_native_plan("up1", &options, "dflash2")?.report }
+            else { input.plan(&options)? })
     })?;
     let count = report.solver_placement.as_ref().with_context(|| format!("max card did not resolve placement: {:?}; {:?}", report.config_error, report.hints))?.onboard_layers;
     ensure!(count > 0, "max card selected no local experts");
